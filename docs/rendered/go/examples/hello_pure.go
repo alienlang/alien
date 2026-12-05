@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 19 fns, 3 structs | 1 effectful]
+// [Alien pure view (go) | 21 fns, 3 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -343,10 +343,9 @@ func computeAdtNone(fallback int64) int64 {
 	)
 }
 
-// Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
+// Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 // local
-// !unique: iv: !i32-vec, -> !i32-vec
-func bumpI32(iv []int32, rem int64) []int32 {
+func bumpI32(iv []int32 /* len=4 */, rem int64) []int32 /* len=4 */ {
 	// decreases: rem
 	alAssert((rem >= 0), "requires")
 	if (rem <= 0) {
@@ -371,22 +370,32 @@ func bumpI32(iv []int32, rem int64) []int32 {
 
 // Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 // local
-// !unique: -> !i32-vec
-func makeBumpedI32() []int32 {
+func makeBumpedI32() []int32 /* len=4 */ {
 	return bumpI32(i32VecMake(4, 10), 4)
 }
 
-// Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+// Allocates the 4-lane packed i32 weight vector consumed by the dot product.
+// local
+func makeWeightsI32() []int32 /* len=4 */ {
+	return i32VecMake(4, 2)
+}
+
+// Builds the 5-byte u8 tag buffer carrying a marker byte at index 2.
+// local
+func makeTagsU8() []uint8 /* len=5 */ {
+	return u8VecSet(u8VecMake(5, 65), 2, 73)
+}
+
+// Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 // local
 func simdSummary() SimdStats {
-	w0 := i32VecMake(4, 2)
+	w0 := makeWeightsI32()
 	iv1 := makeBumpedI32()
 	idotRaw := func() any { if (alLen(w0) == alLen(iv1)) { return i32VecDot(w0, iv1) }; return 0 }()
 	idot := func() any { if ((idotRaw >= 0) && (idotRaw <= 1000000)) { return idotRaw }; return 0 }()
 	isumRaw := alVecSum(iv1)
 	isum := func() any { if ((isumRaw >= 0) && (isumRaw <= 1000000)) { return isumRaw }; return 0 }()
-	uv0 := u8VecMake(5, 65)
-	uv1 := u8VecSet(uv0, 2, 73)
+	uv1 := makeTagsU8()
 	uidxRaw := u8VecFind(uv1, 73, 0)
 	uidx := func() any { if ((uidxRaw >= -1) && (uidxRaw <= 1000000)) { return uidxRaw }; return -1 }()
 	usumRaw := alVecSum(uv1)
@@ -423,9 +432,9 @@ func splitBudget(total int64) ScorePair {
 	}
 }
 
-// Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+// Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values.
 // local
-func makeEntry(id int64) []int64 {
+func makeEntry(id int64) []int64 /* len=2 */ {
 	if ((id >= 0) && (id <= 100000)) {
 		return []any{id, (id * id)}
 	} else {

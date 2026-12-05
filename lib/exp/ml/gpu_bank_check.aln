@@ -368,8 +368,9 @@
       (if (fx> (fx* q 4) byte-addr) (fx- q 1) q)))
 
   ;; Count distinct 32-bit word addresses per bank and raw hits per bank across active lanes.
+  ;; Both histograms are length-indexed to the hardware's 32 shared-memory banks.
   (def- fill-bank-hists ((lane-idxs i64-vec) (l i64) (n i64) (elem-bytes i64)
-                         (seen-words any) (distinct-hist !i64-vec) (raw-hist !i64-vec)
+                         (seen-words any) (distinct-hist (!i64-vec 32)) (raw-hist (!i64-vec 32))
                          (first-word i64) (all-same bool)) -> (list any)
     (if (fx>= l n)
       (list distinct-hist raw-hist all-same)
@@ -378,12 +379,12 @@
              (word-addr (signed-word-addr byte-addr))
              (bank (byte-addr-bank byte-addr))
              (raw-next (fx+ (i64-vec-ref raw-hist bank) 1))
-             ((raw1 !i64-vec) (put raw-hist bank raw-next))
+             ((raw1 (!i64-vec 32)) (put raw-hist bank raw-next))
              (wkey (str word-addr))
              (is-new (not (has seen-words wkey)))
              (seen1 (if is-new (put seen-words wkey t) seen-words))
              (dist-next (if is-new (fx+ (i64-vec-ref distinct-hist bank) 1) (i64-vec-ref distinct-hist bank)))
-             ((dist1 !i64-vec) (put distinct-hist bank dist-next))
+             ((dist1 (!i64-vec 32)) (put distinct-hist bank dist-next))
              (same1 (and all-same (fx= word-addr first-word))))
         (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 dist1 raw1 first-word same1))))
 
@@ -394,8 +395,8 @@
       (if (fx>= l0 n)
         (list deg bcast rmax)
         (let* ((l1 (min2 n (fx+ l0 32)))
-               ((dh0 !i64-vec) (i64-vec-make 32 0))
-               ((rh0 !i64-vec) (i64-vec-make 32 0))
+               ((dh0 (!i64-vec 32)) (i64-vec-make 32 0))
+               ((rh0 (!i64-vec 32)) (i64-vec-make 32 0))
                (w0 (signed-word-addr (fx* (i64-vec-ref lane-idxs l0) elem-bytes)))
                (hr (fill-bank-hists lane-idxs l0 l1 elem-bytes (map) dh0 rh0 w0 t))
                (wdeg (vgpu/bank-hist-degree (nth 0 hr)))
