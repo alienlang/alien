@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 1665 fns, 0 structs | 108 effectful]
-// effects: sys-exec=55, spawn=1
+// [Alien pure view (rust) | 1714 fns, 0 structs | 111 effectful]
+// effects: sys-exec=56, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1989,9 +1989,9 @@ pub fn xar_env_alloc_wild(raw_sym: Val, env: Val, lang: Val, dedup_always: Val) 
     }
 }
 
-/// Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
-/// colliding TS namespace alias expansion, then base sanitization.
-pub fn xar_env_lookup_in(raw: Val, env: Val, stbl: Val, lang: Val) -> Val {
+/// Resolve a symbol reference through lexical renames and module scoping, optionally qualifying a
+/// bare Rust trait method with an unambiguous bound in scope.
+pub fn xar_env_lookup_in_opt(raw: Val, env: Val, stbl: Val, lang: Val, qual_bound: bool) -> Val {
     let hit = xar_env_rmap(env).get(raw);
     if (al_truthy(hit) && (!((lang == "rust") && (hit == "_")))) {
         hit
@@ -2013,7 +2013,7 @@ pub fn xar_env_lookup_in(raw: Val, env: Val, stbl: Val, lang: Val) -> Val {
         }
     } else if (lang == "rust") {
         let id = xar_sanitize_ident(raw, lang, xar_env_kw(env));
-        let tv = xar_cur_bound_tv(string_downcase(raw), stbl);
+        let tv = (if al_truthy(qual_bound) { xar_cur_bound_tv(string_downcase(raw), stbl) } else { None });
         if (!tv.is_none()) {
             concat(tv, "::", id)
         } else if (id == "_") {
@@ -2024,6 +2024,12 @@ pub fn xar_env_lookup_in(raw: Val, env: Val, stbl: Val, lang: Val) -> Val {
     } else {
         xar_sanitize_ident(raw, lang, xar_env_kw(env))
     }
+}
+
+/// Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
+/// colliding TS namespace alias expansion, then base sanitization.
+pub fn xar_env_lookup_in(raw: Val, env: Val, stbl: Val, lang: Val) -> Val {
+    xar_env_lookup_in_opt(raw, env, stbl, lang, true)
 }
 
 /// Look up a symbol's rendered identifier in the current lexical environment without inline-module
@@ -2752,24 +2758,37 @@ pub fn xar_stbl_with_tpset(stbl: Val, tpset: Val) -> Val {
     }
 }
 
-/// Index one parameter's constraints by trait so each trait resolves to the parameter carrying it.
+/// Check whether a string already appears in a string list.
+pub fn xar_str_in_list_p(s: String, xs: XarStrList) -> bool {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xar_str_in_list_p(s, tail(xs))
+    }
+}
+
+/// Index one parameter's constraints by trait, preserving every parameter that carries the same trait
+/// in declaration order so multi-parameter Rust call sites can pick the matching bound.
 pub fn xar_bounds_add_traits(cs: Val, tvname: String, acc: Val) -> Val {
     if cs.is_none() {
         acc
     } else {
         xar_bounds_add_traits(tail(cs), tvname, {
             let k = string_downcase(head(cs));
-            if acc.contains_key(k) {
+            let prev = al_map_get_or(acc, k, None);
+            if al_truthy(xar_str_in_list_p(tvname, prev)) {
                 acc
             } else {
-                map_put(acc, k, tvname)
+                map_put(acc, k, xar_append_fast(prev, vec![tvname]))
             }
         })
     }
 }
 
 /// Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
-/// parameter`.
+/// parameter list`.
 pub fn xar_stbl_bounds_map(tps: Val, bounds: Val, tpset: Val, acc: Val) -> Val {
     if tps.is_none() {
         acc
@@ -2791,9 +2810,8 @@ pub fn xar_stbl_with_bounds(stbl: Val, tps: Val, bounds: Val, tpset: Val) -> Val
     }
 }
 
-/// Rendered type parameter whose bound declares a trait method, or `nil` when the call names an
-/// ordinary function or no bound is in scope.
-pub fn xar_cur_bound_tv(mlow: String, stbl: Val) -> Val {
+/// All rendered type parameters in scope whose bound declares a trait method, in declaration order.
+pub fn xar_cur_bound_tvs(mlow: String, stbl: Val) -> Val {
     if stbl.is_none() {
         None
     } else {
@@ -2808,6 +2826,344 @@ pub fn xar_cur_bound_tv(mlow: String, stbl: Val) -> Val {
                 bm.get(tl)
             }
         }
+    }
+}
+
+/// Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
+/// several type parameters share that trait.
+pub fn xar_cur_bound_tv(mlow: String, stbl: Val) -> Val {
+    let tvs = xar_cur_bound_tvs(mlow, stbl);
+    if (pairp(tvs) && tail(tvs).is_none()) {
+        head(tvs)
+    } else {
+        None
+    }
+}
+
+/// Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
+/// accurate when Rust resolves trait dispatch arguments.
+pub fn xar_stbl_put_param_tys_loop(params: Val, acc: Val) -> Val {
+    if (!pairp(params)) {
+        acc
+    } else if (symbolp(head(params)) && (string_downcase(head(params).to_string()) == "&rest")) {
+        xar_stbl_put_param_tys_loop(tail(params), acc)
+    } else {
+        let (psym, has_ty, ty, _hp, _pr) = xar_split_typed_param(head(params));
+        let k = string_downcase(psym.to_string());
+        xar_stbl_put_param_tys_loop(tail(params), (if al_truthy(has_ty) { map_put(acc, k, ty) } else { map_put(acc, k, None) }))
+    }
+}
+
+/// Attach the enclosing function's parameter type expressions to `stbl` for Rust trait-call dispatch
+/// and non-Clone function-argument handling.
+pub fn xar_stbl_with_param_tys(stbl: Val, params: Val) -> Val {
+    let prev = if stbl.is_none() {
+        HashMap::new()
+    } else {
+        al_map_get_or(stbl, "__cur_var_tys", HashMap::new())
+    };
+    map_put((if stbl.is_none() { HashMap::new() } else { stbl }), "__cur_var_tys", xar_stbl_put_param_tys_loop(params, prev))
+}
+
+/// Check whether a raw Alien type expression is a `(fn ...)` / `(function ...)` type (ignoring `!`).
+pub fn xar_ty_is_fn_p(ty: Val) -> bool {
+    if pairp(ty) {
+        if symbolp(head(ty)) {
+            {
+                let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+                xar_str_eq2(hn, "fn", "function")
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Extract the compile-time length of a sized vector type (`(f64-vec N)`, `(vec T N)`, `(pvec T N)`),
+/// or `-1` when the type is not length-indexed.
+pub fn xar_ty_sized_len(ty: Val) -> i64 {
+    if (pairp(ty) && symbolp(head(ty))) {
+        let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+        if al_truthy(xar_prim_vec_head_p(hn)) {
+            xar_prim_vec_len(tail(ty))
+        } else if ((hn == "vec") || (hn == "pvec")) {
+            xar_vec_tail_len(tail(ty))
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// Last element of a non-empty proper list, used to inspect the tail value of a `progn` expression.
+pub fn xar_list_last(xs: Val) -> Val {
+    if (!pairp(xs)) {
+        None
+    } else if (!pairp(tail(xs))) {
+        head(xs)
+    } else {
+        xar_list_last(tail(xs))
+    }
+}
+
+/// Best-effort inference of a call argument's raw Alien type expression from tracked parameter/local
+/// types, container indexing, and simple conditionals.
+pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        None
+    } else if (symbolp(arg) && (!arg.is_none()) && (!(al_eq(arg, true)))) {
+        let vt = stbl.get("__cur_var_tys");
+        if vt.is_none() {
+            None
+        } else {
+            vt.get(string_downcase(arg.to_string()))
+        }
+    } else if (pairp(arg) && symbolp(head(arg))) {
+        let hn = string_downcase(head(arg).to_string());
+        let args = tail(arg);
+        if (((hn == "at") ||
+                (hn == "vec-ref") ||
+                (hn == "pvec-ref") ||
+                (hn == "vec-get-or") ||
+                (hn == "pvec-get-or") ||
+                (hn == "car") ||
+                (hn == "list-head-or")) &&
+            pairp(args)) {
+            let cty = xar_infer_arg_ty(head(args), stbl);
+            if (pairp(cty) && symbolp(head(cty)) && pairp(tail(cty))) {
+                let (_isb, chn) = xar_strip_bang(string_downcase(head(cty).to_string()));
+                if ((chn == "vec") || (chn == "pvec") || (chn == "list")) {
+                    head(tail(cty))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ((hn == "if") && pairp(args) && pairp(tail(args))) {
+            let t1 = xar_infer_arg_ty(head(tail(args)), stbl);
+            if (!t1.is_none()) {
+                t1
+            } else if pairp(tail(tail(args))) {
+                xar_infer_arg_ty(head(tail(tail(args))), stbl)
+            } else {
+                None
+            }
+        } else if ((hn == "progn") && pairp(args)) {
+            xar_infer_arg_ty(xar_list_last(args), stbl)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
+/// parameters and shadowed names never leak outer types.
+pub fn xar_stbl_let_tys_loop(bnds: Val, outer_stbl: Val, acc: Val) -> Val {
+    if (!pairp(bnds)) {
+        acc
+    } else {
+        let b = head(bnds);
+        let lhs = (if pairp(b) { head(b) } else { b });
+        let rhs = (if (pairp(b) && pairp(tail(b))) { head(tail(b)) } else { None });
+        let (sym_2, has_ty, ty) = xar_split_let_lhs(lhs);
+        let ity = (if al_truthy(has_ty) { ty } else { xar_infer_arg_ty(rhs, outer_stbl) });
+        xar_stbl_let_tys_loop(tail(bnds), outer_stbl, map_put(acc, string_downcase(sym_2.to_string()), ity))
+    }
+}
+
+/// Update `__cur_var_tys` sequentially for `let*` bindings.
+pub fn xar_stbl_letstar_tys_loop(bnds: Val, stbl: Val) -> Val {
+    if (!pairp(bnds)) {
+        stbl
+    } else {
+        let b = head(bnds);
+        let lhs = (if pairp(b) { head(b) } else { b });
+        let rhs = (if (pairp(b) && pairp(tail(b))) { head(tail(b)) } else { None });
+        let (sym_2, has_ty, ty) = xar_split_let_lhs(lhs);
+        let ity = (if al_truthy(has_ty) { ty } else { xar_infer_arg_ty(rhs, stbl) });
+        let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
+        let st2 = map_put(stbl, "__cur_var_tys", map_put(vt, string_downcase(sym_2.to_string()), ity));
+        xar_stbl_letstar_tys_loop(tail(bnds), st2)
+    }
+}
+
+/// Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds are
+/// active, leaving `stbl` untouched otherwise.
+pub fn xar_stbl_let_tys(stbl: Val, bnds: Val, is_star: bool, lang: String) -> Val {
+    if ((lang == "rust") && (!stbl.is_none()) && stbl.contains_key("__cur_bounds")) {
+        if al_truthy(is_star) {
+            xar_stbl_letstar_tys_loop(bnds, stbl)
+        } else {
+            let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
+            map_put(stbl, "__cur_var_tys", xar_stbl_let_tys_loop(bnds, stbl, vt))
+        }
+    } else {
+        stbl
+    }
+}
+
+/// Return an updated `stbl` recording lambda parameter types when Rust trait bounds are active.
+pub fn xar_stbl_lambda_tys(stbl: Val, params: Val, lang: String) -> Val {
+    if ((lang == "rust") && (!stbl.is_none()) && stbl.contains_key("__cur_bounds")) {
+        xar_stbl_with_param_tys(stbl, params)
+    } else {
+        stbl
+    }
+}
+
+/// Collect all parameter indices of a trait method whose declared type is the trait's type variable.
+pub fn xar_trait_dispatch_idxs_loop(params: Val, tyvar: String, i: i64, acc: Val) -> Val {
+    if (!pairp(params)) {
+        reverse(acc)
+    } else {
+        let (_ps, has_ty, ty) = xar_split_typed_item(head(params));
+        xar_trait_dispatch_idxs_loop(tail(params), tyvar, al_wrap((i + 1)), if (al_truthy(has_ty) && symbolp(ty) && (string_downcase(ty.to_string()) == tyvar)) {
+            cons(i, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// All parameter indices of trait method `mlow` declared with the trait's implementing type variable.
+pub fn xar_trait_dispatch_idxs(mlow: String, tf: Val) -> Val {
+    if tf.is_none() {
+        vec![0]
+    } else {
+        let (_tr, tyvar) = xar_trait_hdr(tf);
+        let decls = xar_filter(xar_trait_methods(tf), (|d| {
+            (string_downcase(head(d).to_string()) == mlow)
+        }));
+        if (decls.is_none() || (tyvar == "")) {
+            None
+        } else {
+            xar_trait_dispatch_idxs_loop(head(tail(head(decls))), tyvar, 0, None)
+        }
+    }
+}
+
+/// Resolve an inferred raw type expression to a matching rendered type parameter in `tvs`, or `nil`.
+pub fn xar_ty_match_bound_tv(aty: Val, tpset: Val, tvs: XarStrList) -> Val {
+    if (symbolp(aty) && (!tpset.is_none())) {
+        let (_isb, nm) = xar_strip_bang(string_downcase(aty.to_string()));
+        let tv = tpset.get(nm);
+        if (stringp(tv) && al_truthy(xar_str_in_list_p(tv, tvs))) {
+            tv
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pick the qualifying Rust type parameter by checking the trait method's dispatch argument indices.
+pub fn xar_rust_pick_tv_from_idxs(idxs: Val, args: Val, nargs: i64, tpset: Val, tvs: XarStrList, stbl: Val) -> Val {
+    if idxs.is_none() {
+        None
+    } else {
+        let idx = head(idxs);
+        if ((idx >= 0) && (idx < nargs)) {
+            let hit = xar_ty_match_bound_tv(xar_infer_arg_ty(nth(idx, args), stbl), tpset, tvs);
+            if (!hit.is_none()) {
+                hit
+            } else {
+                xar_rust_pick_tv_from_idxs(tail(idxs), args, nargs, tpset, tvs, stbl)
+            }
+        } else {
+            xar_rust_pick_tv_from_idxs(tail(idxs), args, nargs, tpset, tvs, stbl)
+        }
+    }
+}
+
+/// Fallback scan across all call arguments when no trait dispatch index matched.
+pub fn xar_rust_pick_tv_from_args(args: Val, tpset: Val, tvs: XarStrList, stbl: Val) -> Val {
+    if (!pairp(args)) {
+        None
+    } else {
+        let hit = xar_ty_match_bound_tv(xar_infer_arg_ty(head(args), stbl), tpset, tvs);
+        if (!hit.is_none()) {
+            hit
+        } else {
+            xar_rust_pick_tv_from_args(tail(args), tpset, tvs, stbl)
+        }
+    }
+}
+
+/// True when a call argument is a concrete literal or carries a known non-type-parameter type.
+pub fn xar_rust_arg_is_concrete_p(arg: Val, tpset: Val, stbl: Val) -> bool {
+    if (numberp(arg) || f64p(arg) || stringp(arg) || arg.is_none() || al_eq(arg, true)) {
+        true
+    } else {
+        let aty = xar_infer_arg_ty(arg, stbl);
+        if aty.is_none() {
+            None
+        } else if symbolp(aty) {
+            let (_isb, nm) = xar_strip_bang(string_downcase(aty.to_string()));
+            (tpset.is_none() || (!tpset.contains_key(nm)))
+        } else {
+            true
+        }
+    }
+}
+
+/// Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
+/// actual dispatch arguments, or `nil` when the call should stay unqualified.
+pub fn xar_rust_call_bound_tv(raw: String, args: Val, stbl: Val) -> Val {
+    let mlow = string_downcase(raw);
+    let tvs = xar_cur_bound_tvs(mlow, stbl);
+    if tvs.is_none() {
+        None
+    } else {
+        let tpset = xar_eff_tpset(None, stbl);
+        let tl = xar_method_trait(mlow, stbl);
+        let tf = (if tl.is_none() { None } else { xar_trait_form_of(tl, stbl) });
+        let idxs = xar_trait_dispatch_idxs(mlow, tf);
+        let nargs = xar_proper_list_len(args);
+        let hit = xar_rust_pick_tv_from_idxs(idxs, args, nargs, tpset, tvs, stbl);
+        if (!hit.is_none()) {
+            hit
+        } else if tail(tvs).is_none() {
+            if (pairp(idxs) &&
+                (head(idxs) >= 0) &&
+                (head(idxs) < nargs) &&
+                al_truthy(xar_rust_arg_is_concrete_p(nth(head(idxs), args), tpset, stbl))) {
+                None
+            } else {
+                head(tvs)
+            }
+        } else {
+            xar_rust_pick_tv_from_args(args, tpset, tvs, stbl)
+        }
+    }
+}
+
+/// Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
+/// `&` (since `impl Fn` is not `Clone` and `&F` implements `Fn`), and `.clone()` other identifiers.
+pub fn xar_rust_clone_bound_args_typed(raw_args: Val, vals: Val, stbl: Val, acc: XarStrList) -> XarStrList {
+    if vals.is_none() {
+        reverse(acc)
+    } else {
+        let v = head(vals);
+        let has_raw = pairp(raw_args);
+        let r = (if al_truthy(has_raw) { head(raw_args) } else { None });
+        let rrem = (if al_truthy(has_raw) { tail(raw_args) } else { None });
+        let out = if al_truthy(xar_ident_like_p(v)) {
+            if (al_truthy(has_raw) && al_truthy(xar_ty_is_fn_p(xar_infer_arg_ty(r, stbl)))) {
+                concat("&", v)
+            } else {
+                concat(v, ".clone()")
+            }
+        } else {
+            v
+        };
+        xar_rust_clone_bound_args_typed(rrem, tail(vals), stbl, cons(out, acc))
     }
 }
 
@@ -5224,7 +5580,7 @@ pub fn xar_prescan_trait_methods(tlow: Val, ms: Val, stbl: Val) -> Val {
 pub fn xar_prescan_trait(f: Val, stbl: Val, cases: Val) -> Val {
     let (traw, _tv) = xar_trait_hdr(f);
     let tlow = string_downcase(traw);
-    let s0 = map_put(map_put(map_put(stbl, concat("__trait_", tlow), f), concat("__trait_pascal_", tlow), xar_pascal_base_for(traw, cases)), "__has_traits", true);
+    let s0 = map_put(map_put(map_put(map_put(stbl, concat("__trait_", tlow), f), concat("__trait_pascal_", tlow), xar_pascal_base_for(traw, cases)), "__has_traits", true), "__has_trait_decl", true);
     xar_prescan_trait_methods(tlow, xar_trait_methods(f), s0)
 }
 
@@ -5902,7 +6258,7 @@ pub fn xar_render_banner(stats: Val, lang: Val) -> Val {
     } else {
         ""
     };
-    let py_tr = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_traits")) {
+    let py_tr = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_trait_decl")) {
         concat(if ((st > 0) || al_truthy(has_gen) || (py_ann.len() > 0)) {
             ""
         } else {
@@ -7309,8 +7665,9 @@ pub fn xar_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val, lang:
         } else {
             ""
         };
+        let stbl_b = xar_stbl_lambda_tys(stbl, params, "rust");
         let b1 = (if body.is_none() { vec![None] } else { body });
-        let bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, lang, None);
+        let bstr = xar_render_stmts(b1, "ret", 1, env2, stbl_b, lang, None);
         concat("(|", pstr, "|", rstr, " {\n", bstr, "})")
     }
 }
@@ -7723,17 +8080,8 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         } else {
             vals0
         };
-        let fn_ = xar_env_lookup_in(hn, env, stbl, lang);
-        concat(fn_, "(", string_join(
-            if ((lang == "rust") &&
-                    al_truthy(xar_str_contains_p(fn_, "::")) &&
-                    (!(xar_cur_bound_tv(string_downcase(hn), stbl)).is_none())) {
-                xar_rust_clone_bound_args(vals, None)
-            } else {
-                vals
-            },
-            ", "
-        ), ")")
+        let fn_ = xar_env_lookup_in_opt(hn, env, stbl, lang, None);
+        concat(fn_, "(", string_join(vals, ", "), ")")
     } else if (hn == "quote") {
         if pairp(args) {
             xar_render_quote(head(args), lang)
@@ -8077,17 +8425,21 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
             xar_fmt_delim(concat(ctor, "("), ")", vals, xar_lang_unit(lang), None, 100)
         }
     } else {
-        let fn_ = xar_env_lookup_in(hd.to_string(), env, stbl, lang);
+        let raw_hd = hd.to_string();
+        let btv = (if (lang == "rust") { xar_rust_call_bound_tv(raw_hd, args, stbl) } else { None });
+        let fn_ = if (!btv.is_none()) {
+            concat(btv, "::", xar_sanitize_ident(raw_hd, "rust", xar_env_kw(env)))
+        } else {
+            xar_env_lookup_in_opt(raw_hd, env, stbl, lang, None)
+        };
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
         let vals1 = if (lang == "rust") {
-            xar_rust_pack_args(vals0, xar_varfn_call_k(hd.to_string(), env, stbl, lang))
+            xar_rust_pack_args(vals0, xar_varfn_call_k(raw_hd, env, stbl, lang))
         } else {
             vals0
         };
-        let vals = if ((lang == "rust") &&
-                al_truthy(xar_str_contains_p(fn_, "::")) &&
-                (!(xar_cur_bound_tv(string_downcase(hd.to_string()), stbl)).is_none())) {
-            xar_rust_clone_bound_args(vals1, None)
+        let vals = if (!btv.is_none()) {
+            xar_rust_clone_bound_args_typed(args, vals1, stbl, None)
         } else {
             vals1
         };
@@ -10280,8 +10632,53 @@ pub fn xar_render_rust_typed_lambda(params: Val, rest: Val, fn_ptys: Val, fn_rty
     }
 }
 
+/// True when rendered type-parameter name `tv` appears in any trait's bounded-parameter list in `bm`.
+pub fn xar_bounds_has_tv_loop(ks: Vec<String>, bm: Val, tv: String) -> bool {
+    if ks.is_none() {
+        None
+    } else if al_truthy(xar_str_in_list_p(tv, bm.get(head(ks)))) {
+        true
+    } else {
+        xar_bounds_has_tv_loop(tail(ks), bm, tv)
+    }
+}
+
+/// True when `rhs` is a bare symbol bound to an enclosing Rust type parameter carrying a trait
+/// bound (and therefore `+ Clone`), so aliasing it in `let` clones instead of moving.
+pub fn xar_rust_rhs_bounded_var_p(rhs: Val, stbl: Val) -> bool {
+    if ((!stbl.is_none()) &&
+        stbl.contains_key("__cur_bounds") &&
+        symbolp(rhs) &&
+        (!rhs.is_none()) &&
+        (!(al_eq(rhs, true)))) {
+        let aty = xar_infer_arg_ty(rhs, stbl);
+        let tpset = xar_eff_tpset(None, stbl);
+        let bm = stbl.get("__cur_bounds");
+        if symbolp(aty) {
+            if (!tpset.is_none()) {
+                if (!bm.is_none()) {
+                    {
+                        let (_isb, nm) = xar_strip_bang(string_downcase(aty.to_string()));
+                        let tv = tpset.get(nm);
+                        (if (!tv.is_none()) { xar_bounds_has_tv_loop(map_keys(bm), bm, tv) } else { None })
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
-/// direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+/// direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided, and
+/// cloning bare bounded-type-parameter aliases in Rust so the source variable stays usable.
 pub fn xar_render_let_rhs(rhs: Val, has_ty: Val, ty: Val, env: Val, stbl: Val, lang: Val) -> Val {
     if (al_truthy(has_ty) &&
         (lang == "rust") &&
@@ -10295,6 +10692,8 @@ pub fn xar_render_let_rhs(rhs: Val, has_ty: Val, ty: Val, env: Val, stbl: Val, l
         } else {
             xar_render_expr(rhs, env, stbl, lang)
         }
+    } else if ((lang == "rust") && al_truthy(xar_rust_rhs_bounded_var_p(rhs, stbl))) {
+        concat(xar_render_expr(rhs, env, stbl, lang), ".clone()")
     } else {
         xar_render_expr(rhs, env, stbl, lang)
     }
@@ -11117,7 +11516,8 @@ pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, la
                         ""
                     };
                     let bstr = concat(cmt, xar_emit_let_bnds(pbnds, lvl, lang, None));
-                    xar_render_stmts(body, mode, lvl, env2, stbl, lang, cons(bstr, acc))
+                    let stbl2 = xar_stbl_let_tys(stbl, bnds, None, lang);
+                    xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
                 }
             } else if ((hn == "let*") && pairp(args)) {
                 let bnds = head(args);
@@ -11126,7 +11526,8 @@ pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, la
                     xar_render_stmts(body, mode, lvl, env, stbl, lang, acc)
                 } else {
                     let (env2, bstr) = xar_letstar_emit_loop(bnds, lvl, env, stbl, lang, None);
-                    xar_render_stmts(body, mode, lvl, env2, stbl, lang, cons(bstr, acc))
+                    let stbl2 = xar_stbl_let_tys(stbl, bnds, true, lang);
+                    xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
                 }
             } else if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) && pairp(args) && pairp(tail(args))) {
                 let vars = head(args);
@@ -11653,10 +12054,15 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
     let has_bounds = xar_any_bounds_p(bounds);
     let bnote = (if al_truthy(has_bounds) { xar_bounds_note(tvars, bounds, stbl, kw, None) } else { "" });
     let stbl_tp0 = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
-    let stbl_tp = if al_truthy(has_bounds) {
+    let stbl_tp1 = if al_truthy(has_bounds) {
         xar_stbl_with_bounds(stbl_tp0, tparams, bounds, tpset)
     } else {
         stbl_tp0
+    };
+    let stbl_tp = if ((lang == "rust") && al_truthy(has_bounds)) {
+        xar_stbl_with_param_tys(stbl_tp1, params)
+    } else {
+        stbl_tp1
     };
     let tgen_py = xar_py_tgen(tvars, bounds, stbl, kw, None);
     let tgen_ts = xar_br_tgen(tvars, bounds, stbl, kw, "ts", None);
@@ -11854,13 +12260,14 @@ pub fn xar_render_defstruct(form: Val, stbl: Val, lang: Val) -> Val {
 }
 
 /// Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
-/// `Self`, every other target binds it to a PascalCase type parameter.
+/// `Self`, every other target binds it to a PascalCase type parameter. Keep top-level `(fn ...)`
+/// parameters as `impl Fn(...)` in Rust so trait declarations match their `impl` blocks.
 pub fn xar_trait_tp_stbl(tyvar: Val, lang: Val, kw: Val, stbl: Val) -> Val {
     if (tyvar == "") {
-        (xar_stbl_rust_dyn(stbl, lang), "")
+        (stbl, "")
     } else {
         let tv = (if (lang == "rust") { "Self" } else { xar_pascal_ident(tyvar, kw) });
-        (xar_stbl_rust_dyn(xar_stbl_with_tpset(stbl, map_put(HashMap::new(), tyvar, tv)), lang), tv)
+        (xar_stbl_with_tpset(stbl, map_put(HashMap::new(), tyvar, tv)), tv)
     }
 }
 
@@ -11931,14 +12338,96 @@ pub fn xar_trait_ts_methods(ms: Val, env: Val, stbl_tp: Val, kw: Val, acc: XarSt
     }
 }
 
+/// Check whether any expression in a proper list mentions `tyvar` inside a compound type.
+pub fn xar_ty_list_mentions_sym_p(xs: Val, tyvar: String) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(xar_ty_mentions_sym_nested_p(head(xs), tyvar, None)) {
+        true
+    } else {
+        xar_ty_list_mentions_sym_p(tail(xs), tyvar)
+    }
+}
+
+/// Check whether a raw type expression mentions `tyvar` inside a compound type (not bare at top
+/// level), the case where Rust requires `where Self: Sized` on a trait method item.
+pub fn xar_ty_mentions_sym_nested_p(ty: Val, tyvar: String, top: bool) -> bool {
+    if (tyvar == "") {
+        None
+    } else if symbolp(ty) {
+        if al_truthy(top) {
+            None
+        } else {
+            let (_isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
+            (nm == tyvar)
+        }
+    } else if (pairp(ty) && symbolp(head(ty))) {
+        let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+        if al_truthy(xar_str_eq2(hn, "fn", "function")) {
+            let args = tail(ty);
+            al_or(
+                (if pairp(args) { xar_ty_list_mentions_sym_p(head(args), tyvar) } else { None }),
+                || if pairp(args) {
+                    if pairp(tail(args)) {
+                        xar_ty_mentions_sym_nested_p(head(tail(args)), tyvar, None)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            )
+        } else {
+            xar_ty_list_mentions_sym_p(tail(ty), tyvar)
+        }
+    } else if pairp(ty) {
+        xar_ty_list_mentions_sym_p(ty, tyvar)
+    } else {
+        None
+    }
+}
+
+/// Check whether any parameter of a trait method header mentions `tyvar` inside a compound type.
+pub fn xar_params_mention_sym_nested_p(params: Val, tyvar: String) -> bool {
+    if (!pairp(params)) {
+        None
+    } else {
+        let (_ps, has_ty, ty) = xar_split_typed_item(head(params));
+        if (al_truthy(has_ty) && al_truthy(xar_ty_mentions_sym_nested_p(ty, tyvar, true))) {
+            true
+        } else {
+            xar_params_mention_sym_nested_p(tail(params), tyvar)
+        }
+    }
+}
+
+/// True when a Rust trait method needs `where Self: Sized` because `Self` appears inside a compound
+/// type such as `[Self; N]` or `impl Fn(Self, ...) -> R`.
+pub fn xar_trait_method_needs_sized_p(d: Val, tyvar: String) -> bool {
+    if (tyvar == "") {
+        None
+    } else {
+        let (_m, params, has_ret, ret) = xar_trait_method_parts(d);
+        al_or(
+            xar_params_mention_sym_nested_p(params, tyvar),
+            || (if al_truthy(has_ret) { xar_ty_mentions_sym_nested_p(ret, tyvar, true) } else { None })
+        )
+    }
+}
+
 /// Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
 /// body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
-pub fn xar_trait_rust_methods(ms: Val, env: Val, stbl_tp: Val, kw: Val, acc: XarStrList) -> String {
+pub fn xar_trait_rust_methods(ms: Val, tyvar: String, env: Val, stbl_tp: Val, kw: Val, acc: XarStrList) -> String {
     if ms.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        let (nm, ps, rt) = xar_trait_method_sig(head(ms), env, stbl_tp, "rust", kw);
-        xar_trait_rust_methods(tail(ms), env, stbl_tp, kw, cons(concat("    fn ", nm, "(", ps, ") -> ", (if rt.is_none() { "Val" } else { rt }), ";\n"), acc))
+        let d = head(ms);
+        let (nm, ps, rt) = xar_trait_method_sig(d, env, stbl_tp, "rust", kw);
+        let sized = (if al_truthy(xar_trait_method_needs_sized_p(d, tyvar)) { " where Self: Sized" } else { "" });
+        xar_trait_rust_methods(tail(ms), tyvar, env, stbl_tp, kw, cons(
+            concat("    fn ", nm, "(", ps, ") -> ", (if rt.is_none() { "Val" } else { rt }), sized, ";\n"),
+            acc
+        ))
     }
 }
 
@@ -12045,7 +12534,7 @@ pub fn xar_render_trait_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
     } else if (lang == "ts") {
         concat("/** ", note, " */\n", "export interface ", tname, (if (tv == "") { "" } else { concat("<", tv, " = unknown>") }), " {\n", xar_trait_ts_methods(ms, env, stbl_tp, kw, None), "}\n\n")
     } else {
-        let body = xar_trait_rust_methods(ms, env, stbl_tp, kw, None);
+        let body = xar_trait_rust_methods(ms, tyvar, env, stbl_tp, kw, None);
         concat("// ", note, "\n", "pub trait ", tname, " {\n", body, "}\n\n")
     }
 }
@@ -12179,10 +12668,53 @@ pub fn xar_ty_head_label(ty: Val) -> String {
     }
 }
 
-/// Runtime test a dispatching forwarder uses for one impl's concrete type, or `""` when the type has
-/// no cheap test and the impl becomes the fallback clause. TypeScript erases struct interfaces, so
-/// only JavaScript tests a user type with `instanceof`.
-pub fn xar_impl_type_test(tlab: String, vn: String, lang: String, tystr: String) -> String {
+/// Extract the lowercased element type head of a parameterized container (`(vec i64 3)` -> `"i64"`),
+/// or `""` when untyped or not a sequence container.
+pub fn xar_ty_elem_head(ty: Val) -> String {
+    if (pairp(ty) && symbolp(head(ty)) && pairp(tail(ty))) {
+        let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+        if ((hn == "vec") || (hn == "pvec") || (hn == "list")) {
+            xar_ty_head_label(head(tail(ty)))
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Append a Python first-element type check for typed sequence containers so `(vec i64 4)` and
+/// `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+pub fn xar_py_elem_guard(base: String, vn: String, elem: String) -> String {
+    if (elem == "f64") {
+        concat(base, " and (len(", vn, ") == 0 or isinstance(", vn, "[0], float))")
+    } else if (elem == "i64") {
+        concat(base, " and (len(", vn, ") == 0 or (isinstance(", vn, "[0], int) and not isinstance(", vn, "[0], bool)))")
+    } else if (elem == "str") {
+        concat(base, " and (len(", vn, ") == 0 or isinstance(", vn, "[0], str))")
+    } else if (elem == "bool") {
+        concat(base, " and (len(", vn, ") == 0 or isinstance(", vn, "[0], bool))")
+    } else {
+        base
+    }
+}
+
+/// Append an optional length guard for sized vector types in Python, JS, and TS dispatchers.
+pub fn xar_impl_len_guard(base: String, vn: String, vlen: i64, lang: String) -> String {
+    if (vlen < 0) {
+        base
+    } else if (lang == "py") {
+        concat(base, " and len(", vn, ") == ", vlen.to_string())
+    } else {
+        concat(base, " && ", vn, ".length === ", vlen.to_string())
+    }
+}
+
+/// Runtime test a dispatching forwarder uses for one impl's concrete type (including primitive
+/// vectors, maps, and length-indexed vectors), or `""` when the type has no cheap test and becomes
+/// the fallback clause. TypeScript erases struct interfaces, so only JavaScript tests a user type
+/// with `instanceof`.
+pub fn xar_impl_type_test_ex(tlab: String, vlen: i64, elem: String, vn: String, lang: String, tystr: String) -> String {
     if (lang == "py") {
         if (tlab == "bool") {
             concat("isinstance(", vn, ", bool)")
@@ -12192,8 +12724,12 @@ pub fn xar_impl_type_test(tlab: String, vn: String, lang: String, tystr: String)
             concat("isinstance(", vn, ", float)")
         } else if (tlab == "str") {
             concat("isinstance(", vn, ", str)")
+        } else if ((tlab == "f64-vec") || (tlab == "f32-vec")) {
+            xar_py_elem_guard(xar_impl_len_guard(concat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, "f64")
+        } else if ((tlab == "i64-vec") || (tlab == "i32-vec") || (tlab == "u8-vec")) {
+            xar_py_elem_guard(xar_impl_len_guard(concat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, "i64")
         } else if ((tlab == "list") || (tlab == "vec") || (tlab == "pvec")) {
-            concat("isinstance(", vn, ", list)")
+            xar_py_elem_guard(xar_impl_len_guard(concat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, elem)
         } else if (tlab == "map") {
             concat("isinstance(", vn, ", dict)")
         } else if al_truthy(xar_ident_like_p(tystr)) {
@@ -12209,8 +12745,18 @@ pub fn xar_impl_type_test(tlab: String, vn: String, lang: String, tystr: String)
         concat("typeof ", vn, " === \"number\"")
     } else if (tlab == "str") {
         concat("typeof ", vn, " === \"string\"")
-    } else if ((tlab == "list") || (tlab == "vec") || (tlab == "pvec")) {
-        concat("Array.isArray(", vn, ")")
+    } else if (tlab == "f64-vec") {
+        xar_impl_len_guard(concat(vn, " instanceof Float64Array"), vn, vlen, lang)
+    } else if (tlab == "f32-vec") {
+        xar_impl_len_guard(concat(vn, " instanceof Float32Array"), vn, vlen, lang)
+    } else if (tlab == "i32-vec") {
+        xar_impl_len_guard(concat(vn, " instanceof Int32Array"), vn, vlen, lang)
+    } else if (tlab == "u8-vec") {
+        xar_impl_len_guard(concat(vn, " instanceof Uint8Array"), vn, vlen, lang)
+    } else if ((tlab == "i64-vec") || (tlab == "list") || (tlab == "vec") || (tlab == "pvec")) {
+        xar_impl_len_guard(concat("Array.isArray(", vn, ")"), vn, vlen, lang)
+    } else if (tlab == "map") {
+        concat(vn, " instanceof Map")
     } else if ((lang == "js") && al_truthy(xar_ident_like_p(tystr))) {
         concat(vn, " instanceof ", tystr)
     } else {
@@ -12224,7 +12770,7 @@ pub fn xar_split_testable(entries: Val, lang: String, vn: String, acc_t: Val, ac
         (reverse(acc_t), reverse(acc_u))
     } else {
         let e = head(entries);
-        let tst = xar_impl_type_test(al_at(e, 1), vn, lang, al_at(e, 2));
+        let tst = xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2));
         if (tst.len() == 0) {
             xar_split_testable(tail(entries), lang, vn, acc_t, cons(e, acc_u))
         } else {
@@ -12251,7 +12797,8 @@ pub fn xar_impl_has_member_p(f: Val, mlow: String) -> bool {
     }))).is_none())
 }
 
-/// Collect `(function-name type-label rendered-type)` for every impl that defines one trait method.
+/// Collect `(function-name head-label rendered-type sized-len elem-head)` for every impl that defines
+/// one trait method, preserving container heads, element heads, and vector sizes for dispatch.
 pub fn xar_impl_entries_for(mlow: String, impls: Val, lang: Val, kw: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if impls.is_none() {
         reverse(acc)
@@ -12261,8 +12808,10 @@ pub fn xar_impl_entries_for(mlow: String, impls: Val, lang: Val, kw: Val, env: V
             cons(
                 vec![
                     xar_impl_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, None, lang, kw),
-                    xar_ty_expr_label(ty),
-                    xar_render_type_in(ty, lang, kw, env, xar_stbl_rust_dyn(stbl, lang))
+                    xar_ty_head_label(ty),
+                    xar_render_type_in(ty, lang, kw, env, xar_stbl_rust_dyn(stbl, lang)),
+                    xar_ty_sized_len(ty),
+                    xar_ty_elem_head(ty)
                 ],
                 acc
             )
@@ -12344,7 +12893,11 @@ pub fn xar_forwarder_clauses(entries: Val, pstr: String, vn: String, lang: Strin
     } else {
         let e = head(entries);
         let last = tail(entries).is_none();
-        let test = (if al_truthy(last) { "" } else { xar_impl_type_test(al_at(e, 1), vn, lang, al_at(e, 2)) });
+        let test = if al_truthy(last) {
+            ""
+        } else {
+            xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2))
+        };
         let call = concat(al_at(e, 0), "(", pstr, ")");
         xar_forwarder_clauses(tail(entries), pstr, vn, lang, cons(
             (if (lang == "py") { if (test.len() == 0) {
@@ -12469,7 +13022,7 @@ pub fn xar_rust_generic_forwarder(mlow: String, decl: Val, tf: Val, tlow: String
     let (_tr, tyvar) = xar_trait_hdr(tf);
     let tv = (if (tyvar == "") { "A" } else { xar_pascal_ident(tyvar, kw) });
     let tvlow = (if (tyvar == "") { "a" } else { tyvar });
-    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_tpset(stbl, map_put(HashMap::new(), tvlow, tv)), "rust");
+    let stbl_tp = xar_stbl_with_tpset(stbl, map_put(HashMap::new(), tvlow, tv));
     let tname = xar_trait_pascal(tlow, stbl, kw);
     let nm = xar_sanitize_ident(mlow, "rust", kw);
     let (_m, params, has_ret, ret) = xar_trait_method_parts(decl);
@@ -12477,23 +13030,26 @@ pub fn xar_rust_generic_forwarder(mlow: String, decl: Val, tf: Val, tlow: String
     concat("// ", xar_sanitize_comment(concat("Alien resolves trait method ", mlow, " statically; this view forwards through the trait bound."), true), "\n", "pub fn ", nm, "<", tv, ": ", tname, ">(", xar_trait_params_str(pn, pt, "Val", None), ") -> ", (if al_truthy(has_ret) { xar_render_type_in(ret, "rust", kw, env, stbl_tp) } else { "Val" }), " {\n    ", tv, "::", nm, "(", string_join(pn, ", "), ")\n}\n\n")
 }
 
-/// Emit a concrete Rust forwarder for a method whose trait declaration is not in scope, calling the
-/// single impl through a fully qualified path.
+/// Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
+/// per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
 pub fn xar_rust_concrete_forwarder(mlow: String, impl_: Val, env: Val, stbl: Val, kw: Val) -> String {
     let (traw, ty) = xar_impl_hdr(impl_);
+    let tlow = string_downcase(traw);
+    let has_trait = (!(xar_trait_form_of(tlow, stbl)).is_none());
     let d = head(xar_filter(xar_impl_members(impl_), (|m| {
         (string_downcase(xar_impl_member_name(m)) == mlow)
     })));
     let tystr = xar_render_type_in(ty, "rust", kw, env, xar_stbl_rust_dyn(stbl, "rust"));
     let tname = xar_trait_pascal(traw, stbl, kw);
     let nm = xar_sanitize_ident(mlow, "rust", kw);
-    let (params, has_ret, ret) = xar_def_sig_parts(d);
-    let (pn, pt) = xar_prep_struct_fields_in(params, env, xar_stbl_rust_dyn(stbl, "rust"), "rust", kw, None, None);
-    concat("// ", xar_sanitize_comment(concat("Alien resolves trait method ", mlow, " statically; this view forwards to the single impl."), true), "\n", "pub fn ", nm, "(", xar_trait_params_str(pn, pt, "Val", None), ") -> ", if al_truthy(has_ret) {
-        xar_render_type_in(ret, "rust", kw, env, xar_stbl_rust_dyn(stbl, "rust"))
+    let target = if al_truthy(has_trait) {
+        concat("<", tystr, " as ", tname, ">::", nm)
     } else {
-        "Val"
-    }, " {\n    <", tystr, " as ", tname, ">::", nm, "(", string_join(pn, ", "), ")\n}\n\n")
+        xar_impl_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, stbl, "rust", kw)
+    };
+    let (params, has_ret, ret) = xar_def_sig_parts(d);
+    let (pn, pt) = xar_prep_struct_fields_in(params, env, stbl, "rust", kw, None, None);
+    concat("// ", xar_sanitize_comment(concat("Alien resolves trait method ", mlow, " statically; this view forwards to the single impl."), true), "\n", "pub fn ", nm, "(", xar_trait_params_str(pn, pt, "Val", None), ") -> ", (if al_truthy(has_ret) { xar_render_type_in(ret, "rust", kw, env, stbl) } else { "Val" }), " {\n    ", target, "(", string_join(pn, ", "), ")\n}\n\n")
 }
 
 /// Monomorphic Rust forwarders for one trait, emitted beside its last impl.
@@ -12516,10 +13072,13 @@ pub fn xar_trim_trailing_blank(s: String) -> String {
 
 /// Render a Wave-T9C `(impl (Ord i64) ...)` declaration: the member bodies plus the idiomatic impl
 /// bundle each target uses (Python class, frozen JS object, typed TS dictionary, Rust impl block).
+/// When a trait was never declared in this unit, Rust emits plain functions instead of inventing an
+/// `impl` block and TypeScript omits the undeclared interface annotation.
 pub fn xar_render_impl_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
     let kw = xar_env_kw(env);
     let tlow = string_downcase(traw);
+    let has_trait = (!(xar_trait_form_of(tlow, stbl)).is_none());
     let tname = xar_trait_pascal(traw, stbl, kw);
     let label = xar_impl_label(tname, ty);
     let ds = xar_impl_members(f);
@@ -12538,9 +13097,12 @@ pub fn xar_render_impl_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
         concat(bodies, "/** ", note, " @type {", tname, "<", tystr, ">} */\n", "const ", label, " = Object.freeze({", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "});\n\n", fwd)
     } else if (lang == "ts") {
         let bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None);
-        concat(bodies, "/** ", note, " */\n", "const ", label, ": ", tname, "<", tystr, "> = {", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "};\n\n", fwd)
-    } else {
+        let tann = (if al_truthy(has_trait) { concat(": ", tname, "<", tystr, ">") } else { "" });
+        concat(bodies, "/** ", note, " */\n", "const ", label, tann, " = {", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "};\n\n", fwd)
+    } else if al_truthy(has_trait) {
         concat("// ", note, "\nimpl ", tname, " for ", tystr, " {\n", xar_trim_trailing_blank(xar_render_impl_rust_items(ds, env, stbl, None)), "}\n\n", fwd)
+    } else {
+        concat("// ", note, " (trait ", tname, " not declared in this unit)\n", xar_render_impl_bodies(renamed, env, stbl, "rust", None), fwd)
     }
 }
 
@@ -19590,6 +20152,18 @@ pub fn xar_go_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     concat("// ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", "type ", tname, (if (tv == "") { "" } else { concat("[", tv, " any]") }), " interface {\n", body, "}\n\n")
 }
 
+/// Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
+/// lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
+pub fn xar_go_mod_fn_name(raw: String, env: Val, stbl: Val, kw: Val) -> String {
+    let cm = xar_env_curmod(env);
+    let base = xar_go_sanitize_ident(raw, kw);
+    if ((!cm.is_none()) && (!(al_truthy(xar_go_sole_mod_p(cm, stbl))))) {
+        xar_go_fix_head(concat(xar_go_mod_flat_pfx(cm, kw), "__", base), kw)
+    } else {
+        base
+    }
+}
+
 /// Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
 /// the rendered body.
 pub fn xar_go_impl_methods(ds: Val, recv: String, base: String, env: Val, stbl: Val, kw: Val, acc: XarStrList) -> String {
@@ -19598,7 +20172,7 @@ pub fn xar_go_impl_methods(ds: Val, recv: String, base: String, env: Val, stbl: 
     } else {
         let d = head(ds);
         let mlow = string_downcase(xar_impl_member_name(d));
-        let fn_ = xar_go_sanitize_ident(concat(base, "-", mlow), kw);
+        let fn_ = xar_go_mod_fn_name(concat(base, "-", mlow), env, stbl, kw);
         let (params, has_ret, ret) = xar_def_sig_parts(d);
         xar_go_impl_methods(tail(ds), recv, base, env, stbl, kw, cons(
             concat("func (", recv, ") ", xar_go_sanitize_ident(mlow, kw), "(", xar_go_sig_params(params, env, stbl, kw, None, None), ") ", (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" }), " {\n", "\treturn ", fn_, "(", xar_go_sig_args(params, kw, None), ")\n}\n\n"),
@@ -19618,14 +20192,15 @@ pub fn xar_go_any_params(params: Val, kw: Val, acc: XarStrList) -> String {
     }
 }
 
-/// Format one impl clause's arguments, asserting every parameter back to the type that impl declares.
-pub fn xar_go_assert_args(params: Val, env: Val, stbl: Val, kw: Val, acc: XarStrList) -> String {
-    if (!pairp(params)) {
+/// Format one impl clause's arguments using the forwarder's own parameter names `fnames`, asserting
+/// each argument to the type that impl declares so impls with different parameter names stay valid.
+pub fn xar_go_assert_args(fnames: XarStrList, params: Val, env: Val, stbl: Val, kw: Val, acc: XarStrList) -> String {
+    if (fnames.is_none() || (!pairp(params))) {
         string_join(reverse(acc), ", ")
     } else {
-        let (psym, has_ty, ty) = xar_split_typed_item(head(params));
-        let nm = xar_go_sanitize_ident(psym.to_string(), kw);
-        xar_go_assert_args(tail(params), env, stbl, kw, cons(
+        let (_psym, has_ty, ty) = xar_split_typed_item(head(params));
+        let nm = head(fnames);
+        xar_go_assert_args(tail(fnames), tail(params), env, stbl, kw, cons(
             if al_truthy(has_ty) {
                 concat(nm, ".(", xar_go_render_type(ty, kw, env, stbl), ")")
             } else {
@@ -19636,9 +20211,9 @@ pub fn xar_go_assert_args(params: Val, env: Val, stbl: Val, kw: Val, acc: XarStr
     }
 }
 
-/// Emit one `case int64:` clause per impl that a Go forwarder can test, the last impl staying
-/// unguarded so the forwarder always returns.
-pub fn xar_go_forwarder_clauses(defs: Val, mlow: String, vn: String, env: Val, stbl: Val, kw: Val, acc: XarStrList) -> String {
+/// Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
+/// check for length-indexed vector impls and leaving the last impl unguarded.
+pub fn xar_go_forwarder_clauses(defs: Val, mlow: String, fnames: XarStrList, vn: String, env: Val, stbl: Val, kw: Val, acc: XarStrList) -> String {
     if defs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -19647,17 +20222,41 @@ pub fn xar_go_forwarder_clauses(defs: Val, mlow: String, vn: String, env: Val, s
         let d = head(xar_filter(xar_impl_members(head(defs)), (|m| {
             (string_downcase(xar_impl_member_name(m)) == mlow)
         })));
-        let fn_ = xar_go_sanitize_ident(concat(xar_impl_base_raw(traw, ty), "-", mlow), kw);
+        let fn_ = xar_go_mod_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, stbl, kw);
+        let gty = xar_go_render_type(ty, kw, env, stbl);
+        let vlen = xar_ty_sized_len(ty);
+        let lchk = (if (vlen >= 0) { concat(" && len(", vn, ".(", gty, ")) == ", vlen.to_string()) } else { "" });
         let (params, _hr, _rt) = xar_def_sig_parts(d);
-        let call = concat(fn_, "(", xar_go_assert_args(params, env, stbl, kw, None), ")");
-        xar_go_forwarder_clauses(tail(defs), mlow, vn, env, stbl, kw, cons(
+        let call = concat(fn_, "(", xar_go_assert_args(fnames, params, env, stbl, kw, None), ")");
+        xar_go_forwarder_clauses(tail(defs), mlow, fnames, vn, env, stbl, kw, cons(
             if al_truthy(last) {
                 concat("\treturn ", call, "\n")
             } else {
-                concat("\tif _, ok := ", vn, ".(", xar_go_render_type(ty, kw, env, stbl), "); ok {\n", "\t\treturn ", call, "\n\t}\n")
+                concat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n")
             },
             acc
         ))
+    }
+}
+
+/// Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
+/// type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+pub fn xar_go_common_ret_type(defs: Val, mlow: String, cur: String, env: Val, stbl: Val, kw: Val) -> String {
+    if defs.is_none() {
+        cur
+    } else {
+        let d = head(xar_filter(xar_impl_members(head(defs)), (|m| {
+            (string_downcase(xar_impl_member_name(m)) == mlow)
+        })));
+        let (_p, has_ret, ret) = xar_def_sig_parts(d);
+        let rty = (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" });
+        if (cur == "") {
+            xar_go_common_ret_type(tail(defs), mlow, rty, env, stbl, kw)
+        } else if (xar_strip_blk_cmts(cur) == xar_strip_blk_cmts(rty)) {
+            xar_go_common_ret_type(tail(defs), mlow, cur, env, stbl, kw)
+        } else {
+            "any"
+        }
     }
 }
 
@@ -19688,18 +20287,23 @@ pub fn xar_go_trait_forwarders(mlows: Val, tlow: Val, tf: Val, impls: Val, env: 
                 let vn = (if ((didx < 0) || (didx >= xar_proper_list_len(names))) { "" } else { nth(didx, names) });
                 let ordered = (if tail(defs).is_none() { defs } else { (if (vn == "") { vec![head(defs)] } else { defs }) });
                 let single = tail(ordered).is_none();
+                let ret_s = if al_truthy(single) {
+                    (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" })
+                } else {
+                    xar_go_common_ret_type(ordered, mlow, "", env, stbl, kw)
+                };
                 cons(
                     concat("// ", xar_sanitize_comment(concat("Alien resolves trait method ", mlow, " statically; this view forwards to the impls."), None), "\n", "func ", xar_go_sanitize_ident(mlow, kw), "(", if al_truthy(single) {
                         xar_go_sig_params(params, env, stbl, kw, None, None)
                     } else {
                         xar_go_any_params(params, kw, None)
-                    }, ") ", (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" }), " {\n", if al_truthy(single) {
+                    }, ") ", ret_s, " {\n", if al_truthy(single) {
                         concat("\treturn ", {
                             let (traw, ty) = xar_impl_hdr(head(ordered));
-                            xar_go_sanitize_ident(concat(xar_impl_base_raw(traw, ty), "-", mlow), kw)
+                            xar_go_mod_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, stbl, kw)
                         }, "(", vars, ")\n")
                     } else {
-                        xar_go_forwarder_clauses(ordered, mlow, vn, env, stbl, kw, None)
+                        xar_go_forwarder_clauses(ordered, mlow, names, vn, env, stbl, kw, None)
                     }, "}\n\n"),
                     acc
                 )
@@ -19709,7 +20313,8 @@ pub fn xar_go_trait_forwarders(mlows: Val, tlow: Val, tf: Val, impls: Val, env: 
 }
 
 /// Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-/// methods, a compile-time conformance check and the monomorphic forwarders.
+/// methods, a compile-time conformance check (when the trait is declared in this unit), and the
+/// monomorphic forwarders.
 pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
     let kw = xar_env_kw(env);
@@ -19729,7 +20334,11 @@ pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
         }
     };
     let tystr = xar_go_render_type(ty, kw, env, stbl);
-    let conf = concat("var _ ", tname, (if al_truthy(gen) { concat("[", tystr, "]") } else { "" }), " = ", recv, "{}\n\n");
+    let conf = if tf.is_none() {
+        ""
+    } else {
+        concat("var _ ", tname, (if al_truthy(gen) { concat("[", tystr, "]") } else { "" }), " = ", recv, "{}\n\n")
+    };
     let fwd = if al_truthy(xar_impl_is_last_p(f, xar_trait_impls(tlow, stbl))) {
         xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tlow, stbl)), tlow, tf, xar_trait_impls(tlow, stbl), env, stbl, kw, None)
     } else {
@@ -21527,7 +22136,9 @@ pub fn xar_erl_resolve_call_target(raw: Val, env: Val, stbl: Val) -> Val {
     } else {
         let low = string_downcase(raw);
         let cm = xar_erl_env_curmod(env);
-        if ((!cm.is_none()) && al_truthy(xar_mod_has_def_p(cm, low, stbl))) {
+        if ((!cm.is_none()) &&
+            (al_truthy(xar_mod_has_def_p(cm, low, stbl)) ||
+                xar_erl_env_funs(env).contains_key(concat(cm, "/", low)))) {
             xar_erl_flat_fn_name(raw, cm, kw, stbl)
         } else if al_truthy({
             let uq = xar_erl_env_unqual(env);
@@ -24494,16 +25105,47 @@ pub fn xar_erl_render_trait(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val
     concat(doc, ann, "% ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None), "\n")
 }
 
-/// Erlang guard testing one impl's concrete type, or `""` when the type has no cheap guard and the
-/// impl becomes the final catch-all clause.
-pub fn xar_erl_type_guard(tlab: String, vn: String) -> String {
+/// Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
+/// `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+pub fn xar_erl_vec_elem_guard(base: String, vn: String, elem: String) -> String {
+    if (elem == "f64") {
+        concat(base, ", (element(2, ", vn, ") =:= [] orelse is_float(hd(element(2, ", vn, "))))")
+    } else if (elem == "i64") {
+        concat(base, ", (element(2, ", vn, ") =:= [] orelse is_integer(hd(element(2, ", vn, "))))")
+    } else if (elem == "bool") {
+        concat(base, ", (element(2, ", vn, ") =:= [] orelse is_boolean(hd(element(2, ", vn, "))))")
+    } else if (elem == "str") {
+        concat(base, ", (element(2, ", vn, ") =:= [] orelse is_list(hd(element(2, ", vn, "))))")
+    } else {
+        base
+    }
+}
+
+/// Erlang guard testing one impl's concrete type (including `{al_vec, L}` vectors and length-indexed
+/// primitive/generic vectors), or `""` when the type has no cheap guard and becomes the catch-all.
+pub fn xar_erl_type_guard(ty: Val, vn: String) -> String {
+    let tlab = xar_ty_head_label(ty);
+    let vlen = xar_ty_sized_len(ty);
+    let elem = xar_ty_elem_head(ty);
     if (tlab == "i64") {
         concat("is_integer(", vn, ")")
     } else if (tlab == "f64") {
         concat("is_float(", vn, ")")
     } else if (tlab == "bool") {
         concat("is_boolean(", vn, ")")
-    } else if ((tlab == "str") || (tlab == "list") || (tlab == "vec") || (tlab == "pvec")) {
+    } else if ((tlab == "f64-vec") || (tlab == "f32-vec")) {
+        let base = concat("is_tuple(", vn, "), tuple_size(", vn, ") =:= 2, element(1, ", vn, ") =:= al_vec, is_list(element(2, ", vn, "))");
+        let lchk = (if (vlen >= 0) { concat(", length(element(2, ", vn, ")) =:= ", vlen.to_string()) } else { "" });
+        xar_erl_vec_elem_guard(concat(base, lchk), vn, "f64")
+    } else if ((tlab == "i64-vec") || (tlab == "i32-vec") || (tlab == "u8-vec")) {
+        let base = concat("is_tuple(", vn, "), tuple_size(", vn, ") =:= 2, element(1, ", vn, ") =:= al_vec, is_list(element(2, ", vn, "))");
+        let lchk = (if (vlen >= 0) { concat(", length(element(2, ", vn, ")) =:= ", vlen.to_string()) } else { "" });
+        xar_erl_vec_elem_guard(concat(base, lchk), vn, "i64")
+    } else if ((tlab == "vec") || (tlab == "pvec")) {
+        let base = concat("is_tuple(", vn, "), tuple_size(", vn, ") =:= 2, element(1, ", vn, ") =:= al_vec, is_list(element(2, ", vn, "))");
+        let lchk = (if (vlen >= 0) { concat(", length(element(2, ", vn, ")) =:= ", vlen.to_string()) } else { "" });
+        xar_erl_vec_elem_guard(concat(base, lchk), vn, elem)
+    } else if ((tlab == "str") || (tlab == "list")) {
         concat("is_list(", vn, ")")
     } else if (tlab == "sym") {
         concat("is_atom(", vn, ")")
@@ -24520,7 +25162,7 @@ pub fn xar_erl_split_guarded(impls: Val, vn: String, acc_g: Val, acc_u: Val) -> 
         (reverse(acc_g), reverse(acc_u))
     } else {
         let (_tr, ty) = xar_impl_hdr(head(impls));
-        if ((xar_erl_type_guard(xar_ty_head_label(ty), vn)).len() == 0) {
+        if ((xar_erl_type_guard(ty, vn)).len() == 0) {
             xar_erl_split_guarded(tail(impls), vn, acc_g, cons(head(impls), acc_u))
         } else {
             xar_erl_split_guarded(tail(impls), vn, cons(head(impls), acc_g), acc_u)
@@ -24556,7 +25198,7 @@ pub fn xar_erl_dispatch_clauses(nm: String, mlow: String, impls: Val, vars: XarS
     } else {
         let (traw, ty) = xar_impl_hdr(head(impls));
         let last = tail(impls).is_none();
-        let g = (if al_truthy(last) { "" } else { xar_erl_type_guard(xar_ty_head_label(ty), vn) });
+        let g = (if al_truthy(last) { "" } else { xar_erl_type_guard(ty, vn) });
         let call = concat(xar_erl_flat_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), stbl.get("__erl_disp_mod"), kw, stbl), "(", string_join(vars, ", "), ")");
         let head_2 = concat(nm, "(", string_join(vars, ", "), ")", (if (g.len() == 0) { "" } else { concat(" when ", g) }), " ->\n    ", call, (if al_truthy(last) { ".\n\n" } else { ";\n" }));
         xar_erl_dispatch_clauses(nm, mlow, tail(impls), vars, vn, kw, stbl, cons(head_2, acc))
@@ -26126,21 +26768,76 @@ pub fn xar_cpp_method_raw(tlow: String, mraw: String, stbl: Val) -> String {
     }
 }
 
-/// Rename one impl member when its trait does not own the bare method name, so the C++ overload set
-/// never collides with a same-named ordinary function.
-pub fn xar_cpp_impl_member(d: Val, tlow: String, stbl: Val) -> Val {
+/// Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
+/// collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
+pub fn xar_cpp_member_ptys_loop(params: Val, kw: Val, env: Val, stbl: Val, acc: XarStrList) -> String {
+    if (!pairp(params)) {
+        string_join(reverse(acc), ",")
+    } else {
+        let (_ps, has_ty, ty) = xar_split_typed_item(head(params));
+        let ts = if al_truthy(has_ty) {
+            xar_strip_blk_cmts(xar_cpp_render_type(ty, kw, env, stbl))
+        } else {
+            "auto"
+        };
+        xar_cpp_member_ptys_loop(tail(params), kw, env, stbl, cons(ts, acc))
+    }
+}
+
+/// Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N */` stripped).
+pub fn xar_cpp_member_sig_key(d: Val, tlow: String, env: Val, stbl: Val) -> String {
+    let base = xar_cpp_method_raw(tlow, xar_impl_member_name(d), stbl);
+    let kw = xar_env_kw(env);
+    let (params, _hr, _rt) = xar_def_sig_parts(d);
+    concat(string_downcase(base), "(", xar_cpp_member_ptys_loop(params, kw, env, stbl, None), ")")
+}
+
+/// Check whether any member of one impl shares the given C++ overload signature key.
+pub fn xar_cpp_impl_has_sig_p(ds: Val, sig: String, tlow: String, env: Val, stbl: Val) -> bool {
+    if ds.is_none() {
+        None
+    } else if (xar_cpp_member_sig_key(head(ds), tlow, env, stbl) == sig) {
+        true
+    } else {
+        xar_cpp_impl_has_sig_p(tail(ds), sig, tlow, env, stbl)
+    }
+}
+
+/// True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
+/// same C++ parameter signature `sig`.
+pub fn xar_cpp_earlier_has_sig_p(impls: Val, target: Val, sig: String, tlow: String, env: Val, stbl: Val) -> bool {
+    if impls.is_none() {
+        None
+    } else if (head(impls) == target) {
+        None
+    } else if al_truthy(xar_cpp_impl_has_sig_p(xar_impl_members(head(impls)), sig, tlow, env, stbl)) {
+        true
+    } else {
+        xar_cpp_earlier_has_sig_p(tail(impls), target, sig, tlow, env, stbl)
+    }
+}
+
+/// Rename one C++20 impl member when its trait does not own the bare method name, or when an earlier
+/// impl already claims the exact same C++ overload signature (such as zero-arg methods or sized
+/// vectors of different lengths sharing `std::vector<T>`).
+pub fn xar_cpp_impl_member_for(f: Val, d: Val, tlow: String, env: Val, stbl: Val) -> Val {
     let mraw = xar_impl_member_name(d);
-    if al_truthy(xar_trait_owns_method_p(tlow, string_downcase(mraw), stbl)) {
+    let sig = xar_cpp_member_sig_key(d, tlow, env, stbl);
+    let collides = xar_cpp_earlier_has_sig_p(xar_trait_impls(tlow, stbl), f, sig, tlow, env, stbl);
+    if al_truthy(collides) {
+        let (traw, ty) = xar_impl_hdr(f);
+        xar_impl_member_rename(xar_impl_base_raw(traw, ty), d)
+    } else if al_truthy(xar_trait_owns_method_p(tlow, string_downcase(mraw), stbl)) {
         d
     } else {
         cons(head(d), cons(string_to_symbol(xar_cpp_method_raw(tlow, mraw, stbl)), tail(tail(d))))
     }
 }
 
-/// Rename every member of an impl that needs a trait-qualified C++ name.
-pub fn xar_cpp_impl_members_named(f: Val, tlow: String, stbl: Val) -> Val {
+/// Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name.
+pub fn xar_cpp_impl_members_named(f: Val, tlow: String, env: Val, stbl: Val) -> Val {
     xar_map_list(xar_impl_members(f), (|d| {
-        xar_cpp_impl_member(d, tlow, stbl)
+        xar_cpp_impl_member_for(f, d, tlow, env, stbl)
     }))
 }
 
@@ -26178,7 +26875,10 @@ pub fn xar_cpp_trait_impl_protos(impls: Val, tlow: String, env: Val, stbl: Val, 
     if impls.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        xar_cpp_trait_impl_protos(tail(impls), tlow, env, stbl, cons(xar_cpp_impl_protos(xar_cpp_impl_members_named(head(impls), tlow, stbl), env, stbl, None), acc))
+        xar_cpp_trait_impl_protos(tail(impls), tlow, env, stbl, cons(
+            xar_cpp_impl_protos(xar_cpp_impl_members_named(head(impls), tlow, env, stbl), env, stbl, None),
+            acc
+        ))
     }
 }
 
@@ -26220,7 +26920,7 @@ pub fn xar_cpp_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     let kw = xar_env_kw(env);
     let tlow = string_downcase(traw);
     let cname = xar_cpp_trait_name(traw, stbl, kw);
-    concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tlow, stbl), env, stbl, None))
+    concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tlow, env, stbl), env, stbl, None))
 }
 
 /// Render the member definitions of a C++20 impl as overloads of the trait method name.
@@ -30034,6 +30734,62 @@ pub fn xar_cpp_raw_param_names_loop(ps: Val, is_macro: Val, acc: Val) -> Val {
     }
 }
 
+/// Check whether any type expression in a list mentions a template parameter in `tpset`.
+pub fn xar_ty_list_mentions_tpset_p(xs: Val, tpset: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(xar_ty_mentions_tpset_p(head(xs), tpset)) {
+        true
+    } else {
+        xar_ty_list_mentions_tpset_p(tail(xs), tpset)
+    }
+}
+
+/// Check whether a raw type expression mentions any template type parameter in `tpset`, used by
+/// C++20 to wrap generic `std::function<...>` parameters in `std::type_identity_t<...>` so lambdas
+/// do not block template argument deduction.
+pub fn xar_ty_mentions_tpset_p(ty: Val, tpset: Val) -> bool {
+    if tpset.is_none() {
+        None
+    } else if symbolp(ty) {
+        let (_isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
+        tpset.contains_key(nm)
+    } else if (pairp(ty) && symbolp(head(ty))) {
+        let (_isb, hn) = xar_strip_bang(string_downcase(head(ty).to_string()));
+        if al_truthy(xar_str_eq2(hn, "fn", "function")) {
+            let args = tail(ty);
+            al_or(
+                (if pairp(args) { xar_ty_list_mentions_tpset_p(head(args), tpset) } else { None }),
+                || if pairp(args) {
+                    (if pairp(tail(args)) { xar_ty_mentions_tpset_p(head(tail(args)), tpset) } else { None })
+                } else {
+                    None
+                }
+            )
+        } else {
+            xar_ty_list_mentions_tpset_p(tail(ty), tpset)
+        }
+    } else if pairp(ty) {
+        xar_ty_list_mentions_tpset_p(ty, tpset)
+    } else {
+        None
+    }
+}
+
+/// Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
+/// it references an enclosing template parameter so callers can pass lambdas directly.
+pub fn xar_cpp_render_param_type(ty: Val, kw: Val, env: Val, stbl: Val) -> String {
+    let base = xar_cpp_render_type(ty, kw, env, stbl);
+    let tpset = xar_eff_tpset(None, stbl);
+    if (al_truthy(xar_ty_is_fn_p(ty)) &&
+        (!tpset.is_none()) &&
+        al_truthy(xar_ty_mentions_tpset_p(ty, tpset))) {
+        concat("std::type_identity_t<", base, ">")
+    } else {
+        base
+    }
+}
+
 /// Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params, typed
 /// C++20 names when annotated, and the per-element type of a `&rest` tail its `std::vector<T>`
 /// parameter is built from.
@@ -30058,7 +30814,7 @@ pub fn xar_cpp_bind_params_loop(ps: Val, is_macro: Val, env: Val, stbl: Val, acc
     } else if pairp(ps) {
         let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(ps));
         let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
-        let tys = (if al_truthy(has_ty) { xar_cpp_render_type(ty, kw, env, stbl) } else { "auto" });
+        let tys = (if al_truthy(has_ty) { xar_cpp_render_param_type(ty, kw, env, stbl) } else { "auto" });
         let nacc_p = (if al_truthy(has_pred) { cons(pred, acc_p) } else { acc_p });
         let nacc_u = if (al_truthy(has_ty) && al_truthy(xar_ty_is_unique_p(ty))) {
             cons(concat(nm, ": ", ty.to_string()), acc_u)
@@ -32600,7 +33356,10 @@ pub fn xar_cpp_render_includes(prelude: Val, body: Val) -> Val {
             xar_str_contains_p(prelude, "std::decay_t"),
             || al_or(
                 xar_str_contains_p(prelude, "std::enable_if_t"),
-                || xar_str_contains_p(prelude, "std::conditional_t")
+                || al_or(
+                    xar_str_contains_p(prelude, "std::conditional_t"),
+                    || xar_str_contains_p(body, "std::type_identity_t")
+                )
             )
         )
     );
@@ -39077,7 +39836,293 @@ pub fn xar_st_t9c_traits_all_langs(td: Val) -> Val {
     }
 }
 
-/// Dispatch one numbered self-test case (1..43) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Alien fixture for W10-Render gap (a): multi-type-param same-trait calls, non-zero dispatch index,
+/// local let aliasing and shadowing, local method shadowing, concrete args, and 3-param + `!e`.
+pub fn xar_st_w10_a_src() -> Val {
+    concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(trait (Tag a) (tag-it ((k i64) (v a)) -> i64))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n", "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if (equal x y) 0 1)))\n", "(impl (Tag i64) (def tag-it ((k i64) (v i64)) -> i64 (fx+ k v)))\n", "(impl (Tag bool) (def tag-it ((k i64) (v bool)) -> i64 (if (equal v t) k 0)))\n", "(def (both (a Ord) (b Ord)) ((x a) (y b)) -> i64\n", "  (let ((z y))\n", "    (fx+ (cmp x x) (fx+ (cmp y y) (fx+ (cmp z y) (cmp 5 2))))))\n", "(def (both-tag (a Tag) (b Tag)) ((x a) (y b)) -> i64\n", "  (fx+ (tag-it 1 x) (tag-it 2 y)))\n", "(def (shadow-var (a Ord) (b Ord)) ((x a) (y b)) -> i64\n", "  (let ((x y)) (cmp x x)))\n", "(def (shadow-method (a Ord)) ((x a)) -> i64\n", "  (let ((cmp (lambda ((u i64)) -> i64 (fx+ u 1)))) (cmp 5)))\n", "(def (three-eff (a Ord) (b Ord) (c Ord) !e) ((x a) (y b) (z c)) -> i64 !e\n", "  (fx+ (cmp x x) (fx+ (cmp y y) (cmp z z))))\n", "(def main () -> i64\n", "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (three-eff 1 t 2))))))\n")
+}
+
+/// Alien fixture for W10-Render gap (b1): impl for an undeclared trait must never invent `impl Ghost`.
+pub fn xar_st_w10_b1_src() -> Val {
+    concat("(impl (Ghost i64) (def boo ((x i64)) -> i64 (fx+ x 1)))\n", "(def main () -> i64 (boo 5))\n")
+}
+
+/// Alien fixture for W10-Render gap (b2): function-typed trait params (including Self-referencing fn
+/// types and repeated calls through a constrained generic) across Rust, C++20, Go, TS, Py, and Erl.
+pub fn xar_st_w10_b2_src() -> Val {
+    concat("(trait (Fold a)\n", "  (fold1 ((x a) (f (fn (a i64) i64))) -> i64)\n", "  (fold2 ((x a) (g (fn (i64) i64))) -> i64))\n", "(impl (Fold i64)\n", "  (def fold1 ((x i64) (f (fn (i64 i64) i64))) -> i64 (f x 1))\n", "  (def fold2 ((x i64) (g (fn (i64) i64))) -> i64 (g x)))\n", "(def (run-fold (a Fold)) ((x a) (f (fn (a i64) i64)) (g (fn (i64) i64))) -> i64\n", "  (fx+ (fold1 x f) (fx+ (fold1 x f) (fold2 x g))))\n", "(def main () -> i64\n", "  (run-fold 5 (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) (lambda ((n i64)) -> i64 (fx* n 2))))\n")
+}
+
+/// Alien fixture for W10-Render gap (c1): multi-method trait with different impl parameter names,
+/// polymorphic `-> a` return, and zero-arg method across C++20, Go, TS, Py, and Erl.
+pub fn xar_st_w10_c1_src() -> Val {
+    concat("(trait (Pick a)\n", "  (choose ((a1 a) (a2 a)) -> a)\n", "  (tag ((k i64) (v a)) -> i64)\n", "  (zero () -> i64))\n", "(impl (Pick i64)\n", "  (def choose ((x i64) (y i64)) -> i64 (if (fx> x y) x y))\n", "  (def tag ((k i64) (n i64)) -> i64 (fx+ k n))\n", "  (def zero () -> i64 0))\n", "(impl (Pick str)\n", "  (def choose ((s1 str) (s2 str)) -> str s1)\n", "  (def tag ((k i64) (s str)) -> i64 (fx+ k (len s)))\n", "  (def zero () -> i64 1))\n", "(def main () -> i64 (fx+ (choose 3 7) (fx+ (tag 1 \"hi\") (zero))))\n")
+}
+
+/// Alien fixture for W10-Render gap (c2): length-indexed vectors `(vec i64 4)`, `(f64-vec 4)`,
+/// `(f64-vec 8)`, and `i64` (with `(vec i64 4)` declared before `(f64-vec 4)`) plus constrained
+/// generic with `!e` and sized-vector parameters.
+pub fn xar_st_w10_c2_src() -> Val {
+    concat("(trait (Score a)\n", "  (score ((x a)) -> i64)\n", "  (pair-up ((x a) (v (f64-vec 4))) -> (vec a 2)))\n", "(impl (Score (vec i64 4))\n", "  (def score ((x (vec i64 4))) -> i64 (fx+ (at x 0) 100))\n", "  (def pair-up ((x (vec i64 4)) (v (f64-vec 4))) -> (vec (vec i64 4) 2) (vec x x)))\n", "(impl (Score (f64-vec 4))\n", "  (def score ((x (f64-vec 4))) -> i64 (int (f64-vec-ref x 0)))\n", "  (def pair-up ((x (f64-vec 4)) (v (f64-vec 4))) -> (vec (f64-vec 4) 2) (vec x v)))\n", "(impl (Score (f64-vec 8))\n", "  (def score ((x (f64-vec 8))) -> i64 (fx+ (int (f64-vec-ref x 0)) 10))\n", "  (def pair-up ((x (f64-vec 8)) (v (f64-vec 4))) -> (vec (f64-vec 8) 2) (vec x x)))\n", "(impl (Score i64)\n", "  (def score ((x i64)) -> i64 (fx+ x 1000))\n", "  (def pair-up ((x i64) (v (f64-vec 4))) -> (vec i64 2) (vec x x)))\n", "(def (combo (a Score) !e) ((x a) (ws (f64-vec 4)) (xs (vec a 3))) -> i64 !e\n", "  (fx+ (score x) (int (f64-vec-ref ws 0))))\n", "(def main () -> i64\n", "  (let ((v4 (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))\n", "        (v8 (f64-vec-from-list (list 2.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))\n", "        ((vi (vec i64 4)) (vec 3 4 5 6)))\n", "    (fx+ (score v4) (fx+ (score v8) (fx+ (score vi) (score 4))))))\n")
+}
+
+/// Alien fixture for W10-Render gap (c3): inline module containing a trait, impl, and constrained def.
+pub fn xar_st_w10_c3_src() -> Val {
+    concat("(module m\n", "  (export Ord cmp use-cmp)\n", "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n", "  (def (use-cmp (a Ord)) ((x a) (y a)) -> i64 (cmp x y)))\n", "(def main () -> i64 (m/use-cmp 5 3))\n")
+}
+
+/// Validate W10-Render gap (a) and (b1)/(b2) in Rust plus cross-backend checks on (b1)/(b2).
+// !caps: (!io !fs !exec)
+pub fn xar_st_w10_ab_check(td: Val) -> Val {
+    let sa = xar_st_w10_a_src();
+    let sb1 = xar_st_w10_b1_src();
+    let sb2 = xar_st_w10_b2_src();
+    let pa = xar_parse_lisp(sa);
+    let pb1 = xar_parse_lisp(sb1);
+    let pb2 = xar_parse_lisp(sb2);
+    if (head(pa).is_none() || head(pb1).is_none() || head(pb2).is_none()) {
+        vec![None, "parse error in w10 ab fixtures"]
+    } else {
+        let (rsa, _a1, _b1, _c1, _d1) = xar_render_program_src(sa, tail(pa), "rust", None);
+        let (rsb1, _a2, _b2, _c2, _d2) = xar_render_program_src(sb1, tail(pb1), "rust", None);
+        let (gob1, _a3, _b3, _c3, _d3) = xar_render_go_program_src(sb1, tail(pb1), None);
+        let (tsb1, _a4, _b4, _c4, _d4) = xar_render_program_src(sb1, tail(pb1), "ts", None);
+        let (pyb1, _a5, _b5, _c5, _d5) = xar_render_program_src(sb1, tail(pb1), "py", None);
+        let (rsb2, _a6, _b6, _c6, _d6) = xar_render_program_src(sb2, tail(pb2), "rust", None);
+        let (cppb2, _a7, _b7, _c7, _d7) = xar_render_program_src(sb2, tail(pb2), "cpp", None);
+        let fa = xar_path_join(td, "w10_a.rs");
+        let fb1 = xar_path_join(td, "w10_b1.rs");
+        let fb2 = xar_path_join(td, "w10_b2.rs");
+        let fgb1 = xar_path_join(td, "w10_b1.go");
+        let ftb1 = xar_path_join(td, "w10_b1.ts");
+        write_file(fa, rsa);
+        write_file(fb1, rsb1);
+        write_file(fb2, rsb2);
+        write_file(fgb1, gob1);
+        write_file(ftb1, tsb1);
+        let (oka, ea) = xar_validate_rust(fa, td);
+        let (okb1, eb1) = xar_validate_rust(fb1, td);
+        let (okb2, eb2) = xar_validate_rust(fb2, td);
+        let (okcb2, ecb2) = xar_st_cpp_check_one(td, "w10_b2_cpp", cppb2);
+        let (okgb1, egb1) = xar_validate_go(fgb1);
+        let (oktb1, etb1) = xar_validate_ts(ftb1);
+        xar_safe_unlink(fa);
+        xar_safe_unlink(fb1);
+        xar_safe_unlink(fb2);
+        xar_safe_unlink(fgb1);
+        xar_safe_unlink(ftb1);
+        let a_txt = xar_has_all(rsa, "A::cmp(x.clone(), x.clone())", "B::cmp(y.clone(), y.clone())", "B::cmp(z.clone(), y.clone())", "cmp(5, 2)", "A::tag_it(1, x.clone())", "B::tag_it(2, y.clone())", "B::cmp(x_2.clone(), x_2.clone())", "cmp(5)", "C::cmp(z.clone(), z.clone())");
+        let b1_txt = if (!(al_truthy(xar_str_contains_p(rsb1, "impl Ghost")))) {
+            if (!(al_truthy(xar_str_contains_p(rsb1, "as Ghost")))) {
+                if al_truthy(xar_str_contains_p(rsb1, "pub fn ghost_i64_boo")) {
+                    (
+                        (!(al_truthy(xar_str_contains_p(gob1, "var _ Ghost")))) &&
+                        (
+                            (!(al_truthy(xar_str_contains_p(tsb1, ": Ghost<")))) &&
+                            (!(al_truthy(xar_str_contains_p(pyb1, "from typing import Protocol"))))
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let b2_txt = if al_truthy(xar_has_all(rsb2, "fn fold1(x: Self, f: impl Fn(Self, i64) -> i64) -> i64 where Self: Sized;", "fn fold2(x: Self, g: impl Fn(i64) -> i64) -> i64;", "A::fold1(x.clone(), &f)", "A::fold2(x.clone(), &g)")) {
+            if (!(al_truthy(xar_str_contains_p(rsb2, "f.clone()")))) {
+                xar_str_contains_p(cppb2, "std::type_identity_t<std::function<int64_t(A, int64_t)>>")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ok = if al_truthy(oka) {
+            if al_truthy(okb1) {
+                if al_truthy(okb2) {
+                    if al_truthy(okcb2) {
+                        if al_truthy(okgb1) {
+                            if al_truthy(oktb1) {
+                                (if al_truthy(a_txt) { (if al_truthy(b1_txt) { b2_txt } else { None }) } else { None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        vec![
+            ok,
+            concat("a-rs=", xar_okstr(oka, ea), " b1-rs=", xar_okstr(okb1, eb1), " b2-rs=", xar_okstr(okb2, eb2), " b2-cpp=", xar_okstr(okcb2, ecb2), " b1-go=", xar_okstr(okgb1, egb1), " b1-ts=", xar_okstr(oktb1, etb1), " a-txt=", (if al_truthy(a_txt) { "t" } else { "nil" }), " b1-txt=", (if al_truthy(b1_txt) { "t" } else { "nil" }), " b2-txt=", (if al_truthy(b2_txt) { "t" } else { "nil" }))
+        ]
+    }
+}
+
+/// Validate W10-Render gap (c) across C++20, Go, TS, Py, JS, and Erlang including live 1120 runs.
+// !caps: (!io !fs !exec)
+pub fn xar_st_w10_c_check(td: Val) -> Val {
+    let sc1 = xar_st_w10_c1_src();
+    let sc2 = xar_st_w10_c2_src();
+    let sc3 = xar_st_w10_c3_src();
+    let pc1 = xar_parse_lisp(sc1);
+    let pc2 = xar_parse_lisp(sc2);
+    let pc3 = xar_parse_lisp(sc3);
+    if (head(pc1).is_none() || head(pc2).is_none() || head(pc3).is_none()) {
+        vec![None, "parse error in w10 c fixtures"]
+    } else {
+        let (c1_cpp, _a1, _b1, _c1, _d1) = xar_render_program_src(sc1, tail(pc1), "cpp", None);
+        let (c1_go, _a2, _b2, _c2, _d2) = xar_render_go_program_src(sc1, tail(pc1), None);
+        let (c2_cpp, _a3, _b3, _c3, _d3) = xar_render_program_src(sc2, tail(pc2), "cpp", None);
+        let (c2_go, _a4, _b4, _c4, _d4) = xar_render_go_program_src(sc2, tail(pc2), None);
+        let (c2_ts, _a5, _b5, _c5, _d5) = xar_render_program_src(sc2, tail(pc2), "ts", None);
+        let (c2_py, _a6, _b6, _c6, _d6) = xar_render_program_src(sc2, tail(pc2), "py", None);
+        let (c2_js, _a7, _b7, _c7, _d7) = xar_render_program_src(sc2, tail(pc2), "js", None);
+        let (c2_erl, _a8, _b8, _c8, _d8) = xar_render_program_src(sc2, tail(pc2), "erl", None);
+        let (c3_erl, _a9, _b9, _c9, _d9) = xar_render_program_src(sc3, tail(pc3), "erl", None);
+        let (c3_go, _a10, _b10, _c10, _d10) = xar_render_go_program_src(sc3, tail(pc3), None);
+        let fg1 = xar_path_join(td, "w10_c1.go");
+        let fg2 = xar_path_join(td, "w10_c2.go");
+        let fg3 = xar_path_join(td, "w10_c3.go");
+        let ft2 = xar_path_join(td, "w10_c2.ts");
+        let fe2 = xar_path_join(td, "alien_mod.erl");
+        write_file(fg1, c1_go);
+        write_file(fg2, c2_go);
+        write_file(fg3, c3_go);
+        write_file(ft2, c2_ts);
+        write_file(fe2, c2_erl);
+        let (okc1, ec1) = xar_st_cpp_check_one(td, "w10_c1_cpp", c1_cpp);
+        let (okc2, ec2) = xar_st_cpp_check_one(td, "w10_c2_cpp", c2_cpp);
+        let (okg1, eg1) = xar_validate_go(fg1);
+        let (okg2, eg2) = xar_validate_go(fg2);
+        let (okg3, eg3) = xar_validate_go(fg3);
+        let (okt2, et2) = xar_validate_ts(ft2);
+        let (oke2, ee2) = xar_validate_erl(fe2, td);
+        xar_safe_unlink(fe2);
+        xar_safe_unlink(xar_path_join(td, "alien_mod.beam"));
+        write_file(fe2, c3_erl);
+        let (oke3, ee3) = xar_validate_erl(fe2, td);
+        xar_safe_unlink(fg1);
+        xar_safe_unlink(fg2);
+        xar_safe_unlink(fg3);
+        xar_safe_unlink(ft2);
+        xar_safe_unlink(fe2);
+        xar_safe_unlink(xar_path_join(td, "alien_mod.beam"));
+        let nodeb = xar_which_cached("node", td);
+        let jr = if (nodeb == "") {
+            {
+                xar_skip("node", "w10-c2 node", concat(td, "/x"));
+                vec![0, "1120", ""]
+            }
+        } else {
+            sys_exec(vec![nodeb, "-"], concat(c2_js, "\nconsole.log(String(main()));\n"))
+        };
+        let py_run = xar_st_run_py(td, "w10-c2 python", c2_py, "print(main())\n", "1120");
+        let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "1120"));
+        let c1_txt = if al_truthy(xar_has_all(c1_go, "func choose(x any, y any) any {", "return pickStrChoose(x.(string), y.(string))", "return pickStrTag(k.(int64), n.(string))")) {
+            if (!(al_truthy(xar_str_contains_p(c1_go, "s1.(string)")))) {
+                xar_str_contains_p(c1_cpp, "pick_str_zero()")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let c2_txt = if al_truthy(xar_has_all(c2_ts, "x instanceof Float64Array && x.length === 4", "x instanceof Float64Array && x.length === 8", "Array.isArray(x) && x.length === 4")) {
+            if al_truthy(xar_has_all(c2_go, "len(x.([]float64 /* len=4 */)) == 4", "len(x.([]float64 /* len=8 */)) == 8", "func pairUp(x any, v any) any {")) {
+                if al_truthy(xar_has_all(c2_erl, "element(1, X) =:= al_vec", "length(element(2, X)) =:= 4", "length(element(2, X)) =:= 8", "is_float(hd(element(2, X)))")) {
+                    xar_str_contains_p(c2_cpp, "score_f64_vec_8_score")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let c3_txt = if al_truthy(xar_str_contains_p(c3_erl, "m__cmp(X, Y).")) {
+            xar_str_contains_p(c3_go, "return m__ordI64Cmp(x, y)")
+        } else {
+            None
+        };
+        let ok = if al_truthy(okc1) {
+            if al_truthy(okc2) {
+                if al_truthy(okg1) {
+                    if al_truthy(okg2) {
+                        if al_truthy(okg3) {
+                            if al_truthy(okt2) {
+                                if al_truthy(oke2) {
+                                    if al_truthy(oke3) {
+                                        if al_truthy(py_run) {
+                                            if al_truthy(js_run) {
+                                                (if al_truthy(c1_txt) { (if al_truthy(c2_txt) { c3_txt } else { None }) } else { None })
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        vec![
+            ok,
+            concat("c1-cpp=", xar_okstr(okc1, ec1), " c2-cpp=", xar_okstr(okc2, ec2), " g=", xar_okstr(okg1, eg1), "/", xar_okstr(okg2, eg2), "/", xar_okstr(okg3, eg3), " ts=", xar_okstr(okt2, et2), " erl=", xar_okstr(oke2, ee2), "/", xar_okstr(oke3, ee3), " py-run=", (if al_truthy(py_run) { "t" } else { "nil" }), " js-run=", (if al_truthy(js_run) { "t" } else { "nil" }), " txt=", (if al_truthy(c1_txt) { "t" } else { "nil" }), "/", (if al_truthy(c2_txt) { "t" } else { "nil" }), "/", (if al_truthy(c3_txt) { "t" } else { "nil" }))
+        ]
+    }
+}
+
+/// Self-test case 44: W10-Render gaps (a) Rust multi-type-param same-trait qualification, (b) no
+/// invented Rust impls for undeclared traits and `(fn ...)` trait params, and (c) multi-method,
+/// effect + trait, sized-vector dispatch, and module-scoped trait fixes across all backends.
+// !caps: (!io !fs !exec)
+pub fn xar_st_w10_render_gaps(td: Val) -> Val {
+    let ab = xar_st_w10_ab_check(td);
+    let cc = xar_st_w10_c_check(td);
+    let ok = (if al_truthy(al_at(ab, 0)) { al_at(cc, 0) } else { None });
+    xar_st_report("w10-render-gaps", ok, if al_truthy(ok) {
+        "Rust multi-tp same-trait + undeclared-trait + fn-param + C++20/Go/TS/Py/Erl multi-method/eff/sized-vec/module ok (py/js run=1120)"
+    } else {
+        concat(al_at(ab, 1), " ", al_at(cc, 1))
+    })
+}
+
+/// Dispatch one numbered self-test case (1..44) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -39210,6 +40255,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         43 => {
             xar_st_t9c_traits_all_langs(td)
         }
+        44 => {
+            xar_st_w10_render_gaps(td)
+        }
         _ => {
             None
         }
@@ -39340,7 +40388,7 @@ pub fn xar_st_collect(i: Val, n: Val, td: Val, rmap: Val, all_ok: Val, nskip: Va
     }
 }
 
-/// Orchestrate all 43 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+/// Orchestrate all 44 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 /// time, clean up the temp dir, and return exit code 0 or 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xar_run_self_test() -> Val {
@@ -39360,6 +40408,7 @@ pub fn xar_run_self_test() -> Val {
             40,
             42,
             43,
+            44,
             38,
             39,
             37,
@@ -39402,7 +40451,7 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 43, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 44, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(all_ok) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
@@ -39612,8 +40661,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 43)) {
-                xar_err(concat("invalid --st-case index (expected 1..43): ", sidx))
+            if ((idx < 1) || (idx > 44)) {
+                xar_err(concat("invalid --st-case index (expected 1..44): ", sidx))
             } else if al_truthy(xar_st_run_one(idx, nth(2, args))) {
                 0
             } else {

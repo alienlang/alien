@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Wave-T9C: a direct trait-method call on a type with no impl is rejected at compile time.
 (struct NoOrd (v i64))
 (trait (Ord a) (cmp ((x a) (y a)) -> i64))

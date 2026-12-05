@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 981 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1006 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -21609,13 +21609,13 @@ func xanT9cHdrName(hdr any) any {
 	}
 }
 
-// Scan a def header's parameter list for a (tyvar Trait) pair that marks the whole header as constrained.
+// Scan a def header's parameter list for a `(tyvar Trait ...)` constraint list that marks the header as constrained.
 func xanT9cAnyConstraintP(ps any) any {
 	if (ps == nil) {
 		return nil
 	} else if (pairp(alHead(ps)) &&
 		alTruthy(xanProperListP(alHead(ps))) &&
-		(xanProperListLen(alHead(ps)) == 2)) {
+		(xanProperListLen(alHead(ps)) >= 2)) {
 		return true
 	} else {
 		return xanT9cAnyConstraintP(alTail(ps))
@@ -22172,7 +22172,26 @@ func xanT9cRestParamP(ps any) any {
 	}
 }
 
-// Validate the parameters of a constrained generic header: every value parameter carries a trait constraint.
+// Validate one type parameter's list of trait bounds `(Trait1 Trait2 ...)`, rejecting undeclared or duplicate bounds.
+func xanT9cParseTraitBounds(ts any, traits any, seen any, ctx any, acc any) any {
+	if (ts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		tr := alHead(ts)
+		if (!(symbolp(tr) && (!(tr == nil)) && (!(alEq(tr, true))))) {
+			return xanErrCat("Malformed trait constraint in ", ctx)
+		} else if (!(alHas(traits, xanT9cLc(tr)))) {
+			return xanErrCat("Undeclared trait constraint in ", alCat(ctx, alCat(": ", alStr(tr))))
+		} else if alHas(seen, xanT9cLc(tr)) {
+			return xanErrCat("Duplicate trait constraint in ", alCat(ctx, alCat(": ", alStr(tr))))
+		} else {
+			tlc := xanT9cLc(tr)
+			return xanT9cParseTraitBounds(alTail(ts), traits, alPut(seen, tlc, true), ctx, alCons(tlc, acc))
+		}
+	}
+}
+
+// Validate the parameters of a constrained generic header: every value parameter carries one or more trait bounds.
 func xanT9cParseGhdr(ps any, traits any, gname any, seen any, tvs any, trs any, eps any) any {
 	if (ps == nil) {
 		return alCons(true, []any{reverse(tvs), reverse(trs), reverse(eps)})
@@ -22197,11 +22216,7 @@ func xanT9cParseGhdr(ps any, traits any, gname any, seen any, tvs any, trs any, 
 			}
 		} else if symbolp(p) {
 			return xanErrCat("Every value type parameter must carry a trait constraint in ", ctx)
-		} else if (!(pairp(p) &&
-			alTruthy(xanProperListP(p)) &&
-			(xanProperListLen(p) == 2) &&
-			symbolp(alHead(p)) &&
-			symbolp(nth(1, p)))) {
+		} else if (!(pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) >= 2) && symbolp(alHead(p)))) {
 			return xanErrCat("Malformed type parameter constraint in ", ctx)
 		} else if ((alHead(p) == nil) ||
 			alEq(alHead(p), true) ||
@@ -22211,17 +22226,18 @@ func xanT9cParseGhdr(ps any, traits any, gname any, seen any, tvs any, trs any, 
 			return xanErrCat("Invalid constrained type parameter in ", ctx)
 		} else if alHas(seen, xanT9cLc(alHead(p))) {
 			return xanErrCat("Duplicate type parameter in ", ctx)
-		} else if (!(alHas(traits, xanT9cLc(nth(1, p))))) {
-			return xanErrCat("Undeclared trait constraint in ", alCat(ctx, alCat(": ", alStr(nth(1, p)))))
 		} else {
-			return xanT9cParseGhdr(
-				alTail(ps),
-				traits,
-				gname,
-				alPut(seen, xanT9cLc(alHead(p)), true),
-				alCons(alHead(p), tvs),
-				alCons(xanT9cLc(nth(1, p)), trs),
-				eps,
+			return xanLetOk(
+				(bnds(xanT9cParseTraitBounds(alTail(p), traits, map[any]any{}, ctx, nil)))(),
+				xanT9cParseGhdr(
+					alTail(ps),
+					traits,
+					gname,
+					alPut(seen, xanT9cLc(alHead(p)), true),
+					alCons(alHead(p), tvs),
+					alCons(bnds, trs),
+					eps,
+				),
 			)
 		}
 	}
@@ -22248,14 +22264,61 @@ func xanT9cParseGeneric(f any, traits any) any {
 	}
 }
 
-// Declared return type of a def form when it is one of the modelled scalars, else nil.
+// Unwrap an inline refined scalar return type `(T pred)` to `T` only when `T` is a modelled scalar or a
+// type variable in `tvs`, so parameterized types such as `(vec (or i64 str))` are never misread as refinements.
+func xanT9cRetRefP(rt any, tvs any) any {
+	return alAnd(
+		pairp(rt),
+		func() any {
+			return alAnd(
+				xanProperListP(rt),
+				func() any {
+					return alAnd(
+						(xanProperListLen(rt) == 2),
+						func() any {
+							return alAnd(
+								symbolp(alHead(rt)),
+								func() any {
+									return alAnd(
+										pairp(alHead(alTail(rt))),
+										func() any {
+											return alOr(
+												xanT9cModeledTypeP(alHead(rt)),
+												func() any {
+													return alAnd((!(tvs == nil)), func() any { return xanT9cMemberLcP(alHead(rt), tvs) })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
+func xanT9cRetBase(rt any, tvs any) any {
+	if alTruthy(xanT9cRetRefP(rt, tvs)) {
+		return alHead(rt)
+	} else {
+		return rt
+	}
+}
+
+// Declared return type of a def form when its base is one of the modelled scalars, else nil.
 func xanT9cDefRet(f any) any {
 	tail := alTail(alTail(alTail(f)))
-	if (pairp(tail) &&
-		alTruthy(xanArrowSymP(alHead(tail))) &&
-		pairp(alTail(tail)) &&
-		alTruthy(xanT9cModeledTypeP(alHead(alTail(tail))))) {
-		return alHead(alTail(tail))
+	if (pairp(tail) && alTruthy(xanArrowSymP(alHead(tail))) && pairp(alTail(tail))) {
+		base := xanT9cRetBase(alHead(alTail(tail)), nil)
+		if alTruthy(xanT9cModeledTypeP(base)) {
+			return base
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}
@@ -22516,25 +22579,61 @@ func xanT9cTupleJoin(tys any, rest any, acc any) any {
 	}
 }
 
-// Cartesian product of the impl types of each constraint: the exact set of instances that must be verified.
+// Filter a candidate concrete type list to those that also appear in `other`, preserving order.
+func xanT9cFilterTypes(tys any, other any, acc any) any {
+	if (tys == nil) {
+		return reverse(acc)
+	} else if alTruthy(xanT9cMemberLcP(alHead(tys), other)) {
+		return xanT9cFilterTypes(alTail(tys), other, alCons(alHead(tys), acc))
+	} else {
+		return xanT9cFilterTypes(alTail(tys), other, acc)
+	}
+}
+
+// Concrete types implementing every trait in `tr-list`, in declaration order of the first trait.
+func xanT9cIntersectTypesLoop(trs any, impltypes any, cur any) any {
+	if ((trs == nil) || (cur == nil)) {
+		return cur
+	} else {
+		return xanT9cIntersectTypesLoop(
+			alTail(trs),
+			impltypes,
+			xanT9cFilterTypes(cur, alMapGetOr(impltypes, alHead(trs), nil), nil),
+		)
+	}
+}
+
+// Concrete types satisfying all trait bounds of one constrained type parameter.
+func xanT9cIntersectTypes(trList any, impltypes any) any {
+	if (trList == nil) {
+		return nil
+	} else {
+		return xanT9cIntersectTypesLoop(alTail(trList), impltypes, alMapGetOr(impltypes, alHead(trList), nil))
+	}
+}
+
+// Cartesian product of the impl types satisfying each constraint: the exact set of instances that must be verified.
 func xanT9cTuples(trs any, impltypes any) any {
 	if (trs == nil) {
 		return []any{nil}
 	} else {
 		return xanT9cTupleJoin(
-			alMapGetOr(impltypes, alHead(trs), nil),
+			xanT9cIntersectTypes(alHead(trs), impltypes),
 			xanT9cTuples(alTail(trs), impltypes),
 			nil,
 		)
 	}
 }
 
-// Every constraint of a generic needs at least one impl, else its instances could never be verified.
+// Every constraint set of a generic needs at least one concrete type implementing all its traits.
 func xanT9cCheckConstraints(trs any, impltypes any, gname any) any {
 	if (trs == nil) {
 		return alCons(true, nil)
-	} else if (alMapGetOr(impltypes, alHead(trs), nil) == nil) {
-		return xanErrCat("Missing impl for trait constraint ", alCat(alHead(trs), alCat(" of ", alStr(gname))))
+	} else if (xanT9cIntersectTypes(alHead(trs), impltypes) == nil) {
+		return xanErrCat(
+			"Missing impl for trait constraint ",
+			alCat(alHead(alHead(trs)), alCat(" of ", alStr(gname))),
+		)
 	} else {
 		return xanT9cCheckConstraints(alTail(trs), impltypes, gname)
 	}
@@ -22569,7 +22668,7 @@ func xanT9cSubstTyList(tys any, tymap any, acc any) any {
 	}
 }
 
-// Substitute type variables in a typed parameter list, leaving parameter names untouched.
+// Substitute type variables in a typed or inline-refined parameter list, leaving parameter names untouched.
 func xanT9cSubstParams(ps any, tymap any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -22578,7 +22677,15 @@ func xanT9cSubstParams(ps any, tymap any, acc any) any {
 		return xanT9cSubstParams(
 			alTail(ps),
 			tymap,
-			alCons(func() any { if (pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) == 2) && symbolp(alHead(p))) { return []any{alHead(p), xanT9cSubstTy(nth(1, p), tymap)} }; return p }(), acc),
+			alCons(func() any {
+				if (pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) == 2) && symbolp(alHead(p))) {
+					return []any{alHead(p), xanT9cSubstTy(nth(1, p), tymap)}
+				} else if (pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) == 3) && symbolp(alHead(p))) {
+					return []any{alHead(p), xanT9cSubstTy(nth(1, p), tymap), xanT9cSubstBody(nth(2, p), tymap)}
+				} else {
+					return p
+				}
+			}(), acc),
 		)
 	}
 }
@@ -22626,14 +22733,20 @@ func xanT9cSubstBody(e any, tymap any) any {
 		return xanT9cSubstBodyList(e, tymap, nil)
 	} else if alEq(alHead(e), alSym("quote")) {
 		return e
-	} else if ((alEq(alHead(e), alSym("let")) || alEq(alHead(e), alSym("let*"))) &&
+	} else if ((alEq(alHead(e), alSym("let")) ||
+			alEq(alHead(e), alSym("let*")) ||
+			alEq(alHead(e), alSym("par-let"))) &&
 		(xanProperListLen(e) >= 3) &&
 		alTruthy(xanProperListP(alHead(alTail(e))))) {
 		return alCons(alHead(e), alCons(xanT9cSubstBinds(alHead(alTail(e)), tymap, nil), xanT9cSubstBodyList(alTail(alTail(e)), tymap, nil)))
+	} else if ((alEq(alHead(e), alSym("bind")) || alEq(alHead(e), alSym("mv-let"))) &&
+		(xanProperListLen(e) >= 4) &&
+		alTruthy(xanProperListP(alHead(alTail(e))))) {
+		return alCons(alHead(e), alCons(xanT9cSubstParams(alHead(alTail(e)), tymap, nil), alCons(xanT9cSubstBody(nth(2, e), tymap), xanT9cSubstBodyList(alTail(alTail(alTail(e))), tymap, nil))))
 	} else if (alEq(alHead(e), alSym("lambda")) &&
 		(xanProperListLen(e) >= 3) &&
 		alTruthy(xanProperListP(alHead(alTail(e))))) {
-		return alCons(alHead(e), alCons(xanT9cSubstParams(alHead(alTail(e)), tymap, nil), xanT9cSubstTail(alTail(alTail(e)), tymap)))
+		return alCons(alHead(e), alCons(xanT9cSubstParams(alHead(alTail(e)), tymap, nil), xanT9cSubstTail(alTail(alTail(e)), tymap, nil)))
 	} else {
 		return xanT9cSubstBodyList(e, tymap, nil)
 	}
@@ -22648,20 +22761,21 @@ func xanT9cSubstBodyList(es any, tymap any, acc any) any {
 	}
 }
 
-// Substitute type variables across a def tail, covering the return type and every body type position.
-func xanT9cSubstTail(tail any, tymap any) any {
+// Substitute type variables across a def tail, covering plain and refined return types and body type positions.
+func xanT9cSubstTail(tail any, tymap any, tvs any) any {
 	if (pairp(tail) && alTruthy(xanArrowSymP(alHead(tail))) && pairp(alTail(tail))) {
-		return alCons(alHead(tail), alCons(xanT9cSubstTy(alHead(alTail(tail)), tymap), xanT9cSubstBodyList(alTail(alTail(tail)), tymap, nil)))
+		rt := alHead(alTail(tail))
+		return alCons(alHead(tail), alCons(func() any { if alTruthy(xanT9cRetRefP(rt, tvs)) { return []any{xanT9cSubstTy(alHead(rt), tymap), xanT9cSubstBody(alHead(alTail(rt)), tymap)} }; return xanT9cSubstTy(rt, tymap) }(), xanT9cSubstBodyList(alTail(alTail(tail)), tymap, nil)))
 	} else {
 		return xanT9cSubstBodyList(tail, tymap, nil)
 	}
 }
 
-// Declared return type of a constrained generic, before substitution.
+// Declared return base type of a constrained generic, before substitution.
 func xanT9cGret(g any) any {
 	tail := alAt(g, 6)
 	if (pairp(tail) && alTruthy(xanArrowSymP(alHead(tail))) && pairp(alTail(tail))) {
-		return alHead(alTail(tail))
+		return xanT9cRetBase(alHead(alTail(tail)), alAt(g, 2))
 	} else {
 		return nil
 	}
@@ -22817,20 +22931,31 @@ func xanT9cTypeofCall(e any, env any, gt any) any {
 	}
 }
 
+// Extract the declared type from a typed `(name ty)` or inline-refined `(name ty pred)` parameter, or nil.
+func xanT9cParamType(p any) any {
+	if (pairp(p) &&
+		alTruthy(xanProperListP(p)) &&
+		symbolp(alHead(p)) &&
+		alTruthy(func() any {
+			n := xanProperListLen(p)
+			return ((n == 2) || (n == 3))
+		}())) {
+		return nth(1, p)
+	} else {
+		return nil
+	}
+}
+
 // Match declared parameter types against inferred argument types, binding each type variable consistently.
 func xanT9cSolveLoop(ps any, args any, env any, gt any, tvs any, bm any, gname any) any {
 	if ((ps == nil) || (args == nil)) {
 		return alCons(true, bm)
 	} else {
-		p := alHead(ps)
-		if (!(pairp(p) &&
-			alTruthy(xanProperListP(p)) &&
-			(xanProperListLen(p) == 2) &&
-			symbolp(nth(1, p)) &&
-			alTruthy(xanT9cMemberLcP(nth(1, p), tvs)))) {
+		pty := xanT9cParamType(alHead(ps))
+		if (!(symbolp(pty) && (!(pty == nil)) && alTruthy(xanT9cMemberLcP(pty, tvs)))) {
 			return xanT9cSolveLoop(alTail(ps), alTail(args), env, gt, tvs, bm, gname)
 		} else {
-			tvlc := xanT9cLc(nth(1, p))
+			tvlc := xanT9cLc(pty)
 			aty := xanT9cTypeof(alHead(args), env, gt)
 			if (aty == nil) {
 				return xanErrCat("Cannot infer the concrete type of an argument to constrained generic ", gname)
@@ -22843,13 +22968,24 @@ func xanT9cSolveLoop(ps any, args any, env any, gt any, tvs any, bm any, gname a
 	}
 }
 
-// Order a solved binding into header order, checking every solution implements the constraint it was bound for.
+// True when `tylc` implements every trait in `tr-list`.
+func xanT9cHasAllImpls(trList any, tylc any, implset any) any {
+	if (trList == nil) {
+		return true
+	} else if (!(alHas(implset, xanT9cImplKey(alHead(trList), tylc)))) {
+		return nil
+	} else {
+		return xanT9cHasAllImpls(alTail(trList), tylc, implset)
+	}
+}
+
+// Order a solved binding into header order, checking every solution implements every trait bound on it.
 func xanT9cOrderSol(tvs any, trs any, bm any, gt any, gname any, acc any) any {
 	if (tvs == nil) {
 		return alCons(true, reverse(acc))
 	} else if (!(alHas(bm, xanT9cLc(alHead(tvs))))) {
 		return xanErrCat("Unresolved type parameter in call to constrained generic ", gname)
-	} else if (!(alHas(xanT9cGtImplset(gt), xanT9cImplKey(alHead(trs), xanT9cLc(alGet(bm, xanT9cLc(alHead(tvs)))))))) {
+	} else if (!(alTruthy(xanT9cHasAllImpls(alHead(trs), xanT9cLc(alGet(bm, xanT9cLc(alHead(tvs)))), xanT9cGtImplset(gt))))) {
 		return xanErrCat("Missing impl for the type argument of constrained generic ", gname)
 	} else {
 		return xanT9cOrderSol(
@@ -22875,21 +23011,18 @@ func xanT9cSolve(g any, args any, env any, gt any) any {
 	}
 }
 
-// Type environment of a typed parameter list, holding only the modelled scalar types resolution can use.
+// Type environment of a typed or refined parameter list, holding only the modelled scalar types resolution can use.
 func xanT9cParamEnv(ps any, env any) any {
 	if (ps == nil) {
 		return env
 	} else {
 		p := alHead(ps)
+		pty := xanT9cParamType(p)
 		return xanT9cParamEnv(
 			alTail(ps),
 			func() any {
-				if (pairp(p) &&
-					alTruthy(xanProperListP(p)) &&
-					(xanProperListLen(p) == 2) &&
-					symbolp(alHead(p)) &&
-					alTruthy(xanT9cModeledTypeP(nth(1, p)))) {
-					return alPut(env, xanT9cLc(alHead(p)), nth(1, p))
+				if ((!(pty == nil)) && alTruthy(xanT9cModeledTypeP(pty))) {
+					return alPut(env, xanT9cLc(alHead(p)), pty)
 				} else if (pairp(p) && symbolp(alHead(p))) {
 					return alDel(env, xanT9cLc(alHead(p)))
 				} else if symbolp(p) {
@@ -22902,33 +23035,23 @@ func xanT9cParamEnv(ps any, env any) any {
 	}
 }
 
-// Map each parameter declared at a type variable to that variable, so a trait call inside a generic body is
-// checked against the constraint the header actually declares.
+// Map each parameter declared at a type variable to a singleton list of that variable, so trait and generic calls
+// inside a generic body are checked against the constraints the header actually declares.
 func xanT9cParamTvenv(ps any, tvs any, env any) any {
 	if (ps == nil) {
 		return env
 	} else {
 		p := alHead(ps)
+		pty := xanT9cParamType(p)
 		return xanT9cParamTvenv(
 			alTail(ps),
 			tvs,
-			func() any {
-				if (pairp(p) &&
-					alTruthy(xanProperListP(p)) &&
-					(xanProperListLen(p) == 2) &&
-					symbolp(alHead(p)) &&
-					symbolp(nth(1, p)) &&
-					alTruthy(xanT9cMemberLcP(nth(1, p), tvs))) {
-					return alPut(env, xanT9cLc(alHead(p)), xanT9cLc(nth(1, p)))
-				} else {
-					return env
-				}
-			}(),
+			func() any { if (symbolp(pty) && (!(pty == nil)) && alTruthy(xanT9cMemberLcP(pty, tvs))) { return alPut(env, xanT9cLc(alHead(p)), []any{xanT9cLc(pty)}) }; return env }(),
 		)
 	}
 }
 
-// Constraint map of a generic header, pairing each type variable with the trait it must satisfy.
+// Constraint map of a generic header, pairing each type variable with the list of traits it must satisfy.
 func xanT9cCmap(tvs any, trs any, acc any) any {
 	if ((tvs == nil) || (trs == nil)) {
 		return acc
@@ -23052,8 +23175,280 @@ func xanT9cRwItems(es any, env any, tvenv any, cmap any, gt any, ctx any, acc an
 	}
 }
 
-// Rewrite let/let* bindings, extending the type environment with each binder's declared or inferred type.
-// A parallel `let` reads both environments from the entry scope, so one binder never sees another's tag.
+// String membership check used for trait-bound lists and type-variable tag sets.
+func xanT9cStrMemP(s any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(s, alHead(xs)) {
+		return true
+	} else {
+		return xanT9cStrMemP(s, alTail(xs))
+	}
+}
+
+// Deduplicated union of two lowercase type-variable tag lists.
+func xanT9cTvsUnion(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if alTruthy(xanT9cStrMemP(alHead(a), b)) {
+		return xanT9cTvsUnion(alTail(a), b)
+	} else {
+		return xanT9cTvsUnion(alTail(a), alCons(alHead(a), b))
+	}
+}
+
+// Final expression of a non-empty body sequence, or nil when empty.
+func xanT9cLastExpr(es any) any {
+	if (es == nil) {
+		return nil
+	} else if (alTail(es) == nil) {
+		return alHead(es)
+	} else {
+		return xanT9cLastExpr(alTail(es))
+	}
+}
+
+// Propagate type-variable tags across `let`/`let*`/`par-let` bindings for expression-level constraint tracking.
+func xanT9cTvsBinds(bs any, seq any, itv any, ctv any, gt any) any {
+	if (bs == nil) {
+		return ctv
+	} else {
+		b := alHead(bs)
+		ut := func() any { if alTruthy(seq) { return ctv }; return itv }()
+		if (!(pairp(b) && alTruthy(xanProperListP(b)) && (xanProperListLen(b) == 2))) {
+			return xanT9cTvsBinds(alTail(bs), seq, itv, ctv, gt)
+		} else {
+			nm := func() any { if (pairp(alHead(b)) && alTruthy(xanProperListP(alHead(b))) && symbolp(alHead(alHead(b)))) { return alHead(alHead(b)) }; return alHead(b) }()
+			tags := xanT9cTvsOf(nth(1, b), ut, gt)
+			ntv := func() any {
+				if (!symbolp(nm)) {
+					return ctv
+				} else if (tags == nil) {
+					return alDel(ctv, xanT9cLc(nm))
+				} else {
+					return alPut(ctv, xanT9cLc(nm), tags)
+				}
+			}()
+			return xanT9cTvsBinds(alTail(bs), seq, itv, ntv, gt)
+		}
+	}
+}
+
+// Propagate positional `(values ...)` type-variable tags into `bind`/`mv-let` binders.
+func xanT9cTvsBindVals(ps any, vs any, itv any, ctv any, gt any) any {
+	if (ps == nil) {
+		return ctv
+	} else {
+		p := alHead(ps)
+		nm := func() any {
+			if (pairp(p) && symbolp(alHead(p))) {
+				return alHead(p)
+			} else if symbolp(p) {
+				return p
+			} else {
+				return nil
+			}
+		}()
+		tags := func() any { if pairp(vs) { return xanT9cTvsOf(alHead(vs), itv, gt) }; return nil }()
+		ntv := func() any {
+			if (nm == nil) {
+				return ctv
+			} else if (tags == nil) {
+				return alDel(ctv, xanT9cLc(nm))
+			} else {
+				return alPut(ctv, xanT9cLc(nm), tags)
+			}
+		}()
+		return xanT9cTvsBindVals(
+			alTail(ps),
+			func() any { if pairp(vs) { return alTail(vs) }; return nil }(),
+			itv,
+			ntv,
+			gt,
+		)
+	}
+}
+
+// Union of type-variable tags produced across every clause body of a `cond` expression.
+func xanT9cTvsCond(cls any, tvenv any, gt any, acc any) any {
+	if (cls == nil) {
+		return acc
+	} else {
+		c := alHead(cls)
+		return xanT9cTvsCond(
+			alTail(cls),
+			tvenv,
+			gt,
+			func() any { if (pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c))) { return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), tvenv, gt), acc) }; return acc }(),
+		)
+	}
+}
+
+// Union of type-variable tags produced across every clause body of a `case` expression.
+func xanT9cTvsCase(cls any, tvenv any, gt any, acc any) any {
+	if (cls == nil) {
+		return acc
+	} else {
+		c := alHead(cls)
+		return xanT9cTvsCase(
+			alTail(cls),
+			tvenv,
+			gt,
+			func() any { if (pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c))) { return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), tvenv, gt), acc) }; return acc }(),
+		)
+	}
+}
+
+// Union of type-variable tags produced across every arm body of a `match` expression.
+func xanT9cTvsMatch(cls any, tvenv any, gt any, acc any) any {
+	if (cls == nil) {
+		return acc
+	} else {
+		c := alHead(cls)
+		return xanT9cTvsMatch(
+			alTail(cls),
+			tvenv,
+			gt,
+			func() any {
+				if (pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c))) {
+					ntv := xanT9cDropPat(alHead(c), tvenv)
+					return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), ntv, gt), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Collect type-variable tags of arguments passed at parameter positions typed at `gtvlc` in a generic call.
+func xanT9cTvsGenRet(ps any, args any, gtvlc any, tvenv any, gt any, acc any) any {
+	if ((ps == nil) || (args == nil)) {
+		return acc
+	} else {
+		pty := xanT9cParamType(alHead(ps))
+		return xanT9cTvsGenRet(
+			alTail(ps),
+			alTail(args),
+			gtvlc,
+			tvenv,
+			gt,
+			func() any { if (symbolp(pty) && (!(pty == nil)) && alEqual(xanT9cLc(pty), gtvlc)) { return xanT9cTvsUnion(xanT9cTvsOf(alHead(args), tvenv, gt), acc) }; return acc }(),
+		)
+	}
+}
+
+// Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
+// `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+func xanT9cTvsOf(e any, tvenv any, gt any) any {
+	if ((tvenv == nil) || (alLen(tvenv) == 0)) {
+		return nil
+	} else if (symbolp(e) && (!(e == nil))) {
+		return alMapGetOr(tvenv, xanT9cLc(e), nil)
+	} else if (!(pairp(e) && alTruthy(xanProperListP(e)) && symbolp(alHead(e)))) {
+		return nil
+	} else {
+		hd := alHead(e)
+		hlc := xanT9cLc(alHead(e))
+		if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit")) || alEq(hd, alSym("__xan_float"))) {
+			return nil
+		} else if (alEq(hd, alSym("if")) && (xanProperListLen(e) == 4)) {
+			return xanT9cTvsUnion(xanT9cTvsOf(nth(2, e), tvenv, gt), xanT9cTvsOf(nth(3, e), tvenv, gt))
+		} else if alEq(hd, alSym("cond")) {
+			return xanT9cTvsCond(alTail(e), tvenv, gt, nil)
+		} else if (alEq(hd, alSym("case")) && (xanProperListLen(e) >= 2)) {
+			return xanT9cTvsCase(alTail(alTail(e)), tvenv, gt, nil)
+		} else if ((alEq(hd, alSym("match")) || alEq(hd, alSym("recv-match"))) && (xanProperListLen(e) >= 2)) {
+			return xanT9cTvsMatch(alTail(alTail(e)), tvenv, gt, nil)
+		} else if ((alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena"))) && pairp(alTail(e))) {
+			return xanT9cTvsOf(xanT9cLastExpr(alTail(e)), tvenv, gt)
+		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("let*")) || alEq(hd, alSym("par-let"))) &&
+			(xanProperListLen(e) >= 3) &&
+			alTruthy(xanProperListP(alHead(alTail(e))))) {
+			return xanT9cTvsOf(
+				xanT9cLastExpr(alTail(alTail(e))),
+				xanT9cTvsBinds(alHead(alTail(e)), alEq(hd, alSym("let*")), tvenv, tvenv, gt),
+				gt,
+			)
+		} else if ((alEq(hd, alSym("bind")) || alEq(hd, alSym("mv-let"))) &&
+			(xanProperListLen(e) >= 4) &&
+			alTruthy(xanProperListP(alHead(alTail(e))))) {
+			prod := nth(2, e)
+			vs := func() any { if (pairp(prod) && alTruthy(xanProperListP(prod)) && alEq(alHead(prod), alSym("values"))) { return alTail(prod) }; return nil }()
+			ntv := xanT9cTvsBindVals(alHead(alTail(e)), vs, tvenv, xanT9cDropParams(alHead(alTail(e)), tvenv), gt)
+			return xanT9cTvsOf(xanT9cLastExpr(alTail(alTail(alTail(e)))), ntv, gt)
+		} else if alHas(xanT9cGtMmap(gt), hlc) {
+			trec := alGet(xanT9cGtTraits(gt), alGet(xanT9cGtMmap(gt), hlc))
+			mrec := xanT9cFindMethod(alAt(trec, 2), hlc)
+			if ((!(mrec == nil)) &&
+				pairp(alTail(e)) &&
+				alEqual(xanT9cLc(alAt(mrec, 2)), xanT9cLc(alAt(trec, 1)))) {
+				return xanT9cTvsOf(alHead(alTail(e)), tvenv, gt)
+			} else {
+				return nil
+			}
+		} else if alHas(xanT9cGtGmap(gt), hlc) {
+			g := alGet(xanT9cGtGmap(gt), hlc)
+			rt := xanT9cGret(g)
+			if (symbolp(rt) && (!(rt == nil)) && alTruthy(xanT9cMemberLcP(rt, alAt(g, 2)))) {
+				return xanT9cTvsGenRet(alAt(g, 5), alTail(e), xanT9cLc(rt), tvenv, gt, nil)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
+func xanT9cTvsHaveTraitP(tvs any, trlc any, cmap any) any {
+	if (tvs == nil) {
+		return true
+	} else if (!(alTruthy(xanT9cStrMemP(trlc, alMapGetOr(cmap, alHead(tvs), nil))))) {
+		return nil
+	} else {
+		return xanT9cTvsHaveTraitP(alTail(tvs), trlc, cmap)
+	}
+}
+
+// True when every caller type variable in `tvs` declares every trait required in `req-trs`.
+func xanT9cTvsHaveAllP(tvs any, reqTrs any, cmap any) any {
+	if (reqTrs == nil) {
+		return true
+	} else if (!(alTruthy(xanT9cTvsHaveTraitP(tvs, alHead(reqTrs), cmap)))) {
+		return nil
+	} else {
+		return xanT9cTvsHaveAllP(tvs, alTail(reqTrs), cmap)
+	}
+}
+
+// Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic.
+func xanT9cCheckGenArgs(ps any, args any, g any, tvenv any, cmap any, gt any, ctx any) any {
+	if ((ps == nil) || (args == nil)) {
+		return alCons(true, nil)
+	} else {
+		pty := xanT9cParamType(alHead(ps))
+		if (!(symbolp(pty) && (!(pty == nil)) && alTruthy(xanT9cMemberLcP(pty, alAt(g, 2))))) {
+			return xanT9cCheckGenArgs(alTail(ps), alTail(args), g, tvenv, cmap, gt, ctx)
+		} else {
+			argTvs := xanT9cTvsOf(alHead(args), tvenv, gt)
+			gCmap := xanT9cCmap(alAt(g, 2), alAt(g, 3), map[any]any{})
+			reqTrs := alMapGetOr(gCmap, xanT9cLc(pty), nil)
+			if (!(alTruthy(xanT9cTvsHaveAllP(argTvs, reqTrs, cmap)))) {
+				return xanErrCat(
+					"Unconstrained call to constrained generic ",
+					alCat(alStr(alAt(g, 1)), alCat(" in ", ctx)),
+				)
+			} else {
+				return xanT9cCheckGenArgs(alTail(ps), alTail(args), g, tvenv, cmap, gt, ctx)
+			}
+		}
+	}
+}
+
+// Rewrite let/let*/par-let bindings, extending the type environment with each binder's declared or inferred type.
+// A parallel `let` or `par-let` reads both environments from the entry scope, so one binder never sees another's tag.
 func xanT9cRwBinds(bs any, cmap any, gt any, ctx any, seq any, ienv any, itv any, cenv any, ctv any, acc any) any {
 	if (bs == nil) {
 		return alCons(true, []any{reverse(acc), cenv, ctv})
@@ -23070,6 +23465,7 @@ func xanT9cRwBinds(bs any, cmap any, gt any, ctx any, seq any, ienv any, itv any
 					nm := func() any { if (pairp(alHead(b)) && alTruthy(xanProperListP(alHead(b))) && symbolp(alHead(alHead(b)))) { return alHead(alHead(b)) }; return alHead(b) }()
 					dty := func() any { if (pairp(alHead(b)) && alTruthy(xanProperListP(alHead(b))) && (xanProperListLen(alHead(b)) == 2)) { return nth(1, alHead(b)) }; return nil }()
 					ty := func() any { if alTruthy(xanT9cModeledTypeP(dty)) { return dty }; return xanT9cTypeof(nth(1, b), ue, gt) }()
+					tvs := xanT9cTvsOf(nth(1, b), ut, gt)
 					if (!symbolp(nm)) {
 						return alCons(nil, alCat("Malformed let binder in ", ctx))
 					} else if (alHas(xanT9cGtMmap(gt), xanT9cLc(nm)) || alHas(xanT9cGtGmap(gt), xanT9cLc(nm))) {
@@ -23084,7 +23480,7 @@ func xanT9cRwBinds(bs any, cmap any, gt any, ctx any, seq any, ienv any, itv any
 							ienv,
 							itv,
 							func() any { if alTruthy(xanT9cModeledTypeP(ty)) { return alPut(cenv, xanT9cLc(nm), ty) }; return alDel(cenv, xanT9cLc(nm)) }(),
-							func() any { if (symbolp(nth(1, b)) && alHas(ut, xanT9cLc(nth(1, b)))) { return alPut(ctv, xanT9cLc(nm), alGet(ut, xanT9cLc(nth(1, b)))) }; return alDel(ctv, xanT9cLc(nm)) }(),
+							func() any { if (!(tvs == nil)) { return alPut(ctv, xanT9cLc(nm), tvs) }; return alDel(ctv, xanT9cLc(nm)) }(),
 							alCons([]any{alHead(b), iv}, acc),
 						)
 					}
@@ -23094,7 +23490,7 @@ func xanT9cRwBinds(bs any, cmap any, gt any, ctx any, seq any, ienv any, itv any
 	}
 }
 
-// Rewrite a let/let* form under the environment its own binders establish.
+// Rewrite a let/let*/par-let form under the environment its own binders establish.
 func xanT9cRwLet(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	return xanLetOk(
 		(br(
@@ -23115,6 +23511,24 @@ func xanT9cRwLet(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 			(bod(xanT9cRwItems(alTail(alTail(e)), alAt(br, 1), alAt(br, 2), cmap, gt, ctx, nil)))(),
 			alCons(true, alCons(alHead(e), alCons(alAt(br, 0), bod))),
 		),
+	)
+}
+
+// Rewrite a `bind`/`mv-let` form, rejecting shadowed trait/generic names and updating binder environments.
+func xanT9cRwBind(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
+	ps := alHead(alTail(e))
+	prod := nth(2, e)
+	return xanLetOk(
+		(_s(xanT9cCheckShadow(xanT9cParamNames(ps, nil), gt, ctx)))(pr(xanT9cRw(prod, env, tvenv, cmap, gt, ctx))),
+		func() any {
+			vs := func() any { if (pairp(prod) && alTruthy(xanProperListP(prod)) && alEq(alHead(prod), alSym("values"))) { return alTail(prod) }; return nil }()
+			nenv := xanT9cParamEnv(ps, env)
+			ntv := xanT9cTvsBindVals(ps, vs, tvenv, xanT9cDropParams(ps, tvenv), gt)
+			return xanLetOk(
+				(bod(xanT9cRwItems(alTail(alTail(alTail(e))), nenv, ntv, cmap, gt, ctx, nil)))(),
+				alCons(true, alCons(alHead(e), alCons(ps, alCons(pr, bod)))),
+			)
+		}(),
 	)
 }
 
@@ -23210,9 +23624,7 @@ func xanT9cRwTraitCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any
 	args := alTail(e)
 	if (!(xanProperListLen(args) == xanProperListLen(alAt(mrec, 1)))) {
 		return xanErrCat("Trait method call arity mismatch for ", alCat(alStr(m), alCat(" in ", ctx)))
-	} else if (symbolp(alHead(args)) &&
-		alHas(tvenv, xanT9cLc(alHead(args))) &&
-		(!(alEqual(alMapGetOr(cmap, alGet(tvenv, xanT9cLc(alHead(args))), ""), trlc)))) {
+	} else if (!(alTruthy(xanT9cTvsHaveTraitP(xanT9cTvsOf(alHead(args), tvenv, gt), trlc, cmap)))) {
 		return xanErrCat("Unconstrained trait method call: ", alCat(alStr(m), alCat(" in ", ctx)))
 	} else {
 		rty := xanT9cTypeof(alHead(args), env, gt)
@@ -23235,11 +23647,15 @@ func xanT9cRwTraitCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any
 	}
 }
 
-// Resolve a call to a constrained generic into the monomorphic instance its argument types select.
+// Resolve a call to a constrained generic into the monomorphic instance its argument types select,
+// after checking that any caller type variable passed in satisfies the callee's trait bounds.
 func xanT9cRwGenericCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	g := alGet(xanT9cGtGmap(gt), xanT9cLc(alHead(e)))
 	return xanLetOk(
-		(sol(xanT9cSolve(g, alTail(e), env, gt)))(as(xanT9cRwItems(alTail(e), env, tvenv, cmap, gt, ctx, nil))),
+		(sol(xanT9cSolve(g, alTail(e), env, gt)))(
+			_ck(xanT9cCheckGenArgs(alAt(g, 5), alTail(e), g, tvenv, cmap, gt, ctx)),
+			as(xanT9cRwItems(alTail(e), env, tvenv, cmap, gt, ctx, nil)),
+		),
 		alCons(true, alCons(xanT9cInstName(alAt(g, 1), sol), as)),
 	)
 }
@@ -23256,10 +23672,16 @@ func xanT9cRw(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 		alEq(alHead(e), alSym("__xa_vec_lit")) ||
 		alEq(alHead(e), alSym("__xan_float"))) {
 		return alCons(true, e)
-	} else if ((alEq(alHead(e), alSym("let")) || alEq(alHead(e), alSym("let*"))) &&
+	} else if ((alEq(alHead(e), alSym("let")) ||
+			alEq(alHead(e), alSym("let*")) ||
+			alEq(alHead(e), alSym("par-let"))) &&
 		(xanProperListLen(e) >= 3) &&
 		alTruthy(xanProperListP(alHead(alTail(e))))) {
 		return xanT9cRwLet(e, env, tvenv, cmap, gt, ctx)
+	} else if ((alEq(alHead(e), alSym("bind")) || alEq(alHead(e), alSym("mv-let"))) &&
+		(xanProperListLen(e) >= 4) &&
+		alTruthy(xanProperListP(alHead(alTail(e))))) {
+		return xanT9cRwBind(e, env, tvenv, cmap, gt, ctx)
 	} else if (alEq(alHead(e), alSym("lambda")) &&
 		(xanProperListLen(e) >= 3) &&
 		alTruthy(xanProperListP(alHead(alTail(e))))) {
@@ -23278,6 +23700,89 @@ func xanT9cRw(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	}
 }
 
+// Rewrite trait/generic calls inside inline parameter refinement predicates `(name ty pred)`.
+func xanT9cRwParams(ps any, env any, tvenv any, cmap any, gt any, ctx any, acc any) any {
+	if (ps == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) == 3) && symbolp(alHead(p))) {
+			return xanLetOk(
+				(pr(xanT9cRw(nth(2, p), env, tvenv, cmap, gt, ctx)))(),
+				xanT9cRwParams(
+					alTail(ps),
+					env,
+					tvenv,
+					cmap,
+					gt,
+					ctx,
+					alCons([]any{alHead(p), nth(1, p), pr}, acc),
+				),
+			)
+		} else {
+			return xanT9cRwParams(alTail(ps), env, tvenv, cmap, gt, ctx, alCons(p, acc))
+		}
+	}
+}
+
+// Rewrite a def's contract/body forms, binding `result` to the return type only inside `ensures` clauses.
+func xanT9cRwDefBody(es any, env any, tvenv any, cmap any, gt any, ctx any, retTy any, retTvs any, acc any) any {
+	if (es == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		e := alHead(es)
+		isEns := alAnd(
+			pairp(e),
+			func() any {
+				return alAnd(
+					xanProperListP(e),
+					func() any {
+						return (symbolp(alHead(e)) && alEqual(xanT9cLc(alHead(e)), "ensures"))
+					},
+				)
+			},
+		)
+		eEnv := func() any { if (alTruthy(isEns) && alTruthy(xanT9cModeledTypeP(retTy))) { return alPut(env, "result", retTy) }; return env }()
+		eTv := func() any { if (alTruthy(isEns) && (!(retTvs == nil))) { return alPut(tvenv, "result", retTvs) }; return tvenv }()
+		return xanLetOk(
+			(r(xanT9cRw(e, eEnv, eTv, cmap, gt, ctx)))(),
+			xanT9cRwDefBody(alTail(es), env, tvenv, cmap, gt, ctx, retTy, retTvs, alCons(r, acc)),
+		)
+	}
+}
+
+// Rewrite a def tail starting after params: preserve `-> RetType` (rewriting inline refinement preds with `result`),
+// preserve any capability annotation, and rewrite contracts and body forms.
+func xanT9cRwTail(tl any, env any, tvenv any, cmap any, gt any, ctx any, retTvs any) any {
+	hasRet := alAnd(
+		pairp(tl),
+		func() any {
+			return alAnd(xanArrowSymP(alHead(tl)), func() any { return pairp(alTail(tl)) })
+		},
+	)
+	rt := func() any { if alTruthy(hasRet) { return alHead(alTail(tl)) }; return nil }()
+	isRef := alAnd(hasRet, func() any { return xanT9cRetRefP(rt, nil) })
+	rbase := func() any { if alTruthy(hasRet) { return xanT9cRetBase(rt, nil) }; return nil }()
+	rest1 := func() any { if alTruthy(hasRet) { return alTail(alTail(tl)) }; return tl }()
+	rEnv := func() any { if alTruthy(xanT9cModeledTypeP(rbase)) { return alPut(env, "result", rbase) }; return env }()
+	rTv := func() any { if (!(retTvs == nil)) { return alPut(tvenv, "result", retTvs) }; return tvenv }()
+	return xanLetOk(
+		(rt2(
+			func() any {
+				if alTruthy(isRef) {
+					return xanLetOk(
+						(pr(xanT9cRw(alHead(alTail(rt)), rEnv, rTv, cmap, gt, ctx)))(),
+						alCons(true, []any{alHead(rt), pr}),
+					)
+				} else {
+					return alCons(true, rt)
+				}
+			}(),
+		))(bd(xanT9cRwDefBody(rest1, env, tvenv, cmap, gt, ctx, rbase, retTvs, nil))),
+		alCons(true, func() any { if alTruthy(hasRet) { return alCons(alHead(tl), alCons(rt2, bd)) }; return bd }()),
+	)
+}
+
 // Emit the lowered functions of one impl block in the order its trait declares them, carrying the trait's
 // contracts ahead of the impl's own so every obligation of the trait is proved at the concrete type.
 func xanT9cEmitImpl(ms any, trlc any, tylc any, implmeth any, gt any, acc any) any {
@@ -23290,7 +23795,7 @@ func xanT9cEmitImpl(ms any, trlc any, tylc any, implmeth any, gt any, acc any) a
 		ctx := alCat("impl method ", alStr(nm))
 		return xanLetOk(
 			(_s(xanT9cCheckShadow(xanT9cParamNames(alAt(r, 1), nil), gt, ctx)))(
-				cs(xanT9cRwItems(alAt(r, 3), env, map[any]any{}, map[any]any{}, gt, ctx, nil)),
+				cs(xanT9cRwDefBody(alAt(r, 3), env, map[any]any{}, map[any]any{}, gt, ctx, alAt(r, 2), nil, nil)),
 				bd(xanT9cRwItems(alAt(r, 4), env, map[any]any{}, map[any]any{}, gt, ctx, nil)),
 			),
 			xanT9cEmitImpl(
@@ -23309,21 +23814,17 @@ func xanT9cEmitImpl(ms any, trlc any, tylc any, implmeth any, gt any, acc any) a
 func xanT9cEmitInst(g any, tys any, gt any) any {
 	tymap := xanT9cBindTymap(alAt(g, 2), tys, map[any]any{})
 	nm := xanT9cInstName(alAt(g, 1), tys)
-	ps := xanT9cSubstParams(alAt(g, 5), tymap, nil)
+	ps0 := xanT9cSubstParams(alAt(g, 5), tymap, nil)
+	env := xanT9cParamEnv(ps0, map[any]any{})
+	tvenv := xanT9cParamTvenv(alAt(g, 5), alAt(g, 2), map[any]any{})
+	cmap := xanT9cCmap(alAt(g, 2), alAt(g, 3), map[any]any{})
+	gret := xanT9cGret(g)
+	retTvs := func() any { if (symbolp(gret) && (!(gret == nil)) && alTruthy(xanT9cMemberLcP(gret, alAt(g, 2)))) { return []any{xanT9cLc(gret)} }; return nil }()
 	ctx := alCat("constrained generic instance ", alStr(nm))
 	return xanLetOk(
-		(_s(xanT9cCheckShadow(xanT9cParamNames(ps, nil), gt, ctx)))(
-			tl(
-				xanT9cRwItems(
-					xanT9cSubstTail(alAt(g, 6), tymap),
-					xanT9cParamEnv(ps, map[any]any{}),
-					xanT9cParamTvenv(alAt(g, 5), alAt(g, 2), map[any]any{}),
-					xanT9cCmap(alAt(g, 2), alAt(g, 3), map[any]any{}),
-					gt,
-					ctx,
-					nil,
-				),
-			),
+		(_s(xanT9cCheckShadow(xanT9cParamNames(ps0, nil), gt, ctx)))(
+			ps(xanT9cRwParams(ps0, env, tvenv, cmap, gt, ctx, nil)),
+			tl(xanT9cRwTail(xanT9cSubstTail(alAt(g, 6), tymap, alAt(g, 2)), env, tvenv, cmap, gt, ctx, retTvs)),
 		),
 		alCons(true, alCons(alAt(g, 0), alCons(func() any { if (alAt(g, 4) == nil) { return nm }; return alCons(nm, alAt(g, 4)) }(), alCons(ps, tl)))),
 	)
@@ -23341,29 +23842,16 @@ func xanT9cEmitInsts(g any, tuples any, gt any, acc any) any {
 	}
 }
 
-// Rewrite an ordinary def in place so its contracts and body call lowered impls and monomorphic instances.
+// Rewrite an ordinary def in place so its parameter refinements, contracts, and body call lowered targets.
 func xanT9cEmitDef(f any, gt any) any {
+	ctx := alCat("function ", alStr(xanT9cHdrName(alHead(alTail(f)))))
+	env := xanT9cParamEnv(nth(2, f), map[any]any{})
 	return xanLetOk(
-		(_s(
-			xanT9cCheckShadow(
-				xanT9cParamNames(nth(2, f), nil),
-				gt,
-				alCat("function ", alStr(xanT9cHdrName(alHead(alTail(f))))),
-			),
-		))(
-			tl(
-				xanT9cRwItems(
-					alTail(alTail(alTail(f))),
-					xanT9cParamEnv(nth(2, f), map[any]any{}),
-					map[any]any{},
-					map[any]any{},
-					gt,
-					alCat("function ", alStr(xanT9cHdrName(alHead(alTail(f))))),
-					nil,
-				),
-			),
+		(_s(xanT9cCheckShadow(xanT9cParamNames(nth(2, f), nil), gt, ctx)))(
+			ps(xanT9cRwParams(nth(2, f), env, map[any]any{}, map[any]any{}, gt, ctx, nil)),
+			tl(xanT9cRwTail(alTail(alTail(alTail(f))), env, map[any]any{}, map[any]any{}, gt, ctx, nil)),
 		),
-		alCons(true, alCons(alHead(f), alCons(alHead(alTail(f)), alCons(nth(2, f), tl)))),
+		alCons(true, alCons(alHead(f), alCons(alHead(alTail(f)), alCons(ps, tl)))),
 	)
 }
 
@@ -26491,7 +26979,7 @@ func xanStT9cTraitsConstrainedGenerics() any {
 	ord := alCat("(trait (Ord a)\n", "  (cmp ((x a) (y a)) -> i64\n", "    (ensures (and (or (not (>= result 0)) (>= x y))\n", "                  (or (not (< result 0)) (< x y))))))\n")
 	ordImpl := alCat("(impl (Ord i64)\n", "  (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n")
 	tag := alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7)) ")
-	okSrc := alCat(ord, "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n", "(trait (Tag c) (tg ((x c)) -> i64))\n", ordImpl, "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n", "(impl (Show str) (def shw ((x str)) -> i64 2))\n", "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n", "  (ensures (and (>= result x) (>= result y)))\n", "  (if (>= (cmp x y) 0) x y))\n", "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n", "(def (flag (c Tag)) ((v c)) -> i64\n", "  (ensures (>= result 0))\n", "  (let ((r (tg v))) (if (>= r 0) r 0)))\n", "(def max-i64 ((p i64) (q i64)) -> i64\n", "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n", "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n", "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n", "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n", "(def cmp-direct ((p i64) (q i64)) -> i64\n", "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n", "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n", "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= result 1)) (shw (+ p 1)))\n", "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n", "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n")
+	okSrc := alCat(ord, "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n", "(trait (Tag c) (tg ((x c)) -> i64))\n", ordImpl, "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n", "(impl (Show str) (def shw ((x str)) -> i64 2))\n", "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n", "  (ensures (and (>= result x) (>= result y)))\n", "  (if (>= (cmp x y) 0) x y))\n", "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n", "(def (flag (c Tag)) ((v c)) -> i64\n", "  (ensures (>= result 0))\n", "  (let ((r (tg v))) (if (>= r 0) r 0)))\n", "(def max-i64 ((p i64) (q i64)) -> i64\n", "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n", "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n", "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n", "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n", "(def cmp-direct ((p i64) (q i64)) -> i64\n", "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n", "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n", "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= result 1)) (shw (+ p 1)))\n", "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n", "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n", "(def (ord-show (a Ord Show)) ((x a) (y a)) -> i64\n", "  (ensures (>= result 1))\n", "  (if (>= (cmp x y) 0) (shw x) (shw y)))\n", "(def use-ord-show ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (ord-show p q))\n", "(def ens-result-trait ((p i64)) -> i64\n", "  (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= (cmp result p) 0))\n", "  (+ p 1))\n", "(def ref-param-trait ((p i64 (> p 0))) -> i64 (ensures (>= result 1)) (shw p))\n", "(def parlet-rebind-trait ((x i64)) -> i64 (ensures (= result 2)) (par-let ((x \"k\")) (shw x)))\n")
 	okR := xanVerifySource(okSrc)
 	badSrcs := []any{
 		alCat(ord, "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"),
@@ -26584,6 +27072,13 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		alCat("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def f () -> i64 (ensures (= result 2)) (case 'shw (shw 1) (else 2)))"),
 		alCat("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def f ((s sym)) -> i64 (ensures (= result 2)) (case s (shw 1) (else 2)))"),
 		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (let ((u v)) (cmp u u)))", " (def top ((n i64)) -> i64 (g n))"),
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (par-let ((u v)) (cmp u u)))"),
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (bind (u) (values v) (cmp u u)))"),
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (cmp (if t v v) v))"),
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (let ((u (if t v v))) (cmp u u)))"),
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (f (a Ord)) ((x a)) -> i64 (cmp x x))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (f v))"),
+		alCat(ord, ordImpl, "(def (f (a Ord Ord)) ((x a)) -> i64 (cmp x x))"),
+		alCat(ord, ordImpl, "(trait (OnlyStr b) (os ((x b)) -> i64))", " (impl (OnlyStr str) (def os ((x str)) -> i64 0))", " (def (f (a Ord OnlyStr)) ((x a)) -> i64 (cmp x x))"),
 		alCat(ord, ordImpl, "(def __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 0)"),
 		alCat(ord, ordImpl, "(def h ((__xat_x i64)) -> i64 __xat_x)"),
 		alCat(ord, ordImpl, "(def (mx (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))", " (def h ((x i64)) -> i64 (mx__xat_i64 x x))"),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 832 fns, 0 structs | 75 effectful]
+// [Alien pure view (ts) | 833 fns, 0 structs | 75 effectful]
 // effects: sys-exec=25
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -417,13 +417,43 @@ export function xaoTraitNameP(x: unknown): boolean {
 }
 
 /**
- * Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
- * a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+ * Validate every trait name in a constrained generic binder `(tyvar Trait1 Trait2 ...)`, rejecting
+ * non-trait names and duplicate trait bounds on the same type variable.
+ */
+// local
+function xaoTraitNamesValidLoop(xs: unknown, seen: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((!al_truthy(xaoTraitNameP(head(xs))))) {
+    return null;
+  } else {
+    const low = stringDowncase(String(head(xs)));
+    if (seen.has(low)) {
+      return null;
+    } else {
+      return xaoTraitNamesValidLoop(tail(xs), mapPut(seen, low, true));
+    }
+  }
+}
+
+/**
+ * Recognize a Wave-T9C constrained generic binder `(tyvar Trait1 ...)` in a def header tail; empty or
+ * 1-element lists, non-symbol members, builtin types in trait position, or duplicate trait bounds are rejected.
  */
 export function xaoFnHdrConstraintP(x: unknown): boolean {
   return (
-    al_truthy(xaoListLenEq(x, 2n))
-      ? (al_truthy(xaoNonNilSymP(head(x))) ? xaoTraitNameP(head(tail(x))) : null)
+    pairp(x)
+      ? (
+        al_truthy(xaoProperListP(x))
+          ? (
+            pairp(tail(x))
+              ? (al_truthy(xaoNonNilSymP(head(x))) ? xaoTraitNamesValidLoop(tail(x), new Map()) : null)
+              : null
+          )
+          : null
+      )
       : null
   );
 }
@@ -21212,54 +21242,75 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
                           ? (
                             al_truthy(xaoFnHdrValidP([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]))
                               ? (
-                                al_equal(xaoFnHdrTparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("a"), sym("b")]) &&
-                                (
-                                  al_equal(xaoFnHdrEparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("!e")]) &&
-                                  (
-                                    al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("i64")]]) === null)) &&
-                                    (
-                                      al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("str")]]) === null)) &&
-                                      (
-                                        al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("bool")]]) === null)) &&
-                                        (
-                                          al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("vec")]]) === null)) &&
-                                          (
-                                            al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("map")]]) === null)) &&
+                                al_equal(xaoFnHdrTparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("a"), sym("b")])
+                                  ? (
+                                    al_equal(xaoFnHdrEparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("!e")])
+                                      ? (
+                                        al_truthy(xaoFnHdrValidP([sym("rel"), [sym("a"), sym("eq"), sym("ord")]]))
+                                          ? (
+                                            al_equal(xaoFnHdrName([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), sym("rel")) &&
                                             (
-                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("fn")]]) === null)) &&
+                                              al_equal(xaoFnHdrTparams([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), [sym("a")]) &&
                                               (
-                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("type")]]) === null)) &&
+                                                al_equal(xaoFnHdrEparams([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), [sym("!e")]) &&
                                                 (
-                                                  al_bool((xaoFnHdrValidP([sym("f"), [sym("a")]]) === null)) &&
+                                                  al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord"), sym("ord")]]) === null)) &&
                                                   (
-                                                    al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord"), sym("extra")]]) === null)) &&
+                                                    al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord"), sym("i64")]]) === null)) &&
                                                     (
-                                                      al_bool((xaoFnHdrValidP([sym("f"), null]) === null)) &&
+                                                      al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord"), 7n]]) === null)) &&
                                                       (
-                                                        al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), "Ord"]]) === null)) &&
+                                                        al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("i64")]]) === null)) &&
                                                         (
-                                                          al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), 7n]]) === null)) &&
+                                                          al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("str")]]) === null)) &&
                                                           (
-                                                            al_bool((xaoFnHdrValidP([sym("f"), [[sym("a")], sym("ord")]]) === null)) &&
+                                                            al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("bool")]]) === null)) &&
                                                             (
-                                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("!e"), sym("ord")]]) === null)) &&
+                                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("vec")]]) === null)) &&
                                                               (
-                                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("!e")]]) === null)) &&
+                                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("map")]]) === null)) &&
                                                                 (
-                                                                  al_bool((xaoFnHdrValidP([sym("f"), [true, sym("ord")]]) === null)) &&
+                                                                  al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("fn")]]) === null)) &&
                                                                   (
-                                                                    al_bool((xaoFnHdrValidP([sym("f"), [sym("i64"), sym("ord")]]) === null)) &&
+                                                                    al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("type")]]) === null)) &&
                                                                     (
-                                                                      al_bool((xaoFnHdrValidP([sym("f"), [stringToSymbol("a/b"), sym("ord")]]) === null)) &&
+                                                                      al_bool((xaoFnHdrValidP([sym("f"), [sym("a")]]) === null)) &&
                                                                       (
-                                                                        al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), stringToSymbol("m/Ord")]]) === null)) &&
+                                                                        al_bool((xaoFnHdrValidP([sym("f"), null]) === null)) &&
                                                                         (
-                                                                          al_bool((xaoFnHdrValidP([sym("f"), [emptySym, sym("ord")]]) === null)) &&
+                                                                          al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), "Ord"]]) === null)) &&
                                                                           (
-                                                                            al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), emptySym]]) === null)) &&
+                                                                            al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), 7n]]) === null)) &&
                                                                             (
-                                                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord")], [sym("a"), sym("show")]]) === null)) &&
-                                                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord")], sym("a")]) === null))
+                                                                              al_bool((xaoFnHdrValidP([sym("f"), [[sym("a")], sym("ord")]]) === null)) &&
+                                                                              (
+                                                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("!e"), sym("ord")]]) === null)) &&
+                                                                                (
+                                                                                  al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("!e")]]) === null)) &&
+                                                                                  (
+                                                                                    al_bool((xaoFnHdrValidP([sym("f"), [true, sym("ord")]]) === null)) &&
+                                                                                    (
+                                                                                      al_bool((xaoFnHdrValidP([sym("f"), [sym("i64"), sym("ord")]]) === null)) &&
+                                                                                      (
+                                                                                        al_bool((xaoFnHdrValidP([sym("f"), [stringToSymbol("a/b"), sym("ord")]]) === null)) &&
+                                                                                        (
+                                                                                          al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), stringToSymbol("m/Ord")]]) === null)) &&
+                                                                                          (
+                                                                                            al_bool((xaoFnHdrValidP([sym("f"), [emptySym, sym("ord")]]) === null)) &&
+                                                                                            (
+                                                                                              al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), emptySym]]) === null)) &&
+                                                                                              (
+                                                                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord")], [sym("a"), sym("show")]]) === null)) &&
+                                                                                                al_bool((xaoFnHdrValidP([sym("f"), [sym("a"), sym("ord")], sym("a")]) === null))
+                                                                                              )
+                                                                                            )
+                                                                                          )
+                                                                                        )
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
                                                                             )
                                                                           )
                                                                         )
@@ -21278,11 +21329,11 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
                                               )
                                             )
                                           )
-                                        )
+                                          : null
                                       )
-                                    )
+                                      : null
                                   )
-                                )
+                                  : null
                               )
                               : null
                           )
@@ -21369,7 +21420,7 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
       [sym("progn"), [sym("fxshl"), sym("n"), 3n], sym("x")]
     ]
   ], laws);
-  const r6 = xaoStCheckProg("t9c-malformed-constraint-kept", ("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), [
+  const r6 = xaoStCheckProg("t9c-malformed-constraint-kept", ("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup-tr (a Ord Ord)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), [
     [
       sym("def"),
       [sym("bad-ty"), [sym("a"), sym("i64")]],
@@ -21380,7 +21431,7 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
     ],
     [
       sym("def"),
-      [sym("bad-arity"), [sym("a"), sym("ord"), sym("extra")]],
+      [sym("bad-dup-tr"), [sym("a"), sym("ord"), sym("ord")]],
       [[sym("n"), sym("i64")]],
       sym("->"),
       sym("i64"),
@@ -21393,6 +21444,58 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
       sym("->"),
       sym("i64"),
       [sym("fx+"), sym("n"), 0n]
+    ]
+  ], laws);
+  const r6b = xaoStCheckProg("w10-t9c-multi-constraint-shadow-and-opt", ("(trait (Eq a) (same ((x a) (y a)) -> bool))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Eq i64) (def same ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "(def (fx+ (a Eq Ord)) ((x a) (y a)) -> i64 (if (same x y) (fx* 50 2) (cmp x y)))\n" + "(def caller ((x i64)) -> i64 (fx+ x 0))\n"), [
+    [
+      sym("trait"),
+      [sym("eq"), sym("a")],
+      [sym("same"), [[sym("x"), sym("a")], [sym("y"), sym("a")]], sym("->"), sym("bool")]
+    ],
+    [
+      sym("trait"),
+      [sym("ord"), sym("a")],
+      [sym("cmp"), [[sym("x"), sym("a")], [sym("y"), sym("a")]], sym("->"), sym("i64")]
+    ],
+    [
+      sym("impl"),
+      [sym("eq"), sym("i64")],
+      [
+        sym("def"),
+        sym("same"),
+        [[sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+        sym("->"),
+        sym("bool"),
+        [sym("="), sym("x"), sym("y")]
+      ]
+    ],
+    [
+      sym("impl"),
+      [sym("ord"), sym("i64")],
+      [
+        sym("def"),
+        sym("cmp"),
+        [[sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+        sym("->"),
+        sym("i64"),
+        [sym("-"), sym("x"), sym("y")]
+      ]
+    ],
+    [
+      sym("def"),
+      [sym("fx+"), [sym("a"), sym("eq"), sym("ord")]],
+      [[sym("x"), sym("a")], [sym("y"), sym("a")]],
+      sym("->"),
+      sym("i64"),
+      [sym("if"), [sym("same"), sym("x"), sym("y")], 100n, [sym("cmp"), sym("x"), sym("y")]]
+    ],
+    [
+      sym("def"),
+      sym("caller"),
+      [[sym("x"), sym("i64")]],
+      sym("->"),
+      sym("i64"),
+      [sym("fx+"), sym("x"), 0n]
     ]
   ], laws);
   const mgSrc = ("(defmacro twice (e) (list 'fx+ e e))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))" + " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n" + "(def plain ((n i64)) -> i64 (fx+ n 0))\n");
@@ -21532,7 +21635,11 @@ export function xaoStTestT9c(laws: unknown, tmpDir: unknown): unknown {
             al_truthy(r3)
               ? (
                 al_truthy(r4)
-                  ? (al_truthy(r5) ? (al_truthy(r6) ? (al_truthy(r7) ? r8 : null) : null) : null)
+                  ? (
+                    al_truthy(r5)
+                      ? (al_truthy(r6) ? (al_truthy(r6b) ? (al_truthy(r7) ? r8 : null) : null) : null)
+                      : null
+                  )
                   : null
               )
               : null
