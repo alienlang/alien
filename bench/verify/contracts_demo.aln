@@ -1,7 +1,7 @@
 ;;; bench/verify/contracts_demo.aln -- Auto-extracted & auto-proved Lean 4 contract examples
 ;;; Demonstrates zero-handwritten-proof ("freebie") theorems generated directly from
 ;;; unmodified pure Alien source via:
-;;;   build/alien --file bench/verify/contracts_demo.aln --lean --out bench/verify/contracts_demo.lean
+;;;   build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean
 ;;;   build/alien --file bench/verify/contracts_demo.aln --verify --json
 ;;;   build/alien --file bench/verify/contracts_demo.aln --verify-native --json
 

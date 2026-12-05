@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 21 structs | 70 effectful]
+// [Alien pure view (go) | 146 fns, 21 structs | 72 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -2857,7 +2857,8 @@ type WssPumpCredit struct {
 func (WssPumpCredit) isWssPumpCmd() {}
 
 // WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
-// count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+// count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
+// auto-Pong window: whether a Pong awaits the writer's acknowledgement, and the latest unanswered Ping.
 type WssRd struct {
 	Buf string
 	Off int64
@@ -2870,10 +2871,12 @@ type WssRd struct {
 	FragCount int64
 	Eof bool
 	Closed bool
+	PongOut bool
+	PongPend *string
 }
 
-func makeWssrd(buf string, off int64, pend []string, pendLen int64, need int64, fragOp int64, fragLen int64, fragParts []string, fragCount int64, eof bool, closed bool) WssRd {
-	return WssRd{Buf: buf, Off: off, Pend: pend, PendLen: pendLen, Need: need, FragOp: fragOp, FragLen: fragLen, FragParts: fragParts, FragCount: fragCount, Eof: eof, Closed: closed}
+func makeWssrd(buf string, off int64, pend []string, pendLen int64, need int64, fragOp int64, fragLen int64, fragParts []string, fragCount int64, eof bool, closed bool, pongOut bool, pongPend *string) WssRd {
+	return WssRd{Buf: buf, Off: off, Pend: pend, PendLen: pendLen, Need: need, FragOp: fragOp, FragLen: fragLen, FragParts: fragParts, FragCount: fragCount, Eof: eof, Closed: closed, PongOut: pongOut, PongPend: pongPend}
 }
 
 // One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
@@ -3094,7 +3097,7 @@ func wssPumpWindow() int64 {
 // Fresh reader state holding the plaintext left over from the HTTP upgrade.
 // local
 func wssRdInit(leftover string) WssRd {
-	return makeWssrd(leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil)
+	return makeWssrd(leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil, nil, nil)
 }
 
 // Copy a reader state with new buffer position, need, and fragment state.
@@ -3112,13 +3115,15 @@ func wssRdWith(st WssRd, buf string, off int64, need int64, fragOp int64, fragLe
 		fragCount,
 		wssrdEof(st),
 		wssrdClosed(st),
+		wssrdPongOut(st),
+		wssrdPongPend(st),
 	)
 }
 
 // Terminal reader state: every buffer released and further reads answered with nil.
 // local
 func wssRdClosed(st WssRd) WssRd {
-	return makeWssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true)
+	return makeWssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true, nil, nil)
 }
 
 // Join pending chunks onto the unread tail of buf in one copy.
@@ -3138,6 +3143,8 @@ func wssRdCompact(st WssRd) WssRd {
 		wssrdFragCount(st),
 		wssrdEof(st),
 		wssrdClosed(st),
+		wssrdPongOut(st),
+		wssrdPongPend(st),
 	)
 }
 
@@ -3156,6 +3163,8 @@ func wssRdAddChunk(st WssRd, chunk string) WssRd {
 		wssrdFragCount(st),
 		wssrdEof(st),
 		wssrdClosed(st),
+		wssrdPongOut(st),
+		wssrdPongPend(st),
 	)
 }
 
@@ -3174,16 +3183,68 @@ func wssRdSetEof(st WssRd) WssRd {
 		wssrdFragCount(st),
 		true,
 		wssrdClosed(st),
+		wssrdPongOut(st),
+		wssrdPongPend(st),
 	)
 }
 
-// Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
-// a backpressured writer cannot stretch a receive past its deadline.
+// Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
+// local
+func wssRdPong(st WssRd, out bool, pending *string) WssRd {
+	return makeWssrd(
+		wssrdBuf(st),
+		wssrdOff(st),
+		wssrdPend(st),
+		wssrdPendLen(st),
+		wssrdNeed(st),
+		wssrdFragOp(st),
+		wssrdFragLen(st),
+		wssrdFragParts(st),
+		wssrdFragCount(st),
+		wssrdEof(st),
+		wssrdClosed(st),
+		out,
+		pending,
+	)
+}
+
+// Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
+// stretch a receive past its deadline; the acknowledgement comes back to this reader.
 // local
 // !caps: !actors
 func wssPostFrame(writer AlPid[WsWriterCmd], opcode int64, payload string) bool {
 	var me AlPid[WsWriterReply] = self()
 	return send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: true, Payload: payload})
+}
+
+// Answer a Ping. At most one Pong is in flight: while the writer has not acknowledged it, only the
+// latest Ping payload is remembered (RFC 6455 5.5.3), so a Ping flood cannot queue unbounded Pong
+// records on the writer or acknowledgements on this reader.
+// local
+// !caps: !actors
+func wssRdQueuePong(st WssRd, writer AlPid[WsWriterCmd], payload string) WssRd {
+	if alTruthy(wssrdPongOut(st)) {
+		return wssRdPong(st, true, payload)
+	} else {
+		wssPostFrame(writer, 10, payload)
+		return wssRdPong(st, true, nil)
+	}
+}
+
+// A writer acknowledgement retires the in-flight Pong: send the latest pending Ping's Pong, if any,
+// or leave the window empty. Terminal states ignore it (only the Close acknowledgement remains).
+// local
+// !caps: !actors
+func wssRdPongAcked(st WssRd, writer AlPid[WsWriterCmd]) WssRd {
+	pending := wssrdPongPend(st)
+	if alTruthy(wssrdClosed(st)) {
+		return st
+	} else if (pending == nil) {
+		return wssRdPong(st, nil, nil)
+	} else {
+		wssPostFrame(writer, 10, pending)
+		return wssRdPong(st, true, nil)
+	}
 }
 
 // Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
@@ -3228,7 +3289,8 @@ func wssRdCloseFrame(writer AlPid[WsWriterCmd], payload string) WssRdOut {
 }
 
 // Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-// chunk consumed; on timeout the state is returned unchanged with a nil message.
+// chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
+// returned with a nil message.
 // local
 // !caps: (!io !actors)
 func wssRdWait(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
@@ -3250,6 +3312,9 @@ func wssRdWait(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWrit
 		if _, ok := __xar_msg.(WsReaderPumpEof); ok {
 			return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs)
 		}
+		if _, ok := __xar_msg.(WsWriteAck); ok {
+			return wssRdWait(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
 		panic("non-exhaustive")
 	} else {
 		__xar_msg := alRecvTimeout(ms) // recv-match
@@ -3270,13 +3335,16 @@ func wssRdWait(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWrit
 			if _, ok := __xar_m.(WsReaderPumpEof); ok {
 				return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs)
 			}
+			if _, ok := __xar_m.(WsWriteAck); ok {
+				return wssRdWait(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
 			panic("non-exhaustive")
 		}
 	}
 }
 
-// Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
-// reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+// Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
+// finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
 // local
 // !caps: (!io !actors)
 func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
@@ -3288,9 +3356,8 @@ func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, is
 	off1 := alWrap((wssrdOff(st) + used))
 	plen := alLen(payload)
 	if (opcode == 9) {
-		wssPostFrame(writer, 10, payload)
 		return wssRdNext(
-			wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount),
+			wssRdQueuePong(wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount), writer, payload),
 			isClient,
 			maxFrameBytes,
 			writer,
@@ -3728,7 +3795,7 @@ func wssReaderLoop(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[Ws
 		return alSym("stopped")
 	}
 	if _, ok := __xar_msg.(WsWriteAck); ok {
-		return wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner)
+		return wssReaderLoop(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, owner)
 	}
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&

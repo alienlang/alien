@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 45 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 45 effectful]
 // effects: sys-exec=13, spawn=1
 package alien
 
@@ -1641,6 +1641,177 @@ func xafLeanExtractCase(leanTool string, td string, caseId string, lp string) *s
 	}
 }
 
+// Build the oracle_match suffix appended after an extracted `end FuzzCheck`. Extracted model-dependent ops take an
+// arbitrary AValModel, so the interpretation is always declared; non-recursive helpers are unfolded by `simp` before
+// falling back to fully-unfolding `rfl` (avoiding exponential call-by-name `whnf` on nested `let __xg1` guards).
+// local
+func xafLeanOracleThm(lsrc string, nativeOut string) string {
+	lint := xafFormatLeanInt(nativeOut)
+	hasTyped := xafContains(lsrc, "def fuzz_main_typed")
+	hasFuel := xafContains(lsrc, "def fuzz_main (fuel : Nat)")
+	hasCase := xafContains(lsrc, "aCaseHit")
+	hasFhelp := xafContains(lsrc, "def f_help")
+	hasNested := xafContains(lsrc, "def nested_chk")
+	hasMixfp := xafContains(lsrc, "def mix_fp")
+	caseLem := func() any { if alTruthy(hasCase) { return alCat("-- A NaN or data-tag/int comparison against the key depends on the interpretation.\n", "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n", "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n", "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n", "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n") }; return "" }()
+	simpArgs := alCat("FuzzCheck.fuzz_main", func() any { if alTruthy(hasFhelp) { return ", FuzzCheck.f_help" }; return "" }(), func() any { if alTruthy(hasNested) { return ", FuzzCheck.nested_chk" }; return "" }(), func() any { if alTruthy(hasMixfp) { return ", FuzzCheck.mix_fp" }; return "" }(), func() any { if alTruthy(hasCase) { return ", aCaseHit_int" }; return "" }())
+	unfoldDec := "(apply of_decide_eq_true; with_unfolding_all rfl)"
+	tactic := alCat("by\n  first\n  | decide\n  | decide +kernel\n", "  | (simp [", simpArgs, "]; first | rfl | decide | ", unfoldDec, ")\n", "  | (simp only [", simpArgs, "]; first | decide | ", unfoldDec, ")\n", "  | ", unfoldDec)
+	lhs := func() any {
+		if alTruthy(hasTyped) {
+			return "FuzzCheck.fuzz_main_typed"
+		} else if alTruthy(hasFuel) {
+			return "FuzzCheck.fuzz_main 100"
+		} else {
+			return "FuzzCheck.fuzz_main"
+		}
+	}()
+	rhs := func() any { if alTruthy(hasTyped) { return lint }; return alCat(".int ", lint) }()
+	return alCat("\n-- Extracted model-dependent ops take the interpretation; the oracle must hold for every one.\n", "set_option linter.unusedSectionVars false\n", "variable [FuzzCheck.AValModel]\n", caseLem, "\n-- Differential fuzz oracle\n", "set_option maxHeartbeats 1000000 in\n", "set_option linter.unusedSimpArgs false in\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n")
+}
+
+// Header reopening FuzzCheck over the imported FuzzPrelude.olean. Section variables do not cross module boundaries,
+// so the extracted definitions re-declare the interpretation that the prelude's model-dependent ops require.
+// local
+func xafLeanFastHeader() string {
+	return alCat("import FuzzPrelude\nnamespace FuzzCheck\nset_option linter.unusedVariables false\n", "set_option linter.unusedSectionVars false\nvariable [AValModel]\n")
+}
+
+// True when both markers occur in `s` and `a` comes first (ordering checks on generated Lean text).
+// local
+func xafBeforeP(s string, a string, b string) bool {
+	i := stringFind(s, a, 0)
+	j := stringFind(s, b, 0)
+	return ((i >= 0) && (j > i))
+}
+
+// Pin the oracle template: every extraction shape (no `case`, `case` + helper + fuel, ADT helpers, typed) declares the
+// model before any statement that needs it, unfolds non-recursive helpers via `simp` before bare full-unfolding `rfl`
+// (excluding fuel-recursive helpers), and the fast path re-declares the model.
+// local
+func xafLeanOracleTemplateSelfTest() bool {
+	var_ := "\nvariable [FuzzCheck.AValModel]\n"
+	unfoldDec := "(apply of_decide_eq_true; with_unfolding_all rfl)"
+	bareUnfold := alCat("\n  | ", unfoldDec, "\n")
+	plain := xafLeanOracleThm(
+		"def fuzz_main : AVal :=\n  (aVecRef (AVal.vec [AVal.int 1]) (AVal.int 0))\nend FuzzCheck\n",
+		"1",
+	)
+	cased := xafLeanOracleThm(
+		alCat("def f_rec (fuel : Nat) (n : AVal) : AVal := n\n", "def f_help (a : AVal) : AVal := a\n", "def fuzz_main (fuel : Nat) : AVal :=\n", "  (if aTruth (aCaseHit (AVal.int 1) [(AVal.int 1)]) then (AVal.int 2) else (AVal.int 3))\n"),
+		"-5",
+	)
+	adt := xafLeanOracleThm(
+		alCat("def eval_ft (fuel : Nat) (tr : AVal) : AVal := tr\n", "def mix_fp (p : AVal) (k : AVal) : AVal := k\n", "def nested_chk (tr : AVal) : AVal := tr\n", "def fuzz_main : AVal := (nested_chk (mix_fp (AVal.int 1) (AVal.int 2)))\n"),
+		"189",
+	)
+	typed := xafLeanOracleThm("def fuzz_main_typed : Int := 3\n", "-3")
+	fast := xafLeanFastHeader()
+	return alAnd(
+		xafBeforeP(plain, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 1 := "),
+		func() any {
+			return alAnd(
+				xafContains(plain, unfoldDec),
+				func() any {
+					return alAnd(
+						xafBeforeP(plain, "  | (simp [FuzzCheck.fuzz_main]; first | rfl | decide | ", bareUnfold),
+						func() any {
+							return alAnd(
+								xafContains(plain, "simp only [FuzzCheck.fuzz_main]; "),
+								func() any {
+									return alAnd(
+										(!(alTruthy(xafContains(plain, "aCaseHit_int")))),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xafContains(plain, "of_decide_eq_true; rfl")))),
+												func() any {
+													return alAnd(
+														xafBeforeP(cased, var_, "private theorem aCaseHit_int"),
+														func() any {
+															return alAnd(
+																xafBeforeP(
+																	cased,
+																	"private theorem aCaseHit_int",
+																	"theorem oracle_match : FuzzCheck.fuzz_main 100 = .int (-5) := ",
+																),
+																func() any {
+																	return alAnd(
+																		xafBeforeP(
+																			cased,
+																			"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; first | rfl | decide | ",
+																			bareUnfold,
+																		),
+																		func() any {
+																			return alAnd(
+																				xafContains(cased, "simp only [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; "),
+																				func() any {
+																					return alAnd(
+																						(!(alTruthy(xafContains(cased, "f_rec")))),
+																						func() any {
+																							return alAnd(
+																								(!(alTruthy(xafContains(cased, "of_decide_eq_true; rfl")))),
+																								func() any {
+																									return alAnd(
+																										xafBeforeP(adt, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 189 := "),
+																										func() any {
+																											return alAnd(
+																												xafBeforeP(
+																													adt,
+																													"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; first | rfl | decide | ",
+																													bareUnfold,
+																												),
+																												func() any {
+																													return alAnd(
+																														xafContains(adt, "simp only [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; "),
+																														func() any {
+																															return alAnd(
+																																(!(alTruthy(xafContains(adt, "eval_ft")))),
+																																func() any {
+																																	return alAnd(
+																																		xafBeforeP(typed, var_, "theorem oracle_match : FuzzCheck.fuzz_main_typed = (-3) := "),
+																																		func() any {
+																																			return alAnd(
+																																				xafBeforeP(fast, "\nnamespace FuzzCheck\n", "\nvariable [AValModel]\n"),
+																																				func() any {
+																																					return xafBeforeP(fast, "import FuzzPrelude\n", "\nnamespace FuzzCheck\n")
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Append oracle_match proof to extracted td/<case-id>.lean and kernel-check via live Lean 4 (importing fresh td/FuzzPrelude.olean when available).
 // local
 // !caps: (!fs !exec !try)
@@ -1655,25 +1826,7 @@ func xafLeanCheckExtracted(leanBin string, td string, caseId string, nativeOut s
 		return alCat(caseId, " failed to read extracted Lean file: ", leanFile)
 	} else {
 		lsrc := alAt(rr, 1)
-		lint := xafFormatLeanInt(nativeOut)
-		hasTyped := xafContains(lsrc, "def fuzz_main_typed")
-		hasFuel := xafContains(lsrc, "def fuzz_main (fuel : Nat)")
-		hasCase := xafContains(lsrc, "aCaseHit")
-		hasFhelp := xafContains(lsrc, "def f_help")
-		caseLem := func() any { if alTruthy(hasCase) { return alCat("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n", "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n", "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n", "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n", "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n", "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n") }; return "" }()
-		simpArgs := func() any { if alTruthy(hasFhelp) { return "FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int" }; return "FuzzCheck.fuzz_main, aCaseHit_int" }()
-		tactic := func() any { if alTruthy(hasCase) { return alCat("by\n  first\n  | decide\n  | (simp only [", simpArgs, "]; decide)") }; return "by decide" }()
-		lhs := func() any {
-			if alTruthy(hasTyped) {
-				return "FuzzCheck.fuzz_main_typed"
-			} else if alTruthy(hasFuel) {
-				return "FuzzCheck.fuzz_main 100"
-			} else {
-				return "FuzzCheck.fuzz_main"
-			}
-		}()
-		rhs := func() any { if alTruthy(hasTyped) { return lint }; return alCat(".int ", lint) }()
-		thm := alCat(caseLem, "\n-- Differential fuzz oracle\n", "set_option linter.unusedSimpArgs false in\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n")
+		thm := xafLeanOracleThm(lsrc, nativeOut)
 		if (alTruthy(xafContains(lsrc, "sorry")) || alTruthy(xafContains(thm, "sorry"))) {
 			return alCat(caseId, " generated Lean file contains sorry")
 		} else {
@@ -1692,7 +1845,7 @@ func xafLeanCheckExtracted(leanBin string, td string, caseId string, nativeOut s
 				if alTruthy(useFast) {
 					fastFile := xafPathJoin(td, alCat(caseId, "_fast.lean"))
 					rest := alSub(lsrc, alLen(preludePrefix), alLen(lsrc))
-					fastSrc := alCat("import FuzzPrelude\nnamespace FuzzCheck\nset_option linter.unusedVariables false\n", rest, thm)
+					fastSrc := alCat(xafLeanFastHeader(), rest, thm)
 					writeFile(fastFile, fastSrc)
 					return sysExec([]any{"/usr/bin/env", leanPathEnv, leanBin, "-j", "2", fastFile}, "")
 				} else {
@@ -3773,6 +3926,9 @@ func xaCliMain() int64 {
 				return 1
 			} else if (alTruthy(selfTest) && (!alTruthy(xafIrSummarySelfTest()))) {
 				print("alien-fuzz: IR summary parser self-test failed")
+				return 1
+			} else if (alTruthy(selfTest) && (!alTruthy(xafLeanOracleTemplateSelfTest()))) {
+				print("alien-fuzz: Lean oracle template self-test failed")
 				return 1
 			} else {
 				leanSkip := alAnd(
