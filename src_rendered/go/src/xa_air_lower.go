@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 871 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 868 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6027,6 +6027,20 @@ func xaAirLPushListItems(xs any, itemTag any, extra any, acc any) any {
 	}
 }
 
+// Queue only potential assignment-containing children, preserving the scanner's visit order.
+// local
+func xaAirLPushSetqForms(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		e := alHead(xs)
+		return xaAirLPushSetqForms(
+			alTail(xs),
+			func() any { if pairp(e) { return alCons(e, acc) }; return acc }(),
+		)
+	}
+}
+
 // Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
 func xaAirLPushCondScan(cls any, acc any) any {
 	if (cls == nil) {
@@ -6036,10 +6050,7 @@ func xaAirLPushCondScan(cls any, acc any) any {
 		if (!(pairp(cl) && alTruthy(xaAirProperListP(cl)))) {
 			return xaAirLPushCondScan(alTail(cls), acc)
 		} else {
-			return xaAirLPushCondScan(
-				alTail(cls),
-				xaAirLPushListItems(alTail(cl), nil, nil, alCons(alHead(cl), acc)),
-			)
+			return xaAirLPushCondScan(alTail(cls), xaAirLPushSetqForms(cl, acc))
 		}
 	}
 }
@@ -6053,13 +6064,12 @@ func xaAirLPushCaseScan(cls any, acc any) any {
 		if (!(pairp(cl) && alTruthy(xaAirProperListP(cl)))) {
 			return xaAirLPushCaseScan(alTail(cls), acc)
 		} else {
-			return xaAirLPushCaseScan(alTail(cls), xaAirLPushListItems(alTail(cl), nil, nil, acc))
+			return xaAirLPushCaseScan(alTail(cls), xaAirLPushSetqForms(alTail(cl), acc))
 		}
 	}
 }
 
-// Iteratively walk a function body (stopping at `quote` and nested `lambda`) to collect all variable
-// names targeted by `__xa_setq`.
+// Find `__xa_setq` targets without descending into quoted data or nested lambdas.
 func xaAirLScanSetqLoop(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -6069,38 +6079,35 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 		if (!(pairp(e) && alTruthy(xaAirProperListP(e)))) {
 			return xaAirLScanSetqLoop(rem, acc)
 		} else if (!symbolp(alHead(e))) {
-			return xaAirLScanSetqLoop(xaAirLPushListItems(e, nil, nil, rem), acc)
+			return xaAirLScanSetqLoop(xaAirLPushSetqForms(e, rem), acc)
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alHead(e)
 			args := alTail(e)
-			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
+			if (alEq(hn, alSym("quote")) || alEq(hn, alSym("lambda")) || alEq(hn, alSym("__xa_vec_lit"))) {
 				return xaAirLScanSetqLoop(rem, acc)
-			} else if alEqual(hn, "__xa_setq") {
+			} else if alEq(hn, alSym("__xa_setq")) {
 				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
 				nacc := func() any { if (nm == nil) { return acc }; return xaSbPut(nm, true, acc) }()
-				nstk := func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }()
-				return xaAirLScanSetqLoop(nstk, nacc)
-			} else if alEqual(hn, "case") {
-				nstk := func() any { if pairp(args) { return alCons(alHead(args), xaAirLPushCaseScan(alTail(args), rem)) }; return rem }()
-				return xaAirLScanSetqLoop(nstk, acc)
-			} else if alEqual(hn, "cond") {
+				rhs := nth(1, args)
+				return xaAirLScanSetqLoop(func() any { if pairp(rhs) { return alCons(rhs, rem) }; return rem }(), nacc)
+			} else if alEq(hn, alSym("case")) {
+				tail := xaAirLPushCaseScan(alTail(args), rem)
+				return xaAirLScanSetqLoop(
+					func() any { if pairp(alHead(args)) { return alCons(alHead(args), tail) }; return tail }(),
+					acc,
+				)
+			} else if alEq(hn, alSym("cond")) {
 				return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
 			} else {
-				return xaAirLScanSetqLoop(xaAirLPushListItems(args, nil, nil, rem), acc)
+				return xaAirLScanSetqLoop(xaAirLPushSetqForms(args, rem), acc)
 			}
 		}
 	}
 }
 
-// Pre-scan a function or lambda body for `__xa_setq` targets, returning a name set or nil when the body
-// is purely immutable.
+// Pre-scan a function or lambda body (which may be entirely immutable) for `__xa_setq` targets.
 func xaAirLScanSetqNames(body any) any {
-	res := xaAirLScanSetqLoop(body, map[any]any{})
-	if (alLen(res) == 0) {
-		return nil
-	} else {
-		return res
-	}
+	return xaAirLScanSetqLoop(body, nil)
 }
 
 // Push every expression in a list onto a scope-aware AST worklist paired with the current bound-names set.
@@ -11762,14 +11769,16 @@ func xaAirLLowerDefsLoop(defs any, st any, acc any) any {
 }
 
 // Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-// self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
-// `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+// self-recursion divergence bit 64) and record intra-module callees.
+// Read the effect attribute once: `call.rt`/`tailcall.rt` honor an explicit override only when
+// `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
 func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, privP any, accEff any, callees any) any {
 	opstr := alStr(op)
 	info := xaAirOpInfo(op)
 	opEff := xaAirVOpEff(info)
-	attrEff := alTail(xaAirVAttrEffMask(attrs, 0, nil))
-	rgAttr := xaAirVGetAttr(attrs, "ret-guard")
+	ae := func() any { if (attrs == nil) { return alCons(nil, 0) }; return xaAirVAttrEffMask(attrs, 0, nil) }()
+	attrEff := alTail(ae)
+	rgAttr := func() any { if (attrs == nil) { return nil }; return xaAirVGetAttr(attrs, "ret-guard") }()
 	rgTrap := func() any { if ((!(rgAttr == nil)) && (!(alEqual(alTail(rgAttr), "any")))) { return 32 }; return 0 }()
 	if alTruthy(xaAirVCallOpP(opstr)) {
 		cname := xaAirVCalleeName(args)
@@ -11784,8 +11793,7 @@ func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, privP 
 		}
 	} else if (alEqual(opstr, "call.rt") || alEqual(opstr, "tailcall.rt")) {
 		callTrap := (func() any { if alEqual(opstr, "call.rt") { return 32 }; return 0 }() | rgTrap)
-		ae := xaAirVAttrEffMask(attrs, 0, nil)
-		useEff := func() any { if (alTruthy(privP) && alTruthy(alHead(ae))) { return alTail(ae) }; return (opEff | alTail(ae)) }()
+		useEff := func() any { if (alTruthy(privP) && alTruthy(alHead(ae))) { return attrEff }; return (opEff | attrEff) }()
 		return alCons(((accEff | useEff) | callTrap), callees)
 	} else if (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call")) {
 		return alCons((((accEff | opEff) | attrEff) | 32), callees)
@@ -11875,16 +11883,15 @@ func xaAirLTermSuccs(args any, blkidx any, acc any) any {
 	}
 }
 
-// Extract exception/handler successor block indices referenced by `h.catch.enter` instructions in a block.
+// Extract exceptional CFG successors from `h.catch.enter` instructions in a block.
+// It is the only instruction that carries the catch-entry flag used by the opcode table.
 func xaAirLCatchSuccs(insts any, i any, n any, blkidx any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
 		inst := alVecRef(insts, i)
 		op := xaAirInstOp(inst)
-		opstr := alStr(op)
-		flags := xaAirVOpFlags(xaAirOpInfo(op))
-		if ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter")) {
+		if alEqual(func() any { if stringp(op) { return op }; return alStr(op) }(), "h.catch.enter") {
 			args := xaAirInstArgs(inst)
 			a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
 			b := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("blk-ref"))) { return xaSbGetVal(xaAirVOpArg1(a0), blkidx) }; return nil }()
@@ -13302,7 +13309,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 		useParams := alHead(tr)
 		body3 := alTail(tr)
 		body4 := func() any {
-			if (xaAirLCmodHasStructParamP(ptypes, cmod) == nil) {
+			if (!alTruthy(guardP)) {
 				return body3
 			} else {
 				rp := xaAirLCmodRevParamTypes(useParams, ptypes, nil, nil)
@@ -15389,26 +15396,24 @@ func xaAirLCwCands(defs any, locals any, exports any, tfn any, acc any) any {
 	} else {
 		d := alHead(defs)
 		nm := nth(0, d)
-		lhit := func() any { if stringp(nm) { return xaSbGet(nm, locals) }; return nil }()
+		localP := alAnd(stringp(nm), func() any { return xaSbGetVal(nm, locals) })
+		keep := alAnd(
+			localP,
+			func() any {
+				return ((nth(5, d) == nil) &&
+					(!(alEqual(nm, tfn))) &&
+					(!alTruthy(xaAirLCwHookNameP(nm))) &&
+					(!(alTruthy(xaSbHasP(nm, exports)))) &&
+					(!(alTruthy(xaSbHasP(nm, acc)))))
+			},
+		)
+		guards := func() any { if alTruthy(keep) { return xaAirLCwGuards(d) }; return nil }()
 		return xaAirLCwCands(
 			alTail(defs),
 			locals,
 			exports,
 			tfn,
-			func() any {
-				if ((!(lhit == nil)) &&
-					(!(alTail(lhit) == nil)) &&
-					(nth(5, d) == nil) &&
-					(!(alEqual(nm, tfn))) &&
-					(!alTruthy(xaAirLCwHookNameP(nm))) &&
-					(!(alTruthy(xaSbHasP(nm, exports)))) &&
-					(alTruthy(xaAirLHasNonnilP(xaAirLCwGuards(d))) || pairp(nth(7, d))) &&
-					(!(alTruthy(xaSbHasP(nm, acc))))) {
-					return xaSbPut(nm, xaAirLCwGuards(d), acc)
-				} else {
-					return acc
-				}
-			}(),
+			func() any { if (alTruthy(keep) && (alTruthy(xaAirLHasNonnilP(guards)) || pairp(nth(7, d)))) { return xaSbPut(nm, guards, acc) }; return acc }(),
 		)
 	}
 }
@@ -16534,19 +16539,11 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 			sqs := xaAirLCwSetqSets(defs, nil)
 			ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
 			names := alTail(ir)
-			ctx0 := []any{
-				cands,
-				fnSigs,
-				map[any]any{},
-				map[any]any{},
-				xaAirLCwBotKinds(names, map[any]any{}),
-				map[any]any{},
-				nil,
-				nil,
-			}
+			bottoms := xaAirLCwBotKinds(names, map[any]any{})
+			ctx0 := []any{cands, fnSigs, map[any]any{}, map[any]any{}, bottoms, map[any]any{}, nil, nil}
 			fx_2 := xaAirLCwFix(
 				names,
-				xaAirLCwBotKinds(names, map[any]any{}),
+				bottoms,
 				alHead(ir),
 				ctx0,
 				alWrap((alWrap((8 * xaListLen(names))) + 64)),
@@ -17614,31 +17611,90 @@ func xaAirH2lMarkInstBlkrefs(ops any, acc any) any {
 	}
 }
 
-// Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
-func xaAirH2lScanInstBlkrefs(insts any, i any, n any, acc any) any {
+// Collect instruction-level edges, region barriers and vector-shape eligibility in one walk.
+// Once an instruction names a block or opens/closes a region, vector analysis is disabled.
+// local
+func xaAirH2lScanInstMeta(insts any, i any, n any, subst any, valtbl any, blocks any, irefs any, region any, cls any) any {
 	if (i >= n) {
-		return acc
+		return []any{irefs, region, cls}
 	} else {
-		return xaAirH2lScanInstBlkrefs(
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		args := xaAirInstArgs(ins)
+		nextRefs := xaAirH2lMarkInstBlkrefs(args, irefs)
+		nextRegion := alOr(
+			region,
+			func() any {
+				return (alEqual(op, "h.arena.enter") ||
+					alEqual(op, "h.arena.exit") ||
+					alEqual(op, "h.catch.enter") ||
+					alEqual(op, "h.catch.exit"))
+			},
+		)
+		nextCls := func() any {
+			if (alTruthy(nextRegion) || (!(nextRefs == nil))) {
+				return alSym("none")
+			} else if alEq(cls, alSym("fbip")) {
+				return cls
+			} else if alTruthy(xaAirH2lVsFbipP(op, args)) {
+				return alSym("fbip")
+			} else if (alEq(cls, alSym("none")) && (!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) == nil))) {
+				return alSym("ok")
+			} else {
+				return cls
+			}
+		}()
+		return xaAirH2lScanInstMeta(
 			insts,
 			alWrap((i + 1)),
 			n,
-			xaAirH2lMarkInstBlkrefs(xaAirInstArgs(alVecRef(insts, i)), acc),
+			subst,
+			valtbl,
+			blocks,
+			nextRefs,
+			nextRegion,
+			nextCls,
 		)
 	}
 }
 
-// One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
-func xaAirH2lScanEdges(blocks any, b any, nb any, emap any, irefs any) any {
+// Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
+// local
+func xaAirH2lScanMeta(blocks any, b any, nb any, subst any, valtbl any, emap any, irefs any, region any, cls any) any {
 	if (b >= nb) {
-		return alCons(emap, irefs)
+		return []any{
+			alCons(emap, func() any { if (irefs == nil) { return map[any]any{} }; return irefs }()),
+			region,
+			cls,
+		}
 	} else {
 		blk := alVecRef(blocks, b)
 		term := xaAirBlkTerm(blk)
 		insts := xaAirBlkInsts(blk)
 		nemap := func() any { if (term == nil) { return emap }; return xaAirH2lRecEdgeArgs(xaAirTermArgs(term), b, emap) }()
-		nirefs := xaAirH2lScanInstBlkrefs(insts, 0, alLen(insts), irefs)
-		return xaAirH2lScanEdges(blocks, alWrap((b + 1)), nb, nemap, nirefs)
+		meta := xaAirH2lScanInstMeta(
+			insts,
+			0,
+			alLen(insts),
+			subst,
+			valtbl,
+			blocks,
+			irefs,
+			alOr(region, func() any { return xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") }),
+			cls,
+		)
+		return xaAirH2lScanMeta(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			subst,
+			valtbl,
+			nemap,
+			alHead(meta),
+			nth(1, meta),
+			nth(2, meta),
+		)
 	}
 }
 
@@ -17904,7 +17960,7 @@ func xaAirH2lMpMerge(ks any, pk any, kindMap any) any {
 
 // Edge-based kinds for params of multi-predecessor blocks (loop headers, joins): a param gets the join of the kinds
 // every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
-// edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop tag checks on loop-carried typed counters,
+// edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
 // accumulators and lists (a `list` param tested non-nil is a pair).
 func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 	cands := xaAirH2lMpCands(blocks, 1, nb, alHead(sc), alTail(sc), nil)
@@ -23998,40 +24054,6 @@ func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, fp any, seed an
 	)
 }
 
-// Check whether a block contains any arena or catch region enter/exit instruction.
-func xaAirH2lInstsHasRegionP(insts []any, i int64, n int64) bool {
-	if (i >= n) {
-		return nil
-	} else {
-		op := alStr(xaAirInstOp(alVecRef(insts, i)))
-		if (alEqual(op, "h.arena.enter") ||
-			alEqual(op, "h.arena.exit") ||
-			alEqual(op, "h.catch.enter") ||
-			alEqual(op, "h.catch.exit")) {
-			return true
-		} else {
-			return xaAirH2lInstsHasRegionP(insts, alWrap((i + 1)), n)
-		}
-	}
-}
-
-// Check whether a function contains any region or handler block (which disables shared trap blocks
-// across region boundaries).
-func xaAirH2lFnHasRegionP(blocks []any, b int64, nb int64) bool {
-	if (b >= nb) {
-		return nil
-	} else {
-		blk := alVecRef(blocks, b)
-		insts := xaAirBlkInsts(blk)
-		if (alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ||
-			alTruthy(xaAirH2lInstsHasRegionP(insts, 0, alLen(insts)))) {
-			return true
-		} else {
-			return xaAirH2lFnHasRegionP(blocks, alWrap((b + 1)), nb)
-		}
-	}
-}
-
 // Append all deferred per-function shared cold trap blocks at the end of the lowered function.
 func xaAirH2lEmitSharedTrapBlks(ents any, st any) any {
 	if (ents == nil) {
@@ -24145,40 +24167,6 @@ func xaAirH2lVsFbipP(op any, args any) any {
 			)
 		},
 	)
-}
-
-// Classify the vector-shape analysis: 'none (no vector reads), 'ok, or 'fbip (no read reuse).
-// Callers exclude body-level control transfers using the block-reference set from xa-air-h2l-scan-edges.
-func xaAirH2lVsScanBlks(blocks any, b any, nb any, subst any, valtbl any, cls any) any {
-	if (b >= nb) {
-		return cls
-	} else {
-		insts := xaAirBlkInsts(alVecRef(blocks, b))
-		r := xaAirH2lVsScanInsts(insts, 0, alLen(insts), subst, valtbl, blocks, cls)
-		if alEq(r, alSym("fbip")) {
-			return r
-		} else {
-			return xaAirH2lVsScanBlks(blocks, alWrap((b + 1)), nb, subst, valtbl, r)
-		}
-	}
-}
-
-// Scan a block for vector reads or FBIP. The latter decides the function's classification immediately.
-func xaAirH2lVsScanInsts(insts any, i any, n any, subst any, valtbl any, blocks any, cls any) any {
-	if (i >= n) {
-		return cls
-	} else {
-		ins := alVecRef(insts, i)
-		op0 := xaAirInstOp(ins)
-		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-		if alTruthy(xaAirH2lVsFbipP(op, xaAirInstArgs(ins))) {
-			return alSym("fbip")
-		} else if (alEq(cls, alSym("none")) && (!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) == nil))) {
-			return xaAirH2lVsScanInsts(insts, alWrap((i + 1)), n, subst, valtbl, blocks, alSym("ok"))
-		} else {
-			return xaAirH2lVsScanInsts(insts, alWrap((i + 1)), n, subst, valtbl, blocks, cls)
-		}
-	}
 }
 
 // Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
@@ -24813,13 +24801,11 @@ func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl
 // Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
 // reused one (merged into the substitution map) and `vs` is the 9-slot H->L state vector
 // `(vec skip inb hdr-cur hdr-ends idom cmpk edge-hdrs fuse plain-insts)`; nil when the function has no vector reads.
-func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any) any {
-	blocks := xaAirFnBlocks(fn)
-	nb := alLen(blocks)
-	cls := func() any { if (nb == 0) { return alSym("none") }; return xaAirH2lVsScanBlks(blocks, 0, nb, subst, valtbl, alSym("none")) }()
+func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any {
 	if alEq(cls, alSym("none")) {
 		return nil
 	} else {
+		blocks := xaAirFnBlocks(fn)
 		cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
 		predsM := nth(0, cr)
 		idom := nth(2, cr)
@@ -25279,15 +25265,16 @@ func xaAirH2lFnWithData(fn any, dataMap any) any {
 		map[any]any{},
 		dataMap,
 	)
-	escan := xaAirH2lScanEdges(blocks, 0, nb, map[any]any{}, map[any]any{})
+	meta := xaAirH2lScanMeta(blocks, 0, nb, alHead(sr), valtbl, map[any]any{}, nil, nil, alSym("none"))
+	escan := alHead(meta)
 	kmap1 := xaAirH2lPropMultiPred(
 		blocks,
 		nb,
 		escan,
 		xaAirH2lPropSinglePred(blocks, 1, nb, alHead(escan), alTail(escan), nth(1, sr)),
 	)
-	hasReg := xaAirH2lFnHasRegionP(blocks, 0, nb)
-	vsr := func() any { if (alTruthy(hasReg) || (alLen(alTail(escan)) > 0)) { return nil }; return xaAirH2lVsAnalyze(fn, alHead(sr), valtbl, dataMap) }()
+	hasReg := nth(1, meta)
+	vsr := func() any { if (alTruthy(hasReg) || (alLen(alTail(escan)) > 0)) { return nil }; return xaAirH2lVsAnalyze(fn, alHead(sr), valtbl, dataMap, nth(2, meta)) }()
 	subst0 := func() any { if (vsr == nil) { return alHead(sr) }; return xaAirH2lVsMergeSubst(mapKeys(alHead(vsr)), alHead(vsr), alHead(sr)) }()
 	fsel := func() any { if alTruthy(hasReg) { return []any{map[any]any{}, map[any]any{}, nil} }; return xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl) }()
 	conv0 := alHead(fsel)
