@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 923 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 926 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5579,14 +5579,14 @@ func xaAirLEmitFfiColdJoin(rtName any, vnames any, bCold any, bJoin any, st any)
 	return alCons(alHead(resr), xaAirLOpenBlk(bJoin, []any{[]any{alHead(resr), "val", nil}}, nil, alTail(resr)))
 }
 
-// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
-// fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
+// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+// using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	bc := xaAirLFreshBlk("ffcl_", st)
 	bj := xaAirLFreshBlk("ffjn_", alTail(bc))
 	bCold := alHead(bc)
 	bJoin := alHead(bj)
-	st0 := alTail(bj)
+	st0 := func() any { if alEqual(rtName, "rt_ffi_ptr_add") { return alTail(bj) }; return xaAirLEmitSb2Br(bCold, alTail(bj)) }()
 	pv := nth(0, vnames)
 	offv := nth(1, vnames)
 	if alEqual(rtName, "rt_ffi_ptr_add") {
@@ -6053,7 +6053,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		rty := nth(2, data)
 		inTail := nth(3, data)
 		wantMv := nth(4, data)
-		st0 := xaAirLStAddCap(st, 512)
+		st0 := xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512))
 		mr := xaAirLExtMarshalArgs(vnames, params, nil, 0, st0)
 		rawOps := nth(0, mr)
 		cstrCnt := nth(1, mr)
@@ -13043,8 +13043,8 @@ func xaAirLExtMarshalOne(v any, ty any, st any) any {
 	}
 }
 
-// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
-// (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
+// trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
 func xaAirLLowerFfiCb(expr any, inTail any, wantMv any, kstk any, st any) any {
 	if (!alTruthy(xaFfiCbCanonP(expr))) {
 		return xaAirLCont([]any{alSym("err"), "air-lower: malformed internal ffi-callback form"}, kstk, st)
@@ -13061,7 +13061,7 @@ func xaAirLLowerFfiCb(expr any, inTail any, wantMv any, kstk any, st any) any {
 				st,
 			)
 		} else {
-			st0 := xaAirLStAddCap(st, 512)
+			st0 := xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512))
 			ra := xaAirLEmit1("cba", "i64", "l.sym.addr", []any{[]any{alSym("imm-sym"), lbl}}, st0)
 			rv := xaAirLEmit1(
 				"cbv",
@@ -27388,5 +27388,48 @@ func xaAirLowerToLText(modName any, src any) any {
 			return xaAirOk(xaAirPrintMod(alTail(lr)))
 		}
 	}
+}
+
+// Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
+// no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
+func xaAirLEmitSb2Test(st any) any {
+	sr := xaAirLEmit1(
+		"sbm",
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		st,
+	)
+	return xaAirLEmit1(
+		"sbc",
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), 2}},
+		alTail(sr),
+	)
+}
+
+// Emit the Tier-1 gate ahead of an `extern-c` call or an `ffi-callback` address: under a Tier-1 sandbox a cold block
+// traps "Capability violation" (trap kind `cap`). The normal path is one TC load, a compare and a not-taken branch;
+// returns the state positioned in the passing block.
+func xaAirLEmitFfiSbGate(st any) any {
+	cr := xaAirLEmitSb2Test(st)
+	bt := xaAirLFreshBlk("sbt_", alTail(cr))
+	bo := xaAirLFreshBlk("sbo_", alTail(bt))
+	__th_1 := alTail(bo)
+	__th_2 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cr), alHead(bt), alHead(bo)), __th_1)
+	__th_3 := xaAirLOpenBlk(alHead(bt), nil, []any{"cold"}, __th_2)
+	__th_4 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "cap"}}, nil, nil), __th_3)
+	return xaAirLOpenBlk(alHead(bo), nil, nil, __th_4)
+}
+
+// Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
+// raises "Capability violation"); returns the state positioned in a fresh fall-through block.
+func xaAirLEmitSb2Br(bTier1 any, st any) any {
+	cr := xaAirLEmitSb2Test(st)
+	bo := xaAirLFreshBlk("sbo_", alTail(cr))
+	__th_1 := alTail(bo)
+	__th_2 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cr), bTier1, alHead(bo)), __th_1)
+	return xaAirLOpenBlk(alHead(bo), nil, nil, __th_2)
 }
 
