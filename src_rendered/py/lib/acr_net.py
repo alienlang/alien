@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 41 effectful]
+# [Alien pure view (python) | 89 fns, 0 structs | 49 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_net
 
-# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 # Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type AcrNet__FdPort = tuple[int, int]
@@ -128,11 +128,42 @@ def acr_net____acr_rt_tcp_close(fd: int) -> bool:
     else:
         return al_bool((fd >= 0))
 
+# Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
+# local
+# !caps: !io
+def acr_net____acr_rt_monotonic_ns(unused: int) -> int:
+    return al_wrap((sys_time_ns() + unused))
+
+# Returns monotonic nanoseconds for idle expiry and deadlines, never wall-clock time.
+# !caps: !io
+def acr_net__acr_monotonic_ns() -> int:
+    return acr_net____acr_rt_monotonic_ns(0)
+
+# Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
+# local
+# !caps: !io
+def acr_net____acr_rt_tcp_listen_reuseport(port: int) -> AcrNet__FdPort | None:
+    _t = sys_time_ns()
+    if al_num_eq(_t, 0):
+        return None
+    else:
+        return cons(port, 0)
+
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
 def acr_net____acr_rt_tcp6_listen(port: int) -> AcrNet__FdPort | None:
+    _t = sys_time_ns()
+    if al_num_eq(_t, 0):
+        return None
+    else:
+        return cons(port, 0)
+
+# Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
+# local
+# !caps: !io
+def acr_net____acr_rt_tcp6_listen_reuseport(port: int) -> AcrNet__FdPort | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -230,6 +261,18 @@ def acr_net__acr_tcp_read_opt(fd: int, max_bytes: int, timeout_ms: int) -> str |
 def acr_net__acr_tcp_write_opt(fd: int, data: str, timeout_ms: int) -> int | None:
     return acr_net____acr_rt_tcp_write(fd, data, timeout_ms)
 
+# Listen on IPv4 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+# Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+# !caps: !io
+def acr_net__acr_tcp_listen_reuseport_opt(port: int) -> AcrNet__FdPort | None:
+    return acr_net____acr_rt_tcp_listen_reuseport(port)
+
+# Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
+# !caps: !io
+def acr_net__acr_tcp_listen_reuseport[R](port: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_listen_reuseport(port))
+    return v
+
 # Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 # Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
 # !caps: !io
@@ -241,6 +284,18 @@ def acr_net__acr_tcp6_listen_opt(port: int) -> AcrNet__FdPort | None:
 # !caps: !io
 def acr_net__acr_tcp6_connect_opt(host: str, port: int, timeout_ms: int) -> int | None:
     return acr_net____acr_rt_tcp6_connect(host, port, timeout_ms)
+
+# Listen on IPv6 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+# Strict Wave-T7 nullable variant.
+# !caps: !io
+def acr_net__acr_tcp6_listen_reuseport_opt(port: int) -> AcrNet__FdPort | None:
+    return acr_net____acr_rt_tcp6_listen_reuseport(port)
+
+# Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
+# !caps: !io
+def acr_net__acr_tcp6_listen_reuseport[R](port: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp6_listen_reuseport(port))
+    return v
 
 # Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 # Strict Wave-T7 nullable variant returning (? (pair i64 i64)).

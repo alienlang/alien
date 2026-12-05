@@ -171,8 +171,12 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_exit_signal", "actors", 2}
 		} else if alEqual(b, "__acr_rt_demonitor") {
 			return []any{"rt_acr_demonitor", "actors", 1}
+		} else if alEqual(b, "__acr_rt_monotonic_ns") {
+			return []any{"rt_acr_monotonic_ns", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp_listen") {
 			return []any{"rt_acr_tcp_listen", "io", 1}
+		} else if alEqual(b, "__acr_rt_tcp_listen_reuseport") {
+			return []any{"rt_acr_tcp_listen_reuseport", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp_accept") {
 			return []any{"rt_acr_tcp_accept", "io", 2}
 		} else if alEqual(b, "__acr_rt_tcp_connect") {
@@ -185,6 +189,8 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_tcp_close", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp6_listen") {
 			return []any{"rt_acr_tcp6_listen", "io", 1}
+		} else if alEqual(b, "__acr_rt_tcp6_listen_reuseport") {
+			return []any{"rt_acr_tcp6_listen_reuseport", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp6_connect") {
 			return []any{"rt_acr_tcp6_connect", "io", 3}
 		} else if alEqual(b, "__acr_rt_udp_bind") {

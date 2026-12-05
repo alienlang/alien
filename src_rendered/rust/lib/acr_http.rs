@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 125 fns, 6 structs | 61 effectful]
-// effects: spawn=6
+// [Alien pure view (rust) | 145 fns, 8 structs | 77 effectful]
+// effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
@@ -82,6 +82,28 @@ pub mod acr_http {
     /// Messages accepted by the HTTPS connection reaper: (list 'accept-tls conn), (list 'track-writer wpid),
     /// (list 'closed conn-pid) and (list 'stop reply-to).
     pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, tls::Tlsconnection, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>)>>;
+
+    /// The manager transfers idle sockets; callers perform all connect/write/read operations.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum HttpPoolCmd {
+        HttpPoolCheckout(Pid<HttpPoolReply>, i64, String, i64),
+        HttpPoolClaim(Pid<HttpPoolReply>),
+        HttpPoolCheckin(Pid<HttpPoolReply>, i64, String, Option<i64>, bool, bool),
+        HttpPoolStats(Pid<HttpPoolReply>, i64),
+        HttpPoolStop(Pid<HttpPoolReply>, i64),
+    }
+
+    /// A client response has textual fields, a numeric status, and normalized response headers.
+    pub type HttpResponseValue = AlienVal<(String, i64, HashMap<String, AlienVal<(String, Vec<String>)>>)>;
+
+    /// Replies are correlated with the pool PID so independent pools can share a caller mailbox.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum HttpPoolReply {
+        HttpPoolSocket(Pid<HttpPoolCmd>, i64, Option<i64>),
+        HttpPoolReturned(Pid<HttpPoolCmd>, i64),
+        HttpPoolCounts(Pid<HttpPoolCmd>, i64, HashMap<Symbol, i64>),
+        HttpPoolStopped(Pid<HttpPoolCmd>, i64),
+    }
 
     /// Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
     pub struct HttpsSession {
@@ -822,36 +844,6 @@ pub mod acr_http {
         }
     }
 
-    /// Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
-    /// parser; the exact Connection line proves there are no body-framing fields or close tokens.
-    // local
-    fn parse_common_request_headers(raw: String, pos: i64, n: i64) -> Option<HashMap<String, String>> {
-        if (!(al_truthy(string_eq_at(raw, pos, "Host: ")))) {
-            None
-        } else {
-            let value_start = al_wrap((pos + 6));
-            let host_eol = string_find(raw, "\r\n", value_start);
-            let conn_pos = al_wrap((host_eol + 2));
-            if ((host_eol >= value_start) &&
-                (n == al_wrap((conn_pos + 22))) &&
-                al_truthy(string_eq_at(raw, conn_pos, "Connection: keep-alive")) &&
-                al_truthy(no_ctl_loop(raw, value_start, host_eol))) {
-                let lo = trim_left_idx(raw, value_start, host_eol);
-                let hi = trim_right_idx(raw, lo, host_eol);
-                HashMap::from([
-                    ("host", if (lo == hi) {
-                        ""
-                    } else {
-                        (&raw[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    }),
-                    ("connection", "keep-alive")
-                ])
-            } else {
-                None
-            }
-        }
-    }
-
     /// Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
     // local
     fn intern_method(raw: String, lo: i64, hi: i64) -> String {
@@ -1013,56 +1005,74 @@ pub mod acr_http {
         }
     }
 
-    /// Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
-    /// #('ok header-block rest-buf) or #(err-tag detail "").
+    /// Finds the delimiter within max-bytes without copying the head, returning buffer and offset.
     // local
     // !caps: !io
-    fn read_header_block(fd: i64, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> RdRes {
+    fn read_header_range(fd: i64, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> (Symbol, String, i64) {
         let blen = buf.len();
         if (blen == 0) {
             let rem = al_wrap((max_bytes + 4));
             let want = (if (rem < 4096) { rem } else { 4096 });
             let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
             if chunk.is_none() {
-                vec![sym("timeout"), "header read timeout", ""]
+                vec![sym("timeout"), "header read timeout", 0]
             } else if (chunk.len() == 0) {
-                vec![sym("eof"), "clean eof", ""]
+                vec![sym("eof"), "clean eof", 0]
             } else {
-                read_header_block(fd, chunk, max_bytes, timeout_ms, 0)
+                read_header_range(fd, chunk, max_bytes, timeout_ms, 0)
             }
         } else {
             let idx = string_find(buf, "\r\n\r\n", scan_from);
             if (idx >= 0) {
                 if (idx > max_bytes) {
-                    vec![sym("too-large"), "header too large", ""]
+                    vec![sym("too-large"), "header too large", 0]
                 } else {
-                    let after = al_wrap((idx + 4));
-                    vec![
-                        sym("ok"),
-                        (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                        if (after == blen) {
-                            ""
-                        } else {
-                            (&buf[after..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                        }
-                    ]
+                    vec![sym("ok"), buf, idx]
                 }
             } else if (blen >= al_wrap((max_bytes + 4))) {
-                vec![sym("too-large"), "header too large", ""]
+                vec![sym("too-large"), "header too large", 0]
             } else {
                 let rem = al_wrap((al_wrap((max_bytes + 4)) - blen));
                 let want = (if (rem < 4096) { rem } else { 4096 });
                 let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
                 if chunk.is_none() {
-                    vec![sym("timeout"), "header read timeout", ""]
+                    vec![sym("timeout"), "header read timeout", 0]
                 } else if (chunk.len() == 0) {
-                    vec![sym("eof-partial"), "unexpected eof in headers", ""]
+                    vec![sym("eof-partial"), "unexpected eof in headers", 0]
                 } else {
                     let next_buf = concat(buf, chunk);
                     let next_scan = (if (blen > 3) { al_wrap((blen - 3)) } else { 0 });
-                    read_header_block(fd, next_buf, max_bytes, timeout_ms, next_scan)
+                    read_header_range(fd, next_buf, max_bytes, timeout_ms, next_scan)
                 }
             }
+        }
+    }
+
+    /// Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
+    // local
+    fn after_header(buf: String, idx: i64) -> String {
+        let start = al_wrap((idx + 4));
+        let n = buf.len();
+        if (start == n) {
+            ""
+        } else {
+            (&buf[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+
+    /// Materializes both parts for consumers that need an independent header string.
+    // local
+    // !caps: !io
+    fn read_header_block(fd: i64, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> RdRes {
+        let hr = read_header_range(fd, buf, max_bytes, timeout_ms, scan_from);
+        if al_eq(al_at(hr, 0), sym("ok")) {
+            vec![
+                sym("ok"),
+                (&(al_at(hr, 1))[0..al_at(hr, 2)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                after_header(al_at(hr, 1), al_at(hr, 2))
+            ]
+        } else {
+            vec![al_at(hr, 0), al_at(hr, 1), ""]
         }
     }
 
@@ -2071,8 +2081,38 @@ pub mod acr_http {
         ((route_method == "*") || (route_method == req_method))
     }
 
-    /// Dispatches req against routes list: supports (list 'prefix method prefix handler)
-    /// and (list method pattern handler) where trailing "*" denotes a prefix route.
+    /// Normalizes trailing-star patterns at router construction, not on every request.
+    // local
+    fn normalize_routes<R>(routes: Vec<R>, acc: Vec<R>) -> Vec<R> {
+        if routes.is_none() {
+            reverse(acc)
+        } else {
+            let route = (if (0 == 1) { sym("route") } else { head(routes) });
+            if (pairp(route) && (!(al_eq(head(route), sym("prefix"))))) {
+                let pattern = nth(1, route);
+                let n = (if stringp(pattern) { pattern.len() } else { 0 });
+                if ((n > 0) && (al_at(pattern, al_wrap((n - 1))) == 42)) {
+                    let normalized = if (0 == 1) {
+                        sym("route")
+                    } else {
+                        vec![
+                            sym("prefix"),
+                            nth(0, route),
+                            (&pattern[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            nth(2, route)
+                        ]
+                    };
+                    normalize_routes(tail(routes), cons(normalized, acc))
+                } else {
+                    normalize_routes(tail(routes), cons(head(routes), acc))
+                }
+            } else {
+                normalize_routes(tail(routes), cons(head(routes), acc))
+            }
+        }
+    }
+
+    /// Dispatches exact and normalized prefix routes in original declaration order.
     // local
     // !caps: (!io !actors !dyn)
     fn router_dispatch_loop<R, V, W>(routes: Vec<R>, req: HashMap<Symbol, V>, method: String, path: String) -> HashMap<Symbol, W> {
@@ -2093,9 +2133,7 @@ pub mod acr_http {
                 let rm = nth(0, r0);
                 let rp = nth(1, r0);
                 let rfn = nth(2, r0);
-                let rplen = rp.len();
-                let matched = (if (!(al_truthy(route_method_ok_p(rm, method)))) { None } else { (if ((rplen > 0) && (al_at(rp, al_wrap((rplen - 1))) == 42)) { starts_with_p(path, (&rp[0..al_wrap((rplen - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { (path == rp) }) });
-                if al_truthy(matched) {
+                if (al_truthy(route_method_ok_p(rm, method)) && (path == rp)) {
                     rfn(req)
                 } else {
                     router_dispatch_loop(tail(routes), req, method, path)
@@ -2109,9 +2147,10 @@ pub mod acr_http {
     /// Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
     // !caps: (!io !actors !dyn)
     pub fn acr_http_router<R, V, W>(routes: Vec<R>) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
+        let normalized = normalize_routes(routes, None);
         (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
             let rq = (if (0 == 1) { sym("req") } else { req });
-            router_dispatch_loop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")))
+            router_dispatch_loop(normalized, req, rq.get(sym(":method")), rq.get(sym(":path")))
         })
     }
 
@@ -2125,28 +2164,18 @@ pub mod acr_http {
         let max_body = cfg.get(sym(":max-body-bytes"));
         let rd_tmo = cfg.get(sym(":read-timeout-ms"));
         let wr_tmo = cfg.get(sym(":write-timeout-ms"));
-        let hr = read_header_block(fd, buf, max_hdr, rd_tmo, 0);
+        let hr = read_header_range(fd, buf, max_hdr, rd_tmo, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
             vec![al_at(hr, 0), al_at(hr, 1), None, ""]
         } else {
             let hdr_block = al_at(hr, 1);
-            let rest0 = al_at(hr, 2);
-            let hblen = hdr_block.len();
-            let first_crlf = string_find(hdr_block, "\r\n", 0);
-            let rline_end = (if (first_crlf >= 0) { first_crlf } else { hblen });
-            let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
-            let common_headers = parse_common_request_headers(hdr_block, hdr_start, hblen);
-            let rl = if ((!common_headers.is_none()) || al_truthy(head_framing_ok_p(hdr_block))) {
-                parse_request_line_range(hdr_block, rline_end)
-            } else {
-                vec![sym("err"), "invalid header framing", "", "", ""]
-            };
+            let hblen = al_at(hr, 2);
+            let rest0 = after_header(hdr_block, hblen);
+            let rline_end = string_find(hdr_block, "\r\n", 0);
+            let hdr_start = al_wrap((rline_end + 2));
+            let rl = parse_request_line_range(hdr_block, rline_end);
             let headers = if al_eq(al_at(rl, 0), sym("ok")) {
-                if common_headers.is_none() {
-                    parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, true)
-                } else {
-                    common_headers
-                }
+                parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, true)
             } else {
                 None
             };
@@ -2159,10 +2188,10 @@ pub mod acr_http {
                 let path = al_at(rl, 2);
                 let query = al_at(rl, 3);
                 let version = al_at(rl, 4);
-                let ka = (if (!common_headers.is_none()) { true } else { should_keep_alive_p(version, headers) });
-                let has_te = (common_headers.is_none() && headers.contains_key("transfer-encoding"));
+                let ka = should_keep_alive_p(version, headers);
+                let has_te = headers.contains_key("transfer-encoding");
                 let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
-                let has_cl = (common_headers.is_none() && headers.contains_key("content-length"));
+                let has_cl = headers.contains_key("content-length");
                 if (al_truthy(has_te) && al_truthy(has_cl)) {
                     vec![sym("bad-request"), "conflicting transfer-encoding and content-length", None, ""]
                 } else if al_truthy(has_te) {
@@ -2434,63 +2463,141 @@ pub mod acr_http {
         accept_loop_actor(lfd, reaper, poll_ms)
     }
 
-    /// Binds, supervises and wires the server actors for acr-http-start, returning the handle map or nil.
+    /// Closes every listener acquired by this server, including partial groups on bind failure.
+    // local
+    // !caps: !io
+    fn close_http_listeners(listeners: Vec<i64>) -> bool {
+        if listeners.is_none() {
+            true
+        } else {
+            net::acr_tcp_close(head(listeners));
+            close_http_listeners(tail(listeners))
+        }
+    }
+
+    /// Binds the rest of a reuseport group to the first socket's address and actual port.
+    // local
+    // !caps: !io
+    fn bind_http_listeners(port: i64, remaining: i64, listeners: Vec<i64>) -> Vec<i64> {
+        if (remaining <= 0) {
+            reverse(listeners)
+        } else {
+            let lp = net::acr_tcp_listen_reuseport_opt(port);
+            if lp.is_none() {
+                close_http_listeners(listeners);
+                None
+            } else {
+                bind_http_listeners(port, al_wrap((remaining - 1)), cons(head(lp), listeners))
+            }
+        }
+    }
+
+    /// Repeats a shared listener for concurrent accept actors without binding the port again.
+    // local
+    fn http_shared_listeners(fd: i64, n: i64) -> Vec<i64> {
+        if (n <= 0) {
+            None
+        } else {
+            cons(fd, http_shared_listeners(fd, al_wrap((n - 1))))
+        }
+    }
+
+    /// Builds supervisor specs for all listeners so shutdown covers the entire group.
     // local
     // !caps: (!io !actors !dyn)
-    fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
-        let lp = net::acr_tcp_listen_opt(port);
+    fn http_listener_specs<E>(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64, acc: Vec<E>) -> Vec<E> {
+        if listeners.is_none() {
+            acc
+        } else {
+            let spec = if (0 == 1) {
+                sym("spec")
+            } else {
+                vec![sym("http-listener"), accept_loop_actor, vec![head(listeners), reaper, poll_ms]]
+            };
+            http_listener_specs(tail(listeners), reaper, poll_ms, cons(spec, acc))
+        }
+    }
+
+    /// Acquires all listeners before starting actors, returning nil if any bind fails.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>, n: i64, reuseport: bool) -> Option<HashMap<Symbol, X>> {
+        let lp = if al_truthy(reuseport) {
+            net::acr_tcp_listen_reuseport_opt(port)
+        } else {
+            net::acr_tcp_listen_opt(port)
+        };
         if lp.is_none() {
             None
         } else {
             let lfd = head(lp);
             let bound_port = tail(lp);
-            let cfg = HashMap::from([
-                (sym(":read-timeout-ms"), opt_i64(opts, sym(":read-timeout-ms"), 15000)),
-                (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
-                (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
-                (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
-                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
-            ]);
-            let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
-            let reaper = spawn(
-                (|| {
-                    conn_reaper_loop(handler, cfg, self_(), HashMap::new())
-                }),
+            let listeners = if al_truthy(reuseport) {
+                bind_http_listeners((if (port < 0) { al_wrap((0 - bound_port)) } else { bound_port }), al_wrap((n - 1)), vec![lfd])
+            } else {
+                vec![lfd]
+            };
+            let accept_listeners = (if al_truthy(reuseport) { listeners } else { http_shared_listeners(lfd, n) });
+            if listeners.is_none() {
                 None
-            );
-            let specs = vec![vec![sym("http-listener"), accept_loop_actor, vec![lfd, reaper, poll_ms]]];
-            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
-            let _ready = {
+            } else {
+                let cfg = HashMap::from([
+                    (sym(":read-timeout-ms"), opt_i64(opts, sym(":read-timeout-ms"), 15000)),
+                    (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
+                    (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
+                    (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
+                    (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
+                ]);
+                let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
+                let reaper = spawn(
+                    (|| {
+                        conn_reaper_loop(handler, cfg, self_(), HashMap::new())
+                    }),
+                    None
+                );
+                let specs = http_listener_specs(accept_listeners, reaper, poll_ms, None);
+                let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+                let handle = hrec(HashMap::from([
+                    (sym(":lfd"), lfd),
+                    (sym(":listeners"), listeners),
+                    (sym(":port"), bound_port),
+                    (sym(":sup"), sup_pid),
+                    (sym(":reaper"), reaper)
+                ]));
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
                     None => {
-                        sym("timeout")
+                        acr_http_stop(handle);
+                        None
                     }
                     Some(__xar_m) => {
                         if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-ready")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                             (|p| (p == sup_pid))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
-                            sym("ok")
+                            handle
                         } else {
                             None
                         }
                     }
                 }
-            };
-            hrec(HashMap::from([
-                (sym(":lfd"), lfd),
-                (sym(":port"), bound_port),
-                (sym(":sup"), sup_pid),
-                (sym(":reaper"), reaper)
-            ]))
+            }
         }
     }
 
-    /// Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
-    /// Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
+    /// Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
+    /// :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
     // !caps: (!io !actors !dyn)
     pub fn acr_http_start<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> R {
-        let srv = (if (0 == 1) { sym("server") } else { http_start_impl(port, handler, opts) });
+        let n = opt_i64(opts, sym(":acceptors"), (if (port < 0) { 1 } else { 4 }));
+        let reuseport = (
+            mapp(opts) &&
+            (opts.contains_key(sym(":reuseport")) && (!opts.get(sym(":reuseport")).is_none()))
+        );
+        let srv = if (0 == 1) {
+            sym("server")
+        } else {
+            http_start_impl(port, handler, opts, (if (n < 1) { 1 } else { (if (n > 16) { 16 } else { n }) }), reuseport)
+        };
         srv
     }
 
@@ -2512,7 +2619,7 @@ pub mod acr_http {
         h.get(sym(":port"))
     }
 
-    /// Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper.
+    /// Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
     // !caps: (!io !actors)
     pub fn acr_http_stop<V>(handle0: HashMap<Symbol, V>) -> bool {
         let handle = (if (0 == 1) { sym("handle") } else { handle0 });
@@ -2521,38 +2628,46 @@ pub mod acr_http {
         let reaper = handle.get(sym(":reaper"));
         let me = self_();
         send(sup_pid, vec![sym("stop"), me]);
-        net::acr_tcp_close(lfd);
-        {
+        if handle.contains_key(sym(":listeners")) {
+            close_http_listeners(handle.get(sym(":listeners")));
+        } else {
+            net::acr_tcp_close(lfd);
+        }
+        let acceptors_stopped = {
             let __xar_msg = recv_timeout(5000); // recv-match
             match __xar_msg {
                 None => {
-                    sym("timeout");
+                    None
                 }
                 Some(__xar_m) => {
                     if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
                         (|p| (p == sup_pid))(head(tail(__xar_m)))) {
                         let p = head(tail(__xar_m));
-                        sym("ok");
+                        true
+                    } else {
+                        None
                     }
                 }
             }
-        }
+        };
         send(reaper, vec![sym("stop"), me]);
-        {
+        let reaper_stopped = {
             let __xar_msg = recv_timeout(5000); // recv-match
             match __xar_msg {
                 None => {
-                    sym("timeout");
+                    None
                 }
                 Some(__xar_m) => {
                     if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
                         (|p| (p == reaper))(head(tail(__xar_m)))) {
                         let p = head(tail(__xar_m));
-                        sym("ok");
+                        true
+                    } else {
+                        None
                     }
                 }
             }
-        }
+        };
         true
     }
 
@@ -2986,10 +3101,10 @@ pub mod acr_http {
     /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
     // local
     // !caps: !io
-    fn read_http_response_loop<V>(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> Option<HashMap<Symbol, V>> {
+    fn read_http_response_loop<V>(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Option<HashMap<Symbol, V>>, bool) {
         let hr = read_header_block(fd, buf, 65536, timeout_ms, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
-            None
+            cons(None, None)
         } else {
             let hdr_block = al_at(hr, 1);
             let rest0 = al_at(hr, 2);
@@ -3003,7 +3118,7 @@ pub mod acr_http {
             let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
             let sl = parse_status_line(sline);
             if (!(al_eq(al_at(sl, 0), sym("ok")))) {
-                None
+                cons(None, None)
             } else {
                 let version = al_at(sl, 1);
                 let status = al_at(sl, 2);
@@ -3014,74 +3129,61 @@ pub mod acr_http {
                 let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
                 let has_cl = headers.contains_key("content-length");
                 let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
-                let no_body = ((method == "HEAD") || ((status == 101) || ((status == 204) || (status == 304))));
+                let upgrade = ((status == 101) || ((method == "CONNECT") && ((status >= 200) && (status < 300))));
+                let no_body = if al_truthy(upgrade) {
+                    upgrade
+                } else {
+                    ((method == "HEAD") || ((status == 204) || (status == 304)))
+                };
                 if al_truthy(is_interim) {
                     if (rem_1xx <= 0) {
-                        None
+                        cons(None, None)
                     } else {
                         read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
                     }
+                } else if headers0.is_none() {
+                    cons(None, None)
                 } else if al_truthy(no_body) {
-                    hrec(HashMap::from([
-                        (sym(":status"), status),
-                        (sym(":reason"), reason),
-                        (sym(":version"), version),
-                        (sym(":headers"), headers),
-                        (sym(":body"), "")
-                    ]))
-                } else if (al_truthy(has_te) && al_truthy(has_cl)) {
-                    None
-                } else if al_truthy(has_te) {
-                    if (!(ascii_lower(trim_ows(te)) == "chunked")) {
-                        None
-                    } else {
-                        let br = read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None);
-                        if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                            None
-                        } else {
-                            hrec(HashMap::from([
-                                (sym(":status"), status),
-                                (sym(":reason"), reason),
-                                (sym(":version"), version),
-                                (sym(":headers"), headers),
-                                (sym(":body"), al_at(br, 1))
-                            ]))
-                        }
-                    }
-                } else if al_truthy(has_cl) {
-                    let cl = parse_nonneg_int(headers.get("content-length"));
-                    if ((cl < 0) || (cl > 16777216)) {
-                        None
-                    } else {
-                        let br = read_exact_body(fd, rest0, cl, timeout_ms);
-                        if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                            None
-                        } else {
-                            hrec(HashMap::from([
-                                (sym(":status"), status),
-                                (sym(":reason"), reason),
-                                (sym(":version"), version),
-                                (sym(":headers"), headers),
-                                (sym(":body"), al_at(br, 1))
-                            ]))
-                        }
-                    }
-                } else {
-                    let br = if (rest0.len() > 0) {
-                        read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0])
-                    } else {
-                        read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
-                    };
-                    if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                        None
-                    } else {
+                    cons(
                         hrec(HashMap::from([
                             (sym(":status"), status),
                             (sym(":reason"), reason),
                             (sym(":version"), version),
                             (sym(":headers"), headers),
-                            (sym(":body"), al_at(br, 1))
-                        ]))
+                            (sym(":body"), "")
+                        ])),
+                        None
+                    )
+                } else if (al_truthy(has_te) && al_truthy(has_cl)) {
+                    cons(None, None)
+                } else {
+                    let cl = (if al_truthy(has_cl) { parse_nonneg_int(headers.get("content-length")) } else { -1 });
+                    let br = (if al_truthy(has_te) { if (ascii_lower(trim_ows(te)) == "chunked") {
+                        read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None)
+                    } else {
+                        vec![sym("err"), "unsupported transfer encoding", ""]
+                    } } else { (if al_truthy(has_cl) { if ((cl >= 0) && (cl <= 16777216)) {
+                        read_exact_body(fd, rest0, cl, timeout_ms)
+                    } else {
+                        vec![sym("err"), "invalid content length", ""]
+                    } } else { (if (rest0.len() > 0) { read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0]) } else { read_until_eof_loop(fd, 16777216, timeout_ms, 0, None) }) }) });
+                    if (!(al_eq(al_at(br, 0), sym("ok")))) {
+                        cons(None, None)
+                    } else {
+                        cons(
+                            hrec(HashMap::from([
+                                (sym(":status"), status),
+                                (sym(":reason"), reason),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), al_at(br, 1))
+                            ])),
+                            if al_truthy((if al_truthy(has_te) { has_te } else { has_cl })) {
+                                (if ((al_at(br, 2)).len() == 0) { should_keep_alive_p(version, headers) } else { None })
+                            } else {
+                                None
+                            }
+                        )
                     }
                 }
             }
@@ -3092,7 +3194,7 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
-        read_http_response_loop(fd, "", method, timeout_ms, 16)
+        head(read_http_response_loop(fd, "", method, timeout_ms, 16))
     }
 
     /// Validates the request target and performs the request for acr-http-request, returning the response or nil.
@@ -3410,6 +3512,377 @@ pub mod acr_http {
     // !caps: !io
     pub fn acr_https_session_close(sess: HttpsSession) -> bool {
         tls::acr_tls_close(httpssession_conn(sess))
+    }
+
+    /// Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
+    // !caps: (!io !actors !dyn)
+    pub fn acr_http_serve_multi<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, n_acceptors: i64, opts: Option<HashMap<Symbol, U>>) -> R {
+        let srv = if (0 == 1) {
+            sym("server")
+        } else {
+            http_start_impl(port, handler, opts, (if (n_acceptors < 1) { 1 } else { (if (n_acceptors > 16) { 16 } else { n_acceptors }) }), true)
+        };
+        srv
+    }
+
+    /// Each origin has a bounded list of truly idle sockets with monotonic expiries.
+    pub type HttpPoolIdle = HashMap<String, Vec<(i64, i64)>>;
+
+    /// Closes expired entries without probing TCP or waiting for network activity.
+    // local
+    // !caps: !io
+    fn pool_expire_entries(entries: Vec<(i64, i64)>, now: i64, stop: bool) -> Vec<(i64, i64)> {
+        if entries.is_none() {
+            None
+        } else if (al_truthy(stop) || (tail(head(entries)) <= now)) {
+            net::acr_tcp_close(head(head(entries)));
+            pool_expire_entries(tail(entries), now, stop)
+        } else {
+            cons(head(entries), pool_expire_entries(tail(entries), now, stop))
+        }
+    }
+
+    /// Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
+    pub type HttpPoolPending = HashMap<Pid<HttpPoolReply>, (i64, i64)>;
+
+    /// Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+    // local
+    // !caps: !io
+    fn pool_expire_pending(pending: HttpPoolPending, keys: Vec<Pid<HttpPoolReply>>, now: i64, stop: bool) -> HttpPoolPending {
+        if keys.is_none() {
+            pending
+        } else {
+            let entry = pending.get(head(keys));
+            if (al_truthy(stop) || (tail(entry) <= now)) {
+                net::acr_tcp_close(head(entry));
+                pool_expire_pending(map_del(pending, head(keys)), tail(keys), now, stop)
+            } else {
+                pool_expire_pending(pending, tail(keys), now, stop)
+            }
+        }
+    }
+
+    /// Counts sockets rather than origins for the public idle statistic.
+    // local
+    fn pool_idle_count(idle: HttpPoolIdle, keys: Vec<String>) -> i64 {
+        if keys.is_none() {
+            0
+        } else {
+            al_wrap((idle.get(head(keys)).len() + pool_idle_count(idle, tail(keys))))
+        }
+    }
+
+    /// Releases expired sockets during a sweep, or all sockets on graceful stop.
+    // local
+    // !caps: !io
+    fn pool_expire_idle(idle: HttpPoolIdle, keys: Vec<String>, now_ns: i64, stop: bool) -> HttpPoolIdle {
+        if keys.is_none() {
+            idle
+        } else {
+            let key = head(keys);
+            let entries = pool_expire_entries(idle.get(key), now_ns, stop);
+            pool_expire_idle((if entries.is_none() { map_del(idle, key) } else { map_put(idle, key, entries) }), tail(keys), now_ns, stop)
+        }
+    }
+
+    /// Reports write completion separately so stale-cache failures are not counted as hits.
+    // local
+    // !caps: !io
+    fn pool_exchange(fd: i64, wire: String, method: String, timeout_ms: i64) -> (Option<HashMap<Symbol, HttpResponseValue>>, bool, bool) {
+        let nw = net::acr_tcp_write_opt(fd, wire, timeout_ms);
+        if ((!nw.is_none()) && (nw == wire.len())) {
+            let result = if (0 == 1) {
+                sym("response")
+            } else {
+                read_http_response_loop(fd, "", method, timeout_ms, 16)
+            };
+            vec![head(result), tail(result), true]
+        } else {
+            vec![None, None, None]
+        }
+    }
+
+    /// Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+    // local
+    // !caps: (!io !actors)
+    fn pool_actor_loop(limit: i64, idle_ns: i64, old_idle: HttpPoolIdle, old_pending: HttpPoolPending, hits: i64, misses: i64) -> Symbol {
+        let got = recv_timeout(1000);
+        let now = net::acr_monotonic_ns();
+        let idle = pool_expire_idle(old_idle, map_keys(old_idle), now, None);
+        let pending = pool_expire_pending(old_pending, map_keys(old_pending), now, None);
+        match (if got.is_none() { None } else { tail(got) }) {
+            acr_http::HttpPoolCmd::HttpPoolCheckout(reply_to, nonce, key, deadline) => {
+                let entries = al_map_get_or(idle, key, None);
+                let cached = (if (entries.is_none() || (now >= deadline)) { None } else { head(entries) });
+                let rest = (if cached.is_none() { idle } else { (if tail(entries).is_none() { map_del(idle, key) } else { map_put(idle, key, tail(entries)) }) });
+                send(
+                    reply_to,
+                    acr_http::HttpPoolReply::HttpPoolSocket(
+                        self_(),
+                        nonce,
+                        (if cached.is_none() { None } else { head(cached) })
+                    )
+                );
+                pool_actor_loop(limit, idle_ns, rest, if cached.is_none() {
+                    pending
+                } else {
+                    map_put(pending, reply_to, cons(head(cached), deadline))
+                }, hits, misses)
+            }
+            acr_http::HttpPoolCmd::HttpPoolClaim(reply_to) => {
+                pool_actor_loop(limit, idle_ns, idle, map_del(pending, reply_to), hits, misses)
+            }
+            acr_http::HttpPoolCmd::HttpPoolCheckin(reply_to, nonce, key, fd, hit, miss) => {
+                let entries = al_map_get_or(idle, key, None);
+                let retain = ((!fd.is_none()) && ((idle_ns > 0) && (entries.len() < limit)));
+                let next_idle = if al_truthy(retain) {
+                    map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), entries))
+                } else {
+                    idle
+                };
+                if ((!fd.is_none()) && (!al_truthy(retain))) {
+                    net::acr_tcp_close(fd);
+                }
+                send(reply_to, acr_http::HttpPoolReply::HttpPoolReturned(self_(), nonce));
+                pool_actor_loop(limit, idle_ns, next_idle, pending, (if al_truthy(hit) { al_wrap((hits + 1)) } else { hits }), (if al_truthy(miss) { al_wrap((misses + 1)) } else { misses }))
+            }
+            acr_http::HttpPoolCmd::HttpPoolStats(reply_to, nonce) => {
+                send(
+                    reply_to,
+                    acr_http::HttpPoolReply::HttpPoolCounts(
+                        self_(),
+                        nonce,
+                        HashMap::from([
+                            (sym("hits"), hits),
+                            (sym("misses"), misses),
+                            (sym("idle"), pool_idle_count(idle, map_keys(idle)))
+                        ])
+                    )
+                );
+                pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+            }
+            acr_http::HttpPoolCmd::HttpPoolStop(reply_to, nonce) => {
+                pool_expire_idle(idle, map_keys(idle), now, true);
+                pool_expire_pending(pending, map_keys(pending), now, true);
+                send(reply_to, acr_http::HttpPoolReply::HttpPoolStopped(self_(), nonce));
+                sym("stopped")
+            }
+            _ => {
+                pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+            }
+        }
+    }
+
+    /// Rejects caller-controlled framing and connection headers, including case aliases and lists.
+    // local
+    fn pool_headers_safe_p<K, U>(headers: HashMap<K, U>, keys: Vec<K>) -> bool {
+        if keys.is_none() {
+            true
+        } else {
+            let name = ascii_lower(trim_ows(head(keys).to_string()));
+            if (!((name == "transfer-encoding") || (name == "content-length") || (name == "connection"))) {
+                pool_headers_safe_p(headers, tail(keys))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
+    // local
+    // !caps: (!io !actors)
+    fn pool_caller_exchange(pool: Pid<HttpPoolCmd>, key: String, cached: Option<i64>, host: String, port: i64, method: String, wire: String, timeout_ms: i64) -> Option<HashMap<Symbol, HttpResponseValue>> {
+        let clean = ((!cached.is_none()) && (net::acr_tcp_read_opt(cached, 1, 0)).is_none());
+        let fd = if al_truthy(clean) {
+            cached
+        } else {
+            {
+                if (!cached.is_none()) {
+                    net::acr_tcp_close(cached);
+                }
+                net::acr_tcp_connect_opt(host, port, timeout_ms)
+            }
+        };
+        let first = if fd.is_none() {
+            vec![None, None, None]
+        } else {
+            pool_exchange(fd, wire, method, timeout_ms)
+        };
+        let retry = if al_truthy(clean) {
+            (
+                ((!(al_truthy(al_at(first, 2)))) || (al_at(first, 0)).is_none()) &&
+                ((method == "GET") || ((method == "HEAD") || (method == "OPTIONS")))
+            )
+        } else {
+            None
+        };
+        let fresh = if al_truthy(retry) {
+            {
+                if (!fd.is_none()) {
+                    net::acr_tcp_close(fd);
+                }
+                net::acr_tcp_connect_opt(host, port, timeout_ms)
+            }
+        } else {
+            fd
+        };
+        let result = if al_truthy(retry) {
+            if fresh.is_none() {
+                vec![None, None, None]
+            } else {
+                pool_exchange(fresh, wire, method, timeout_ms)
+            }
+        } else {
+            first
+        };
+        let retain = (if (!fresh.is_none()) { al_at(result, 1) } else { None });
+        let hit = if al_truthy(clean) {
+            (if al_truthy(al_at(first, 2)) { (!(al_at(first, 0)).is_none()) } else { None })
+        } else {
+            None
+        };
+        if ((!fresh.is_none()) && (!al_truthy(retain))) {
+            net::acr_tcp_close(fresh);
+        }
+        {
+            let nonce = net::acr_monotonic_ns();
+            send(
+                pool,
+                acr_http::HttpPoolCmd::HttpPoolCheckin(
+                    self_(),
+                    nonce,
+                    key,
+                    (if al_truthy(retain) { fresh } else { None }),
+                    hit,
+                    (if (!al_truthy(clean)) { true } else { retry })
+                )
+            );
+            let __xar_msg = recv_timeout(2000); // recv-match
+            match __xar_msg {
+                None => {
+                    if (al_truthy(retain) && (!fresh.is_none())) {
+                        net::acr_tcp_close(fresh);
+                    }
+                    None;
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::HttpPoolReply::HttpPoolReturned(from, tag) if ((from == pool) && (tag == nonce)) => {
+                            true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        al_at(result, 0)
+    }
+
+    /// Starts a bounded per-origin idle pool; caller actors perform exchanges concurrently.
+    // !caps: (!io !actors)
+    pub fn acr_http_pool_start(max_idle_per_host: i64, idle_timeout_ms: i64) -> Pid<HttpPoolCmd> {
+        let idle_ms = (if ((max_idle_per_host <= 0) || (idle_timeout_ms < 0)) { 0 } else { (if (idle_timeout_ms > 86400000) { 86400000 } else { idle_timeout_ms }) });
+        spawn(
+            (|| {
+                pool_actor_loop(max_idle_per_host, al_wrap((idle_ms * 1000000)), HashMap::new(), HashMap::new(), 0, 0)
+            }),
+            None
+        )
+    }
+
+    /// Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
+    // local
+    // !caps: (!io !actors)
+    fn pool_request_impl<K, U>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HashMap<Symbol, HttpResponseValue>> {
+        let req_path = (if (path.len() > 0) { path } else { "/" });
+        if (!(al_truthy(token_range_p(method, 0, method.len())) &&
+            al_truthy(wire_atom_p(req_path)) &&
+            al_truthy(wire_atom_p(host)) &&
+            (headers.is_none() || al_truthy(pool_headers_safe_p(headers, map_keys(headers)))))) {
+            None
+        } else {
+            let wire = format_http_request_wire(host, port, method, req_path, headers, body, true);
+            let nonce = net::acr_monotonic_ns();
+            let key = concat(host, ":", port.to_string());
+            let io_ms = (if (timeout_ms < 0) { 15000 } else { (if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) });
+            let deadline = al_wrap((nonce + 2000000000));
+            send(pool, acr_http::HttpPoolCmd::HttpPoolCheckout(self_(), nonce, key, deadline));
+            let __xar_msg = recv_timeout(2000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, fd) if ((from == pool) && (tag == nonce)) => {
+                            if (net::acr_monotonic_ns() >= deadline) {
+                                if (!fd.is_none()) {
+                                    net::acr_tcp_close(fd);
+                                }
+                                None
+                            } else {
+                                send(pool, acr_http::HttpPoolCmd::HttpPoolClaim(self_()));
+                                pool_caller_exchange(pool, key, fd, host, port, method, wire, io_ms)
+                            }
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
+    // !caps: (!io !actors)
+    pub fn acr_http_pool_request<K, U, R>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> R {
+        let response = if (0 == 1) {
+            sym("response")
+        } else {
+            pool_request_impl(pool, host, port, method, path, headers, body, timeout_ms)
+        };
+        response
+    }
+
+    /// Returns counts of reused, newly opened, and currently cached sockets.
+    // !caps: (!io !actors)
+    pub fn acr_http_pool_stats(pool: Pid<HttpPoolCmd>) -> HashMap<Symbol, i64> {
+        let nonce = sys_time_ns();
+        send(pool, acr_http::HttpPoolCmd::HttpPoolStats(self_(), nonce));
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                HashMap::from([(sym("hits"), 0), (sym("misses"), 0), (sym("idle"), 0)])
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http::HttpPoolReply::HttpPoolCounts(from, tag, counts) if ((from == pool) && (tag == nonce)) => {
+                        counts
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Stops the pool, releasing idle sockets before acknowledging completion.
+    // !caps: (!io !actors)
+    pub fn acr_http_pool_stop(pool: Pid<HttpPoolCmd>) -> bool {
+        let nonce = sys_time_ns();
+        send(pool, acr_http::HttpPoolCmd::HttpPoolStop(self_(), nonce));
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http::HttpPoolReply::HttpPoolStopped(from, tag) if ((from == pool) && (tag == nonce)) => {
+                        true
+                    }
+                    _ => None
+                }
+            }
+        }
     }
 
 }

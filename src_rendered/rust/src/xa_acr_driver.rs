@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 65 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -613,15 +613,12 @@ pub fn xa_acr_filter_bridged_lfuncs(lfuncs: Val, bridge_map_by_user: Val, acc: V
     }
 }
 
-/// Resolve a statically named ASM root to its full signature.
-// local
-fn xa_acr_asm_root(roots: Val, name: Val) -> Val {
+/// Index handwritten ASM root signatures into a map (name -> root-entry) for O(1) call-site lookup.
+pub fn xa_acr_index_asm_roots(roots: Val, acc: Val) -> Val {
     if roots.is_none() {
-        None
-    } else if (name == head(head(roots))) {
-        head(roots)
+        acc
     } else {
-        xa_acr_asm_root(tail(roots), name)
+        xa_acr_index_asm_roots(tail(roots), xa_sb_put(head(head(roots)), head(roots), acc))
     }
 }
 
@@ -641,8 +638,8 @@ fn xa_acr_asm_args_match(args: Val, types: Val, table: Val) -> Val {
 
 /// AIR's built-in verifier does not enforce handwritten call.rt signatures.
 // local
-fn xa_acr_asm_signature_ok(args: Val, rets: Val, table: Val, roots: Val) -> Val {
-    let root = xa_acr_asm_root(roots, xa_air_v_callee_name(args));
+fn xa_acr_asm_signature_ok(args: Val, rets: Val, table: Val, roots_m: Val) -> Val {
+    let root = xa_sb_get_val(xa_air_v_callee_name(args), roots_m);
     if root.is_none() {
         true
     } else {
@@ -654,26 +651,26 @@ fn xa_acr_asm_signature_ok(args: Val, rets: Val, table: Val, roots: Val) -> Val 
     }
 }
 
-/// Walk lowered calls, not source syntax, so type checks see actual SSA arguments.
+/// Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 // local
-fn xa_acr_check_asm_insts(is: Val, i: Val, n: Val, table: Val, roots: Val) -> Val {
+fn xa_acr_check_asm_insts(is: Val, i: Val, n: Val, table: Val, roots_m: Val, pfx: Val) -> Val {
     if (i >= n) {
         true
     } else {
         let ins = xa_air_v_inst_at(is, i);
         let op = xa_air_inst_op(ins);
         if (al_truthy(xa_air_v_any_call_op_p(op)) &&
-            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots))))) {
-            panic!("{}", concat("acr-adapter: ASM call signature mismatch: ", xa_air_v_callee_name(xa_air_inst_args(ins))));
+            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots_m))))) {
+            panic!("{}", concat(pfx, concat(": ASM call signature mismatch: ", xa_air_v_callee_name(xa_air_inst_args(ins)))));
         } else {
-            xa_acr_check_asm_insts(is, al_wrap((i + 1)), n, table, roots)
+            xa_acr_check_asm_insts(is, al_wrap((i + 1)), n, table, roots_m, pfx)
         }
     }
 }
 
 /// Tail calls use the enclosing ABI return type instead of lowered destinations.
 // local
-fn xa_acr_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots: Val) -> Val {
+fn xa_acr_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots_m: Val, pfx: Val) -> Val {
     if (i >= n) {
         true
     } else {
@@ -681,26 +678,238 @@ fn xa_acr_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots
         let is = xa_air_blk_insts(b);
         let term = xa_air_blk_term(b);
         let op = xa_air_term_op(term);
-        xa_acr_check_asm_insts(is, 0, xa_air_v_ninsts(is), table, roots);
+        xa_acr_check_asm_insts(is, 0, xa_air_v_ninsts(is), table, roots_m, pfx);
         if (((op == "tailcall.rt") || (op == "tailcall") || (op == "tailcall.u")) &&
-            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots))))) {
-            panic!("{}", concat("acr-adapter: ASM tailcall signature mismatch: ", xa_air_v_callee_name(xa_air_term_args(term))));
+            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots_m))))) {
+            panic!("{}", concat(pfx, concat(": ASM tailcall signature mismatch: ", xa_air_v_callee_name(xa_air_term_args(term)))));
         } else {
-            xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots)
+            xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots_m, pfx)
         }
     }
 }
 
-/// Check all handwritten call boundaries before emitting native code.
-pub fn xa_acr_check_asm_calls(fs: Val, roots: Val) -> Val {
+/// Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx.
+pub fn xa_acr_check_asm_calls_m(fs: Val, roots_m: Val, pfx: Val) -> Val {
     if fs.is_none() {
         true
     } else {
         let f = head(fs);
         let bs = xa_air_fn_blocks(f);
-        xa_acr_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots);
-        xa_acr_check_asm_calls(tail(fs), roots)
+        xa_acr_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots_m, pfx);
+        xa_acr_check_asm_calls_m(tail(fs), roots_m, pfx)
     }
+}
+
+/// Check all handwritten call boundaries before emitting native code.
+pub fn xa_acr_check_asm_calls(fs: Val, roots: Val) -> Val {
+    xa_acr_check_asm_calls_m(fs, xa_acr_index_asm_roots(roots, HashMap::new()), "acr-adapter")
+}
+
+/// Match one normalized 6-instruction xa-rt-data-bclo record at the head of xs; returns (list clbl flbl tail) or nil.
+// local
+fn xa_acr_data_bclo_at_p(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none() || tail(tail(xs)).is_none()) {
+        None
+    } else {
+        let i0 = head(xs);
+        let xs1 = tail(xs);
+        let i1 = head(xs1);
+        let xs2 = tail(xs1);
+        let i2 = head(xs2);
+        let xs3 = tail(xs2);
+        if (pairp(i0) &&
+            (head(i0) == 0) &&
+            stringp(nth(1, i0)) &&
+            pairp(i1) &&
+            (head(i1) == 46) &&
+            (nth(1, i1) == 10272) &&
+            pairp(i2) &&
+            (head(i2) == 47) &&
+            stringp(nth(1, i2)) &&
+            pairp(xs3) &&
+            pairp(tail(xs3)) &&
+            pairp(tail(tail(xs3)))) {
+            let i3 = head(xs3);
+            let xs4 = tail(xs3);
+            let i4 = head(xs4);
+            let xs5 = tail(xs4);
+            let i5 = head(xs5);
+            if (pairp(i3) &&
+                (head(i3) == 46) &&
+                pairp(i4) &&
+                (head(i4) == 46) &&
+                (nth(1, i4) == 0) &&
+                pairp(i5) &&
+                (head(i5) == 46) &&
+                (nth(1, i5) == 7)) {
+                vec![nth(1, i0), nth(1, i2), tail(xs5)]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan normalized static .data IR into (cons bclo-target-map non-bclo-relocs) for optional runtime shaking.
+// local
+fn xa_acr_scan_data_bclos(xs: Val, bclo_m: Val, extra_relocs: Val) -> Val {
+    if xs.is_none() {
+        cons(bclo_m, extra_relocs)
+    } else {
+        let hit = xa_acr_data_bclo_at_p(xs);
+        if (!hit.is_none()) {
+            xa_acr_scan_data_bclos(nth(2, hit), xa_sb_put(nth(0, hit), nth(1, hit), bclo_m), extra_relocs)
+        } else {
+            let ins = head(xs);
+            xa_acr_scan_data_bclos(tail(xs), bclo_m, if (pairp(ins) && (head(ins) == 47) && stringp(nth(1, ins))) {
+                cons(nth(1, ins), extra_relocs)
+            } else {
+                extra_relocs
+            })
+        }
+    }
+}
+
+/// Keep all non-bclo static .data items and only bclo records whose target routine survived tree-shaking.
+// local
+fn xa_acr_shake_data_norm(xs: Val, visited: Val, alias_m0: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let hit = xa_acr_data_bclo_at_p(xs);
+        if (!hit.is_none()) {
+            let flbl = nth(1, hit);
+            let canon = xa_sb_get_val(flbl, alias_m0);
+            let keep = (if canon.is_none() { true } else { xa_sb_has_p(canon, visited) });
+            if al_truthy(keep) {
+                let xs1 = tail(xs);
+                let xs2 = tail(xs1);
+                let xs3 = tail(xs2);
+                let xs4 = tail(xs3);
+                let xs5 = tail(xs4);
+                xa_acr_shake_data_norm(nth(2, hit), visited, alias_m0, cons(
+                    head(xs5),
+                    cons(head(xs4), cons(head(xs3), cons(head(xs2), cons(head(xs1), cons(head(xs), acc)))))
+                ))
+            } else {
+                xa_acr_shake_data_norm(nth(2, hit), visited, alias_m0, acc)
+            }
+        } else {
+            xa_acr_shake_data_norm(tail(xs), visited, alias_m0, cons(head(xs), acc))
+        }
+    }
+}
+
+/// Map each bclo label clbl in bclo-m to the canonical optional routine name of its target flbl.
+// local
+fn xa_acr_add_bclo_aliases(ks: Val, bclo_m: Val, alias_m0: Val, alias_m: Val) -> Val {
+    if ks.is_none() {
+        alias_m
+    } else {
+        let clbl = head(ks);
+        let flbl = xa_sb_get_val(clbl, bclo_m);
+        let canon = (if stringp(flbl) { xa_sb_get_val(flbl, alias_m0) } else { None });
+        xa_acr_add_bclo_aliases(tail(ks), bclo_m, alias_m0, (if canon.is_none() { alias_m } else { xa_sb_put(clbl, canon, alias_m) }))
+    }
+}
+
+/// Map every fn-lbl-map key (e.g. __acr_b_*) whose target routine is in alias-m0 to that canonical routine name.
+// local
+fn xa_acr_add_fnlbl_aliases(ks: Val, fn_lbl_map: Val, alias_m0: Val, alias_m: Val) -> Val {
+    if ks.is_none() {
+        alias_m
+    } else {
+        let k = head(ks);
+        let ent = xa_sb_get_val(k, fn_lbl_map);
+        let rtgt = (if pairp(ent) { nth(0, ent) } else { None });
+        let canon = (if stringp(rtgt) { xa_sb_get_val(rtgt, alias_m0) } else { None });
+        xa_acr_add_fnlbl_aliases(tail(ks), fn_lbl_map, alias_m0, (if canon.is_none() { alias_m } else { xa_sb_put(k, canon, alias_m) }))
+    }
+}
+
+/// Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+pub fn xa_acr_scan_x64_asm_refs(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if ((op == 5) || (op == 15) || (op == 16)) {
+            let t2 = nth(2, ins);
+            xa_acr_scan_x64_asm_refs(tail(insts), (if stringp(t2) { cons(t2, acc) } else { acc }))
+        } else if ((op == 7) || (op == 9) || (op == 17) || (op == 47)) {
+            let t1 = nth(1, ins);
+            xa_acr_scan_x64_asm_refs(tail(insts), (if stringp(t1) { cons(t1, acc) } else { acc }))
+        } else {
+            xa_acr_scan_x64_asm_refs(tail(insts), acc)
+        }
+    }
+}
+
+/// Collect all string label references from AArch64 handwritten ASM IR (branches, calls, adr, reloc words).
+pub fn xa_acr_scan_a64_asm_refs(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        if (al_eq(op, sym("b")) ||
+            al_eq(op, sym("b-far")) ||
+            al_eq(op, sym("bl")) ||
+            al_eq(op, sym("u64-lbl")) ||
+            al_eq(op, sym("addr"))) {
+            let t1 = nth(1, ins);
+            xa_acr_scan_a64_asm_refs(tail(insts), (if stringp(t1) { cons(t1, acc) } else { acc }))
+        } else if (al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz-far")) ||
+            al_eq(op, sym("adr-lbl")) ||
+            al_eq(op, sym("adr-lbl-add")) ||
+            al_eq(op, sym("adr-ldr-x"))) {
+            let t2 = nth(2, ins);
+            xa_acr_scan_a64_asm_refs(tail(insts), (if stringp(t2) { cons(t2, acc) } else { acc }))
+        } else if (al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz-far")) ||
+            al_eq(op, sym("adr-str-x"))) {
+            let t3 = nth(3, ins);
+            xa_acr_scan_a64_asm_refs(tail(insts), (if stringp(t3) { cons(t3, acc) } else { acc }))
+        } else {
+            xa_acr_scan_a64_asm_refs(tail(insts), acc)
+        }
+    }
+}
+
+/// Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+/// Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+/// bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+pub fn xa_acr_shake_opt_bundle(opt_rforms: Val, data_norm: Val, asm_refs: Val, user_refs: Val, fn_lbl_map: Val, target: Val) -> Val {
+    let ds = xa_acr_scan_data_bclos(data_norm, HashMap::new(), None);
+    let bclo_m = head(ds);
+    let extra_relocs = tail(ds);
+    let maps = xa_air_rt_raw_build_maps_and_lbls(
+        opt_rforms,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        HashMap::new()
+    );
+    let body_m = nth(0, maps);
+    let alias_m0 = nth(1, maps);
+    let alias_m1 = xa_acr_add_bclo_aliases(map_keys(bclo_m), bclo_m, alias_m0, alias_m0);
+    let alias_m = xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1);
+    let wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs));
+    let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, HashMap::new());
+    let kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None);
+    let kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None);
+    vec![kept_rforms, kept_data, visited]
 }
 
 /// Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,

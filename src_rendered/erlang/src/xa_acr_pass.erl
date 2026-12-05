@@ -49,31 +49,40 @@ xa_acr_p_hook_info(Nm) ->
                             true -> ["rt_acr_exit_signal", "actors", 2];
                             false -> case (B =:= "__acr_rt_demonitor") of
                                 true -> ["rt_acr_demonitor", "actors", 1];
-                                false -> case (B =:= "__acr_rt_tcp_listen") of
-                                    true -> ["rt_acr_tcp_listen", "io", 1];
-                                    false -> case (B =:= "__acr_rt_tcp_accept") of
-                                        true -> ["rt_acr_tcp_accept", "io", 2];
-                                        false -> case (B =:= "__acr_rt_tcp_connect") of
-                                            true -> ["rt_acr_tcp_connect", "io", 3];
-                                            false -> case (B =:= "__acr_rt_tcp_read") of
-                                                true -> ["rt_acr_tcp_read", "io", 3];
-                                                false -> case (B =:= "__acr_rt_tcp_write") of
-                                                    true -> ["rt_acr_tcp_write", "io", 3];
-                                                    false -> case (B =:= "__acr_rt_tcp_close") of
-                                                        true -> ["rt_acr_tcp_close", "io", 1];
-                                                        false -> case (B =:= "__acr_rt_tcp6_listen") of
-                                                            true -> ["rt_acr_tcp6_listen", "io", 1];
-                                                            false -> case (B =:= "__acr_rt_tcp6_connect") of
-                                                                true -> ["rt_acr_tcp6_connect", "io", 3];
-                                                                false -> case (B =:= "__acr_rt_udp_bind") of
-                                                                    true -> ["rt_acr_udp_bind", "io", 2];
-                                                                    false -> case (B =:= "__acr_rt_udp_send_to") of
-                                                                        true -> ["rt_acr_udp_send_to", "io", 5];
-                                                                        false -> case (B =:= "__acr_rt_udp_recv_from") of
-                                                                            true -> ["rt_acr_udp_recv_from", "io", 3];
-                                                                            false -> case (B =:= "__acr_rt_udp_close") of
-                                                                                true -> ["rt_acr_udp_close", "io", 1];
-                                                                                false -> nil
+                                false -> case (B =:= "__acr_rt_monotonic_ns") of
+                                    true -> ["rt_acr_monotonic_ns", "io", 1];
+                                    false -> case (B =:= "__acr_rt_tcp_listen") of
+                                        true -> ["rt_acr_tcp_listen", "io", 1];
+                                        false -> case (B =:= "__acr_rt_tcp_listen_reuseport") of
+                                            true -> ["rt_acr_tcp_listen_reuseport", "io", 1];
+                                            false -> case (B =:= "__acr_rt_tcp_accept") of
+                                                true -> ["rt_acr_tcp_accept", "io", 2];
+                                                false -> case (B =:= "__acr_rt_tcp_connect") of
+                                                    true -> ["rt_acr_tcp_connect", "io", 3];
+                                                    false -> case (B =:= "__acr_rt_tcp_read") of
+                                                        true -> ["rt_acr_tcp_read", "io", 3];
+                                                        false -> case (B =:= "__acr_rt_tcp_write") of
+                                                            true -> ["rt_acr_tcp_write", "io", 3];
+                                                            false -> case (B =:= "__acr_rt_tcp_close") of
+                                                                true -> ["rt_acr_tcp_close", "io", 1];
+                                                                false -> case (B =:= "__acr_rt_tcp6_listen") of
+                                                                    true -> ["rt_acr_tcp6_listen", "io", 1];
+                                                                    false -> case (B =:= "__acr_rt_tcp6_listen_reuseport") of
+                                                                        true -> ["rt_acr_tcp6_listen_reuseport", "io", 1];
+                                                                        false -> case (B =:= "__acr_rt_tcp6_connect") of
+                                                                            true -> ["rt_acr_tcp6_connect", "io", 3];
+                                                                            false -> case (B =:= "__acr_rt_udp_bind") of
+                                                                                true -> ["rt_acr_udp_bind", "io", 2];
+                                                                                false -> case (B =:= "__acr_rt_udp_send_to") of
+                                                                                    true -> ["rt_acr_udp_send_to", "io", 5];
+                                                                                    false -> case (B =:= "__acr_rt_udp_recv_from") of
+                                                                                        true -> ["rt_acr_udp_recv_from", "io", 3];
+                                                                                        false -> case (B =:= "__acr_rt_udp_close") of
+                                                                                            true -> ["rt_acr_udp_close", "io", 1];
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

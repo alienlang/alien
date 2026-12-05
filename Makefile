@@ -62,7 +62,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -320,6 +320,24 @@ test-exp: build/alien-compiler build/alien build/alien-run
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite
 test-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --strict
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln
+
+# Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
+verify-acr:
+	@set -eu; PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	found=0; \
+	for f in verify/acr/*.lean; do \
+		[ -f "$$f" ] || continue; \
+		found=1; \
+		echo "[verify-acr] $$f"; \
+		if awk 'BEGIN{d=0}{s=$$0;out="";while(length(s)>0){if(d>0){i=index(s,"/-");j=index(s,"-/");if(j==0){s=""}else if(i>0&&i<j){d++;s=substr(s,i+2)}else{d--;s=substr(s,j+2)}}else{i=index(s,"/-");k=index(s,"--");if(k>0&&(i==0||k<i)){out=out substr(s,1,k-1);s=""}else if(i>0){out=out substr(s,1,i-1);d++;s=substr(s,i+2)}else{out=out s;s=""}}}print out}' "$$f" \
+		   | grep -Eq '\b(sorry|sorryAx|axiom|admit|native_decide)\b'; then \
+			echo "ERROR: forbidden sorry/axiom/admit/native_decide in $$f" >&2; exit 1; \
+		fi; \
+		lean -DwarningAsError=true "$$f"; \
+	done; \
+	[ "$$found" = "1" ] || { echo "ERROR: no verify/acr/*.lean files found" >&2; exit 1; }
 
 # Run the opt-in ACR AArch64 compilation & QEMU verification suite
 test-acr-a64: build/alien-compiler build/alien build/alien-run
@@ -374,7 +392,7 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./scripts/sync-doc-links.aln
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-verify: all
+verify: all verify-acr
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi

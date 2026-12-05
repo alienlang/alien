@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 44 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10,18 +10,6 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 // local
 fn xa_acr_a64_starts_with_p(s: Val, pfx: Val) -> Val {
     (if stringp(s) { string_eq_at(s, 0, pfx) } else { None })
-}
-
-/// Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
-// local
-fn xa_acr_a64_asm_root(roots: Val, name: Val) -> Val {
-    if roots.is_none() {
-        None
-    } else if (name == head(head(roots))) {
-        head(roots)
-    } else {
-        xa_acr_a64_asm_root(tail(roots), name)
-    }
 }
 
 /// Verify lowered SSA argument types match the exact expected native ABI parameter types.
@@ -38,10 +26,10 @@ fn xa_acr_a64_asm_args_match(args: Val, types: Val, table: Val) -> Val {
     }
 }
 
-/// Check a lowered call or tailcall against declared handwritten ASM root signatures.
+/// Check a lowered call or tailcall against the indexed handwritten ASM root signature map.
 // local
-fn xa_acr_a64_asm_sig_ok(args: Val, rets: Val, table: Val, roots: Val) -> Val {
-    let root = xa_acr_a64_asm_root(roots, xa_air_v_callee_name(args));
+fn xa_acr_a64_asm_sig_ok(args: Val, rets: Val, table: Val, roots_m: Val) -> Val {
+    let root = xa_sb_get_val(xa_air_v_callee_name(args), roots_m);
     if root.is_none() {
         true
     } else {
@@ -55,24 +43,24 @@ fn xa_acr_a64_asm_sig_ok(args: Val, rets: Val, table: Val, roots: Val) -> Val {
 
 /// Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 // local
-fn xa_acr_a64_check_asm_insts(is: Val, i: Val, n: Val, table: Val, roots: Val) -> Val {
+fn xa_acr_a64_check_asm_insts(is: Val, i: Val, n: Val, table: Val, roots_m: Val) -> Val {
     if (i >= n) {
         true
     } else {
         let ins = xa_air_v_inst_at(is, i);
         let op = xa_air_inst_op(ins);
         if (al_truthy(xa_air_v_any_call_op_p(op)) &&
-            (!(al_truthy(xa_acr_a64_asm_sig_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots))))) {
+            (!(al_truthy(xa_acr_a64_asm_sig_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots_m))))) {
             panic!("{}", concat("acr-compile-a64: ASM call signature mismatch: ", xa_air_v_callee_name(xa_air_inst_args(ins))));
         } else {
-            xa_acr_a64_check_asm_insts(is, al_wrap((i + 1)), n, table, roots)
+            xa_acr_a64_check_asm_insts(is, al_wrap((i + 1)), n, table, roots_m)
         }
     }
 }
 
 /// Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
 // local
-fn xa_acr_a64_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots: Val) -> Val {
+fn xa_acr_a64_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots_m: Val) -> Val {
     if (i >= n) {
         true
     } else {
@@ -80,27 +68,33 @@ fn xa_acr_a64_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, r
         let is = xa_air_blk_insts(b);
         let term = xa_air_blk_term(b);
         let op = xa_air_term_op(term);
-        xa_acr_a64_check_asm_insts(is, 0, xa_air_v_ninsts(is), table, roots);
+        xa_acr_a64_check_asm_insts(is, 0, xa_air_v_ninsts(is), table, roots_m);
         if (((op == "tailcall.rt") || (op == "tailcall") || (op == "tailcall.u")) &&
-            (!(al_truthy(xa_acr_a64_asm_sig_ok(xa_air_term_args(term), rets, table, roots))))) {
+            (!(al_truthy(xa_acr_a64_asm_sig_ok(xa_air_term_args(term), rets, table, roots_m))))) {
             panic!("{}", concat("acr-compile-a64: ASM tailcall signature mismatch: ", xa_air_v_callee_name(xa_air_term_args(term))));
         } else {
-            xa_acr_a64_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots)
+            xa_acr_a64_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots_m)
         }
+    }
+}
+
+/// Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
+// local
+fn xa_acr_a64_check_asm_calls_m(fs: Val, roots_m: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else {
+        let f = head(fs);
+        let bs = xa_air_fn_blocks(f);
+        xa_acr_a64_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots_m);
+        xa_acr_a64_check_asm_calls_m(tail(fs), roots_m)
     }
 }
 
 /// Check every lowered optional runtime routine against declared handwritten ASM root signatures.
 // local
 fn xa_acr_a64_check_asm_calls(fs: Val, roots: Val) -> Val {
-    if fs.is_none() {
-        true
-    } else {
-        let f = head(fs);
-        let bs = xa_air_fn_blocks(f);
-        xa_acr_a64_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots);
-        xa_acr_a64_check_asm_calls(tail(fs), roots)
-    }
+    xa_acr_a64_check_asm_calls_m(fs, xa_acr_index_asm_roots(roots, HashMap::new()))
 }
 
 /// Scan an AArch64 IR instruction list for all (lbl name) definitions, failing closed on duplicates
@@ -254,18 +248,33 @@ fn xa_acr_a64_mk_raw(bid: Val, icnt: Val, poll_p: Val, tkind: Val, targ: Val, fa
     vec![bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev]
 }
 
-/// Partition compiled AArch64 IR into machine basic blocks, splitting immediately after every
-/// `(bl "rt_acr_poll")` so every intra-procedural poll-free path is exact.
+/// Record any address-taken label operand from one non-terminating AArch64 instruction into refs.
 // local
-fn xa_acr_a64_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_map: Val, raw_acc: Val) -> Val {
+fn xa_acr_a64_add_addr_ref(op: Val, ins: Val, refs: Val) -> Val {
+    if (al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")) || al_eq(op, sym("adr-ldr-x"))) {
+        xa_sb_put(nth(2, ins), true, refs)
+    } else if al_eq(op, sym("adr-str-x")) {
+        xa_sb_put(nth(3, ins), true, refs)
+    } else if (al_eq(op, sym("u64-lbl")) || al_eq(op, sym("addr"))) {
+        xa_sb_put(nth(1, ins), true, refs)
+    } else {
+        refs
+    }
+}
+
+/// Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+/// label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
+// local
+fn xa_acr_a64_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_map: Val, raw_acc: Val, refs: Val) -> Val {
     if xs.is_none() {
         if ((icnt > 0) || (!lbls_rev.is_none())) {
-            cons(
+            vec![
                 reverse(cons(xa_acr_a64_mk_raw(bid, icnt, None, sym("none"), None, None, lbls_rev), raw_acc)),
-                lbl_map
-            )
+                lbl_map,
+                refs
+            ]
         } else {
-            cons(reverse(raw_acc), lbl_map)
+            vec![reverse(raw_acc), lbl_map, refs]
         }
     } else {
         let ins = head(xs);
@@ -276,24 +285,25 @@ fn xa_acr_a64_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, l
             if (icnt > 0) {
                 let blk = xa_acr_a64_mk_raw(bid, icnt, None, sym("fall"), None, true, lbls_rev);
                 let nbid = al_wrap((bid + 1));
-                xa_acr_a64_cfg_split(rest, nbid, 0, None, vec![lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc))
+                xa_acr_a64_cfg_split(rest, nbid, 0, None, vec![lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc), refs)
             } else {
-                xa_acr_a64_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc)
+                xa_acr_a64_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc, refs)
             }
         } else if al_eq(op, sym("bl")) {
             let tgt = nth(1, ins);
             let nic = al_wrap((icnt + 1));
+            let refs1 = xa_sb_put(nth(1, ins), true, refs);
             if (tgt == "rt_acr_poll") {
                 let blk = xa_acr_a64_mk_raw(bid, nic, true, sym("poll"), None, None, lbls_rev);
-                xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+                xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1)
             } else if al_truthy(xa_acr_a64_known_trap_p(tgt)) {
                 let has_brk = (pairp(rest) && (pairp(head(rest)) && al_eq(head(head(rest)), sym("brk"))));
                 let rest1 = (if al_truthy(has_brk) { tail(rest) } else { rest });
                 let nic1 = (if al_truthy(has_brk) { al_wrap((nic + 1)) } else { nic });
                 let blk = xa_acr_a64_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev);
-                xa_acr_a64_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+                xa_acr_a64_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1)
             } else {
-                xa_acr_a64_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc)
+                xa_acr_a64_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc, refs1)
             }
         } else if (al_eq(op, sym("bcond")) ||
             al_eq(op, sym("bcond-far")) ||
@@ -302,29 +312,29 @@ fn xa_acr_a64_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, l
             al_eq(op, sym("cbz-far")) ||
             al_eq(op, sym("cbnz-far"))) {
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), true, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else if (al_eq(op, sym("tbz")) ||
             al_eq(op, sym("tbnz")) ||
             al_eq(op, sym("tbz-far")) ||
             al_eq(op, sym("tbnz-far"))) {
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(3, ins), true, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else if (al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) {
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else if al_eq(op, sym("ret")) {
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else if al_eq(op, sym("brk")) {
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("trap"), "brk", None, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else if al_eq(op, sym("br")) {
             let r = nth(1, ins);
             let is_jtbl = (pairp(jst) && (al_eq(nth(0, jst), sym("loaded")) && (nth(1, jst) == r)));
             let blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, (if al_truthy(is_jtbl) { sym("jtbl") } else { sym("br-ind") }), (if al_truthy(is_jtbl) { nth(2, jst) } else { r }), None, lbls_rev);
-            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
         } else {
-            xa_acr_a64_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_a64_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
+            xa_acr_a64_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_a64_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc, xa_acr_a64_add_addr_ref(op, ins, refs))
         }
     }
 }
@@ -483,28 +493,6 @@ fn xa_acr_a64_lbls_global_p(lbls: Val) -> Val {
     }
 }
 
-/// Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
-/// adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
-/// its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
-// local
-fn xa_acr_a64_addr_refs(xs: Val, refs: Val) -> Val {
-    if xs.is_none() {
-        refs
-    } else {
-        let ins = head(xs);
-        let op = (if pairp(ins) { head(ins) } else { None });
-        if (al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")) || al_eq(op, sym("adr-ldr-x"))) {
-            xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(2, ins), true, refs))
-        } else if al_eq(op, sym("adr-str-x")) {
-            xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(3, ins), true, refs))
-        } else if (al_eq(op, sym("u64-lbl")) || al_eq(op, sym("addr")) || al_eq(op, sym("bl"))) {
-            xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(1, ins), true, refs))
-        } else {
-            xa_acr_a64_addr_refs(tail(xs), refs)
-        }
-    }
-}
-
 /// True iff any label in lbls is in the address-taken label set refs.
 // local
 fn xa_acr_a64_lbls_in_refs_p(lbls: Val, refs: Val) -> Val {
@@ -563,9 +551,10 @@ pub fn xa_acr_verify_post_ra_cfg_a64_opts(fn_name: Val, ir_list: Val, jtbl_map: 
     if ir_list.is_none() {
         panic!("{}", concat("acr-cfg-a64: empty IR for ", fn_name));
     } else {
-        let sr = xa_acr_a64_cfg_split(ir_list, 0, 0, None, None, HashMap::new(), None);
-        let raw_blks = head(sr);
-        let lbl_map = tail(sr);
+        let sr = xa_acr_a64_cfg_split(ir_list, 0, 0, None, None, HashMap::new(), None, HashMap::new());
+        let raw_blks = nth(0, sr);
+        let lbl_map = nth(1, sr);
+        let addr_refs = nth(2, sr);
         let raw_vec = xa_air_list_to_vec(raw_blks);
         let nb = raw_vec.len();
         if (nb <= 0) {
@@ -575,7 +564,7 @@ pub fn xa_acr_verify_post_ra_cfg_a64_opts(fn_name: Val, ir_list: Val, jtbl_map: 
             let icnt_v = nth(0, rr);
             let succs_v = nth(1, rr);
             let ext_v = nth(2, rr);
-            let roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, xa_acr_a64_addr_refs(ir_list, HashMap::new()), None);
+            let roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, addr_refs, None);
             let _e = xa_acr_a64_check_entry_tail(roots, HashMap::new(), succs_v, ext_v, fn_name);
             let mx = xa_acr_cfg_all_paths(
                 0,
@@ -717,17 +706,17 @@ fn xa_acr_a64_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p:
     }
 }
 
-/// Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
+/// Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt-sv,
 /// verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 // local
-fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, sst: Val, mf: Val) -> Val {
+fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, sst: Val, mf: Val, sv_m: Val) -> Val {
     if funcs.is_none() {
         vec![xa_be_a64_stream_finish_chunk(sst), cmod, mf]
     } else {
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
         let old_data = xa_cmod_xcmdata(cmod);
-        let res = xa_be_a64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, cmod, None, None, target);
+        let res = xa_be_a64_compile_fn_with_tgt_sv(afn, fn_lbl_map, data_map, cmod, None, None, target, sv_m);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
         } else {
@@ -740,19 +729,84 @@ fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 None
             };
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p);
-            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst), xa_acr_a64_max_frame(mf, ir_list))
+            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst), xa_acr_a64_max_frame(mf, ir_list), sv_m)
         }
     }
 }
 
-/// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
+/// Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.
+pub fn xa_acr_a64_par_compile_user_chunk(task: Val) -> Val {
+    let base_id = nth(0, task);
+    let chunk_funcs = nth(1, task);
+    let cmod = nth(2, task);
+    let fn_lbl_map = nth(3, task);
+    let data_map = nth(4, task);
+    let preempt_p = nth(5, task);
+    let sv_m = nth(6, task);
+    let m0 = xa_be_a64_cmod_chunk_init(cmod, base_id);
+    let r = xa_acr_a64_compile_user_loop(chunk_funcs, fn_lbl_map, data_map, m0, preempt_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), 0, sv_m);
+    xa_air_ok(r)
+}
+
+/// Fold the maximum frame byte claim across all parallel AArch64 worker chunk results.
 // local
-fn xa_acr_a64_compile_user_chunks(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, mf: Val) -> Val {
+fn xa_acr_a64_fold_chunk_mf(res_vec: Val, i: Val, n: Val, mf: Val) -> Val {
+    if (i >= n) {
+        mf
+    } else {
+        let cr = al_at(res_vec, i);
+        if al_truthy(xa_air_err_p(cr)) {
+            panic!("{}", tail(cr));
+        } else {
+            let cmf = nth(2, tail(cr));
+            xa_acr_a64_fold_chunk_mf(res_vec, al_wrap((i + 1)), n, (if (cmf > mf) { cmf } else { mf }))
+        }
+    }
+}
+
+/// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes),
+/// parallelizing across pmap-vec workers when >= 16 functions exist.
+// local
+fn xa_acr_a64_compile_user_chunks(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, mf: Val, sv_m: Val) -> Val {
     if funcs.is_none() {
         vec![None, cmod, mf]
     } else {
-        let r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None), mf);
-        vec![vec![nth(0, r)], nth(1, r), nth(2, r)]
+        let nfuncs = xa_list_len(funcs);
+        if ((nfuncs >= 16) && xa_cmod_sandbox_p(cmod).is_none()) {
+            let nworkers = (if (nfuncs >= 24) { 8 } else { 4 });
+            let cmodw = xa_air_strip_cmod_worker(cmod, xa_cmod_xcmprof(cmod));
+            let id0 = xa_cmod_xcmid(cmod);
+            let id_step = 10000000;
+            let tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, id_step, cmodw, fn_lbl_map, data_map, preempt_p, sv_m);
+            let res_vec = pmap_vec(xa_acr_a64_par_compile_user_chunk, tasks);
+            let mf1 = xa_acr_a64_fold_chunk_mf(res_vec, 0, nworkers, mf);
+            let new_id = (id0 + ((nworkers + 1) * id_step));
+            let mres = xa_be_a64_par_merge_packed_res(
+                res_vec,
+                0,
+                nworkers,
+                cmod,
+                new_id,
+                None,
+                xa_cmod_xcmsyms(cmod),
+                xa_cmod_xcmsymord(cmod),
+                xa_cmod_xcmstrs(cmod),
+                xa_cmod_xcmstrord(cmod),
+                xa_cmod_xcmbigs(cmod),
+                xa_cmod_xcmbigord(cmod),
+                xa_cmod_xcmquos(cmod),
+                xa_cmod_xcmdata(cmod)
+            );
+            if al_truthy(xa_air_err_p(mres)) {
+                panic!("{}", tail(mres));
+            } else {
+                let pl = tail(mres);
+                vec![nth(0, pl), nth(1, pl), mf1]
+            }
+        } else {
+            let r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None), mf, sv_m);
+            vec![vec![nth(0, r)], nth(1, r), nth(2, r)]
+        }
     }
 }
 
@@ -789,10 +843,17 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
         } else {
             let vv = tail(vr);
             let opt_data = nth(0, vv);
-            let opt_rforms = nth(1, vv);
+            let opt_rforms0 = nth(1, vv);
             let opt_sigs = nth(2, vv);
             let opt_lbls = nth(3, vv);
-            let data_norm = nth(5, vv);
+            let data_norm0 = nth(5, vv);
+            let user_lfuncs = xa_air_mod_funcs(lmod1);
+            let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
+            let opt_user_refs = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+            let asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None);
+            let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "aarch64");
+            let opt_rforms = nth(0, shaken);
+            let data_norm = nth(1, shaken);
             let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
             let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
             let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs);
@@ -803,21 +864,20 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
             if (nth(0, ver)).is_none() {
                 panic!("{}", concat("acr-compile-a64: optional AIR verification failed: ", xa_be_a64_join_errs(nth(1, ver))));
             } else {
-                let user_lfuncs = xa_air_mod_funcs(lmod1);
                 let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b);
                 let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
                 let ra_tgt = xa_air_ra_target_a64();
-                let u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, 0);
+                let sv_m = xa_be_a64_compute_sv_lbls(user_lfuncs, fn_lbl_map);
+                let u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, 0, sv_m);
                 let u_chunks = nth(0, u_pr);
                 let cmod0c1 = nth(1, u_pr);
-                let t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt, nth(2, u_pr));
+                let t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt, nth(2, u_pr), sv_m);
                 let top_chunks = nth(0, t_pr);
                 let cmod0c = nth(1, t_pr);
                 let mf = nth(2, t_pr);
                 let bclo_tbl = xa_air_rt_bclo_table();
                 let bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
                 let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None);
-                let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
                 let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
                 let asm_refs = xa_acr_rt_stock_asm_refs();
                 let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });

@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 44 fns, 2 structs | 37 effectful]
-// effects: spawn=3
+// [Alien pure view (rust) | 48 fns, 2 structs | 38 effectful]
+// effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -55,8 +55,17 @@ pub mod acr_cluster {
     /// Frame read result pairing updated TLS state and payload with the next record cursor.
     pub type TlsReadChunk = (tls::Tlsconnection, (String, TlsCursor));
 
-    /// Keep the name table and both directions of the remote-monitor index in step.
-    pub type RegistryNames = (HashMap<String, ServicePid>, HashMap<i64, String>, HashMap<String, i64>);
+    /// Keep bindings, the remote-monitor indexes, and the set of local watchers together.
+    pub type RegistryNames = (HashMap<String, ServicePid>, HashMap<i64, String>, HashMap<String, i64>, HashMap<String, bool>);
+
+    /// Hold the expected registry and its optional acknowledged name snapshot until commit.
+    pub type PendingPeer = (i64, RegistryPid, bool, NameSnapshot);
+
+    /// Create an attempt that has not yet received an ACK, even if its eventual snapshot is empty.
+    // local
+    fn pending_peer(nid: i64, reg: RegistryPid) -> PendingPeer {
+        vec![nid, reg, None, None]
+    }
 
     /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
     /// Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -171,17 +180,28 @@ pub mod acr_cluster {
         }
     }
 
-    /// Collect all registered names currently bound to target-pid.
+    /// Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
     // local
-    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, ServicePid>, target: ServicePid, acc: Vec<String>) -> Vec<String> {
+    fn local_watch_key(p: ServicePid, nid: i64) -> String {
+        let key = format_sexp(p);
+        if al_truthy(string_eq_at(key, 0, "#<pid:0.")) {
+            concat("#<pid:", nid.to_string(), (&key[7..key.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        } else {
+            key
+        }
+    }
+
+    /// Collect bindings for the exited local actor, including its pre-listen aliases.
+    // local
+    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, ServicePid>, nid: i64, target_key: String, acc: Vec<String>) -> Vec<String> {
         if ks.is_none() {
             acc
         } else {
             let k = head(ks);
-            if (names.contains_key(k) && (names.get(k) == target)) {
-                find_names_for_pid(tail(ks), names, target, cons(k, acc))
+            if (local_watch_key(names.get(k), nid) == target_key) {
+                find_names_for_pid(tail(ks), names, nid, target_key, cons(k, acc))
             } else {
-                find_names_for_pid(tail(ks), names, target, acc)
+                find_names_for_pid(tail(ks), names, nid, target_key, acc)
             }
         }
     }
@@ -189,59 +209,64 @@ pub mod acr_cluster {
     /// Remove a binding and retire both sides of its remote-monitor index together.
     // local
     // !caps: !actors
-    fn reg_unbind_name(name: String, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+    fn reg_unbind_name(name: String, state: RegistryNames) -> RegistryNames {
+        let names = map_del(al_at(state, 0), name);
+        let rmon_names = al_at(state, 1);
+        let name_rmons = al_at(state, 2);
         let ref_ = al_map_get_or(name_rmons, name, 0);
         if (ref_ == 0) {
-            vec![map_del(names, name), rmon_names, name_rmons]
+            vec![names, rmon_names, name_rmons, al_at(state, 3)]
         } else {
             demonitor(ref_);
-            vec![map_del(names, name), map_del(rmon_names, ref_), map_del(name_rmons, name)]
+            vec![names, map_del(rmon_names, ref_), map_del(name_rmons, name), al_at(state, 3)]
         }
     }
 
     /// Retire all bindings for an exited local actor, including any monitor index entries.
     // local
     // !caps: (!actors !try !dyn)
-    fn evict_names_loop(ks: Vec<String>, names: HashMap<String, ServicePid>, peers: HashMap<i64, RegistryPid>, dead_pid: ServicePid, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+    fn evict_names_loop(ks: Vec<String>, state: RegistryNames, peers: HashMap<i64, RegistryPid>) -> RegistryNames {
         if ks.is_none() {
-            vec![names, rmon_names, name_rmons]
+            state
         } else {
             let k = head(ks);
-            let upd = reg_unbind_name(k, names, rmon_names, name_rmons);
-            broadcast_peers(peers, vec![sym("peer-unreg"), k, dead_pid]);
-            evict_names_loop(tail(ks), al_at(upd, 0), peers, dead_pid, al_at(upd, 1), al_at(upd, 2))
+            broadcast_peers(peers, vec![sym("peer-unreg"), k, (al_at(state, 0)).get(k)]);
+            evict_names_loop(tail(ks), reg_unbind_name(k, state), peers)
         }
     }
 
-    /// Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
-    /// already has a runtime watcher, which cannot be explicitly cancelled by reference.
+    /// Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
     // local
     // !caps: (!actors !dyn)
-    fn reg_bind_name(name: String, target: ServicePid, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+    fn reg_bind_name(name: String, target: ServicePid, nid: i64, state: RegistryNames) -> RegistryNames {
+        let rmon_names = al_at(state, 1);
+        let name_rmons = al_at(state, 2);
+        let local_watchers = al_at(state, 3);
         let old_ref = al_map_get_or(name_rmons, name, 0);
-        if ((old_ref == 0) && (al_map_get_or(names, name, None) == target)) {
-            vec![names, rmon_names, name_rmons]
+        let _dm = (if (old_ref > 0) { demonitor(old_ref) } else { None });
+        let rmon_names1 = (if (old_ref > 0) { map_del(rmon_names, old_ref) } else { rmon_names });
+        let name_rmons1 = (if (old_ref > 0) { map_del(name_rmons, name) } else { name_rmons });
+        let names1 = map_put(al_at(state, 0), name, target);
+        let key = local_watch_key(target, nid);
+        if local_watchers.contains_key(key) {
+            vec![names1, rmon_names1, name_rmons1, local_watchers]
         } else {
-            let _dm = (if (old_ref > 0) { demonitor(old_ref) } else { None });
-            let rmon_names1 = (if (old_ref > 0) { map_del(rmon_names, old_ref) } else { rmon_names });
-            let name_rmons1 = (if (old_ref > 0) { map_del(name_rmons, name) } else { name_rmons });
             let mref = monitor(target);
-            let names2 = map_put(names, name, target);
             if numberp(mref) {
                 let r: i64 = al_wrap((mref + 0));
-                vec![names2, map_put(rmon_names1, r, name), map_put(name_rmons1, name, r)]
+                vec![names1, map_put(rmon_names1, r, name), map_put(name_rmons1, name, r), local_watchers]
             } else {
-                vec![names2, rmon_names1, name_rmons1]
+                vec![names1, rmon_names1, name_rmons1, map_put(local_watchers, key, true)]
             }
         }
     }
 
-    /// Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
+    /// Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
     // local
     // !caps: (!actors !dyn)
-    fn reg_merge_alist(entries: NameSnapshot, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+    fn reg_merge_alist(entries: NameSnapshot, nid: i64, state: RegistryNames) -> RegistryNames {
         if (!pairp(entries)) {
-            vec![names, rmon_names, name_rmons]
+            state
         } else {
             let ent = head(entries);
             if (pairp(ent) &&
@@ -249,12 +274,9 @@ pub mod acr_cluster {
                 pairp(tail(ent)) &&
                 al_truthy(pidp(head(tail(ent)))) &&
                 tail(tail(ent)).is_none()) {
-                let nm = head(ent);
-                let tp = head(tail(ent));
-                let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-                reg_merge_alist(tail(entries), al_at(upd, 0), al_at(upd, 1), al_at(upd, 2))
+                reg_merge_alist(tail(entries), nid, reg_bind_name(head(ent), head(tail(ent)), nid, state))
             } else {
-                reg_merge_alist(tail(entries), names, rmon_names, name_rmons)
+                reg_merge_alist(tail(entries), nid, state)
             }
         }
     }
@@ -287,62 +309,83 @@ pub mod acr_cluster {
         (numberp(n) && ((n >= min_val) && (n <= max_val)))
     }
 
+    /// Alien exposes no PID node accessor; the canonical #<pid:N.A> prefix gives the exact node.
+    // local
+    fn pid_on_node<M>(p: Pid<M>, nid: i64) -> bool {
+        string_eq_at(format_sexp(p), 0, concat("#<pid:", nid.to_string(), "."))
+    }
+
     /// Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
     // local
     // !caps: (!net !actors !try !dyn)
-    fn reg_loop(my_nid: i64, my_port: i64, names: HashMap<String, ServicePid>, peers: HashMap<i64, RegistryPid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> Symbol {
+    fn reg_loop(my_nid: i64, my_port: i64, state: RegistryNames, peers: HashMap<i64, RegistryPid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>, pending: HashMap<String, PendingPeer>) -> Symbol {
+        let names = al_at(state, 0);
         let __xar_m = recv();
         if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-register")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
             (|reply_to, nm, tp| (al_truthy(pidp(reply_to)) && stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let tp = head(tail(tail(tail(__xar_m))));
-            let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-            let names2 = al_at(upd, 0);
-            let rmon_names2 = al_at(upd, 1);
-            let name_rmons2 = al_at(upd, 2);
+            let upd = reg_bind_name(nm, tp, my_nid, state);
             broadcast_peers(peers, vec![sym("peer-reg"), nm, tp]);
             reg_send(reply_to, vec![sym("reg-ok"), true]);
-            reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-whereis")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let res = al_map_get_or(names, nm, None);
             reg_send(reply_to, vec![sym("whereis-reply"), res]);
-            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-unregister")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let old_pid = al_map_get_or(names, nm, None);
-            let upd = reg_unbind_name(nm, names, rmon_names, name_rmons);
+            let upd = reg_unbind_name(nm, state);
             if al_truthy(pidp(old_pid)) {
                 broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
             }
             reg_send(reply_to, vec![sym("unreg-ok"), pidp(old_pid)]);
-            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-nodes")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
             (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
             let reply_to = head(tail(__xar_m));
             reg_send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
-            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-add-peer")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
-            (|reply_to, peer_nid, peer_host, peer_reg| (al_truthy(pidp(reply_to)) &&
-                al_truthy(wire_id_ok(peer_nid, 1, 4294967294)) &&
-                (!(peer_nid == my_nid)) &&
-                stringp(peer_host) &&
-                al_truthy(pidp(peer_reg))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
-            let reply_to = head(tail(__xar_m));
+            (|waiter, peer_nid, peer_host, peer_reg| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
+            let waiter = head(tail(__xar_m));
             let peer_nid = head(tail(tail(__xar_m)));
             let peer_host = head(tail(tail(tail(__xar_m))));
             let peer_reg = head(tail(tail(tail(tail(__xar_m)))));
-            if al_truthy(reg_send(peer_reg, vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), reply_to])) {
-                let pupd = reg_track_peer(peer_nid, peer_reg, peers, peer_rmons, node_rmons);
-                reg_loop(my_nid, my_port, names, al_at(pupd, 0), rmon_names, name_rmons, al_at(pupd, 1), al_at(pupd, 2))
+            if (al_truthy(wire_id_ok(peer_nid, 1, 4294967294)) &&
+                (!(peer_nid == my_nid)) &&
+                stringp(peer_host) &&
+                al_truthy(pidp(peer_reg)) &&
+                (!(peer_reg == self_())) &&
+                al_truthy(pid_on_node(peer_reg, peer_nid)) &&
+                al_truthy(reg_send(peer_reg, vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), waiter]))) {
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_put(pending, format_sexp(waiter), pending_peer(peer_nid, peer_reg)))
             } else {
-                reg_send(reply_to, vec![sym("peer-connected"), None]);
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+                reg_send(waiter, vec![sym("peer-connected"), None]);
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
+            }
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-cancel-peer")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+            (|waiter| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)))) {
+            let waiter = head(tail(__xar_m));
+            reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_del(pending, format_sexp(waiter)))
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-confirm-peer")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+            (|waiter| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)))) {
+            let waiter = head(tail(__xar_m));
+            let key = format_sexp(waiter);
+            let attempt = al_map_get_or(pending, key, None);
+            if (vecp(attempt) && al_truthy(al_at(attempt, 2))) {
+                let pupd = reg_track_peer(al_at(attempt, 0), al_at(attempt, 1), peers, peer_rmons, node_rmons);
+                let mupd = reg_merge_alist(al_at(attempt, 3), my_nid, state);
+                reg_loop(my_nid, my_port, mupd, al_at(pupd, 0), al_at(pupd, 1), al_at(pupd, 2), map_del(pending, key))
+            } else {
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && (is_pair(tail(tail(tail(tail(tail(__xar_m)))))) && (is_pair(tail(tail(tail(tail(tail(tail(__xar_m))))))) && tail(tail(tail(tail(tail(tail(tail(__xar_m))))))).is_none()))))))) &&
             (|from_nid, from_host, from_port, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
@@ -350,8 +393,10 @@ pub mod acr_cluster {
                 stringp(from_host) &&
                 al_truthy(wire_id_ok(from_port, 0, 65535)) &&
                 al_truthy(pidp(from_reg)) &&
+                al_truthy(pid_on_node(from_reg, from_nid)) &&
                 (pairp(from_alist) || from_alist.is_none()) &&
-                al_truthy(pidp(waiter))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))), head(tail(tail(tail(tail(tail(__xar_m)))))), head(tail(tail(tail(tail(tail(tail(__xar_m))))))))) {
+                al_truthy(pidp(waiter)) &&
+                al_truthy(pid_on_node(waiter, from_nid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))), head(tail(tail(tail(tail(tail(__xar_m)))))), head(tail(tail(tail(tail(tail(tail(__xar_m))))))))) {
             let from_nid = head(tail(__xar_m));
             let from_host = head(tail(tail(__xar_m)));
             let from_port = head(tail(tail(tail(__xar_m))));
@@ -367,56 +412,57 @@ pub mod acr_cluster {
             }
             if al_truthy(reg_send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter])) {
                 let pupd = reg_track_peer(from_nid, from_reg, peers, peer_rmons, node_rmons);
-                let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-                reg_loop(my_nid, my_port, al_at(mupd, 0), al_at(pupd, 0), al_at(mupd, 1), al_at(mupd, 2), al_at(pupd, 1), al_at(pupd, 2))
+                let mupd = reg_merge_alist(from_alist, my_nid, state);
+                reg_loop(my_nid, my_port, mupd, al_at(pupd, 0), al_at(pupd, 1), al_at(pupd, 2), pending)
             } else {
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello-ack")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
             (|from_nid, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
                 al_truthy(pidp(from_reg)) &&
-                peers.contains_key(from_nid) &&
-                (from_reg == peers.get(from_nid)) &&
                 (pairp(from_alist) || from_alist.is_none()) &&
                 al_truthy(pidp(waiter))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
             let from_nid = head(tail(__xar_m));
             let from_reg = head(tail(tail(__xar_m)));
             let from_alist = head(tail(tail(tail(__xar_m))));
             let waiter = head(tail(tail(tail(tail(__xar_m)))));
-            let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-            let names2 = al_at(mupd, 0);
-            let rmon_names2 = al_at(mupd, 1);
-            let name_rmons2 = al_at(mupd, 2);
-            reg_send(waiter, vec![sym("peer-connected"), true]);
-            reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+            let key = format_sexp(waiter);
+            let attempt = al_map_get_or(pending, key, None);
+            if (vecp(attempt) &&
+                (!(al_truthy(al_at(attempt, 2)))) &&
+                (from_nid == al_at(attempt, 0)) &&
+                (from_reg == al_at(attempt, 1)) &&
+                al_truthy(reg_send(waiter, vec![sym("peer-connected"), true]))) {
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_put(pending, key, vec![from_nid, from_reg, true, from_alist]))
+            } else {
+                reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
+            }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-reg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let nm = head(tail(__xar_m));
             let tp = head(tail(tail(__xar_m)));
-            let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, reg_bind_name(nm, tp, my_nid, state), peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-unreg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let nm = head(tail(__xar_m));
             let tp = head(tail(tail(__xar_m)));
-            if (al_map_get_or(names, nm, None) == tp) {
-                let upd = reg_unbind_name(nm, names, rmon_names, name_rmons);
-                reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
-            } else {
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            }
+            reg_loop(my_nid, my_port, (if (al_map_get_or(names, nm, None) == tp) { reg_unbind_name(nm, state) } else { state }), peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|dead_pid, _reason| al_truthy(pidp(dead_pid)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let dead_pid = head(tail(__xar_m));
             let _reason = head(tail(tail(__xar_m)));
-            let victims = find_names_for_pid(map_keys(names), names, dead_pid, None);
-            let upd = evict_names_loop(victims, names, peers, dead_pid, rmon_names, name_rmons);
-            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+            let key = local_watch_key(dead_pid, my_nid);
+            let victims = find_names_for_pid(map_keys(names), names, my_nid, key, None);
+            let retired = vec![names, al_at(state, 1), al_at(state, 2), map_del(al_at(state, 3), key)];
+            let upd = evict_names_loop(victims, retired, peers);
+            reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
             (|ref_, dead_pid, _reason| (numberp(ref_) && al_truthy(pidp(dead_pid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
             let ref_ = head(tail(__xar_m));
             let dead_pid = head(tail(tail(__xar_m)));
             let _reason = head(tail(tail(tail(__xar_m))));
+            let rmon_names = al_at(state, 1);
+            let name_rmons = al_at(state, 2);
             let nm = al_map_get_or(rmon_names, ref_, "");
             let evict_nm = (
                 rmon_names.contains_key(ref_) &&
@@ -436,16 +482,16 @@ pub mod acr_cluster {
             let peer_rmons1 = (if al_truthy(evict_peer) { map_del(peer_rmons, ref_) } else { peer_rmons });
             let peers1 = (if al_truthy(evict_peer) { map_del(peers, pnid) } else { peers });
             let node_rmons1 = (if al_truthy(evict_peer) { map_del(node_rmons, pnid) } else { node_rmons });
-            reg_loop(my_nid, my_port, names1, peers1, rmon_names1, name_rmons1, peer_rmons1, node_rmons1)
+            reg_loop(my_nid, my_port, vec![names1, rmon_names1, name_rmons1, al_at(state, 3)], peers1, peer_rmons1, node_rmons1, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-stop")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
             (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
             let reply_to = head(tail(__xar_m));
-            demonitor_str_refs(map_keys(name_rmons), name_rmons);
+            demonitor_str_refs(map_keys(al_at(state, 2)), al_at(state, 2));
             demonitor_i64_refs(map_keys(node_rmons), node_rmons);
             reg_send(reply_to, vec![sym("stopped"), true]);
             sym("stopped")
         } else {
-            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+            reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         }
     }
 
@@ -453,11 +499,15 @@ pub mod acr_cluster {
     // !caps: (!net !actors !try !dyn)
     pub fn cluster_start(node_id: i64, port: i64) -> ClusterNode {
         node_listen(node_id, port);
+        let names: HashMap<String, ServicePid> = Map::new();
+        let rmon_names: HashMap<i64, String> = Map::new();
+        let name_rmons: HashMap<String, i64> = Map::new();
+        let local_watchers: HashMap<String, bool> = Map::new();
         let parent = self_();
         let rpid = spawn(
             (|| {
                 send(parent, vec![sym("reg-ready"), self_()]);
-                reg_loop(node_id, port, Map::new(), Map::new(), Map::new(), Map::new(), Map::new(), Map::new())
+                reg_loop(node_id, port, vec![names, rmon_names, name_rmons, local_watchers], Map::new(), Map::new(), Map::new(), Map::new())
             }),
             None
         );
@@ -482,14 +532,11 @@ pub mod acr_cluster {
         clusternode_reg_pid(cluster)
     }
 
-    /// Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
-    // !caps: (!net !actors !dyn)
-    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: RegistryPid) -> bool {
-        if (peer_node_id == clusternode_node_id(cluster)) {
-            None
-        } else {
-            node_connect(peer_node_id, host, peer_port);
-            send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-add-peer"), self_(), peer_node_id, host, peer_reg_pid]);
+    /// A private wire waiter bounds ACK delivery and isolates responses from later attempts.
+    // local
+    // !caps: (!actors !dyn)
+    fn await_peer<M>(caller: Pid<M>) -> bool {
+        let ok = {
             let __xar_msg = recv_timeout(5000); // recv-match
             match __xar_msg {
                 None => {
@@ -497,13 +544,57 @@ pub mod acr_cluster {
                 }
                 Some(__xar_m) => {
                     if (is_pair(__xar_m) && (head(__xar_m) == sym("peer-connected")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                        let ok = head(tail(__xar_m));
-                        (!ok.is_none())
+                        let success = head(tail(__xar_m));
+                        (!success.is_none())
                     } else {
                         None
                     }
                 }
             }
+        };
+        send_wire(caller, vec![sym("connect-result"), self_(), ok])
+    }
+
+    /// Connect a remote registry, publishing it only after its matching handshake ack.
+    // !caps: (!net !actors !dyn)
+    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: RegistryPid) -> bool {
+        let reg = clusternode_reg_pid(cluster);
+        if ((peer_node_id < 1) ||
+            (peer_node_id > 4294967294) ||
+            (peer_node_id == clusternode_node_id(cluster)) ||
+            (peer_reg_pid == reg) ||
+            (!(al_truthy(pid_on_node(peer_reg_pid, peer_node_id))))) {
+            None
+        } else {
+            let _dial = node_connect(peer_node_id, host, peer_port);
+            let caller = self_();
+            let waiter = spawn(
+                (|| {
+                    await_peer(caller)
+                }),
+                None
+            );
+            let _request = send_wire(reg, vec![sym("cmd-add-peer"), waiter, peer_node_id, host, peer_reg_pid]);
+            let ok = {
+                let __xar_msg = recv_timeout(6000); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("connect-result")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|attempt, success| (attempt == waiter))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                            let attempt = head(tail(__xar_m));
+                            let success = head(tail(tail(__xar_m)));
+                            (!success.is_none())
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            send_wire(reg, vec![(if al_truthy(ok) { sym("cmd-confirm-peer") } else { sym("cmd-cancel-peer") }), waiter]);
+            ok
         }
     }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 41 effectful]
+// [Alien pure view (go) | 89 fns, 0 structs | 49 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -125,7 +125,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 // Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type FdPort = struct{ Head int64; Tail int64 }
@@ -225,11 +225,48 @@ func __acr_rt_tcp_close(fd int64) bool {
 	}
 }
 
+// Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
+// local
+// !caps: !io
+func __acr_rt_monotonic_ns(unused int64) int64 {
+	return alWrap((sysTimeNs() + unused))
+}
+
+// Returns monotonic nanoseconds for idle expiry and deadlines, never wall-clock time.
+// !caps: !io
+func acrMonotonicNs() int64 {
+	return __acr_rt_monotonic_ns(0)
+}
+
+// Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
+// local
+// !caps: !io
+func __acr_rt_tcp_listen_reuseport(port int64) *FdPort {
+	_t := sysTimeNs()
+	if (_t == 0) {
+		return nil
+	} else {
+		return alCons(port, 0)
+	}
+}
+
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
 func __acr_rt_tcp6_listen(port int64) *FdPort {
+	_t := sysTimeNs()
+	if (_t == 0) {
+		return nil
+	} else {
+		return alCons(port, 0)
+	}
+}
+
+// Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
+// local
+// !caps: !io
+func __acr_rt_tcp6_listen_reuseport(port int64) *FdPort {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -344,6 +381,20 @@ func acrTcpWriteOpt(fd int64, data string, timeoutMs int64) *int64 {
 	return __acr_rt_tcp_write(fd, data, timeoutMs)
 }
 
+// Listen on IPv4 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+// !caps: !io
+func acrTcpListenReuseportOpt(port int64) *FdPort {
+	return __acr_rt_tcp_listen_reuseport(port)
+}
+
+// Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
+// !caps: !io
+func acrTcpListenReuseport[R any](port int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_listen_reuseport(port) }()
+	return v
+}
+
 // Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 // Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
 // !caps: !io
@@ -356,6 +407,20 @@ func acrTcp6ListenOpt(port int64) *FdPort {
 // !caps: !io
 func acrTcp6ConnectOpt(host string, port int64, timeoutMs int64) *int64 {
 	return __acr_rt_tcp6_connect(host, port, timeoutMs)
+}
+
+// Listen on IPv6 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+// Strict Wave-T7 nullable variant.
+// !caps: !io
+func acrTcp6ListenReuseportOpt(port int64) *FdPort {
+	return __acr_rt_tcp6_listen_reuseport(port)
+}
+
+// Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
+// !caps: !io
+func acrTcp6ListenReuseport[R any](port int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_listen_reuseport(port) }()
+	return v
 }
 
 // Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
