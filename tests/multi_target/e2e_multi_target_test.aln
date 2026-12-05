@@ -4,6 +4,7 @@
 ;;; AArch64 Linux ELF64 .o, and Apple Silicon Mach-O .o/.a (darwin, ios, ios-sim).
 
 (import exp.str :as s)
+(import exp.sh :as sh)
 
 ;; Record one test check result into a (pass . fail) counter pair and print PASS/FAIL line.
 (def e2e-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
@@ -343,8 +344,8 @@
 
 ;; Run all Phase 1 (x86-64 Linux live + AArch64 Linux ELF64 .o) and Phase 2 (Apple Mach-O) E2E tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((tmp "/tmp/alien_e2e_mt")
-         (_mk (sys-exec (list "sh" "-c" (cat "rm -rf " tmp " && mkdir -p " tmp)) ""))
+  (let* ((tmp (sh/mktemp-dir "alien-e2e-mt"))
+         (_mk (if (null tmp) (error "e2e_multi_target_test: cannot create a private temp dir") t))
          (alien "build/alien")
          (st0 (cons 0 0)))
     (print "=== Wave 2 Live Multi-Target E2E Verification ===")
@@ -551,5 +552,7 @@
            (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main")))
            (st16 (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
                    (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
-                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
-      (e2e-summary "e2e_multi_target_test" st16))))
+                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK"))))
+           (rc (e2e-summary "e2e_multi_target_test" st16)))
+      (if (fx= rc 0) (sys-exec (list "rm" "-rf" "--" tmp) "") nil)
+      rc)))
