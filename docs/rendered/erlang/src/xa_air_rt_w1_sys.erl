@@ -7449,71 +7449,87 @@ xa_air_rt_w1s_os_io_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let*',
+                impl,
+                [android, [tailcall, "rt_w1s_fstatat_out", dirfd, cpath, fstat_flags, out]],
                 [
-                    [buf, ptr, [alloca, 256]],
-                    [rc, i64, [sys, statx, dirfd, cpath, stx_flags, 2047, ['ptr->i64', buf]]]
-                ],
-                [
-                    'if',
-                    ['==', rc, 0],
+                    portable,
                     [
-                        progn,
-                        [store, i64, out, 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
-                        [store, i64, out, 8, [load, i64, buf, 40]],
-                        [store, i64, out, 16, [load, i64, buf, 112]],
-                        [store, i64, out, 24, [load, i64, buf, 32]],
+                        'let*',
                         [
-                            store,
-                            i64,
-                            out,
-                            32,
-                            [
-                                'or',
-                                [shl, [zext, i64, [load, i32, buf, 136]], 32],
-                                ['and', [zext, i64, [load, i32, buf, 140]], 4294967295]
-                            ]
+                            [buf, ptr, [alloca, 256]],
+                            [rc, i64, [sys, statx, dirfd, cpath, stx_flags, 2047, ['ptr->i64', buf]]]
                         ],
-                        [ret, 0]
-                    ]
-                ],
-                [
-                    'if',
-                    ['or', ['==', rc, -38], ['==', rc, -1]],
-                    [
-                        progn,
-                        ['set!', rc, [sys, newfstatat, dirfd, cpath, ['ptr->i64', buf], fstat_flags]],
                         [
                             'if',
                             ['==', rc, 0],
                             [
-                                'let*',
+                                progn,
+                                [store, i64, out, 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
+                                [store, i64, out, 8, [load, i64, buf, 40]],
+                                [store, i64, out, 16, [load, i64, buf, 112]],
+                                [store, i64, out, 24, [load, i64, buf, 32]],
                                 [
-                                    [st_dev, i64, [load, i64, buf, 0]],
-                                    [maj, i64, ['or', ['and', [shr, st_dev, 8], 4095], ['and', [shr, st_dev, 32], 4294963200]]],
-                                    [min, i64, ['or', ['and', st_dev, 255], ['and', [shr, st_dev, 12], 4294967040]]],
+                                    store,
+                                    i64,
+                                    out,
+                                    32,
                                     [
-                                        mode,
-                                        i64,
-                                        [
-                                            'if',
-                                            ['==', ['arch-id'], 0],
-                                            ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
-                                            ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
-                                        ]
+                                        'or',
+                                        [shl, [zext, i64, [load, i32, buf, 136]], 32],
+                                        ['and', [zext, i64, [load, i32, buf, 140]], 4294967295]
                                     ]
                                 ],
-                                [store, i64, out, 0, mode],
-                                [store, i64, out, 8, [load, i64, buf, 48]],
-                                [store, i64, out, 16, [load, i64, buf, 88]],
-                                [store, i64, out, 24, [load, i64, buf, 8]],
-                                [store, i64, out, 32, ['or', [shl, maj, 32], min]],
                                 [ret, 0]
                             ]
-                        ]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', rc, -38], ['==', rc, -1]],
+                            [tailcall, "rt_w1s_fstatat_out", dirfd, cpath, fstat_flags, out]
+                        ],
+                        [ret, rc]
                     ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_fstatat_out",
+            [[dirfd, i64], [cpath, i64], [fstat_flags, i64], [out, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [buf, ptr, [alloca, 256]],
+                    [rc, i64, [sys, newfstatat, dirfd, cpath, ['ptr->i64', buf], fstat_flags]]
                 ],
-                [ret, rc]
+                ['if', ['!=', rc, 0], [ret, rc]],
+                [
+                    'let*',
+                    [
+                        [st_dev, i64, [load, i64, buf, 0]],
+                        [maj, i64, ['or', ['and', [shr, st_dev, 8], 4095], ['and', [shr, st_dev, 32], 4294963200]]],
+                        [min, i64, ['or', ['and', st_dev, 255], ['and', [shr, st_dev, 12], 4294967040]]],
+                        [
+                            mode,
+                            i64,
+                            [
+                                'if',
+                                ['==', ['arch-id'], 0],
+                                ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
+                                ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
+                            ]
+                        ]
+                    ],
+                    [store, i64, out, 0, mode],
+                    [store, i64, out, 8, [load, i64, buf, 48]],
+                    [store, i64, out, 16, [load, i64, buf, 88]],
+                    [store, i64, out, 24, [load, i64, buf, 8]],
+                    [store, i64, out, 32, ['or', [shl, maj, 32], min]],
+                    [ret, 0]
+                ]
             ]
         ],
         [
@@ -7529,13 +7545,13 @@ xa_air_rt_w1s_os_io_routines() ->
                     apple,
                     [
                         'let*',
-                        [[ps, ptr, [alloca, 32]], [rc, i64, [call, "rt_pal_fstat", fd, ['ptr->i64', ps]]]],
+                        [[ps, ptr, [alloca, 48]], [rc, i64, [call, "rt_pal_fstat", fd, ['ptr->i64', ps]]]],
                         ['if', ['!=', rc, 0], [ret, rc]],
                         [store, i64, out, 0, [zext, i64, [load, i32, ps, 0]]],
                         [store, i64, out, 8, [load, i64, ps, 8]],
                         [store, i64, out, 16, [load, i64, ps, 16]],
-                        [store, i64, out, 24, 0],
-                        [store, i64, out, 32, 0],
+                        [store, i64, out, 24, [load, i64, ps, 32]],
+                        [store, i64, out, 32, [load, i64, ps, 40]],
                         [ret, 0]
                     ]
                 ],
@@ -7562,13 +7578,13 @@ xa_air_rt_w1s_os_io_routines() ->
                     apple,
                     [
                         'let*',
-                        [[ps, ptr, [alloca, 32]], [rc, i64, [call, "rt_pal_stat", cpath, nofollow, ['ptr->i64', ps]]]],
+                        [[ps, ptr, [alloca, 48]], [rc, i64, [call, "rt_pal_stat", cpath, nofollow, ['ptr->i64', ps]]]],
                         ['if', ['!=', rc, 0], [ret, rc]],
                         [store, i64, out, 0, [zext, i64, [load, i32, ps, 0]]],
                         [store, i64, out, 8, [load, i64, ps, 8]],
                         [store, i64, out, 16, [load, i64, ps, 16]],
-                        [store, i64, out, 24, 0],
-                        [store, i64, out, 32, 0],
+                        [store, i64, out, 24, [load, i64, ps, 32]],
+                        [store, i64, out, 32, [load, i64, ps, 40]],
                         [ret, 0]
                     ]
                 ],

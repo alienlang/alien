@@ -1168,10 +1168,11 @@ function xaAcrA64ObjCompileUser(funcs, fnLblMap, dataMap, cmod, preemptP, raTgt,
 /**
  * Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
  * reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
- * routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+ * routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+ * nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
  */
 /** @caps (!jit !io !try) */
-function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx) {
+function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes) {
   const td1 = (stringp(td) ? xaTgtLookup(td) : td);
   const _tchk = (
     (td1 === null)
@@ -1277,7 +1278,7 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx) {
       const expIr = xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, null);
       const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
-      const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), td1) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), 4194304n)));
+      const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
       const entryIr = (al_truthy(libP1) ? xaBeA64EmitLibLifecycleWrappers(pfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
       const codeAll = xaObjFlattenIrsRev(
         [
@@ -1327,7 +1328,10 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx) {
   }
 }
 
-/** CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor). */
+/**
+ * CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+ * --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
+ */
 /** @caps (!io !fs !try !jit) */
 function xaAcrCompileA64ObjCli() {
   const av = xaObjCliAfterDd(sysArgv());
@@ -1350,7 +1354,8 @@ function xaAcrCompileA64ObjCli() {
       : (() => { throw new Error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>"); })()
   );
   const forms = xaObjReadFormsLoop([filePath], null);
-  const bytes = xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx);
+  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), xaTgtLookup(tgt));
+  const bytes = xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes);
   xaObjWriteFile(outObj, bytes);
   return outObj;
 }

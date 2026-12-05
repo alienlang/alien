@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 54 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_obj_td/6, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
+-export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
 %% Compare AArch64 labels in place, as on x86-64.
 % local
@@ -1252,9 +1252,10 @@ xa_acr_a64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, SvM
 
 %% Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 %% reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
-%% routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+%% routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+%% nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 % !caps: (!jit !io !try)
-xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
+xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
     Td1 = case is_list(Td) of
         true -> xa_tgt_lookup(Td);
         false -> Td
@@ -1393,8 +1394,8 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
                     MainIr0 = case al_truthy(LibP1) of
                         true -> nil;
                         false -> case al_truthy(AppleP) of
-                            true -> xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(FnLblMap), Td1);
-                            false -> xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(FnLblMap), 4194304)
+                            true -> xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(FnLblMap), Td1, NurseryBytes);
+                            false -> xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(FnLblMap), NurseryBytes)
                         end
                     end,
                     EntryIr = case al_truthy(LibP1) of
@@ -1470,7 +1471,8 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
             end
     end.
 
-%% CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+%% CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+%% --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 % !caps: (!io !fs !try !jit)
 xa_acr_compile_a64_obj_cli() ->
     Av = xa_obj_cli_after_dd(sys_argv()),
@@ -1491,7 +1493,8 @@ xa_acr_compile_a64_obj_cli() ->
         false -> error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     end,
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    Bytes = xa_acr_compile_a64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx),
+    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
+    Bytes = xa_acr_compile_a64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, NurseryBytes),
     xa_obj_write_file(OutObj, Bytes),
     OutObj.
 

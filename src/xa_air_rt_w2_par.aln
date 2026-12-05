@@ -715,7 +715,9 @@
 
     ;; Dead thread stack/TC reaper (safely unmaps after kernel destroys /proc/self/task/<tid>, or once
     ;; pthread_tryjoin_np joined the thread on Linux --lib/.o). The exiting thread's last runtime act on Linux --lib/.o is
-    ;; leaving rt_lib_thr_live, after its node is visible, so alien_lib_shutdown can join every counted thread.
+    ;; leaving rt_lib_thr_live, after its node is visible, so alien_lib_shutdown can join every counted thread; on Apple
+    ;; that applies to the joinable (bit 63 tagged, rt_pal_thread_handle) --lib threads rt_pal_thread_spawn_tc_lib
+    ;; counted, never to detached or ACR threads.
     (routine "rt_w2p_dead_push" ((sbase i64) (ssz i64) (tc i64) (tid i64)) -> ()
       (attrs noguard)
       (let ((node i64 (call "rt_perm_alloc_try" 40)))
@@ -735,6 +737,10 @@
         (static (ret))
         (linux
           (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1)
+          (ret))
+        (apple
+          (if (< tid 0)
+            (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
           (ret))
         (portable (ret))))
 
@@ -791,11 +797,13 @@
                 (impl
                   (apple
                     ;; Apple: no /proc; the pthread trampoline publishes [tc+192] = 1 once the thread has left
-                    ;; Alien code for good, so the TC (and any caller-owned stack) can be unmapped.
+                    ;; Alien code for good, so the TC (and any caller-owned stack) can be unmapped. A joinable --lib
+                    ;; thread (tid bit 63, rt_pal_thread_handle) is pthread_join'ed first: it is about to return.
                     (if (!= (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr cur) 16) 192)) 0) 0)
                       (let ((sb i64 (load i64 (i64->ptr cur) 0))
                             (ssz i64 (load i64 (i64->ptr cur) 8))
                             (tc i64 (load i64 (i64->ptr cur) 16)))
+                        (call-void "rt_pal_thread_join" tid)
                         (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
                         (if (!= tc 0) (sys-void munmap tc 131072)))
                       (progn
@@ -834,13 +842,19 @@
                   (store i64 hd_addr 0 keep))
                 (call-void "rt_spin_unlock" lk)))))))
 
-    ;; Message node slab (4 KiB cached nodes + mmap for larger frames)
+    ;; Message node slab (cached nodes carved from 64 KiB maps + mmap for larger frames). A node is the largest page size
+    ;; of the target so every node is independently munmap-able: 4 KiB on x86-64, 16 KiB on AArch64 (Apple Silicon and
+    ;; 16 KiB-page Android/Linux kernels, where a 4 KiB munmap would drop a whole 16 KiB page of sibling nodes); the
+    ;; cache holds 1 MiB of nodes either way (256 x 4 KiB or 64 x 16 KiB).
     (routine "rt_w2p_msg_alloc" ((cap_hint i64)) -> (i64)
       (attrs noguard)
       (if (u> cap_hint 67108864)
         (progn (call-void "rt_prim_oob") (ret 0)))
-      (let ((need i64 (and (+ (+ cap_hint 24) 4095) -4096)))
-        (if (<= need 4096)
+      (let ((need i64 (and (+ (+ cap_hint 24) 4095) -4096))
+            (nsz i64 (if (== (arch-id) 1) 16384 4096))
+            (nsh i64 (if (== (arch-id) 1) 14 12))
+            (ncap i64 (if (== (arch-id) 1) 64 256)))
+        (if (<= need nsz)
           (let* ((lk i64 (sym-addr "rt_msg_slab_lock"))
                  (lkp ptr (i64->ptr lk))
                  (hd_a ptr (i64->ptr (sym-addr "rt_msg_slab_head")))
@@ -854,35 +868,37 @@
                   (store i64 cnt_a 0 (- (load i64 cnt_a 0) 1))
                   (store-rel i64 lkp 0 0)
                   (store i64 (i64->ptr n) 0 0)
-                  (store i64 (i64->ptr n) 8 4096)
+                  (store i64 (i64->ptr n) 8 nsz)
                   (store i64 (i64->ptr n) 16 0)
                   (ret n))))
             (store-rel i64 lkp 0 0)
-            ;; Batch-refill 16 x 4 KiB slab pages in one mmap(65536) to avoid per-task mmap(4096) syscalls
-            (let ((bm i64 (sys mmap 0 65536 3 34 -1 0)))
+            ;; Batch-refill 65536 / nsz slab nodes (16 or 4) in one mmap(65536) to avoid per-task mmap syscalls: node 0
+            ;; is returned, nodes 1.. are linked through their first word and cached (or unmapped when the cache is full).
+            (let ((bm i64 (sys mmap 0 65536 3 34 -1 0))
+                  (nper i64 (shr 65536 nsh)))
               (if (and (> bm 0) (u<= bm -4096))
                 (progn
                   (let ((k i64 1))
-                    (while (< k 15)
-                      (store i64 (i64->ptr (+ bm (shl k 12))) 0 (+ bm (shl (+ k 1) 12)))
+                    (while (< k (- nper 1))
+                      (store i64 (i64->ptr (+ bm (shl k nsh))) 0 (+ bm (shl (+ k 1) nsh)))
                       (set! k (+ k 1))))
                   (if (!= (xchg i64 lkp 0 1) 0)
                     (call-void "rt_spin_lock" lk))
                   (let ((cnt i64 (load i64 cnt_a 0)))
-                    (if (< (+ cnt 15) 256)
+                    (if (< (+ cnt (- nper 1)) ncap)
                       (progn
-                        (store i64 (i64->ptr (+ bm 61440)) 0 (load i64 hd_a 0))
-                        (store i64 hd_a 0 (+ bm 4096))
-                        (store i64 cnt_a 0 (+ cnt 15))
+                        (store i64 (i64->ptr (+ bm (- 65536 nsz))) 0 (load i64 hd_a 0))
+                        (store i64 hd_a 0 (+ bm nsz))
+                        (store i64 cnt_a 0 (+ cnt (- nper 1)))
                         (store-rel i64 lkp 0 0))
                       (progn
                         (store-rel i64 lkp 0 0)
-                        (sys-void munmap (+ bm 4096) 61440))))
+                        (sys-void munmap (+ bm nsz) (- 65536 nsz)))))
                   (store i64 (i64->ptr bm) 0 0)
-                  (store i64 (i64->ptr bm) 8 4096)
+                  (store i64 (i64->ptr bm) 8 nsz)
                   (store i64 (i64->ptr bm) 16 0)
                   (ret bm))))
-            (set! need 4096)))
+            (set! need nsz)))
         (let ((m i64 (sys mmap 0 need 3 34 -1 0)))
           (if (or (<= m 0) (u> m -4096)) (ret 0))
           (store i64 (i64->ptr m) 0 0)
@@ -1018,7 +1034,9 @@
                 (store i64 shd_a 0 msg)
                 (store-rel i64 slkp 0 0)
                 (ret)))))
-        (if (== ab 4096)
+        ;; A slab node (rt_w2p_msg_alloc: 4 KiB on x86-64, 16 KiB on AArch64) goes back to the node cache while it has
+        ;; room (1 MiB); otherwise rt_w2p_xf_blk_release unmaps exactly that page-aligned node.
+        (if (== ab (if (== (arch-id) 1) 16384 4096))
           (let* ((lk i64 (sym-addr "rt_msg_slab_lock"))
                  (lkp ptr (i64->ptr lk))
                  (hd_a ptr (i64->ptr (sym-addr "rt_msg_slab_head")))
@@ -1026,7 +1044,7 @@
             (if (!= (xchg i64 lkp 0 1) 0)
               (call-void "rt_spin_lock" lk))
             (let ((cnt i64 (load i64 cnt_a 0)))
-              (if (< cnt 256)
+              (if (< cnt (if (== (arch-id) 1) 64 256))
                 (progn
                   (store i64 mp 0 (load i64 hd_a 0))
                   (store i64 hd_a 0 msg)
@@ -2927,8 +2945,10 @@
             (let ((cap i64 (load i64 (i64->ptr st) 8)))
               (set! msg (load i64 (i64->ptr st) 0))
               (store i64 (i64->ptr st) 56 0)
-              (if (and (< (call "rt_w2p_xf_blk_cls" cap) 0) (>= (- cap need) 65536))
-                (progn (sys-void munmap (+ msg need) (- cap need)) (set! cap need)))
+              ;; Trim at a 16 KiB boundary on AArch64 (16 KiB-page kernels reject a 4 KiB-aligned munmap start).
+              (let ((keep i64 (if (== (arch-id) 1) (and (+ need 16383) -16384) need)))
+                (if (and (< (call "rt_w2p_xf_blk_cls" cap) 0) (>= (- cap keep) 65536))
+                  (progn (sys-void munmap (+ msg keep) (- cap keep)) (set! cap keep))))
               (store i64 (i64->ptr msg) 0 0)
               (store i64 (i64->ptr msg) 8 cap))
             (if (== status 0)
@@ -4768,8 +4788,8 @@
               (ret payload))))))
 
     ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
-    ;; on Linux --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins
-    ;; its pthread.
+    ;; on Linux and Apple --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown
+    ;; joins its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
@@ -4779,6 +4799,8 @@
             (linux
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break)))
             (android
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break)))
+            (apple
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break))))
           (let ((l0_gen i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0))
                 (did_work i64 0))
@@ -4873,6 +4895,9 @@
                               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (android
+                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+                            (apple
                               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
@@ -5004,11 +5029,17 @@
               (impl
                 (apple
                   ;; Apple: the worker block still hosts the TC (its stack part stays an untouched reservation);
-                  ;; the thread itself runs on a libSystem pthread stack.
+                  ;; the thread itself runs on a libSystem pthread stack. --lib workers are joinable and recorded as
+                  ;; {pthread_t | bit 63, tc} in rt_lib_pool_thr, like Linux, for alien_lib_shutdown to join.
                   (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
                          (blk i64 (load i64 dp 0))
                          (tc i64 (+ blk 2097152))
-                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc (ptr->i64 (alloca 8)))))
+                         (hout i64 (ptr->i64 (alloca 8)))
+                         (tid i64 (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_pool_worker_entry") 0 tc hout 0)))
+                    (if (and (>= tid 0) (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0))
+                      (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
+                        (store i64 ep 0 (or (load i64 (i64->ptr hout) 0) (shl 1 63)))
+                        (store i64 ep 8 tc)))
                     (if (< tid 0)
                       (let ((k i64 i))
                         (while (< k nw)
@@ -6278,12 +6309,15 @@
                   (sys-void munmap alt_s (- alt_e alt_s)))
                 (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3)))))
             (call-void "rt_w2p_actor_exit_cleanup" act is_err))))
-      ;; Release c-str buffers still linked on TC[70064], then push stack/TC onto dead-thread reaper
+      ;; Release c-str buffers still linked on TC[70064], then push stack/TC onto dead-thread reaper (Apple: the pthread
+      ;; trampoline's fini step clears the --lib TLS binding).
       (impl
         (static (progn))
         (linux
           (call-void "rt_ffi_cleanup_unwind" 0)
-          (call-void "rt_lib_thr_key_clear" (tc-load base))))
+          (call-void "rt_lib_thr_key_clear" (tc-load base)))
+        (apple
+          (call-void "rt_ffi_cleanup_unwind" 0)))
       (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
             (tc i64 (tc-load base))
@@ -6308,7 +6342,8 @@
           (progn (call-void "rt_err_expects" (data "rt_d_w2p_spawn_list") cur) (ret (nil)))))
       (impl
         (static (progn))
-        (linux (call-void "rt_lib_stop_check")))
+        (linux (call-void "rt_lib_stop_check"))
+        (apple (call-void "rt_lib_stop_check")))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -6331,7 +6366,8 @@
               (ret (nil))))
           (impl
             (apple
-              ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc (no stack mmap, nothing for the reaper to unmap).
+              ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc_lib (no stack mmap, nothing for the
+              ;; reaper to unmap; joinable and counted in rt_lib_thr_live while a library is initialized).
               (let* ((semi i64 (call "rt_w2p_semi_sz"))
                      (nsz i64 (if (u> semi 2097152) 2097152 semi))
                      (tc i64 (call "rt_w2p_alloc_thread_tc" lid 1 nsz 0 0 0 0)))
@@ -6382,7 +6418,8 @@
                     (store i64 (i64->ptr act) 8 (load i64 slot 0))
                     (store-rel i64 slot 0 act)
                     (call-void "rt_spin_unlock" alk))
-                  (let ((tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_w2p_actor_child_entry") act tc (ptr->i64 (alloca 8)))))
+                  (let ((tid i64 (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_w2p_actor_child_entry") act tc
+                                   (ptr->i64 (alloca 8)) 1)))
                     (if (< tid 0)
                       (progn
                         (call-void "rt_w2p_actor_unlink" act)
@@ -6639,11 +6676,17 @@
                           (progn
                             (xadd i64 ap 32 -1)
                             (continue)))
-                        ;; Linux --lib/.o: alien_lib_shutdown raises rt_lib_stopping, then bumps act+32 and wakes, so a
-                        ;; receiver checking here either sees the flag or fails its futex wait and loops back.
+                        ;; Linux and Apple --lib/.o: alien_lib_shutdown raises rt_lib_stopping, then bumps act+32 and
+                        ;; wakes, so a receiver checking here either sees the flag or fails its futex wait and loops back.
                         (impl
                           (static (progn))
                           (linux
+                            (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+                              (progn
+                                (xadd i64 ap 32 -1)
+                                (call-void "rt_lib_stop_check")
+                                (ret (nil) 0))))
+                          (apple
                             (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
                               (progn
                                 (xadd i64 ap 32 -1)
@@ -7022,13 +7065,15 @@
           (set! d (+ d 1)))
         (ret 0)))
 
-    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux --lib/.o the reader waits in
-    ;; 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
+    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux and Apple --lib/.o the reader waits
+    ;; in 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
     (routine "rt_w2p_read_exact" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
       (let ((off i64 0)
             (pfd ptr (alloca 8))
-            (ts ptr (alloca 16)))
+            (ts ptr (alloca 16))
+            (apfd i64 (ptr->i64 (alloca 8)))
+            (ats i64 (ptr->i64 (alloca 16))))
         (while (< off n)
           (impl
             (static (progn))
@@ -7040,6 +7085,16 @@
               (store i64 ts 0 0)
               (store i64 ts 8 100000000)
               (let ((prc i64 (sys ppoll (ptr->i64 pfd) 1 (ptr->i64 ts) 0 8)))
+                (if (or (== prc 0) (== prc -4)) (continue))))
+            ;; Apple: the poll and read bridges are calls, so the poll buffers stay i64 addresses across them.
+            (apple
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
+              (store i32 (i64->ptr apfd) 0 (trunc i32 fd))
+              (store i16 (i64->ptr apfd) 4 (trunc i16 1))
+              (store i16 (i64->ptr apfd) 6 (trunc i16 0))
+              (store i64 (i64->ptr ats) 0 0)
+              (store i64 (i64->ptr ats) 8 100000000)
+              (let ((prc i64 (sys ppoll apfd 1 ats 0 8)))
                 (if (or (== prc 0) (== prc -4)) (continue)))))
           (let ((rc i64 (sys read fd (+ buf off) (- n off))))
             (if (== rc -4) (continue))
@@ -7380,9 +7435,13 @@
                 (if (>= (- now t0) 30000000000) (ret 0))
                 (if (>= waited 30000) (ret 0))))
             ;; Poll POLLRDHUP (0x2000 = 8192), never POLLIN: unread frame data in the socket buffer
-            ;; must not wake ppoll early and spin out the 30 s no-progress budget.
+            ;; must not wake ppoll early and spin out the 30 s no-progress budget. Darwin has no POLLRDHUP (and its
+            ;; POLLIN/POLLHUP read filter would fire on that buffered data), so Apple polls no events: a plain timed
+            ;; wait, with the 30 s budget bounding a dead peer.
             (store i32 pfd 0 (trunc i32 fd))
-            (store i16 pfd 4 (trunc i16 8192))
+            (impl
+              (apple (store i16 pfd 4 (trunc i16 0)))
+              (portable (store i16 pfd 4 (trunc i16 8192))))
             (store i16 pfd 6 (trunc i16 0))
             (store i64 ts 0 0)
             (store i64 ts 8 (* bms 1000000))
@@ -7480,18 +7539,44 @@
                (tid i64 (call "rt_pal_thread_handle")))
           (call-void "rt_w2p_dead_push" sb ssz tc tid))))
 
-    ;; TCP listener accept loop thread entry
+    ;; TCP listener accept loop thread entry. XNU's shutdown(2) of a listening socket does not wake a blocked accept, so
+    ;; on Apple the loop waits for a connection in 100 ms poll slices and leaves once alien_lib_shutdown raised
+    ;; rt_lib_stopping (Linux shutdown makes accept fail with -EINVAL instead).
     (routine "rt_w2p_tcp_accept_loop" ((lfd i64)) -> ()
       (attrs noguard)
       (let ((one_i i64 (ptr->i64 (alloca 4)))
-            (ts_i i64 (ptr->i64 (alloca 16))))
+            (ts_i i64 (ptr->i64 (alloca 16)))
+            (pfd i64 (ptr->i64 (alloca 8)))
+            (pts i64 (ptr->i64 (alloca 16))))
         (store i32 (i64->ptr one_i) 0 (trunc i32 1))
         (store i64 (i64->ptr ts_i) 0 0)
         (store i64 (i64->ptr ts_i) 8 50000000)
+        ;; Apple: XNU shutdown() does not wake a blocked accept, so the listener is nonblocking and accept only runs
+        ;; after a 100 ms poll slice reports it readable and rt_lib_stopping is still clear; a connection the peer reset
+        ;; between poll and accept is -EAGAIN (retried at once) instead of an accept that blocks alien_lib_shutdown.
+        ;; Accepted sockets stay blocking (rt_pal_accept clears the O_NONBLOCK Darwin accept inherits).
+        (impl
+          (apple (call-void "rt_pal_fcntl_nonblock" lfd 1))
+          (portable (progn)))
         (while (== 1 1)
           (call-void "rt_w2p_reap_dead_threads")
+          (impl
+            (apple
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (break))
+              (store i32 (i64->ptr pfd) 0 (trunc i32 lfd))
+              (store i16 (i64->ptr pfd) 4 (trunc i16 1))
+              (store i16 (i64->ptr pfd) 6 (trunc i16 0))
+              (store i64 (i64->ptr pts) 0 0)
+              (store i64 (i64->ptr pts) 8 100000000)
+              (let ((prc i64 (sys ppoll pfd 1 pts 0 8)))
+                (if (or (== prc 0) (== prc -4)) (continue)))
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (break)))
+            (portable (progn)))
           (let ((cfd i64 (sys accept4 lfd 0 0 524288)))
             (if (== cfd -4) (continue))
+            (impl
+              (apple (if (== cfd -11) (continue)))
+              (portable (progn)))
             (if (< cfd 0)
               (progn
                 (if (or (== cfd -9) (== cfd -22) (== cfd -88)) (break))
@@ -7502,7 +7587,7 @@
             (sys-void setsockopt cfd 6 1 one_i 4)
             (impl
               (apple
-                ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc (no stack mmap, nothing for the reaper to unmap).
+                ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc_lib (no stack mmap, nothing to unmap).
                 ;; TCP reader threads (kind=3) are infrastructure, not actors; pass local_id=0 so actor PIDs stay 1, 2, 3...
                 (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)))
                   (if (== tc 0)
@@ -7512,7 +7597,8 @@
                       (continue)))
                   (store i64 (i64->ptr tc) 584 0)
                   (store i64 (i64->ptr tc) 592 0)
-                  (let ((tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_w2p_tcp_conn_loop") cfd tc (ptr->i64 (alloca 8)))))
+                  (let ((tid i64 (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_w2p_tcp_conn_loop") cfd tc
+                                   (ptr->i64 (alloca 8)) 1)))
                     (if (< tid 0)
                       (progn
                         (sys-void munmap tc 131072)
@@ -7596,13 +7682,14 @@
                 (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
                 (impl
                   (apple
-                    ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc (no stack mmap, nothing for the reaper to unmap).
+                    ;; Apple: libSystem pthread owns the 8 MiB stack via rt_pal_thread_spawn_tc_lib (no stack mmap, nothing to unmap).
                     ;; TCP accept thread (kind=3) is infrastructure, not an actor; pass local_id=0 so first spawned actor gets PID 2.
                     (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)))
                       (if (== tc 0)
                         (progn (sys-void close fd)
                                (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))
-                      (let ((tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_w2p_tcp_accept_loop") fd tc (ptr->i64 (alloca 8)))))
+                      (let ((tid i64 (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_w2p_tcp_accept_loop") fd tc
+                                       (ptr->i64 (alloca 8)) 1)))
                         (if (< tid 0)
                           (progn (sys-void munmap tc 131072) (sys-void close fd)
                                  (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))))
@@ -7819,7 +7906,20 @@
                       (store i64 tp 69648 0)
                       ;; Counted before it can run, so its check-in never outruns rt_pool_nworkers.
                       (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 (+ nw 1))
-                      (let ((tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0)))
+                      (let ((tid i64 0))
+                        (impl
+                          (apple
+                            ;; Apple: a libSystem pthread stack, as in rt_pool_ensure_init (the block's stack part stays
+                            ;; an untouched reservation); a joinable --lib worker's handle gets bit 63 (rt_pal_thread_join).
+                            (let* ((hout i64 (ptr->i64 (alloca 8)))
+                                   (rc i64 (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_pool_worker_entry") 0 tc hout 0)))
+                              (set! tid (if (< rc 0)
+                                          rc
+                                          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
+                                            0
+                                            (or (load i64 (i64->ptr hout) 0) (shl 1 63)))))))
+                          (portable
+                            (set! tid (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0))))
                         (if (u> tid -4096)
                           (progn
                             (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 nw)
@@ -7833,7 +7933,12 @@
                           (linux
                             (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl nw 4)))))
                               (store i64 ep 0 tid)
-                              (store i64 ep 8 tc)))))))
+                              (store i64 ep 8 tc)))
+                          (apple
+                            (if (!= tid 0)
+                              (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl nw 4)))))
+                                (store i64 ep 0 tid)
+                                (store i64 ep 8 tc))))))))
                   (set! nw (+ nw 1))))
               (if (!= failed 0)
                 (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 (or 1 (shl nw 8))))
