@@ -615,7 +615,7 @@ function xaObjWasmEmit(spec) {
   const a9 = xaObjWasmSection(9n, xaObjWasmEncElems(elems, xaObjWasmUleb(xaObjWasmLen(elems), null)), al_bool((!(elems === null))), a8);
   const a10 = xaObjWasmSection(10n, xaObjWasmEncCode(funcs, xaObjWasmUleb(xaObjWasmLen(funcs), null)), al_bool((!(funcs === null))), a9);
   const a11 = xaObjWasmSection(11n, xaObjWasmEncDatas(datas, xaObjWasmUleb(xaObjWasmLen(datas), null)), al_bool((!(datas === null))), a10);
-  const a12 = (
+  const __th_1 = (
     (names === null)
       ? a11
       : (() => {
@@ -625,8 +625,8 @@ function xaObjWasmEmit(spec) {
         return xaObjWasmSection(0n, xaObjWasmBs(reverse(sub1), content), true, a11);
       })()
   );
-  const a13 = xaObjWasmEncCustoms(customs, a12);
-  return reverse(a13);
+  const __th_2 = xaObjWasmEncCustoms(customs, __th_1);
+  return reverse(__th_2);
 }
 
 /** Append custom sections (name, raw string payload). */

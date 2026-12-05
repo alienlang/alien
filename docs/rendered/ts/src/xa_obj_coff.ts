@@ -153,12 +153,13 @@ export function xaObjCoffPushSym(name: unknown, val: unknown, secNum: unknown, s
 /** Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION). */
 export function xaObjCoffPushAuxSec(secLen: unknown, nrelocs: unknown, secNum: unknown, acc: unknown): unknown {
   const nr16 = ((nrelocs >= 65535n) ? 65535n : nrelocs);
-  const a1 = xaObjElfPushU32(secLen, acc);
-  const a2 = xaObjElfPushU16(nr16, a1);
-  const a3 = xaObjElfPushU16(0n, a2);
-  const a4 = xaObjElfPushU32(0n, a3);
-  const a5 = xaObjElfPushU16(secNum, a4);
-  return xaObjElfPushZeros(4n, a5);
+  const __th_1 = acc;
+  const __th_2 = xaObjElfPushU32(secLen, __th_1);
+  const __th_3 = xaObjElfPushU16(nr16, __th_2);
+  const __th_4 = xaObjElfPushU16(0n, __th_3);
+  const __th_5 = xaObjElfPushU32(0n, __th_4);
+  const __th_6 = xaObjElfPushU16(secNum, __th_5);
+  return xaObjElfPushZeros(4n, __th_6);
 }
 
 /** Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16). */
@@ -335,10 +336,11 @@ export function xaObjCoffBuildUnwindLoop(entries: unknown, xrev: unknown, xoff: 
       const __th_3 = xaObjElfPushU32(fnEnd, __th_2);
       return xaObjElfPushU32(xoff, __th_3);
     })();
-    const pr1 = cons([poff, 0n, 3n], prelRev);
-    const pr2 = cons([al_wrap((poff + 4n)), 0n, 3n], pr1);
-    const pr3 = cons([al_wrap((poff + 8n)), 8n, 3n], pr2);
-    return xaObjCoffBuildUnwindLoop(tail(entries), x2, al_wrap((xoff + uinfoSz)), p1, al_wrap((poff + 12n)), pr3);
+    const __th_1 = prelRev;
+    const __th_2 = cons([poff, 0n, 3n], __th_1);
+    const __th_3 = cons([al_wrap((poff + 4n)), 0n, 3n], __th_2);
+    const __th_4 = cons([al_wrap((poff + 8n)), 8n, 3n], __th_3);
+    return xaObjCoffBuildUnwindLoop(tail(entries), x2, al_wrap((xoff + uinfoSz)), p1, al_wrap((poff + 12n)), __th_4);
   }
 }
 
