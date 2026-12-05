@@ -4364,6 +4364,8 @@
                   (xan-audit-match-clauses (cddr expr) bnd ctx allowed effects dmap smap vmap tctx))))))
          ((has effects hd)
           (cons nil (cat "Purity violation in " ctx ": pure code cannot call effectful function " (str hd))))
+         ((and (eq hd 'ffi-callback) (not (has bnd hd)))
+          (cons nil (cat "Purity violation in " ctx ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi")))
          ((or (xan-pure-special-p hd) (xan-pure-builtin-p hd) (has allowed hd))
           (xan-audit-expr-list (cdr expr) bnd ctx allowed effects dmap smap vmap tctx))
          (t
