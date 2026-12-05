@@ -7719,10 +7719,13 @@ xa_emit_x64_obj_bundle(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts)
     GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
     Cp2 = xa_obj_x64_pass2_code(Ncode, 0, TextM, DataM, BssM, ExtM, nil, nil),
     TextBytes = xa_obj_unpack_chunks_loop(al_car(Cp2), nil),
-    Trelocs = al_cdr(Cp2),
     Dp2 = xa_obj_x64_pass2_data(Ndata, 0, TextM, DataM, BssM, ExtM, nil, nil),
     DataBytes = xa_obj_unpack_chunks_loop(al_car(Dp2), nil),
-    Drelocs = al_cdr(Dp2),
+    Tmap = xa_obj_map_num_trelocs(al_cdr(Cp2), TextM, DataM, #{}, nil, nil),
+    Dmap = xa_obj_map_num_drelocs(al_cdr(Dp2), TextM, DataM, al_nth(2, Tmap), al_nth(1, Tmap), nil),
+    Trelocs = al_nth(0, Tmap),
+    Drelocs = al_nth(0, Dmap),
+    LocalDefsAll = xa_append_fast(LocalDefs, lists:reverse(al_nth(1, Dmap))),
     LibP = xa_obj_x64_opt_get(Opts, 'lib-p', nil),
     LibPfx = xa_obj_x64_opt_get(Opts, 'lib-pfx', ""),
     [
@@ -7738,7 +7741,7 @@ xa_emit_x64_obj_bundle(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts)
         BssSize,
         Trelocs,
         Drelocs,
-        LocalDefs,
+        LocalDefsAll,
         GdefsResolved,
         ExtSyms
     ].

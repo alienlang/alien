@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2282 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2283 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -22767,15 +22767,27 @@ func xaCapsFromDenyMask(denyMask any) any {
 	return xaMaskToCaps((1023 & (1023 ^ denyMask)))
 }
 
-// Module-level static `--caps`, target-denied capability, and FFI validation gate.
+// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+func xaCapsEffDenyMask(mod any) any {
+	denyMask := xaTgtCapsDeny(xaCmodTargetDesc(mod))
+	if alTruthy(xaCmodOutObjP(mod)) {
+		return denyMask
+	} else {
+		return (denyMask | 512)
+	}
+}
+
+// Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
+// body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
+// since a denied builtin passed as a value to a callee that never invokes it (an effect-polymorphic `!e` or typed
+// `!ffi` callback parameter) adds no capability to the caller yet still links its runtime closure.
 func xaCheckCapsMod(mod any) any {
 	_fok := xaFfiValidateMod(mod)
-	td := xaCmodTargetDesc(mod)
-	denyMask := xaTgtCapsDeny(td)
-	outObjP := xaCmodOutObjP(mod)
+	effDeny := xaCapsEffDenyMask(mod)
 	tt0 := xaCmodTyptbl(mod)
 	exts := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
-	effDeny := func() any { if alTruthy(outObjP) { return denyMask }; return (denyMask | 512) }()
 	_tok := func() any {
 		if (effDeny == 0) {
 			return true

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 71 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 76 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -311,6 +311,91 @@ func xaObjSymKind(s any) any {
 	return nth(4, s)
 }
 
+// Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+// jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+func xaObjLblName(lbl any) any {
+	if stringp(lbl) {
+		return lbl
+	} else {
+		return alCat(".Lxa_blk_", alStr(lbl))
+	}
+}
+
+// Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
+func xaObjLblOff(m any, lbl any) any {
+	info := alGet(m, lbl)
+	if pairp(info) {
+		return alHead(info)
+	} else {
+		return info
+	}
+}
+
+// Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
+func xaObjNumLblDef(nm any, textM any, dataM any, seen any, defs any) any {
+	if alHas(seen, nm) {
+		return defs
+	} else if alHas(textM, nm) {
+		return alCons(xaObjMkSym(xaObjLblName(nm), alSym("text"), xaObjLblOff(textM, nm), 0, alSym("func")), defs)
+	} else if alHas(dataM, nm) {
+		return alCons(xaObjMkSym(xaObjLblName(nm), alSym("data"), xaObjLblOff(dataM, nm), 0, alSym("obj")), defs)
+	} else {
+		panic(alCat("xa-obj: relocation against undefined block label ", alStr(nm)))
+	}
+}
+
+// Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+// Returns (renamed-relocs new-defs seen).
+func xaObjMapNumTrelocs(rels any, textM any, dataM any, seen any, defs any, acc any) any {
+	if (rels == nil) {
+		return []any{reverse(acc), defs, seen}
+	} else {
+		r := alHead(rels)
+		nm := xaObjTrSname(r)
+		if stringp(nm) {
+			return xaObjMapNumTrelocs(alTail(rels), textM, dataM, seen, defs, alCons(r, acc))
+		} else {
+			return xaObjMapNumTrelocs(
+				alTail(rels),
+				textM,
+				dataM,
+				alPut(seen, nm, true),
+				xaObjNumLblDef(nm, textM, dataM, seen, defs),
+				alCons(xaObjMkTreloc(
+					xaObjTrOff(r),
+					xaObjTrKind(r),
+					xaObjTrSkind(r),
+					xaObjLblName(nm),
+					xaObjTrAddend(r),
+					xaObjTrNextoff(r),
+				), acc),
+			)
+		}
+	}
+}
+
+// Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen).
+func xaObjMapNumDrelocs(rels any, textM any, dataM any, seen any, defs any, acc any) any {
+	if (rels == nil) {
+		return []any{reverse(acc), defs, seen}
+	} else {
+		r := alHead(rels)
+		nm := xaObjDrSname(r)
+		if stringp(nm) {
+			return xaObjMapNumDrelocs(alTail(rels), textM, dataM, seen, defs, alCons(r, acc))
+		} else {
+			return xaObjMapNumDrelocs(
+				alTail(rels),
+				textM,
+				dataM,
+				alPut(seen, nm, true),
+				xaObjNumLblDef(nm, textM, dataM, seen, defs),
+				alCons(xaObjMkDreloc(xaObjDrOff(r), xaObjDrSkind(r), xaObjLblName(nm), xaObjDrAddend(r)), acc),
+			)
+		}
+	}
+}
+
 // Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
 func xaObjElfPushU16(v any, acc any) any {
 	return alCons((alShr(v, 8) & 255), alCons((v & 255), acc))
@@ -318,10 +403,11 @@ func xaObjElfPushU16(v any, acc any) any {
 
 // Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 func xaObjElfPushU32(v any, acc any) any {
-	a0 := alCons((v & 255), acc)
-	a1 := alCons((alShr(v, 8) & 255), a0)
-	a2 := alCons((alShr(v, 16) & 255), a1)
-	return alCons((alShr(v, 24) & 255), a2)
+	__th_1 := acc
+	__th_2 := alCons((v & 255), __th_1)
+	__th_3 := alCons((alShr(v, 8) & 255), __th_2)
+	__th_4 := alCons((alShr(v, 16) & 255), __th_3)
+	return alCons((alShr(v, 24) & 255), __th_4)
 }
 
 // Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
@@ -636,34 +722,32 @@ func xaObjElfEmitX64Treloc(r any, textSz any, localM any, extIdxM any, acc any) 
 	delta := func() any { if (nextoff > off) { return alWrap((nextoff - off)) }; return 4 }()
 	if ((off < 0) || ((off + 4) > textSz)) {
 		panic(alCat("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: ", alStr(off)))
-	} else {
-		if (alEq(kind, alSym("x64-plt32")) || alEqual(kind, "x64-plt32")) {
-			if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
-				sidx := xaObjElfResolveExt(sname, extIdxM)
-				ra := alWrap((addend - delta))
-				xaObjElfChkPicAddend(ra, sname)
-				return xaObjElfPushRela(off, sidx, 4, ra, acc)
-			} else {
-				lr := xaObjElfResolveLocal(skind, sname, localM)
-				ra := alWrap(((alTail(lr) + addend) - delta))
-				xaObjElfChkPicAddend(ra, sname)
-				return xaObjElfPushRela(off, alHead(lr), 4, ra, acc)
-			}
-		} else if (alEq(kind, alSym("x64-pc32")) || alEqual(kind, "x64-pc32")) {
-			if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
-				sidx := xaObjElfResolveExt(sname, extIdxM)
-				ra := alWrap((addend - delta))
-				xaObjElfChkPicAddend(ra, sname)
-				return xaObjElfPushRela(off, sidx, 2, ra, acc)
-			} else {
-				lr := xaObjElfResolveLocal(skind, sname, localM)
-				ra := alWrap(((alTail(lr) + addend) - delta))
-				xaObjElfChkPicAddend(ra, sname)
-				return xaObjElfPushRela(off, alHead(lr), 2, ra, acc)
-			}
+	} else if (alEq(kind, alSym("x64-plt32")) || alEqual(kind, "x64-plt32")) {
+		if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
+			sidx := xaObjElfResolveExt(sname, extIdxM)
+			ra := alWrap((addend - delta))
+			xaObjElfChkPicAddend(ra, sname)
+			return xaObjElfPushRela(off, sidx, 4, ra, acc)
 		} else {
-			panic(alCat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", alStr(kind)))
+			lr := xaObjElfResolveLocal(skind, sname, localM)
+			ra := alWrap(((alTail(lr) + addend) - delta))
+			xaObjElfChkPicAddend(ra, sname)
+			return xaObjElfPushRela(off, alHead(lr), 4, ra, acc)
 		}
+	} else if (alEq(kind, alSym("x64-pc32")) || alEqual(kind, "x64-pc32")) {
+		if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
+			sidx := xaObjElfResolveExt(sname, extIdxM)
+			ra := alWrap((addend - delta))
+			xaObjElfChkPicAddend(ra, sname)
+			return xaObjElfPushRela(off, sidx, 2, ra, acc)
+		} else {
+			lr := xaObjElfResolveLocal(skind, sname, localM)
+			ra := alWrap(((alTail(lr) + addend) - delta))
+			xaObjElfChkPicAddend(ra, sname)
+			return xaObjElfPushRela(off, alHead(lr), 2, ra, acc)
+		}
+	} else {
+		panic(alCat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", alStr(kind)))
 	}
 }
 

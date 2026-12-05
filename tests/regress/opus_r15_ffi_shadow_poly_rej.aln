@@ -6,9 +6,9 @@
 ;; lexical, user-`def` or typed-environment shadow of the same names, so each program below typed its lambda as pure
 ;; `(fn (i64) i64 ())` while the body performed the foreign call (the `!ffi` on the enclosing functions is honest;
 ;; only the lambda's own type was wrong, and a pure callback type is what pure-worker contexts rely on).
-;; `extern-c` needs `--out-obj`, which the regress harness cannot pass to a case, so each source is built here by
-;; `./build/alien --out-obj`, plain, `-O2`, `--strict-types` and `--strict-types -O2`: every one must be refused as
-;; dynamic, while the same sources without the `extern-c` line still build.
+;; `extern-c` needs `--out-obj` and `export-c` needs `--lib`, which the regress harness cannot pass to a case, so each
+;; source is built here by `./build/alien --out-obj --lib`, plain, `-O2`, `--strict-types` and `--strict-types -O2`:
+;; every one must be refused as dynamic, while the same sources without the `extern-c` line still build.
 
 ;; Source using container constructor `ctor` (bound by `decl`, empty for the unshadowed control) to pass `pinc` for
 ;; the effect-polymorphic parameter of `(run ...)`, inside a lambda typed pure.
@@ -25,7 +25,7 @@
 
 ;; `(rc . stdout+stderr)` of building `path` to an object file with the `extra` flags.
 (def- build ((path str) (obj str) (extra (list str))) -> list !exec
-  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj))) "")))
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj "--lib"))) "")))
     (cons (car r) (cat (cadr r) (nth 2 r)))))
 
 ;; `t` when building `path` with each flag set in `sets` fails with a diagnostic containing `diag`.

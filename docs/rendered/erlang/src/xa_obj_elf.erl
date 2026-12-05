@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 76 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -154,16 +154,96 @@ xa_obj_sym_size(S) ->
 xa_obj_sym_kind(S) ->
     al_nth(4, S).
 
+%% Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+%% jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+xa_obj_lbl_name(Lbl) ->
+    case is_list(Lbl) of
+        true -> Lbl;
+        false -> (".Lxa_blk_" ++ al_str(Lbl))
+    end.
+
+%% Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
+xa_obj_lbl_off(M, Lbl) ->
+    Info = maps:get(Lbl, M, nil),
+    case (is_list(Info) andalso Info =/= []) of
+        true -> al_car(Info);
+        false -> Info
+    end.
+
+%% Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
+xa_obj_num_lbl_def(Nm, TextM, DataM, Seen, Defs) ->
+    case maps:is_key(Nm, Seen) of
+        true -> Defs;
+        false -> case maps:is_key(Nm, TextM) of
+            true -> al_cons(xa_obj_mk_sym(xa_obj_lbl_name(Nm), text, xa_obj_lbl_off(TextM, Nm), 0, func), Defs);
+            false -> case maps:is_key(Nm, DataM) of
+                true -> al_cons(xa_obj_mk_sym(xa_obj_lbl_name(Nm), data, xa_obj_lbl_off(DataM, Nm), 0, obj), Defs);
+                false -> error(("xa-obj: relocation against undefined block label " ++ al_str(Nm)))
+            end
+        end
+    end.
+
+%% Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+%% Returns (renamed-relocs new-defs seen).
+xa_obj_map_num_trelocs(Rels, TextM, DataM, Seen, Defs, Acc) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> [lists:reverse(Acc), Defs, Seen];
+        false ->
+            R = al_car(Rels),
+            Nm = xa_obj_tr_sname(R),
+            case is_list(Nm) of
+                true -> xa_obj_map_num_trelocs(al_cdr(Rels), TextM, DataM, Seen, Defs, al_cons(R, Acc));
+                false ->
+                    xa_obj_map_num_trelocs(
+                        al_cdr(Rels),
+                        TextM,
+                        DataM,
+                        al_put(Seen, Nm, true),
+                        xa_obj_num_lbl_def(Nm, TextM, DataM, Seen, Defs),
+                        al_cons(xa_obj_mk_treloc(
+                            xa_obj_tr_off(R),
+                            xa_obj_tr_kind(R),
+                            xa_obj_tr_skind(R),
+                            xa_obj_lbl_name(Nm),
+                            xa_obj_tr_addend(R),
+                            xa_obj_tr_nextoff(R)
+                        ), Acc)
+                    )
+            end
+    end.
+
+%% Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen).
+xa_obj_map_num_drelocs(Rels, TextM, DataM, Seen, Defs, Acc) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> [lists:reverse(Acc), Defs, Seen];
+        false ->
+            R = al_car(Rels),
+            Nm = xa_obj_dr_sname(R),
+            case is_list(Nm) of
+                true -> xa_obj_map_num_drelocs(al_cdr(Rels), TextM, DataM, Seen, Defs, al_cons(R, Acc));
+                false ->
+                    xa_obj_map_num_drelocs(
+                        al_cdr(Rels),
+                        TextM,
+                        DataM,
+                        al_put(Seen, Nm, true),
+                        xa_obj_num_lbl_def(Nm, TextM, DataM, Seen, Defs),
+                        al_cons(xa_obj_mk_dreloc(xa_obj_dr_off(R), xa_obj_dr_skind(R), xa_obj_lbl_name(Nm), xa_obj_dr_addend(R)), Acc)
+                    )
+            end
+    end.
+
 %% Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
 xa_obj_elf_push_u16(V, Acc) ->
     [((V bsr 8) band 255) | al_cons((V band 255), Acc)].
 
 %% Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 xa_obj_elf_push_u32(V, Acc) ->
-    A0 = al_cons((V band 255), Acc),
-    A1 = al_cons(((V bsr 8) band 255), A0),
-    A2 = al_cons(((V bsr 16) band 255), A1),
-    al_cons(((V bsr 24) band 255), A2).
+    _Th1 = Acc,
+    _Th2 = al_cons((V band 255), _Th1),
+    _Th3 = al_cons(((V bsr 8) band 255), _Th2),
+    _Th4 = al_cons(((V bsr 16) band 255), _Th3),
+    al_cons(((V bsr 24) band 255), _Th4).
 
 %% Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
 xa_obj_elf_push_u64(V, Acc) ->
@@ -348,11 +428,10 @@ xa_obj_elf_check_globals(Defs, TextSz, DataSz, BssSz, Seen) ->
 xa_obj_elf_check_exts(Exts, Gseen) ->
     case (Exts =:= nil orelse Exts =:= []) of
         true -> true;
-        false ->
-            case maps:is_key(al_car(Exts), Gseen) of
-                true -> error(("xa-obj-elf-emit: external symbol collides with global definition: " ++ al_car(Exts)));
-                false -> xa_obj_elf_check_exts(al_cdr(Exts), Gseen)
-            end
+        false -> case maps:is_key(al_car(Exts), Gseen) of
+            true -> error(("xa-obj-elf-emit: external symbol collides with global definition: " ++ al_car(Exts)));
+            false -> xa_obj_elf_check_exts(al_cdr(Exts), Gseen)
+        end
     end.
 
 %% Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)).
@@ -464,36 +543,35 @@ xa_obj_elf_emit_x64_treloc(R, TextSz, LocalM, ExtIdxM, Acc) ->
     end,
     case ((Off < 0) orelse ((Off + 4) > TextSz)) of
         true -> error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " ++ al_str(Off)));
-        false ->
-            case ((Kind =:= 'x64-plt32') orelse (Kind =:= "x64-plt32")) of
+        false -> case ((Kind =:= 'x64-plt32') orelse (Kind =:= "x64-plt32")) of
+            true -> case ((Skind =:= ext) orelse (Skind =:= "ext")) of
+                true ->
+                    Sidx = xa_obj_elf_resolve_ext(Sname, ExtIdxM),
+                    Ra = al_wrap((Addend - Delta)),
+                    xa_obj_elf_chk_pic_addend(Ra, Sname),
+                    xa_obj_elf_push_rela(Off, Sidx, 4, Ra, Acc);
+                false ->
+                    Lr = xa_obj_elf_resolve_local(Skind, Sname, LocalM),
+                    Ra_1 = al_wrap(((al_cdr(Lr) + Addend) - Delta)),
+                    xa_obj_elf_chk_pic_addend(Ra_1, Sname),
+                    xa_obj_elf_push_rela(Off, al_car(Lr), 4, Ra_1, Acc)
+            end;
+            false -> case ((Kind =:= 'x64-pc32') orelse (Kind =:= "x64-pc32")) of
                 true -> case ((Skind =:= ext) orelse (Skind =:= "ext")) of
                     true ->
-                        Sidx = xa_obj_elf_resolve_ext(Sname, ExtIdxM),
-                        Ra = al_wrap((Addend - Delta)),
-                        xa_obj_elf_chk_pic_addend(Ra, Sname),
-                        xa_obj_elf_push_rela(Off, Sidx, 4, Ra, Acc);
+                        Sidx_1 = xa_obj_elf_resolve_ext(Sname, ExtIdxM),
+                        Ra_2 = al_wrap((Addend - Delta)),
+                        xa_obj_elf_chk_pic_addend(Ra_2, Sname),
+                        xa_obj_elf_push_rela(Off, Sidx_1, 2, Ra_2, Acc);
                     false ->
-                        Lr = xa_obj_elf_resolve_local(Skind, Sname, LocalM),
-                        Ra_1 = al_wrap(((al_cdr(Lr) + Addend) - Delta)),
-                        xa_obj_elf_chk_pic_addend(Ra_1, Sname),
-                        xa_obj_elf_push_rela(Off, al_car(Lr), 4, Ra_1, Acc)
+                        Lr_1 = xa_obj_elf_resolve_local(Skind, Sname, LocalM),
+                        Ra_3 = al_wrap(((al_cdr(Lr_1) + Addend) - Delta)),
+                        xa_obj_elf_chk_pic_addend(Ra_3, Sname),
+                        xa_obj_elf_push_rela(Off, al_car(Lr_1), 2, Ra_3, Acc)
                 end;
-                false -> case ((Kind =:= 'x64-pc32') orelse (Kind =:= "x64-pc32")) of
-                    true -> case ((Skind =:= ext) orelse (Skind =:= "ext")) of
-                        true ->
-                            Sidx_1 = xa_obj_elf_resolve_ext(Sname, ExtIdxM),
-                            Ra_2 = al_wrap((Addend - Delta)),
-                            xa_obj_elf_chk_pic_addend(Ra_2, Sname),
-                            xa_obj_elf_push_rela(Off, Sidx_1, 2, Ra_2, Acc);
-                        false ->
-                            Lr_1 = xa_obj_elf_resolve_local(Skind, Sname, LocalM),
-                            Ra_3 = al_wrap(((al_cdr(Lr_1) + Addend) - Delta)),
-                            xa_obj_elf_chk_pic_addend(Ra_3, Sname),
-                            xa_obj_elf_push_rela(Off, al_car(Lr_1), 2, Ra_3, Acc)
-                    end;
-                    false -> error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " ++ al_str(Kind)))
-                end
+                false -> error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " ++ al_str(Kind)))
             end
+        end
     end.
 
 %% Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.

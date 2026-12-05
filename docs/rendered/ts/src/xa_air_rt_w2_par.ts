@@ -1741,23 +1741,36 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
       [
         sym("let"),
         [[sym("node"), sym("i64"), [sym("call"), "rt_perm_alloc_try", 40n]]],
-        [sym("if"), [sym("=="), sym("node"), 0n], [sym("ret")]],
         [
-          sym("let"),
+          sym("if"),
+          [sym("!="), sym("node"), 0n],
           [
-            [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("node")]],
-            [sym("lk"), sym("i64"), [sym("sym-addr"), "rt_dead_thr_lock"]],
-            [sym("hd_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_head"]]]
-          ],
-          [sym("store"), sym("i64"), sym("np"), 0n, sym("sbase")],
-          [sym("store"), sym("i64"), sym("np"), 8n, sym("ssz")],
-          [sym("store"), sym("i64"), sym("np"), 16n, sym("tc")],
-          [sym("store"), sym("i64"), sym("np"), 24n, sym("tid")],
-          [sym("call-void"), "rt_spin_lock", sym("lk")],
-          [sym("store"), sym("i64"), sym("np"), 32n, [sym("load"), sym("i64"), sym("hd_addr"), 0n]],
-          [sym("store"), sym("i64"), sym("hd_addr"), 0n, sym("node")],
-          [sym("call-void"), "rt_spin_unlock", sym("lk")]
+            sym("let"),
+            [
+              [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("node")]],
+              [sym("lk"), sym("i64"), [sym("sym-addr"), "rt_dead_thr_lock"]],
+              [sym("hd_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_head"]]]
+            ],
+            [sym("store"), sym("i64"), sym("np"), 0n, sym("sbase")],
+            [sym("store"), sym("i64"), sym("np"), 8n, sym("ssz")],
+            [sym("store"), sym("i64"), sym("np"), 16n, sym("tc")],
+            [sym("store"), sym("i64"), sym("np"), 24n, sym("tid")],
+            [sym("call-void"), "rt_spin_lock", sym("lk")],
+            [sym("store"), sym("i64"), sym("np"), 32n, [sym("load"), sym("i64"), sym("hd_addr"), 0n]],
+            [sym("store"), sym("i64"), sym("hd_addr"), 0n, sym("node")],
+            [sym("call-void"), "rt_spin_unlock", sym("lk")]
+          ]
         ]
+      ],
+      [
+        sym("impl"),
+        [sym("static"), [sym("ret")]],
+        [
+          sym("linux"),
+          [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0n, -1n],
+          [sym("ret")]
+        ],
+        [sym("portable"), [sym("ret")]]
       ]
     ],
     [
@@ -1767,7 +1780,12 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
-      [sym("if"), [sym("<="), sym("tid"), 0n], [sym("ret"), 0n]],
+      [sym("if"), [sym("=="), sym("tid"), 0n], [sym("ret"), 0n]],
+      [
+        sym("impl"),
+        [sym("static"), [sym("progn")]],
+        [sym("linux"), [sym("ret"), [sym("call"), "rt_pal_thread_tryjoin", sym("tid")]]]
+      ],
       [
         sym("let"),
         [
@@ -1851,6 +1869,11 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [sym("static"), [sym("progn")]],
+        [sym("portable"), [sym("call-void"), "rt_lib_drain_orphans"]]
+      ],
       [
         sym("let"),
         [
@@ -13372,6 +13395,22 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           sym("while"),
           [sym("=="), 1n, 1n],
           [
+            sym("impl"),
+            [sym("static"), [sym("progn")]],
+            [
+              sym("linux"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n],
+                  0n
+                ],
+                [sym("break")]
+              ]
+            ]
+          ],
+          [
             sym("let"),
             [
               [
@@ -13712,7 +13751,29 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_fut_tail"]], 0n]
                             ]
                           ],
-                          [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128n, sym("ws2"), 0n, 0n, 0n]
+                          [
+                            sym("impl"),
+                            [
+                              sym("static"),
+                              [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128n, sym("ws2"), 0n, 0n, 0n]
+                            ],
+                            [
+                              sym("linux"),
+                              [
+                                sym("if"),
+                                [
+                                  sym("=="),
+                                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n],
+                                  0n
+                                ],
+                                [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128n, sym("ws2"), 0n, 0n, 0n]
+                              ]
+                            ],
+                            [
+                              sym("portable"),
+                              [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128n, sym("ws2"), 0n, 0n, 0n]
+                            ]
+                          ]
                         ]
                       ]
                     ]
@@ -14006,17 +14067,42 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                     sym("i64"),
                     [
                       sym("call"),
-                      "rt_clone_thread",
+                      "rt_pal_spawn_thread",
                       [sym("sym-addr"), "rt_pool_worker_entry"],
                       0n,
-                      [sym("+"), sym("blk"), 2097136n],
-                      sym("tc")
+                      sym("blk"),
+                      2097152n,
+                      sym("tc"),
+                      0n
+                    ]
+                  ]
+                ],
+                [
+                  sym("impl"),
+                  [sym("static"), [sym("progn")]],
+                  [
+                    sym("linux"),
+                    [
+                      sym("if"),
+                      [sym("u<="), sym("tid"), -4096n],
+                      [
+                        sym("let"),
+                        [
+                          [
+                            sym("ep"),
+                            sym("ptr"),
+                            [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("i"), 4n]]]
+                          ]
+                        ],
+                        [sym("store"), sym("i64"), sym("ep"), 0n, sym("tid")],
+                        [sym("store"), sym("i64"), sym("ep"), 8n, sym("tc")]
+                      ]
                     ]
                   ]
                 ],
                 [
                   sym("if"),
-                  [sym("<"), sym("tid"), 0n],
+                  [sym("u>"), sym("tid"), -4096n],
                   [
                     sym("let"),
                     [[sym("k"), sym("i64"), sym("i")]],
@@ -16524,8 +16610,17 @@ export function xaAirRtW2pActorRoutines(): unknown {
             [sym("=="), sym("lid"), 0n],
             [
               sym("progn"),
-              [sym("set!"), sym("lid"), 1n],
-              [sym("tc-store"), sym("thread-kind"), [sym("or"), [sym("shl"), sym("nid"), 32n], 1n]]
+              [
+                sym("set!"),
+                sym("lid"),
+                [
+                  sym("if"),
+                  [sym("!="), [sym("tc-load"), sym("non-main")], 0n],
+                  [sym("call"), "rt_w2p_alloc_local_id"],
+                  1n
+                ]
+              ],
+              [sym("tc-store"), sym("thread-kind"), [sym("or"), [sym("shl"), sym("nid"), 32n], sym("lid")]]
             ]
           ],
           [
@@ -17530,6 +17625,11 @@ export function xaAirRtW2pActorRoutines(): unknown {
         [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 264n]], 0n, sym("act")],
         [
+          sym("impl"),
+          [sym("static"), [sym("progn")]],
+          [sym("linux"), [sym("call-void"), "rt_lib_thr_key_set", sym("tc")]]
+        ],
+        [
           sym("let*"),
           [
             [
@@ -17623,12 +17723,21 @@ export function xaAirRtW2pActorRoutines(): unknown {
         ]
       ],
       [
+        sym("impl"),
+        [sym("static"), [sym("progn")]],
+        [
+          sym("linux"),
+          [sym("call-void"), "rt_ffi_cleanup_unwind", 0n],
+          [sym("call-void"), "rt_lib_thr_key_clear", [sym("tc-load"), sym("base")]]
+        ]
+      ],
+      [
         sym("let"),
         [
           [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 64n]],
           [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 72n]],
           [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
-          [sym("tid"), sym("i64"), [sym("sys"), sym("gettid")]]
+          [sym("tid"), sym("i64"), [sym("call"), "rt_pal_thread_handle"]]
         ],
         [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
       ]
@@ -17684,6 +17793,11 @@ export function xaAirRtW2pActorRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ]
+      ],
+      [
+        sym("impl"),
+        [sym("static"), [sym("progn")]],
+        [sym("linux"), [sym("call-void"), "rt_lib_stop_check"]]
       ],
       [sym("call-void"), "rt_w2p_reap_dead_threads"],
       [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -17865,17 +17979,19 @@ export function xaAirRtW2pActorRoutines(): unknown {
                       sym("i64"),
                       [
                         sym("call"),
-                        "rt_clone_thread",
+                        "rt_pal_spawn_thread",
                         [sym("sym-addr"), "rt_w2p_actor_child_entry"],
                         sym("act"),
-                        [sym("+"), sym("stk"), 2097136n],
-                        sym("tc")
+                        sym("stk"),
+                        2097152n,
+                        sym("tc"),
+                        1n
                       ]
                     ]
                   ],
                   [
                     sym("if"),
-                    [sym("<"), sym("tid"), 0n],
+                    [sym("u>"), sym("tid"), -4096n],
                     [
                       sym("progn"),
                       [sym("call-void"), "rt_w2p_actor_unlink", sym("act")],
@@ -18319,6 +18435,27 @@ export function xaAirRtW2pActorRoutines(): unknown {
                           sym("if"),
                           [sym("!="), [sym("load-acq"), sym("i64"), sym("ap"), 16n], 0n],
                           [sym("progn"), [sym("xadd"), sym("i64"), sym("ap"), 32n, -1n], [sym("continue")]]
+                        ],
+                        [
+                          sym("impl"),
+                          [sym("static"), [sym("progn")]],
+                          [
+                            sym("linux"),
+                            [
+                              sym("if"),
+                              [
+                                sym("!="),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n],
+                                0n
+                              ],
+                              [
+                                sym("progn"),
+                                [sym("xadd"), sym("i64"), sym("ap"), 32n, -1n],
+                                [sym("call-void"), "rt_lib_stop_check"],
+                                [sym("ret"), [null], 0n]
+                              ]
+                            ]
+                          ]
                         ],
                         [
                           sym("if"),
@@ -19490,10 +19627,50 @@ export function xaAirRtW2pTcpRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("off"), sym("i64"), 0n]],
+        [
+          [sym("off"), sym("i64"), 0n],
+          [sym("pfd"), sym("ptr"), [sym("alloca"), 8n]],
+          [sym("ts"), sym("ptr"), [sym("alloca"), 16n]]
+        ],
         [
           sym("while"),
           [sym("<"), sym("off"), sym("n")],
+          [
+            sym("impl"),
+            [sym("static"), [sym("progn")]],
+            [
+              sym("linux"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n],
+                  0n
+                ],
+                [sym("ret"), 0n]
+              ],
+              [sym("store"), sym("i32"), sym("pfd"), 0n, [sym("trunc"), sym("i32"), sym("fd")]],
+              [sym("store"), sym("i16"), sym("pfd"), 4n, [sym("trunc"), sym("i16"), 1n]],
+              [sym("store"), sym("i16"), sym("pfd"), 6n, [sym("trunc"), sym("i16"), 0n]],
+              [sym("store"), sym("i64"), sym("ts"), 0n, 0n],
+              [sym("store"), sym("i64"), sym("ts"), 8n, 100000000n],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("prc"),
+                    sym("i64"),
+                    [sym("sys"), sym("ppoll"), [sym("ptr->i64"), sym("pfd")], 1n, [sym("ptr->i64"), sym("ts")], 0n, 8n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("or"), [sym("=="), sym("prc"), 0n], [sym("=="), sym("prc"), -4n]],
+                  [sym("continue")]
+                ]
+              ]
+            ]
+          ],
           [
             sym("let"),
             [
@@ -20964,13 +21141,9 @@ export function xaAirRtW2pTcpRoutines(): unknown {
             [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
             [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584n]],
             [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592n]],
-            [sym("tid"), sym("i64"), [sym("sys"), sym("gettid")]]
+            [sym("tid"), sym("i64"), [sym("call"), "rt_pal_thread_handle"]]
           ],
-          [
-            sym("if"),
-            [sym("and"), [sym("!="), sym("sb"), 0n], [sym(">"), sym("tid"), 0n]],
-            [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
-          ]
+          [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
         ]
       ]
     ],
@@ -21067,17 +21240,19 @@ export function xaAirRtW2pTcpRoutines(): unknown {
                       sym("i64"),
                       [
                         sym("call"),
-                        "rt_clone_thread",
+                        "rt_pal_spawn_thread",
                         [sym("sym-addr"), "rt_w2p_tcp_conn_loop"],
                         sym("cfd"),
-                        [sym("+"), sym("stk"), 2097136n],
-                        sym("tc")
+                        sym("stk"),
+                        2097152n,
+                        sym("tc"),
+                        1n
                       ]
                     ]
                   ],
                   [
                     sym("if"),
-                    [sym("<"), sym("tid"), 0n],
+                    [sym("u>"), sym("tid"), -4096n],
                     [
                       sym("progn"),
                       [sym("sys-void"), sym("munmap"), sym("tc"), 131072n],
@@ -21089,6 +21264,18 @@ export function xaAirRtW2pTcpRoutines(): unknown {
                 ]
               ]
             ]
+          ]
+        ],
+        [
+          sym("let"),
+          [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+          [
+            sym("call-void"),
+            "rt_w2p_dead_push",
+            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584n],
+            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592n],
+            sym("tc"),
+            [sym("call"), "rt_pal_thread_handle"]
           ]
         ]
       ]
@@ -21259,6 +21446,8 @@ export function xaAirRtW2pTcpRoutines(): unknown {
                         [sym("ret"), [null]]
                       ]
                     ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584n, sym("stk")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592n, 2097152n],
                     [
                       sym("let"),
                       [
@@ -21267,17 +21456,19 @@ export function xaAirRtW2pTcpRoutines(): unknown {
                           sym("i64"),
                           [
                             sym("call"),
-                            "rt_clone_thread",
+                            "rt_pal_spawn_thread",
                             [sym("sym-addr"), "rt_w2p_tcp_accept_loop"],
                             sym("fd"),
-                            [sym("+"), sym("stk"), 2097136n],
-                            sym("tc")
+                            sym("stk"),
+                            2097152n,
+                            sym("tc"),
+                            1n
                           ]
                         ]
                       ],
                       [
                         sym("if"),
-                        [sym("<"), sym("tid"), 0n],
+                        [sym("u>"), sym("tid"), -4096n],
                         [
                           sym("progn"),
                           [sym("sys-void"), sym("munmap"), sym("tc"), 131072n],

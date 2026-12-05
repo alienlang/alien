@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 71 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 76 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -246,6 +246,77 @@ export function xaObjSymKind(s: unknown): unknown {
   return nth(4n, s);
 }
 
+/**
+ * Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+ * jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+ */
+export function xaObjLblName(lbl: unknown): unknown {
+  if (stringp(lbl)) {
+    return lbl;
+  } else {
+    return (".Lxa_blk_" + String(lbl));
+  }
+}
+
+/** Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs. */
+export function xaObjLblOff(m: unknown, lbl: unknown): unknown {
+  const info = m.get(lbl);
+  if (pairp(info)) {
+    return head(info);
+  } else {
+    return info;
+  }
+}
+
+/** Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already. */
+export function xaObjNumLblDef(nm: unknown, textM: unknown, dataM: unknown, seen: unknown, defs: unknown): unknown {
+  if (seen.has(nm)) {
+    return defs;
+  } else if (textM.has(nm)) {
+    return cons(xaObjMkSym(xaObjLblName(nm), sym("text"), xaObjLblOff(textM, nm), 0n, sym("func")), defs);
+  } else if (dataM.has(nm)) {
+    return cons(xaObjMkSym(xaObjLblName(nm), sym("data"), xaObjLblOff(dataM, nm), 0n, sym("obj")), defs);
+  } else {
+    throw new Error(("xa-obj: relocation against undefined block label " + String(nm)));
+  }
+}
+
+/**
+ * Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+ * Returns (renamed-relocs new-defs seen).
+ */
+export function xaObjMapNumTrelocs(rels: unknown, textM: unknown, dataM: unknown, seen: unknown, defs: unknown, acc: unknown): unknown {
+  if ((rels === null)) {
+    return [reverse(acc), defs, seen];
+  } else {
+    const r = head(rels);
+    const nm = xaObjTrSname(r);
+    if (stringp(nm)) {
+      return xaObjMapNumTrelocs(tail(rels), textM, dataM, seen, defs, cons(r, acc));
+    } else {
+      return xaObjMapNumTrelocs(tail(rels), textM, dataM, mapPut(seen, nm, true), xaObjNumLblDef(nm, textM, dataM, seen, defs), cons(
+        xaObjMkTreloc(xaObjTrOff(r), xaObjTrKind(r), xaObjTrSkind(r), xaObjLblName(nm), xaObjTrAddend(r), xaObjTrNextoff(r)),
+        acc
+      ));
+    }
+  }
+}
+
+/** Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen). */
+export function xaObjMapNumDrelocs(rels: unknown, textM: unknown, dataM: unknown, seen: unknown, defs: unknown, acc: unknown): unknown {
+  if ((rels === null)) {
+    return [reverse(acc), defs, seen];
+  } else {
+    const r = head(rels);
+    const nm = xaObjDrSname(r);
+    if (stringp(nm)) {
+      return xaObjMapNumDrelocs(tail(rels), textM, dataM, seen, defs, cons(r, acc));
+    } else {
+      return xaObjMapNumDrelocs(tail(rels), textM, dataM, mapPut(seen, nm, true), xaObjNumLblDef(nm, textM, dataM, seen, defs), cons(xaObjMkDreloc(xaObjDrOff(r), xaObjDrSkind(r), xaObjLblName(nm), xaObjDrAddend(r)), acc));
+    }
+  }
+}
+
 /** Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator. */
 export function xaObjElfPushU16(v: unknown, acc: unknown): unknown {
   return cons(((v >> 8n) & 255n), cons((v & 255n), acc));
@@ -253,10 +324,11 @@ export function xaObjElfPushU16(v: unknown, acc: unknown): unknown {
 
 /** Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator. */
 export function xaObjElfPushU32(v: unknown, acc: unknown): unknown {
-  const a0 = cons((v & 255n), acc);
-  const a1 = cons(((v >> 8n) & 255n), a0);
-  const a2 = cons(((v >> 16n) & 255n), a1);
-  return cons(((v >> 24n) & 255n), a2);
+  const __th_1 = acc;
+  const __th_2 = cons((v & 255n), __th_1);
+  const __th_3 = cons(((v >> 8n) & 255n), __th_2);
+  const __th_4 = cons(((v >> 16n) & 255n), __th_3);
+  return cons(((v >> 24n) & 255n), __th_4);
 }
 
 /** Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator. */
@@ -571,34 +643,32 @@ export function xaObjElfEmitX64Treloc(r: unknown, textSz: unknown, localM: unkno
   const delta = ((nextoff > off) ? al_wrap((nextoff - off)) : 4n);
   if (((off < 0n) || ((off + 4n) > textSz))) {
     throw new Error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " + String(off)));
-  } else {
-    if ((al_eq(kind, sym("x64-plt32")) || al_equal(kind, "x64-plt32"))) {
-      if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
-        const sidx = xaObjElfResolveExt(sname, extIdxM);
-        const ra = al_wrap((addend - delta));
-        xaObjElfChkPicAddend(ra, sname);
-        return xaObjElfPushRela(off, sidx, 4n, ra, acc);
-      } else {
-        const lr = xaObjElfResolveLocal(skind, sname, localM);
-        const ra = al_wrap(((tail(lr) + addend) - delta));
-        xaObjElfChkPicAddend(ra, sname);
-        return xaObjElfPushRela(off, head(lr), 4n, ra, acc);
-      }
-    } else if ((al_eq(kind, sym("x64-pc32")) || al_equal(kind, "x64-pc32"))) {
-      if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
-        const sidx = xaObjElfResolveExt(sname, extIdxM);
-        const ra = al_wrap((addend - delta));
-        xaObjElfChkPicAddend(ra, sname);
-        return xaObjElfPushRela(off, sidx, 2n, ra, acc);
-      } else {
-        const lr = xaObjElfResolveLocal(skind, sname, localM);
-        const ra = al_wrap(((tail(lr) + addend) - delta));
-        xaObjElfChkPicAddend(ra, sname);
-        return xaObjElfPushRela(off, head(lr), 2n, ra, acc);
-      }
+  } else if ((al_eq(kind, sym("x64-plt32")) || al_equal(kind, "x64-plt32"))) {
+    if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
+      const sidx = xaObjElfResolveExt(sname, extIdxM);
+      const ra = al_wrap((addend - delta));
+      xaObjElfChkPicAddend(ra, sname);
+      return xaObjElfPushRela(off, sidx, 4n, ra, acc);
     } else {
-      throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + String(kind)));
+      const lr = xaObjElfResolveLocal(skind, sname, localM);
+      const ra = al_wrap(((tail(lr) + addend) - delta));
+      xaObjElfChkPicAddend(ra, sname);
+      return xaObjElfPushRela(off, head(lr), 4n, ra, acc);
     }
+  } else if ((al_eq(kind, sym("x64-pc32")) || al_equal(kind, "x64-pc32"))) {
+    if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
+      const sidx = xaObjElfResolveExt(sname, extIdxM);
+      const ra = al_wrap((addend - delta));
+      xaObjElfChkPicAddend(ra, sname);
+      return xaObjElfPushRela(off, sidx, 2n, ra, acc);
+    } else {
+      const lr = xaObjElfResolveLocal(skind, sname, localM);
+      const ra = al_wrap(((tail(lr) + addend) - delta));
+      xaObjElfChkPicAddend(ra, sname);
+      return xaObjElfPushRela(off, head(lr), 2n, ra, acc);
+    }
+  } else {
+    throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + String(kind)));
   }
 }
 

@@ -33,15 +33,22 @@
 (def xa-air-rt-pal-concat (groups)
   (reverse (xa-air-rt-pal-concat-rev groups nil)))
 
-;; Return static AIR data declarations for tracked perm slabs, --lib lifecycle state, Darwin futex table, and FFI errors.
+;; Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
+;; futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 (def xa-air-rt-pal-data ()
   (list
     (list 'data "rt_perm_chunk_head" "raw" 0)
     (list 'data "rt_lib_lifecycle_lock" "raw" 0)
     (list 'data "rt_lib_init_state" "raw" 0)
+    (list 'data "rt_lib_init_owner" "raw" 0)
     (list 'data "rt_lib_tc_count" "raw" 0)
     (list 'data "rt_lib_tc_key" "raw" 0)
+    (list 'data "rt_lib_thr_live" "raw" 0)
+    (list 'data "rt_lib_stopping" "raw" 0)
+    (list 'data "rt_pool_stop" "raw" 0)
+    (list 'data "rt_lib_orphan_msgs" "raw" 0)
     (list 'data "rt_has_fsgsbase" "raw" 0)
+    (list 'data "rt_lib_pool_thr" "bytes" (xa-air-rt-pal-zeros 128 nil))
     (list 'data "rt_lib_init_errbuf" "bytes" (xa-air-rt-pal-zeros 256 nil))
     (list 'data "rt_pal_futex_table" "bytes" (xa-air-rt-pal-zeros 8192 nil))
     (list 'data "rt_d_sym_t" "string" "t")
@@ -53,8 +60,43 @@
     (list 'data "rt_d_ffi_oob" "string" "FFI: length or capacity out of bounds\n")
     (list 'data "rt_d_ffi_ptr_ovf" "string" "FFI: pointer arithmetic overflow\n")
     (list 'data "rt_d_lib_init_fail" "string" "alien_lib_init: initialization failed")
+    (list 'data "rt_d_lib_init_reent" "string" "alien_lib_init: re-entrant call during library initialization")
     (list 'data "rt_d_lib_attach_fail" "string" "alien_lib: thread TC attach failed")
+    (list 'data "rt_d_lib_stopping_msg" "string" "alien_lib: library is shutting down")
     (list 'data "rt_d_lib_shutdown_msg" "string" "alien_lib: library has been shut down")))
+
+;; Collect every C symbol named by a call-ext form inside one PAL form tree (explicit worklist, zero recursion).
+;; Untyped forms carry the symbol at index 1, the `-ty` variants at index 2 after the return type.
+(def xa-air-rt-pal-ext-names-loop (stk acc)
+  (if (null stk)
+    acc
+    (let ((f (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((and (pairp f) (symbolp (car f)))
+         (let* ((hd (str (car f)))
+                (ext-p (and (fx>= (len hd) 8) (equal (sub hd 0 8) "call-ext") (pairp (cdr f))))
+                (nm (cond
+                      ((not ext-p) nil)
+                      ((stringp (nth 1 f)) (nth 1 f))
+                      ((and (pairp (cdr (cdr f))) (stringp (nth 2 f))) (nth 2 f))
+                      (t nil)))
+                (acc2 (if (and (stringp nm) (null (xa-air-rt-pal-str-in-p nm acc))) (cons nm acc) acc)))
+           (xa-air-rt-pal-ext-names-loop (xa-rev-prepend (cdr f) rest) acc2)))
+        ((pairp f) (xa-air-rt-pal-ext-names-loop (xa-rev-prepend f rest) acc))
+        (t (xa-air-rt-pal-ext-names-loop rest acc))))))
+
+;; Test whether string s occurs in the string list xs.
+(def xa-air-rt-pal-str-in-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (xa-air-rt-pal-str-in-p s (cdr xs)))))
+
+;; Return the deduplicated libc/libSystem symbols the runtime itself imports (every PAL call-ext target): the
+;; complete set of legitimate non-user external references of a relocatable object, also reserved from export-c.
+(def xa-air-rt-pal-import-names ()
+  (xa-air-rt-pal-ext-names-loop (xa-air-rt-pal-routines) nil))
 
 ;; Return PAL flag translation, 4-class error normalization, and memory management routines.
 (def xa-air-rt-pal-core-routines ()
@@ -540,6 +582,80 @@
             (if (< rc 0) (ret rc))
             (ret 0)))))
 
+    ;; Start an Alien runtime thread running entry(arg) on the caller-owned stack mapping [sbase, sbase+ssz) (4 KiB
+    ;; PROT_NONE guard at sbase) with thread context tc. Static zero-libc builds keep the raw clone trampoline. Linux
+    ;; --lib/.o builds create a real glibc thread (own TCB, TLS, errno and malloc tcache) through pthread_create on
+    ;; [sbase+4096, sbase+ssz-64) with a 32-byte {entry, arg, tc, host_gs} start descriptor in the top 64 bytes,
+    ;; entered through rt_thr_pthread_start. host_gs is the creator's ffi-host-gs (the host thread's real gs: base,
+    ;; never the creator's Alien TC), which the child's call.ext restores around C calls. counted != 0 adds the thread
+    ;; to rt_lib_thr_live (actor and node threads, which push themselves onto the dead-thread list) so
+    ;; alien_lib_shutdown can wait for them. Returns the joinable handle (tid, or pthread_t on Linux --lib/.o), or
+    ;; -errno in [-4095, -1].
+    (routine "rt_pal_spawn_thread" ((entry i64) (arg i64) (sbase i64) (ssz i64) (tc i64) (counted i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static
+          (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))
+        (linux
+          (let* ((desc i64 (+ sbase (- ssz 64)))
+                 (dp ptr (i64->ptr desc))
+                 (attr_i i64 (ptr->i64 (alloca 128)))
+                 (hout_i i64 (ptr->i64 (alloca 16))))
+            (store i64 dp 0 entry)
+            (store i64 dp 8 arg)
+            (store i64 dp 16 tc)
+            (store i64 dp 24 (tc-load ffi-host-gs))
+            (store i64 (i64->ptr hout_i) 0 0)
+            (let ((arc i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+              (if (!= arc 0) (ret (- 0 (call "rt_pal_map_os_errno" arc)))))
+            (let ((src i64 (call-ext-raw "pthread_attr_setstack" 0 attr_i (+ sbase 4096) (- ssz 4160))))
+              (if (!= src 0)
+                (progn
+                  (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+                  (ret (- 0 (call "rt_pal_map_os_errno" src))))))
+            (if (!= counted 0)
+              (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
+            (let ((crc i64 (call-ext-raw "pthread_create" 0 hout_i attr_i (sym-addr "rt_thr_pthread_start") desc)))
+              (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+              (if (!= crc 0)
+                (progn
+                  (if (!= counted 0)
+                    (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
+                  (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
+              (ret (load i64 (i64->ptr hout_i) 0)))))
+        (portable
+          (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
+
+    ;; Return the calling runtime thread's joinable handle for the dead-thread reaper: pthread_self() on Linux --lib/.o
+    ;; (matching rt_pal_spawn_thread), the kernel tid everywhere else.
+    (routine "rt_pal_thread_handle" () -> (i64)
+      (attrs noguard)
+      (impl
+        (static (ret (sys gettid)))
+        (linux (ret (call-ext-raw "pthread_self" 0)))
+        (portable (ret (sys gettid)))))
+
+    ;; Nonblocking reap of an exiting Linux --lib/.o runtime thread: 1 iff pthread_tryjoin_np joined it, so its stack and
+    ;; TC may be unmapped (glibc keeps a caller-owned-stack thread's TCB on that stack until it is joined); 0 otherwise.
+    (routine "rt_pal_thread_tryjoin" ((h i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static (ret 0))
+        (linux
+          (if (== (call-ext-raw "pthread_tryjoin_np" 0 h 0) 0) (ret 1))
+          (ret 0))
+        (portable (ret 0))))
+
+    ;; Blocking join of a Linux --lib/.o runtime thread that already left Alien code (no-op elsewhere; host-ABI safe).
+    (routine "rt_pal_thread_join" ((h i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
+          (ret))
+        (portable (ret))))
+
     ;; Return the current OS thread ID (pthread_threadid_np on Apple, gettid on Linux).
     (routine "rt_pal_tid" () -> (i64)
       (attrs noguard)
@@ -702,7 +818,8 @@
               (store i64 ts 8 (srem timeout_ns 1000000000))
               (ret (sys futex addr 128 expected (ptr->i64 ts) 0 0)))))))
 
-    ;; Wake count waiters parked on addr (count==1 signals one, count>1 broadcasts); returns 0 or -PAL_E*.
+    ;; Wake waiters parked on addr; returns 0 or -PAL_E*. The 64 Apple buckets are shared by unrelated addresses, so a
+    ;; bucket wake always broadcasts (a pthread_cond_signal could wake a waiter for another address and lose the wakeup).
     (routine "rt_pal_futex_wake" ((addr i64) (count i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -712,9 +829,7 @@
                  (rc_lk i64 (call-ext-raw "pthread_mutex_lock" 0 b)))
             (if (!= rc_lk 0)
               (ret (- 0 (call "rt_pal_map_os_errno" rc_lk))))
-            (let ((rc_w i64 (if (== count 1)
-                              (call-ext-raw "pthread_cond_signal" 0 (+ b 64))
-                              (call-ext-raw "pthread_cond_broadcast" 0 (+ b 64)))))
+            (let ((rc_w i64 (call-ext-raw "pthread_cond_broadcast" 0 (+ b 64))))
               (call-ext-raw-void "pthread_mutex_unlock" 0 b)
               (if (== rc_w 0) (ret 0))
               (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
@@ -1223,8 +1338,11 @@
             (memcpy (i64->ptr dst) (i64->ptr p) n))
           (ret s))))
 
-    ;; Marshal Alien str into a NUL-terminated foreign buffer registered on TC[70064] (ffi-cleanup-top).
-    ;; Rejects non-strings and interior NUL bytes; returns pointer to NUL-terminated bytes (buf + 16).
+    ;; Marshal Alien str into a NUL-terminated foreign buffer registered on TC[70064] (ffi-cleanup-top) as a 16B LIFO
+    ;; node {prev, size} followed by the bytes; returns the byte pointer (node + 16). Rejects non-strings and interior
+    ;; NUL bytes before allocating. Strings up to 1023 bytes (1 KiB with the NUL) bump the per-TC LIFO scratch arena
+    ;; TC+70144..72191 (top offset at TC+70080, node size 0 marks an arena node): zero syscalls on the hot path, and a
+    ;; trap unwinding the node reclaims its arena space. Larger strings (or a full arena) fall back to rt_pal_mmap_anon.
     (routine "rt_ffi_val_to_cstr_buf" ((v val)) -> (i64)
       (attrs noguard)
       (let ((w i64 (val->i64 v)))
@@ -1236,10 +1354,30 @@
                (i i64 0))
           (if (u> slen 268435456)
             (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret 0)))
+          ;; Interior-NUL scan: 8 bytes per step (exact SWAR zero-byte test), then the < 8-byte tail.
+          (while (u<= (+ i 8) slen)
+            (let ((x i64 (load i64 (i64->ptr (+ src i)) 0)))
+              (if (!= (and (and (- x 72340172838076673) (xor x -1)) -9187201950435737472) 0)
+                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_nul")) (ret 0)))
+              (set! i (+ i 8))))
           (while (< i slen)
             (if (== (zext i64 (load i8 (i64->ptr (+ src i)) 0)) 0)
               (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_nul")) (ret 0)))
             (set! i (+ i 1)))
+          (if (u< slen 1024)
+            (let* ((tc i64 (tc-load base))
+                   (top i64 (load i64 (i64->ptr (+ tc 70080)) 0))
+                   (need i64 (and (+ slen 32) -16)))
+              (if (and (>= top 0) (u<= (+ top need) 2048))
+                (let ((node i64 (+ (+ tc 70144) top)))
+                  (store i64 (i64->ptr node) 0 (tc-load ffi-cleanup-top))
+                  (store i64 (i64->ptr node) 8 0)
+                  (tc-store ffi-cleanup-top node)
+                  (store i64 (i64->ptr (+ tc 70080)) 0 (+ top need))
+                  (if (> slen 0)
+                    (memcpy (i64->ptr (+ node 16)) (i64->ptr src) slen))
+                  (store i8 (i64->ptr (+ (+ node 16) slen)) 0 (trunc i8 0))
+                  (ret (+ node 16))))))
           (let* ((tot i64 (and (+ (+ slen 17) 4095) -4096))
                  (m i64 (call "rt_pal_mmap_anon" tot)))
             (if (or (<= m 0) (u> m -4096))
@@ -1254,7 +1392,17 @@
             (store i8 (i64->ptr (+ (+ m 16) slen)) 0 (trunc i8 0))
             (ret (+ m 16))))))
 
-    ;; Pop and unmap the single top temporary FFI cleanup buffer on TC[70064] if non-empty (nogc).
+    ;; Release one popped FFI cleanup node (nogc): an arena node (size 0) rewinds the TC scratch top to its own start,
+    ;; anything else is a private mapping returned with munmap.
+    (routine "rt_ffi_cleanup_free_node" ((node i64) (sz i64)) -> ()
+      (attrs noguard)
+      (if (== sz 0)
+        (let ((tc i64 (tc-load base)))
+          (store i64 (i64->ptr (+ tc 70080)) 0 (- node (+ tc 70144)))
+          (ret)))
+      (call-void "rt_pal_munmap_raw" node sz))
+
+    ;; Pop and release the single top temporary FFI cleanup buffer on TC[70064] if non-empty (nogc).
     (routine "rt_ffi_cleanup_pop_one" () -> ()
       (attrs noguard)
       (let ((cur i64 (tc-load ffi-cleanup-top)))
@@ -1262,9 +1410,9 @@
           (let ((prev i64 (load i64 (i64->ptr cur) 0))
                 (sz i64 (load i64 (i64->ptr cur) 8)))
             (tc-store ffi-cleanup-top prev)
-            (call-void "rt_pal_munmap_raw" cur sz)))))
+            (call-void "rt_ffi_cleanup_free_node" cur sz)))))
 
-    ;; Unwind and unmap LIFO temporary FFI cleanup buffers on TC[70064] back to target_top (nogc).
+    ;; Unwind and release LIFO temporary FFI cleanup buffers on TC[70064] back to target_top (nogc).
     (routine "rt_ffi_cleanup_unwind" ((target_top i64)) -> ()
       (attrs noguard)
       (let ((cur i64 (tc-load ffi-cleanup-top)))
@@ -1272,16 +1420,17 @@
           (let ((prev i64 (load i64 (i64->ptr cur) 0))
                 (sz i64 (load i64 (i64->ptr cur) 8)))
             (tc-store ffi-cleanup-top prev)
-            (call-void "rt_pal_munmap_raw" cur sz)
+            (call-void "rt_ffi_cleanup_free_node" cur sz)
             (set! cur prev)))
         (tc-store ffi-cleanup-top target_top)))
 
-    ;; Copy up to 4095 bytes of msg_ptr[0..msg_len) into TC+65536 (errbuf), NUL-terminate, and set ffi-last-err=1 (nogc).
+    ;; Copy at most 1023 bytes of msg_ptr[0..msg_len) into the 1 KiB TC+65536 errbuf (the efw words and catch-record
+    ;; overflow area start right after it), NUL-terminate, and set ffi-last-err=1 (nogc).
     (routine "rt_ffi_set_last_err" ((msg_ptr i64) (msg_len i64)) -> ()
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
              (dst i64 (+ tc 65536))
-             (n i64 (if (< msg_len 0) 0 (if (> msg_len 4095) 4095 msg_len))))
+             (n i64 (if (< msg_len 0) 0 (if (> msg_len 1023) 1023 msg_len))))
         (if (and (!= msg_ptr 0) (> n 0))
           (memcpy (i64->ptr dst) (i64->ptr msg_ptr) n))
         (store i8 (i64->ptr (+ dst n)) 0 (trunc i8 0))
@@ -1499,12 +1648,144 @@
             (store i64 (i64->ptr (sym-addr "rt_perm_ptr")) 0 0)
             (store i64 (i64->ptr (sym-addr "rt_perm_end")) 0 0)))))
 
-    ;; Release all heap regions, weak tables, and the TC mapping itself for an explicit tc pointer (no-TC; does NOT touch rt_lib_tc_count).
+    ;; Unmap a work-steal scratch heap's nursery, old-gen and remset (descriptor at sc; the descriptor itself lives in
+    ;; perm memory). no-TC, so alien_lib_shutdown and rt_lib_tc_free can release scratch heaps on host gs:/x28.
+    (routine "rt_lib_free_scratch" ((sc i64)) -> ()
+      (attrs noguard no-tc)
+      (if (== sc 0) (ret))
+      (let ((sp ptr (i64->ptr sc)))
+        (let ((ns i64 (load i64 sp 0))
+              (nsz i64 (load i64 sp 16))
+              (os i64 (load i64 sp 24))
+              (oe i64 (load i64 sp 32))
+              (rb i64 (load i64 sp 48))
+              (rcap i64 (load i64 sp 56)))
+          (if (and (!= ns 0) (> nsz 0)) (call-void "rt_pal_munmap_raw" ns nsz))
+          (if (and (!= os 0) (u> oe os)) (call-void "rt_pal_munmap_raw" os (- oe os)))
+          (if (and (!= rb 0) (> rcap 0)) (call-void "rt_pal_munmap_raw" rb (shl rcap 3)))
+          (store i64 sp 0 0)
+          (store i64 sp 8 0)
+          (store i64 sp 24 0)
+          (store i64 sp 32 0)
+          (store i64 sp 48 0)
+          (store i64 sp 56 0))))
+
+    ;; Release a chain (node+0 links, 0 or the closed sentinel 1 ends it) of actor message nodes without a TC:
+    ;; plain message pages are unmapped; nodes whose flags still own shared payloads (xfer refs, shared bins,
+    ;; futures, remote pending bytes) move to rt_lib_orphan_msgs for rt_lib_drain_orphans (TC context).
+    (routine "rt_lib_release_msgs" ((head i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (portable
+          (let ((cur i64 head)
+                (oh ptr (i64->ptr (sym-addr "rt_lib_orphan_msgs"))))
+            (while (and (!= cur 0) (!= cur 1))
+              (let ((nxt i64 (load i64 (i64->ptr cur) 0))
+                    (fl i64 (load i64 (i64->ptr cur) 16))
+                    (ab i64 (load i64 (i64->ptr cur) 8)))
+                (if (!= (and fl 3746994889972252672) 0)
+                  (let ((done i64 0))
+                    (while (== done 0)
+                      (let ((old i64 (load-acq i64 oh 0)))
+                        (store i64 (i64->ptr cur) 0 old)
+                        (let-mv ((o2 i64) (ok b1)) (cas i64 oh 0 old cur)
+                          (if ok (set! done 1))))))
+                  (if (> ab 0) (call-void "rt_pal_munmap_raw" cur ab)))
+                (set! cur nxt))))
+          (ret))))
+
+    ;; Free the actor messages rt_lib_release_msgs deferred, with the full rt_w2p_msg_free payload cleanup (TC
+    ;; context; called by rt_w2p_reap_dead_threads).
+    (routine "rt_lib_drain_orphans" () -> ()
+      (attrs noguard)
+      (impl
+        (static (ret))
+        (portable
+          (let ((oh ptr (i64->ptr (sym-addr "rt_lib_orphan_msgs"))))
+            (if (== (load-acq i64 oh 0) 0) (ret))
+            (let ((cur i64 (xchg i64 oh 0 0)))
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                  (call-void "rt_w2p_msg_free" cur)
+                  (set! cur nxt)))))
+          (ret))))
+
+    ;; Unmap every message still deferred on rt_lib_orphan_msgs without a TC (alien_lib_shutdown teardown; shared
+    ;; payloads they still reference die with the library).
+    (routine "rt_lib_free_orphans_raw" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (portable
+          (let ((cur i64 (xchg i64 (i64->ptr (sym-addr "rt_lib_orphan_msgs")) 0 0)))
+            (while (!= cur 0)
+              (let ((nxt i64 (load i64 (i64->ptr cur) 0))
+                    (ab i64 (load i64 (i64->ptr cur) 8)))
+                (if (> ab 0) (call-void "rt_pal_munmap_raw" cur ab))
+                (set! cur nxt))))
+          (ret))))
+
+    ;; Retire the implicit actor of a host thread whose TC is being released (no-TC): unlink it from rt_actor_buckets
+    ;; (the rt_w2p_actor_unlink protocol, act+8 left intact for concurrent lock-free lookups) so its pid stops
+    ;; resolving, mark it dead under its monitor lock, close the mailbox (act+16 = 1, the sentinel senders check) and
+    ;; release the stash and every pending message. Monitors of a detached host thread get no (down ...) notice.
+    (routine "rt_lib_actor_detach" ((act i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (portable
+          (if (== act 0) (ret))
+          (let* ((ap ptr (i64->ptr act))
+                 (lid i64 (and (load i64 ap 0) 4294967295))
+                 (alp ptr (i64->ptr (sym-addr "rt_actor_lock")))
+                 (slot ptr (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and lid 1023) 3))))
+                 (mlp ptr (i64->ptr (+ act 48))))
+            (while (!= (xchg i64 alp 0 1) 0)
+              (spin-hint))
+            (let ((cur i64 (load i64 slot 0))
+                  (prev i64 0))
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
+                  (if (== cur act)
+                    (progn
+                      (if (== prev 0)
+                        (store-rel i64 slot 0 nxt)
+                        (store-rel i64 (i64->ptr prev) 8 nxt))
+                      (break)))
+                  (set! prev cur)
+                  (set! cur nxt))))
+            (store-rel i64 alp 0 0)
+            (while (!= (xchg i64 mlp 0 1) 0)
+              (spin-hint))
+            (store-rel i64 ap 40 0)
+            (store-rel i64 mlp 0 0)
+            (let ((stash i64 (load i64 ap 24)))
+              (store i64 ap 24 0)
+              (call-void "rt_lib_release_msgs" stash))
+            (call-void "rt_lib_release_msgs" (xchg i64 ap 16 1)))
+          (ret))))
+
+    ;; Release all heap regions, weak tables, nested steal scratch (TC+69640), and the TC mapping itself for an explicit
+    ;; tc pointer (no-TC; does NOT touch rt_lib_tc_count). A host thread's still-live implicit actor (TC+264) is
+    ;; retired and c-str buffers still linked on TC[70064] are unmapped first (arena nodes live inside the TC).
     (routine "rt_lib_tc_free" ((tc i64)) -> ()
       (attrs noguard no-tc)
       (if (== tc 0) (ret))
+      (let ((act i64 (load i64 (i64->ptr (+ tc 264)) 0)))
+        (if (and (!= act 0) (!= (load-acq i64 (i64->ptr act) 40) 0))
+          (call-void "rt_lib_actor_detach" act))
+        (store i64 (i64->ptr (+ tc 264)) 0 0))
+      (let ((cur i64 (load i64 (i64->ptr (+ tc 70064)) 0)))
+        (store i64 (i64->ptr (+ tc 70064)) 0 0)
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 0))
+                (sz i64 (load i64 (i64->ptr cur) 8)))
+            (if (!= sz 0) (call-void "rt_pal_munmap_raw" cur sz))
+            (set! cur nxt))))
       (call-void "rt_w2p_sbin_release_all_tc" tc 1)
       (call-void "rt_w1s_fut_weak_release_all" tc 1)
+      (call-void "rt_lib_free_scratch" (load i64 (i64->ptr (+ tc 69640)) 0))
       (let ((rb i64 (load i64 (i64->ptr (+ tc 120)) 0))
             (rcap i64 (load i64 (i64->ptr (+ tc 136)) 0)))
         (if (and (!= rb 0) (> rcap 0))
@@ -1603,15 +1884,49 @@
       (call-void "xa_init_program")
       (call-void "rt_freeze_const_globals"))
 
-    ;; Linearizable library initialization (caller MUST hold rt_lib_lifecycle_lock). Returns 0 on success, -1 on failure.
-    (routine "rt_lib_ensure_init_locked" () -> (i64)
+    ;; Release the library's shared globals once no runtime thread can touch them (no-TC): the symbol table, deferred
+    ;; actor messages, perm slabs (actors, pool descriptors) and the Darwin futex parking table.
+    (routine "rt_lib_release_globals" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (portable
+          (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
+            (if (!= sb 0)
+              (progn
+                (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
+                (call-void "rt_pal_munmap_raw" sb 131072))))
+          (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0)
+          (call-void "rt_lib_free_orphans_raw")
+          (call-void "rt_lib_free_perm_slabs")
+          (call-void "rt_pal_futex_table_destroy")
+          (ret))))
+
+    ;; Roll back a failed initialization (no-TC, state 2): stop every runtime thread the user init code started (actors,
+    ;; node threads, the work-steal pool) BEFORE freeing anything they use, free the temporary init TC (itc, or 0),
+    ;; then release the shared globals. Returns -1, or -3 when a runtime thread did not stop in time: the globals stay
+    ;; mapped (no use-after-free by the live thread) and alien_lib_shutdown retries the stop before releasing them.
+    (routine "rt_lib_init_rollback" ((itc i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
         (static (ret -1))
         (portable
-          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-            (if (== st 1) (ret 0))
-            (if (!= st 0) (ret -1)))
+          (let ((src i64 (call "rt_lib_stop_threads")))
+            (if (!= itc 0) (call-void "rt_lib_tc_free" itc))
+            (if (!= src 0) (ret -3))
+            (call-void "rt_lib_release_globals")
+            (ret -1)))))
+
+    ;; Run init steps 0..3 WITHOUT rt_lib_lifecycle_lock (rt_lib_init_state == 2, owned by the calling thread): CPU
+    ;; probe, Darwin futex table, xa_init_program + const freeze on a temporary TC, then pthread_key_create. User
+    ;; top-level code may call C that re-enters export-c here without deadlocking. Returns 0; on failure
+    ;; rt_lib_init_errbuf is set and rt_lib_init_rollback returns -1 (fully rolled back) or -3 (a runtime thread
+    ;; started by init code outlived the rollback). The caller publishes the terminal state under the lock.
+    (routine "rt_lib_do_init" () -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret -1))
+        (portable
           ;; Step 0: Probe FSGSBASE hardware support on x86-64 Linux.
           (call-void "rt_pal_init_fsgsbase")
           ;; Step 1: Initialize Darwin 64-bucket futex parking table (no-op returning 0 on Linux).
@@ -1619,7 +1934,6 @@
             (if (!= frc 0)
               (progn
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
                 (ret -1))))
           ;; Step 2: Run xa_init_program + rt_freeze_const_globals on a temporary TC under a catch frame.
           (let ((itc i64 (call "rt_lib_alloc_tc_raw" 1)))
@@ -1627,7 +1941,6 @@
               (progn
                 (call-void "rt_pal_futex_table_destroy")
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
                 (ret -1)))
             (let ((irc i64 (call "rt_lib_run_init_on_tc" itc)))
               (if (!= irc 0)
@@ -1635,45 +1948,74 @@
                   (if (!= (zext i64 (load i8 (i64->ptr (+ itc 65536)) 0)) 0)
                     (call-void "rt_lib_set_init_err" (+ itc 65536))
                     (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16)))
-                  (call-void "rt_lib_tc_free" itc)
-                  (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
-                    (if (!= sb 0)
-                      (progn
-                        (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
-                        (call-void "rt_pal_munmap_raw" sb 131072))))
-                  (call-void "rt_lib_free_perm_slabs")
-                  (call-void "rt_pal_futex_table_destroy")
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-                  (ret -1))))
+                  (ret (call "rt_lib_init_rollback" itc)))))
             (call-void "rt_lib_tc_free" itc))
           ;; Step 3: Create pthread_key BEFORE publishing ready state (Class 2 error code).
           (let ((krc i64 (call-ext-raw "pthread_key_create" 0 (sym-addr "rt_lib_tc_key") (sym-addr "rt_lib_tc_destroy"))))
             (if (!= krc 0)
               (progn
-                (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
-                  (if (!= sb 0)
-                    (progn
-                      (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
-                      (call-void "rt_pal_munmap_raw" sb 131072))))
-                (call-void "rt_pal_futex_table_destroy")
-                (call-void "rt_lib_free_perm_slabs")
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-                (ret -1))))
-          ;; Step 4: Publish multicore + frozen flags, clear init error buffer, and commit ready state (1).
-          (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
-          (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
-          (store i8 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 (trunc i8 0))
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
+                (ret (call "rt_lib_init_rollback" 0)))))
           (ret 0))))
 
-    ;; Public C-ABI <pfx>alien_lib_init(): acquires rt_lib_lifecycle_lock, runs rt_lib_ensure_init_locked, returns 0 or -1.
+    ;; Drive library initialization to a terminal state, never holding rt_lib_lifecycle_lock across user init: the first
+    ;; caller moves 0 -> 2 (initializing, owner = pthread_self) under the lock, runs rt_lib_do_init unlocked, then
+    ;; publishes 1 (ready), -1 (failed, rolled back) or -3 (failed, a runtime thread outlived the rollback). Other
+    ;; threads back off until the state settles; a re-entrant call from the initializing thread fails closed instead of
+    ;; deadlocking. Returns 0 when ready, else -1.
+    (routine "rt_lib_ensure_init" () -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret -1))
+        (portable
+          (let ((spins i64 0))
+            (while (== 1 1)
+              (call-void "rt_lib_lock_acquire")
+              (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
+                (if (== st 1)
+                  (progn (call-void "rt_lib_lock_release") (ret 0)))
+                (if (== st 0)
+                  (progn
+                    (store i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0 (call-ext-raw "pthread_self" 0))
+                    (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 2)
+                    (call-void "rt_lib_lock_release")
+                    (let ((rc i64 (call "rt_lib_do_init")))
+                      (call-void "rt_lib_lock_acquire")
+                      (store i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0 0)
+                      (if (== rc 0)
+                        (progn
+                          ;; Step 4: publish multicore + frozen flags, clear the init error, commit ready (1).
+                          (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
+                          (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
+                          (store i8 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 (trunc i8 0))
+                          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1))
+                        (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 rc))
+                      (call-void "rt_lib_lock_release")
+                      (ret (if (== rc 0) 0 -1)))))
+                (if (== st 2)
+                  (progn
+                    (if (== (load i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0) (call-ext-raw "pthread_self" 0))
+                      (progn
+                        (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_reent")) 2) 16))
+                        (call-void "rt_lib_lock_release")
+                        (ret -1)))
+                    (call-void "rt_lib_lock_release")
+                    (if (< spins 64)
+                      (spin-hint)
+                      (call-void "rt_pal_sched_yield_raw"))
+                    (set! spins (+ spins 1))
+                    (continue)))
+                ;; -1 (init failed) keeps its message; -2 (shut down) and 3 (stopping) report the shutdown.
+                (if (or (== st -2) (== st 3))
+                  (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_shutdown_msg")) 2) 16)))
+                (call-void "rt_lib_lock_release")
+                (ret -1)))
+            (ret -1)))))
+
+    ;; Public C-ABI <pfx>alien_lib_init(): idempotent; returns 0 once the library is ready, -1 on failure or after shutdown.
     (routine "rt_lib_init" () -> (i64)
       (attrs noguard no-tc)
-      (call-void "rt_lib_lock_acquire")
-      (let ((rc i64 (call "rt_lib_ensure_init_locked")))
-        (call-void "rt_lib_lock_release")
-        (ret rc)))
+      (tailcall "rt_lib_ensure_init"))
 
     ;; Fast lock-free + slow locked thread-TC acquisition for export-c trampolines. Returns attached TC pointer or 0 on error.
     (routine "rt_lib_attach_tc" () -> (i64)
@@ -1686,19 +2028,14 @@
             (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
                    (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
               (if (!= tc 0) (ret tc))))
-          ;; Slow path: serialize under rt_lib_lifecycle_lock.
+          ;; Slow path: settle initialization first (unlocked), then attach under rt_lib_lifecycle_lock.
+          (if (!= (call "rt_lib_ensure_init") 0) (ret 0))
           (call-void "rt_lib_lock_acquire")
-          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-            (if (== st 0)
-              (let ((irc i64 (call "rt_lib_ensure_init_locked")))
-                (if (!= irc 0)
-                  (progn (call-void "rt_lib_lock_release") (ret 0))))
-              (if (!= st 1)
-                (progn
-                  (if (== st -2)
-                    (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_shutdown_msg")) 2) 16)))
-                  (call-void "rt_lib_lock_release")
-                  (ret 0)))))
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+            (progn
+              (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_stopping_msg")) 2) 16))
+              (call-void "rt_lib_lock_release")
+              (ret 0)))
           (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
                  (tc0 i64 (call-ext-raw "pthread_getspecific" 0 key)))
             (if (!= tc0 0)
@@ -1723,6 +2060,8 @@
               (ret tc))))))
 
     ;; Public C-ABI <pfx>alien_lib_thread_detach(): detaches calling thread's TC while keeping tc_count>=1 during rt_lib_tc_free.
+    ;; Refuses (-1) inside an active export-c frame and on library-owned actor threads (TC+70072 marker), whose TC the
+    ;; runtime itself owns and reclaims when the actor exits.
     (routine "rt_lib_thread_detach" () -> (i64)
       (attrs noguard no-tc)
       (impl
@@ -1735,8 +2074,8 @@
                  (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
             (if (== tc 0)
               (progn (call-void "rt_lib_lock_release") (ret 0)))
-            ;; Refuse detach while reentrantly inside an active export-c frame (ffi-depth != 0).
-            (if (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
+            ;; Refuse detach while reentrantly inside an active export-c frame (ffi-depth != 0) or on a runtime thread.
+            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
               (progn (call-void "rt_lib_lock_release") (ret -1)))
             (let ((rc i64 (call-ext-raw "pthread_setspecific" 0 key 0)))
               (if (!= rc 0)
@@ -1751,7 +2090,212 @@
             (call-void "rt_lib_lock_release")
             (ret 0)))))
 
-    ;; Public C-ABI <pfx>alien_lib_shutdown(): fails with -1 if attached threads remain; frees perm slabs, key, and Darwin buckets.
+    ;; No-TC sched_yield for lifecycle back-off loops on host gs:/x28 (libSystem on Apple, raw syscall on Linux).
+    (routine "rt_pal_sched_yield_raw" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (apple
+          (call-ext-raw-void "sched_yield" 0))
+        (portable
+          (sys-void sched_yield))))
+
+    ;; Register a library-created actor thread's own TC as its rt_lib_tc_key value (nested C->Alien callbacks reuse it)
+    ;; and mark it runtime-owned (TC+70072) so alien_lib_thread_detach() never frees it (Linux --lib/.o only).
+    (routine "rt_lib_thr_key_set" ((tc i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (store i64 (i64->ptr (+ tc 70072)) 0 1)
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+            (call-ext-raw-void "pthread_setspecific" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc))
+          (ret))
+        (portable (ret))))
+
+    ;; Clear an exiting runtime thread's rt_lib_tc_key value when it is the thread's own runtime-owned TC (so the TLS
+    ;; destructor never frees it); a TC the thread attached separately stays registered and is freed by that destructor.
+    (routine "rt_lib_thr_key_clear" ((tc i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
+            (if (or (== st 1) (== st 3))
+              (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+                (if (== (call-ext-raw "pthread_getspecific" 0 key) tc)
+                  (call-ext-raw-void "pthread_setspecific" 0 key 0)))))
+          (ret))
+        (portable (ret))))
+
+    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux --lib/.o):
+    ;; blocked receivers, spawn, and node readers unwind through their normal exit paths.
+    (routine "rt_lib_stop_check" () -> ()
+      (attrs noguard)
+      (impl
+        (static (ret))
+        (linux
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
+          (ret))
+        (portable (ret))))
+
+    ;; Wake every registered actor mailbox (bump the act+32 futex word like a producer, then FUTEX_WAKE) so receivers
+    ;; parked in recv observe rt_lib_stopping. No-TC: spins on rt_actor_lock directly.
+    (routine "rt_lib_wake_actors" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (let ((alp ptr (i64->ptr (sym-addr "rt_actor_lock")))
+                (bkts i64 (sym-addr "rt_actor_buckets"))
+                (b i64 0))
+            (while (!= (xchg i64 alp 0 1) 0)
+              (spin-hint))
+            (while (< b 1024)
+              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
+                (while (!= cur 0)
+                  (xadd i64 (i64->ptr cur) 32 2)
+                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
+                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
+              (set! b (+ b 1)))
+            (store-rel i64 alp 0 0))
+          (ret))
+        (portable (ret))))
+
+    ;; Evict every node connection still in its authentication handshake (rt_hs_slots, the rt_w2p_hs_reg protocol: mark
+    ;; the slot evicting, shut the socket down, mark it evicted) so a stalled peer cannot hold its reader thread inside a
+    ;; 5 s receive window while alien_lib_shutdown waits. No-TC, raw syscalls only.
+    (routine "rt_lib_evict_handshakes" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (let ((slots i64 (sym-addr "rt_hs_slots"))
+                (e_bit i64 (shl 1 40))
+                (i i64 0))
+            (while (< i 32)
+              (let* ((sp ptr (i64->ptr (+ slots (shl i 3))))
+                     (cur i64 (load-acq i64 sp 0)))
+                (if (and (!= cur 0) (u< cur e_bit))
+                  (let-mv ((old i64) (ok b1)) (cas i64 sp 0 cur (or cur e_bit))
+                    (if ok
+                      (progn
+                        (sys-void shutdown (- cur 1) 2)
+                        (store-rel i64 sp 0 (or cur (shl 1 41))))))))
+              (set! i (+ i 1))))
+          (ret))
+        (portable (ret))))
+
+    ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
+    ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node.
+    (routine "rt_lib_reap_all" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
+                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
+            (while (!= (xchg i64 lk 0 1) 0)
+              (spin-hint))
+            (let ((cur i64 (load i64 hd 0)))
+              (store i64 hd 0 0)
+              (store-rel i64 lk 0 0)
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
+                      (sb i64 (load i64 (i64->ptr cur) 0))
+                      (ssz i64 (load i64 (i64->ptr cur) 8))
+                      (tc i64 (load i64 (i64->ptr cur) 16))
+                      (h i64 (load i64 (i64->ptr cur) 24)))
+                  (call-void "rt_pal_thread_join" h)
+                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
+                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
+                  (set! cur nxt)))))
+          (ret))
+        (portable (ret))))
+
+    ;; Stop, join and unmap the persistent work-steal pool: raise rt_pool_stop, wake parked workers, join each
+    ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, and reset the
+    ;; pool so nothing of it survives alien_lib_shutdown (Linux --lib/.o; no-TC).
+    (routine "rt_lib_stop_pool" () -> ()
+      (attrs noguard no-tc)
+      (impl
+        (static (ret))
+        (linux
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
+            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                  (tab i64 (sym-addr "rt_lib_pool_thr"))
+                  (i i64 0))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
+              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
+              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
+              (if (> nw 8) (set! nw 8))
+              (while (< i nw)
+                (let* ((ep ptr (i64->ptr (+ tab (shl i 4))))
+                       (h i64 (load i64 ep 0))
+                       (tc i64 (load i64 ep 8)))
+                  (if (!= h 0)
+                    (progn
+                      (call-void "rt_pal_thread_join" h)
+                      (call-void "rt_lib_tc_free" tc)
+                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
+                  (store i64 ep 0 0)
+                  (store i64 ep 8 0))
+                (set! i (+ i 1)))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
+          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
+            (call-void "rt_lib_free_scratch" sc)
+            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
+          (ret))
+        (portable (ret))))
+
+    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux --lib/.o; host
+    ;; thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they unwind through their
+    ;; normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close the listener, then
+    ;; stop the pool. Returns 0, or -1 (stopping cleared, library still usable) when a runtime thread does not exit in
+    ;; time.
+    (routine "rt_lib_stop_threads" () -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret 0))
+        (linux
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
+          (call-void "rt_lib_wake_actors")
+          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd 0) (sys-void shutdown lfd 2)))
+          (call-void "rt_lib_evict_handshakes")
+          (let ((waited i64 0)
+                (ts ptr (alloca 16)))
+            (store i64 ts 0 0)
+            (store i64 ts 8 1000000)
+            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
+              (if (>= waited 5000)
+                (progn
+                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+                  (ret -1)))
+              (if (== (and waited 63) 0)
+                (progn
+                  (call-void "rt_lib_wake_actors")
+                  (call-void "rt_lib_evict_handshakes")))
+              (sys-void nanosleep (ptr->i64 ts) 0)
+              (set! waited (+ waited 1))))
+          (call-void "rt_lib_reap_all")
+          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd2 0)
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                (sys-void close lfd2))))
+          (call-void "rt_lib_stop_pool")
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+          (ret 0))
+        (portable (ret 0))))
+
+    ;; Public C-ABI <pfx>alien_lib_shutdown(): -1 (EBUSY) while host threads remain attached, initialization is in
+    ;; progress, or a runtime thread does not stop in time; otherwise stops and joins every library-created thread
+    ;; (actors, node threads, pool workers), then frees the TLS key, symbol table, perm slabs and Darwin buckets.
+    ;; After a failed init (-1) the rollback already stopped every thread and released the globals; after -3 it retries
+    ;; the thread stop the rollback could not finish (state 4 while that runs) and only then releases the globals.
     (routine "rt_lib_shutdown" () -> (i64)
       (attrs noguard no-tc)
       (impl
@@ -1761,26 +2305,55 @@
           (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
             (if (== st -2)
               (progn (call-void "rt_lib_lock_release") (ret 0)))
-            (if (!= st 1)
+            (if (== st 0)
               (progn
                 (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
                 (call-void "rt_lib_lock_release")
                 (ret 0)))
+            (if (== st -1)
+              (progn
+                (if (or (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
+                        (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0))
+                  (progn (call-void "rt_lib_lock_release") (ret -1)))
+                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
+                (call-void "rt_lib_lock_release")
+                (ret 0)))
+            (if (== st -3)
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 4)
+                (call-void "rt_lib_lock_release")
+                (let ((frc i64 (call "rt_lib_stop_threads")))
+                  (call-void "rt_lib_lock_acquire")
+                  (if (!= frc 0)
+                    (progn
+                      (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -3)
+                      (call-void "rt_lib_lock_release")
+                      (ret -1)))
+                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
+                  (call-void "rt_lib_release_globals")
+                  (call-void "rt_lib_lock_release")
+                  (ret 0))))
+            (if (!= st 1)
+              (progn (call-void "rt_lib_lock_release") (ret -1)))
             (if (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0)
               (progn (call-void "rt_lib_lock_release") (ret -1)))
-            (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-            (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
-              (call-ext-raw-void "pthread_key_delete" 0 key))
-            (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
-              (if (!= sb 0)
-                (progn
-                  (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
-                  (call-void "rt_pal_munmap_raw" sb 131072))))
-            (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0)
-            (call-void "rt_lib_free_perm_slabs")
-            (call-void "rt_pal_futex_table_destroy")
-            (call-void "rt_lib_lock_release")
-            (ret 0)))))
+            ;; 3 = stopping: new attaches fail closed while runtime threads are stopped without the lock held
+            ;; (their TLS destructors and exit paths may need it).
+            (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 3)
+            (call-void "rt_lib_lock_release"))
+          (let ((src i64 (call "rt_lib_stop_threads")))
+            (call-void "rt_lib_lock_acquire")
+            (if (or (!= src 0) (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0))
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
+                (call-void "rt_lib_lock_release")
+                (ret -1))))
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
+          (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+            (call-ext-raw-void "pthread_key_delete" 0 key))
+          (call-void "rt_lib_release_globals")
+          (call-void "rt_lib_lock_release")
+          (ret 0))))
 
     ;; Public C-ABI <pfx>alien_last_error(): returns NUL-terminated error pointer or 0 (NULL) across all lifecycle states.
     (routine "rt_lib_last_error" () -> (i64)
