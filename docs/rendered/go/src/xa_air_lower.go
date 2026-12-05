@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 892 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3325,6 +3325,37 @@ func xaAirLFoldBinopLoop(op any, acc any, vnames any, st any) any {
 	}
 }
 
+// Fold the third and later operands of a direct +, - or * call, tagging each step `(attr vfold t)` so its cold path
+// (rt_add2_fold / rt_sub2_fold / rt_mul2_fold) raises alien-eval's f64-fold diagnostic for a non-f64 operand.
+func xaAirLFoldArithLoop(op any, acc any, vnames any, st any) any {
+	if (vnames == nil) {
+		return alCons(acc, st)
+	} else {
+		r := xaAirLEmit1Attrs(
+			"v",
+			"val",
+			op,
+			[]any{[]any{alSym("var"), acc}, []any{alSym("var"), alHead(vnames)}},
+			[]any{[]any{"vfold", true}},
+			st,
+		)
+		return xaAirLFoldArithLoop(op, alHead(r), alTail(vnames), alTail(r))
+	}
+}
+
+// Left-fold a direct 2+ operand +, - or *: the first binary step is a plain AIR-H op (so (+ 1.5 2) still raises
+// "Expected integer") and every later step continues the fold through xa-air-l-fold-arith-loop.
+func xaAirLFoldArith(op any, vnames any, st any) any {
+	r := xaAirLEmit1(
+		"v",
+		"val",
+		op,
+		[]any{[]any{alSym("var"), alHead(vnames)}, []any{alSym("var"), alHead(alTail(vnames))}},
+		st,
+	)
+	return xaAirLFoldArithLoop(op, alHead(r), alTail(alTail(vnames)), alTail(r))
+}
+
 // Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions.
 func xaAirLBuildListLoop(revVs any, tailV any, st any) any {
 	if (revVs == nil) {
@@ -5344,7 +5375,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 			)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		} else {
-			r := xaAirLFoldBinopLoop("h.add", alHead(vnames), alTail(vnames), st)
+			r := xaAirLFoldArith("h.add", vnames, st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		}
 	} else if alEq(tag, alSym("prim-sub")) {
@@ -5359,7 +5390,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 			)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		} else {
-			r := xaAirLFoldBinopLoop("h.sub", alHead(vnames), alTail(vnames), st)
+			r := xaAirLFoldArith("h.sub", vnames, st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		}
 	} else if alEq(tag, alSym("prim-mul")) {
@@ -5377,7 +5408,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 			)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		} else {
-			r := xaAirLFoldBinopLoop("h.mul", alHead(vnames), alTail(vnames), st)
+			r := xaAirLFoldArith("h.mul", vnames, st)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(0, data), nth(1, data), kstk, alTail(r))
 		}
 	} else if alEq(tag, alSym("prim-div")) {
@@ -10002,7 +10033,8 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
 			bi := xaAirLRtBuiltin(bnm)
-			cap_2 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
+			cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
+			cap_2 := func() any { if (alEqual(cap0, "dyn") && alTruthy(xaAirLPureCloOkP(st))) { return nil }; return cap0 }()
 			attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
 			st0 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
@@ -19038,6 +19070,22 @@ func xaAirH2lGenArithInfo(op any) any {
 	}
 }
 
+// Like xa-air-h2l-gen-arith-info, but a later step of a direct n-ary fold (`(attr vfold t)`) falls back to the
+// rt_*2_fold routine, which raises the f64-fold diagnostic when the accumulator is f64 and the operand is not.
+func xaAirH2lGenArithInfoAttrs(op any, attrs any) any {
+	if (!(alTruthy(xaAirVHasAttrP(attrs, "vfold")))) {
+		return xaAirH2lGenArithInfo(op)
+	} else if alEqual(op, "h.add") {
+		return []any{"l.add.ovf", "rt_add2_fold", nil}
+	} else if alEqual(op, "h.sub") {
+		return []any{"l.sub.ovf", "rt_sub2_fold", nil}
+	} else if alEqual(op, "h.mul") {
+		return []any{"l.mul.ovf", "rt_mul2_fold", true}
+	} else {
+		return nil
+	}
+}
+
 // Map generic numeric comparisons (`h.lt`/`le`/`gt`/`ge`/`h.num.eq`) to `(l-cmp-op runtime-fallback)` descriptors.
 func xaAirH2lGenCmpInfo(op any) any {
 	if alEqual(op, "h.lt") {
@@ -22961,7 +23009,7 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		}
 	} else {
 		rtn := xaAirH2lRtOpName(op, xaListLen(args))
-		gai := xaAirH2lGenArithInfo(op)
+		gai := xaAirH2lGenArithInfoAttrs(op, attrs)
 		gci := xaAirH2lGenCmpInfo(op)
 		if ((!(xaAirH2lFxBinLOp(op) == nil)) ||
 			(!(xaAirH2lFxCmpLOp(op) == nil)) ||

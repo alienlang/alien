@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 892 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3041,6 +3041,24 @@ pub fn xa_air_l_fold_binop_loop(op: Val, acc: Val, vnames: Val, st: Val) -> Val 
     }
 }
 
+/// Fold the third and later operands of a direct +, - or * call, tagging each step `(attr vfold t)` so its cold path
+/// (rt_add2_fold / rt_sub2_fold / rt_mul2_fold) raises alien-eval's f64-fold diagnostic for a non-f64 operand.
+pub fn xa_air_l_fold_arith_loop(op: Val, acc: Val, vnames: Val, st: Val) -> Val {
+    if vnames.is_none() {
+        cons(acc, st)
+    } else {
+        let r = xa_air_l_emit1_attrs("v", "val", op, vec![vec![sym("var"), acc], vec![sym("var"), head(vnames)]], vec![vec!["vfold", true]], st);
+        xa_air_l_fold_arith_loop(op, head(r), tail(vnames), tail(r))
+    }
+}
+
+/// Left-fold a direct 2+ operand +, - or *: the first binary step is a plain AIR-H op (so (+ 1.5 2) still raises
+/// "Expected integer") and every later step continues the fold through xa-air-l-fold-arith-loop.
+pub fn xa_air_l_fold_arith(op: Val, vnames: Val, st: Val) -> Val {
+    let r = xa_air_l_emit1("v", "val", op, vec![vec![sym("var"), head(vnames)], vec![sym("var"), head(tail(vnames))]], st);
+    xa_air_l_fold_arith_loop(op, head(r), tail(tail(vnames)), tail(r))
+}
+
 /// Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions.
 pub fn xa_air_l_build_list_loop(rev_vs: Val, tail_v: Val, st: Val) -> Val {
     if rev_vs.is_none() {
@@ -4446,7 +4464,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
             let r = xa_air_l_emit1("v", "val", "h.add", vec![vec![sym("var"), head(vnames)], vec![sym("var"), head(rz)]], tail(rz));
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         } else {
-            let r = xa_air_l_fold_binop_loop("h.add", head(vnames), tail(vnames), st);
+            let r = xa_air_l_fold_arith("h.add", vnames, st);
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         }
     } else if al_eq(tag, sym("prim-sub")) {
@@ -4455,7 +4473,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
             let r = xa_air_l_emit1("v", "val", "h.sub", vec![vec![sym("var"), head(rz)], vec![sym("var"), head(vnames)]], tail(rz));
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         } else {
-            let r = xa_air_l_fold_binop_loop("h.sub", head(vnames), tail(vnames), st);
+            let r = xa_air_l_fold_arith("h.sub", vnames, st);
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         }
     } else if al_eq(tag, sym("prim-mul")) {
@@ -4467,7 +4485,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
             let r = xa_air_l_emit1("v", "val", "h.mul", vec![vec![sym("var"), head(vnames)], vec![sym("var"), head(ro)]], tail(ro));
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         } else {
-            let r = xa_air_l_fold_binop_loop("h.mul", head(vnames), tail(vnames), st);
+            let r = xa_air_l_fold_arith("h.mul", vnames, st);
             xa_air_l_return(vec![sym("ok"), head(r)], nth(0, data), nth(1, data), kstk, tail(r))
         }
     } else if al_eq(tag, sym("prim-div")) {
@@ -7988,7 +8006,8 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else if al_truthy(xa_air_l_builtin_sym_p(bnm)) {
             let bi = xa_air_l_rt_builtin(bnm);
-            let cap = (if bi.is_none() { xa_op_required_cap(bnm) } else { nth(3, bi) });
+            let cap0 = (if bi.is_none() { xa_op_required_cap(bnm) } else { nth(3, bi) });
+            let cap = (if ((cap0 == "dyn") && al_truthy(xa_air_l_pure_clo_ok_p(st))) { None } else { cap0 });
             let attrs = (if cap.is_none() { None } else { vec![vec!["cap", cap]] });
             let st0 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
             let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);
@@ -15470,6 +15489,22 @@ pub fn xa_air_h2l_gen_arith_info(op: Val) -> Val {
     }
 }
 
+/// Like xa-air-h2l-gen-arith-info, but a later step of a direct n-ary fold (`(attr vfold t)`) falls back to the
+/// rt_*2_fold routine, which raises the f64-fold diagnostic when the accumulator is f64 and the operand is not.
+pub fn xa_air_h2l_gen_arith_info_attrs(op: Val, attrs: Val) -> Val {
+    if (!(al_truthy(xa_air_v_has_attr_p(attrs, "vfold")))) {
+        xa_air_h2l_gen_arith_info(op)
+    } else if (op == "h.add") {
+        vec!["l.add.ovf", "rt_add2_fold", None]
+    } else if (op == "h.sub") {
+        vec!["l.sub.ovf", "rt_sub2_fold", None]
+    } else if (op == "h.mul") {
+        vec!["l.mul.ovf", "rt_mul2_fold", true]
+    } else {
+        None
+    }
+}
+
 /// Map generic numeric comparisons (`h.lt`/`le`/`gt`/`ge`/`h.num.eq`) to `(l-cmp-op runtime-fallback)` descriptors.
 pub fn xa_air_h2l_gen_cmp_info(op: Val) -> Val {
     if (op == "h.lt") {
@@ -17951,7 +17986,7 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         }
     } else {
         let rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args));
-        let gai = xa_air_h2l_gen_arith_info(op);
+        let gai = xa_air_h2l_gen_arith_info_attrs(op, attrs);
         let gci = xa_air_h2l_gen_cmp_info(op);
         if ((!xa_air_h2l_fx_bin_l_op(op).is_none()) ||
             (!xa_air_h2l_fx_cmp_l_op(op).is_none()) ||

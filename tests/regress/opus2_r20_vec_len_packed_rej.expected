@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to vec-len expected vec, got i64-vec

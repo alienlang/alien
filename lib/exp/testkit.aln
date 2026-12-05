@@ -239,41 +239,57 @@
         (join-mk-continuations (cat base " " (car rest)) (cdr rest)))
       cur))
 
-  ;; Locate the COMPILER_MODULES assignment line in Makefile lines and return its RHS value or nil.
-  (def- find-compiler-modules-rhs ((lines StrList)) -> (? str)
+  ;; Locate the COMPILER_MODULES assignment line in Makefile lines, skipping continuation lines of earlier statements.
+  (def- find-compiler-modules-rhs-loop ((lines StrList) (in-cont bool)) -> (? str)
     (if (null lines)
       nil
-      (let* ((ln (car lines))
-             (n (len ln))
-             (st (skip-hws ln 0 n)))
-        (if (and (fx<= (fx+ st 16) n) (string-eq-at ln st "COMPILER_MODULES"))
-          (let ((after (skip-hws ln (fx+ st 16) n)))
-            (cond
-              ((and (fx<= (fx+ after 2) n) (string-eq-at ln after ":="))
-               (trim-str (join-mk-continuations (sub ln (fx+ after 2) n) (cdr lines))))
-              ((and (fx< after n) (fx= (at ln after) 61))
-               (trim-str (join-mk-continuations (sub ln (fx+ after 1) n) (cdr lines))))
-              (t (find-compiler-modules-rhs (cdr lines)))))
-          (find-compiler-modules-rhs (cdr lines))))))
+      (let ((ln (car lines)))
+        (if in-cont
+          (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln))
+          (let* ((n (len ln))
+                 (st (skip-hws ln 0 n)))
+            (if (and (fx<= (fx+ st 16) n) (string-eq-at ln st "COMPILER_MODULES"))
+              (let ((after (skip-hws ln (fx+ st 16) n)))
+                (cond
+                  ((and (fx<= (fx+ after 2) n) (string-eq-at ln after ":="))
+                   (trim-str (join-mk-continuations (sub ln (fx+ after 2) n) (cdr lines))))
+                  ((and (fx< after n) (fx= (at ln after) 61))
+                   (trim-str (join-mk-continuations (sub ln (fx+ after 1) n) (cdr lines))))
+                  (t (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln)))))
+              (find-compiler-modules-rhs-loop (cdr lines) (ends-with-backslash-p ln))))))))
 
-  ;; Prepend prefix to every word in xs in original order.
-  (def- map-prefix-loop ((pfx str) (xs StrList) (acc StrList)) -> StrList
+  ;; Locate the COMPILER_MODULES assignment line in Makefile lines and return its RHS value or nil.
+  (def- find-compiler-modules-rhs ((lines StrList)) -> (? str)
+    (find-compiler-modules-rhs-loop lines nil))
+
+  ;; Prepend prefix to every word in xs, pushing onto reversed accumulator acc.
+  (def- push-prefixed-loop ((pfx str) (xs StrList) (acc StrList)) -> StrList
     (if (null xs)
-      (reverse acc)
-      (map-prefix-loop pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+      acc
+      (push-prefixed-loop pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
 
-  ;; Expand a COMPILER_MODULES RHS supporting both `$(addprefix pfx,words)` and plain whitespace lists.
+  ;; Parse a COMPILER_MODULES RHS mixing plain words and `$(addprefix pfx,words)` calls, failing closed on malformed calls.
+  (def- parse-compiler-modules-loop ((rhs str) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((st (skip-ws rhs i n)))
+      (cond
+        ((fx>= st n) (reverse acc))
+        ((and (fx<= (fx+ st 12) n) (string-eq-at rhs st "$(addprefix "))
+         (let* ((pfx-start (fx+ st 12))
+                (comma (bytes-find-byte rhs pfx-start 44))
+                (close (bytes-find-byte rhs pfx-start 41)))
+           (if (and (fx>= comma pfx-start) (fx> close comma))
+             (let* ((pfx (sub rhs pfx-start comma))
+                    (body (sub rhs (fx+ comma 1) close))
+                    (words (split-words-loop body 0 (len body) nil)))
+               (parse-compiler-modules-loop rhs (fx+ close 1) n (push-prefixed-loop pfx words acc)))
+             nil)))
+        (t
+         (let ((ed (scan-word-end rhs st n)))
+           (parse-compiler-modules-loop rhs ed n (cons (sub rhs st ed) acc)))))))
+
+  ;; Expand a COMPILER_MODULES RHS supporting one or more `$(addprefix pfx,words)` calls and plain whitespace lists.
   (def- parse-compiler-modules ((rhs str)) -> StrList
-    (if (and (fx>= (len rhs) 12) (string-eq-at rhs 0 "$(addprefix "))
-      (let ((comma (bytes-find-byte rhs 12 44))
-            (close (bytes-find-byte rhs 12 41)))
-        (if (and (fx>= comma 12) (fx> close comma))
-          (let* ((pfx (sub rhs 12 comma))
-                 (body (sub rhs (fx+ comma 1) close))
-                 (words (split-words-loop body 0 (len body) nil)))
-            (map-prefix-loop pfx words nil))
-          nil))
-      (split-words-loop rhs 0 (len rhs) nil)))
+    (parse-compiler-modules-loop rhs 0 (len rhs) nil))
 
   ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list,
   ;; returning `(nil . pieces)` or the first failure as `(err-msg . nil)`.

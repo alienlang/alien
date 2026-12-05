@@ -7041,7 +7041,156 @@ xa_air_rt_w2p_pool_routines() ->
         ],
         [
             routine,
+            "rt_w2p_run_fresh_arena",
+            [[th, val], [direct, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[d, i64, ['tc-load', 'arena-depth']]],
+                [
+                    'if',
+                    ['==', d, 0],
+                    [
+                        ret,
+                        [
+                            'if',
+                            ['!=', direct, 0],
+                            [call, "rt_w2p_call_clo_barrier", th, 0, 0],
+                            ['call-rt', "rt_b_xa_try", th]
+                        ]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [tc, i64, ['tc-load', base]],
+                        [cd, i64, ['if', ['u>', d, 64], 64, d]],
+                        [nb, i64, [shl, cd, 5]],
+                        [sbuf, i64, ['ptr->i64', [alloca, 2048]]],
+                        [abase, i64, ['tc-load', 'arena-base']],
+                        [ep0, i64, ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']]]
+                    ],
+                    [memcpy, ['i64->ptr', sbuf], ['i64->ptr', ['+', tc, 63424]], nb],
+                    ['tc-store', 'arena-depth', 0],
+                    ['tc-store', 'arena-base', 0],
+                    [
+                        'let',
+                        [
+                            [
+                                res,
+                                val,
+                                [
+                                    'if',
+                                    ['!=', direct, 0],
+                                    [call, "rt_w2p_call_clo_barrier", th, 0, 0],
+                                    ['call-rt', "rt_b_xa_try", th]
+                                ]
+                            ]
+                        ],
+                        [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', sbuf], nb],
+                        ['tc-store', 'arena-depth', cd],
+                        [
+                            'if',
+                            ['!=', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], ep0],
+                            [
+                                'let',
+                                [[ns, i64, ['tc-load', 'nursery-start']], [i, i64, 0]],
+                                [
+                                    while,
+                                    ['<', i, cd],
+                                    [store, i64, ['i64->ptr', ['+', ['+', tc, 63424], [shl, i, 5]]], 0, ns],
+                                    ['set!', i, ['+', i, 1]]
+                                ],
+                                ['tc-store', 'arena-base', ns]
+                            ],
+                            ['tc-store', 'arena-base', abase]
+                        ],
+                        [
+                            'let',
+                            [[top, i64, ['+', ['+', tc, 63424], [shl, ['-', cd, 1], 5]]]],
+                            [store, i64, ['i64->ptr', top], 16, ['or', [load, i64, ['i64->ptr', top], 16], 1]]
+                        ],
+                        [ret, res]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_try_fresh_arena",
+            [[th, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w2p_run_fresh_arena", th, 0]
+        ],
+        [
+            routine,
+            "rt_w2p_task_fresh_arena",
+            [[th, val]],
+            '->',
+            [val],
+            ['if', ['==', ['tc-load', sandbox], 0], [tailcall, "rt_w2p_run_fresh_arena", th, 1]],
+            [
+                'let*',
+                [
+                    [res, val, [call, "rt_w2p_run_fresh_arena", th, 0]],
+                    [rp, ptr, ['i64->ptr', ['-', ['val->i64', res], 5]]],
+                    [tag, val, [load, val, rp, 16]],
+                    [payload, val, [load, val, rp, 24]]
+                ],
+                ['if', ['!=', [call, "rt_w2p_is_ok_sym", tag], 0], [ret, payload]],
+                ['call-void', "rt_fatal_str", payload],
+                [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_task_vec_entry",
+            nil,
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [self, val, ['clo-self']],
+                    [sp, ptr, ['i64->ptr', ['-', ['val->i64', self], 4]]],
+                    [fn, val, [load, val, sp, 40]],
+                    [av, val, [load, val, sp, 48]]
+                ],
+                [ret, ['call-rt', "rt_call_clo_vec", fn, av]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_task_fresh_p",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', 'arena-depth'], 0], [ret, 0]],
+            [
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
+                [ret, ['if', ['or', ['==', sb, 0], ['==', sb, 3]], 1, 0]]
+            ]
+        ],
+        [
+            routine,
             "rt_call_clo_task",
+            [[clo, val], [argc, i64], [argv_i, i64]],
+            '->',
+            [val],
+            [
+                'if',
+                ['and', ['==', argc, 0], ['!=', [call, "rt_w2p_task_fresh_p"], 0]],
+                [tailcall, "rt_w2p_task_fresh_arena", clo]
+            ],
+            [tailcall, "rt_w2p_call_clo_barrier", clo, argc, argv_i]
+        ],
+        [
+            routine,
+            "rt_w2p_call_clo_barrier",
             [[clo, val], [argc, i64], [argv_i, i64]],
             '->',
             [val],
@@ -7082,6 +7231,17 @@ xa_air_rt_w2p_pool_routines() ->
             [[clo, val], [args_vec, val]],
             '->',
             [val],
+            [
+                'if',
+                ['!=', [call, "rt_w2p_task_fresh_p"], 0],
+                [
+                    'let',
+                    [[th, val, [call, "rt_alloc_clo", ['sym-addr', "rt_w2p_task_vec_entry"], 0, 2, [nil]]]],
+                    [store, val, ['i64->ptr', ['-', ['val->i64', th], 4]], 40, clo],
+                    [store, val, ['i64->ptr', ['-', ['val->i64', th], 4]], 48, args_vec],
+                    [tailcall, "rt_w2p_task_fresh_arena", th]
+                ]
+            ],
             [
                 'let',
                 [[saved_ct, i64, ['tc-load', 'catch-top']]],
@@ -8785,7 +8945,10 @@ xa_air_rt_w2p_pool_routines() ->
                 [store, val, ['i64->ptr', ['-', ['val->i64', wclo], 4]], 40, ['i64->val', blk]],
                 [
                     'let*',
-                    [[res, val, ['call-rt', "rt_b_xa_try", wclo]], [left, i64, [xchg, i64, ['i64->ptr', blk], 32, 0]]],
+                    [
+                        [res, val, [call, "rt_w2p_try_fresh_arena", wclo]],
+                        [left, i64, [xchg, i64, ['i64->ptr', blk], 32, 0]]
+                    ],
                     ['if', ['!=', left, 0], ['call-void', "rt_w2p_msg_free", left]],
                     [
                         'let*',

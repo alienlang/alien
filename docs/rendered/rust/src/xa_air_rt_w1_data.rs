@@ -837,6 +837,7 @@ pub fn xa_air_rt_w1d_data() -> Val {
         vec![sym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
         vec![sym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
         vec![sym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+        vec![sym("data"), "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
         vec![sym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"],
         vec![sym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"],
         vec![sym("data"), "rt_d_fmt_fut", "string", "#<future>"],
@@ -17280,6 +17281,52 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                 ],
                                 vec![sym("tailcall"), "rt_w1d_sort_keys", sym("raw_keys"), sym("cnt"), vec![None]]
                             ]
+                        ]
+                    ],
+                    vec![
+                        sym("routine"),
+                        "rt_b_map_new",
+                        vec![vec![sym("argc"), sym("i64")], vec![sym("argv"), sym("ptr")]],
+                        sym("->"),
+                        vec![sym("val")],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("argc"), 1], 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_msg_map_odd"]],
+                                vec![sym("ret"), vec![None]]
+                            ]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![sym("av"), sym("i64"), vec![sym("ptr->i64"), sym("argv")]],
+                                vec![sym("acc"), sym("val"), vec![sym("call"), "rt_b_make_map"]],
+                                vec![sym("i"), sym("i64"), 0]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), sym("argc")],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("k"),
+                                            sym("val"),
+                                            vec![sym("loadx"), sym("val"), vec![sym("i64->ptr"), sym("av")], sym("i"), 8, 0]
+                                        ],
+                                        vec![
+                                            sym("v"),
+                                            sym("val"),
+                                            vec![sym("loadx"), sym("val"), vec![sym("i64->ptr"), sym("av")], vec![sym("+"), sym("i"), 1], 8, 0]
+                                        ]
+                                    ],
+                                    vec![sym("set!"), sym("acc"), vec![sym("call"), "rt_fbip_map_put", sym("acc"), sym("k"), sym("v")]]
+                                ],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 2]]
+                            ],
+                            vec![sym("ret"), sym("acc")]
                         ]
                     ],
                     vec![
