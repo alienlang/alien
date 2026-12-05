@@ -233,10 +233,11 @@
     ((and (stringp (car roots)) (fx> (len (car roots)) 0) (fx> (len (and-ndk-bin-of (car roots))) 0)) (car roots))
     (t (and-ndk-first (cdr roots)))))
 
-;; Discover the NDK root: ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK, then the well-known directories.
+;; Discover the NDK root: ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK_LATEST_HOME, ANDROID_NDK, then well-known dirs.
 (def and-ndk-root () -> str (!fs-ro !exec)
   (and-ndk-first
-    (append (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT") (sh/getenv "ANDROID_NDK"))
+    (append (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT")
+                  (sh/getenv "ANDROID_NDK_LATEST_HOME") (sh/getenv "ANDROID_NDK"))
       (and-ndk-dirs))))
 
 ;; Last whitespace-separated token of each non-blank line of llvm-nm output (the symbol name, version suffix
@@ -696,13 +697,37 @@
   (let ((r (and-run (list "realpath" javac))))
     (if (fx= (nth 0 r) 0) (sh/dirname (sh/dirname (s-trim-nl (nth 1 r)))) "")))
 
-;; d8 command prefix: d8 on the tool path, else ALIEN_R8_JAR run by ALIEN_D8_JAVA (default java); nil when absent.
+;; First executable build-tools/<ver>/d8 among version directories ents, or "".
+(def and-sdk-d8-loop ((bt str) (ents (list str))) -> str !fs-ro
+  (if (null ents)
+    ""
+    (let* ((e (car ents))
+           (p (cat bt "/" e "/d8")))
+      (if (and (not (equal e ".")) (not (equal e "..")) (sh/exec-p p))
+        p
+        (and-sdk-d8-loop bt (cdr ents))))))
+
+;; First executable build-tools/<ver>/d8 across Android SDK roots (reverse lexicographical), or "".
+(def and-sdk-d8-first ((roots (list any))) -> str !fs-ro
+  (if (null roots)
+    ""
+    (let* ((r (car roots))
+           (bt (if (and (stringp r) (fx> (len r) 0)) (cat r "/build-tools") ""))
+           (ents (if (and (fx> (len bt) 0) (sh/dir-p bt)) (sys-readdir bt) nil))
+           (hit (if (null ents) "" (and-sdk-d8-loop bt (reverse (s/sort-strings ents))))))
+      (if (fx> (len hit) 0) hit (and-sdk-d8-first (cdr roots))))))
+
+;; d8 command prefix: d8 on the tool path, Android SDK build-tools/*/d8, else ALIEN_R8_JAR; nil when absent.
 (def and-d8-cmd () -> any (!fs-ro !exec)
   (let ((d8 (and-tool (list "d8")))
+        (sdk-d8 (and-sdk-d8-first
+                  (list (sh/getenv "ANDROID_HOME") (sh/getenv "ANDROID_SDK_ROOT")
+                        "/usr/local/lib/android/sdk" "/opt/android-sdk")))
         (jar (sh/getenv "ALIEN_R8_JAR"))
         (jv (sh/getenv "ALIEN_D8_JAVA")))
     (cond
       ((fx> (len d8) 0) (list d8))
+      ((fx> (len sdk-d8) 0) (list sdk-d8))
       ((and (stringp jar) (and-file-p jar)) (list (if (stringp jv) jv "java") "-cp" jar "com.android.tools.r8.D8"))
       (t nil))))
 
