@@ -3263,7 +3263,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
-    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && !(st->is_cuda && ntoks == 25)) {
+    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && ntoks == 25 && !st->is_cuda) {
+        int B = 0, T = 0, D = 0, out_F = 0, out_f_off = 0, mode_mean = 0, ht_cap = 0, max_active = 0;
+        float lr = 0.0f, eps = 0.0f;
+        if (!rt_parse_int(toks[15], &B) || !rt_parse_int(toks[16], &T) || !rt_parse_int(toks[17], &D) ||
+            !rt_parse_int(toks[18], &out_F) || !rt_parse_int(toks[19], &out_f_off) || !rt_parse_int(toks[20], &mode_mean) ||
+            !rt_parse_int(toks[21], &ht_cap) || !rt_parse_int(toks[22], &max_active) ||
+            !rt_ext_parse_f32(toks[23], &lr) || !rt_ext_parse_f32(toks[24], &eps)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD expects 22 args");
+            return true;
+        }
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "CUDA TBE_BWD_ADAGRAD requires CUDA backend");
+        return true;
+    }
+    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && ntoks != 25) {
         if (ntoks != 18) {
             send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD expects 15 args");
             return true;
@@ -3340,6 +3353,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_QUANT_PACK handle");
             return true;
         }
+        if (bits != 4 && bits != 8) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "TBE_QUANT_PACK bits must be 4 or 8");
+            return true;
+        }
         uint64_t out_q_h = 0, out_p_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!rt_op_tbe_quant_pack(st, sw, rows, D, (int)bits, &out_q_h, &out_p_h,
@@ -3352,7 +3369,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
-    if (is_compute_verb(verb) && !(st->is_cuda && strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
+    if (strcmp(verb, "TBE_FWD") == 0 && ntoks == 14 && !st->is_cuda) {
+        int B = 0, T = 0, D = 0, out_F = 0, out_f_off = 0, mode_mean = 0;
+        if (!rt_parse_int(toks[8], &B) || !rt_parse_int(toks[9], &T) || !rt_parse_int(toks[10], &D) ||
+            !rt_parse_int(toks[11], &out_F) || !rt_parse_int(toks[12], &out_f_off) || !rt_parse_int(toks[13], &mode_mean)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_FWD expects 11 args");
+            return true;
+        }
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "CUDA TBE_FWD requires CUDA backend");
+        return true;
+    }
+    if (is_compute_verb(verb) && !(strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {
