@@ -4135,6 +4135,7 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_type_map", "string", "map"],
         vec![sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         vec![sym("data"), "rt_d_type_slice", "string", "slice"],
+        vec![sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         vec![sym("data"), "rt_d_type_f64", "string", "f64"],
         vec![sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         vec![sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4691,6 +4692,11 @@ pub fn xa_air_rt_core_io_err_routines() -> Val {
                             sym("if"),
                             vec![sym("=="), sym("kind"), 200],
                             vec![sym("ret"), vec![sym("data"), "rt_d_type_slice"]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("kind"), 208],
+                            vec![sym("ret"), vec![sym("data"), "rt_d_type_strbuf"]]
                         ],
                         vec![
                             sym("if"),

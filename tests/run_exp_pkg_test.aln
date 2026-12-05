@@ -276,25 +276,91 @@
 ;; Check invalid capacity and invalid span on the same native binaries.
 (def run-strbuf-errors ((repo-dir str) (base str) argv tally) (!io !exec)
   (->> tally
-    (run-strbuf-error repo-dir (cat base " invalid capacity")
+    (run-strbuf-error repo-dir (cat base " negative capacity")
       (append argv (list "--call" "bad-cap" "--args" "(-1)")) "Index out of bounds")
-    (run-strbuf-error repo-dir (cat base " invalid slice")
-      (append argv (list "--call" "bad-slice" "--args" "(2 1)")) "Index out of bounds")))
+    (run-strbuf-error repo-dir (cat base " oversized capacity")
+      (append argv (list "--call" "bad-cap" "--args" "(268435457)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " reversed slice")
+      (append argv (list "--call" "bad-slice" "--args" "(2 1)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " oversized slice")
+      (append argv (list "--call" "bad-slice" "--args" "(0 4)")) "Index out of bounds")))
 
-;; Exercise a gradual parameter and result boundary, without a builtin operation checking the value first.
+;; Check that dynamic annotations and native builtin validation reject the same inputs in every execution mode.
+(def run-strbuf-guard-cases ((repo-dir str) (base str) argv (guard-error str) tally) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir (cat base " good parameter")
+      (append argv (list "--call" "good-param")) nil "42")
+    (run-marker-check repo-dir (cat base " first-class append")
+      (append argv (list "--call" "first-class")) nil "\"bc\"")
+    (run-marker-check repo-dir (cat base " caught error payloads")
+      (append argv (list "--call" "caught-errors")) nil "STRBUF_ERRORS_PASSED")
+    (run-strbuf-error repo-dir (cat base " bad return")
+      (append argv (list "--call" "bad-result")) guard-error)
+    (run-strbuf-error repo-dir (cat base " bad parameter")
+      (append argv (list "--call" "bad-param" "--args" "(\"wrong\")")) guard-error)
+    (run-strbuf-error repo-dir (cat base " BigInt byte")
+      (append argv (list "--call" "bad-byte" "--args" "(1152921504606846976)")) "Expected integer")
+    (run-strbuf-error repo-dir (cat base " non-string source")
+      (append argv (list "--call" "bad-source" "--args" "(42)")) "Expected string")
+    (run-strbuf-error repo-dir (cat base " BigInt slice index")
+      (append argv (list "--call" "bad-slice-index" "--args" "(1152921504606846976)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " i64 overflow")
+      (append argv (list "--call" "bad-i64" "--args" "(9223372036854775808)")) "Expected integer")
+    (run-strbuf-error repo-dir (cat base " i64 underflow")
+      (append argv (list "--call" "bad-i64" "--args" "(-9223372036854775809)")) "Expected integer")
+    (run-strbuf-error repo-dir (cat base " noninteger i64")
+      (append argv (list "--call" "bad-i64" "--args" "(1.5)")) "Expected integer")
+    (run-strbuf-error repo-dir (cat base " bad builder")
+      (append argv (list "--call" "bad-builder" "--args" "(\"wrong\")")) "strbuf: expected builder, got string")))
+
+;; Exercise gradual boundaries on the native backend, including the GC64K configuration.
 (def run-strbuf-guard ((repo-dir str) (alien str) (tmp-dir str) prefix target (opt str) tally) (!io !fs-ro !exec)
   (let* ((base (cat "strbuf guard " (cat (if (null target) "native" (car (cdr target))) opt)))
          (bin (sh/path-join tmp-dir base))
          (built (run-marker-check repo-dir (cat base " build")
-                  (append (list alien opt "--caps" "none" "--file" "tests/exp_strbuf_guard_test.aln" "--bin" bin) target)
+                  (append (list alien opt "--caps" "try" "--file" "tests/exp_strbuf_guard_test.aln" "--bin" bin) target)
                   nil nil tally))
          (argv (append prefix (list bin "--gc-size" "65536"))))
     (if (not (sh/file-p bin)) built
-      (->> built
-        (run-strbuf-error repo-dir (cat base " return")
-          (append argv (list "--call" "bad-result")) "type error")
-        (run-strbuf-error repo-dir (cat base " parameter")
-          (append argv (list "--call" "bad-param" "--args" "(\"wrong\")")) "type error")))))
+      (run-strbuf-guard-cases repo-dir base argv "type error" built))))
+
+;; Require the same builder values and failures from source evaluation and both AIR interpreter inputs.
+(def run-strbuf-interpreted ((repo-dir str) (base str) argv guard-argv (guard-error str) tally) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir (cat base " values") (append argv (list "--call" "main")) nil "ALL_TESTS_PASSED")
+    (run-strbuf-errors repo-dir base argv)
+    (run-strbuf-guard-cases repo-dir base guard-argv guard-error)))
+
+;; Compile each fixture to the requested AIR level before testing its values and traps.
+(def run-strbuf-air ((repo-dir str) (alien str) (eval-bin str) (tmp-dir str) (emit str) tally) (!io !fs-ro !exec)
+  (let* ((base (cat "strbuf " emit))
+         (prog (sh/path-join tmp-dir (cat emit ".air")))
+         (guard (sh/path-join tmp-dir (cat emit "-guard.air")))
+         (built (->> tally
+                  (run-marker-check repo-dir (cat base " build")
+                    (list alien emit "--file" "tests/exp_strbuf_test.aln" "--out" prog) nil nil)
+                  (run-marker-check repo-dir (cat base " guard build")
+                    (list alien emit "--file" "tests/exp_strbuf_guard_test.aln" "--out" guard) nil nil))))
+    (if (and (sh/file-p prog) (sh/file-p guard))
+      (run-strbuf-interpreted repo-dir base
+        (list eval-bin "--check-facts" "--file" prog)
+        (list eval-bin "--check-facts" "--file" guard) "trap type" built)
+      built)))
+
+;; Locate the built interpreters and run each parity check only when its tool is available.
+(def run-strbuf-parity ((repo-dir str) (alien str) (tmp-dir str) tally) (!io !fs-ro !exec)
+  (let* ((src-eval (sh/path-join repo-dir "build/alien-eval"))
+         (air-eval (sh/path-join repo-dir "build/alien-air-eval"))
+         (src (if (sh/exec-p src-eval)
+                (run-strbuf-interpreted repo-dir "strbuf alien-eval"
+                  (list src-eval "--eval-file" "tests/exp_strbuf_test.aln")
+                  (list src-eval "--eval-file" "tests/exp_strbuf_guard_test.aln") "Runtime type error" tally)
+                (progn (print "[SKIP] strbuf source parity: alien-eval not found") tally))))
+    (if (sh/exec-p air-eval)
+      (->> src
+        (run-strbuf-air repo-dir alien air-eval tmp-dir "--emit-air")
+        (run-strbuf-air repo-dir alien air-eval tmp-dir "--emit-air-l"))
+      (progn (print "[SKIP] strbuf AIR parity: alien-air-eval not found") src))))
 
 ;; Build and run each new primitive suite with optional AArch64 user-mode emulation.
 (def run-byte-a64 ((repo-dir str) (alien str) (tmp-dir str) (qemu str) (suite str) (opt str) tally) (!io !fs-ro !exec)
@@ -336,6 +402,7 @@
         (list "--caps" "none" "--strict-types") "ALL_TESTS_PASSED" (all-modes))
       (run-strbuf-guard repo-dir alien tmp-dir nil nil "-O1")
       (run-strbuf-guard repo-dir alien tmp-dir nil nil "-O2")
+      (run-strbuf-parity repo-dir alien tmp-dir)
       (run-bytes-a64 repo-dir alien tmp-dir)
       (build-fastpaths repo-dir alien "-O1" (list "-O1") b1)
       (run-atomic-long-basename repo-dir tmp-dir "-O1" b1 nil)
