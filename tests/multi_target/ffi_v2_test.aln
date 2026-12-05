@@ -391,7 +391,7 @@
         (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (equal (nth 1 r1) src) (equal (nth 1 r2) src))
         (cat "rc=" (str (nth 0 r1)) " out=" (nth 1 r1) (nth 2 r1))))))
 
-;; Return the Alien source of one live x86-64 FFI v2 case library (`export16`, `extern16`, `extern9`, or `callback`).
+;; Return the Alien source for a live SysV stack-argument or callback case.
 (def fv2-live-src (tag)
   (cond
     ((equal tag "export16")
@@ -406,6 +406,12 @@
      (cat "(extern-c c-mix9 \"c_mix9\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i32) (h bool) (i u32)) -> i64)\n"
           "(def f-run () -> i64 !ffi (c-mix9 1 2 3 4 5 6 -7 t 9))\n"
           "(export-c \"al_case\" f-run () -> i64)\n"))
+    ((equal tag "callback7")
+     (let ((ps "((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64))"))
+       (cat "(extern-c c-apply7 \"c_apply7\" ((fn (c-fn " ps " -> i64))) -> i64)\n"
+            "(def add7 (a b c d e f g) -> i64 (+ a (* 10 b) (* 100 c) (* 1000 d) (* 10000 e) (* 100000 f) (* 1000000 g)))\n"
+            "(def f-run () -> i64 !ffi (c-apply7 (ffi-callback add7 " ps " -> i64)))\n"
+            "(export-c \"al_case\" f-run () -> i64)\n")))
     (t
      (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n"
           "(def add2 ((a i64) (b i64)) -> i64 (+ a b))\n"
@@ -432,6 +438,11 @@
                "int64_t c_mix9(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int32_t g, bool h, uint32_t i) {\n"
                "  return a + b + c + d + e + f + 10 * g + (h ? 1000 : 0) + 100000 * (int64_t)i; }\n"
                "#define FV2_CALL printf(\"FV2=%lld\\n\", (long long)al_case())\n"))
+         ((equal tag "callback7")
+          (cat "int64_t al_case(void);\n"
+               "typedef int64_t (*cb7)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+               "int64_t c_apply7(cb7 fn) { return fn(1, 2, 3, 4, 5, 6, 7); }\n"
+               "#define FV2_CALL printf(\"FV2=%lld\\n\", (long long)al_case())\n"))
          (t
           (cat "int64_t al_case(void);\n"
                "int64_t c_apply(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y);\n"
@@ -441,18 +452,6 @@
        "  if (alien_lib_init() != 0) return 3;\n"
        "  FV2_CALL;\n"
        "  return 0; }\n"))
-
-;; Return true when a compile/link diagnostic shows the backend does not yet implement FFI v2 (stack args or callbacks).
-(def fv2-backend-unsupported-p (msg)
-  (or (fv2-has msg "register-only C-ABI")
-      (fv2-has msg "exceeds v1")
-      (fv2-has msg "undefined reference to `__alien_cb_")
-      (fv2-has msg "unsupported FFI")))
-
-;; Return the first line of a (possibly multi-line) diagnostic string.
-(def fv2-first-line (s)
-  (let ((i (string-find s "\n" 0)))
-    (if (or (null i) (fx< i 0)) s (sub s 0 i))))
 
 ;; Compile one live case with build/alien --lib --out-obj, link it with its C host, run it, and record the result.
 (def fv2-live-one (st tmp tag name want) (!io !fs !exec)
@@ -466,23 +465,19 @@
          (cmsg (cat (nth 1 rc) (nth 2 rc))))
     (cond
       ((not (fx= (nth 0 rc) 0))
-       (if (fv2-backend-unsupported-p cmsg)
-         (fv2-skip st name (cat "x86-64 backend lacks FFI v2 support (W4): " (fv2-first-line (nth 2 rc))))
-         (fv2-ok st name nil cmsg)))
+       (fv2-ok st name nil cmsg))
       (t
        (let* ((rl (sys-exec (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" cp op "-lm" "-pthread" "-o" ep) ""))
               (lmsg (cat (nth 1 rl) (nth 2 rl))))
          (cond
            ((not (fx= (nth 0 rl) 0))
-            (if (fv2-backend-unsupported-p lmsg)
-              (fv2-skip st name (cat "x86-64 backend does not emit callback trampolines yet (W4): " (fv2-first-line lmsg)))
-              (fv2-ok st name nil lmsg)))
+            (fv2-ok st name nil lmsg))
            (t
             (let ((r (sys-exec (list ep) "")))
-              (fv2-ok st name (and (fx= (nth 0 r) 0) (fv2-has (nth 1 r) (cat "FV2=" want)))
+              (fv2-ok st name (and (fx= (nth 0 r) 0) (equal (nth 1 r) (cat "FV2=" want "\n")))
                 (cat "rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)))))))))))
 
-;; Group 7: live x86-64 execution of 9/16-argument extern-c, 16-argument export-c and callbacks (backend dependent).
+;; Group 7: live SysV execution of 9/16-argument extern-c, 16-argument export-c and register/stack callbacks.
 (def fv2-test-live (st tmp) (!io !fs !exec)
   (cond
     ((null (fv2-exists "build/alien"))
@@ -492,8 +487,9 @@
     (t
      (let* ((s1 (fv2-live-one st tmp "export16" "live export-c with 16 mixed args (6 GPR + 8 FPR + 2 stack)" "959.8750"))
             (s2 (fv2-live-one s1 tmp "extern16" "live extern-c with 16 mixed args" "959.8750"))
-            (s3 (fv2-live-one s2 tmp "extern9" "live extern-c with 9 args (i32/bool/u32 on the stack)" "900951")))
-       (fv2-live-one s3 tmp "callback" "live ffi-callback through C (fn(30,12)*2)" "84")))))
+            (s3 (fv2-live-one s2 tmp "extern9" "live extern-c with 9 args (i32/bool/u32 on the stack)" "900951"))
+            (s4 (fv2-live-one s3 tmp "callback" "live two-parameter ffi-callback through C (fn(30,12)*2)" "84")))
+       (fv2-live-one s4 tmp "callback7" "live seven-parameter ffi-callback (seventh argument on stack)" "7654321")))))
 
 ;; Strip one trailing newline from command output `s`.
 (def fv2-chomp (s)
@@ -501,7 +497,7 @@
 
 ;; Entry point: run all FFI v2 groups, print the summary, and return 1 on any failure.
 (def fv2-main () (!io !fs !exec !try !dyn)
-  (let* ((tr (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/fv2_test.XXXXXX") ""))
+  (let* ((tr (sys-exec (list "/usr/bin/mktemp" "-d" "--tmpdir" "fv2_test.XXXXXX") ""))
          (tmp (fv2-chomp (nth 1 tr)))
          (_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
          (s1 (fv2-test-classify (fv2-st0)))
