@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -69,7 +70,7 @@ function xaMachoPlatformId(os) {
   } else if (al_equal(os, "ios-sim")) {
     return 7n;
   } else {
-    throw new Error(("xa-obj-macho-emit: unsupported Apple OS: " + String(os)));
+    throw new Error(("xa-obj-macho-emit: unsupported Apple OS: " + al_str(os)));
   }
 }
 
@@ -91,7 +92,7 @@ function xaMachoSecOrd(sec) {
   } else if (al_eq(sec, sym("bss"))) {
     return 3n;
   } else {
-    throw new Error(("xa-obj-macho-emit: invalid section: " + String(sec)));
+    throw new Error(("xa-obj-macho-emit: invalid section: " + al_str(sec)));
   }
 }
 
@@ -104,7 +105,7 @@ function xaMachoSecBase(ord, dataAddr, bssAddr) {
   } else if ((ord === 3n)) {
     return bssAddr;
   } else {
-    throw new Error(("xa-obj-macho-emit: invalid section ordinal: " + String(ord)));
+    throw new Error(("xa-obj-macho-emit: invalid section ordinal: " + al_str(ord)));
   }
 }
 
@@ -371,11 +372,11 @@ function xaMachoBuildLocals(locals, idx, dataAddr, bssAddr, secSzs, locMap, syms
     const ord = xaMachoSecOrd(sec);
     const secSz = xaMachoSecSize(ord, secSzs);
     const val = al_wrap((xaMachoSecBase(ord, dataAddr, bssAddr) + off));
-    const mname = ("l_xa_" + String(idx));
+    const mname = ("l_xa_" + al_str(idx));
     if (((off < 0n) || (off > secSz))) {
-      throw new Error(("xa-obj-macho-emit: local symbol offset out of bounds: " + String(nm)));
+      throw new Error(("xa-obj-macho-emit: local symbol offset out of bounds: " + al_str(nm)));
     } else if (locMap.has(nm)) {
-      throw new Error(("xa-obj-macho-emit: duplicate local symbol: " + String(nm)));
+      throw new Error(("xa-obj-macho-emit: duplicate local symbol: " + al_str(nm)));
     } else {
       return xaMachoBuildLocals(tail(locals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, mapPut(locMap, nm, [idx, ord, off]), cons([mname, 14n, ord, val], symsAcc));
     }
@@ -396,9 +397,9 @@ function xaMachoBuildGlobals(globals, idx, dataAddr, bssAddr, secSzs, globSeen, 
     const val = al_wrap((xaMachoSecBase(ord, dataAddr, bssAddr) + off));
     const mname = ("_" + nm);
     if (((off < 0n) || (off > secSz))) {
-      throw new Error(("xa-obj-macho-emit: global symbol offset out of bounds: " + String(nm)));
+      throw new Error(("xa-obj-macho-emit: global symbol offset out of bounds: " + al_str(nm)));
     } else if (globSeen.has(nm)) {
-      throw new Error(("xa-obj-macho-emit: duplicate global symbol: " + String(nm)));
+      throw new Error(("xa-obj-macho-emit: duplicate global symbol: " + al_str(nm)));
     } else {
       return xaMachoBuildGlobals(tail(globals), al_wrap((idx + 1n)), dataAddr, bssAddr, secSzs, mapPut(globSeen, nm, idx), cons([mname, 15n, ord, val], symsAcc));
     }
@@ -413,7 +414,7 @@ function xaMachoBuildExts(exts, idx, globSeen, extMap, symsAcc) {
     const nm = head(exts);
     const mname = ("_" + nm);
     if (globSeen.has(nm)) {
-      throw new Error(("xa-obj-macho-emit: external symbol collides with defined global: " + String(nm)));
+      throw new Error(("xa-obj-macho-emit: external symbol collides with defined global: " + al_str(nm)));
     } else {
       return xaMachoBuildExts(tail(exts), al_wrap((idx + 1n)), globSeen, mapPut(extMap, nm, idx), cons([mname, 1n, 0n, 0n], symsAcc));
     }
@@ -430,7 +431,7 @@ function xaMachoChkAddend24(addend, symName) {
   if (((addend >= -8388608n) && (addend <= 8388607n))) {
     return (addend & 16777215n);
   } else {
-    throw new Error(("xa-obj-macho-emit: ARM64_RELOC_ADDEND out of 24-bit signed range (" + String(addend) + ") for symbol " + String(symName)));
+    throw new Error(("xa-obj-macho-emit: ARM64_RELOC_ADDEND out of 24-bit signed range (" + al_str(addend) + ") for symbol " + al_str(symName)));
   }
 }
 
@@ -439,24 +440,24 @@ function xaMachoResolveTarget(skind, sname, locMap, extMap) {
   if (al_eq(skind, sym("ext"))) {
     const eidx = extMap.get(sname);
     if ((eidx === null)) {
-      throw new Error(("xa-obj-macho-emit: missing external symbol in ext-syms: " + String(sname)));
+      throw new Error(("xa-obj-macho-emit: missing external symbol in ext-syms: " + al_str(sname)));
     } else {
       return cons(eidx, 0n);
     }
   } else if ((al_eq(skind, sym("text")) || al_eq(skind, sym("data")) || al_eq(skind, sym("bss")))) {
     const linfo = locMap.get(sname);
     if ((linfo === null)) {
-      throw new Error(("xa-obj-macho-emit: internal reloc target missing from local-defs: " + String(sname)));
+      throw new Error(("xa-obj-macho-emit: internal reloc target missing from local-defs: " + al_str(sname)));
     } else {
       const wantOrd = xaMachoSecOrd(skind);
       if ((!(nth(1n, linfo) === wantOrd))) {
-        throw new Error(("xa-obj-macho-emit: local symbol section mismatch for " + String(sname)));
+        throw new Error(("xa-obj-macho-emit: local symbol section mismatch for " + al_str(sname)));
       } else {
         return cons(nth(0n, linfo), nth(2n, linfo));
       }
     }
   } else {
-    throw new Error(("xa-obj-macho-emit: invalid relocation sym-kind: " + String(skind)));
+    throw new Error(("xa-obj-macho-emit: invalid relocation sym-kind: " + al_str(skind)));
   }
 }
 
@@ -472,14 +473,14 @@ function xaMachoEncodeTrelocs(trelocs, textSz, locMap, extMap, acc) {
     const sname = xaObjTrSname(r);
     const addend = xaObjTrAddend(r);
     if (((off < 0n) || ((off + 4n) > textSz) || (!((off & 3n) === 0n)))) {
-      throw new Error(("xa-obj-macho-emit: invalid .text reloc offset " + String(off) + " for " + String(sname)));
+      throw new Error(("xa-obj-macho-emit: invalid .text reloc offset " + al_str(off) + " for " + al_str(sname)));
     } else {
       const tgt = xaMachoResolveTarget(skind, sname, locMap, extMap);
       const sidx = head(tgt);
       const baseOff = tail(tgt);
       if ((al_eq(kind, sym("a64-call26")) || al_eq(kind, sym("a64-jump26")))) {
         if ((!(addend === 0n))) {
-          throw new Error(("xa-obj-macho-emit: non-zero addend on branch26 for " + String(sname)));
+          throw new Error(("xa-obj-macho-emit: non-zero addend on branch26 for " + al_str(sname)));
         } else {
           const w1 = xaMachoRelocWord1(sidx, 1n, 2n, 1n, 2n);
           return xaMachoEncodeTrelocs(tail(trelocs), textSz, locMap, extMap, cons(cons(off, w1), acc));
@@ -504,15 +505,15 @@ function xaMachoEncodeTrelocs(trelocs, textSz, locMap, extMap, acc) {
         const _al = (al_eq(kind, sym("a64-ldst64-lo12")) ? (
           ((effOff & 7n) === 0n)
             ? true
-            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst64-lo12 for " + String(sname))); })()
+            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst64-lo12 for " + al_str(sname))); })()
         ) : (al_eq(kind, sym("a64-ldst32-lo12")) ? (
           ((effOff & 3n) === 0n)
             ? true
-            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst32-lo12 for " + String(sname))); })()
+            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst32-lo12 for " + al_str(sname))); })()
         ) : (al_eq(kind, sym("a64-ldst16-lo12")) ? (
           ((effOff & 1n) === 0n)
             ? true
-            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst16-lo12 for " + String(sname))); })()
+            : (() => { throw new Error(("xa-obj-macho-emit: unaligned ldst16-lo12 for " + al_str(sname))); })()
         ) : true)));
         const wLo = xaMachoRelocWord1(sidx, 0n, 2n, 1n, 4n);
         const acc1 = (
@@ -525,7 +526,7 @@ function xaMachoEncodeTrelocs(trelocs, textSz, locMap, extMap, acc) {
         );
         return xaMachoEncodeTrelocs(tail(trelocs), textSz, locMap, extMap, cons(cons(off, wLo), acc1));
       } else {
-        throw new Error(("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " + String(kind)));
+        throw new Error(("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " + al_str(kind)));
       }
     }
   }
@@ -542,7 +543,7 @@ function xaMachoEncodeDrelocs(drelocs, dataSz, locMap, extMap, pm, acc) {
     const sname = xaObjDrSname(r);
     const addend = xaObjDrAddend(r);
     if (((off < 0n) || ((off + 8n) > dataSz))) {
-      throw new Error(("xa-obj-macho-emit: invalid .data reloc offset " + String(off) + " for " + String(sname)));
+      throw new Error(("xa-obj-macho-emit: invalid .data reloc offset " + al_str(off) + " for " + al_str(sname)));
     } else {
       const tgt = xaMachoResolveTarget(skind, sname, locMap, extMap);
       const sidx = head(tgt);
@@ -622,7 +623,7 @@ function xaObjMachoEmit(bundle) {
   const _chkArch = (
     al_equal(arch, "aarch64")
       ? true
-      : (() => { throw new Error(("xa-obj-macho-emit: unsupported arch: " + String(arch))); })()
+      : (() => { throw new Error(("xa-obj-macho-emit: unsupported arch: " + al_str(arch))); })()
   );
   const plat = xaMachoPlatformId(os);
   const minos0 = xaObjBMinos(bundle);

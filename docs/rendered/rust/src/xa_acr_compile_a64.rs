@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -121,15 +121,72 @@ fn xa_acr_a64_scan_asm_lbls(insts: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
-/// Build the combined AArch64 ACR runtime + dirty-I/O + epoll reactor handwritten ASM IR.
+/// Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc).
 // local
-fn xa_acr_a64_full_asm_ir() -> Val {
-    xa_append_fast(xa_acr_a64_switch_runtime_ir(), xa_acr_reactor_a64_asm_ir())
+fn xa_acr_a64_strip_svc_apple(ir: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else if (head(ir) == vec![sym("lbl"), "rt_acr_sys_epoll_wait"]) {
+        xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), acc)
+    } else if (head(ir) == vec![sym("lbl"), "rt_acr_madvise"]) {
+        xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), xa_rev_prepend(
+            vec![
+                vec![sym("lbl"), "rt_acr_madvise"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 2, 5, 0],
+                vec![sym("bl"), "madvise"],
+                vec![sym("sbfm"), 0, 0, 0, 31],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ],
+            acc
+        ))
+    } else if (head(ir) == vec![sym("lbl"), "rt_acr_sys_mremap"]) {
+        xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), cons(
+            vec![sym("ret")],
+            cons(vec![sym("movn"), 0, 21, 0], cons(vec![sym("lbl"), "rt_acr_sys_mremap"], acc))
+        ))
+    } else if ((head(ir) == vec![sym("movz"), 8, 94, 0]) &&
+        pairp(tail(ir)) &&
+        (head(tail(ir)) == vec![sym("svc"), 0])) {
+        xa_acr_a64_strip_svc_apple(tail(tail(ir)), cons(vec![sym("bl"), "_exit"], acc))
+    } else {
+        xa_acr_a64_strip_svc_apple(tail(ir), cons(head(ir), acc))
+    }
 }
 
-/// Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record using label
-/// placeholders derived directly from the real AArch64 handwritten ASM IR.
-pub fn xa_acr_a64_manifest(a64_asm_ir: Val) -> Val {
+/// Skip instructions up to and including the next (ret) instruction.
+// local
+fn xa_acr_a64_skip_to_ret(ir: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if (head(ir) == vec![sym("ret")]) {
+        tail(ir)
+    } else {
+        xa_acr_a64_skip_to_ret(tail(ir))
+    }
+}
+
+/// Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
+/// Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+// local
+fn xa_acr_a64_full_asm_ir_for(td: Val) -> Val {
+    if (td.is_none() || al_truthy(xa_tgt_linux_kernel_p(td))) {
+        xa_append_fast(xa_acr_a64_switch_runtime_ir(), xa_acr_reactor_a64_asm_ir())
+    } else {
+        xa_acr_a64_strip_svc_apple(xa_acr_a64_switch_runtime_ir(), None)
+    }
+}
+
+/// Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
+// local
+fn xa_acr_a64_full_asm_ir() -> Val {
+    xa_acr_a64_full_asm_ir_for(None)
+}
+
+/// Build the validated AArch64 ACR runtime + dirty-I/O + reactor manifest for target descriptor td (nil = Linux).
+pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
     let chk = xa_be_a64_check_ir_opts(a64_asm_ir, None, 0, true);
     if head(chk).is_none() {
         panic!("{}", concat("acr-compile-a64: AArch64 ASM IR check failed: ", xa_be_a64_join_errs(tail(chk))));
@@ -138,27 +195,45 @@ pub fn xa_acr_a64_manifest(a64_asm_ir: Val) -> Val {
         if (!al_truthy(xa_acr_ok_p(lsr))) {
             panic!("{}", tail(lsr));
         } else {
+            let linux_k = (if td.is_none() { true } else { xa_tgt_linux_kernel_p(td) });
             let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
             let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
-            xa_acr_mk_manifest(
-                "xa_acr_runtime_dio_reactor_par_a64",
-                xa_append_fast(
-                    xa_acr_rt_forms(),
-                    xa_append_fast(dio_forms, xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
-                ),
-                xa_append_fast(
-                    xa_acr_rt_expected_sigs(),
-                    xa_append_fast(dio_sigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
-                ),
-                None,
-                tail(lsr),
+            let asm_roots = if al_truthy(linux_k) {
                 xa_append_fast(
                     xa_acr_rt_asm_roots(),
                     xa_append_fast(
                         xa_acr_reactor_asm_roots(),
                         vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
                     )
+                )
+            } else {
+                xa_acr_rt_asm_roots()
+            };
+            xa_acr_mk_manifest(
+                "xa_acr_runtime_dio_reactor_par_a64",
+                xa_append_fast(
+                    xa_acr_rt_forms(),
+                    xa_append_fast(
+                        dio_forms,
+                        xa_append_fast(
+                            xa_acr_reactor_forms(),
+                            xa_append_fast(xa_acr_reactor_apple_forms_for(td), xa_acr_par_forms())
+                        )
+                    )
                 ),
+                xa_append_fast(
+                    xa_acr_rt_expected_sigs(),
+                    xa_append_fast(
+                        dio_sigs,
+                        xa_append_fast(
+                            xa_acr_reactor_expected_sigs(),
+                            xa_append_fast(xa_acr_reactor_apple_sigs_for(td), xa_acr_par_expected_sigs())
+                        )
+                    )
+                ),
+                None,
+                tail(lsr),
+                asm_roots,
                 xa_append_fast(
                     xa_acr_rt_data_ir(),
                     xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
@@ -180,6 +255,11 @@ pub fn xa_acr_a64_manifest(a64_asm_ir: Val) -> Val {
             )
         }
     }
+}
+
+/// Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record for Linux AArch64.
+pub fn xa_acr_a64_manifest(a64_asm_ir: Val) -> Val {
+    xa_acr_a64_manifest_for(a64_asm_ir, None)
 }
 
 /// Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit.
@@ -959,10 +1039,319 @@ fn xa_acr_a64_st_expect_cfg_err(label: Val, fn_name: Val, ir: Val) -> Val {
     }
 }
 
-/// Verify AArch64 ACR manifest, ASM IR legality, "aarch64" Alien-S live-lowering + AIR verification,
+/// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+// local
+fn xa_acr_a64_lower_and_verify_opt(man: Val, opt_data: Val, opt_rforms: Val, merged_sigs: Val, td: Val) -> Val {
+    let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, td, merged_sigs);
+    let pal_fns = if al_truthy(xa_air_rt_target_pal_sys_p(td)) {
+        xa_air_rt_lower_routines(xa_air_rt_pal_routines(), td, merged_sigs)
+    } else {
+        None
+    };
+    let all_fns = xa_air_l_fix_effects_opts(xa_append_fast(opt_fns0, pal_fns), true);
+    let opt_fns = xa_acr_a64_take_n(all_fns, xa_list_len(opt_fns0), None);
+    let _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
+    let vdata = if al_truthy(xa_air_rt_target_pal_sys_p(td)) {
+        xa_append_fast(
+            opt_data,
+            head(xa_air_rt_split_mod_items(xa_append_fast(xa_air_rt_pal_data(), xa_air_rt_w1s_data()), None, None))
+        )
+    } else {
+        opt_data
+    };
+    let vmod = xa_air_mk_mod(xa_acr_man_name(man), vdata, all_fns, vec!["privileged"]);
+    let ver = xa_air_verify_mod_opts(vmod, true);
+    if (nth(0, ver)).is_none() {
+        panic!("{}", concat("acr-compile-a64: optional AIR verification failed: ", xa_be_a64_join_errs(nth(1, ver))));
+    } else {
+        cons(opt_fns, xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]))
+    }
+}
+
+/// Return the first n elements of xs tail-recursively.
+// local
+fn xa_acr_a64_take_n(xs: Val, n: Val, acc: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        reverse(acc)
+    } else {
+        xa_acr_a64_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Compile user AIR-L functions to AArch64 IR lists for an ACR object, verifying the post-RA preemption CFG
+/// when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+// local
+fn xa_acr_a64_obj_compile_user(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, ra_tgt: Val, sv_m: Val, irs: Val, mf: Val) -> Val {
+    if funcs.is_none() {
+        vec![cmod, irs, mf]
+    } else {
+        let afn = head(funcs);
+        let fname = xa_air_fn_name(afn);
+        let old_data = xa_cmod_xcmdata(cmod);
+        let res = xa_be_a64_compile_fn_with_tgt_sv(afn, fn_lbl_map, data_map, cmod, None, None, ra_tgt, sv_m);
+        if al_truthy(xa_air_err_p(res)) {
+            panic!("{}", tail(res));
+        } else {
+            let payload = tail(res);
+            let ir_list = nth(0, payload);
+            let new_cmod = nth(1, payload);
+            let jtbl_map = if al_truthy(preempt_p) {
+                xa_acr_a64_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
+            } else {
+                None
+            };
+            xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p);
+            xa_acr_a64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, ra_tgt, sv_m, cons(ir_list, irs), xa_acr_a64_max_frame(mf, ir_list))
+        }
+    }
+}
+
+/// Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
+/// reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+/// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+// !caps: (!jit !io !try)
+pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val) -> Val {
+    let td1 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
+    let _tchk = if td1.is_none() {
+        panic!("{}", concat("acr-compile-a64-obj: unknown target: ", td.to_string()))
+    } else {
+        true
+    };
+    let _achk = if (xa_tgt_isa(td1) == "aarch64") {
+        true
+    } else {
+        panic!("{}", concat("acr-compile-a64-obj: not an AArch64 target: ", td.to_string()))
+    };
+    let apple_p = xa_tgt_apple_p(td1);
+    let lib_p1 = (if al_truthy(lib_p) { lib_p } else { xa_tgt_ios_p(td1) });
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
+    let s1 = xa_air_m4b_stage1_user_mt(
+        forms,
+        "all",
+        true,
+        true,
+        o2_p,
+        xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None)
+    );
+    let top_fn = nth(0, s1);
+    let fn_lbl_map0 = nth(1, s1);
+    let cmod0b = nth(2, s1);
+    let data_map = nth(3, s1);
+    let lmod0 = nth(4, s1);
+    let uses_jit_p = nth(5, s1);
+    let bclo_refs0 = nth(6, s1);
+    if al_truthy(uses_jit_p) {
+        panic!("{}", "acr-compile-a64-obj: JIT-host compilation is not supported by the ACR runtime");
+    } else {
+        let pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p);
+        let lmod1 = nth(0, pass_res);
+        let bclo_refs1 = nth(1, pass_res);
+        let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
+        let a64_asm_ir = xa_acr_a64_full_asm_ir_for(td1);
+        let man = xa_acr_a64_manifest_for(a64_asm_ir, td1);
+        let manifest = xa_acr_prepare_manifest(man);
+        let stock_raw = tail(manifest);
+        let vr = head(manifest);
+        if (!al_truthy(xa_acr_ok_p(vr))) {
+            panic!("{}", tail(vr));
+        } else if (!xa_acr_man_bridge_map(man).is_none()) {
+            panic!("{}", "acr-compile-a64-obj: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
+        } else {
+            let vv = tail(vr);
+            let opt_data = nth(0, vv);
+            let opt_rforms0 = nth(1, vv);
+            let opt_sigs = nth(2, vv);
+            let opt_lbls = nth(3, vv);
+            let data_norm0 = nth(5, vv);
+            let user_lfuncs = xa_air_mod_funcs(lmod1);
+            let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
+            let opt_user_refs = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+            let asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None);
+            let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1);
+            let opt_rforms = nth(0, shaken);
+            let data_norm = nth(1, shaken);
+            let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+            let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
+            let lv_pr = xa_acr_a64_lower_and_verify_opt(man, opt_data, opt_rforms, merged_sigs, td1);
+            let opt_fns = head(lv_pr);
+            let opt_lmod = tail(lv_pr);
+            let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b);
+            let ra_tgt = xa_air_ra_target_a64();
+            let sv_m = xa_be_a64_compute_sv_lbls(user_lfuncs, fn_lbl_map);
+            let ur = xa_acr_a64_obj_compile_user(user_lfuncs, fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, sv_m, None, 0);
+            let cmod0c = nth(0, ur);
+            let u_irs = reverse(nth(1, ur));
+            let mf = nth(2, ur);
+            let bclo_tbl = xa_air_rt_bclo_table();
+            let bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
+            let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None);
+            let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+            let asm_refs = xa_acr_rt_stock_asm_refs();
+            let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
+            let ffi = xa_cmod_ffi(cmod0b);
+            let exts = (if pairp(ffi) { head(ffi) } else { None });
+            let exps = (if pairp(ffi) { tail(ffi) } else { None });
+            let cbs = xa_ffi_collect_callbacks(cmod0b);
+            let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
+            let extra_roots = xa_obj_a64_darwin_main_roots(
+                apple_p,
+                lib_p1,
+                xa_append_fast(u_refs, xa_obj_rt_extra_roots(lib_p1, has_ffi, bclo_flbls))
+            );
+            let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
+            let rt_mod = head(rt_pr);
+            let rt_fn_lbl_map = tail(rt_pr);
+            let bclo_refs3 = xa_be_a64_merge_bclos(bclo_refs2, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c));
+            let rt_mod_data = xa_air_mod_data(rt_mod);
+            let rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, HashMap::new());
+            let cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
+            let rt_fns = if al_truthy(apple_p) {
+                xa_air_rt_pal_drop_fallback_tramp(xa_air_mod_funcs(rt_mod), None)
+            } else {
+                xa_air_mod_funcs(rt_mod)
+            };
+            let rr = xa_obj_a64_compile_fns(rt_fns, rt_fn_lbl_map, rt_dm, cmod0r, ra_tgt, None);
+            let cmod1 = head(rr);
+            let rt_irs = tail(rr);
+            let opt_dm = xa_be_a64_build_data_map_loop(opt_data, HashMap::new());
+            let cmod1p = xa_air_preintern_data_loop(opt_data, cmod1);
+            let or1 = xa_obj_a64_compile_fns(opt_fns, merged_lbls, opt_dm, cmod1p, ra_tgt, None);
+            let cmod2 = head(or1);
+            let opt_irs = tail(or1);
+            let ipr = xa_be_a64_init_program_ir(cmod2, top_fn, fn_lbl_map);
+            let modf = head(ipr);
+            let init_ir = tail(ipr);
+            let bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf));
+            let tramp_ir = if al_truthy(apple_p) {
+                xa_append_fast(
+                    xa_obj_a64_rt_tramps(true, (if al_truthy(lib_p1) { lib_p1 } else { has_ffi })),
+                    xa_air_rt_pal_a64_pthread_tramp_ir()
+                )
+            } else {
+                xa_obj_a64_rt_tramps(None, (if al_truthy(lib_p1) { lib_p1 } else { has_ffi }))
+            };
+            let exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None);
+            let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map);
+            let sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs);
+            let main_ir0 = (if al_truthy(lib_p1) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), td1) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), 4194304) }) });
+            let entry_ir = (if al_truthy(lib_p1) { xa_be_a64_emit_lib_lifecycle_wrappers(pfx) } else { (if al_truthy(sa_p) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+            let code_all = xa_obj_flatten_irs_rev(
+                vec![
+                    entry_ir,
+                    exp_ir,
+                    cb_ir,
+                    tramp_ir,
+                    (if al_truthy(apple_p) { None } else { xa_be_a64_emit_pthread_start_tramp() }),
+                    a64_asm_ir,
+                    xa_obj_flatten_irs_rev(rt_irs, None),
+                    xa_obj_flatten_irs_rev(opt_irs, None),
+                    xa_obj_flatten_irs_rev(u_irs, None),
+                    init_ir
+                ],
+                None
+            );
+            let rt_split = xa_rt_bss_split(
+                xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, None), xa_be_a64_rt_data_pal(apple_p)),
+                sym("lbl"),
+                sym("zeros")
+            );
+            let acr_data = cons(
+                vec![sym("align8")],
+                xa_be_a64_x86data_to_a64_loop(
+                    xa_acr_a64_patch_max_frame(data_norm, (if (mf > 4096) { mf } else { 4096 }), None),
+                    None
+                )
+            );
+            let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+            let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
+            let data_all = xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata));
+            let exp_csyms = xa_obj_export_c_syms(exps, None);
+            let gdefs = if al_truthy(lib_p1) {
+                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+            } else {
+                cons("main", exp_csyms)
+            };
+            let opts = vec![
+                cons(sym("lib-p"), lib_p1),
+                cons(sym("lib-pfx"), pfx),
+                cons(sym("minos"), None),
+                cons(sym("sdk"), None),
+                cons(sym("bss-lbls"), tail(tail(rt_split)))
+            ];
+            let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, td1, opts);
+            if al_truthy(apple_p) {
+                xa_obj_macho_emit(bundle)
+            } else {
+                xa_obj_elf_emit(bundle)
+            }
+        }
+    }
+}
+
+/// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+// !caps: (!io !fs !try !jit)
+pub fn xa_acr_compile_a64_obj_cli() -> Val {
+    let av = xa_obj_cli_after_dd(sys_argv());
+    let defaults = map_put(map_put(HashMap::new(), "target", "aarch64-apple-darwin"), "lib-prefix", "");
+    let opts = xa_obj_cli_parse(av, defaults);
+    let tgt = opts.get("target");
+    let out_obj = opts.get("out-obj");
+    let file_path = opts.get("file");
+    let lib_p = (!opts.get("lib").is_none());
+    let lib_pfx = opts.get("lib-prefix");
+    let o2 = (!opts.get("o2").is_none());
+    let _chk1 = if (stringp(out_obj) && (out_obj.len() > 0)) {
+        true
+    } else {
+        panic!("{}", "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")
+    };
+    let _chk2 = if (stringp(file_path) && (file_path.len() > 0)) {
+        true
+    } else {
+        panic!("{}", "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
+    };
+    let forms = xa_obj_read_forms_loop(vec![file_path], None);
+    let bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx);
+    xa_obj_write_file(out_obj, bytes);
+    out_obj
+}
+
+/// Check that an AArch64 ASM IR list contains zero raw svc instructions.
+// local
+fn xa_acr_a64_ir_has_svc_p(ir: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if (pairp(head(ir)) && al_eq(head(head(ir)), sym("svc"))) {
+        true
+    } else {
+        xa_acr_a64_ir_has_svc_p(tail(ir))
+    }
+}
+
+/// Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
 /// and positive/negative post-RA AArch64 preemption CFG checks.
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_a64() -> Val {
+    let darwin_td = xa_tgt_lookup("aarch64-apple-darwin");
+    let darwin_asm_ir = xa_acr_a64_full_asm_ir_for(darwin_td);
+    let _no_svc = if al_truthy(xa_acr_a64_ir_has_svc_p(darwin_asm_ir)) {
+        panic!("{}", "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")
+    } else {
+        true
+    };
+    let darwin_man = xa_acr_a64_manifest_for(darwin_asm_ir, darwin_td);
+    let darwin_vr = xa_acr_validate_manifest(darwin_man);
+    let _d_ok = if (!al_truthy(xa_acr_ok_p(darwin_vr))) {
+        panic!("{}", concat("acr-a64-selftest: Darwin manifest failed: ", tail(darwin_vr)))
+    } else {
+        {
+            let dvv = tail(darwin_vr);
+            let stock_raw = xa_air_rt_full_raw_and_lbl_map();
+            let dsigs = xa_acr_merge_map(nth(2, dvv), nth(2, stock_raw));
+            let _dlv = xa_acr_a64_lower_and_verify_opt(darwin_man, nth(0, dvv), nth(1, dvv), dsigs, darwin_td);
+            true
+        }
+    };
     let a64_asm_ir = xa_acr_a64_full_asm_ir();
     let man = xa_acr_a64_manifest(a64_asm_ir);
     let vr = xa_acr_validate_manifest(man);

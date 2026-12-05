@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -517,7 +518,7 @@ function acr_reload__validateXao7Bytes(raw, actualSha, expectedArch) {
       } else if ((!(al_truthy(acr_reload__xao7TablesOk(raw, pos, [...[lTb, lGb, lMb, lCb]], isA64))))) {
         return res.err("xao7: malformed definition, relocation, symbol, export or table section");
       } else if (((!(expectedArch === null)) && (!(al_eq(arch, expectedArch))))) {
-        return res.err(("xao7: arch mismatch (got " + String(arch) + ", expected " + String(expectedArch) + ")"));
+        return res.err(("xao7: arch mismatch (got " + al_str(arch) + ", expected " + al_str(expectedArch) + ")"));
       } else {
         return res.ok(
           acr_reload__makeXaoinfo(
@@ -2530,7 +2531,7 @@ function acr_reload__srvRunTransition(st, target, extra, deadline, canaryMs, own
   } else {
     const ent = acr_reload__regGetBefore(reg, target, limit);
     if ((ent === null)) {
-      return cons(st, res.err(("reload: target version unavailable: " + String(target))));
+      return cons(st, res.err(("reload: target version unavailable: " + al_str(target))));
     } else {
       const __xar_m = acr_reload__srvWork(st, ent, ref, AcrReload__DoChange(oldVsn, app, extra), limit, "code-change", null);
       if (false) {
@@ -2858,7 +2859,7 @@ function acr_reload__srvLoop(st0, ref) {
 function acr_reload__reloadServerStart(reg, initVsn, app) {
   const ent = acr_reload__reloadGetVersion(reg, initVsn);
   if ((ent === null)) {
-    return res.err(("reload-server-start: unknown version " + String(initVsn)));
+    return res.err(("reload-server-start: unknown version " + al_str(initVsn)));
   } else {
     const qu = acr_reload__makeReloadqueue(null, null, 0n);
     const st = acr_reload__makeSrvstate(reg, ent, app, null, qu, null, 0n, 0n, 0n, "", 0n);
@@ -3479,7 +3480,7 @@ function acr_reload__reloadFleetUpgrade(reg, workers, target, extra, strategy, t
     if ((al_truthy(committed) && al_truthy(clean))) {
       otp.genCast(reg, AcrReload__RegForgetFleet(owner));
     }
-    acr_reload__regRecordAudit(reg, (al_truthy(committed) ? sym("fleet-upgrade") : sym("fleet-abort")), old, target, (al_truthy(committed) ? sym("ok") : sym("aborted")), (err + "; restored=" + String(back)));
+    acr_reload__regRecordAudit(reg, (al_truthy(committed) ? sym("fleet-upgrade") : sym("fleet-abort")), old, target, (al_truthy(committed) ? sym("ok") : sym("aborted")), (err + "; restored=" + al_str(back)));
     return res.ok(
       acr_reload__makeFleetupgradereport(
         strategy,

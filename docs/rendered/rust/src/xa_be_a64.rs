@@ -34150,8 +34150,9 @@ pub fn xa_be_a64_emit_darwin_main_sized(entry_fn_lbl: Val, tgt_desc: Val, nurser
         let __th_12 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11);
         let __th_13 = cons(vec![sym("str-x"), 31, 29, 0], __th_12);
         let __th_14 = cons(vec![sym("stur-x"), 31, 29, -8], __th_13);
-        let __th_15 = cons(vec![sym("bl"), "xa_init_program"], __th_14);
-        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_15)
+        let __th_15 = cons(vec![sym("bl"), "rt_sigaction_ign_pipe"], __th_14);
+        let __th_16 = cons(vec![sym("bl"), "xa_init_program"], __th_15);
+        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_16)
     };
     let a5b = if (stringp(entry_fn_lbl) && (entry_fn_lbl.len() > 0)) {
         cons(vec![sym("bl"), entry_fn_lbl], a5)

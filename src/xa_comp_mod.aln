@@ -8337,12 +8337,14 @@
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 ;; instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 (def xa-air-prep-cmod-tc (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p) (!jit !try)
-  (xa-air-prep-cmod-core forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p nil))
+  (xa-air-prep-cmod-core forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p nil nil))
 
 ;; AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
-;; (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
-(def xa-air-prep-cmod-core (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash) (!jit !try)
-  (let ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash)))
+;; (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
+;; `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
+(def xa-air-prep-cmod-core (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
+  (let ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash
+              mt-opts)))
     (xa-air-prep-cmod-canon-tail (at hd 0) (at hd 1) o2)))
 
 ;; Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
@@ -8353,8 +8355,10 @@
     (car (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null prety)) nil))))
 
 ;; Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
-;; the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
-(def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash) (!jit !try)
+;; the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
+;; the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
+;; `xa-air-prep-cmod-mt`.
+(def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (cflags0
@@ -8363,7 +8367,7 @@
              nil))
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
-         (cflags (xa-cflags-with-tc cflags0 no-tc strict-tc))
+         (cflags (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
          (uforms (if pre-p forms (xa-expand-user-macros-opts forms allow-stash)))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
@@ -8382,7 +8386,7 @@
          (mod1r (xa-scan-top-loop-pre pforms mod0))
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1s (xa-air-shake-mod mod1u shk std-roots has-user-std))
+         (mod1s (xa-air-shake-mod mod1u shk (xa-air-mt-std-roots mt-opts mod1 std-roots) has-user-std))
          (_dead (xa-air-check-dropped-user-fns mod1u mod1s))
          (mod1c (xa-check-caps-mod
                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
@@ -8390,6 +8394,18 @@
                     (xa-check-fn-caps-mod mod1s t))))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (vec mod1c mres0)))
+
+;; Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
+;; non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+(def xa-air-mt-std-roots (mt-opts mod std-roots)
+  (if (null mt-opts)
+    std-roots
+    (let* ((ffi (xa-cmod-ffi mod))
+           (exps (if (pairp ffi) (cdr ffi) nil))
+           (exp-roots (xa-obj-export-fn-names exps nil))
+           (cb-roots (xa-obj-cb-fn-names (xa-ffi-collect-callbacks mod) nil))
+           (ent-roots (if (null (nth 2 mt-opts)) (list "xa-cli-main" "main") nil)))
+      (xa-append-fast ent-roots (xa-append-fast cb-roots (xa-append-fast exp-roots std-roots))))))
 
 ;; Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
 ;; transforms, then the final type pass; returns `(module . deferred-check)`, where `defer-gtyp` hands back the
@@ -13156,7 +13172,13 @@
 
 ;; M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
 (def xa-air-m4b-stage1-user (forms caps-str shk pure o2) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t))
+  (xa-air-m4b-stage1-user-mt forms caps-str shk pure o2 nil))
+
+;; `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
+(def xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
+  (let* ((cmod0 (if (null mt-opts)
+                  (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t)
+                  (xa-air-prep-cmod-core forms caps-str shk nil pure o2 nil nil t (xa-air-cli-tc-mode) nil nil mt-opts)))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -13239,7 +13261,7 @@
 ;; It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 ;; pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil))
+  (let* ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil))
          (mod1c (at hd 0))
          (mres0 (at hd 1))
          (r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
@@ -13968,7 +13990,7 @@
 ;; (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
 (def xa-compile-air-m4b-elf-eval (forms) (!jit !io !try)
   (let ((tc-mode (cond ((xa-cli-no-typecheck-p) t) ((xa-cli-strict-types-p) 'strict) (t nil))))
-    (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t) nil)))
+    (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t nil) nil)))
 
 ;; Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
 (def xa-compile-air-m4b-elf (forms) (!jit !io !try)
@@ -14341,6 +14363,27 @@
 (def xa-obj-a64-emit-tramps (exps lib-pfx tgt-desc fn-lbl-map acc)
   (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map t acc))
 
+;; Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
+;; placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
+(def xa-obj-a64-has-fn-p (fns nm)
+  (cond
+    ((null fns) nil)
+    ((equal (xa-air-fn-name (car fns)) nm) t)
+    (t (xa-obj-a64-has-fn-p (cdr fns) nm))))
+
+;; Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
+;; (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
+;; never start a thread keep their runtime list and get no extra IR.
+(def xa-obj-a64-apple-pthread-swap (apple-p fns)
+  (if (and apple-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
+    (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-a64-pthread-tramp-ir))
+    (cons fns nil)))
+
+;; Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
+;; (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
+(def xa-obj-a64-darwin-main-roots (apple-p lib-p roots)
+  (if (and apple-p (not lib-p)) (cons "rt_sigaction_ign_pipe" roots) roots))
+
 ;; Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 (def xa-obj-a64-strip-clone-loop (ir acc)
   (cond
@@ -14349,10 +14392,11 @@
      (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
     (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
 
-;; Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
-;; try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
-(def xa-obj-a64-rt-tramps (apple-p ffi-p)
-  (let ((core (if apple-p
+;; Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
+;; a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
+;; c-str FFI buffers when a try catches a trap.
+(def xa-obj-a64-rt-tramps (strip-clone-p ffi-p)
+  (let ((core (if strip-clone-p
                 (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
                 (xa-be-a64-tramp-core-ir))))
     (xa-append-fast core
@@ -14517,7 +14561,7 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls)))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -14529,14 +14573,17 @@
          (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
-         (rr (xa-obj-a64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 ra-tgt nil))
+         (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+         (rr (xa-obj-a64-compile-fns (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt nil))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (ipr (xa-be-a64-init-program-ir cmod3 top-fn fn-lbl-map))
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
-         (tramp-ir (xa-obj-a64-rt-tramps apple-p (or lib-p has-ffi)))
+         ;; Apple and Android drop the raw clone trampoline (Android: its msr TPIDR_EL0 would clobber Bionic's TLS).
+         (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi))
+                     (cdr pswap)))
          (exp-ir (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map lib-p nil))
          (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))

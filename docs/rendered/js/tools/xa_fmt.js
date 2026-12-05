@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -2409,7 +2410,7 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
           return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
         } else {
           const eowner = al_at(ent, 2n);
-          const ckey = (String(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3n));
+          const ckey = (al_str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3n));
           if (seen.has(ckey)) {
             return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
           } else {
@@ -2448,7 +2449,7 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
               const ntmap = ((allTmaps === null) ? tmap : al_map_get_or(allTmaps, eowner, tmap));
               const argTop = (al_truthy(topP) ? xafTypeAliasArgTopP(ebody, etps, ntmap) : null);
               const rem1 = xafPushTypeItems(args, tmap, tps, argTop, rem);
-              const ckey = (String(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3n));
+              const ckey = (al_str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3n));
               if (seen.has(ckey)) {
                 return xafNodeHasBangTypeLoop(rem1, allTmaps, hasExtImp, evars, seen);
               } else {
@@ -8373,7 +8374,7 @@ function xafDiscAlphaParams(pitems, rmap, used, gcnt, acc) {
     const pn = xafItemNode(head(pitems));
     const nm = xafParamLhsSym(pn);
     if ((rmap.has(sym("scoped-binders")) && al_truthy(xafDiscFreshBinderP(pn, used)))) {
-      const gs = ("v" + String(gcnt) + "#");
+      const gs = ("v" + al_str(gcnt) + "#");
       return xafDiscAlphaParams(tail(pitems), mapPut(rmap, nm, gs), mapPut(used, nm, true), al_wrap((gcnt + 1n)), cons(xafMkSymItem(gs), acc));
     } else {
       return xafDiscAlphaParams(tail(pitems), xafDiscDelIfHas(rmap, nm), used, gcnt, cons(xafMkItem(null, xafDiscStripSpans(pn), ""), acc));
@@ -8436,7 +8437,7 @@ function xafDiscAlphaLetBnds(bitems, outerRmap, curRmap, usedOrig, gcnt, seqP, a
       const [rhs2, u1, g1] = xafDiscAlphaNode(rhs, evalRmap, usedOrig, gcnt);
       if (al_truthy(xafDiscFreshBinderP(lhs, u1))) {
         const sym_2 = al_at(lhs, 2n);
-        const gs = ("v" + String(g1) + "#");
+        const gs = ("v" + al_str(g1) + "#");
         const lhs2 = [sym("atom"), gs, gs, -1n, -1n, -1n, true];
         const nbnd = xafMkListNode([xafMkItem(null, lhs2, ""), xafMkItem(null, rhs2, "")], null);
         return xafDiscAlphaLetBnds(tail(bitems), outerRmap, mapPut(curRmap, sym_2, gs), mapPut(u1, sym_2, true), al_wrap((g1 + 1n)), seqP, cons(xafMkItem(null, nbnd, ""), acc));
@@ -9168,7 +9169,7 @@ function xafDiscSkelCoarse(nd) {
     return ("1:(if " + ts + " " + s1 + " " + s2 + ")");
   } else if ((n >= 2n)) {
     const a0 = xafDiscSkel(xafItemNode(head(tail(items))), 1n, null);
-    return ("1:(" + al_at(hd, 1n) + "/" + String(n) + " " + a0 + ")");
+    return ("1:(" + al_at(hd, 1n) + "/" + al_str(n) + " " + a0 + ")");
   } else {
     return null;
   }
@@ -9226,9 +9227,9 @@ function xafDiscRepClasses(args, seen, nextC, hasDup, acc) {
     const found = xafDiscFindEqArg(nd, seen, 0n);
     const sep = ((acc === null) ? "" : ",");
     if ((found >= 0n)) {
-      return xafDiscRepClasses(tail(args), seen, nextC, true, cons((sep + String(found)), acc));
+      return xafDiscRepClasses(tail(args), seen, nextC, true, cons((sep + al_str(found)), acc));
     } else {
-      return xafDiscRepClasses(tail(args), xafAppend(seen, [nd]), al_wrap((nextC + 1n)), hasDup, cons((sep + String(nextC)), acc));
+      return xafDiscRepClasses(tail(args), xafAppend(seen, [nd]), al_wrap((nextC + 1n)), hasDup, cons((sep + al_str(nextC)), acc));
     }
   }
 }
@@ -9242,7 +9243,7 @@ function xafDiscSkelRep(nd) {
     if ((cls === null)) {
       return null;
     } else {
-      return ("R:" + al_at(xafItemNode(head(items)), 1n) + "/" + String(n) + ":" + cls);
+      return ("R:" + al_at(xafItemNode(head(items)), 1n) + "/" + al_str(n) + ":" + cls);
     }
   } else {
     return null;
@@ -9264,7 +9265,7 @@ function xafDiscAddBucket(bmap, bkeys, key, inst) {
 function xafDiscHeadArityKey(nd) {
   const items = al_at(nd, 1n);
   const hn = xafSymLow(xafItemNode(head(items)));
-  return (hn + "#" + String(xafListLen(items)));
+  return (hn + "#" + al_str(xafListLen(items)));
 }
 
 /** Reverse each accumulated candidate-site list into source order and prepend its count for O(1) bucket pruning during discovery. */
@@ -9292,7 +9293,7 @@ function xafDiscSiteSubkey(hak, nd) {
     } else if ((al_eq(k, sym("list")) && pairp(al_at(c1, 1n)))) {
       const hd = xafItemNode(head(al_at(c1, 1n)));
       if (al_truthy(xafIsSymNode(hd))) {
-        return (hak + ":L:" + String(xafListLen(al_at(c1, 1n))) + ":" + al_at(hd, 2n));
+        return (hak + ":L:" + al_str(xafListLen(al_at(c1, 1n))) + ":" + al_at(hd, 2n));
       } else {
         return null;
       }
@@ -10080,7 +10081,7 @@ function xafDiscAssignParamsLoop(h, hcnt, pairs, hToP, pcnt, paramsRev) {
     } else if ((pcnt >= 6n)) {
       return [null, null, null];
     } else {
-      const pname = ("p" + String(pcnt));
+      const pname = ("p" + al_str(pcnt));
       return xafDiscAssignParamsLoop(al_wrap((h + 1n)), hcnt, pairs, mapPut(hToP, h, pname), al_wrap((pcnt + 1n)), cons(pname, paramsRev));
     }
   }
@@ -10094,7 +10095,7 @@ function xafDiscBinderParams(names, idx, lifted, params) {
   if ((names === null)) {
     return [lifted, params];
   } else {
-    const pname = ("b" + String(idx));
+    const pname = ("b" + al_str(idx));
     return xafDiscBinderParams(tail(names), al_wrap((idx + 1n)), mapPut(lifted, head(names), pname), cons(pname, params));
   }
 }
@@ -10143,7 +10144,7 @@ function xafDiscRenumLetBnds(bitems, outerRen, curRen, gcnt, seqP, acc) {
       const [rhs2, g1] = xafDiscRenumGs(rhs, evalRen, gcnt);
       if (al_truthy(xafIsGsNodeP(lhs))) {
         const old = al_at(lhs, 2n);
-        const ngs = ("v" + String(g1) + "#");
+        const ngs = ("v" + al_str(g1) + "#");
         const lhs2 = [sym("atom"), ngs, ngs, -1n, -1n, -1n, true];
         const nb = xafMkListNode([xafMkItem(null, lhs2, ""), xafMkItem(null, rhs2, "")], null);
         return xafDiscRenumLetBnds(tail(bitems), outerRen, mapPut(curRen, old, ngs), al_wrap((g1 + 1n)), seqP, cons(xafMkItem(null, nb, ""), acc));
@@ -10174,7 +10175,7 @@ function xafDiscRenumParams(items, ren, gcnt, acc) {
   } else {
     const param = xafItemNode(head(items));
     if (al_truthy(xafIsGsNodeP(param))) {
-      const gs = ("v" + String(gcnt) + "#");
+      const gs = ("v" + al_str(gcnt) + "#");
       return xafDiscRenumParams(tail(items), mapPut(ren, al_at(param, 2n), gs), al_wrap((gcnt + 1n)), cons(xafMkSymItem(gs), acc));
     } else {
       return xafDiscRenumParams(tail(items), ren, gcnt, cons(head(items), acc));
@@ -10466,7 +10467,7 @@ function xafDiscTmplSubkey(hak, f1) {
   } else if (al_eq(al_at(f1, 0n), sym("atom"))) {
     return (hak + ":A:" + al_at(f1, 1n));
   } else if (al_eq(al_at(f1, 0n), sym("list"))) {
-    return (hak + ":L:" + String(al_at(f1, 1n)) + ":" + al_at(f1, 2n));
+    return (hak + ":L:" + al_str(al_at(f1, 1n)) + ":" + al_at(f1, 2n));
   } else {
     return null;
   }
@@ -10708,7 +10709,7 @@ function xafDiscJoinParams(params, acc) {
 /** Allocate the next `<prefix><idx>` macro name unused anywhere in the input files. */
 /** @param {string} prefix @param {bigint} idx @param {XafStrSet} used */
 function xafDiscNextFreeName(prefix, idx, used) {
-  const cand = (prefix + String(idx));
+  const cand = (prefix + al_str(idx));
   const low = stringDowncase(cand);
   if (used.has(low)) {
     return xafDiscNextFreeName(prefix, al_wrap((idx + 1n)), used);
@@ -10733,7 +10734,7 @@ function xafDiscFormatCands(cands, prefix, rank, nameIdx, used, acc) {
     const pstr = xafDiscJoinParams(params, null);
     const qqNd = [sym("quote"), "`", xafMkItem(null, tmpl, ""), -1n, -1n, -1n];
     const bodyS = xafEmitNode("", qqNd, 2n);
-    const block = ("\n\n;; [" + String(rank) + "] gain=" + String(gain) + " matches=" + String(matches) + " arity=" + String(arity) + " tmpl_nodes=" + String(tmplSz) + "\n(defmacro " + mname + " (" + pstr + ")\n  " + bodyS + ")");
+    const block = ("\n\n;; [" + al_str(rank) + "] gain=" + al_str(gain) + " matches=" + al_str(matches) + " arity=" + al_str(arity) + " tmpl_nodes=" + al_str(tmplSz) + "\n(defmacro " + mname + " (" + pstr + ")\n  " + bodyS + ")");
     return xafDiscFormatCands(tail(cands), prefix, al_wrap((rank + 1n)), nextIdx, used2, cons(block, acc));
   }
 }
@@ -10757,7 +10758,7 @@ function xafDiscoverSources(srcPairs, dcfg) {
       const sorted = xafDiscSortCands(rawCands);
       const top = xafDiscTakeLoop(sorted, maxCnt, null);
       const mode = (al_truthy(scopedP) ? "--discover-higher-order" : "--discover-macros");
-      const hdr = (";; alien-fmt " + mode + ": " + String(xafListLen(top)) + " candidate(s) (files=" + String(xafListLen(srcPairs)) + " min_gain=" + String(minGain) + " max=" + String(maxCnt) + ")");
+      const hdr = (";; alien-fmt " + mode + ": " + al_str(xafListLen(top)) + " candidate(s) (files=" + al_str(xafListLen(srcPairs)) + " min_gain=" + al_str(minGain) + " max=" + al_str(maxCnt) + ")");
       const out = (hdr + xafDiscFormatCands(top, prefix, 1n, 1n, used, null));
       return [true, out, top];
     }
@@ -10937,13 +10938,13 @@ function xafStDiscRoundtrip(name, src, dcfg, expMatches, expArity, reqSubstr) {
         : [true, true, true, true, true, null]
     );
     if ((!(matches === expMatches))) {
-      print(("[FAIL] " + name + ": expected matches=" + String(expMatches) + " got " + String(matches) + "\n" + out));
+      print(("[FAIL] " + name + ": expected matches=" + al_str(expMatches) + " got " + al_str(matches) + "\n" + out));
       return null;
     } else if ((!(arity === expArity))) {
-      print(("[FAIL] " + name + ": expected arity=" + String(expArity) + " got " + String(arity) + "\n" + out));
+      print(("[FAIL] " + name + ": expected arity=" + al_str(expArity) + " got " + al_str(arity) + "\n" + out));
       return null;
     } else if ((gain <= 0n)) {
-      print(("[FAIL] " + name + ": expected gain>0 got " + String(gain)));
+      print(("[FAIL] " + name + ": expected gain>0 got " + al_str(gain)));
       return null;
     } else if (((al_len(reqSubstr) > 0n) && (stringFind(out, reqSubstr, 0n) < 0n))) {
       print(("[FAIL] " + name + ": missing '" + reqSubstr + "' in:\n" + out));
@@ -10954,7 +10955,7 @@ function xafStDiscRoundtrip(name, src, dcfg, expMatches, expArity, reqSubstr) {
         print(("[FAIL] " + name + ": fold-macros failed or made no change\n" + out));
         return null;
       } else if ((!(xafStCountSubstr(fout, mcall, 0n, 0n) === expMatches))) {
-        print(("[FAIL] " + name + ": expected " + String(expMatches) + " folded calls, got:\n" + fout));
+        print(("[FAIL] " + name + ": expected " + al_str(expMatches) + " folded calls, got:\n" + fout));
         return null;
       } else if ((!(al_truthy(xafCheckCommentsPreserved(combined, fout))))) {
         print(("[FAIL] " + name + ": comment drift during fold"));
@@ -11290,7 +11291,7 @@ function xafStShebangEofStdout() {
     print("  [PASS] cli-stdout-preserves-eof-only-shebang");
     return true;
   } else {
-    print(("[FAIL] cli-stdout-preserves-eof-only-shebang (pipe=" + formatSexp(nth(1n, rPipe)) + " file=" + formatSexp(fileBytes) + " cmp=" + formatSexp(cmpBytes) + " unlk=" + formatSexp(nth(1n, rUnlk)) + " u-ent=" + formatSexp(uEntries) + " sock-rc=" + String(nth(0n, rSock)) + " multi=" + formatSexp(nth(1n, rMulti)) + ")"));
+    print(("[FAIL] cli-stdout-preserves-eof-only-shebang (pipe=" + formatSexp(nth(1n, rPipe)) + " file=" + formatSexp(fileBytes) + " cmp=" + formatSexp(cmpBytes) + " unlk=" + formatSexp(nth(1n, rUnlk)) + " u-ent=" + formatSexp(uEntries) + " sock-rc=" + al_str(nth(0n, rSock)) + " multi=" + formatSexp(nth(1n, rMulti)) + ")"));
     return null;
   }
 }
@@ -11711,7 +11712,7 @@ function xafWriteAtomic(path, out) {
 function xafProcessFiles(files, inPlace, checkOnly, flags, changedCnt) {
   if ((files === null)) {
     if ((al_truthy(checkOnly) && (changedCnt > 0n))) {
-      throw new Error(("alien-fmt --check: " + String(changedCnt) + " file(s) need formatting"));
+      throw new Error(("alien-fmt --check: " + al_str(changedCnt) + " file(s) need formatting"));
     } else {
       return 0n;
     }
@@ -11736,7 +11737,7 @@ function xafProcessFiles(files, inPlace, checkOnly, flags, changedCnt) {
       } else if (al_truthy(inPlace)) {
         if (al_truthy(chg)) {
           xafWriteAtomic(path, out);
-          print(("[FMT] " + path + " (" + String(al_len(src)) + " -> " + String(al_len(out)) + " B)"));
+          print(("[FMT] " + path + " (" + al_str(al_len(src)) + " -> " + al_str(al_len(out)) + " B)"));
           return xafProcessFiles(tail(files), inPlace, checkOnly, flags, al_wrap((changedCnt + 1n)));
         } else {
           return xafProcessFiles(tail(files), inPlace, checkOnly, flags, changedCnt);
