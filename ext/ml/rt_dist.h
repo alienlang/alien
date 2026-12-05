@@ -1349,7 +1349,10 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
     return true;
 }
 
-static bool rt_dist_destroy(int pg_id, char *errcode, char *errbuf, size_t errsz) {
+/* Tears down process group pg_id. Refused during a CUDA Graph capture like every dist op: the
+ * caller drains the comm stream first, and ncclCommDestroy waits for device work. */
+static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
+    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
