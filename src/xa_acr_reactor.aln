@@ -8,6 +8,8 @@
 ;;;   - Raw ASM syscall stubs:
 ;;;       rt_acr_sys_epoll_create1, rt_acr_sys_epoll_ctl, rt_acr_sys_epoll_pwait,
 ;;;       rt_acr_sys_eventfd2, rt_acr_sys_getsockname
+;;;   - Apple targets replace those stubs with libSystem kqueue shims of the same names
+;;;     (xa-acr-reactor-apple-routines: one kqueue + EVFILT_USER wake per shard, zero svc)
 ;;;   - Dedicated epoll + eventfd2 reactor OS threads (one per shard):
 ;;;       rt_acr_reactor_ensure, rt_acr_reactor_entry, rt_acr_reactor_wait_fd,
 ;;;       rt_acr_epoll_wait_fd
@@ -605,45 +607,69 @@
               (let ((si i64 0)
                     (ev_i i64 (ptr->i64 (alloca 16))))
                 (while (< si nshards)
-                  (let* ((sb i64 (+ shards (* si 64)))
-                         (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
-                    (if (< epfd 0)
-                      (progn (call-void "rt_spin_unlock" lk)
-                             (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                    (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336)))
-                      (if (< evfd 0)
-                        (progn (sys-void close epfd) (call-void "rt_spin_unlock" lk)
-                               (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                      (call-void "rt_acr_reactor_pack_ev" ev_i 1 0)
-                      (if (< (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i) 0)
-                        (progn (sys-void close evfd) (sys-void close epfd)
-                               (call-void "rt_spin_unlock" lk)
-                               (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                      ;; Fill shard struct: +0 lock, +8 epfd, +16 evfd, +24 waiters, +32 next_wake_ns.
-                      (store i64 (i64->ptr sb) 0 0)
-                      (store i64 (i64->ptr sb) 8 epfd)
-                      (store i64 (i64->ptr sb) 16 evfd)
-                      (store i64 (i64->ptr sb) 24 0)
-                      (store i64 (i64->ptr sb) 32 0)
-                      ;; Spawn reactor thread for this shard.
-                      (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
-                        (if (or (<= stk 0) (u> stk -4096))
+                  (impl
+                    (apple
+                      ;; Apple: the epoll_create1 shim returns a kqueue with its EVFILT_USER wake (no eventfd, +16 = -1),
+                      ;; and libSystem pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
+                      (let* ((sb i64 (+ shards (* si 64)))
+                             (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
+                        (if (< epfd 0)
                           (progn (call-void "rt_spin_unlock" lk)
                                  (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                        (if (< (sys mprotect stk 4096 0) 0)
-                          (progn (sys-void munmap stk 524288) (call-void "rt_spin_unlock" lk)
-                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+                        (store i64 (i64->ptr sb) 0 0)
+                        (store i64 (i64->ptr sb) 8 epfd)
+                        (store i64 (i64->ptr sb) 16 -1)
+                        (store i64 (i64->ptr sb) 24 0)
+                        (store i64 (i64->ptr sb) 32 0)
+                        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                              (tid_out i64 (ptr->i64 (alloca 8))))
                           (if (== tc 0)
+                            (progn (call-void "rt_spin_unlock" lk)
+                                   (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                          (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_reactor_entry") sb tc tid_out) 0)
+                            (progn (sys-void munmap tc 131072)
+                                   (call-void "rt_spin_unlock" lk)
+                                   (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret))))))
+                    (portable
+                    (let* ((sb i64 (+ shards (* si 64)))
+                           (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
+                      (if (< epfd 0)
+                        (progn (call-void "rt_spin_unlock" lk)
+                               (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                      (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336)))
+                        (if (< evfd 0)
+                          (progn (sys-void close epfd) (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                        (call-void "rt_acr_reactor_pack_ev" ev_i 1 0)
+                        (if (< (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i) 0)
+                          (progn (sys-void close evfd) (sys-void close epfd)
+                                 (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                        ;; Fill shard struct: +0 lock, +8 epfd, +16 evfd, +24 waiters, +32 next_wake_ns.
+                        (store i64 (i64->ptr sb) 0 0)
+                        (store i64 (i64->ptr sb) 8 epfd)
+                        (store i64 (i64->ptr sb) 16 evfd)
+                        (store i64 (i64->ptr sb) 24 0)
+                        (store i64 (i64->ptr sb) 32 0)
+                        ;; Spawn reactor thread for this shard.
+                        (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
+                          (if (or (<= stk 0) (u> stk -4096))
+                            (progn (call-void "rt_spin_unlock" lk)
+                                   (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                          (if (< (sys mprotect stk 4096 0) 0)
                             (progn (sys-void munmap stk 524288) (call-void "rt_spin_unlock" lk)
                                    (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                          ;; Pass shard base as the reactor entry argument.
-                          (let ((tid i64 (call "rt_clone_thread"
-                                           (sym-addr "rt_acr_reactor_entry") sb (+ stk 524272) tc)))
-                            (if (< tid 0)
-                              (progn (sys-void munmap tc 131072) (sys-void munmap stk 524288)
-                                     (call-void "rt_spin_unlock" lk)
-                                     (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret))))))))
+                          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+                            (if (== tc 0)
+                              (progn (sys-void munmap stk 524288) (call-void "rt_spin_unlock" lk)
+                                     (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                            ;; Pass shard base as the reactor entry argument.
+                            (let ((tid i64 (call "rt_clone_thread"
+                                             (sym-addr "rt_acr_reactor_entry") sb (+ stk 524272) tc)))
+                              (if (< tid 0)
+                                (progn (sys-void munmap tc 131072) (sys-void munmap stk 524288)
+                                       (call-void "rt_spin_unlock" lk)
+                                       (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret))))))))))
                   (set! si (+ si 1)))
                 ;; Publish shard metadata and mark reactor initialized.
                 (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0 nshards)
@@ -795,10 +821,16 @@
                     (store-rel i64 (i64->ptr nwp) 0 dl)
                     (set! need_evfd 1)))))
             (call-void "rt_spin_unlock" rlk)
-            (if (!= need_evfd 0)
-              (let ((one_buf ptr (alloca 8)))
-                (store i64 one_buf 0 1)
-                (sys-void write evfd (ptr->i64 one_buf) 8))))
+            (impl
+              (apple
+                ;; Trigger the shard's EVFILT_USER wake event (ident 1, NOTE_TRIGGER) instead of an eventfd.
+                (if (!= need_evfd 0)
+                  (call-void "rt_acr_kqueue_wake" epfd)))
+              (portable
+                (if (!= need_evfd 0)
+                  (let ((one_buf ptr (alloca 8)))
+                    (store i64 one_buf 0 1)
+                    (sys-void write evfd (ptr->i64 one_buf) 8))))))
           ;; The reactor publishes +56 = 1 and only then calls rt_acr_wake_from_io, so always consume
           ;; that wake with at least one park. Returning on +56 alone could leave the wake in flight;
           ;; it would then end this actor's next io park early (e.g. a dirty-I/O job whose descriptor
@@ -940,9 +972,15 @@
                             (optlen ptr (alloca 8)))
                         (store i32 so_err 0 (trunc i32 0))
                         (store i32 optlen 0 (trunc i32 4))
-                        (if (or (< (sys getsockopt sfd 1 4 (ptr->i64 so_err) (ptr->i64 optlen)) 0)
-                                (!= (zext i64 (load i32 so_err 0)) 0))
-                          (progn (sys-void close sfd) (ret (nil))))
+                        (impl
+                          (apple
+                            (if (or (< (call "rt_pal_getsockopt" sfd 1 4 (ptr->i64 so_err) (ptr->i64 optlen)) 0)
+                                    (!= (zext i64 (load i32 so_err 0)) 0))
+                              (progn (sys-void close sfd) (ret (nil)))))
+                          (portable
+                            (if (or (< (sys getsockopt sfd 1 4 (ptr->i64 so_err) (ptr->i64 optlen)) 0)
+                                    (!= (zext i64 (load i32 so_err 0)) 0))
+                              (progn (sys-void close sfd) (ret (nil))))))
                         (break))))
                   (if (== rc -11)
                     (progn
@@ -1433,9 +1471,15 @@
             (if (<= (call "rt_acr_reactor_wait_fd" fd 4 wms) 0) (ret 0))
             (store i32 (i64->ptr so_err) 0 (trunc i32 0))
             (store i32 (i64->ptr optlen) 0 (trunc i32 4))
-            (if (or (< (sys getsockopt fd 1 4 so_err optlen) 0)
-                    (!= (zext i64 (load i32 (i64->ptr so_err) 0)) 0))
-              (ret 0))
+            (impl
+              (apple
+                (if (or (< (call "rt_pal_getsockopt" fd 1 4 so_err optlen) 0)
+                        (!= (zext i64 (load i32 (i64->ptr so_err) 0)) 0))
+                  (ret 0)))
+              (portable
+                (if (or (< (sys getsockopt fd 1 4 so_err optlen) 0)
+                        (!= (zext i64 (load i32 (i64->ptr so_err) 0)) 0))
+                  (ret 0))))
             (store i32 (i64->ptr pfd) 0 (trunc i32 fd))
             (store i16 (i64->ptr pfd) 4 (trunc i16 4))
             (store i16 (i64->ptr pfd) 6 (trunc i16 0))
@@ -2763,21 +2807,34 @@
         (call-void "rt_spin_lock" lk)
         (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0)
           (progn (call-void "rt_spin_unlock" lk) (ret)))
-        (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
-          (if (or (<= stk 0) (u> stk -4096))
-            (progn (call-void "rt_spin_unlock" lk) (ret)))
-          (sys-void mprotect stk 4096 0)
-          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
-            (if (== tc 0)
-              (progn (sys-void munmap stk 524288) (call-void "rt_spin_unlock" lk) (ret)))
-            (let ((tid i64 (call "rt_clone_thread"
-                             (sym-addr "rt_acr_ctrl_worker_entry") 0 (+ stk 524272) tc)))
-              (if (< tid 0)
+        (impl
+          (apple
+            ;; Apple: libSystem pthread (8 MiB stack owned by pthreads) via rt_pal_thread_spawn_tc.
+            (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                  (tid_out i64 (ptr->i64 (alloca 8))))
+              (if (== tc 0)
+                (progn (call-void "rt_spin_unlock" lk) (ret)))
+              (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_ctrl_worker_entry") 0 tc tid_out) 0)
                 (progn
                   (sys-void munmap tc 131072)
-                  (sys-void munmap stk 524288)
                   (call-void "rt_spin_unlock" lk)
-                  (ret))))))
+                  (ret)))))
+          (portable
+            (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
+              (if (or (<= stk 0) (u> stk -4096))
+                (progn (call-void "rt_spin_unlock" lk) (ret)))
+              (sys-void mprotect stk 4096 0)
+              (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+                (if (== tc 0)
+                  (progn (sys-void munmap stk 524288) (call-void "rt_spin_unlock" lk) (ret)))
+                (let ((tid i64 (call "rt_clone_thread"
+                                 (sym-addr "rt_acr_ctrl_worker_entry") 0 (+ stk 524272) tc)))
+                  (if (< tid 0)
+                    (progn
+                      (sys-void munmap tc 131072)
+                      (sys-void munmap stk 524288)
+                      (call-void "rt_spin_unlock" lk)
+                      (ret))))))))
         (store-rel i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0 1)
         (call-void "rt_spin_unlock" lk)))
 
@@ -2941,8 +2998,14 @@
                (sb i64 (load i64 (i64->ptr tc) 584))
                (ssz i64 (load i64 (i64->ptr tc) 592))
                (tid i64 (sys gettid)))
-          (if (and (!= sb 0) (> tid 0))
-            (call-void "rt_w2p_dead_push" sb ssz tc tid)))))
+          ;; Apple threads run on pthread stacks (sb = 0), but their TC still goes to the reaper.
+          (impl
+            (apple
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            (portable
+              (if (and (!= sb 0) (> tid 0))
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
 
     ;; Read one 12-byte frame header from a node connection, waiting through idle periods: the receive
     ;; timeout (SO_RCVTIMEO, 30 s) firing before the first header byte only means the peer is idle, while
@@ -3108,8 +3171,14 @@
                (sb i64 (load i64 (i64->ptr tc) 584))
                (ssz i64 (load i64 (i64->ptr tc) 592))
                (tid i64 (sys gettid)))
-          (if (and (!= sb 0) (> tid 0))
-            (call-void "rt_w2p_dead_push" sb ssz tc tid)))))
+          ;; Apple threads run on pthread stacks (sb = 0), but their TC still goes to the reaper.
+          (impl
+            (apple
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            (portable
+              (if (and (!= sb 0) (> tid 0))
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
 
     ;; ACR TCP listener accept loop thread entry.
     (routine "rt_acr_node_accept_loop" ((lfd i64)) -> ()
@@ -3132,29 +3201,47 @@
               (progn (sys-void close cfd) (continue)))
             ;; TCP_NODELAY on accepted peer connection
             (sys-void setsockopt cfd 6 1 one_i 4)
-            (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
-              (if (or (<= stk 0) (u> stk -4096))
-                (progn
-                  (call "rt_w2p_hs_rel" cfd)
-                  (sys-void close cfd)
-                  (continue)))
-              (sys-void mprotect stk 4096 0)
-              (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
-                (if (== tc 0)
-                  (progn
-                    (sys-void munmap stk 2097152)
-                    (call "rt_w2p_hs_rel" cfd)
-                    (sys-void close cfd)
-                    (continue)))
-                (store i64 (i64->ptr tc) 584 stk)
-                (store i64 (i64->ptr tc) 592 2097152)
-                (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_acr_node_conn_loop") cfd (+ stk 2097136) tc)))
-                  (if (< tid 0)
+            (impl
+              (apple
+                ;; Apple: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
+                (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                      (tid_out i64 (ptr->i64 (alloca 8))))
+                  (if (== tc 0)
+                    (progn
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)
+                      (continue)))
+                  (store i64 (i64->ptr tc) 584 0)
+                  (store i64 (i64->ptr tc) 592 0)
+                  (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_conn_loop") cfd tc tid_out) 0)
                     (progn
                       (sys-void munmap tc 131072)
-                      (sys-void munmap stk 2097152)
                       (call "rt_w2p_hs_rel" cfd)
-                      (sys-void close cfd))))))))))
+                      (sys-void close cfd)))))
+              (portable
+                (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
+                  (if (or (<= stk 0) (u> stk -4096))
+                    (progn
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)
+                      (continue)))
+                  (sys-void mprotect stk 4096 0)
+                  (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
+                    (if (== tc 0)
+                      (progn
+                        (sys-void munmap stk 2097152)
+                        (call "rt_w2p_hs_rel" cfd)
+                        (sys-void close cfd)
+                        (continue)))
+                    (store i64 (i64->ptr tc) 584 stk)
+                    (store i64 (i64->ptr tc) 592 2097152)
+                    (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_acr_node_conn_loop") cfd (+ stk 2097136) tc)))
+                      (if (< tid 0)
+                        (progn
+                          (sys-void munmap tc 131072)
+                          (sys-void munmap stk 2097152)
+                          (call "rt_w2p_hs_rel" cfd)
+                          (sys-void close cfd))))))))))))
 
     ;; (node-listen node_id port) -> t, sets rt_node_id, binds TCP listener, spawns accept thread.
     ;; Validates the cookie and ALIEN_NODE_BIND before claiming, so a failed call leaves no stale claim.
@@ -3232,28 +3319,48 @@
                 (if (>= (call "rt_acr_sys_getsockname" fd sa_out_i alen_i) 0)
                   (set! bport (or (shl (zext i64 (load i8 (i64->ptr sa_out_i) 2)) 8)
                                   (zext i64 (load i8 (i64->ptr sa_out_i) 3)))))
-                (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
-                  (if (or (<= stk 0) (u> stk -4096))
-                    (progn (sys-void close fd)
-                           (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
-                           (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
-                  (sys-void mprotect stk 4096 0)
-                  (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
-                    (if (== tc 0)
-                      (progn (sys-void munmap stk 2097152) (sys-void close fd)
-                             (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
-                             (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
-                    (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
-                    (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
-                    (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
-                    (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_acr_node_accept_loop") fd (+ stk 2097136) tc)))
-                      (if (< tid 0)
+                (impl
+                  (apple
+                    ;; Apple: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
+                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                          (tid_out i64 (ptr->i64 (alloca 8))))
+                      (if (== tc 0)
+                        (progn (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                      (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
                         (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
                                (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
                                (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
-                               (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
+                               (sys-void munmap tc 131072) (sys-void close fd)
                                (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
                                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))))
+                  (portable
+                    (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
+                      (if (or (<= stk 0) (u> stk -4096))
+                        (progn (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                      (sys-void mprotect stk 4096 0)
+                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
+                        (if (== tc 0)
+                          (progn (sys-void munmap stk 2097152) (sys-void close fd)
+                                 (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                                 (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                        (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
+                        (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+                        (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+                        (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_acr_node_accept_loop") fd (+ stk 2097136) tc)))
+                          (if (< tid 0)
+                            (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                                   (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                                   (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                                   (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
+                                   (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                                   (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))))))
                   (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
                   (ret (true)))))))))
 
@@ -3307,74 +3414,313 @@
                 (if (== peer 0)
                   (progn (sys-void close fd) (call-void "rt_gc_oom") (ret (nil))))
                 (call-void "rt_w2p_reap_dead_threads")
-                (let ((ctx i64 (call "rt_acr_conn_alloc"))
-                      (stk i64 (sys mmap 0 524288 3 34 -1 0)))
-                  (if (or (== ctx 0) (<= stk 0) (u> stk -4096))
-                    (progn
-                      (if (!= ctx 0) (call-void "rt_acr_conn_release" ctx))
-                      (if (and (> stk 0) (u<= stk -4096)) (sys-void munmap stk 524288))
-                      (sys-void close fd)
-                      (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                      (ret (nil))))
-                  (sys-void mprotect stk 4096 0)
-                  (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
-                    (if (== tc 0)
+                (impl
+                  (apple
+                    ;; Apple: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
+                    (let ((ctx i64 (call "rt_acr_conn_alloc")))
+                      (if (== ctx 0)
+                        (progn
+                          (sys-void close fd)
+                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                          (ret (nil))))
+                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                            (tid_out i64 (ptr->i64 (alloca 8))))
+                        (if (== tc 0)
+                          (progn
+                            (call-void "rt_acr_conn_release" ctx)
+                            (sys-void close fd)
+                            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                            (ret (nil))))
+                        (store i64 (i64->ptr tc) 584 0)
+                        (store i64 (i64->ptr tc) 592 0)
+                        (let ((now i64 (call "rt_w1s_now_ns")))
+                          (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+                            (progn
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
+                              (ret (nil)))))
+                        (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                               (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                               (new_gen i64 (+ old_gen 1)))
+                          (store i64 (i64->ptr ctx) 0 fd)
+                          (store i64 (i64->ptr ctx) 8 peer)
+                          (store i64 (i64->ptr ctx) 24 ni)
+                          (store i64 (i64->ptr ctx) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 8 fd)
+                          (if (>= old_fd 0)
+                            (progn
+                              (call-void "rt_acr_reactor_del_fd" old_fd)
+                              (sys-void shutdown old_fd 2)))
+                          (call-void "rt_spin_unlock" (+ peer 16))
+                          (if (>= old_fd 0)
+                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                          (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
+                            (progn
+                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
+                                  (progn
+                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
+                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
+                                      (progn
+                                        (store-rel i64 (i64->ptr peer) 8 -1)
+                                        (call-void "rt_acr_reactor_del_fd" fd)))
+                                    (call-void "rt_spin_unlock" (+ peer 16)))))
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                              (ret (nil)))))
+                        (ret (true)))))
+                  (portable
+                  (let ((ctx i64 (call "rt_acr_conn_alloc"))
+                        (stk i64 (sys mmap 0 524288 3 34 -1 0)))
+                    (if (or (== ctx 0) (<= stk 0) (u> stk -4096))
                       (progn
-                        (call-void "rt_acr_conn_release" ctx)
-                        (sys-void munmap stk 524288)
+                        (if (!= ctx 0) (call-void "rt_acr_conn_release" ctx))
+                        (if (and (> stk 0) (u<= stk -4096)) (sys-void munmap stk 524288))
                         (sys-void close fd)
                         (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
                         (ret (nil))))
-                    (store i64 (i64->ptr tc) 584 stk)
-                    (store i64 (i64->ptr tc) 592 524288)
-                    (let ((now i64 (call "rt_w1s_now_ns")))
-                      (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+                    (sys-void mprotect stk 4096 0)
+                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+                      (if (== tc 0)
                         (progn
                           (call-void "rt_acr_conn_release" ctx)
-                          (sys-void munmap tc 131072)
                           (sys-void munmap stk 524288)
                           (sys-void close fd)
-                          (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
-                          (ret (nil)))))
-                    (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
-                           (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
-                           (new_gen i64 (+ old_gen 1)))
-                      ;; ctx layout: +0=fd, +8=peer, +16=refcnt(1), +24=peer_nid, +32=conn_gen
-                      (store i64 (i64->ptr ctx) 0 fd)
-                      (store i64 (i64->ptr ctx) 8 peer)
-                      (store i64 (i64->ptr ctx) 24 ni)
-                      (store i64 (i64->ptr ctx) 32 new_gen)
-                      (store-rel i64 (i64->ptr peer) 32 new_gen)
-                      (store-rel i64 (i64->ptr peer) 8 fd)
-                      (if (>= old_fd 0)
-                        (progn
-                          (call-void "rt_acr_reactor_del_fd" old_fd)
-                          (sys-void shutdown old_fd 2)))
-                      (call-void "rt_spin_unlock" (+ peer 16))
-                      (if (>= old_fd 0)
-                        (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
-                      (let ((tid i64 (call "rt_clone_thread"
-                                       (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
-                        (if (< tid 0)
+                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                          (ret (nil))))
+                      (store i64 (i64->ptr tc) 584 stk)
+                      (store i64 (i64->ptr tc) 592 524288)
+                      (let ((now i64 (call "rt_w1s_now_ns")))
+                        (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
                           (progn
-                            (let ((now2 i64 (call "rt_w1s_now_ns")))
-                              (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
-                                (progn
-                                  (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
-                                           (== (load-acq i64 (i64->ptr peer) 32) new_gen))
-                                    (progn
-                                      (store-rel i64 (i64->ptr peer) 8 -1)
-                                      (call-void "rt_acr_reactor_del_fd" fd)))
-                                  (call-void "rt_spin_unlock" (+ peer 16)))))
                             (call-void "rt_acr_conn_release" ctx)
                             (sys-void munmap tc 131072)
                             (sys-void munmap stk 524288)
                             (sys-void close fd)
-                            (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
-                            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                            (ret (nil))))))
-                    (ret (true))))))))))
+                            (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
+                            (ret (nil)))))
+                      (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                             (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                             (new_gen i64 (+ old_gen 1)))
+                        ;; ctx layout: +0=fd, +8=peer, +16=refcnt(1), +24=peer_nid, +32=conn_gen
+                        (store i64 (i64->ptr ctx) 0 fd)
+                        (store i64 (i64->ptr ctx) 8 peer)
+                        (store i64 (i64->ptr ctx) 24 ni)
+                        (store i64 (i64->ptr ctx) 32 new_gen)
+                        (store-rel i64 (i64->ptr peer) 32 new_gen)
+                        (store-rel i64 (i64->ptr peer) 8 fd)
+                        (if (>= old_fd 0)
+                          (progn
+                            (call-void "rt_acr_reactor_del_fd" old_fd)
+                            (sys-void shutdown old_fd 2)))
+                        (call-void "rt_spin_unlock" (+ peer 16))
+                        (if (>= old_fd 0)
+                          (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                        (let ((tid i64 (call "rt_clone_thread"
+                                         (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
+                          (if (< tid 0)
+                            (progn
+                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
+                                  (progn
+                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
+                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
+                                      (progn
+                                        (store-rel i64 (i64->ptr peer) 8 -1)
+                                        (call-void "rt_acr_reactor_del_fd" fd)))
+                                    (call-void "rt_spin_unlock" (+ peer 16)))))
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void munmap stk 524288)
+                              (sys-void close fd)
+                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                              (ret (nil))))))
+                      (ret (true))))))))))))
    ))
+
+;;; ============================================================================
+;;; 7b. Apple kqueue Reactor Shims (Darwin, iOS, iOS Simulator; zero svc)
+;;; ============================================================================
+;;; On Apple targets the manifest carries no raw Linux syscall stubs. These routines take the stub names
+;;; instead, so the shared reactor code above runs unchanged on a kqueue per shard:
+;;;   - epoll_create1 -> kqueue() + CLOEXEC + persistent EVFILT_USER wake {ident 1, EV_ADD|EV_CLEAR}
+;;;   - epoll_ctl     -> rt_acr_reactor_arm_fd / rt_acr_kqueue_del_fd (EPOLLET = EV_CLEAR on READ+WRITE
+;;;                      with udata (gen << 32) | (fd + 1); otherwise EV_ONESHOT per requested filter)
+;;;   - epoll_pwait   -> kevent() decoding 32-byte struct kevent into epoll_event records in place,
+;;;                      dropping EVFILT_USER wakes (the shard's eventfd slot +16 is -1 on Apple)
+;;;   - getsockname / sendmsg -> PAL libSystem bridges.
+
+;; Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
+(def- xa-acr-reactor-apple-routines ()
+  '(
+    ;; Pack one 32-byte Darwin struct kevent {ident@0:u64, filter@8:i16, flags@10:u16, fflags@12:u32,
+    ;; data@16:i64, udata@24:u64}.
+    (routine "rt_acr_kqueue_pack_ev" ((kev_ptr i64) (ident i64) (filter i64) (flags i64) (fflags i64) (udata i64)) -> ()
+      (attrs noguard)
+      (let ((kp ptr (i64->ptr kev_ptr)))
+        (store i64 kp 0 ident)
+        (store i16 kp 8 (trunc i16 filter))
+        (store i16 kp 10 (trunc i16 flags))
+        (store i32 kp 12 (trunc i32 fflags))
+        (store i64 kp 16 0)
+        (store i64 kp 24 udata)))
+
+    ;; Submit nch changes from kevs with EV_RECEIPT so every change is applied and reported in place.
+    ;; Returns 0, or the first add failure as -PAL_errno (delete misses, ENOENT, are ignored).
+    (routine "rt_acr_kqueue_apply" ((kq i64) (kevs i64) (nch i64)) -> (i64)
+      (attrs noguard)
+      (let ((ts ptr (alloca 16))
+            (rc i64 0)
+            (i i64 0))
+        (store i64 ts 0 0)
+        (store i64 ts 8 0)
+        (set! rc (call-ext-raw "kevent" 0 kq kevs nch kevs nch (ptr->i64 ts)))
+        (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+        (while (< i rc)
+          (let* ((kp i64 (+ kevs (shl i 5)))
+                 (kfl i64 (and (zext i64 (load i16 (i64->ptr kp) 10)) 65535))
+                 (err i64 (load i64 (i64->ptr kp) 16)))
+            ;; EV_ERROR (0x4000) with data != 0 and != ENOENT (2) is a real failure.
+            (if (and (!= (and kfl 16384) 0) (and (!= err 0) (!= err 2)))
+              (ret (- 0 (call "rt_pal_map_os_errno" err)))))
+          (set! i (+ i 1)))
+        (ret 0)))
+
+    ;; Arm fd: persist != 0 registers EVFILT_READ + EVFILT_WRITE with EV_ADD|EV_CLEAR|EV_RECEIPT (0x61);
+    ;; otherwise each filter in mask (EPOLLIN 1 = READ, EPOLLOUT 4 = WRITE) gets EV_ADD|EV_ONESHOT|EV_RECEIPT
+    ;; (0x51) and the other is deleted (EV_DELETE|EV_RECEIPT 0x42), matching EPOLL_CTL_MOD replacing the mask.
+    (routine "rt_acr_reactor_arm_fd" ((kq i64) (fd i64) (mask i64) (udata i64) (persist i64)) -> (i64)
+      (attrs noguard)
+      (let ((kevs i64 (ptr->i64 (alloca 64)))
+            (rfl i64 66)
+            (wfl i64 66))
+        (if (!= persist 0)
+          (progn (set! rfl 97) (set! wfl 97))
+          (progn
+            (if (!= (and mask 1) 0) (set! rfl 81))
+            (if (!= (and mask 4) 0) (set! wfl 81))))
+        (call-void "rt_acr_kqueue_pack_ev" kevs fd -1 rfl 0 udata)
+        (call-void "rt_acr_kqueue_pack_ev" (+ kevs 32) fd -2 wfl 0 udata)
+        (tailcall "rt_acr_kqueue_apply" kq kevs 2)))
+
+    ;; Delete fd's EVFILT_READ and EVFILT_WRITE registrations (missing filters are ignored). Returns 0.
+    (routine "rt_acr_kqueue_del_fd" ((kq i64) (fd i64)) -> (i64)
+      (attrs noguard)
+      (let ((kevs i64 (ptr->i64 (alloca 64))))
+        (call-void "rt_acr_kqueue_pack_ev" kevs fd -1 66 0 0)
+        (call-void "rt_acr_kqueue_pack_ev" (+ kevs 32) fd -2 66 0 0)
+        (call-void "rt_acr_kqueue_apply" kq kevs 2)
+        (ret 0)))
+
+    ;; Wake a shard's reactor thread: trigger EVFILT_USER (-10) ident 1 with NOTE_TRIGGER (0x01000000).
+    (routine "rt_acr_kqueue_wake" ((kq i64)) -> ()
+      (attrs noguard)
+      (let ((kev i64 (ptr->i64 (alloca 32))))
+        (call-void "rt_acr_kqueue_pack_ev" kev 1 -10 0 16777216 0)
+        (call-ext-raw-void "kevent" 0 kq kev 1 0 0 0)))
+
+    ;; Apple epoll_create1: kqueue() marked close-on-exec with its persistent EVFILT_USER wake event
+    ;; {ident 1, EV_ADD|EV_CLEAR = 0x21}. Returns the kqueue fd or -PAL_errno.
+    (routine "rt_acr_sys_epoll_create1" ((flags i64)) -> (i64)
+      (attrs noguard)
+      (let ((kq i64 (call-ext-raw "kqueue" 0))
+            (kev i64 (ptr->i64 (alloca 32))))
+        (if (< kq 0) (tailcall "rt_pal_neg_errno"))
+        (call-void "rt_pal_fcntl_cloexec" kq)
+        (call-void "rt_acr_kqueue_pack_ev" kev 1 -10 33 0 0)
+        (if (< (call-ext-raw "kevent" 0 kq kev 1 0 0 0) 0)
+          (let ((e i64 (call "rt_pal_neg_errno")))
+            (sys-void close kq)
+            (ret e)))
+        (ret kq)))
+
+    ;; Apple epoll_ctl over kqueue: op 2 (DEL) deletes both filters; op 1 (ADD) / 3 (MOD) arm the
+    ;; epoll_event's mask and data (EPOLLET bit 31 = persistent EV_CLEAR registration).
+    (routine "rt_acr_sys_epoll_ctl" ((kq i64) (op i64) (fd i64) (ev i64)) -> (i64)
+      (attrs noguard)
+      (if (== op 2) (tailcall "rt_acr_kqueue_del_fd" kq fd))
+      (let* ((em i64 (and (zext i64 (load i32 (i64->ptr ev) 0)) 4294967295))
+             (dat i64 (load i64 (i64->ptr (+ ev (if (== (arch-id) 0) 4 8))) 0)))
+        (tailcall "rt_acr_reactor_arm_fd" kq fd em dat (if (!= (and em 2147483648) 0) 1 0))))
+
+    ;; Apple epoll_pwait over kevent: waits up to tmo ms (< 0 = forever) for maxev / 2 kevents in buf
+    ;; (the caller's maxev epoll_event buffer), then rewrites them in place as epoll_event records
+    ;; (READ = EPOLLIN 1, WRITE = EPOLLOUT 4, EV_ERROR = EPOLLERR 8, EV_EOF = EPOLLHUP 16, data = udata),
+    ;; dropping EVFILT_USER wakes. Record o is written at or below kevent i >= o, so no unread kevent is
+    ;; overwritten. Returns the record count or -PAL_errno (-4 on EINTR).
+    (routine "rt_acr_sys_epoll_pwait" ((kq i64) (buf i64) (maxev i64) (tmo i64) (sm i64) (ssz i64)) -> (i64)
+      (attrs noguard)
+      (let ((ts ptr (alloca 16))
+            (ts_i i64 0)
+            (nk i64 (shr maxev 1))
+            (stride i64 (if (== (arch-id) 0) 12 16))
+            (n i64 0)
+            (i i64 0)
+            (o i64 0))
+        (if (>= tmo 0)
+          (progn
+            (store i64 ts 0 (sdiv tmo 1000))
+            (store i64 ts 8 (* (srem tmo 1000) 1000000))
+            (set! ts_i (ptr->i64 ts))))
+        (if (< nk 1) (set! nk 1))
+        (set! n (call-ext-raw "kevent" 0 kq 0 0 buf nk ts_i))
+        (if (< n 0) (tailcall "rt_pal_neg_errno"))
+        (while (< i n)
+          (let* ((kp i64 (+ buf (shl i 5)))
+                 (filt i64 (sext i64 (load i16 (i64->ptr kp) 8)))
+                 (kfl i64 (and (zext i64 (load i16 (i64->ptr kp) 10)) 65535))
+                 (ud i64 (load i64 (i64->ptr kp) 24))
+                 (rev i64 0))
+            (if (!= filt -10)
+              (progn
+                (if (== filt -1) (set! rev 1))
+                (if (== filt -2) (set! rev 4))
+                (if (!= (and kfl 16384) 0) (set! rev (or rev 8)))
+                (if (!= (and kfl 32768) 0) (set! rev (or rev 16)))
+                (call-void "rt_acr_reactor_pack_ev" (+ buf (* o stride)) rev ud)
+                (set! o (+ o 1)))))
+          (set! i (+ i 1)))
+        (ret o)))
+
+    ;; Apple getsockname via the PAL bridge (Darwin sockaddr translated back to the Linux layout).
+    (routine "rt_acr_sys_getsockname" ((fd i64) (sa i64) (alen i64)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_pal_getsockname" fd sa alen))
+
+    ;; Apple sendmsg via the PAL bridge (MSG_NOSIGNAL stripped, MSG_DONTWAIT 0x40 -> 0x80).
+    (routine "rt_acr_sys_sendmsg" ((fd i64) (mh i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_pal_sendmsg" fd mh flags))
+    ))
+
+;; Return the signature allowlist for xa-acr-reactor-apple-routines (Apple manifests only).
+(def xa-acr-reactor-apple-expected-sigs ()
+  (list
+    (list "rt_acr_kqueue_pack_ev" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_kqueue_apply" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_reactor_arm_fd" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_kqueue_del_fd" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_kqueue_wake" (list "i64") nil)
+    (list "rt_acr_sys_epoll_create1" (list "i64") (list "i64"))
+    (list "rt_acr_sys_epoll_ctl" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_epoll_pwait" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_getsockname" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_sendmsg" (list "i64" "i64" "i64") (list "i64"))))
+
+;; Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
+(def xa-acr-reactor-apple-forms-for (td)
+  (if (and (pairp td) (xa-tgt-apple-p td)) (xa-acr-reactor-apple-routines) nil))
+
+;; Return the Apple-only reactor signatures for target descriptor td, or nil for non-Apple targets.
+(def xa-acr-reactor-apple-sigs-for (td)
+  (if (and (pairp td) (xa-tgt-apple-p td)) (xa-acr-reactor-apple-expected-sigs) nil))
 
 ;;; ============================================================================
 ;;; 8. Forms, Expected Signatures, Builtin Closures, Manifests & Self-Test
@@ -3496,19 +3842,25 @@
     (xa-sb-put "__acr_b_node_listen" (list "rt_acr_node_listen" "rt_acr_clo_node_listen" 2))
     (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))))
 
-;; Construct the standalone reactor manifest for target architecture ("x86-64" or "aarch64").
-(def xa-acr-reactor-manifest-for (arch)
-  (let ((asm-ir (cond
-                  ((equal arch "x86-64") (xa-acr-reactor-x64-asm-ir))
-                  ((equal arch "aarch64") (xa-acr-reactor-a64-asm-ir))
-                  (t (error (cat "acr-reactor: unsupported arch: " (str arch)))))))
+;; Construct the standalone reactor manifest for a target descriptor or name ("x86-64", "aarch64", a triple).
+;; Raw Linux syscall stubs are emitted only for Linux-kernel targets; Apple gets the kqueue shims (zero svc).
+(def xa-acr-reactor-manifest-for (target)
+  (let* ((td (if (stringp target) (xa-tgt-lookup target) target))
+         (_chk (if (null td) (error (cat "acr-reactor: unsupported target: " (str target))) t))
+         (linux-k (xa-tgt-linux-kernel-p td))
+         (isa (xa-tgt-isa td))
+         (asm-ir (cond
+                   ((not linux-k) nil)
+                   ((equal isa "x86-64") (xa-acr-reactor-x64-asm-ir))
+                   ((equal isa "aarch64") (xa-acr-reactor-a64-asm-ir))
+                   (t (error (cat "acr-reactor: unsupported arch: " (str target)))))))
     (xa-acr-mk-manifest
       "xa_acr_reactor"
-      (xa-acr-reactor-forms)
-      (xa-acr-reactor-expected-sigs)
+      (xa-append-fast (xa-acr-reactor-forms) (xa-acr-reactor-apple-forms-for td))
+      (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-reactor-apple-sigs-for td))
       nil
       asm-ir
-      (xa-acr-reactor-asm-roots)
+      (if linux-k (xa-acr-reactor-asm-roots) nil)
       (xa-acr-reactor-data-ir)
       (xa-acr-reactor-data-labels)
       (xa-acr-reactor-reloc-targets))))
