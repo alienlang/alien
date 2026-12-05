@@ -571,3 +571,9 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
 (def infer-forget-request ((eng InferEngine) (req-id i64)) -> (pair sym any))   ;; drop a finished result once read
 (def infer-engine-teardown! ((eng InferEngine)) -> (pair sym any) (!io !fs !net !try))
 ```
+
+Daemon-resident weights and adapters: only a whole f32 buffer (an `(const)` runtime tensor at offset 0
+with contiguous strides) is bound as-is, and `owns-handles` decides whether the engine frees it. A
+resident view (`t-slice`, `t-transpose`, `t-reshape`), a non-f32 resident buffer (`bf16`, `i64`, ...)
+or a lazy op over resident inputs is copied on the daemon into a fresh f32 buffer of exactly its
+elements. The engine always owns and frees those copies, and the parent buffer stays with the caller.

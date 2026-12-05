@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1188 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1186 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2558,35 +2558,19 @@ func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	return alCons(totBytes, reverse(r5))
 }
 
-// Push a 32-bit little-endian instruction word onto a reversed byte-integer list.
+// Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
+// local
 func xaBeA64ObjPushU32(w any, acc any) any {
-	return alCons((alShr(w, 24) & 255), alCons((alShr(w, 16) & 255), alCons((alShr(w, 8) & 255), alCons((w & 255), acc))))
+	return alCons(xaPkU32(w), acc)
 }
 
-// Push a 64-bit little-endian integer onto a reversed byte-integer list.
+// Keep the existing modulo-2^64 encoding of arbitrary integer data words.
+// local
 func xaBeA64ObjPushU64(v any, acc any) any {
 	u := func() any { if (v < 0) { return (v + alBigInt("18446744073709551616")) }; return v }()
 	lo := alMod(u, 4294967296)
 	hi := alMod(alDiv(u, 4294967296), 4294967296)
 	return xaBeA64ObjPushU32(hi, xaBeA64ObjPushU32(lo, acc))
-}
-
-// Push `cnt` zero bytes onto a reversed byte-integer list.
-func xaBeA64ObjPushZeros(cnt any, acc any) any {
-	if (cnt <= 0) {
-		return acc
-	} else {
-		return xaBeA64ObjPushZeros(alWrap((cnt - 1)), alCons(0, acc))
-	}
-}
-
-// Push raw ASCII bytes of string `s` onto a reversed byte-integer list.
-func xaBeA64ObjPushStr(s any, i any, n any, acc any) any {
-	if (i >= n) {
-		return acc
-	} else {
-		return xaBeA64ObjPushStr(s, alWrap((i + 1)), n, alCons((alAt(s, i) & 255), acc))
-	}
 }
 
 // Query an option from an opts map or alist, returning `default` when absent.
@@ -2766,7 +2750,7 @@ func xaBeA64ObjResolveGlobals(gdefs any, textLbls any, dataLbls any, bssLbls any
 // local
 func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsAcc any, extSt any) any {
 	if (forms == nil) {
-		return []any{reverse(bytesAcc), reverse(trelsAcc), reverse(alTail(extSt))}
+		return []any{xaObjChunksStr(bytesAcc), reverse(trelsAcc), reverse(alTail(extSt))}
 	} else {
 		form := alHead(forms)
 		op := alHead(form)
@@ -2784,7 +2768,7 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 					alTail(forms),
 					alWrap((pos + pad)),
 					oenv,
-					xaBeA64ObjPushZeros(pad, bytesAcc),
+					xaPushZerosRaw(pad, bytesAcc),
 					trelsAcc,
 					extSt,
 				)
@@ -2795,7 +2779,7 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 						alTail(forms),
 						alWrap((pos + cnt)),
 						oenv,
-						xaBeA64ObjPushZeros(cnt, bytesAcc),
+						xaPushZerosRaw(cnt, bytesAcc),
 						trelsAcc,
 						extSt,
 					)
@@ -2808,7 +2792,7 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 					alTail(forms),
 					alWrap((pos + alLen(s))),
 					oenv,
-					xaBeA64ObjPushStr(s, 0, alLen(s), bytesAcc),
+					xaPushAsciiRaw(s, bytesAcc),
 					trelsAcc,
 					extSt,
 				)
@@ -3006,7 +2990,7 @@ func xaBeA64ObjEncodeCode(forms any, pos any, textLbls any, dataLbls any, bssLbl
 // Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbls any, extSet any, bytesAcc any, drelsAcc any) any {
 	if (forms == nil) {
-		return alCons(reverse(bytesAcc), reverse(drelsAcc))
+		return alCons(xaObjChunksStr(bytesAcc), reverse(drelsAcc))
 	} else {
 		form := alHead(forms)
 		op := alHead(form)
@@ -3032,7 +3016,7 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 				dataLbls,
 				bssLbls,
 				extSet,
-				xaBeA64ObjPushZeros(pad, bytesAcc),
+				xaPushZerosRaw(pad, bytesAcc),
 				drelsAcc,
 			)
 		case alSym("zeros"):
@@ -3045,7 +3029,7 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 					dataLbls,
 					bssLbls,
 					extSet,
-					xaBeA64ObjPushZeros(cnt, bytesAcc),
+					xaPushZerosRaw(cnt, bytesAcc),
 					drelsAcc,
 				)
 			} else {
@@ -3069,7 +3053,7 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 				dataLbls,
 				bssLbls,
 				extSet,
-				xaBeA64ObjPushStr(s, 0, alLen(s), bytesAcc),
+				xaPushAsciiRaw(s, bytesAcc),
 				drelsAcc,
 			)
 		case alSym("u64"):
@@ -3084,7 +3068,7 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 					dataLbls,
 					bssLbls,
 					extSet,
-					xaBeA64ObjPushZeros(8, bytesAcc),
+					xaPushZerosRaw(8, bytesAcc),
 					alCons(dr, drelsAcc),
 				)
 			} else {
@@ -3111,7 +3095,7 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 				dataLbls,
 				bssLbls,
 				extSet,
-				xaBeA64ObjPushZeros(8, bytesAcc),
+				xaPushZerosRaw(8, bytesAcc),
 				alCons(dr, drelsAcc),
 			)
 		default:

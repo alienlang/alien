@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1188 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1186 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2321,35 +2321,19 @@ pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Va
     cons(tot_bytes, reverse(r5))
 }
 
-/// Push a 32-bit little-endian instruction word onto a reversed byte-integer list.
-pub fn xa_be_a64_obj_push_u32(w: Val, acc: Val) -> Val {
-    cons(((w >> 24) & 255), cons(((w >> 16) & 255), cons(((w >> 8) & 255), cons((w & 255), acc))))
+/// Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
+// local
+fn xa_be_a64_obj_push_u32(w: Val, acc: Val) -> Val {
+    cons(xa_pk_u32(w), acc)
 }
 
-/// Push a 64-bit little-endian integer onto a reversed byte-integer list.
-pub fn xa_be_a64_obj_push_u64(v: Val, acc: Val) -> Val {
+/// Keep the existing modulo-2^64 encoding of arbitrary integer data words.
+// local
+fn xa_be_a64_obj_push_u64(v: Val, acc: Val) -> Val {
     let u = (if (v < 0) { (v + bigint("18446744073709551616")) } else { v });
     let lo = al_mod(u, 4294967296);
     let hi = al_mod(al_div(u, 4294967296), 4294967296);
     xa_be_a64_obj_push_u32(hi, xa_be_a64_obj_push_u32(lo, acc))
-}
-
-/// Push `cnt` zero bytes onto a reversed byte-integer list.
-pub fn xa_be_a64_obj_push_zeros(cnt: Val, acc: Val) -> Val {
-    if (cnt <= 0) {
-        acc
-    } else {
-        xa_be_a64_obj_push_zeros(al_wrap((cnt - 1)), cons(0, acc))
-    }
-}
-
-/// Push raw ASCII bytes of string `s` onto a reversed byte-integer list.
-pub fn xa_be_a64_obj_push_str(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        acc
-    } else {
-        xa_be_a64_obj_push_str(s, al_wrap((i + 1)), n, cons((al_at(s, i) & 255), acc))
-    }
 }
 
 /// Query an option from an opts map or alist, returning `default` when absent.
@@ -2488,7 +2472,7 @@ pub fn xa_be_a64_obj_resolve_globals(gdefs: Val, text_lbls: Val, data_lbls: Val,
 // local
 fn xa_be_a64_obj_encode_code_loop(forms: Val, pos: Val, oenv: Val, bytes_acc: Val, trels_acc: Val, ext_st: Val) -> Val {
     if forms.is_none() {
-        vec![reverse(bytes_acc), reverse(trels_acc), reverse(tail(ext_st))]
+        vec![xa_obj_chunks_str(bytes_acc), reverse(trels_acc), reverse(tail(ext_st))]
     } else {
         let form = head(forms);
         let op = head(form);
@@ -2501,17 +2485,17 @@ fn xa_be_a64_obj_encode_code_loop(forms: Val, pos: Val, oenv: Val, bytes_acc: Va
                 xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
             } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
                 let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
-                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_be_a64_obj_push_zeros(pad, bytes_acc), trels_acc, ext_st)
+                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_push_zeros_raw(pad, bytes_acc), trels_acc, ext_st)
             } else if __xar_case_k == sym("zeros") {
                 let cnt = head(tail(form));
                 if (cnt > 0) {
-                    xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + cnt)), oenv, xa_be_a64_obj_push_zeros(cnt, bytes_acc), trels_acc, ext_st)
+                    xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + cnt)), oenv, xa_push_zeros_raw(cnt, bytes_acc), trels_acc, ext_st)
                 } else {
                     xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
                 }
             } else if __xar_case_k == sym("bytes") {
                 let s = head(tail(form));
-                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + s.len())), oenv, xa_be_a64_obj_push_str(s, 0, s.len(), bytes_acc), trels_acc, ext_st)
+                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + s.len())), oenv, xa_push_ascii_raw(s, bytes_acc), trels_acc, ext_st)
             } else if __xar_case_k == sym("u64") {
                 xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + 8)), oenv, xa_be_a64_obj_push_u64(head(tail(form)), bytes_acc), trels_acc, ext_st)
             } else if __xar_case_k == sym("bl") || __xar_case_k == sym("b") {
@@ -2592,7 +2576,7 @@ pub fn xa_be_a64_obj_encode_code(forms: Val, pos: Val, text_lbls: Val, data_lbls
 /// Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls: Val, bss_lbls: Val, ext_set: Val, bytes_acc: Val, drels_acc: Val) -> Val {
     if forms.is_none() {
-        cons(reverse(bytes_acc), reverse(drels_acc))
+        cons(xa_obj_chunks_str(bytes_acc), reverse(drels_acc))
     } else {
         let form = head(forms);
         let op = head(form);
@@ -2601,23 +2585,23 @@ pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls
             xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
         } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
             let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
-            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(pad, bytes_acc), drels_acc)
+            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(pad, bytes_acc), drels_acc)
         } else if __xar_case_k == sym("zeros") {
             let cnt = nth(1, form);
             if (cnt > 0) {
-                xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + cnt)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(cnt, bytes_acc), drels_acc)
+                xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + cnt)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(cnt, bytes_acc), drels_acc)
             } else {
                 xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
             }
         } else if __xar_case_k == sym("bytes") {
             let s = nth(1, form);
-            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + s.len())), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_str(s, 0, s.len(), bytes_acc), drels_acc)
+            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + s.len())), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_ascii_raw(s, bytes_acc), drels_acc)
         } else if __xar_case_k == sym("u64") {
             let v = nth(1, form);
             if stringp(v) {
                 let sk = xa_be_a64_obj_sym_kind(v, text_lbls, data_lbls, bss_lbls, ext_set);
                 let dr = xa_obj_mk_dreloc(pos, sk, v, 0);
-                xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(8, bytes_acc), cons(dr, drels_acc))
+                xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(8, bytes_acc), cons(dr, drels_acc))
             } else {
                 xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_u64(v, bytes_acc), drels_acc)
             }
@@ -2626,7 +2610,7 @@ pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls
             let addend = (if (xa_list_len(form) >= 3) { nth(2, form) } else { 0 });
             let sk = xa_be_a64_obj_sym_kind(lbl, text_lbls, data_lbls, bss_lbls, ext_set);
             let dr = xa_obj_mk_dreloc(pos, sk, lbl, addend);
-            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(8, bytes_acc), cons(dr, drels_acc))
+            xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(8, bytes_acc), cons(dr, drels_acc))
         } else {
             panic!("{}", concat("xa-be-a64-emit-obj-bundle: unsupported .data form: ", op.to_string()));
         }
