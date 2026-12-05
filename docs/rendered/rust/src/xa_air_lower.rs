@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 899 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4530,7 +4530,8 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let cap = nth(1, data);
         let in_tail = nth(2, data);
         let want_mv = nth(3, data);
-        let attrs = (if cap.is_none() { None } else { vec![vec!["cap", cap]] });
+        let xattrs = xa_air_l_nth_or_nil(data, 4);
+        let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
         let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
         let mv_rt_p = ((rt_name == "rt_b_apply") || (rt_name == "rt_b_funcall"));
         let rcnt = xa_air_l_st_retcnt(st1);
@@ -7499,10 +7500,32 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 (argc == 3) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_send") &&
+                (argc == 2) &&
+                (!(xa_air_l_send_move_kind(nth(1, args), env, st)).is_none())) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    vec![vec!["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             } else {
                 xa_air_l_eval_args(args, env, tag, data, kstk, st)
             }
         }
+    }
+}
+
+/// Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+/// metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+pub fn xa_air_l_send_move_kind(e: Val, env: Val, st: Val) -> Val {
+    let ub = xa_air_l_uniq_expr_base(e, env, st);
+    if ((ub == "i64-vec") || (ub == "f64-vec")) {
+        ub
+    } else {
+        None
     }
 }
 
@@ -9082,26 +9105,30 @@ pub fn xa_air_l_reg_dsts_vt(dsts: Val, op: Val, facts: Val, blk_id: Val, idx: Va
     }
 }
 
-/// Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+/// Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+/// 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 pub fn xa_air_l_reg_insts_vt(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
     if (i >= n) {
         vec![valtbl, valord_rev, vid]
     } else {
-        let fields = tail(al_vec_ref(insts, i));
-        let dsts = head(fields);
+        let ins = al_vec_ref(insts, i);
+        let ia = (if pairp(ins) { tail(ins) } else { None });
+        let dsts = (if pairp(ia) { head(ia) } else { None });
         if dsts.is_none() {
             xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         } else {
-            let tail_2 = tail(fields);
-            let op = head(tail_2);
-            let facts = head(tail(tail(tail_2)));
+            let ib = (if pairp(ia) { tail(ia) } else { None });
+            let op = (if pairp(ib) { head(ib) } else { None });
+            let ic = (if pairp(ib) { tail(ib) } else { None });
+            let id = (if pairp(ic) { tail(ic) } else { None });
+            let facts = (if pairp(id) { head(id) } else { None });
             if tail(dsts).is_none() {
                 let d = head(dsts);
                 let dname = head(d);
                 xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, vec![vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
             } else {
                 let st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid);
-                xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
+                xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
             }
         }
     }
@@ -9114,11 +9141,15 @@ pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_t
         vec![reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     } else {
         let rb = head(raw_blks);
-        let bname = nth(0, rb);
-        let bparams = nth(1, rb);
-        let insts_vec = xa_air_list_to_vec(nth(2, rb));
-        let term = nth(3, rb);
-        let battrs0 = head(tail(tail(tail(tail(rb)))));
+        let r1 = (if pairp(rb) { tail(rb) } else { None });
+        let r2 = (if pairp(r1) { tail(r1) } else { None });
+        let r3 = (if pairp(r2) { tail(r2) } else { None });
+        let r4 = (if pairp(r3) { tail(r3) } else { None });
+        let bname = (if pairp(rb) { head(rb) } else { None });
+        let bparams = (if pairp(r1) { head(r1) } else { None });
+        let insts_vec = xa_air_list_to_vec((if pairp(r2) { head(r2) } else { None }));
+        let term = (if pairp(r3) { head(r3) } else { None });
+        let battrs0 = head(r4);
         let battrs = if (al_truthy(loophdr) && (bname == self_tgt)) {
             cons("loop-header", battrs0)
         } else {

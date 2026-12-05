@@ -3210,8 +3210,8 @@
       (xa-air-rt-w2p-intern-short-classes nil t nil))))
 
 ;; rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks, then
-;; epoch-guarded 1..7B cache probe (TC+73728, 256x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
-;; That path probes the 8..16B cache (TC+77824, 128x32B); both pages are touched only on cache use.
+;; epoch-guarded 1..7B cache probe (TC+81920, 1024x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
+;; That path probes the 8..16B cache (TC+98304, 512x32B); both 16 KiB tables are touched only on cache use.
 (def xa-air-rt-w2p-srsym-routine ()
   '(routine "rt_str_range_to_sym" ((s val) (i val) (j val)) -> (val)
      (attrs noguard)
@@ -3231,11 +3231,11 @@
                (let* ((raw i64 (load i64 (i64->ptr buf) 0))
                       (mask i64 (loadx i64 (i64->ptr (val->i64 (data "rt_d_w2p_mask8"))) n 8 0))
                       (key i64 (or (and raw mask) (shl n 56)))
-                      (off i64 (and (shr (* key -7046029254386353131) 52) 4080))
+                      (off i64 (and (shr (* key -7046029254386353131) 50) 16368))
                       (tc i64 (tc-load base))
                       (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
                  (if (== (load i64 (i64->ptr (+ tc 73712)) 0) ep)
-                   (let ((ent ptr (i64->ptr (+ (+ tc 73728) off))))
+                   (let ((ent ptr (i64->ptr (+ (+ tc 81920) off))))
                      (if (== (load i64 ent 0) key)
                        (ret (load val ent 8)))))
                  (tailcall "rt_w2p_sym_c1_miss" buf n key off)))
@@ -3421,8 +3421,8 @@
                   (cons (xa-air-rt-w2p-intern-ptr-routine nil)
                     (cons (xa-air-rt-w2p-srsym-routine)
                       '(
-              ;; Fill the one-page 1..7B cache. Fresh TCs are zeroed by mmap; later epochs invalidate old entries.
-              ;; Only main and pool TCs fill it: short-lived OS-thread and ACR actors leave both pages untouched.
+              ;; Fill the 16 KiB 1..7B cache (1024 direct-mapped entries). Fresh TCs are zeroed by mmap; later epochs
+              ;; invalidate old entries. Only main and pool TCs fill it: OS-thread and ACR actors leave both untouched.
               (routine "rt_w2p_sym_c1_miss" ((buf i64) (n i64) (key i64) (off i64)) -> (val)
                 (let ((res val (call "rt_w2p_intern_str_short" buf n)))
                   (if (and (== (and (val->i64 res) 7) 3)
@@ -3435,9 +3435,9 @@
                       (if (!= cur_ep ep)
                         (progn
                           (if (!= cur_ep 0)
-                            (memset (i64->ptr (+ tc 73728)) (trunc i8 0) 4096))
+                            (memset (i64->ptr (+ tc 81920)) (trunc i8 0) 16384))
                           (store i64 (i64->ptr (+ tc 73712)) 0 ep)))
-                      (let ((ent ptr (i64->ptr (+ (+ tc 73728) off))))
+                      (let ((ent ptr (i64->ptr (+ (+ tc 81920) off))))
                         (store i64 ent 0 key)
                         (store val ent 8 res))))
                   (ret res)))
@@ -3455,14 +3455,14 @@
                       (if (!= cur_ep ep)
                         (progn
                           (if (!= cur_ep 0)
-                            (memset (i64->ptr (+ tc 73728)) (trunc i8 0) 4096))
+                            (memset (i64->ptr (+ tc 81920)) (trunc i8 0) 16384))
                           (store i64 (i64->ptr (+ tc 73712)) 0 ep)))
-                      (let ((ent ptr (i64->ptr (+ (+ tc 73728) off))))
+                      (let ((ent ptr (i64->ptr (+ (+ tc 81920) off))))
                         (store i64 ent 0 key)
                         (store val ent 8 res))))
                   (ret res)))
 
-              ;; Fill the one-page 8..16B cache, leaving an unused page untouched on a fresh TC.
+              ;; Fill the 16 KiB 8..16B cache (512 direct-mapped entries), left untouched on a fresh TC until first use.
               (routine "rt_w2p_sym_c2_miss" ((buf i64) (n i64) (q0 i64) (q1 i64) (off i64)) -> (val)
                 (let ((res val (call "rt_w2p_intern_long_core" buf n)))
                   (if (and (== (and (val->i64 res) 7) 3)
@@ -3475,9 +3475,9 @@
                       (if (!= cur_ep ep)
                         (progn
                           (if (!= cur_ep 0)
-                            (memset (i64->ptr (+ tc 77824)) (trunc i8 0) 4096))
+                            (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384))
                           (store i64 (i64->ptr (+ tc 73720)) 0 ep)))
-                      (let ((ent i64 (+ (+ tc 77824) off)))
+                      (let ((ent i64 (+ (+ tc 98304) off)))
                         (store i64 (i64->ptr ent) 0 q0)
                         (store i64 (i64->ptr ent) 8 q1)
                         (store i64 (i64->ptr ent) 16 n)
@@ -3492,19 +3492,19 @@
                 (let* ((bp ptr (i64->ptr buf))
                        (q0 i64 (load i64 bp 0))
                        (q1 i64 (load i64 (ptr+ bp n) -8))
-                       (off i64 (and (shr (* (xor (xor q0 (shl q1 5)) n) -7046029254386353131) 52) 4064))
+                       (off i64 (and (shr (* (xor (xor q0 (shl q1 5)) n) -7046029254386353131) 50) 16352))
                        (tc i64 (tc-load base))
                        (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
                   (if (== (load i64 (i64->ptr (+ tc 73720)) 0) ep)
-                    (let ((ent i64 (+ (+ tc 77824) off)))
+                    (let ((ent i64 (+ (+ tc 98304) off)))
                       (if (and (== (load i64 (i64->ptr ent) 16) n)
                                (== (load i64 (i64->ptr ent) 0) q0)
                                (== (load i64 (i64->ptr ent) 8) q1))
                         (ret (load val (i64->ptr ent) 24)))))
                   (tailcall "rt_w2p_sym_c2_miss" buf n q0 q1 off)))
 
-              ;; Frameless arbitrary-buffer symbol interning: 1..7B probes TC+73728 L1 cache with zero OOB loads,
-              ;; >= 8B tailcalls rt_intern_buf_long (which probes TC+77824 for 8..16B).
+              ;; Frameless arbitrary-buffer symbol interning: 1..7B probes the TC+81920 L1 cache with zero OOB loads,
+              ;; >= 8B tailcalls rt_intern_buf_long (which probes TC+98304 for 8..16B).
               (routine "rt_intern_buf_ptr" ((buf i64) (n i64)) -> (val)
                 (attrs noguard)
                 (if (u>= n 8)
@@ -3524,11 +3524,11 @@
                       (set! raw (or (zext i64 (load i32 bp 0))
                                     (shl (zext i64 (load i32 (ptr+ bp n) -4)) (shl (- n 4) 3))))))
                   (let* ((key i64 (or raw (shl n 56)))
-                         (off i64 (and (shr (* key -7046029254386353131) 52) 4080))
+                         (off i64 (and (shr (* key -7046029254386353131) 50) 16368))
                          (tc i64 (tc-load base))
                          (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
                     (if (== (load i64 (i64->ptr (+ tc 73712)) 0) ep)
-                      (let ((ent ptr (i64->ptr (+ (+ tc 73728) off))))
+                      (let ((ent ptr (i64->ptr (+ (+ tc 81920) off))))
                         (if (== (load i64 ent 0) key)
                           (ret (load val ent 8)))))
                     (tailcall "rt_w2p_sym_c1_ptr_miss" buf n key off))))
@@ -4141,12 +4141,12 @@
                   (set! i (+ i 1)))))
             (ret (if (> cnt 0) cnt 4))))))
 
-    ;; Reserve one CPU for the stealing caller and bound the persistent worker count.
+    ;; Upper bound (cap) on persistent pool workers for the allowed CPUs, one kept for the stealing caller.
     (routine "rt_w2p_pool_worker_count" () -> (i64)
       (attrs noguard)
       (let ((ncpu i64 (call "rt_w2p_count_allowed_cpus")))
         (if (<= ncpu 0) (set! ncpu (call "rt_w2p_count_online_cpus")))
-        (ret (if (<= ncpu 1) 1 (if (>= ncpu 8) 7 (- ncpu 1))))))
+        (ret (call "rt_w2p_pool_cap_of" ncpu))))
 
     ;; Choose worker / steal-scratch nursery size and mmap flags: preserve small semi-sizes (e.g. GC64K),
     ;; and cap at 16 MiB so worker heaps stay L3-resident during parallel compilation (avoiding page-fault
@@ -4755,11 +4755,11 @@
               (call-void "rt_w2p_fut_release_blk" blk)
               (ret payload))))))
 
-    ;; Worker thread entrypoint (arg_i64 unused = 0). On Linux --lib/.o alien_lib_shutdown raises rt_pool_stop: the
-    ;; worker leaves its loop and returns, so the pthread exits and shutdown joins it.
+    ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
+    ;; on Linux --lib/.o alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
-      (let ((l0_gen_seen i64 0))
+      (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
         (while (== 1 1)
           (impl
             (static (progn))
@@ -4842,6 +4842,7 @@
                       (progn (set! got_w 1) (break))))
                   (spin-hint)
                   (set! sp (+ sp 1)))
+                (if (== got_w 0) (set! trim_gen (call "rt_w2p_pool_park_trim" trim_gen l0_gen_seen)))
                 (if (== got_w 0)
                   (let ((ws2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0)))
                     (if (and (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0) l0_gen_seen)
@@ -4858,19 +4859,18 @@
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
 
-    ;; Keep any successfully cloned workers usable after a catch. No job has been published yet.
+    ;; Keep any successfully cloned workers usable after a catch, as the cap too (no later growth). No job is published.
     (routine "rt_w2p_pool_init_abort" ((spawned i64) (plk i64)) -> ()
       (attrs noguard noreturn)
       (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 spawned)
-      (if (> spawned 0)
-        (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 1))
+      (if (> spawned 0) (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 (or 1 (shl spawned 8))))
       (call-void "rt_spin_unlock" plk)
       (tailcall "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")))
 
-    ;; Initialize persistent work-steal pool (coalesced 2 MiB stack + 128 KiB TC per worker, lazy remset,
-    ;; 16 MiB MAP_NORESERVE nursery + 32 MiB MAP_NORESERVE old-gen when unconstrained).
-    ;; Map worker storage before cloning. Call before publishing a job or switching to scratch, so a failed
-    ;; start raises to the caller's xa-try without leaving either a live job or a detached catch frame.
+    ;; Start the persistent work-steal pool with up to 7 workers (2 MiB stack + 128 KiB TC, 16 MiB nursery and 32 MiB
+    ;; old-gen MAP_NORESERVE when unconstrained; staging descriptors 40B each: blk, ns, wsz, os, oe); rt_pool_inited
+    ;; records 1 | cap << 8 for rt_w2p_pool_grow (cap = the start size under finite rlimits). Call before publishing a
+    ;; job or switching to scratch, so a failed start raises to the caller's xa-try without a live job or catch frame.
     (routine "rt_pool_ensure_init" () -> ()
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0) (ret))
       (let ((plk i64 (sym-addr "rt_pool_lock")))
@@ -4878,9 +4878,9 @@
         (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
           (progn (call-void "rt_spin_unlock" plk) (ret)))
         (let-mv ((wsz0 i64) (mfl0 i64)) (call "rt_w2p_pool_nursery_sz")
-          (let* ((nw i64 (call "rt_w2p_pool_worker_count"))
+          (let* ((cap i64 (call "rt_w2p_pool_worker_count"))
+                 (nw i64 (if (> cap 7) 7 cap))
                  (nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
-                 ;; Per-worker staging descriptors (nw <= 7, 40B each: blk, ns, wsz, os, oe)
                  (descs i64 (ptr->i64 (alloca 280)))
                  (i i64 0))
             (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 nw)
@@ -5055,19 +5055,19 @@
                           (set! k (+ k 1)))
                         (call-void "rt_w2p_pool_init_abort" i plk))))))
               (set! i (+ i 1)))
-            (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 1)
+            (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 (or 1 (shl (if (== mfl0 16418) cap nw) 8)))
             (call-void "rt_spin_unlock" plk)))))
 
-    ;; Run a published L0 job across initialized workers and the caller's scratch heap.
+    ;; Run a published L0 job across the workers (grown toward its task count) and the caller's scratch heap.
     (routine "rt_w2p_pool_run_l0" ((job i64)) -> ()
-      (let ((save_buf i64 (ptr->i64 (alloca 2560)))
-            (jn i64 (load i64 (i64->ptr job) 8)))
+      (let ((save_buf i64 (ptr->i64 (alloca 2560))) (jn i64 (load i64 (i64->ptr job) 8)))
         (call-void "rt_w2p_pool_enter_steal" save_buf 0)
         (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_done")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_job")) 0 job)
         (xadd i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0 1)
         (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
         (sys-void futex (sym-addr "rt_pool_wake_seq") 129 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0 0 0)
+        (call-void "rt_w2p_pool_grow" (- jn 1))
         (while (== 1 1)
           (let ((idx i64 (xadd i64 (i64->ptr job) 16 1)))
             (if (u>= idx jn) (break))
@@ -5226,7 +5226,7 @@
                         (store i64 (i64->ptr (+ tc1 69680)) 0 0)
                         (store i64 (i64->ptr (+ tc1 69688)) 0 0))
                       (ret out))))
-                (let* ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                (let* ((nw i64 (call "rt_w2p_pool_chunk_workers"))
                        (nchunks i64 (shl (+ nw 1) 1))
                        (job i64 (call "rt_w2p_pool_prep_job" 3 nchunks l0lk))
                        (in_a i64 (load i64 (i64->ptr job) 32))
@@ -5241,7 +5241,7 @@
                     (set! c (+ c 1)))
                   (call-void "rt_w2p_pool_run_l0" job)
                   (let ((out_a i64 (load i64 (i64->ptr job) 40))
-                        (local_out i64 (ptr->i64 (alloca 128))))
+                        (local_out i64 (ptr->i64 (alloca 256))))
                     (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl nchunks 3))
                     (call-void "rt_w2p_tc_lock_clr" 4)
                     (call-void "rt_spin_unlock" l0lk)
@@ -6652,8 +6652,9 @@
                 (if (!= ok 0) (ret mv 1)))))
           (ret (nil) 0))))
 
-    ;; recv / recv-timeout pop the head envelope `(msg . nil)` of root-stash (every element is a pair, enforced by
-    ;; rt_b_recv_stash_put) and return its message; recv-match uses the envelopes as per-message identity tokens.
+    ;; recv / recv-timeout pop the head envelope `(msg . nil)` of root-stash and return its message; recv-match uses
+    ;; the envelopes as per-message identity tokens. Each pop checks that its envelope is a pair (O(1)), so
+    ;; rt_b_recv_stash_put need not walk the list and a guarded recv-match can reinstall its view in O(1).
     (routine "rt_b_recv" () -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
@@ -6662,6 +6663,7 @@
         (if (== (and (val->i64 st) 7) 1)
           (let ((hd val (load val (i64->ptr (- (val->i64 st) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (if (!= (and (val->i64 hd) 7) 1) (tailcall "rt_w2p_err_type_val"))
             (tc-store root-stash tl)
             (ret (load val (i64->ptr (- (val->i64 hd) 1)) 8)))))
       (let-mv ((mv val) (ok i64)) (call "rt_w2p_recv_mbox_impl" -1)
@@ -6675,10 +6677,12 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((st val (tc-load root-stash)))
           (if (== (and (val->i64 st) 7) 1)
-            (let ((hd val (load val (i64->ptr (- (val->i64 (load val (i64->ptr (- (val->i64 st) 1)) 8)) 1)) 8))
-                  (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (let* ((env val (load val (i64->ptr (- (val->i64 st) 1)) 8))
+                   (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+              (if (!= (and (val->i64 env) 7) 1) (tailcall "rt_w2p_err_type_val"))
               (tc-store root-stash tl)
-              (let ((ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
+              (let* ((hd val (load val (i64->ptr (- (val->i64 env) 1)) 8))
+                     (ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
                 (ret (call "rt_b_cons" ok_s hd))))))
         (let* ((m i64 (sar wm 3))
                (dl i64 0))
@@ -6700,22 +6704,17 @@
         (tc-store root-stash (nil))
         (ret (if (== (val->i64 st) 0) (nil) st))))
 
+    ;; Install lst (nil or a list of (msg . nil) envelopes, built only by compiler-generated recv-match code) as the
+    ;; root stash in O(1): readers check each envelope as they pop it, so a guarded recv-match can reinstall its
+    ;; cached view per guard without an O(N) walk. A stash allocated in the current arena marks that arena escaped.
     (routine "rt_b_recv_stash_put" ((lst val)) -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
         (tailcall "rt_w2p_sb_cap_err_val"))
       (if (!= (val->i64 lst) 7)
-        (let ((cur i64 (val->i64 lst))
-              (cnt i64 0))
-          (while (!= cur 7)
-            (if (!= (and cur 7) 1)
-              (tailcall "rt_w2p_err_type_val"))
-            (if (!= (and (load i64 (i64->ptr (- cur 1)) 8) 7) 1)
-              (tailcall "rt_w2p_err_type_val"))
-            (set! cnt (+ cnt 1))
-            (if (u> cnt 33554432)
-              (tailcall "rt_w2p_err_type_val"))
-            (set! cur (load i64 (i64->ptr (- cur 1)) 16)))
+        (progn
+          (if (!= (and (val->i64 lst) 7) 1)
+            (tailcall "rt_w2p_err_type_val"))
           (let ((ad i64 (tc-load arena-depth)))
             (if (> ad 0)
               (let ((tc i64 (tc-load base))
@@ -7696,6 +7695,152 @@
    ))
 
 ;;; ----------------------------------------------------------------------------
+;;; Group 5: Pool Growth, Chunking Width & Idle Heap Trim (Wave 2A)
+;;; ----------------------------------------------------------------------------
+
+;; Returns the pool sizing helpers: the worker cap, the pmap-vec chunking width, growth of a running pool toward a
+;; job's task count, and the park-time heap trim of idle workers.
+(def xa-air-rt-w2p-pool-grow-routines ()
+  '(
+    ;; Pool worker cap for ncpu allowed CPUs, one kept for the stealing caller: up to 15 workers on static ELF builds
+    ;; (rt_w2p_pool_grow adds those past the first 7; rt_pool_ensure_init keeps 7 under finite rlimits), 7 on other
+    ;; targets, because Linux --lib/.o shutdown joins at most the 8 threads recorded in rt_lib_pool_thr.
+    (routine "rt_w2p_pool_cap_of" ((ncpu i64)) -> (i64)
+      (attrs noguard)
+      (let ((lim i64 7))
+        (impl
+          (static (set! lim 15))
+          (portable (progn)))
+        (ret (if (<= ncpu 1) 1 (if (> ncpu lim) lim (- ncpu 1))))))
+
+    ;; Threads pmap-vec chunks for: the pool cap (at most 15, from rt_pool_inited) plus the caller gets two chunks each,
+    ;; so a job that grows the pool (rt_w2p_pool_grow) still balances across every thread.
+    (routine "rt_w2p_pool_chunk_workers" () -> (i64)
+      (attrs noguard)
+      (let ((cap i64 (shr (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 8)))
+        (ret (if (> cap 15) 15 (if (< cap 1) 1 cap)))))
+
+    ;; Grow the persistent pool toward `want` workers, bounded by the cap recorded in rt_pool_inited. The caller holds
+    ;; rt_pool_l0_lock and has already published its L0 job, so the running workers start on it while new ones are
+    ;; mapped and cloned: each new worker is counted in rt_pool_nworkers before it starts and then checks in to that
+    ;; job like any other (its first look at rt_pool_l0_gen sees the published generation, and the job stays published
+    ;; until every counted worker has checked in). A failed mapping or thread start ends growth for good (the cap drops
+    ;; to the current count) and the job runs on the workers it has.
+    (routine "rt_w2p_pool_grow" ((want i64)) -> ()
+      (attrs noguard)
+      (let* ((iv i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0))
+             (cap i64 (shr iv 8))
+             (tgt i64 (if (< want cap) want cap)))
+        (if (<= tgt (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0)) (ret))
+        (let ((plk i64 (sym-addr "rt_pool_lock")))
+          (call-void "rt_spin_lock" plk)
+          (let-mv ((wsz0 i64) (mfl0 i64)) (call "rt_w2p_pool_nursery_sz")
+            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                  (nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+                  (failed i64 0))
+              (while (< nw tgt)
+                (let ((blk i64 (sys mmap 0 2228224 3 34 -1 0))
+                      (ns i64 0)
+                      (wsz i64 wsz0)
+                      (mfl i64 mfl0))
+                  (if (or (<= blk 0) (u> blk -4096))
+                    (progn (set! failed 1) (break)))
+                  (if (< (sys mprotect blk 4096 0) 0)
+                    (progn (sys-void munmap blk 2228224) (set! failed 1) (break)))
+                  (set! ns (sys mmap 0 wsz 3 mfl -1 0))
+                  (if (and (or (<= ns 0) (u> ns -4096)) (!= mfl 34))
+                    (progn
+                      (set! wsz 16777216)
+                      (set! mfl 34)
+                      (set! ns (sys mmap 0 wsz 3 34 -1 0))))
+                  (if (or (<= ns 0) (u> ns -4096))
+                    (progn (sys-void munmap blk 2228224) (set! failed 1) (break)))
+                  (if (== mfl 16418)
+                    (call-void "rt_w1s_thp_hint" ns wsz 0))
+                  (let ((os i64 0)
+                        (oe i64 0))
+                    (if (== mfl 16418)
+                      (let* ((osz i64 (shl wsz 1))
+                             (om i64 (sys mmap 0 osz 3 16418 -1 0)))
+                        (if (and (> om 0) (u<= om -4096))
+                          (progn (set! os om) (set! oe (+ om osz))))))
+                    (let* ((lid i64 (call "rt_w2p_alloc_local_id"))
+                           (tc i64 (+ blk 2097152))
+                           (tp ptr (i64->ptr tc)))
+                      (store i64 tp 0 tc)
+                      (store i64 tp 8 (or (shl nid 32) (and lid 4294967295)))
+                      (store i64 tp 16 ns)
+                      (store i64 tp 24 (+ ns wsz))
+                      (store i64 tp 32 wsz)
+                      (store i64 tp 40 os)
+                      (store i64 tp 48 oe)
+                      (store i64 tp 56 os)
+                      (store i64 tp 64 0)
+                      (store i64 tp 72 0)
+                      (store i64 tp 80 wsz)
+                      (store i64 tp 120 0)
+                      (store i64 tp 136 0)
+                      (store val tp 232 (nil))
+                      (store val tp 240 (nil))
+                      (store val tp 248 (nil))
+                      (store val tp 256 (nil))
+                      (store i64 tp 272 2)
+                      (store i64 tp 504 (+ blk 131072))
+                      (store val tp 65480 (nil))
+                      (store i64 tp 69648 0)
+                      ;; Counted before it can run, so its check-in never outruns rt_pool_nworkers.
+                      (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 (+ nw 1))
+                      (let ((tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0)))
+                        (if (u> tid -4096)
+                          (progn
+                            (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 nw)
+                            (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
+                            (sys-void munmap ns wsz)
+                            (sys-void munmap blk 2228224)
+                            (set! failed 1)
+                            (break)))
+                        (impl
+                          (static (progn))
+                          (linux
+                            (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl nw 4)))))
+                              (store i64 ep 0 tid)
+                              (store i64 ep 8 tc)))))))
+                  (set! nw (+ nw 1))))
+              (if (!= failed 0)
+                (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 (or 1 (shl nw 8))))
+              (call-void "rt_spin_unlock" plk))))))
+
+    ;; Park-time heap trim of an idle pool worker, once per new L0 generation `gen` it saw (trim_gen: the generation of
+    ;; its last trim, -1 when disabled). The worker's tasks all ran rt_w2p_pool_reset_scratch, so nothing in its heap is
+    ;; live: MADV_DONTNEED drops the nursery past its first 2 MiB boundary at least 1 MiB in (whole huge pages) and the
+    ;; whole old generation, keeping the mappings and their huge-page advice. The worker frees the pages it touched on
+    ;; its own CPU under the shared mmap lock, instead of process exit freeing them remotely one by one, and a parked
+    ;; pool keeps no stale memory. Only static ELF builds with MAP_NORESERVE heaps (the pool premapped the old
+    ;; generation: unconstrained rlimits; never a --sandbox-worker, whose seccomp filter kills madvise) trim; a failed
+    ;; madvise returns -1 (disabled).
+    (routine "rt_w2p_pool_park_trim" ((trim_gen i64) (gen i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static (progn))
+        (portable (ret -1)))
+      (if (or (< trim_gen 0) (== trim_gen gen)) (ret trim_gen))
+      (if (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (ret -1))
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (os i64 (tc-load old-start))
+             (oe i64 (tc-load old-end))
+             (ks i64 (and (+ ns 3145727) -2097152))
+             (nlen i64 (and (- ne ks) -4096))
+             (olen i64 (and (- oe os) -4096)))
+        (if (== ns 0) (ret -1))
+        (if (and (u> ne ks) (> nlen 0))
+          (if (!= (sys madvise ks nlen 4) 0) (ret -1)))
+        (if (and (!= os 0) (u> oe os) (> olen 0))
+          (if (!= (sys madvise os olen 4) 0) (ret -1)))
+        (ret gen)))
+   ))
+
+;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Routines List
 ;;; ----------------------------------------------------------------------------
 
@@ -7706,4 +7851,5 @@
           (xa-air-rt-w2p-sym-routines)
           (xa-air-rt-w2p-pool-routines)
           (xa-air-rt-w2p-actor-routines)
-          (xa-air-rt-w2p-tcp-routines))))
+          (xa-air-rt-w2p-tcp-routines)
+          (xa-air-rt-w2p-pool-grow-routines))))
