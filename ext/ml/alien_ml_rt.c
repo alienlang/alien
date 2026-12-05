@@ -4,6 +4,9 @@
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
 #include "rt_tbe_ops.h"
+/* CR1-W2 begin */
+#include "rt_interact_ops.h"
+/* CR1-W2 end */
 #include "rt_dist.h"
 #include "rt_cuda_flash_attn.h"
 #include "rt_cuda_graph.h"
@@ -507,6 +510,9 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_cuda_streams_sync_comm(st);
     rt_dist_cleanup_all(st);
     rt_pool_destroy(&st->pool);
+    /* CR1-W2 begin */
+    rt_tbe_scratch_free(st);
+    /* CR1-W2 end */
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
     rt_host_pool_drain(st);
@@ -1581,6 +1587,34 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                                    rt_lookup_handle(st, hbo), spsw,
                                    B, T, D, (int)bits, (int)mode, out_h, errcode, errbuf, errsz);
     }
+    /* CR1-W2 begin */
+    if (strcmp(verb, "INTERACT_DOT_FWD") == 0) {
+        if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "INTERACT_DOT_FWD expects 5 args"); return false; }
+        uint64_t hd = 0, hs = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hd, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        int64_t B = 0, T = 0, D = 0;
+        if (!rt_parse_i64(toks[3], &B) || !rt_parse_i64(toks[4], &T) || !rt_parse_i64(toks[5], &D)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad INTERACT_DOT_FWD dims"); return false;
+        }
+        return rt_op_interact_dot_fwd(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
+                                      B, T, D, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "INTERACT_DOT_BWD") == 0) {
+        if (ntoks != 7) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "INTERACT_DOT_BWD expects 6 args"); return false; }
+        uint64_t hdo = 0, hd = 0, hs = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hdo, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hd, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        int64_t B = 0, T = 0, D = 0;
+        if (!rt_parse_i64(toks[4], &B) || !rt_parse_i64(toks[5], &T) || !rt_parse_i64(toks[6], &D)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad INTERACT_DOT_BWD dims"); return false;
+        }
+        return rt_op_interact_dot_bwd(st, rt_lookup_handle(st, hdo),
+                                      rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
+                                      B, T, D, out_h, errcode, errbuf, errsz);
+    }
+    /* CR1-W2 end */
     if (strcmp(verb, "CUDA_VEC_BIN") == 0) {
         if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_VEC_BIN expects 3 args"); return false; }
         if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_VEC_BIN requires CUDA"); return false; }
@@ -1730,6 +1764,9 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "UNIQUE_CONSECUTIVE") == 0 ||
            strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0 ||
            strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0 ||
+           /* CR1-W2 begin */
+           strcmp(v, "INTERACT_DOT_FWD") == 0 || strcmp(v, "INTERACT_DOT_BWD") == 0 ||
+           /* CR1-W2 end */
            strcmp(v, "CUDA_VEC_BIN") == 0 || strcmp(v, "CUDA_VEC_BCAST") == 0 ||
            strcmp(v, "CUDA_VEC_UNARY") == 0 || strcmp(v, "CUDA_TRIL_MASK") == 0 ||
            strcmp(v, "CUDA_COPY_STRIDED_F32") == 0 || strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 ||
@@ -2418,7 +2455,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
-                 "cpu_threads=%d session_dir=%s cache_dir=%s",
+                 /* CR1-W2 begin */
+                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu session_dir=%s cache_dir=%s",
+                 /* CR1-W2 end */
                  st->is_cuda ? "cuda" : "cpu",
                  st->is_cuda ? st->device_id : 0,
                  (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
@@ -2434,7 +2473,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cublas_calls, st->last_batch_ms,
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
-                 rt_pool_default_threads(), st->session_dir, st->cache_dir);
+                 /* CR1-W2 begin */
+                 rt_pool_default_threads(), st->pool.initialized ? st->pool.nthreads : 0,
+                 rt_tbe_scratch_bytes(st), st->session_dir, st->cache_dir);
+                 /* CR1-W2 end */
         send_ok(fd, req_id, payload);
         return true;
     }
@@ -3376,6 +3418,73 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
+    /* CR1-W2 begin */
+    if (strcmp(verb, "TBE_BWD_ADAGRAD_SR") == 0) {
+        if (ntoks != 21) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD_SR expects 18 args");
+            return true;
+        }
+        uint64_t hw = 0, ha = 0, hd = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
+        RtSlot *spsw = NULL;
+        int64_t B = 0, T = 0, D = 0, mode = 0, in_place = 0, sr_mode = 0;
+        uint64_t sr_seed = 0, sr_step = 0;
+        AlienArg lr_a, eps_a, wd_a;
+        if (!parse_opt_handle(toks[3], &hw) || !parse_opt_handle(toks[4], &ha) ||
+            !parse_opt_handle(toks[5], &hd) || !parse_opt_handle(toks[6], &hro) ||
+            !parse_opt_handle(toks[7], &hi) || !parse_opt_handle(toks[8], &hbo)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD_SR handle args");
+            return true;
+        }
+        if (strcmp(toks[9], "none") != 0) {
+            if (!parse_opt_handle(toks[9], &hpsw)) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD_SR psw handle");
+                return true;
+            }
+            spsw = rt_lookup_handle(st, hpsw);
+            if (!spsw) {
+                send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD_SR psw handle");
+                return true;
+            }
+        }
+        if (!rt_parse_i64(toks[10], &B) || !rt_parse_i64(toks[11], &T) || !rt_parse_i64(toks[12], &D) ||
+            !rt_parse_scalar_val(DT_F64, toks[13], &lr_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[14], &eps_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[15], &wd_a) ||
+            !rt_parse_i64(toks[16], &mode) || !rt_parse_i64(toks[17], &in_place) ||
+            !rt_parse_i64(toks[18], &sr_mode) ||
+            !rt_parse_u64(toks[19], &sr_seed) || !rt_parse_u64(toks[20], &sr_step) ||
+            (mode != 0 && mode != 1) || (in_place != 0 && in_place != 1) ||
+            (sr_mode != 0 && sr_mode != 1)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD_SR scalar args");
+            return true;
+        }
+        RtSlot *sw = rt_lookup_handle(st, hw);
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sd = rt_lookup_handle(st, hd);
+        if (!sw || !sa || !sd) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD_SR handle");
+            return true;
+        }
+        uint64_t out_w_h = hw, out_acc_h = ha;
+        int64_t active_rows = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_tbe_bwd_adagrad_ex(st, sw, sa, sd,
+                                      rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                      rt_lookup_handle(st, hbo), spsw,
+                                      B, T, D, lr_a.val.f64, eps_a.val.f64, wd_a.val.f64,
+                                      (int)mode, in_place != 0,
+                                      (int)sr_mode, sr_seed, sr_step,
+                                      &out_w_h, &out_acc_h, &active_rows,
+                                      errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[128];
+        snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_w_h, out_acc_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    /* CR1-W2 end */
     if (strcmp(verb, "TBE_QUANT_PACK") == 0) {
         if (ntoks != 7) {
             send_err(fd, req_id, 0, "ERR_PARSE", "TBE_QUANT_PACK expects 4 args");

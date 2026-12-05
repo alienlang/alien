@@ -843,6 +843,40 @@
                                         (str b) " " (str total-l) " " (str h) " " (str d) " "
                                         (str max-s) " " (str bias-h) " " (cdr scale-f) " "
                                         (str norm-mode) " " (if causal-p "1" "0")))))))
+        ;; CR1-W2 begin
+        ((eq op 'dot-interact-fwd)
+         (let* ((dense (car ins))
+                (sparse (car (cdr ins)))
+                (dsh (ten/tensor-shape dense))
+                (ssh (ten/tensor-shape sparse))
+                (b (car dsh))
+                (t-cnt (list-nth-i64 ssh 1))
+                (d (list-nth-i64 dsh 1)))
+           (cons 'ok (emit-op st (cat "INTERACT_DOT_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (str b) " " (str t-cnt) " " (str d))))))
+        ((eq op 'dot-interact-bwd)
+         (let* ((dense (car (cdr ins)))
+                (sparse (car (cdr (cdr ins))))
+                (dsh (ten/tensor-shape dense))
+                (ssh (ten/tensor-shape sparse))
+                (b (car dsh))
+                (t-cnt (list-nth-i64 ssh 1))
+                (d (list-nth-i64 dsh 1)))
+           (cons 'ok (emit-op st (cat "INTERACT_DOT_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (car (cdr (cdr in-refs))) " "
+                                      (str b) " " (str t-cnt) " " (str d))))))
+        ((eq op 'tbe-fwd)
+         (let* ((b (car attrs))
+                (t-cnt (car (cdr attrs)))
+                (d (car (cdr (cdr attrs))))
+                (mode-code (car (cdr (cdr (cdr attrs)))))
+                (psw-ref (if (pairp (cdr (cdr (cdr (cdr in-refs)))))
+                           (car (cdr (cdr (cdr (cdr in-refs)))))
+                           "none")))
+           (cons 'ok (emit-op st (cat "TBE_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                      (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
+                                      psw-ref " " (str b) " " (str t-cnt) " " (str d) " " (str mode-code))))))
+        ;; CR1-W2 end
         ((eq op 'concat)
          (let* ((axis (car attrs))
                 (first-sh (ten/tensor-shape (car ins)))
