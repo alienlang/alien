@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 257 fns, 23 structs | 46 effectful]
+% [Alien pure view (erlang) | 263 fns, 23 structs | 46 effectful]
 % effects: spawn=5
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -521,6 +521,13 @@ enc_frames_loop(Fs, Acc) ->
 quic_encode_frames(Fs) ->
     enc_frames_loop(Fs, nil).
 
+%% Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+%% received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+% local
+% -spec max_stream_count() -> integer().
+max_stream_count() ->
+    288230376151711744.
+
 %% Count a run of zero bytes (consecutive PADDING frames).
 % local
 % -spec zero_run(string(), integer(), integer()) -> integer().
@@ -528,6 +535,22 @@ zero_run(S, I, End) ->
     case ((I < End) andalso (al_at(S, I) =:= 0)) of
         true -> zero_run(S, al_wrap((I + 1)), End);
         false -> I
+    end.
+
+%% Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+%% 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+% local
+% -spec stream_count_at(string(), integer(), integer()) -> {integer(), integer()} | nil.
+stream_count_at(S, Off, End) ->
+    case al_truthy(vlq_ok(S, Off, End)) of
+        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
+        false -> case ((Off >= 0) andalso
+            (al_wrap((Off + 8)) =< End) andalso
+            (al_at(S, Off) =:= 208) andalso
+            (zero_run(S, al_wrap((Off + 1)), al_wrap((Off + 8))) =:= al_wrap((Off + 8)))) of
+            true -> al_cons(vlq_ceiling(), al_wrap((Off + 8)));
+            false -> nil
+        end
     end.
 
 %% Decode additional ACK ranges, rejecting any that would go below packet number zero.
@@ -725,25 +748,36 @@ dec_frame(S, P, End, Ft) ->
                                     false -> case (Ft =:= 17) of
                                         true -> dec_ints(S, P, End, 2, fun(V_3) -> {fmaxstreamdata, al_nth(0, V_3), al_nth(1, V_3)} end);
                                         false -> case ((Ft =:= 18) orelse (Ft =:= 19)) of
-                                            true -> dec_ints(S, P, End, 1, fun(V_4) -> {fmaxstreams, (Ft =:= 18), al_nth(0, V_4)} end);
+                                            true -> R = stream_count_at(S, P, End),
+                                            case (R =:= nil orelse R =:= []) of
+                                                true -> nil;
+                                                false -> al_cons({fmaxstreams, (Ft =:= 18), al_car(R)}, al_cdr(R))
+                                            end;
                                             false -> case (Ft =:= 21) of
-                                                true -> dec_ints(S, P, End, 2, fun(V_5) -> {fblocked, 21, al_nth(0, V_5), al_nth(1, V_5)} end);
-                                                false -> case ((Ft =:= 20) orelse (Ft =:= 22) orelse (Ft =:= 23)) of
-                                                    true -> dec_ints(S, P, End, 1, fun(V_6) -> {fblocked, Ft, 0, al_nth(0, V_6)} end);
-                                                    false -> case ((Ft =:= 26) orelse (Ft =:= 27)) of
-                                                        true -> case (al_wrap((P + 8)) > End) of
+                                                true -> dec_ints(S, P, End, 2, fun(V_4) -> {fblocked, 21, al_nth(0, V_4), al_nth(1, V_4)} end);
+                                                false -> case (Ft =:= 20) of
+                                                    true -> dec_ints(S, P, End, 1, fun(V_5) -> {fblocked, 20, 0, al_nth(0, V_5)} end);
+                                                    false -> case ((Ft =:= 22) orelse (Ft =:= 23)) of
+                                                        true -> R_1 = stream_count_at(S, P, End),
+                                                        case (R_1 =:= nil orelse R_1 =:= []) of
                                                             true -> nil;
-                                                            false ->
-                                                                al_cons(case (Ft =:= 26) of
+                                                            false -> al_cons({fblocked, Ft, 0, al_car(R_1)}, al_cdr(R_1))
+                                                        end;
+                                                        false -> case ((Ft =:= 26) orelse (Ft =:= 27)) of
+                                                            true -> case (al_wrap((P + 8)) > End) of
+                                                                true -> nil;
+                                                                false ->
+                                                                    al_cons(case (Ft =:= 26) of
     true -> {fpathchallenge, al_sub(S, P, al_wrap((P + 8)))};
     false -> {fpathresponse, al_sub(S, P, al_wrap((P + 8)))}
 end, al_wrap((P + 8)))
-                                                        end;
-                                                        false -> case ((Ft =:= 28) orelse (Ft =:= 29)) of
-                                                            true -> dec_close(S, P, End, (Ft =:= 29));
-                                                            false -> case (Ft =:= 30) of
-                                                                true -> al_cons({fhandshakedone}, P);
-                                                                false -> nil
+                                                            end;
+                                                            false -> case ((Ft =:= 28) orelse (Ft =:= 29)) of
+                                                                true -> dec_close(S, P, End, (Ft =:= 29));
+                                                                false -> case (Ft =:= 30) of
+                                                                    true -> al_cons({fhandshakedone}, P);
+                                                                    false -> nil
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -943,7 +977,7 @@ quic_parse_header(S, ShortDcidLen) ->
         false -> case ((al_at(S, 0) band 64) =:= 0) of
             true -> nil;
             false -> case ((al_at(S, 0) band 128) =:= 0) of
-                true -> case (N < al_wrap((1 + ShortDcidLen))) of
+                true -> case ((ShortDcidLen < 0) orelse (ShortDcidLen > 20) orelse (N < al_wrap((1 + ShortDcidLen)))) of
                     true -> nil;
                     false -> make_qhdr(nil, 3, al_sub(S, 1, al_wrap((1 + ShortDcidLen))), "", "", al_wrap((1 + ShortDcidLen)), N)
                 end;
@@ -1963,18 +1997,40 @@ tp_get(M, Id, Dflt) ->
             end
     end.
 
+%% Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+%% absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+% local
+% -spec tp_stream_count(#{integer() => string()}, integer(), integer()) -> integer().
+tp_stream_count(M, Id, Dflt) ->
+    case (not maps:is_key(Id, M)) of
+        true -> Dflt;
+        false ->
+            Raw = maps:get(Id, M, nil),
+            R = stream_count_at(Raw, 0, al_len(Raw)),
+            case ((not (R =:= nil orelse R =:= [])) andalso (al_cdr(R) =:= al_len(Raw))) of
+                true -> imin(al_car(R), max_stream_count());
+                false -> -1
+            end
+    end.
+
 %% Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
 %% not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
 % local
 % -spec apply_peer_tp(qconn(), #{integer() => string()}) -> qconn().
 apply_peer_tp(C, M) ->
     Fl = qconn_flow(C),
+    Idle = tp_get(M, 1, 0),
+    Udp = tp_get(M, 3, 65527),
     Md = tp_get(M, 4, 0),
     Bl = tp_get(M, 5, 0),
     Br = tp_get(M, 6, 0),
     Uni = tp_get(M, 7, 0),
-    Mb = tp_get(M, 8, 0),
-    Mu = tp_get(M, 9, 0),
+    Mb = tp_stream_count(M, 8, 0),
+    Mu = tp_stream_count(M, 9, 0),
+    Ade = tp_get(M, 10, 3),
+    Mad = tp_get(M, 11, 25),
+    Acl = tp_get(M, 14, 2),
+    MigBad = (maps:is_key(12, M) andalso (not (al_len(maps:get(12, M, nil)) =:= 0))),
     CidOk = (maps:is_key(15, M) andalso (maps:get(15, M, nil) =:= qconn_dcid(C))),
     OdcidOk = ((not al_truthy(qconn_client(C))) orelse
         (maps:is_key(0, M) andalso (maps:get(0, M, nil) =:= qconn_odcid(C)))),
@@ -1982,7 +2038,23 @@ apply_peer_tp(C, M) ->
         true -> (not maps:is_key(16, M));
         false -> (not (maps:is_key(0, M) orelse maps:is_key(2, M) orelse maps:is_key(13, M) orelse maps:is_key(16, M)))
     end,
-    Bad = ((Md < 0) orelse (Bl < 0) orelse (Br < 0) orelse (Uni < 0) orelse (Mb < 0) orelse (Mu < 0)),
+    Bad = case MigBad of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Idle < 0) orelse
+                (Udp < 1200) orelse
+                (Md < 0) orelse
+                (Bl < 0) orelse
+                (Br < 0) orelse
+                (Uni < 0) orelse
+                (Mb < 0) orelse
+                (Mu < 0) orelse
+                (Ade < 0) orelse
+                (Ade > 20) orelse
+                (Mad < 0) orelse
+                (Mad >= 16384) orelse
+                (Acl < 2))
+    end,
     case (al_truthy(Bad) orelse
         (not al_truthy(CidOk)) orelse
         (not al_truthy(OdcidOk)) orelse
@@ -2514,6 +2586,15 @@ detect_loss(C, I, Now) ->
 % local
 % -spec on_ack(qconn(), integer(), list({integer(), integer()}), integer()) -> qconn().
 on_ack(C, I, Rs, Now) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> fail(C, 7, "empty ACK ranges");
+        false -> on_ack_ne(C, I, Rs, Now)
+    end.
+
+%% on-ack body for a non-empty range list.
+% local
+% -spec on_ack_ne(qconn(), integer(), list({integer(), integer()}), integer()) -> qconn().
+on_ack_ne(C, I, Rs, Now) ->
     Sp = cspace(C, I),
     Largest = al_car(al_car(Rs)),
     case (Largest >= qspace_next_pn(Sp)) of
@@ -2812,7 +2893,7 @@ end)),
         true -> qflow_with_peer_uni_closed(Fl, Closed);
         false -> qflow_with_peer_bidi_closed(Fl, Closed)
     end,
-    case (al_wrap((Lim - Closed)) >= al_wrap(al_div(W, 2))) of
+    case (al_wrap((Lim - Closed)) >= imax(1, al_wrap(al_div(W, 2)))) of
         true -> qconn_with_flow(C, Fl1);
         false ->
             Nl = al_wrap((Closed + W)),
@@ -3120,6 +3201,49 @@ count_path_resps(Fs, Acc) ->
             )
     end.
 
+%% Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+%% stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+% local
+% -spec on_blocked(qconn(), integer(), integer()) -> qconn().
+on_blocked(C, Kind, Sid) ->
+    case ((Kind =:= 20) orelse (Kind =:= 22) orelse (Kind =:= 23)) of
+        true -> C;
+        false -> case (Kind =:= 21) of
+            true -> Local = local_sid(C, Sid),
+            Uni = uni_sid(Sid),
+            Fl = qconn_flow(C),
+            Idx = (Sid bsr 2),
+            case (al_truthy(Local) andalso al_truthy(Uni)) of
+                true -> fail(C, 5, "STREAM_DATA_BLOCKED on send-only stream");
+                false -> case maps:is_key(Sid, qconn_streams(C)) of
+                    true -> C;
+                    false -> case al_truthy(Local) of
+                        true -> case (Idx < qflow_next_bidi(Fl)) of
+                            true -> C;
+                            false -> fail(C, 5, "STREAM_DATA_BLOCKED on unopened stream")
+                        end;
+                        false -> Cnt = case al_truthy(Uni) of
+                            true -> qflow_peer_uni_count(Fl);
+                            false -> qflow_peer_bidi_count(Fl)
+                        end,
+                        Mlim = case al_truthy(Uni) of
+                            true -> qflow_our_max_uni(Fl);
+                            false -> qflow_our_max_bidi(Fl)
+                        end,
+                        case (Idx < Cnt) of
+                            true -> C;
+                            false -> case (Idx >= Mlim) of
+                                true -> fail(C, 4, "stream limit exceeded");
+                                false -> open_peer_streams(C, Uni, Cnt, Idx)
+                            end
+                        end
+                    end
+                end
+            end;
+            false -> C
+        end
+    end.
+
 %% Process an application-space-only frame.
 % local
 % -spec on_app_frame(qconn(), qframe()) -> qconn().
@@ -3143,13 +3267,15 @@ on_app_frame(C, F) ->
             false -> on_max_stream_data(C1_1, Sid_3, N_1)
         end;
         {fmaxstreams, Bidi, N_2} -> Fl_1 = qconn_flow(C),
+        Lim = imin(N_2, max_stream_count()),
         qconn_with_flow(
             C,
             case al_truthy(Bidi) of
-                true -> qflow_with_peer_max_bidi(Fl_1, imax(N_2, qflow_peer_max_bidi(Fl_1)));
-                false -> qflow_with_peer_max_uni(Fl_1, imax(N_2, qflow_peer_max_uni(Fl_1)))
+                true -> qflow_with_peer_max_bidi(Fl_1, imax(Lim, qflow_peer_max_bidi(Fl_1)));
+                false -> qflow_with_peer_max_uni(Fl_1, imax(Lim, qflow_peer_max_uni(Fl_1)))
             end
         );
+        {fblocked, Kind, Sid_4, _} -> on_blocked(C, Kind, Sid_4);
         {fpathchallenge, D_1} -> on_path_challenge(C, D_1);
         {fnewtoken, _} -> case al_truthy(qconn_client(C)) of
             true -> C;
@@ -3821,7 +3947,7 @@ consume_credit(C, St, N) ->
     Cw = quicconfig_max_data(qconn_cfg(C)),
     Read = al_wrap((qstream_rx_read(St) + N)),
     Bump = ((qstream_rx_fin(St) < 0) andalso
-        (al_wrap((qstream_rx_max(St) - Read)) < al_wrap(al_div(W, 2)))),
+        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2))))),
     St2 = qstream_with_rx_max(
         qstream_with_rx_read(St, Read),
         case al_truthy(Bump) of
@@ -3835,7 +3961,7 @@ consume_credit(C, St, N) ->
     end,
     Fl = qconn_flow(C1),
     Tot = al_wrap((qflow_rx_read(Fl) + N)),
-    Cbump = (al_wrap((qflow_rx_max_data(Fl) - Tot)) < al_wrap(al_div(Cw, 2))),
+    Cbump = (al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))),
     Fl2 = qflow_with_rx_max_data(
         qflow_with_rx_read(Fl, Tot),
         case al_truthy(Cbump) of
@@ -4175,7 +4301,11 @@ check_close(C, Now) ->
         true ->
             case (Ep =:= nil orelse Ep =:= []) of
                 true -> nil;
-                false -> (Ep ! {qconndown, [qconn_scid(C2), qconn_odcid(C2)]})
+                false ->
+                    (Ep ! {qconndown, case (qconn_state(C2) =:= 2) of
+    true -> [qconn_odcid(C2)];
+    false -> [qconn_scid(C2), qconn_odcid(C2)]
+end})
             end,
             qconn_with_linger(
                 C2,
@@ -4266,7 +4396,9 @@ conn_loop(C) ->
                 (qconn_reads(C) ++ [make_qpend(Reply_2, Tag_2, Sid_1, deadline_after(sys_time_ns(), Tmo))])
             )
         );
-        {qreset, Reply_3, Tag_3, Sid_2, Code} -> Ok = ((qconn_state(C) =:= 1) andalso maps:is_key(Sid_2, qconn_streams(C))),
+        {qreset, Reply_3, Tag_3, Sid_2, Code} -> Ok = ((qconn_state(C) =:= 1) andalso
+            maps:is_key(Sid_2, qconn_streams(C)) andalso
+            (not (al_truthy(uni_sid(Sid_2)) andalso (not al_truthy(local_sid(C, Sid_2)))))),
         (Reply_3 ! {qrbool, Tag_3, Ok}),
         conn_step(
             case al_truthy(Ok) of
@@ -4504,18 +4636,33 @@ keys_of(Conns, Ks, P, Acc) ->
         end
     end.
 
-%% A server connection actor exited: forget it and every routing entry still pointing at it.
+%% Remove a dead server connection pid from the pending accept queue.
+% local
+% -spec drop_pid(list(pid()), pid(), list(pid())) -> list(pid()).
+drop_pid(Ps, P, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ps) =:= P) of
+            true -> drop_pid(al_cdr(Ps), P, Acc);
+            false -> drop_pid(al_cdr(Ps), P, al_cons(al_car(Ps), Acc))
+        end
+    end.
+
+%% A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
 % local
 % -spec ep_down(qep(), pid()) -> qep().
 ep_down(Ep, P) ->
     Conns = qep_conns(Ep),
     Live = qep_live(Ep),
-    qep_with_live(
-        qep_with_conns(Ep, ep_forget(Conns, keys_of(Conns, maps:keys(Conns), P, nil))),
-        case maps:is_key(P, Live) of
-            true -> maps:remove(P, Live);
-            false -> Live
-        end
+    qep_with_ready(
+        qep_with_live(
+            qep_with_conns(Ep, ep_forget(Conns, keys_of(Conns, maps:keys(Conns), P, nil))),
+            case maps:is_key(P, Live) of
+                true -> maps:remove(P, Live);
+                false -> Live
+            end
+        ),
+        drop_pid(qep_ready(Ep), P, nil)
     ).
 
 %% Remove routing entries of a closed connection.
@@ -4641,11 +4788,17 @@ ep_loop(Ep, Rd) ->
                     ),
                     Rd
                 );
-                {qstop, Reply_2, Tag_2} -> ep_close_all(maps:keys(qep_live(Ep)), nil),
-                ep_loop(
-                    qep_with_stopping(Ep, make_qpend(Reply_2, Tag_2, -1, deadline_after(sys_time_ns(), 3000))),
-                    Rd
-                );
+                {qstop, Reply_2, Tag_2} -> case (not al_null(qep_stopping(Ep))) of
+                    true ->
+                        (Reply_2 ! {qrbool, Tag_2, nil}),
+                        ep_loop(Ep, Rd);
+                    false ->
+                        ep_close_all(maps:keys(qep_live(Ep)), nil),
+                        ep_loop(
+                            qep_with_stopping(Ep, make_qpend(Reply_2, Tag_2, -1, deadline_after(sys_time_ns(), 3000))),
+                            Rd
+                        )
+                end;
                 _ -> ep_loop(Ep, Rd)
             after Ms ->
                 ep_loop(ep_service(Ep, qep_waiters(Ep), nil, sys_time_ns()), Rd)
