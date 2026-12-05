@@ -4821,7 +4821,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
 #ifndef ALIEN_ML_RT_LIBRARY
 int main(int argc, char **argv) {
     pid_t orig_ppid = getppid();
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    rt_set_parent_death_sigterm(orig_ppid);
     if (getppid() != orig_ppid) _exit(0);
 
     struct sigaction sa;
@@ -4919,7 +4919,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_fd = rt_socket_cloexec(AF_UNIX, SOCK_STREAM, false);
     if (srv_fd < 0) {
         fprintf(stderr, "[alien-ml-rt] socket failed: %s\n", strerror(errno));
         rt_cleanup_all(st, -1, -1);
@@ -4951,7 +4951,7 @@ int main(int argc, char **argv) {
     g_wire_st = st;
     int cli_fd = -1;
     while (!g_stop) {
-        cli_fd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
+        cli_fd = rt_accept_cloexec(srv_fd);
         if (cli_fd < 0) {
             if (errno == EINTR) continue;
             break;
