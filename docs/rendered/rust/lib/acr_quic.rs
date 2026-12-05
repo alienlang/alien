@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 262 fns, 23 structs | 46 effectful]
+// [Alien pure view (rust) | 270 fns, 24 structs | 46 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1191,6 +1191,14 @@ pub mod acr_quic {
         QSent { pn, time, size, frames }
     }
 
+    /// Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+    /// tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ChunkTree {
+        CkTip,
+        CkNode(Box<ChunkTree>, i64, String, Box<ChunkTree>, i64, i64),
+    }
+
     /// One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
     /// stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
     pub struct QSpace {
@@ -1203,14 +1211,14 @@ pub mod acr_quic {
         pub sent: HashMap<i64, QSent>,
         pub pending: Vec<QFrame>,
         pub crypto_tx: i64,
-        pub crypto_rx: HashMap<i64, String>,
+        pub crypto_rx: ChunkTree,
         pub crypto_rx_off: i64,
         pub crypto_buf: String,
         pub tx: QKeys,
         pub rx: QKeys,
     }
 
-    pub fn make_qspace(next_pn: i64, largest_rx: i64, rx_ranges: Vec<(i64, i64)>, rx_floor: i64, ack_pending: bool, largest_acked: i64, sent: HashMap<i64, QSent>, pending: Vec<QFrame>, crypto_tx: i64, crypto_rx: HashMap<i64, String>, crypto_rx_off: i64, crypto_buf: String, tx: QKeys, rx: QKeys) -> QSpace {
+    pub fn make_qspace(next_pn: i64, largest_rx: i64, rx_ranges: Vec<(i64, i64)>, rx_floor: i64, ack_pending: bool, largest_acked: i64, sent: HashMap<i64, QSent>, pending: Vec<QFrame>, crypto_tx: i64, crypto_rx: ChunkTree, crypto_rx_off: i64, crypto_buf: String, tx: QKeys, rx: QKeys) -> QSpace {
         QSpace { next_pn, largest_rx, rx_ranges, rx_floor, ack_pending, largest_acked, sent, pending, crypto_tx, crypto_rx, crypto_rx_off, crypto_buf, tx, rx }
     }
 
@@ -1224,7 +1232,7 @@ pub mod acr_quic {
         pub tx_fin_sent: bool,
         pub tx_max: i64,
         pub tx_reset: bool,
-        pub rx_chunks: HashMap<i64, String>,
+        pub rx_chunks: ChunkTree,
         pub rx_off: i64,
         pub rx_ready: Vec<String>,
         pub rx_ready_len: i64,
@@ -1236,7 +1244,7 @@ pub mod acr_quic {
         pub fin_delivered: bool,
     }
 
-    pub fn make_qstream(id: i64, tx_buf: String, tx_off: i64, tx_fin: bool, tx_fin_sent: bool, tx_max: i64, tx_reset: bool, rx_chunks: HashMap<i64, String>, rx_off: i64, rx_ready: Vec<String>, rx_ready_len: i64, rx_fin: i64, rx_high: i64, rx_max: i64, rx_read: i64, rx_reset: i64, fin_delivered: bool) -> QStream {
+    pub fn make_qstream(id: i64, tx_buf: String, tx_off: i64, tx_fin: bool, tx_fin_sent: bool, tx_max: i64, tx_reset: bool, rx_chunks: ChunkTree, rx_off: i64, rx_ready: Vec<String>, rx_ready_len: i64, rx_fin: i64, rx_high: i64, rx_max: i64, rx_read: i64, rx_reset: i64, fin_delivered: bool) -> QStream {
         QStream { id, tx_buf, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered }
     }
 
@@ -1382,7 +1390,22 @@ pub mod acr_quic {
     /// Fresh packet number space with the given keys.
     // local
     fn new_space(tx: QKeys, rx: QKeys) -> QSpace {
-        make_qspace(0, -1, None, 0, None, -1, HashMap::new(), None, 0, HashMap::new(), 0, "", tx, rx)
+        make_qspace(
+            0,
+            -1,
+            None,
+            0,
+            None,
+            -1,
+            HashMap::new(),
+            None,
+            0,
+            acr_quic::ChunkTree::CkTip,
+            0,
+            "",
+            tx,
+            rx
+        )
     }
 
     /// Fresh stream with the given send and receive limits.
@@ -1396,7 +1419,7 @@ pub mod acr_quic {
             None,
             tx_max,
             None,
-            HashMap::new(),
+            acr_quic::ChunkTree::CkTip,
             0,
             None,
             0,
@@ -1706,13 +1729,13 @@ pub mod acr_quic {
     /// Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
     /// newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
     pub struct RxIns {
-        pub chunks: HashMap<i64, String>,
+        pub chunks: ChunkTree,
         pub off: i64,
         pub data: Vec<String>,
         pub ok: bool,
     }
 
-    pub fn make_rxins(chunks: HashMap<i64, String>, off: i64, data: Vec<String>, ok: bool) -> RxIns {
+    pub fn make_rxins(chunks: ChunkTree, off: i64, data: Vec<String>, ok: bool) -> RxIns {
         RxIns { chunks, off, data, ok }
     }
 
@@ -1730,79 +1753,266 @@ pub mod acr_quic {
         256
     }
 
-    /// Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
+    /// Height of a chunk tree (0 when empty).
     // local
-    fn cut_piece(a: i64, d: String, k: i64, e: i64, acc: Vec<(i64, String)>) -> Vec<(i64, String)> {
-        let b = al_wrap((a + d.len()));
-        if ((b <= k) || (a >= e)) {
-            cons(cons(a, d), acc)
+    fn ck_height(ck: ChunkTree) -> i64 {
+        match ck {
+            acr_quic::ChunkTree::CkNode(_, _, _, _, h, _) => {
+                h
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+    // local
+    fn ck_count(ck: ChunkTree) -> i64 {
+        match ck {
+            acr_quic::ChunkTree::CkNode(_, _, _, _, _, n) => {
+                n
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Node over two subtrees with its cached height and chunk count.
+    // local
+    fn ck_node(l: ChunkTree, k: i64, v: String, r: ChunkTree) -> ChunkTree {
+        acr_quic::ChunkTree::CkNode(
+            Box::new(l),
+            k,
+            v,
+            Box::new(r),
+            al_wrap((1 + imax(ck_height(l), ck_height(r)))),
+            al_wrap((1 + al_wrap((ck_count(l) + ck_count(r)))))
+        )
+    }
+
+    /// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+    // local
+    fn ck_balance(l: ChunkTree, k: i64, v: String, r: ChunkTree) -> ChunkTree {
+        let hl = ck_height(l);
+        let hr = ck_height(r);
+        if (hl > al_wrap((hr + 1))) {
+            match l {
+                acr_quic::ChunkTree::CkNode(ll, lk, lv, lr, _, _) => {
+                    if (ck_height(ll) >= ck_height(lr)) {
+                        ck_node(ll, lk, lv, ck_node(lr, k, v, r))
+                    } else {
+                        match lr {
+                            acr_quic::ChunkTree::CkNode(ml, mk, mv, mr, _, _) => {
+                                ck_node(ck_node(ll, lk, lv, ml), mk, mv, ck_node(mr, k, v, r))
+                            }
+                            _ => {
+                                ck_node(l, k, v, r)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    ck_node(l, k, v, r)
+                }
+            }
+        } else if (hr > al_wrap((hl + 1))) {
+            match r {
+                acr_quic::ChunkTree::CkNode(rl, rk, rv, rr, _, _) => {
+                    if (ck_height(rr) >= ck_height(rl)) {
+                        ck_node(ck_node(l, k, v, rl), rk, rv, rr)
+                    } else {
+                        match rl {
+                            acr_quic::ChunkTree::CkNode(ml, mk, mv, mr, _, _) => {
+                                ck_node(ck_node(l, k, v, ml), mk, mv, ck_node(mr, rk, rv, rr))
+                            }
+                            _ => {
+                                ck_node(l, k, v, r)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    ck_node(l, k, v, r)
+                }
+            }
         } else {
+            ck_node(l, k, v, r)
+        }
+    }
+
+    /// Insert the chunk v starting at k (replacing a chunk with an equal start).
+    // local
+    fn ck_put(ck: ChunkTree, k: i64, v: String) -> ChunkTree {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, k0, v0, r, _, _) => {
+                if (k < k0) {
+                    ck_balance(ck_put(l, k, v), k0, v0, r)
+                } else if (k > k0) {
+                    ck_balance(l, k0, v0, ck_put(r, k, v))
+                } else {
+                    ck_node(l, k, v, r)
+                }
+            }
+            _ => {
+                ck_node(acr_quic::ChunkTree::CkTip, k, v, acr_quic::ChunkTree::CkTip)
+            }
+        }
+    }
+
+    /// Lowest chunk as (start . data), or nil when the tree is empty.
+    // local
+    fn ck_min(ck: ChunkTree) -> Option<(i64, String)> {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, k, v, _, _, _) => {
+                if (ck_count(l) == 0) {
+                    cons(k, v)
+                } else {
+                    ck_min(l)
+                }
+            }
+            _ => {
+                None
+            }
+        }
+    }
+
+    /// Tree without its lowest chunk.
+    // local
+    fn ck_drop_min(ck: ChunkTree) -> ChunkTree {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, k, v, r, _, _) => {
+                if (ck_count(l) == 0) {
+                    r
+                } else {
+                    ck_balance(ck_drop_min(l), k, v, r)
+                }
+            }
+            _ => {
+                ck
+            }
+        }
+    }
+
+    /// Chunk with the greatest start at or below x as (start . data), else best.
+    // local
+    fn ck_floor(ck: ChunkTree, x: i64, best: Option<(i64, String)>) -> Option<(i64, String)> {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, k, v, r, _, _) => {
+                if (k == x) {
+                    cons(k, v)
+                } else if (k < x) {
+                    ck_floor(r, x, cons(k, v))
+                } else {
+                    ck_floor(l, x, best)
+                }
+            }
+            _ => {
+                best
+            }
+        }
+    }
+
+    /// Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+    // local
+    fn ck_range(ck: ChunkTree, lo: i64, hi: i64, acc: Vec<(i64, String)>) -> Vec<(i64, String)> {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, k, v, r, _, _) => {
+                let acc1 = (if (al_wrap((k + 1)) < hi) { ck_range(r, lo, hi, acc) } else { acc });
+                let acc2 = (if ((k >= lo) && (k < hi)) { cons(cons(k, v), acc1) } else { acc1 });
+                if (k > lo) {
+                    ck_range(l, lo, hi, acc2)
+                } else {
+                    acc2
+                }
+            }
+            _ => {
+                acc
+            }
+        }
+    }
+
+    /// Total bytes buffered in a chunk tree.
+    // local
+    fn ck_bytes(ck: ChunkTree) -> i64 {
+        match ck {
+            acr_quic::ChunkTree::CkNode(l, _, v, r, _, _) => {
+                al_wrap((v.len() + al_wrap((ck_bytes(l) + ck_bytes(r)))))
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+    /// uncovered from a onward, prepended to acc.
+    // local
+    fn gap_pieces(d: String, off: i64, end: i64, a: i64, cs: Vec<(i64, String)>, acc: Vec<(i64, String)>) -> Vec<(i64, String)> {
+        if cs.is_none() {
+            if (a < end) {
+                cons(
+                    cons(
+                        a,
+                        (&d[al_wrap((a - off))..al_wrap((end - off))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    ),
+                    acc
+                )
+            } else {
+                acc
+            }
+        } else {
+            let k = head(head(cs));
             let acc1 = if (a < k) {
                 cons(
-                    cons(a, (&d[0..al_wrap((k - a))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    cons(
+                        a,
+                        (&d[al_wrap((a - off))..al_wrap((k - off))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    ),
                     acc
                 )
             } else {
                 acc
             };
-            if (b > e) {
-                cons(
-                    cons(
-                        e,
-                        (&d[al_wrap((e - a))..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    ),
-                    acc1
-                )
-            } else {
-                acc1
-            }
+            gap_pieces(d, off, end, imax(a, al_wrap((k + tail(head(cs)).len()))), tail(cs), acc1)
         }
     }
 
-    /// Cut every pending piece by the buffered range [k, e).
+    /// Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+    /// chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
     // local
-    fn cut_all(ps: Vec<(i64, String)>, k: i64, e: i64, acc: Vec<(i64, String)>) -> Vec<(i64, String)> {
+    fn uncovered_pieces(ck: ChunkTree, off: i64, d: String) -> Vec<(i64, String)> {
+        let end = al_wrap((off + d.len()));
+        let p = ck_floor(ck, off, None);
+        let a = (if p.is_none() { off } else { imax(off, al_wrap((head(p) + tail(p).len()))) });
+        gap_pieces(d, off, end, a, ck_range(ck, al_wrap((off + 1)), end, None), None)
+    }
+
+    /// Store disjoint pieces in the chunk tree.
+    // local
+    fn put_pieces(ck: ChunkTree, ps: Vec<(i64, String)>) -> ChunkTree {
         if ps.is_none() {
-            acc
+            ck
         } else {
-            cut_all(tail(ps), k, e, cut_piece(head(head(ps)), tail(head(ps)), k, e, acc))
+            put_pieces(ck_put(ck, head(head(ps)), tail(head(ps))), tail(ps))
         }
     }
 
-    /// Remove every already-buffered byte from the pieces so stored chunks never overlap.
-    // local
-    fn trim_pieces(ks: Vec<i64>, chunks: HashMap<i64, String>, ps: Vec<(i64, String)>) -> Vec<(i64, String)> {
-        if (ks.is_none() || ps.is_none()) {
-            ps
-        } else {
-            trim_pieces(tail(ks), chunks, cut_all(ps, head(ks), al_wrap((head(ks) + chunks.get(head(ks)).len())), None))
-        }
-    }
-
-    /// Store disjoint pieces in the chunk map.
-    // local
-    fn put_pieces(chunks: HashMap<i64, String>, ps: Vec<(i64, String)>) -> HashMap<i64, String> {
-        if ps.is_none() {
-            chunks
-        } else {
-            put_pieces(map_put(chunks, head(head(ps)), tail(head(ps))), tail(ps))
-        }
-    }
-
-    /// Drop buffered chunks that start below end (newly covered by contiguous data), returning
+    /// Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
     /// (chunks . tail) where tail is the part of the one chunk that may straddle end.
     // local
-    fn absorb(ks: Vec<i64>, chunks: HashMap<i64, String>, end: i64, tail_2: String) -> (HashMap<i64, String>, String) {
-        if ks.is_none() {
-            cons(chunks, tail_2)
+    fn absorb(ck: ChunkTree, end: i64, tail_2: String) -> (ChunkTree, String) {
+        let m = ck_min(ck);
+        if m.is_none() {
+            cons(ck, tail_2)
         } else {
-            let k = head(ks);
+            let k = head(m);
+            let x = tail(m);
             if (k >= end) {
-                absorb(tail(ks), chunks, end, tail_2)
+                cons(ck, tail_2)
             } else {
-                let x = chunks.get(k);
-                let e = al_wrap((k + x.len()));
-                absorb(tail(ks), map_del(chunks, k), end, if (e > end) {
+                absorb(ck_drop_min(ck), end, if (al_wrap((k + x.len())) > end) {
                     (&x[al_wrap((end - k))..x.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 } else {
                     tail_2
@@ -1811,36 +2021,39 @@ pub mod acr_quic {
         }
     }
 
-    /// Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
+    /// Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
     // local
-    fn reasm_drain(chunks: HashMap<i64, String>, rxo: i64, acc: Vec<String>) -> RxIns {
-        if (!chunks.contains_key(rxo)) {
-            make_rxins(chunks, rxo, reverse(acc), true)
+    fn reasm_drain(ck: ChunkTree, rxo: i64, acc: Vec<String>) -> RxIns {
+        let m = ck_min(ck);
+        if m.is_none() {
+            make_rxins(ck, rxo, reverse(acc), true)
+        } else if (!(head(m) == rxo)) {
+            make_rxins(ck, rxo, reverse(acc), true)
         } else {
-            let d = chunks.get(rxo);
-            reasm_drain(map_del(chunks, rxo), al_wrap((rxo + d.len())), cons(d, acc))
+            reasm_drain(ck_drop_min(ck), al_wrap((rxo + tail(m).len())), cons(tail(m), acc))
         }
     }
 
     /// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
     /// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
     /// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-    /// buffered chunk or spends the chunk cap.
+    /// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+    /// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
     // local
-    fn reasm_insert(chunks: HashMap<i64, String>, rxo: i64, off: i64, d: String, cap: i64) -> RxIns {
+    fn reasm_insert(chunks: ChunkTree, rxo: i64, off: i64, d: String, cap: i64) -> RxIns {
         let end = al_wrap((off + d.len()));
         if ((d.len() == 0) || (end <= rxo)) {
             make_rxins(chunks, rxo, None, true)
         } else if (off <= rxo) {
             let head_2 = (&d[al_wrap((rxo - off))..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let ab = (if (chunks.len() == 0) { cons(chunks, "") } else { absorb(map_keys(chunks), chunks, end, "") });
+            let ab = absorb(chunks, end, "");
             let first = (if (tail(ab).len() == 0) { vec![head_2] } else { vec![tail(ab), head_2] });
             reasm_drain(head(ab), al_wrap((end + tail(ab).len())), first)
         } else {
-            let ps = trim_pieces(map_keys(chunks), chunks, vec![cons(off, d)]);
+            let ps = uncovered_pieces(chunks, off, d);
             if ps.is_none() {
                 make_rxins(chunks, rxo, None, true)
-            } else if (al_wrap((chunks.len() + ps.len())) > cap) {
+            } else if (al_wrap((ck_count(chunks) + ps.len())) > cap) {
                 make_rxins(chunks, rxo, None, None)
             } else {
                 make_rxins(put_pieces(chunks, ps), rxo, None, true)
@@ -2926,7 +3139,7 @@ pub mod acr_quic {
                         qstream_with_rx_ready(qstream_with_rx_fin(qstream_with_rx_reset(st, code), final_), None),
                         0
                     ),
-                    HashMap::new()
+                    acr_quic::ChunkTree::CkTip
                 );
                 let c1 = qconn_with_flow(put_stream(c, st2), qflow_with_rx_data(fl, rxd));
                 let c2 = consume_credit(c1, st2, imax(0, al_wrap((final_ - qstream_rx_read(st)))));
@@ -3327,16 +3540,6 @@ pub mod acr_quic {
         }
     }
 
-    /// Total bytes buffered in a reassembly chunk map.
-    // local
-    fn map_bytes(m: HashMap<i64, String>, ks: Vec<i64>, acc: i64) -> i64 {
-        if ks.is_none() {
-            acc
-        } else {
-            map_bytes(m, tail(ks), al_wrap((acc + m.get(head(ks)).len())))
-        }
-    }
-
     /// Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
     // local
     fn stream_totals(c: QConn, ks: Vec<i64>, b: i64, n: i64, off: i64) -> Vec<i64> {
@@ -3345,7 +3548,7 @@ pub mod acr_quic {
         } else {
             let st = qconn_streams(c).get(head(ks));
             let ch = qstream_rx_chunks(st);
-            stream_totals(c, tail(ks), al_wrap((b + map_bytes(ch, map_keys(ch), 0))), al_wrap((n + ch.len())), al_wrap((off + qstream_rx_off(st))))
+            stream_totals(c, tail(ks), al_wrap((b + ck_bytes(ch))), al_wrap((n + ck_count(ch))), al_wrap((off + qstream_rx_off(st))))
         }
     }
 
@@ -3365,8 +3568,8 @@ pub mod acr_quic {
             close_space(c),
             qconn_streams(c).len(),
             qflow_rx_data(qconn_flow(c)),
-            al_wrap((nth(0, tot) + map_bytes(cr, map_keys(cr), 0))),
-            al_wrap((nth(1, tot) + cr.len())),
+            al_wrap((nth(0, tot) + ck_bytes(cr))),
+            al_wrap((nth(1, tot) + ck_count(cr))),
             al_wrap((nth(2, tot) + qspace_crypto_rx_off(sp))),
             qconn_new_streams(c).len(),
             qspace_pending(qconn_sp2(c)).len()
