@@ -2919,7 +2919,8 @@
     (bytes-concat (reverse acc))
     (u8-vec-to-str-loop v (fx+ i 1) n (cons (bytes-byte (at v i)) acc))))
 
-;; Compute canonical exact_markdown::wire::style JSON for source and optional UTF-16 reveal range.
+;; Compute canonical exact_markdown::wire::style JSON for source and optional UTF-16 reveal range; raises an error
+;; (fail closed) for sources over 268435456 bytes, invalid UTF-8, or reveal offsets outside u32 (exact-md-check-input).
 (def exact-md-style-json ((source str) (has-reveal bool) (rev-start i64) (rev-end i64)) -> str
   (let* ((res (exact-md-style-u8 source has-reveal rev-start rev-end -1))
          (n (car res))
