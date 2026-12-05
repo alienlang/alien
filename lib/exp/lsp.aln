@@ -42,18 +42,21 @@
   (data JP (JPOk (v Json) (i i64)) (JPErr (msg str)))
 
   ;; Header-block state: Content-Length so far (-1 when absent, -3 when ambiguous), whether a header line was seen,
-  ;; bytes consumed, the first recoverable error ("" when none) and the block offset just past the last
-  ;; Content-Length line (0 when none).
-  (struct HdrSt (clen i64) (seen bool) (used i64) (err str) (clend i64))
+  ;; bytes consumed, the first recoverable error ("" when none), the block offset just past the last header line
+  ;; and the block offset of a Content-Length header glued behind garbage in a malformed line's name (-1 when none;
+  ;; used only when the block holds no Content-Length header and no later error).
+  (struct HdrSt (clen i64) (seen bool) (used i64) (err str) (clend i64) (alt i64))
 
   ;; Outcome of one header line: keep reading, a complete block with its Content-Length, a rejected block whose body
   ;; length is unknown (resynchronize from block offset resume), or a rejected block whose clen body bytes are
   ;; skipped.
   (data HdrStep (HsMore (st HdrSt)) (HsDone (clen i64)) (HsBad (msg str) (resume i64)) (HsSkip (msg str) (clen i64)))
 
-  ;; Incremental framer: input not yet consumed starts at byte pos of buf; skip is set after a malformed block while
-  ;; input is discarded up to the next Content-Length header.
-  (struct Framer (buf str) (pos i64) (skip bool))
+  ;; Incremental framer: input not yet consumed starts at byte pos of buf. mode 0 frames normally; mode 1 discards the
+  ;; body of a rejected block of unknown length up to the next Content-Length header; modes 2 (at a line start) and 3
+  ;; (inside a line) discard the rest of an oversized header block line by line, aux holding its declared
+  ;; Content-Length (-1 none, -3 ambiguous); mode 4 discards aux more body bytes of a rejected block.
+  (struct Framer (buf str) (pos i64) (mode i64) (aux i64))
 
   ;; One framer step: more input needed, a complete message body, or a malformed header block that was skipped.
   (data FrameStep (FNeed (fr Framer)) (FMsg (body str) (fr Framer)) (FBad (msg str) (fr Framer)))
@@ -127,6 +130,10 @@
 
   ;; Local binder found by the scope walk: found flag, binder and scope byte ranges, and what bound it.
   (struct LB (found bool) (s i64) (e i64) (ss i64) (se i64) (what str))
+
+  ;; Scope-walk context for match patterns: the document's own names, the server and the document's imports, so a
+  ;; bare pattern atom naming an imported constructor is never mistaken for a binder.
+  (struct PatCtx (names (map str Def)) (srv Server) (imps (list Imp)))
 
   ;; Resolution of a symbol: a definition (with its owner key and file URI), a local binder, a builtin, a module.
   (data Res (RDef (d Def) (owner str) (uri str)) (RLocal (lb LB) (name str)) (RBuiltin (b BDoc))
@@ -222,11 +229,11 @@
 
   ;; At most k bytes of s (never splitting a UTF-8 sequence), marking a cut with "...".
   (def- clip ((s str) (k i64)) -> str
-    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s k)) "...")))
+    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s 0 k)) "...")))
 
-  ;; Largest offset <= i that does not fall inside a UTF-8 sequence.
-  (def- utf8-floor ((s str) (i i64)) -> i64
-    (if (and (fx> i 0) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s (fx- i 1)) i))
+  ;; Largest offset in [lo, i] that does not fall inside a UTF-8 sequence.
+  (def- utf8-floor ((s str) (lo i64) (i i64)) -> i64
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s lo (fx- i 1)) i))
 
   ;; Collapses whitespace runs of s[b..e) to single spaces, trimming both ends.
   (def- collapse-ws ((s str) (b i64) (e i64)) -> str
@@ -563,11 +570,12 @@
 
   ;; Fresh header-block state.
   (def hdr-new () -> HdrSt
-    (make-hdrst -1 nil 0 "" 0))
+    (make-hdrst -1 nil 0 "" 0 -1))
 
-  ;; State after one more header line: Content-Length, bytes used, first soft error and Content-Length line end.
-  (def- hdr-next ((st HdrSt) (clen i64) (used i64) (err str) (clend i64)) -> HdrSt
-    (make-hdrst clen t used (if (fx> (len (hdrst-err st)) 0) (hdrst-err st) err) clend))
+  ;; State after one more header line: Content-Length, bytes used, first soft error, offset past the line and the
+  ;; glued Content-Length candidate (a line reporting an error of its own passes -1, which drops the candidate).
+  (def- hdr-next ((st HdrSt) (clen i64) (used i64) (err str) (clend i64) (alt i64)) -> HdrSt
+    (make-hdrst clen t used (if (fx> (len (hdrst-err st)) 0) (hdrst-err st) err) clend alt))
 
   ;; True for an RFC 9110 tchar byte (header field name characters).
   (def- tchar-p ((b i64)) -> bool
@@ -590,13 +598,15 @@
       (t (ctl-in-p s (fx+ i 1) n))))
 
   ;; Block outcome at its blank line: skip a rejected block of known length, resynchronize a rejected block of unknown
-  ;; length (after its last Content-Length line), or accept it.
+  ;; length (at a glued Content-Length candidate, else at its body), or accept it. A Content-Length written inside a
+  ;; header value is never a resynchronization point.
   (def- hdr-end ((st HdrSt)) -> HdrStep
     (let ((clen (hdrst-clen st))
           (err (hdrst-err st))
           (resume (max-i 1 (hdrst-clend st))))
       (cond
         ((and (fx> (len err) 0) (fx>= clen 0)) (HsSkip err clen))
+        ((and (fx> (len err) 0) (fx= clen -1) (fx>= (hdrst-alt st) 0)) (HsBad err (max-i 1 (hdrst-alt st))))
         ((fx> (len err) 0) (HsBad err resume))
         ((fx< clen 0) (HsBad "missing Content-Length header" resume))
         (t (HsDone clen)))))
@@ -606,11 +616,11 @@
     (let ((v (parse-clen val))
           (clen (hdrst-clen st)))
       (cond
-        ((fx= v -1) (hdr-next st -3 used (cat "invalid Content-Length: " (clip val 40)) used))
-        ((fx= v -2) (hdr-next st -3 used "Content-Length exceeds the 33554432-byte limit" used))
-        ((fx= clen v) (hdr-next st clen used "duplicate Content-Length header" used))
-        ((fx= clen -1) (hdr-next st v used "" used))
-        (t (hdr-next st -3 used "conflicting Content-Length headers" used)))))
+        ((fx= v -1) (hdr-next st -3 used (cat "invalid Content-Length: " (clip val 40)) used -1))
+        ((fx= v -2) (hdr-next st -3 used "Content-Length exceeds the 33554432-byte limit" used -1))
+        ((fx= clen v) (hdr-next st clen used "duplicate Content-Length header" used -1))
+        ((fx= clen -1) (hdr-next st v used "" used (hdrst-alt st)))
+        (t (hdr-next st -3 used "conflicting Content-Length headers" used -1)))))
 
   ;; Content-Length value: the number, -1 when malformed (sign, non-digit, empty) or -2 above max-body-bytes.
   (def- parse-clen ((v str)) -> i64
@@ -620,37 +630,71 @@
         ((fx> n 9) -2)
         (t (let ((x (uint-val v 0 n 0))) (if (fx> x (max-body-bytes)) -2 x))))))
 
+  ;; True when one lowercased Content-Type parameter is not a non-UTF-8 charset.
+  (def- ct-param-ok-p ((seg str)) -> bool
+    (let ((eqi (string-find seg "=" 0)))
+      (if (or (fx< eqi 0) (not (equal (trim (sub seg 0 eqi)) "charset")))
+        t
+        (let* ((raw (trim (sub seg (fx+ eqi 1) (len seg))))
+               (rn (len raw))
+               (val (if (and (fx>= rn 2) (fx= (byte raw 0) 34) (fx= (byte raw (fx- rn 1)) 34))
+                      (sub raw 1 (fx- rn 1))
+                      raw)))
+          (or (equal val "utf-8") (equal val "utf8"))))))
+
+  ;; True when every Content-Type parameter passes ct-param-ok-p.
+  (def- ct-params-ok-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) t)
+      ((ct-param-ok-p (car segs)) (ct-params-ok-p (cdr segs)))
+      (t nil)))
+
   ;; True unless a Content-Type names a charset other than UTF-8.
   (def- charset-ok-p ((v str)) -> bool
-    (or (not (has-sub v "charset"))
-        (has-sub v "charset=utf-8")
-        (has-sub v "charset=utf8")
-        (has-sub v "charset=\"utf-8\"")))
+    (ct-params-ok-p (split-on v ";" 0 nil)))
+
+  ;; Offset of a Content-Length header glued behind garbage in a malformed line (`junk}Content-Length: 2`, typically
+  ;; the tail of a body whose length was miscounted), or -1. Only a block's first line can be such a tail (hdr-feed
+  ;; drops the candidate on later lines); the header must sit in the line's name, before any colon, the line must not
+  ;; be an obs-fold continuation (leading SP or HTAB) and the value must be valid.
+  (def- glued-clen ((line str)) -> i64
+    (let* ((n (len line))
+           (k (if (and (fx> n 0) (not (fx= (byte line 0) 32)) (not (fx= (byte line 0) 9))) (find-clen line 0) -1)))
+      (if (and (fx>= k 0)
+               (fx= (string-find line ":" 0) (fx+ k 14))
+               (fx>= (parse-clen (trim (sub line (fx+ k 15) n))) 0))
+        k
+        -1)))
 
   ;; Applies one header line (terminator removed; a trailing CR is tolerated) to the block state. Header names must
   ;; be RFC 9110 tokens directly followed by ':'; control bytes, duplicate or conflicting Content-Length headers and
-  ;; bad charsets reject the block at its blank line, so its body is skipped when the length is still known.
+  ;; bad charsets reject the block at its blank line, so its body is skipped when the length is still known. A line
+  ;; that takes the block past max-header-bytes rejects it at once, resuming after that line; framer-next instead
+  ;; discards the rest of such a block line by line and never resynchronizes inside a header value.
   (def hdr-feed ((st HdrSt) (line0 str)) -> HdrStep
     (let* ((line (strip-cr line0))
            (n (len line))
-           (used (fx+ (hdrst-used st) (fx+ (len line0) 1)))
-           (clen (hdrst-clen st))
-           (clend (hdrst-clend st)))
+           (used0 (hdrst-used st))
+           (used (fx+ used0 (fx+ (len line0) 1)))
+           (clen (hdrst-clen st)))
       (cond
-        ((fx> used (max-header-bytes)) (HsBad "LSP header block exceeds 8192 bytes" (max-i 1 clend)))
-        ((fx= n 0) (if (hdrst-seen st) (hdr-end st) (HsMore (make-hdrst clen nil used "" clend))))
-        ((ctl-in-p line 0 n) (HsMore (hdr-next st clen used "control character in LSP header line" clend)))
+        ((fx> used (max-header-bytes)) (HsBad "LSP header block exceeds 8192 bytes" (max-i 1 used)))
+        ((fx= n 0) (if (hdrst-seen st) (hdr-end st) (HsMore (make-hdrst clen nil used "" used -1))))
+        ((ctl-in-p line 0 n) (HsMore (hdr-next st clen used "control character in LSP header line" used -1)))
         (t
          (let ((c (string-find line ":" 0)))
            (if (or (fx<= c 0) (not (tchars-p line 0 c)))
-             (HsMore (hdr-next st clen used (cat "malformed LSP header line: " (clip line 60)) clend))
+             (let ((k (glued-clen line))
+                   (msg (cat "malformed LSP header line: " (clip line 60))))
+               (HsMore (hdr-next st clen used msg used
+                         (if (and (fx>= k 0) (not (hdrst-seen st)) (fx= (len (hdrst-err st)) 0)) (fx+ used0 k) -1))))
              (let ((name (string-downcase (sub line 0 c)))
                    (val (trim (sub line (fx+ c 1) n))))
                (cond
                  ((equal name "content-length") (HsMore (hdr-clen st val used)))
                  ((and (equal name "content-type") (not (charset-ok-p (string-downcase val))))
-                  (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) clend)))
-                 (t (HsMore (hdr-next st clen used "" clend)))))))))))
+                  (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) used -1)))
+                 (t (HsMore (hdr-next st clen used "" used (hdrst-alt st))))))))))))
 
   ;; Index of the first "content-length:" (any case) starting at or after i, or -1.
   (def- find-clen ((buf str) (i i64)) -> i64
@@ -661,73 +705,177 @@
     (let ((k (cond ((fx< lc 0) uc) ((fx< uc 0) lc) (t (min-i lc uc)))))
       (cond
         ((fx< k 0) -1)
-        ((and (fx<= (fx+ k 15) (len buf)) (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:")) k)
+        ((clen-at-p buf k) k)
         ((fx= k lc) (clen-scan buf (bytes-find-byte buf (fx+ k 1) 99) uc))
         (t (clen-scan buf lc (bytes-find-byte buf (fx+ k 1) 67))))))
 
-  ;; Suffix of a line starting at a "Content-Length:" header (any case), used to resynchronize, or nil.
+  ;; True when "content-length:" (any case) starts at offset k of buf.
+  (def- clen-at-p ((buf str) (k i64)) -> bool
+    (and (fx>= k 0) (fx<= (fx+ k 15) (len buf)) (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:")))
+
+  ;; Suffix of a line starting at a "Content-Length:" header (any case), or nil. It is meant for the body of a rejected
+  ;; block of unknown length, where the next header follows the body bytes directly; never apply it to the header
+  ;; lines of a rejected block, whose values may hold Content-Length text.
   (def hdr-resync ((line str)) -> (? str)
     (let ((k (if (fx> (len line) 0) (find-clen (cat " " line) 0) -1)))
       (if (fx< k 0) nil (sub line (fx- k 1) (len line)))))
 
   ;; Fresh framer.
   (def framer-new () -> Framer
-    (make-framer "" 0 nil))
+    (make-framer "" 0 0 0))
 
   ;; Appends a chunk of input, compacting consumed bytes.
   (def framer-feed ((fr Framer) (chunk str)) -> Framer
     (let* ((buf (framer-buf fr))
            (p (framer-pos fr))
            (rest (if (fx= p 0) buf (sub buf p (len buf)))))
-      (make-framer (if (fx= (len rest) 0) chunk (cat rest chunk)) 0 (framer-skip fr))))
+      (make-framer (if (fx= (len rest) 0) chunk (cat rest chunk)) 0 (framer-mode fr) (framer-aux fr))))
 
   ;; Bytes buffered but not yet consumed.
   (def framer-pending ((fr Framer)) -> i64
     (fx- (len (framer-buf fr)) (framer-pos fr)))
 
-  ;; Next complete message, a request for more input, or a rejected block (reported once; input up to the next
-  ;; Content-Length header is then discarded in bounded steps).
+  ;; Next complete message, a request for more input, or a rejected block (reported once; its body, or the rest of
+  ;; an oversized header block, is then discarded in bounded steps).
   (def framer-next ((fr Framer)) -> FrameStep
     (let* ((buf (framer-buf fr))
            (p (framer-pos fr))
-           (n (len buf)))
-      (if (framer-skip fr)
-        (let ((k (find-clen buf p)))
-          (if (fx< k 0) (FNeed (make-framer buf (max-i p (fx- n 14)) t)) (frame-hdr-loop buf k n k (hdr-new))))
-        (frame-hdr-loop buf p n p (hdr-new)))))
+           (n (len buf))
+           (mode (framer-mode fr))
+           (aux (framer-aux fr)))
+      (cond
+        ((fx= mode 0) (frame-hdr-loop buf p n p (hdr-new)))
+        ((fx= mode 1)
+         (let ((k (find-clen buf p)))
+           (if (fx< k 0) (FNeed (make-framer buf (max-i p (fx- n 14)) 1 0)) (frame-hdr-loop buf k n k (hdr-new)))))
+        ((fx= mode 4)
+         (if (fx>= (fx- n p) aux) (framer-next (make-framer buf (fx+ p aux) 0 0)) (FNeed (make-framer buf n 4 (fx- aux (fx- n p))))))
+        (t (hskip-loop buf p n mode aux)))))
 
-  ;; Walks header lines from i for the block that starts at start.
+  ;; Walks header lines from i for the block that starts at start. Blank lines before a block are dropped; a block
+  ;; that would exceed max-header-bytes is rejected at the line that crosses the limit, whose start becomes the
+  ;; header-skip position.
   (def- frame-hdr-loop ((buf str) (start i64) (n i64) (i i64) (st HdrSt)) -> FrameStep
     (let ((j (bytes-find-byte buf i 10)))
-      (if (fx< j 0)
-        (if (fx> (fx- n start) (max-header-bytes))
-          (frame-bad buf (fx+ start (max-i 1 (hdrst-clend st))) "LSP header block exceeds 8192 bytes")
-          (FNeed (make-framer buf start nil)))
-        (match (hdr-feed st (sub buf i j))
-          ((HsMore st2) (frame-hdr-loop buf start n (fx+ j 1) st2))
-          ((HsDone clen)
-           (let ((b0 (fx+ j 1)))
-             (if (fx> (fx+ b0 clen) n)
-               (FNeed (make-framer buf start nil))
-               (FMsg (sub buf b0 (fx+ b0 clen)) (make-framer buf (fx+ b0 clen) nil)))))
-          ((HsSkip msg clen)
-           (let ((b0 (fx+ j 1)))
-             (if (fx> (fx+ b0 clen) n) (FNeed (make-framer buf start nil)) (FBad msg (make-framer buf (fx+ b0 clen) nil)))))
-          ((HsBad msg resume) (frame-bad buf (fx+ start resume) msg))))))
+      (cond
+        ((fx< j 0)
+         (if (fx> (fx- n start) (max-header-bytes))
+           (FBad "LSP header block exceeds 8192 bytes" (make-framer buf i 2 (hskip-start-clen st)))
+           (FNeed (make-framer buf start 0 0))))
+        ((and (not (hdrst-seen st)) (fx= j i) (fx= start i)) (frame-hdr-loop buf (fx+ j 1) n (fx+ j 1) (hdr-new)))
+        ((and (not (hdrst-seen st)) (fx= j (fx+ i 1)) (fx= start i) (fx= (byte buf i) 13))
+         (frame-hdr-loop buf (fx+ j 1) n (fx+ j 1) (hdr-new)))
+        ((fx> (fx- (fx+ j 1) start) (max-header-bytes))
+         (FBad "LSP header block exceeds 8192 bytes" (make-framer buf i 2 (hskip-start-clen st))))
+        (t
+         (match (hdr-feed st (sub buf i j))
+           ((HsMore st2) (frame-hdr-loop buf start n (fx+ j 1) st2))
+           ((HsDone clen)
+            (let ((b0 (fx+ j 1)))
+              (if (fx> (fx+ b0 clen) n)
+                (FNeed (make-framer buf start 0 0))
+                (FMsg (sub buf b0 (fx+ b0 clen)) (make-framer buf (fx+ b0 clen) 0 0)))))
+           ((HsSkip msg clen)
+            (let ((b0 (fx+ j 1)))
+              (if (fx> (fx+ b0 clen) n) (FNeed (make-framer buf start 0 0)) (FBad msg (make-framer buf (fx+ b0 clen) 0 0)))))
+           ((HsBad msg resume) (frame-bad buf (fx+ start resume) msg)))))))
 
-  ;; Reports a rejected block and resumes at the next Content-Length header at or after from, or enters skip mode
-  ;; keeping only a 14-byte tail (a header split across reads).
+  ;; Reports a rejected block and resumes at the next Content-Length header at or after from, or enters body-skip
+  ;; mode keeping only a 14-byte tail (a header split across reads).
   (def- frame-bad ((buf str) (from i64) (msg str)) -> FrameStep
     (let ((k (find-clen buf from))
           (n (len buf)))
-      (FBad msg (if (fx< k 0) (make-framer buf (max-i (min-i from n) (fx- n 14)) t) (make-framer buf k nil)))))
+      (FBad msg (if (fx< k 0) (make-framer buf (max-i (min-i from n) (fx- n 14)) 1 0) (make-framer buf k 0 0)))))
 
-  ;; Body bytes still missing for the current message once its header block is complete (0 otherwise), so a shell
-  ;; can read exactly that many bytes.
+  ;; Declared-length state an oversized block carries into header-skip mode: its Content-Length so far, or -2 when an
+  ;; earlier line already rejected the block before any length was seen (a later line-start Content-Length then only
+  ;; sizes the body to skip instead of starting a new block, as it would for a clean block).
+  (def- hskip-start-clen ((st HdrSt)) -> i64
+    (let ((cl (hdrst-clen st)))
+      (if (and (fx= cl -1) (fx> (len (hdrst-err st)) 0)) -2 cl)))
+
+  ;; Declared Content-Length of an oversized block after one more of its Content-Length lines: the first value when
+  ;; equal (no length yet is -1, or -2 for a block already rejected), else ambiguous (-3). A line holding a control
+  ;; byte (a bare CR included) is no length, only a rejection, as hdr-feed treats it.
+  (def- hskip-clen ((hcl i64) (line str)) -> i64
+    (if (ctl-in-p line 0 (len line))
+      (hskip-line-hcl hcl line 0)
+      (let ((v (parse-clen (trim (sub line 15 (len line))))))
+        (if (and (fx>= v 0) (or (fx= hcl -1) (fx= hcl -2) (fx= hcl v))) v -3))))
+
+  ;; True when "content-type:" (any case) starts at offset k of buf.
+  (def- ctype-at-p ((buf str) (k i64)) -> bool
+    (and (fx>= k 0) (fx<= (fx+ k 13) (len buf)) (equal (string-downcase (sub buf k (fx+ k 13))) "content-type:")))
+
+  ;; Declared-length state after one more discarded line of an oversized block (CR removed; raw bytes before its LF):
+  ;; a block still clean (-1) is rejected (-2) by a control byte or a Content-Type naming a charset other than UTF-8,
+  ;; the lines hdr-feed would reject, so a later line-start Content-Length only sizes the body to skip. A Content-Type
+  ;; line longer than max-header-bytes, too long to buffer when it arrives in several reads, counts as rejected too.
+  (def- hskip-line-hcl ((hcl i64) (line str) (raw i64)) -> i64
+    (let ((n (len line)))
+      (cond
+        ((not (fx= hcl -1)) hcl)
+        ((ctl-in-p line 0 n) -2)
+        ((not (ctype-at-p line 0)) hcl)
+        ((or (fx> raw (max-header-bytes)) (not (charset-ok-p (string-downcase (trim (sub line 13 n)))))) -2)
+        (t hcl))))
+
+  ;; End of the bytes of buf[i..j) to check for control bytes: a final CR is left out (a line's CR, or one whose LF has
+  ;; not arrived yet).
+  (def- cr-trim-end ((buf str) (i i64) (j i64)) -> i64
+    (if (and (fx> j i) (fx= (byte buf (fx- j 1)) 13)) (fx- j 1) j))
+
+  ;; Drops the unterminated bytes buf[i..n) inside a discarded line (mode 3). A final CR stays buffered, so a CRLF
+  ;; split across reads is no bare CR; a control byte in the dropped bytes rejects a block still clean (-1).
+  (def- hskip-drop-chunk ((buf str) (i i64) (n i64) (hcl i64)) -> FrameStep
+    (let ((e (cr-trim-end buf i n)))
+      (FNeed (make-framer buf e 3 (if (and (fx= hcl -1) (ctl-in-p buf i e)) -2 hcl)))))
+
+  ;; Discards the rest of an oversized header block from i, line by line (mode 2 at a line start, 3 inside a line).
+  ;; Text inside a line is never a resynchronization point. A line that starts with a valid Content-Length (and holds
+  ;; no control byte) is one when the block declared no length before it and no line of the block rejected it (it
+  ;; begins a new block there, as a lenient parser would also honor it); otherwise it only updates the declared
+  ;; length. Every discarded line, the one that crossed the limit included, is still checked for control bytes and a
+  ;; non-UTF-8 Content-Type charset; an unterminated Content-Type line stays buffered (up to max-header-bytes, else the
+  ;; block counts as rejected) until its charset can be checked. At the blank line the body is skipped by the declared
+  ;; length, or discarded up to the next Content-Length header when the length is unknown.
+  (def- hskip-loop ((buf str) (i i64) (n i64) (mode i64) (hcl i64)) -> FrameStep
+    (let ((j (bytes-find-byte buf i 10)))
+      (cond
+        ((fx= mode 3)
+         (if (fx< j 0)
+           (hskip-drop-chunk buf i n hcl)
+           (hskip-loop buf (fx+ j 1) n 2 (if (and (fx= hcl -1) (ctl-in-p buf i (cr-trim-end buf i j))) -2 hcl))))
+        ((fx< j 0)
+         (cond
+           ((fx< (fx- n i) 15) (FNeed (make-framer buf i 2 hcl)))
+           ((and (clen-at-p buf i) (fx<= (fx- n i) (max-header-bytes))) (FNeed (make-framer buf i 2 hcl)))
+           ((clen-at-p buf i) (FNeed (make-framer buf n 3 -3)))
+           ((and (fx= hcl -1) (ctype-at-p buf i))
+            (if (fx<= (fx- n i) (max-header-bytes)) (FNeed (make-framer buf i 2 hcl)) (FNeed (make-framer buf n 3 -2))))
+           (t (hskip-drop-chunk buf i n hcl))))
+        (t
+         (let ((line (strip-cr (sub buf i j))))
+           (cond
+             ((fx= (len line) 0)
+              (if (fx>= hcl 0) (framer-next (make-framer buf (fx+ j 1) 4 hcl)) (framer-next (make-framer buf (fx+ j 1) 1 0))))
+             ((and (clen-at-p buf i) (fx= hcl -1) (fx<= (fx- (fx+ j 1) i) (max-header-bytes))
+                   (not (ctl-in-p line 0 (len line)))
+                   (fx>= (parse-clen (trim (sub line 15 (len line)))) 0))
+              (frame-hdr-loop buf i n i (hdr-new)))
+             ((clen-at-p buf i) (hskip-loop buf (fx+ j 1) n 2 (hskip-clen hcl line)))
+             (t (hskip-loop buf (fx+ j 1) n 2 (hskip-line-hcl hcl line (fx- j i))))))))))
+
+  ;; Body bytes still missing for the current message once its header block is complete (0 otherwise), or the body
+  ;; bytes of a rejected block still to discard, so a shell can read exactly that many bytes.
   (def framer-wanted ((fr Framer)) -> i64
     (let ((buf (framer-buf fr))
-          (p (framer-pos fr)))
-      (if (framer-skip fr) 0 (wanted-loop buf (len buf) p (hdr-new)))))
+          (p (framer-pos fr))
+          (mode (framer-mode fr)))
+      (cond
+        ((fx= mode 0) (wanted-loop buf (len buf) p (hdr-new)))
+        ((fx= mode 4) (max-i 0 (fx- (framer-aux fr) (fx- (len buf) p))))
+        (t 0))))
 
   ;; Header walk of framer-wanted.
   (def- wanted-loop ((buf str) (n i64) (i i64) (st HdrSt)) -> i64
@@ -811,7 +959,7 @@
   (def- walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
     (cond
       ((or (fx<= want 0) (fx>= i e)) i)
-      ((fx= enc 8) (utf8-floor s (min-i (fx+ i want) e)))
+      ((fx= enc 8) (utf8-floor s i (min-i (fx+ i want) e)))
       ((fx< (byte s i) 128) (walk-units s (fx+ i 1) e enc (fx- want 1)))
       (t
        (let* ((k0 (scan/utf8-len s i (len s)))
@@ -1808,8 +1956,86 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                best))
             (_ best))))))
 
+  ;; True when nm names an ADT constructor: one the document defines, else one an unqualified import provides
+  ;; (`(import result)` then `(None fallback)`), respecting :only lists. The document's own definition wins.
+  (def- ctor-name-p ((cx PatCtx) (nm str)) -> bool
+    (match (r/map-get-opt (patctx-names cx) nm)
+      ((r/Some d) (equal (def-kind d) "ctor"))
+      (_ (match (unqualified-def (patctx-srv cx) (patctx-imps cx) nm)
+           ((RDef d _ _) (equal (def-kind d) "ctor"))
+           (_ nil)))))
+
+  ;; True when pattern atom x introduces a local variable (not wildcard, bool/nil, keyword, number or constructor).
+  (def- pat-var-p ((cx PatCtx) (x Sx)) -> bool
+    (match x
+      ((SAtom _ _ t0)
+       (and (fx> (len t0) 0)
+            (not (equal t0 "_")) (not (equal t0 "t")) (not (equal t0 "nil"))
+            (let ((b (byte t0 0)))
+              (and (not (digit-p b)) (not (fx= b 58)) (not (fx= b 46))
+                   (not (and (or (fx= b 45) (fx= b 43)) (fx> (len t0) 1) (digit-p (byte t0 1))))))
+            (not (ctor-name-p cx t0))))
+      ((SBar _ _ nm)
+       (and (fx> (len nm) 0) (not (equal nm "_")) (not (ctor-name-p cx nm))))
+      (_ nil)))
+
+  ;; Match clause spanning off, if any.
+  (def- match-clause-at ((cls (list Sx)) (off i64)) -> (r/Option Sx)
+    (cond
+      ((null cls) (r/None))
+      ((and (sx-list-p (car cls)) (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
+      (t (match-clause-at (cdr cls) off))))
+
+  ;; Pattern binder named name in match pattern pat (scope is the enclosing clause).
+  (def- pat-bind ((pat Sx) (cx PatCtx) (name str) (scope Sx) (best LB)) -> LB
+    (match pat
+      ((SAtom s e t0)
+       (if (and (equal t0 name) (pat-var-p cx pat))
+         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+         best))
+      ((SBar s e nm)
+       (if (and (equal nm name) (pat-var-p cx pat))
+         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+         best))
+      ((SVec _ _ ks) (pat-bind-list ks cx name scope best))
+      ((SList _ _ ks)
+       (if (null ks)
+         best
+         (let ((hd (sx-sym (car ks))))
+           (cond
+             ((equal hd "quote") best)
+             ((and (equal hd "as") (not (null (cdr ks))))
+              (pat-bind-list (cdr (cdr ks)) cx name scope (pat-bind (car (cdr ks)) cx name scope best)))
+             (t (pat-bind-list (cdr ks) cx name scope best))))))
+      (_ best)))
+
+  ;; Pattern binder named name across sub-patterns.
+  (def- pat-bind-list ((ps (list Sx)) (cx PatCtx) (name str) (scope Sx) (best LB)) -> LB
+    (if (null ps) best (pat-bind-list (cdr ps) cx name scope (pat-bind (car ps) cx name scope best))))
+
+  ;; Names bound by a match pattern.
+  (def- pat-names ((pat Sx) (cx PatCtx) (acc (list str))) -> (list str)
+    (match pat
+      ((SAtom _ _ t0) (if (pat-var-p cx pat) (cons t0 acc) acc))
+      ((SBar _ _ nm) (if (pat-var-p cx pat) (cons nm acc) acc))
+      ((SVec _ _ ks) (pat-names-list ks cx acc))
+      ((SList _ _ ks)
+       (if (null ks)
+         acc
+         (let ((hd (sx-sym (car ks))))
+           (cond
+             ((equal hd "quote") acc)
+             ((and (equal hd "as") (not (null (cdr ks))))
+              (pat-names-list (cdr (cdr ks)) cx (pat-names (car (cdr ks)) cx acc)))
+             (t (pat-names-list (cdr ks) cx acc))))))
+      (_ acc)))
+
+  ;; Names bound across sub-patterns.
+  (def- pat-names-list ((ps (list Sx)) (cx PatCtx) (acc (list str))) -> (list str)
+    (if (null ps) acc (pat-names-list (cdr ps) cx (pat-names (car ps) cx acc))))
+
   ;; Binder of name introduced by list node x (kids ks) and visible at off, else best.
-  (def- binder-here ((x Sx) (ks (list Sx)) (name str) (off i64) (best LB)) -> LB
+  (def- binder-here ((x Sx) (ks (list Sx)) (cx PatCtx) (name str) (off i64) (best LB)) -> LB
     (let ((head (if (null ks) "" (sx-sym (car ks))))
           (n (length ks)))
       (cond
@@ -1817,34 +2043,39 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                              (equal head "defmacro"))
               (fx>= off (sx-start (car (cdr (cdr ks))))))
          (params-bind (sx-kids (car (cdr (cdr ks)))) name x "parameter" best))
-        ((and (fx>= n 2) (equal head "lambda")) (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
+        ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+         (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
         ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
          (let ((bs (car (cdr ks))))
            (let-bind (sx-kids bs) (sx-end bs) name x off (equal head "let*") best)))
         ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let"))
               (or (fx>= off (sx-end (car (cdr (cdr ks))))) (inside-p (car (cdr ks)) off)))
          (params-bind (sx-kids (car (cdr ks))) name x "multiple-value binding" best))
+        ((and (fx>= n 3) (equal head "match"))
+         (match (match-clause-at (cdr (cdr ks)) off)
+           ((r/Some cl) (pat-bind (car (sx-kids cl)) cx name cl best))
+           (_ best)))
         (t best))))
 
   ;; Innermost binder of name visible at off inside x (nesting walk capped at 256 levels).
-  (def- local-binder ((x Sx) (name str) (off i64) (depth i64) (best LB)) -> LB
+  (def- local-binder ((x Sx) (cx PatCtx) (name str) (off i64) (depth i64) (best LB)) -> LB
     (if (or (fx> depth 256) (not (inside-p x off)))
       best
       (match x
-        ((SList _ _ ks) (local-kids ks name off depth (binder-here x ks name off best)))
-        ((SVec _ _ ks) (local-kids ks name off depth best))
-        ((SQuote _ _ _ y) (local-binder y name off (fx+ depth 1) best))
+        ((SList _ _ ks) (local-kids ks cx name off depth (binder-here x ks cx name off best)))
+        ((SVec _ _ ks) (local-kids ks cx name off depth best))
+        ((SQuote _ _ _ y) (local-binder y cx name off (fx+ depth 1) best))
         (_ best))))
 
   ;; Descends into the child spanning off.
-  (def- local-kids ((ks (list Sx)) (name str) (off i64) (depth i64) (best LB)) -> LB
+  (def- local-kids ((ks (list Sx)) (cx PatCtx) (name str) (off i64) (depth i64) (best LB)) -> LB
     (cond
       ((null ks) best)
-      ((inside-p (car ks) off) (local-binder (car ks) name off (fx+ depth 1) best))
-      (t (local-kids (cdr ks) name off depth best))))
+      ((inside-p (car ks) off) (local-binder (car ks) cx name off (fx+ depth 1) best))
+      (t (local-kids (cdr ks) cx name off depth best))))
 
   ;; Names bound by list node x that are visible at off.
-  (def- binders-here ((x Sx) (ks (list Sx)) (off i64) (acc (list str))) -> (list str)
+  (def- binders-here ((x Sx) (ks (list Sx)) (cx PatCtx) (off i64) (acc (list str))) -> (list str)
     (let ((head (if (null ks) "" (sx-sym (car ks))))
           (n (length ks)))
       (cond
@@ -1852,12 +2083,17 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                              (equal head "defmacro"))
               (fx>= off (sx-start (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr (cdr ks)))) acc))
-        ((and (fx>= n 2) (equal head "lambda")) (binder-names (sx-kids (car (cdr ks))) acc))
+        ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+         (binder-names (sx-kids (car (cdr ks))) acc))
         ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
          (let ((bs (car (cdr ks))))
            (let-names (sx-kids bs) (sx-end bs) off (equal head "let*") acc)))
         ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")) (fx>= off (sx-end (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr ks))) acc))
+        ((and (fx>= n 3) (equal head "match"))
+         (match (match-clause-at (cdr (cdr ks)) off)
+           ((r/Some cl) (pat-names (car (sx-kids cl)) cx acc))
+           (_ acc)))
         (t acc))))
 
   ;; Names of a parameter list.
@@ -1878,21 +2114,21 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
             acc)))))
 
   ;; Every local name visible at off inside x.
-  (def- locals-at ((x Sx) (off i64) (depth i64) (acc (list str))) -> (list str)
+  (def- locals-at ((x Sx) (cx PatCtx) (off i64) (depth i64) (acc (list str))) -> (list str)
     (if (or (fx> depth 256) (not (inside-p x off)))
       acc
       (match x
-        ((SList _ _ ks) (locals-kids ks off depth (binders-here x ks off acc)))
-        ((SVec _ _ ks) (locals-kids ks off depth acc))
-        ((SQuote _ _ _ y) (locals-at y off (fx+ depth 1) acc))
+        ((SList _ _ ks) (locals-kids ks cx off depth (binders-here x ks cx off acc)))
+        ((SVec _ _ ks) (locals-kids ks cx off depth acc))
+        ((SQuote _ _ _ y) (locals-at y cx off (fx+ depth 1) acc))
         (_ acc))))
 
   ;; Descends into the child spanning off, collecting locals.
-  (def- locals-kids ((ks (list Sx)) (off i64) (depth i64) (acc (list str))) -> (list str)
+  (def- locals-kids ((ks (list Sx)) (cx PatCtx) (off i64) (depth i64) (acc (list str))) -> (list str)
     (cond
       ((null ks) acc)
-      ((inside-p (car ks) off) (locals-at (car ks) off (fx+ depth 1) acc))
-      (t (locals-kids (cdr ks) off depth acc))))
+      ((inside-p (car ks) off) (locals-at (car ks) cx off (fx+ depth 1) acc))
+      (t (locals-kids (cdr ks) cx off depth acc))))
 
   ;; Import of a document whose alias is a.
   (def- imp-by-alias ((imps (list Imp)) (a str)) -> (r/Option Imp)
@@ -1942,7 +2178,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
       (if (and (fx> slash 0) (fx< slash (fx- (len name) 1)))
         (resolve-qualified srv d name slash)
         (let ((lb (match (form-at (index-forms idx) off)
-                    ((r/Some f) (local-binder f name off 0 (lb-none)))
+                    ((r/Some f) (local-binder f (make-patctx (index-names idx) srv (index-imps idx)) name off 0 (lb-none)))
                     (_ (lb-none)))))
           (if (lb-found lb)
             (RLocal lb name)
@@ -2139,12 +2375,14 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
               (load-cmds srv d (cdr imps) (put seen m t) acc)
               (load-cmds srv d (cdr imps) (put seen m t) (cons (CLoad m rel (dir-of (doc-path d))) acc))))))))
 
-  ;; Stores a (re)indexed document, publishes its reader diagnostics and queues module loads and a compiler check.
+  ;; Stores a (re)indexed document, publishes its reader diagnostics and queues module loads and a compiler check
+  ;; (skipping the compiler check while reader syntax errors are present to avoid duplicate diagnostics).
   (def- doc-updated ((srv Server) (d Doc) (check bool)) -> Step
     (let* ((srv2 (server-with-docs srv (put (server-docs srv) (doc-uri d) d)))
-           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil)))
+           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil))
+           (run-chk (and check (fx= (len (index-err (doc-idx d))) 0))))
       (make-step srv2 "" (list (publish srv2 d))
-                 (if check (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
+                 (if run-chk (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
 
   ;; Step without output.
   (def- st-none ((srv Server)) -> Step
@@ -2258,7 +2496,18 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   (def- pos-of ((text str) (ls (vec i64)) (p Json) (enc i64)) -> i64
     (pos-to-offset text ls (jget-int p "line" 0) (jget-int p "character" 0) enc))
 
-  ;; Applies contentChanges in order: a change with a range edits that span, one without replaces the text.
+  ;; True when j is an LSP Position: an object whose line and character are non-negative integers.
+  (def- position-ok-p ((j Json)) -> bool
+    (match (jget j "line")
+      ((r/Some (JInt ln))
+       (match (jget j "character")
+         ((r/Some (JInt ch)) (and (fx>= ln 0) (fx>= ch 0)))
+         (_ nil)))
+      (_ nil)))
+
+  ;; Applies contentChanges in order: a change with a well-formed range edits that span, one without (or range: null)
+  ;; replaces the full document text, and one whose range is not an object with valid start and end positions
+  ;; (`"range": {}`, a missing end, a scalar) is ignored rather than spliced at offset 0.
   (def- apply-changes ((enc i64) (text str) (xs (list Json))) -> str
     (if (null xs)
       text
@@ -2266,12 +2515,17 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
         (match (jget c "text")
           ((r/Some (JStr nt))
            (match (jget c "range")
-             ((r/Some rg)
-              (let* ((ls (line-starts text))
-                     (a (pos-of text ls (jmember rg "start") enc))
-                     (b (pos-of text ls (jmember rg "end") enc)))
-                (apply-changes enc (cat (sub text 0 (min-i a b)) nt (sub text (max-i a b) (len text))) (cdr xs))))
-             (_ (apply-changes enc nt (cdr xs)))))
+             ((r/Some (JObj kvs))
+              (let ((rg (JObj kvs)))
+                (if (and (position-ok-p (jmember rg "start")) (position-ok-p (jmember rg "end")))
+                  (let* ((ls (line-starts text))
+                         (a (pos-of text ls (jmember rg "start") enc))
+                         (b (pos-of text ls (jmember rg "end") enc)))
+                    (apply-changes enc (cat (sub text 0 (min-i a b)) nt (sub text (max-i a b) (len text))) (cdr xs)))
+                  (apply-changes enc text (cdr xs)))))
+             ((r/None) (apply-changes enc nt (cdr xs)))
+             ((r/Some (JNull)) (apply-changes enc nt (cdr xs)))
+             (_ (apply-changes enc text (cdr xs)))))
           (_ (apply-changes enc text (cdr xs)))))))
 
   ;; textDocument/didChange (full or incremental changes).
@@ -2288,15 +2542,20 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   ;; textDocument/didClose: forgets the document and clears its diagnostics.
   (def- on-did-close ((srv Server) (p Json)) -> Step
     (let ((uri (jget-str (jmember p "textDocument") "uri" "")))
-      (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
-                 (list (notification "textDocument/publishDiagnostics"
-                         (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
-                 nil)))
+      (if (fx= (len uri) 0)
+        (st-none srv)
+        (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
+                   (list (notification "textDocument/publishDiagnostics"
+                           (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
+                   nil))))
 
-  ;; textDocument/didSave: re-runs the compiler check.
+  ;; textDocument/didSave: re-runs the compiler check when the document has no syntax errors.
   (def- on-did-save ((srv Server) (p Json)) -> Step
     (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
-      ((r/Some d) (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))))
+      ((r/Some d)
+       (if (fx= (len (index-err (doc-idx d))) 0)
+         (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d))))
+         (st-none srv)))
       (_ (st-none srv))))
 
   ;; ---------------------------------------------------------------------------
@@ -2541,7 +2800,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                 (ps (prefix-start text off))
                 (pfx (string-downcase (sub text ps off)))
                 (idx (doc-idx d))
-                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f off 0 nil)) (_ nil)))
+                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (make-patctx (index-names idx) srv (index-imps idx)) off 0 nil)) (_ nil)))
                 (acc0 (cons (map) nil))
                 (acc1 (cands-locals locals pfx acc0))
                 (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
@@ -2690,16 +2949,23 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   (def- (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept.
+  ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept,
+  ;; stopping immediately once an exit notification is processed.
   (def- handle-batch ((srv Server) (xs (list Json)) (resps (list str)) (notes (list str)) (cmds (list Cmd))) -> Out
     (if (null xs)
       (make-out srv (if (null resps) (reverse notes) (cons (cat "[" (string-join (reverse resps) ",") "]") (reverse notes)))
                 (reverse cmds))
-      (let ((st (match (car xs)
-                  ((JObj _) (handle-obj srv (car xs) t))
-                  (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object")))))
-        (handle-batch (step-srv st) (cdr xs) (if (fx= (len (step-resp st)) 0) resps (cons (step-resp st) resps))
-                      (rev-onto (step-notes st) notes) (rev-onto (step-cmds st) cmds)))))
+      (let* ((st (match (car xs)
+                   ((JObj _) (handle-obj srv (car xs) t))
+                   (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object"))))
+             (resps2 (if (fx= (len (step-resp st)) 0) resps (cons (step-resp st) resps)))
+             (notes2 (rev-onto (step-notes st) notes))
+             (cmds2 (rev-onto (step-cmds st) cmds)))
+        (if (has-exit-p (step-cmds st))
+          (make-out (step-srv st)
+                    (if (null resps2) (reverse notes2) (cons (cat "[" (string-join (reverse resps2) ",") "]") (reverse notes2)))
+                    (reverse cmds2))
+          (handle-batch (step-srv st) (cdr xs) resps2 notes2 cmds2)))))
 
   ;; Handles one framed message body: decodes it, validates JSON-RPC 2.0 and runs the LSP handler.
   (def server-handle ((srv Server) (body str)) -> Out

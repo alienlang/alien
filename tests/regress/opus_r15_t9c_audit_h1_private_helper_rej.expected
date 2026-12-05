@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method secret-check of trait evil collides with the definition of secret-check

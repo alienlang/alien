@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2473 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2539 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5058,13 +5058,17 @@ function xaMacTopNeedsP(forms) {
         al_equal(hn, "type") ||
         al_equal(hn, "trait") ||
         al_equal(hn, "impl") ||
-        al_equal(hn, "__xa_type_meta") ||
         al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_mod_top"))) {
         return true;
-      } else if ((al_equal(hn, "export") || al_equal(hn, "extern-c") || al_equal(hn, "export-c"))) {
+      } else if ((al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c") ||
+        al_equal(hn, "__xa_type_meta") ||
+        al_equal(hn, "__xa_struct_meta") ||
+        al_equal(hn, "__xa_data_meta"))) {
         return xaMacTopNeedsP(tail(forms));
       } else if ((al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
@@ -16762,12 +16766,7 @@ function xaDefHdrName(hdr) {
 function xaTaHasAliasP(forms, ifm) {
   if (pairp(forms)) {
     const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
-      al_truthy((() => {
-        const hn = stringDowncase(al_str(head(f)));
-        return (al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"));
-      })()))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "type"))) {
       return true;
     } else {
       return xaTaHasAliasP(tail(forms), ifm);
@@ -17740,14 +17739,15 @@ function xaTaRwTopLoop(forms, sdmap, declstbl, tamap, tlim, acc) {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"))) {
+      if (al_equal(hn, "type")) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, acc);
       } else if ((al_equal(hn, "export") ||
         al_equal(hn, "extern-c") ||
         al_equal(hn, "export-c") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
-        al_equal(hn, "__xa_data_meta"))) {
+        al_equal(hn, "__xa_data_meta") ||
+        al_equal(hn, "__xa_type_meta"))) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc));
       } else if (al_equal(hn, "__xa_mod_top")) {
         const ni = xaTaRwExprEval(nth(2n, f), null, sdmap, tamap, tlim, null);
@@ -17874,9 +17874,14 @@ function xaExpandMacrosBody(forms0, nodelim) {
   return xaModEnforcePrivsOpts(res, null);
 }
 
-/** Bounded macro-expansion entry point that skips the pass when `xa-mac-top-needs-p` finds no expandable forms. */
+/**
+ * Bounded macro-expansion entry point that skips the pass only when `xa-mac-top-needs-p` finds no expandable forms
+ * and `xa-tr-needs-p` finds neither trait syntax nor a binder taking the reserved `__xat_` namespace: a unit of
+ * plain `defun` / `defun-local` / `extern-c` forms still reaches Pass A's reserved-name check, so it can never
+ * define an impl helper or specialization name another unit links against.
+ */
 function xaExpandMacrosLim(forms, nodelim) {
-  if ((xaMacTopNeedsP(forms) === null)) {
+  if (((xaMacTopNeedsP(forms) === null) && (xaTrNeedsP(forms) === null))) {
     return forms;
   } else {
     return xaExpandMacrosBody(forms, nodelim);
@@ -17896,29 +17901,42 @@ function xaTrDepthCap() {
   return 16n;
 }
 
-/** Tests whether a character code is ASCII lowercase or a digit, the only bytes a mangled name keeps. */
+/**
+ * Tests whether a character code is ASCII lowercase or a digit, the bytes a z-encoded component keeps verbatim
+ * (`z` itself excepted, which `xa-tr-zenc-loop` doubles).
+ */
 function xaTrMangleOkP(c) {
   return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || (al_bool((c >= 48n)) && al_bool((c <= 57n))));
 }
 
-/** Rewrites every character outside `[a-z0-9]` to `_` so the shared mangling contract stays deterministic. */
-function xaTrSanitizeLoop(s, i, n, acc) {
+/** Lowercase hex digit of one nibble, the alphabet of the `z<hh>` byte escape. */
+function xaTrHexDigit(v) {
+  return al_sub("0123456789abcdef", v, (v + 1n));
+}
+
+/**
+ * Z-encodes a lowercased component byte by byte: `z` doubles to `zz`, `[a-y0-9]` is kept and any other byte
+ * becomes `z` plus its two hex digits. Decoding is left to right and unambiguous (a `z` is followed by `z` or by
+ * a hex digit), and the result never contains `_`, the separator of every generated name.
+ */
+function xaTrZencLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
   } else {
-    return xaTrSanitizeLoop(s, (i + 1n), n, (acc + (al_truthy(xaTrMangleOkP(al_at(s, i))) ? al_sub(s, i, (i + 1n)) : "_")));
+    const c = al_at(s, i);
+    return xaTrZencLoop(s, (i + 1n), n, (acc + (al_equal(c, 122n) ? "zz" : (al_truthy(xaTrMangleOkP(c)) ? al_sub(s, i, (i + 1n)) : ("z" + (xaTrHexDigit(al_div(c, 16n)) + xaTrHexDigit((c - (16n * al_div(c, 16n))))))))));
   }
 }
 
-/** Lowercases a trait, type or method component and sanitizes it for use inside a generated name. */
-function xaTrSanitize(s) {
+/** Lowercases a trait, type or method name and z-encodes it into one component of a generated name. */
+function xaTrZenc(s) {
   const low = stringDowncase(s);
-  return xaTrSanitizeLoop(low, 0n, al_len(low), "");
+  return xaTrZencLoop(low, 0n, al_len(low), "");
 }
 
 /** Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. */
 function xaTrImplName(tr, ty, m) {
-  return ("__xat_impl_" + (xaTrSanitize(tr) + ("_" + (xaTrSanitize(ty) + ("_" + xaTrSanitize(m))))));
+  return ("__xat_impl_" + (xaTrZenc(tr) + ("_" + (xaTrZenc(ty) + ("_" + xaTrZenc(m))))));
 }
 
 /** Appends one `_<type>` component per concrete type argument of a monomorphized instance. */
@@ -17926,7 +17944,7 @@ function xaTrSpecSfx(tys, acc) {
   if ((tys === null)) {
     return acc;
   } else {
-    return xaTrSpecSfx(tail(tys), (acc + ("_" + xaTrSanitize(head(tys)))));
+    return xaTrSpecSfx(tail(tys), (acc + ("_" + xaTrZenc(head(tys)))));
   }
 }
 
@@ -17935,17 +17953,56 @@ function xaTrSpecName(fn, tys) {
   return (stringDowncase(fn) + ("__xat" + xaTrSpecSfx(tys, "")));
 }
 
+/**
+ * Builds the name `<fn>__xat__chk` of a template's abstract check copy. Its empty first type component sets it
+ * apart from every specialization, whose components are never empty.
+ */
+function xaTrChkName(fn) {
+  return (stringDowncase(fn) + "__xat__chk");
+}
+
 /** Primitive types a trait may be implemented for, alongside named struct and ADT types. */
 function xaTrPrimTypeP(s) {
   return xaStrIn(s, "i64", "f64", "str", "sym", "bool");
 }
 
-/** Returns the lowercase name of a named type expression, or nil for compound and non-type shapes. */
+/**
+ * Tests whether a type expression is a `(struct X)` reference, the spelling the alias expander gives a bare struct
+ * or ADT name inside an alias body.
+ */
+function xaTrStructRefP(ty) {
+  return (
+    pairp(ty) &&
+    (
+      symbolp(head(ty)) &&
+      (
+        al_bool((!(head(ty) === null))) &&
+        (
+          al_equal(stringDowncase(al_str(head(ty))), "struct") &&
+          (
+            pairp(tail(ty)) &&
+            (
+              al_bool((tail(tail(ty)) === null)) &&
+              (symbolp(head(tail(ty))) && al_bool((!(head(tail(ty)) === null))))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Returns the lowercase name of a named type expression (a `(struct X)` reference names `x`), or nil for compound
+ * and non-type shapes.
+ */
 function xaTrTyname(ty) {
   if ((ty === null)) {
     return null;
   } else if (symbolp(ty)) {
     return stringDowncase(al_str(ty));
+  } else if (al_truthy(xaTrStructRefP(ty))) {
+    return stringDowncase(al_str(head(tail(ty))));
   } else {
     return null;
   }
@@ -17964,9 +18021,146 @@ function xaTrTyShow(ty) {
   }
 }
 
-/** Case-insensitive structural key of a type expression, the comparison used by every signature check. */
+/**
+ * Case-insensitive structural key of a type expression, the comparison used by every signature check. A
+ * `(struct X)` reference left by alias expansion keys as `x`, the type it names.
+ */
 function xaTrTyKey(ty) {
-  return stringDowncase(xaTrTyShow(ty));
+  return stringDowncase(xaTrTyShow(xaTrUnstruct(ty, null)));
+}
+
+/**
+ * Replaces every `(struct X)` reference inside a type expression with `X` itself, unless `X` is one of the type
+ * variables `tvs` in scope (there the reference is what keeps the struct apart from the variable).
+ */
+function xaTrUnstruct(ty, tvs) {
+  if ((pairp(ty) === null)) {
+    return ty;
+  } else if (al_truthy(xaTrStructRefP(ty))) {
+    if (al_truthy(xaStrInListP(stringDowncase(al_str(head(tail(ty)))), tvs))) {
+      return ty;
+    } else {
+      return head(tail(ty));
+    }
+  } else {
+    return xaTrUnstructList(ty, tvs, null);
+  }
+}
+
+/** Spine walk of `xa-tr-unstruct`, preserving a dotted tail. */
+function xaTrUnstructList(xs, tvs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaTrRevOnto(acc, xs);
+  } else {
+    return xaTrUnstructList(tail(xs), tvs, cons(xaTrUnstruct(head(xs), tvs), acc));
+  }
+}
+
+/**
+ * Records the program's type aliases in the trait table when it has any: its own `(type ...)` declarations and the
+ * `__xa_type_meta` records of the sibling interface `xa-tr-seed-ctx` stashed, with the struct and ADT names they
+ * may not shadow. Pass A runs before the alias pass, so it expands trait signatures, impl signatures and field
+ * types with the same tables the alias pass then applies to the rest of the program.
+ */
+function xaTrAliasEnv(forms, ctx) {
+  const hit = xaAvlGet(" ?ifm", ctx);
+  const ifm = ((hit === null) ? null : tail(hit));
+  if ((xaTaHasAliasP(forms, ifm) === null)) {
+    return ctx;
+  } else {
+    const sdmap = xaTaCollectSdLoop(ifm, xaTaCollectSdLoop(forms, null));
+    const tamap = head(xaTaCollectAliases(forms, sdmap, xaTaSeedMetas(ifm, sdmap, null), null));
+    const ctx1 = xaAvlPut(" ?ta", cons(sdmap, tamap), ctx);
+    return xaTrExpSeeded(xaAvlKeysStk([ctx1], null), ctx1);
+  }
+}
+
+/**
+ * Re-reads every trait seeded from a sibling interface through the alias tables, so a sibling's signature written
+ * against an alias it exports compares like this unit's own (expansion is idempotent on expanded types).
+ */
+function xaTrExpSeeded(ks, ctx) {
+  if ((ks === null)) {
+    return ctx;
+  } else {
+    const k = head(ks);
+    const hit = (
+      (stringp(k) && (al_len(k) > 2n) && al_equal(al_sub(k, 0n, 2n), "t:"))
+        ? xaAvlGet(k, ctx)
+        : null
+    );
+    return xaTrExpSeeded(tail(ks), (
+      (hit === null)
+        ? ctx
+        : (() => {
+          const rec = tail(hit);
+          return xaAvlPut(k, [nth(0n, rec), nth(1n, rec), xaTrExpRecs(nth(2n, rec), nth(1n, rec), ctx, null)], ctx);
+        })()
+    ));
+  }
+}
+
+/**
+ * Expands the type aliases of one type expression the trait passes compare, the type variables `tvs` in scope
+ * shadowing aliases of the same name, and unwraps the `(struct X)` references expansion writes. The identity
+ * when the program declares no alias.
+ */
+function xaTrExpTy(ty, tvs, ctx) {
+  const ta = xaAvlGet(" ?ta", ctx);
+  if (((ta === null) || (ty === null))) {
+    return ty;
+  } else {
+    return xaTrUnstruct(xaTaRwType(ty, xaTaTpsetSubmap(tvs, null), head(tail(ta)), tail(tail(ta)), xaTaTypeLim(0n)), tvs);
+  }
+}
+
+/** Expands the declared type of every `(name . type)` parameter pair. */
+function xaTrExpParams(ps, tvs, ctx, acc) {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrExpParams(tail(ps), tvs, ctx, cons(cons(head(head(ps)), xaTrExpTy(tail(head(ps)), tvs, ctx)), acc));
+  }
+}
+
+/**
+ * Re-reads a trait's method signatures after alias expansion (the trait parameter shadowing any alias of the same
+ * name), so call sites, impl checks and interface metadata all see the types the alias pass gives the program: a
+ * `(k Num)` parameter under `(type Num i64)` then accepts an `i64` argument as an ordinary function does.
+ */
+function xaTrExpRecs(recs, tp, ctx, acc) {
+  if ((xaAvlGet(" ?ta", ctx) === null)) {
+    return recs;
+  } else if ((recs === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(recs);
+    return xaTrExpRecs(tail(recs), tp, ctx, cons(
+      [
+        nth(0n, r),
+        nth(1n, r),
+        xaTrExpParams(nth(2n, r), [tp], ctx, null),
+        xaTrExpTy(nth(3n, r), [tp], ctx),
+        nth(4n, r),
+        nth(5n, r),
+        xaNthSafe(6n, r)
+      ],
+      acc
+    ));
+  }
+}
+
+/** Lowercase names of the type parameters of a struct or ADT header `(Name a ...)`, nil for a plain name. */
+function xaTrHdrTvs(hdr, acc) {
+  if ((pairp(hdr) === null)) {
+    return reverse(acc);
+  } else if ((symbolp(head(hdr)) && (!(head(hdr) === null)))) {
+    return xaTrHdrTvs(tail(hdr), cons(stringDowncase(al_str(head(hdr))), acc));
+  } else {
+    return xaTrHdrTvs(tail(hdr), acc);
+  }
 }
 
 /** Tests whether any `!`-prefixed uniqueness or effect token appears inside a type expression. */
@@ -18091,16 +18285,38 @@ function xaTrEffSameP(as, bs) {
   return (al_truthy(xaTrEffSubsetP(as, bs)) ? xaTrEffSubsetP(bs, as) : null);
 }
 
-/** Validates one typed trait method parameter, returning `(name . type)`. */
+/**
+ * Validates one typed trait method parameter, returning `(name . type)`. A parameter may not be named `result`,
+ * the name a contract gives the return value: carried onto an impl, an `ensures` clause would read the argument.
+ */
 function xaTrParseParam(p, mdisp, tdisp) {
   if ((pairp(p) &&
     al_truthy(xaProperListP(p)) &&
     symbolp(head(p)) &&
     pairp(tail(p)) &&
     (tail(tail(p)) === null))) {
-    return cons(stringDowncase(al_str(head(p))), nth(1n, p));
+    if (al_equal(stringDowncase(al_str(head(p))), "result")) {
+      throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " may not name a parameter result (result names the return value in contracts)")))));
+    } else {
+      return cons(stringDowncase(al_str(head(p))), nth(1n, p));
+    }
   } else {
     throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " requires typed parameters ((x a) ...)")))));
+  }
+}
+
+/** Tests whether a parameter list binds the name `result`. */
+function xaTrParamsBindResultP(ps) {
+  if ((pairp(ps) === null)) {
+    return null;
+  } else if ((symbolp(head(ps)) && al_equal(stringDowncase(al_str(head(ps))), "result"))) {
+    return true;
+  } else if ((pairp(head(ps)) &&
+    symbolp(head(head(ps))) &&
+    al_equal(stringDowncase(al_str(head(head(ps)))), "result"))) {
+    return true;
+  } else {
+    return xaTrParamsBindResultP(tail(ps));
   }
 }
 
@@ -18132,15 +18348,76 @@ function xaTrDispIdx(ps, tp, i) {
   }
 }
 
-/** Validates one trait method form into `(mlow mdisp params ret effs dispatch-index)`. */
+/**
+ * Tests whether a lowercase name belongs to the language itself: a runtime builtin, a special form or definition
+ * keyword, a builtin type, a public embedded-stdlib helper, or a contract or declaration keyword. Calls resolve
+ * by head name, so a trait method so named would redirect every ordinary call of the builtin (in this unit and in
+ * every sibling seeded with the trait) to an impl of the trait author's choosing.
+ */
+function xaTrBuiltinNameP(nm) {
+  return (
+    (!(xaBuiltinInfo(nm) === null))
+      ? true
+      : al_or(
+        xaMacThreadBadHeadP(nm),
+        () => al_or(
+          xaChkShapeSpecialP(nm),
+          () => al_or(
+            xaBuiltinTypeNameP(nm),
+            () => al_or(
+              xaPubStdNameP(nm),
+              () => xaStrIn(nm, "t", "nil", "result", "requires", "ensures", "decreases", "trait", "impl", "type", "extern-c", "export-c", "law", "bidi-law", "verify-theorem", "->")
+            )
+          )
+        )
+      )
+  );
+}
+
+/** Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one. */
+function xaTrCapSpecP(x) {
+  return al_or(xaSymBangP(x), () => (pairp(x) ? xaSymBangP(head(x)) : null));
+}
+
+/**
+ * Validates the contract clauses that may follow a trait method's return type and effect clause: each must be a
+ * `(requires e)`, `(ensures e)` or `(decreases e ...)` form; anything else is a malformed effect clause.
+ */
+function xaTrChkContracts(cs, mdisp, tdisp) {
+  if ((cs === null)) {
+    return true;
+  } else if ((pairp(cs) &&
+    pairp(head(cs)) &&
+    al_truthy(xaProperListP(head(cs))) &&
+    symbolp(head(head(cs))) &&
+    pairp(tail(head(cs))) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(head(cs)))), "requires", "ensures", "decreases")))) {
+    return xaTrChkContracts(tail(cs), mdisp, tdisp);
+  } else {
+    throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " has a malformed effect clause")))));
+  }
+}
+
+/**
+ * Validates one trait method form `(m ((x a) ...) -> R [!eff] [(requires ...) (ensures ...) ...])` into
+ * `(mlow mdisp params ret effs dispatch-index contracts)`. The method name may not contain `/`, take a reserved
+ * `__xat_` name, or name a builtin, so a trait can never capture a module helper or a builtin call.
+ */
 function xaTrParseMethod(m, tdisp, tp) {
   const _sh = (
-    (pairp(m) && al_truthy(xaProperListP(m)) && symbolp(head(m)) && pairp(tail(m)))
+    (pairp(m) &&
+      al_truthy(xaProperListP(m)) &&
+      symbolp(head(m)) &&
+      (!(head(m) === null)) &&
+      pairp(tail(m)))
       ? true
       : (() => { throw new Error(("Trait error: malformed method in trait " + tdisp)); })()
   );
   const mdisp = al_str(head(m));
   const mlow = stringDowncase(mdisp);
+  const _nm = ((al_equal(al_len(mdisp), 0n) ||
+    (stringFind(mdisp, "/", 0n) >= 0n) ||
+    al_truthy(xaSymBangP(head(m)))) ? (() => { throw new Error(("Trait error: invalid method name " + (mdisp + (" in trait " + tdisp)))); })() : (al_truthy(xaTrReservedNameP(mlow)) ? (() => { throw new Error(("Trait error: forbidden internal compiler name " + (mlow + ": the __xat_ prefix is reserved for trait lowering"))); })() : (al_truthy(xaTrBuiltinNameP(mlow)) ? (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " may not take the name of a builtin, special form or keyword"))))); })() : true)));
   const ps = nth(1n, m);
   const rest = tail(tail(m));
   const _ret = (
@@ -18149,14 +18426,11 @@ function xaTrParseMethod(m, tdisp, tp) {
       : (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " must declare a return type"))))); })()
   );
   const ret = nth(1n, rest);
-  const effraw = tail(tail(rest));
-  const _eok = (
-    ((effraw === null) || (tail(effraw) === null))
-      ? true
-      : (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " has a malformed effect clause"))))); })()
-  );
-  const has = al_bool((!(effraw === null)));
-  const effs = xaTrNormEffs(has, (al_truthy(has) ? head(effraw) : null));
+  const tail_2 = tail(tail(rest));
+  const has = (pairp(tail_2) ? xaTrCapSpecP(head(tail_2)) : null);
+  const ctrs = (al_truthy(has) ? tail(tail_2) : tail_2);
+  const _eok = xaTrChkContracts(ctrs, mdisp, tdisp);
+  const effs = xaTrNormEffs(has, (al_truthy(has) ? head(tail_2) : null));
   const _bang = (
     (al_truthy(xaTrHasBangP(ps)) || al_truthy(xaTrHasBangP(ret)))
       ? (() => { throw new Error(("Trait error: uniqueness annotation ! is not supported in the signature of method " + (mdisp + (" of trait " + tdisp)))); })()
@@ -18169,7 +18443,7 @@ function xaTrParseMethod(m, tdisp, tp) {
       ? (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + (" must take a parameter of type " + tp)))))); })()
       : true
   );
-  return [mlow, mdisp, params, ret, effs, idx];
+  return [mlow, mdisp, params, ret, effs, idx, ctrs];
 }
 
 /** Validates every method of one trait, rejecting duplicates and collisions with other traits in scope. */
@@ -18252,34 +18526,37 @@ function xaTrAddTrait(f, ctx) {
       ? true
       : (() => { throw new Error(("Trait error: trait " + (disp + " declares no methods"))); })()
   );
-  const recs = xaTrParseMethods(ms, disp, tp, ctx, null, null);
+  const recs = xaTrExpRecs(xaTrParseMethods(ms, disp, tp, ctx, null, null), tp, ctx, null);
   const ctx1 = xaAvlPut(("t:" + low), [disp, tp, recs], ctx);
   return xaTrAddMethods(recs, low, ctx1);
 }
 
-/** Records a struct or variant field accessor so monomorphization can infer the type it reads back. */
-function xaTrAddFields(owner, fields, ctx) {
+/**
+ * Records a struct or variant field accessor so monomorphization can infer the type it reads back (after alias
+ * expansion, the owner's type parameters `tvs` shadowing aliases of the same name).
+ */
+function xaTrAddFields(owner, fields, tvs, ctx) {
   if ((pairp(fields) === null)) {
     return ctx;
   } else {
     const fl = head(fields);
     const fname = (symbolp(fl) ? stringDowncase(al_str(fl)) : ((pairp(fl) && symbolp(head(fl))) ? stringDowncase(al_str(head(fl))) : null));
-    const fty = ((pairp(fl) && pairp(tail(fl))) ? nth(1n, fl) : null);
+    const fty = ((pairp(fl) && pairp(tail(fl))) ? xaTrExpTy(nth(1n, fl), tvs, ctx) : null);
     const ctx1 = ((fname === null) ? ctx : xaAvlPut(("acc:" + (owner + ("-" + fname))), fty, ctx));
-    return xaTrAddFields(owner, tail(fields), ctx1);
+    return xaTrAddFields(owner, tail(fields), tvs, ctx1);
   }
 }
 
 /** Records every ADT variant constructor and its accessors under the owning data type. */
-function xaTrAddVariants(tlow, vars, ctx) {
+function xaTrAddVariants(tlow, vars, tvs, ctx) {
   if ((pairp(vars) === null)) {
     return ctx;
   } else {
     const v = head(vars);
     const vlow = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
     const ctx1 = ((vlow === null) ? ctx : xaAvlPut(("var:" + vlow), tlow, ctx));
-    const ctx2 = ((al_truthy(vlow) && pairp(v)) ? xaTrAddFields(vlow, tail(v), ctx1) : ctx1);
-    return xaTrAddVariants(tlow, tail(vars), ctx2);
+    const ctx2 = ((al_truthy(vlow) && pairp(v)) ? xaTrAddFields(vlow, tail(v), tvs, ctx1) : ctx1);
+    return xaTrAddVariants(tlow, tail(vars), tvs, ctx2);
   }
 }
 
@@ -18309,11 +18586,11 @@ function xaTrCollectTypes(forms, ctx) {
         const low = stringDowncase(disp);
         const c1 = xaAvlPut(("ty:" + low), disp, ctx);
         const c2 = xaAvlPut(("mk:make-" + low), low, c1);
-        return xaTrCollectTypes(tail(forms), xaTrAddFields(low, tail(tail(f)), c2));
+        return xaTrCollectTypes(tail(forms), xaTrAddFields(low, tail(tail(f)), xaTrHdrTvs((pairp(nth(1n, f)) ? tail(nth(1n, f)) : null), null), c2));
       } else if ((al_truthy(disp) && al_equal(hn, "data"))) {
         const low = stringDowncase(disp);
         const c1 = xaAvlPut(("ty:" + low), disp, ctx);
-        return xaTrCollectTypes(tail(forms), xaTrAddVariants(low, tail(tail(f)), c1));
+        return xaTrCollectTypes(tail(forms), xaTrAddVariants(low, tail(tail(f)), xaTrHdrTvs((pairp(nth(1n, f)) ? tail(nth(1n, f)) : null), null), c1));
       } else if ((al_equal(hn, "__xa_struct_meta") && stringp(nth(1n, f)))) {
         const low = stringDowncase(nth(1n, f));
         return xaTrCollectTypes(tail(forms), xaAvlPut(("mk:make-" + low), low, xaAvlPut(("ty:" + low), low, ctx)));
@@ -18368,8 +18645,11 @@ function xaTrFindMethod(recs, mlow) {
   }
 }
 
-/** Validates that an impl method's declared parameters match the trait signature at the target type. */
-function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i) {
+/**
+ * Validates that an impl method's declared parameters match the trait signature at the target type, both sides
+ * compared after type alias expansion.
+ */
+function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx) {
   if (((ips === null) && (tps === null))) {
     return true;
   } else if (((ips === null) || (tps === null))) {
@@ -18383,16 +18663,16 @@ function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i) {
         : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " requires typed parameters"))))))); })()
     );
     const _ty = (
-      al_equal(xaTrTyKey(nth(1n, ip)), xaTrTyKey(want))
+      al_equal(xaTrTyKey(xaTrExpTy(nth(1n, ip), null, ctx)), xaTrTyKey(want))
         ? true
         : (() => { throw new Error(("Impl error: parameter " + (al_str(head(ip)) + (" of method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must have type " + xaTrTyShow(want))))))))))); })()
     );
-    return xaTrChkParams(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1n));
+    return xaTrChkParams(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1n), ctx);
   }
 }
 
 /** Lowers one impl method `def` to its mangled definition after checking it against the trait signature. */
-function xaTrLowerMethod(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen) {
+function xaTrLowerMethod(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen, ctx) {
   const _sh = (
     (pairp(d) &&
       symbolp(head(d)) &&
@@ -18435,10 +18715,15 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen) {
       ? true
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " has no body"))))))); })()
   );
-  const _p = xaTrChkParams(ips, nth(2n, mrec), tp, tysym, mdisp, tdisp, tydisp, 0n);
+  const _res = (
+    al_truthy(xaTrParamsBindResultP(ips))
+      ? (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " may not name a parameter result (result names the return value in contracts)"))))))); })()
+      : true
+  );
+  const _p = xaTrChkParams(ips, nth(2n, mrec), tp, tysym, mdisp, tdisp, tydisp, 0n, ctx);
   const want = xaTrSubstTp(nth(3n, mrec), tp, tysym);
   const _rt = (
-    al_equal(xaTrTyKey(rawret), xaTrTyKey(want))
+    al_equal(xaTrTyKey(xaTrExpTy(rawret, null, ctx)), xaTrTyKey(want))
       ? true
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must return " + xaTrTyShow(want))))))))); })()
   );
@@ -18448,17 +18733,79 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen) {
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " declares effects that differ from the trait"))))))); })()
   );
   const nm = stringToSymbol(xaTrImplName(tlow, tylow, mlow));
-  const tail_2 = (al_truthy(hascap) ? cons(rawcap, body) : body);
+  const tctr = xaTrCarryCtrs(xaNthSafe(6n, mrec), xaTrCtrBinds(nth(2n, mrec), ips, null), null);
+  const body2 = xaAppendFast(tctr, body);
+  const tail_2 = (al_truthy(hascap) ? cons(rawcap, body2) : body2);
   return cons(mlow, cons(sym("def"), cons(nm, cons(ips, cons(sym("->"), cons(rawret, tail_2))))));
 }
 
+/**
+ * Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
+ * `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
+ */
+function xaTrCtrBinds(tps, ips, acc) {
+  if (((pairp(tps) === null) || (pairp(ips) === null))) {
+    return reverse(acc);
+  } else {
+    const tn = head(head(tps));
+    const ip = head(ips);
+    const in_ = ((pairp(ip) && symbolp(head(ip)) && (!(head(ip) === null))) ? head(ip) : null);
+    return xaTrCtrBinds(tail(tps), tail(ips), (
+      ((in_ === null) ||
+        (tn === null) ||
+        al_equal(tn, stringDowncase(al_str(in_))) ||
+        al_equal(tn, "result"))
+        ? acc
+        : cons([stringToSymbol(tn), in_], acc)
+    ));
+  }
+}
+
+/** Pushes the reversed prefix back onto a list tail, rebuilding a list in source order. */
+function xaTrRevOnto(acc, tail_2) {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xaTrRevOnto(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/** Wraps every predicate of one contract clause in the `let` of `binds`. */
+function xaTrWrapPreds(ps, binds, acc) {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrWrapPreds(tail(ps), binds, cons([sym("let"), binds, head(ps)], acc));
+  }
+}
+
+/**
+ * The `requires`/`ensures` clauses of a trait method carried onto one impl, in declaration order, every predicate
+ * in scope of the trait's parameter names bound to the impl's: capture-free by construction (a local binder of the
+ * contract shadows nothing it should not), the meaning alien-lean's capture-avoiding substitution gives the same
+ * contract. They precede the impl's own contracts in its lowered body, so `--check-contracts` checks every impl
+ * against the trait; a `decreases` clause only describes the trait and is skipped.
+ */
+function xaTrCarryCtrs(cs, binds, acc) {
+  if ((pairp(cs) === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaStrIn(stringDowncase(al_str(head(head(cs)))), "requires", "ensures"))) {
+    return xaTrCarryCtrs(tail(cs), binds, cons(
+      ((binds === null) ? head(cs) : cons(head(head(cs)), xaTrWrapPreds(tail(head(cs)), binds, null))),
+      acc
+    ));
+  } else {
+    return xaTrCarryCtrs(tail(cs), binds, acc);
+  }
+}
+
 /** Lowers each method of one impl, returning `(lowered-defs . implemented-method-set)`. */
-function xaTrLowerMethods(ds, trec, tlow, tdisp, tylow, tydisp, tysym, seen, acc) {
+function xaTrLowerMethods(ds, trec, tlow, tdisp, tylow, tydisp, tysym, seen, acc, ctx) {
   if ((ds === null)) {
     return cons(reverse(acc), seen);
   } else {
-    const r = xaTrLowerMethod(head(ds), trec, tlow, tdisp, tylow, tydisp, tysym, seen);
-    return xaTrLowerMethods(tail(ds), trec, tlow, tdisp, tylow, tydisp, tysym, xaAvlPut(head(r), true, seen), cons(tail(r), acc));
+    const r = xaTrLowerMethod(head(ds), trec, tlow, tdisp, tylow, tydisp, tysym, seen, ctx);
+    return xaTrLowerMethods(tail(ds), trec, tlow, tdisp, tylow, tydisp, tysym, xaAvlPut(head(r), true, seen), cons(tail(r), acc), ctx);
   }
 }
 
@@ -18474,10 +18821,10 @@ function xaTrChkComplete(recs, seen, tdisp, tydisp) {
 }
 
 /**
- * Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
- * every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
- * both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
- * dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+ * Fail-closed backstop for the naming contract: rejects two distinct `(trait, type, method)` triples that would
+ * generate one `__xat_impl_` name. The z-encoding of `xa-tr-zenc` is injective, so `(impl (Ord A-B) ...)` and
+ * `(impl (Ord A_B) ...)` lower to `__xat_impl_ord_az2db_cmp` and `__xat_impl_ord_az5fb_cmp` and this never fires;
+ * it keeps a later generated `def` from silently answering both dispatch sites should the encoding ever regress.
  */
 function xaTrChkImplNameUniq(mangled, owner, ctx) {
   const prev = xaAvlGet(("mn:" + mangled), ctx);
@@ -18547,7 +18894,7 @@ function xaTrLowerImpl(f, ctx) {
       ? true
       : (() => { throw new Error(("Impl error: impl of trait " + (tdisp + (" for " + (tydisp + " has no methods"))))); })()
   );
-  const lr = xaTrLowerMethods(ds, trec, tlow, tdisp, tylow, tydisp, tysym, null, null);
+  const lr = xaTrLowerMethods(ds, trec, tlow, tdisp, tylow, tydisp, tysym, null, null, ctx);
   const _cc = xaTrChkComplete(nth(2n, trec), tail(lr), tdisp, tydisp);
   const ctx1 = xaAvlPut(ikey, tydisp, ctx);
   return cons(head(lr), xaTrRegImplMethods(nth(2n, trec), tlow, tylow, ctx1));
@@ -18589,8 +18936,8 @@ function xaTrDefName(f) {
 }
 
 /**
- * Tests whether a definition name intrudes on the `__xat_` namespace the trait lowering owns (impl helpers
- * `__xat_impl_<trait>_<type>_<method>` and specializations `<fn>__xat_<type>...`).
+ * Tests whether a name intrudes on the `__xat_` namespace the trait lowering owns (impl helpers
+ * `__xat_impl_<trait>_<type>_<method>`, specializations `<fn>__xat_<type>...` and template checks).
  */
 function xaTrReservedNameP(nm) {
   if ((nm === null)) {
@@ -18600,47 +18947,138 @@ function xaTrReservedNameP(nm) {
   }
 }
 
-/** Tests whether a top-level form is a definition taking a reserved `__xat_` name. */
-function xaTrReservedDefP(f) {
-  return (
-    pairp(f)
-      ? (
-        symbolp(head(f))
-          ? (
-            pairp(tail(f))
-              ? (
-                al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "def", "def-", "defun", "defun-local"))
-                  ? xaTrReservedNameP(xaTrDefName(f))
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+/**
+ * Lowercase names of the fields of a struct or of one ADT variant (`f` or `(f T)` entries): every generated
+ * accessor and updater name is derived from one of them.
+ */
+function xaTrFieldNames(fields, acc) {
+  if ((pairp(fields) === null)) {
+    return acc;
+  } else {
+    const fl = head(fields);
+    const nm = ((symbolp(fl) && (!(fl === null))) ? stringDowncase(al_str(fl)) : ((pairp(fl) && symbolp(head(fl)) && (!(head(fl) === null))) ? stringDowncase(al_str(head(fl))) : null));
+    return xaTrFieldNames(tail(fields), ((nm === null) ? acc : cons(nm, acc)));
+  }
 }
 
-/**
- * Fails closed before the trait passes lower anything when user source defines a `__xat_` name: such a
- * definition would otherwise silently take the place of a generated impl helper or specialization. Only
- * definitions are rejected, so a program may still call a generated name by the shared naming contract.
- */
-function xaTrChkReserved(forms) {
-  if ((forms === null)) {
-    return true;
-  } else if (al_truthy(xaTrReservedDefP(head(forms)))) {
-    throw new Error(("Trait error: forbidden internal compiler name " + (xaTrDefName(head(forms)) + ": the __xat_ prefix is reserved for trait lowering")));
+/** Lowercase names the variants of one `data` declaration bind: each constructor and its field names. */
+function xaTrVariantNames(vars, acc) {
+  if ((pairp(vars) === null)) {
+    return acc;
   } else {
-    return xaTrChkReserved(tail(forms));
+    const v = head(vars);
+    return xaTrVariantNames(tail(vars), ((symbolp(v) && (!(v === null))) ? cons(stringDowncase(al_str(v)), acc) : ((pairp(v) && symbolp(head(v)) && (!(head(v) === null))) ? xaTrFieldNames(tail(v), cons(stringDowncase(al_str(head(v))), acc)) : acc)));
+  }
+}
+
+/** Lowercase names of the methods a trait declaration introduces as global call names. */
+function xaTrMethodNames(ms, acc) {
+  if ((pairp(ms) === null)) {
+    return acc;
+  } else {
+    return xaTrMethodNames(tail(ms), (
+      (pairp(head(ms)) && symbolp(head(head(ms))) && (!(head(head(ms)) === null)))
+        ? cons(stringDowncase(al_str(head(head(ms)))), acc)
+        : acc
+    ));
   }
 }
 
 /**
- * Whole-program gate: both trait passes are skipped unless the program uses the feature at all. A definition
- * taking a reserved `__xat_` name counts, so Pass A reaches it and rejects it even in a trait-free program.
+ * Lowercase names one top-level form binds: a definition, macro, FFI import or `defvar` name, a struct or ADT
+ * with its fields, variants and variant fields, a type alias, or a trait with its methods. A form left wrapped
+ * by module flattening is read through its `__xa_mod_top` wrapper. Every name a generated helper (`make-`, `-p`,
+ * accessor, updater, constructor) can be derived from is included.
  */
-function xaTrNeedsP(forms) {
+function xaTrBinderNames(f) {
+  if (((pairp(f) && (symbolp(head(f)) && pairp(tail(f)))) === null)) {
+    return null;
+  } else {
+    const hn = stringDowncase(al_str(head(f)));
+    const disp = xaTrHdrDisp(nth(1n, f));
+    if (al_equal(hn, "__xa_mod_top")) {
+      if (pairp(tail(tail(f)))) {
+        return xaTrBinderNames(nth(2n, f));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local"))) {
+      const nm = xaTrDefName(f);
+      if ((nm === null)) {
+        return null;
+      } else {
+        return [nm];
+      }
+    } else if (al_truthy(xaStrIn(hn, "defmacro", "extern-c", "defvar"))) {
+      if ((symbolp(nth(1n, f)) && (!(nth(1n, f) === null)))) {
+        return [stringDowncase(al_str(nth(1n, f)))];
+      } else {
+        return null;
+      }
+    } else if ((disp === null)) {
+      return null;
+    } else if (al_truthy(xaStrIn(hn, "struct", "defstruct"))) {
+      return xaTrFieldNames(tail(tail(f)), [stringDowncase(disp)]);
+    } else if (al_equal(hn, "data")) {
+      return xaTrVariantNames(tail(tail(f)), [stringDowncase(disp)]);
+    } else if (al_equal(hn, "type")) {
+      return [stringDowncase(disp)];
+    } else if (al_equal(hn, "trait")) {
+      return xaTrMethodNames(tail(tail(f)), [stringDowncase(disp)]);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** First name of a list that intrudes on the reserved `__xat_` namespace, or nil. */
+function xaTrFirstReserved(nms) {
+  if ((nms === null)) {
+    return null;
+  } else if (al_truthy(xaTrReservedNameP(head(nms)))) {
+    return head(nms);
+  } else {
+    return xaTrFirstReserved(tail(nms));
+  }
+}
+
+/**
+ * Fails closed before the trait passes lower anything when user source binds a `__xat_` name at the top level:
+ * a definition, an ADT constructor or field, a struct, macro, FFI import or alias so named would otherwise
+ * silently take the place of a generated impl helper or specialization. Only binders are rejected, so a program
+ * may still call a generated name by the shared naming contract.
+ */
+function xaTrChkReserved(forms) {
+  if ((forms === null)) {
+    return true;
+  } else {
+    const bad = xaTrFirstReserved(xaTrBinderNames(head(forms)));
+    if ((bad === null)) {
+      return xaTrChkReserved(tail(forms));
+    } else {
+      throw new Error(("Trait error: forbidden internal compiler name " + (bad + ": the __xat_ prefix is reserved for trait lowering")));
+    }
+  }
+}
+
+/**
+ * Detects forms the compiler itself prepared: the embedded stdlib region `(__xa_std_begin)` is only added by
+ * `xa-prep-std-forms` after a full expansion, and user source can never spell an `__xa_` form. The sandbox and
+ * JIT front ends re-scan their own expansion through `xa-scan-top-loop`, so this marks a second run in which
+ * every `__xat_` definition is a helper the first run generated.
+ */
+function xaTrPreparedP(forms) {
+  if ((forms === null)) {
+    return null;
+  } else if ((pairp(head(forms)) && al_equal(head(head(forms)), sym("__xa_std_begin")))) {
+    return true;
+  } else {
+    return xaTrPreparedP(tail(forms));
+  }
+}
+
+/** Scans the top level for trait syntax, constrained generic headers, or a binder taking a reserved name. */
+function xaTrNeedsLoop(forms) {
   if ((forms === null)) {
     return null;
   } else {
@@ -18650,14 +19088,30 @@ function xaTrNeedsP(forms) {
       if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
         return true;
       } else if ((al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
-        (al_truthy(xaTrCparamHdrP(nth(1n, f))) || al_truthy(xaTrReservedNameP(xaTrDefName(f)))))) {
+        al_truthy(xaTrCparamHdrP(nth(1n, f))))) {
+        return true;
+      } else if ((!(xaTrFirstReserved(xaTrBinderNames(f)) === null))) {
         return true;
       } else {
-        return xaTrNeedsP(tail(forms));
+        return xaTrNeedsLoop(tail(forms));
       }
     } else {
-      return xaTrNeedsP(tail(forms));
+      return xaTrNeedsLoop(tail(forms));
     }
+  }
+}
+
+/**
+ * Whole-program gate: both trait passes are skipped unless the program uses the feature at all. A binder taking
+ * a reserved `__xat_` name counts, so Pass A reaches it and rejects it even in a trait-free program. Forms the
+ * compiler already expanded (`xa-tr-prepared-p`) never need the passes again: re-running Pass A there would
+ * reject the impl helpers and specializations the first run generated, so the passes are idempotent.
+ */
+function xaTrNeedsP(forms) {
+  if (al_truthy(xaTrPreparedP(forms))) {
+    return null;
+  } else {
+    return xaTrNeedsLoop(forms);
   }
 }
 
@@ -18705,16 +19159,23 @@ function xaTrLowerLoop(forms, ctx, acc) {
 /** Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed. */
 function xaTrPassA(forms, seedctx) {
   const _rsv = xaTrChkReserved(forms);
-  return xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, seedctx)), null);
+  const ctx0 = xaTrAliasEnv(forms, seedctx);
+  return xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), null);
 }
 
-/** Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`. */
+/**
+ * Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
+ * fifth `((requires ...) (ensures ...) ...)` slot when the method declares contracts, so an impl in a sibling
+ * unit carries the trait's contracts exactly as an impl in the declaring unit does.
+ */
 function xaTrMetaMethods(recs, acc) {
   if ((recs === null)) {
     return reverse(acc);
   } else {
     const r = head(recs);
-    return xaTrMetaMethods(tail(recs), cons([nth(1n, r), xaTrMetaParams(nth(2n, r), null), nth(3n, r), nth(4n, r)], acc));
+    const ctrs = xaNthSafe(6n, r);
+    const base = [nth(1n, r), xaTrMetaParams(nth(2n, r), null), nth(3n, r), nth(4n, r)];
+    return xaTrMetaMethods(tail(recs), cons(((ctrs === null) ? base : xaAppendFast(base, [ctrs])), acc));
   }
 }
 
@@ -18832,7 +19293,7 @@ function xaTrMetas(forms) {
   if ((xaTrDeclP(forms) === null)) {
     return null;
   } else {
-    return xaTrMetasLoop(forms, xaTrCollectTraits(forms, null), null);
+    return xaTrMetasLoop(forms, xaTrCollectTraits(forms, xaTrAliasEnv(forms, null)), null);
   }
 }
 
@@ -18858,7 +19319,10 @@ function xaTrSeedTrait(f, ctx) {
   return xaTrAddMethods(recs, tlow, ctx1);
 }
 
-/** Rebuilds the method records of a seeded trait, recomputing each dispatch index. */
+/**
+ * Rebuilds the method records of a seeded trait, recomputing each dispatch index and keeping the contracts its
+ * optional fifth slot carries.
+ */
 function xaTrSeedMethods(ms, tp, acc) {
   if ((ms === null)) {
     return reverse(acc);
@@ -18866,7 +19330,15 @@ function xaTrSeedMethods(ms, tp, acc) {
     const m = head(ms);
     const ps = xaTrSeedParams(nth(1n, m), null);
     return xaTrSeedMethods(tail(ms), tp, cons(
-      [stringDowncase(nth(0n, m)), nth(0n, m), ps, nth(2n, m), nth(3n, m), xaTrDispIdx(ps, tp, 0n)],
+      [
+        stringDowncase(nth(0n, m)),
+        nth(0n, m),
+        ps,
+        nth(2n, m),
+        nth(3n, m),
+        xaTrDispIdx(ps, tp, 0n),
+        xaNthSafe(4n, m)
+      ],
       acc
     ));
   }
@@ -18919,7 +19391,27 @@ function xaTrValidEffsP(es) {
   }
 }
 
-/** Validates the method list of a seeded `__xa_trait_meta` record. */
+/**
+ * Validates the optional contract slot of a seeded trait method: a non-empty proper list of `requires` / `ensures`
+ * / `decreases` clauses, each a proper list with at least one predicate.
+ */
+function xaTrValidCtrsP(cs) {
+  if ((cs === null)) {
+    return true;
+  } else if ((pairp(cs) === null)) {
+    return null;
+  } else if ((pairp(head(cs)) &&
+    al_truthy(xaProperListP(head(cs))) &&
+    symbolp(head(head(cs))) &&
+    pairp(tail(head(cs))) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(head(cs)))), "requires", "ensures", "decreases")))) {
+    return xaTrValidCtrsP(tail(cs));
+  } else {
+    return null;
+  }
+}
+
+/** Validates the method list of a seeded `__xa_trait_meta` record (four slots, or five with contracts). */
 function xaTrValidMethodsP(ms) {
   if ((ms === null)) {
     return true;
@@ -18927,7 +19419,10 @@ function xaTrValidMethodsP(ms) {
     return null;
   } else if ((pairp(head(ms)) &&
     al_truthy(xaProperListP(head(ms))) &&
-    al_equal(xaListLen(head(ms)), 4n) &&
+    (al_equal(xaListLen(head(ms)), 4n) ||
+      (al_equal(xaListLen(head(ms)), 5n) &&
+        pairp(nth(4n, head(ms))) &&
+        al_truthy(xaTrValidCtrsP(nth(4n, head(ms)))))) &&
     al_truthy(xaTrMetaStrP(nth(0n, head(ms)))) &&
     al_truthy(xaTrValidParamsP(nth(1n, head(ms)))) &&
     (!(nth(2n, head(ms)) === null)) &&
@@ -19015,8 +19510,33 @@ function xaTrValidMetaP(m) {
   }
 }
 
-/** Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit. */
+/**
+ * Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit, stashing the
+ * interface forms themselves so `xa-tr-alias-env` can read the type aliases they export.
+ */
 function xaTrSeedCtx(forms, ctx) {
+  return xaTrSeedLoop(forms, xaAvlPut(" ?ifm", forms, ctx));
+}
+
+/**
+ * Records the variant constructors of a sibling ADT (`(("<variant>" tag (field ...) ...) ...)` of its
+ * `__xa_data_meta`) so a constructor call there infers the data type, as for a local `data` declaration.
+ */
+function xaTrSeedVariants(vs, tlow, ctx) {
+  if ((pairp(vs) === null)) {
+    return ctx;
+  } else if ((pairp(head(vs)) && stringp(head(head(vs))))) {
+    return xaTrSeedVariants(tail(vs), tlow, xaAvlPut(("var:" + stringDowncase(head(head(vs)))), tlow, ctx));
+  } else {
+    return xaTrSeedVariants(tail(vs), tlow, ctx);
+  }
+}
+
+/**
+ * Seeds the trait table with every trait and impl the sibling interface exports, and with the struct and ADT types
+ * its `__xa_struct_meta` / `__xa_data_meta` records declare, so this unit may implement a trait for a sibling's type.
+ */
+function xaTrSeedLoop(forms, ctx) {
   if ((forms === null)) {
     return ctx;
   } else {
@@ -19024,14 +19544,20 @@ function xaTrSeedCtx(forms, ctx) {
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
       const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "__xa_trait_meta")) {
-        return xaTrSeedCtx(tail(forms), xaTrSeedTrait(f, ctx));
+        return xaTrSeedLoop(tail(forms), xaTrSeedTrait(f, ctx));
       } else if (al_equal(hn, "__xa_impl_meta")) {
-        return xaTrSeedCtx(tail(forms), xaTrSeedImpl(f, ctx));
+        return xaTrSeedLoop(tail(forms), xaTrSeedImpl(f, ctx));
+      } else if ((al_equal(hn, "__xa_struct_meta") && stringp(nth(1n, f)))) {
+        const low = stringDowncase(nth(1n, f));
+        return xaTrSeedLoop(tail(forms), xaAvlPut(("mk:make-" + low), low, xaAvlPut(("ty:" + low), low, ctx)));
+      } else if ((al_equal(hn, "__xa_data_meta") && stringp(nth(1n, f)))) {
+        const low = stringDowncase(nth(1n, f));
+        return xaTrSeedLoop(tail(forms), xaTrSeedVariants((pairp(tail(tail(tail(f)))) ? nth(3n, f) : null), low, xaAvlPut(("ty:" + low), low, ctx)));
       } else {
-        return xaTrSeedCtx(tail(forms), ctx);
+        return xaTrSeedLoop(tail(forms), ctx);
       }
     } else {
-      return xaTrSeedCtx(tail(forms), ctx);
+      return xaTrSeedLoop(tail(forms), ctx);
     }
   }
 }
@@ -19054,13 +19580,25 @@ function xaTrEnvHasP(nm, env) {
   return al_bool((!(xaAvlGet(nm, env) === null)));
 }
 
+/**
+ * Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
+ * binder would capture the impl helper or specialization calls Pass B writes inside its scope.
+ */
+function xaTrChkLocal(nm) {
+  if (al_truthy(xaTrReservedNameP(nm))) {
+    throw new Error(("Trait error: forbidden internal compiler name " + (nm + ": the __xat_ prefix is reserved for trait lowering")));
+  } else {
+    return nm;
+  }
+}
+
 /** Binds every parameter of a definition or lambda to its declared type for call-site inference. */
 function xaTrParamsEnv(ps, env) {
   if ((pairp(ps) === null)) {
     return env;
   } else {
     const p = head(ps);
-    const nm = (symbolp(p) ? stringDowncase(al_str(p)) : ((pairp(p) && symbolp(head(p))) ? stringDowncase(al_str(head(p))) : null));
+    const nm = (symbolp(p) ? xaTrChkLocal(stringDowncase(al_str(p))) : ((pairp(p) && symbolp(head(p))) ? xaTrChkLocal(stringDowncase(al_str(head(p)))) : null));
     const ty = ((pairp(p) && pairp(tail(p))) ? nth(1n, p) : null);
     return xaTrParamsEnv(tail(ps), ((nm === null) ? env : xaAvlPut(nm, ty, env)));
   }
@@ -19076,7 +19614,7 @@ function xaTrPatEnv(stk, env) {
     if ((x === null)) {
       return xaTrPatEnv(rem, env);
     } else if (symbolp(x)) {
-      return xaTrPatEnv(rem, xaAvlPut(stringDowncase(al_str(x)), null, env));
+      return xaTrPatEnv(rem, xaAvlPut(xaTrChkLocal(stringDowncase(al_str(x))), null, env));
     } else if (pairp(x)) {
       return xaTrPatEnv(cons(head(x), cons(tail(x), rem)), env);
     } else {
@@ -19341,13 +19879,33 @@ function xaTrAdtFieldTy(e, env, ctx) {
       return null;
     } else {
       const tps = nth(1n, fr);
-      const s = xaTrSubstEnv(nth(2n, fr), xaTrBindTyArgs(tps, xaTrTyArgs(vty, nth(0n, fr)), null));
-      if (al_truthy(xaTrTyOpenP(s, xaStrListToAvl(tps, null)))) {
-        return null;
-      } else {
-        return s;
-      }
+      return xaTrInstTy(nth(2n, fr), xaTrBindTyArgs(tps, xaTrTyArgs(vty, nth(0n, fr)), null), xaStrListToAvl(tps, null));
     }
+  }
+}
+
+/** Keeps the type parameters of `tpset` that `tyenv` leaves unbound. */
+function xaTrUnboundLoop(ks, tyenv, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if ((xaAvlGet(head(ks), tyenv) === null)) {
+    return xaTrUnboundLoop(tail(ks), tyenv, xaAvlPut(head(ks), true, acc));
+  } else {
+    return xaTrUnboundLoop(tail(ks), tyenv, acc);
+  }
+}
+
+/**
+ * Instantiates a declared type over its own type parameters `tpset` bound by `tyenv`, or nil when it mentions a
+ * parameter that stays unbound. Openness is decided before substitution, so an argument type that is one of
+ * the caller's own type variables (a constrained generic's template check, where `a` may meet an ADT's `a`) is
+ * never mistaken for an unbound parameter of the callee.
+ */
+function xaTrInstTy(raw, tyenv, tpset) {
+  if (al_truthy(xaTrTyOpenP(raw, xaTrUnboundLoop(xaAvlKeysStk([tpset], null), tyenv, null)))) {
+    return null;
+  } else {
+    return xaTrSubstEnv(raw, tyenv);
   }
 }
 
@@ -19364,7 +19922,10 @@ function xaTrJoinTy(a, b) {
   }
 }
 
-/** Type of a quoted datum, so dispatch resolves on quoted literal arguments too. */
+/**
+ * Type of a quoted datum, so dispatch resolves on quoted literal arguments too. `'t` is the boolean `t` and types
+ * as `bool`, exactly as the typechecker (`xa-gtyp-quote-eval`) and the evaluator see it, never as `sym`.
+ */
 function xaTrQuoteTy(args) {
   if ((pairp(args) === null)) {
     return null;
@@ -19372,6 +19933,8 @@ function xaTrQuoteTy(args) {
     const q = head(args);
     if ((q === null)) {
       return null;
+    } else if (al_eq(q, true)) {
+      return sym("bool");
     } else if (stringp(q)) {
       return sym("str");
     } else if (f64p(q)) {
@@ -19488,12 +20051,7 @@ function xaTrInstRet(rawret, ps, tys, tpset) {
   if ((rawret === null)) {
     return null;
   } else {
-    const s = xaTrSubstEnv(rawret, xaTrUnifyParams(ps, tys, tpset, null));
-    if (al_truthy(xaTrTyOpenP(s, tpset))) {
-      return null;
-    } else {
-      return s;
-    }
+    return xaTrInstTy(rawret, xaTrUnifyParams(ps, tys, tpset, null), tpset);
   }
 }
 
@@ -19682,6 +20240,49 @@ function xaTrEnqueue(fnlow, spec, tyargs, st) {
   }
 }
 
+/** Concrete type-parameter substitution of the specialization being rewritten, or nil outside one. */
+function xaTrSubOf(tps) {
+  const h = xaAvlGet(" ?sub", tps);
+  if ((h === null)) {
+    return null;
+  } else {
+    return tail(h);
+  }
+}
+
+/** Tests whether the rewriter is walking a template's abstract check copy. */
+function xaTrAbsP(tps) {
+  return xaSbHasP(" ?abs", tps);
+}
+
+/** Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only). */
+function xaTrTvBoundP(nm, tlow, tps) {
+  const h = xaAvlGet(nm, tps);
+  return ((!(h === null)) ? (pairp(tail(h)) ? xaTrEffMemberP(tlow, tail(h)) : null) : null);
+}
+
+/** Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution. */
+function xaTrSubstBinder(v, sub) {
+  if (((sub === null) || (pairp(v) === null))) {
+    return v;
+  } else if (pairp(tail(v))) {
+    return cons(head(v), cons(xaTrSubstEnv(nth(1n, v), sub), tail(tail(v))));
+  } else if ((tail(v) === null)) {
+    return v;
+  } else {
+    return cons(head(v), xaTrSubstEnv(tail(v), sub));
+  }
+}
+
+/** Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution. */
+function xaTrSubstPlist(ps, sub) {
+  if ((al_truthy(sub) && pairp(ps) && al_truthy(xaProperListP(ps)))) {
+    return xaTrSubstParams(ps, sub, null);
+  } else {
+    return ps;
+  }
+}
+
 /** Rewrites a list of argument expressions, returning `(arguments types state)`. */
 function xaTrRwArgs(xs, env, tps, ctx, st, acc, tacc) {
   if ((pairp(xs) === null)) {
@@ -19706,15 +20307,18 @@ function xaTrRwBody(xs, env, tps, ctx, st, acc) {
   }
 }
 
-/** Rewrites `let` / `let*` / `par-let` bindings, extending the inference environment as it goes. */
+/**
+ * Rewrites `let` / `let*` / `par-let` bindings, extending the inference environment as it goes. Inside a
+ * specialization each binder's declared type is instantiated, so `((tmp a) x)` binds `tmp` at the concrete type.
+ */
 function xaTrRwBnds(bnds, ienv, benv, seq, tps, ctx, st, acc) {
   if ((pairp(bnds) === null)) {
     return [reverse(acc), benv, st];
   } else {
     const b = head(bnds);
-    const v = (pairp(b) ? head(b) : b);
+    const v = xaTrSubstBinder((pairp(b) ? head(b) : b), xaTrSubOf(tps));
     const init = ((pairp(b) && pairp(tail(b))) ? nth(1n, b) : null);
-    const nm = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
+    const nm = (symbolp(v) ? xaTrChkLocal(stringDowncase(al_str(v))) : ((pairp(v) && symbolp(head(v))) ? xaTrChkLocal(stringDowncase(al_str(head(v)))) : null));
     const dty = ((pairp(v) === null) ? null : (pairp(tail(v)) ? nth(1n, v) : ((tail(v) === null) ? null : tail(v))));
     const r = xaTrRwExpr(init, ienv, tps, ctx, st);
     const ity = ((nth(1n, r) === null) ? xaTrAdtFieldTy(init, ienv, ctx) : nth(1n, r));
@@ -19780,7 +20384,95 @@ function xaTrChkArgs(ps, tys, tp, dty, mdisp, i) {
   }
 }
 
-/** Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. */
+/** Declared parameter types of a trait method instantiated at the receiver type. */
+function xaTrStubPtys(ps, tp, dty, acc) {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrStubPtys(tail(ps), tp, dty, cons(xaTrSubstTp(tail(head(ps)), tp, dty), acc));
+  }
+}
+
+/** Typed stub parameters `((p0 T0) (p1 T1) ...)` over a list of parameter types. */
+function xaTrStubParams(ptys, i, acc) {
+  if ((pairp(ptys) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrStubParams(tail(ptys), (i + 1n), cons([stringToSymbol(("p" + al_str(i))), head(ptys)], acc));
+  }
+}
+
+/** Binds each argument of a stubbed call to a fresh `__xat_a<i>` temporary, returning the `let` binding list. */
+function xaTrStubTmps(args, i, acc) {
+  if ((pairp(args) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrStubTmps(tail(args), (i + 1n), cons([stringToSymbol(("__xat_a" + al_str(i))), head(args)], acc));
+  }
+}
+
+/**
+ * Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
+ * nil when it is pure.
+ */
+function xaTrStubCaps(effs) {
+  if ((effs === null)) {
+    return null;
+  } else if ((tail(effs) === null)) {
+    return stringToSymbol(head(effs));
+  } else {
+    return xaTrSyms(effs, null);
+  }
+}
+
+/**
+ * Stands in for a trait method call on a template type variable inside the template's abstract check copy:
+ *   (let ((__xat_a0 arg0) ...)
+ *     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+ *       (funcall __xat_stub __xat_a0 ...)))
+ * (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
+ * outside every generated binder, and the declared function type carries the method's exact signature and
+ * effects at that type variable, so the typechecker and the capability checker see the call the trait declares
+ * while no impl is chosen. The copy is never called, so the stub body never runs.
+ */
+function xaTrStubCall(mrec, tp, dty, args) {
+  const ptys = xaTrStubPtys(nth(2n, mrec), tp, dty, null);
+  const rty = xaTrSubstTp(nth(3n, mrec), tp, dty);
+  const cap = xaTrStubCaps(nth(4n, mrec));
+  const fty = cons(sym("fn"), cons(ptys, cons(rty, ((cap === null) ? null : [cap]))));
+  const lam = [
+    sym("lambda"),
+    xaTrStubParams(ptys, 0n, null),
+    sym("->"),
+    rty,
+    [sym("error"), ("unreachable trait method stub " + nth(1n, mrec))]
+  ];
+  const tmps = xaTrStubTmps(args, 0n, null);
+  return [
+    sym("let"),
+    tmps,
+    [
+      sym("let"),
+      [[sym("__xat_stub"), [sym("__xa_uniq"), null, lam, [sym("quote"), fty]]]],
+      cons(sym("funcall"), cons(sym("__xat_stub"), xaTrBinderSyms(tmps, null)))
+    ]
+  ];
+}
+
+/** The binder symbols of a `let` binding list, in order. */
+function xaTrBinderSyms(bnds, acc) {
+  if ((pairp(bnds) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrBinderSyms(tail(bnds), cons(head(head(bnds)), acc));
+  }
+}
+
+/**
+ * Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver typed
+ * by a type parameter is only legal inside a template's abstract check copy, and only when the trait is among
+ * that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`).
+ */
 function xaTrRwMethod(hn, args, tys, tps, ctx, st) {
   const tlow = tail(xaAvlGet(("m:" + hn), ctx));
   const trec = tail(xaAvlGet(("t:" + tlow), ctx));
@@ -19801,23 +20493,61 @@ function xaTrRwMethod(hn, args, tys, tps, ctx, st) {
       ? (() => { throw new Error(("Type error: cannot infer the receiver type of trait method " + mdisp)); })()
       : true
   );
+  const tvar = (al_truthy(dname) ? xaSbHasP(dname, tps) : null);
   const _tv = (
-    (al_truthy(dname) && al_truthy(xaSbHasP(dname, tps)))
+    (al_truthy(tvar) && (xaTrTvBoundP(dname, tlow, tps) === null))
       ? (() => { throw new Error(("Type error: type parameter " + (dname + (" lacks required trait constraint " + tdisp)))); })()
       : true
   );
-  const impl = ((dname === null) ? null : xaAvlGet(("im:" + (tlow + ("|" + (dname + ("|" + hn))))), ctx));
-  const _im = (
-    (impl === null)
-      ? (() => { throw new Error(("Type error: type " + (((dname === null) ? xaTrTyShow(dty) : xaTrTypeDisp(dname, ctx)) + (" does not implement trait " + tdisp)))); })()
-      : true
-  );
-  const _ck = xaTrChkArgs(ps, tys, tp, dty, mdisp, 0n);
-  return [cons(stringToSymbol(tail(impl)), args), xaTrSubstTp(nth(3n, mrec), tp, dty), st];
+  const rty = xaTrSubstTp(nth(3n, mrec), tp, dty);
+  if (al_truthy(tvar)) {
+    const _ck = xaTrChkArgs(ps, tys, tp, dty, mdisp, 0n);
+    return [xaTrStubCall(mrec, tp, dty, args), rty, st];
+  } else {
+    const impl = ((dname === null) ? null : xaAvlGet(("im:" + (tlow + ("|" + (dname + ("|" + hn))))), ctx));
+    const _im = (
+      (impl === null)
+        ? (() => { throw new Error(("Type error: type " + (((dname === null) ? xaTrTyShow(dty) : xaTrTypeDisp(dname, ctx)) + (" does not implement trait " + tdisp)))); })()
+        : true
+    );
+    const _ck = xaTrChkArgs(ps, tys, tp, dty, mdisp, 0n);
+    return [cons(stringToSymbol(tail(impl)), args), rty, st];
+  }
 }
 
-/** Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance. */
-function xaTrRwGeneric(hn, args, tys, ctx, st) {
+/** Requires every trait of a callee constraint among the bounds of the template type variable bound to it. */
+function xaTrChkTvTraits(traits, nm, tps) {
+  if ((traits === null)) {
+    return true;
+  } else if (al_truthy(xaTrTvBoundP(nm, stringDowncase(head(traits)), tps))) {
+    return xaTrChkTvTraits(tail(traits), nm, tps);
+  } else {
+    throw new Error(("Type error: type parameter " + (nm + (" lacks required trait constraint " + head(traits)))));
+  }
+}
+
+/**
+ * Checks the trait constraints of one constrained generic call made inside a template's abstract check copy: a
+ * type argument that is one of the template's own type variables must carry every trait the callee requires
+ * (bounded polymorphism), and a concrete one must be a named type implementing each of them.
+ */
+function xaTrChkEntail(cps, tys, tps, ctx, fname) {
+  if ((cps === null)) {
+    return true;
+  } else {
+    const ty = head(tys);
+    const nm = xaTrTyname(ty);
+    const _c = ((nm === null) ? (() => { throw new Error(("Type error: type " + (xaTrTyShow(ty) + (" cannot instantiate type parameter " + (head(head(cps)) + (" of " + fname)))))); })() : (al_truthy(xaSbHasP(nm, tps)) ? xaTrChkTvTraits(tail(head(cps)), nm, tps) : xaTrChkOneImpl(tail(head(cps)), nm, ctx)));
+    return xaTrChkEntail(tail(cps), tail(tys), tps, ctx, fname);
+  }
+}
+
+/**
+ * Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance. Inside a
+ * template's abstract check copy the call goes to the callee's own check copy instead, once the bounds of the
+ * template's type variables are shown to cover the callee's constraints; no instance is queued from there.
+ */
+function xaTrRwGeneric(hn, args, tys, tps, ctx, st) {
   const g = tail(xaAvlGet(("g:" + hn), ctx));
   const ps = nth(2n, g);
   const cps = nth(8n, g);
@@ -19829,12 +20559,17 @@ function xaTrRwGeneric(hn, args, tys, ctx, st) {
   );
   const tyenv = xaTrUnifyParams(ps, tys, tpset, null);
   const tyargs = xaTrCpTypes(cps, tyenv, hn, null);
-  const names = xaTrCpNames(tyargs, cps, hn, null);
-  const _im = xaTrChkImpls(cps, names, ctx);
-  const spec = xaTrSpecName(hn, names);
-  const st1 = xaTrEnqueue(hn, spec, tyargs, st);
-  const rty = (al_truthy(nth(3n, g)) ? xaTrSubstEnv(nth(4n, g), tyenv) : null);
-  return [cons(stringToSymbol(spec), args), (al_truthy(xaTrTyOpenP(rty, tpset)) ? null : rty), st1];
+  const rty = (al_truthy(nth(3n, g)) ? xaTrInstTy(nth(4n, g), tyenv, tpset) : null);
+  if (al_truthy(xaTrAbsP(tps))) {
+    const _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn);
+    return [cons(stringToSymbol(xaTrChkName(hn)), args), rty, st];
+  } else {
+    const names = xaTrCpNames(tyargs, cps, hn, null);
+    const _im = xaTrChkImpls(cps, names, ctx);
+    const spec = xaTrSpecName(hn, names);
+    const st1 = xaTrEnqueue(hn, spec, tyargs, st);
+    return [cons(stringToSymbol(spec), args), rty, st1];
+  }
 }
 
 /** Tests whether a substituted type still mentions an unbound type parameter, making it unusable. */
@@ -19870,22 +20605,64 @@ function xaTrRwCall(hn, e, env, tps, ctx, st) {
   const r = xaTrRwArgs(tail(e), env, tps, ctx, st, null, null);
   if (al_truthy(xaTrEnvHasP(hn, env))) {
     return [cons(head(e), nth(0n, r)), null, nth(2n, r)];
+  } else if (al_truthy(xaSbHasP(("f:" + hn), ctx))) {
+    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), ctx), nth(2n, r)];
   } else if (al_truthy(xaSbHasP(("m:" + hn), ctx))) {
     return xaTrRwMethod(hn, nth(0n, r), nth(1n, r), tps, ctx, nth(2n, r));
   } else if (al_truthy(xaSbHasP(("g:" + hn), ctx))) {
-    return xaTrRwGeneric(hn, nth(0n, r), nth(1n, r), ctx, nth(2n, r));
+    return xaTrRwGeneric(hn, nth(0n, r), nth(1n, r), tps, ctx, nth(2n, r));
+  } else if ((stringFind(hn, "__xat__chk", 0n) >= 0n)) {
+    throw new Error(("Trait error: forbidden internal compiler name " + (hn + ": a template check copy is never callable")));
   } else {
     return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), ctx), nth(2n, r)];
   }
 }
 
-/** Rewrites a `lambda`, binding its parameters before walking the body. */
+/**
+ * Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
+ * return annotations are instantiated at the concrete types.
+ */
 function xaTrRwLambda(hd, args, env, tps, ctx, st) {
   const lh = xaParseLambdaHdr(args);
-  const benv = xaTrParamsEnv(nth(0n, lh), env);
+  const sub = xaTrSubOf(tps);
+  const lps = xaTrSubstPlist(nth(0n, lh), sub);
+  const lret = ((sub === null) ? nth(3n, lh) : xaTrSubstEnv(nth(3n, lh), sub));
+  const benv = xaTrParamsEnv(lps, env);
   const r = xaTrRwBody(nth(4n, lh), benv, tps, ctx, st, null);
-  const pfx = (al_truthy(nth(2n, lh)) ? [hd, nth(0n, lh), sym("->"), nth(3n, lh)] : [hd, nth(0n, lh)]);
+  const pfx = (al_truthy(nth(2n, lh)) ? [hd, lps, sym("->"), lret] : [hd, lps]);
   return [xaAppendFast(pfx, nth(0n, r)), null, nth(2n, r)];
+}
+
+/**
+ * Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
+ * binder in scope at its declared type (instantiated inside a specialization).
+ */
+function xaTrRwBind(hd, args, e, env, tps, ctx, st) {
+  if (((pairp(args) && pairp(tail(args))) === null)) {
+    return [e, null, st];
+  } else {
+    const bnds = xaTrSubstPlist(head(args), xaTrSubOf(tps));
+    const rp = xaTrRwExpr(nth(1n, args), env, tps, ctx, st);
+    const benv = (al_truthy(xaProperListP(bnds)) ? xaTrParamsEnv(bnds, env) : xaTrPatEnv([bnds], env));
+    const r = xaTrRwBody(tail(tail(args)), benv, tps, ctx, nth(2n, rp), null);
+    return [cons(hd, cons(bnds, cons(nth(0n, rp), nth(0n, r)))), null, nth(2n, r)];
+  }
+}
+
+/** Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization. */
+function xaTrRwUniq(hd, args, env, tps, ctx, st) {
+  const r = xaTrRwArgs(args, env, tps, ctx, st, null, null);
+  const q0 = xaNthSafe(2n, args);
+  const qq = (pairp(q0) && (symbolp(head(q0)) && (al_equal(al_str(head(q0)), "quote") && pairp(tail(q0)))));
+  const sub = xaTrSubOf(tps);
+  const q = ((al_truthy(qq) && al_truthy(sub)) ? [sym("quote"), xaTrSubstEnv(nth(1n, q0), sub)] : q0);
+  const ra = nth(0n, r);
+  const na = (
+    (al_truthy(qq) && al_truthy(sub))
+      ? cons(head(ra), cons(nth(1n, ra), cons(q, tail(tail(tail(ra))))))
+      : ra
+  );
+  return [cons(hd, na), (al_truthy(qq) ? nth(1n, q) : xaNthSafe(1n, nth(1n, r))), nth(2n, r)];
 }
 
 /** Rewrites one compound form, dispatching the binding forms before ordinary calls. */
@@ -19900,9 +20677,7 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
   } else if (al_equal(hn, "lambda")) {
     return xaTrRwLambda(hd, args, env, tps, ctx, st);
   } else if (al_truthy(xaStrIn(hn, "mv-let", "bind"))) {
-    const benv = xaTrPatEnv([head(args)], env);
-    const r = xaTrRwBody(tail(args), benv, tps, ctx, st, null);
-    return [cons(hd, cons(head(args), nth(0n, r))), null, nth(2n, r)];
+    return xaTrRwBind(hd, args, e, env, tps, ctx, st);
   } else if (al_equal(hn, "if")) {
     const r = xaTrRwArgs(args, env, tps, ctx, st, null, null);
     return [
@@ -19928,17 +20703,7 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
     const r = xaTrRwBody(args, env, tps, ctx, st, null);
     return [cons(hd, nth(0n, r)), nth(1n, r), nth(2n, r)];
   } else if (al_equal(hn, "__xa_uniq")) {
-    const r = xaTrRwArgs(args, env, tps, ctx, st, null, null);
-    const q = xaNthSafe(2n, args);
-    return [
-      cons(hd, nth(0n, r)),
-      (
-        (pairp(q) && symbolp(head(q)) && al_equal(al_str(head(q)), "quote") && pairp(tail(q)))
-          ? nth(1n, q)
-          : xaNthSafe(1n, nth(1n, r))
-      ),
-      nth(2n, r)
-    ];
+    return xaTrRwUniq(hd, args, env, tps, ctx, st);
   } else {
     return xaTrRwCall(hn, e, env, tps, ctx, st);
   }
@@ -19956,7 +20721,11 @@ function xaTrRwExpr(e, env, tps, ctx, st) {
     return [e, (al_truthy(xaFixnumFits(e)) ? sym("i64") : null), st];
   } else if (symbolp(e)) {
     const s = stringDowncase(al_str(e));
-    return [e, (al_equal(s, "t") ? sym("bool") : xaTrEnvTy(s, env)), st];
+    if ((al_truthy(xaSbHasP(("m:" + s), ctx)) && (xaTrEnvHasP(s, env) === null))) {
+      throw new Error(("Unbound variable: " + s));
+    } else {
+      return [e, (al_equal(s, "t") ? sym("bool") : xaTrEnvTy(s, env)), st];
+    }
   } else if ((pairp(e) === null)) {
     return [e, null, st];
   } else if ((symbolp(head(e)) === null)) {
@@ -20060,38 +20829,228 @@ function xaTrAddSig(f, ctx) {
   }
 }
 
-/** Collects every definition signature of the expanded program before monomorphization runs. */
+/**
+ * Collects every definition signature of the expanded program before monomorphization runs, reading a definition
+ * left wrapped by module flattening through its `__xa_mod_top` wrapper, and records macro and FFI import names
+ * (`x:`) so no trait method can take one.
+ */
 function xaTrCollectSigs(forms, ctx) {
   if ((forms === null)) {
     return ctx;
   } else {
-    const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
+    const f0 = head(forms);
+    const f = (
+      (pairp(f0) &&
+        al_equal(head(f0), sym("__xa_mod_top")) &&
+        pairp(tail(f0)) &&
+        pairp(tail(tail(f0))))
+        ? nth(2n, f0)
+        : f0
+    );
+    const hn = ((pairp(f) && symbolp(head(f))) ? stringDowncase(al_str(head(f))) : "");
+    if ((al_truthy(xaStrIn(hn, "defun", "defun-local", "def", "def-")) &&
       pairp(tail(f)) &&
-      pairp(tail(tail(f))) &&
-      al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "defun", "defun-local", "def", "def-")))) {
+      pairp(tail(tail(f))))) {
       return xaTrCollectSigs(tail(forms), xaTrAddSig(f, ctx));
+    } else if ((al_truthy(xaStrIn(hn, "defmacro", "extern-c")) &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      (!(nth(1n, f) === null)))) {
+      return xaTrCollectSigs(tail(forms), xaAvlPut(("x:" + stringDowncase(al_str(nth(1n, f)))), true, ctx));
     } else {
       return xaTrCollectSigs(tail(forms), ctx);
     }
   }
 }
 
-/** Rewrites the body of one ordinary definition under its parameter environment. */
+/** Lowercase names of the top-level `defmacro` forms of a program. */
+function xaTrMacroNames(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else if ((pairp(head(forms)) &&
+    symbolp(head(head(forms))) &&
+    pairp(tail(head(forms))) &&
+    al_equal(stringDowncase(al_str(head(head(forms)))), "defmacro") &&
+    symbolp(nth(1n, head(forms))) &&
+    (!(nth(1n, head(forms)) === null)))) {
+    return xaTrMacroNames(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, head(forms)))), true, acc));
+  } else {
+    return xaTrMacroNames(tail(forms), acc);
+  }
+}
+
+/**
+ * First `(method . trait)` of the top-level `trait` forms (and of the `__xa_trait_meta` records seeded from sibling
+ * interfaces) whose method name is a user macro, or nil.
+ */
+function xaTrMacroHit(forms, mset) {
+  if ((forms === null)) {
+    return null;
+  } else if ((pairp(head(forms)) && symbolp(head(head(forms))) && pairp(tail(head(forms))))) {
+    const f = head(forms);
+    const hn = stringDowncase(al_str(head(f)));
+    const hit = ((al_equal(hn, "trait") && pairp(nth(1n, f)) && symbolp(head(nth(1n, f)))) ? xaTrMacroHitMs(tail(tail(f)), stringDowncase(al_str(head(nth(1n, f)))), mset, null) : ((al_equal(hn, "__xa_trait_meta") && pairp(tail(tail(tail(tail(f))))) && stringp(nth(1n, f))) ? xaTrMacroHitMs(nth(4n, f), nth(1n, f), mset, true) : null));
+    if ((hit === null)) {
+      return xaTrMacroHit(tail(forms), mset);
+    } else {
+      return hit;
+    }
+  } else {
+    return xaTrMacroHit(tail(forms), mset);
+  }
+}
+
+/** First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro. */
+function xaTrMacroHitMs(ms, tlow, mset, meta) {
+  if ((pairp(ms) === null)) {
+    return null;
+  } else {
+    const m = head(ms);
+    const nm = ((al_truthy(meta) && pairp(m) && stringp(head(m))) ? stringDowncase(head(m)) : (((meta === null) && pairp(m) && symbolp(head(m)) && (!(head(m) === null))) ? stringDowncase(al_str(head(m))) : null));
+    if ((al_truthy(nm) && al_truthy(xaSbHasP(nm, mset)))) {
+      return cons(nm, tlow);
+    } else {
+      return xaTrMacroHitMs(tail(ms), tlow, mset, meta);
+    }
+  }
+}
+
+/**
+ * Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
+ * silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
+ * expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
+ */
+function xaTrChkMacroCollide(forms, ifm) {
+  const mset = xaTrMacroNames(forms, null);
+  if ((mset === null)) {
+    return true;
+  } else {
+    const hit = xaTrMacroHit(xaAppendFast(forms, ifm), mset);
+    if ((hit === null)) {
+      return true;
+    } else {
+      throw new Error(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with the definition of " + (head(hit) + " in this unit")))))));
+    }
+  }
+}
+
+/**
+ * Fails closed when a trait method takes the name of a definition, macro or FFI import of this unit (generated
+ * struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
+ * sibling unit's interface is checked as well: calls resolve by head name, so such a method would silently
+ * capture every call of the existing function in this unit, a private `def-` helper or a builtin alike.
+ */
+function xaTrChkCollisions(ks, ctx) {
+  if ((ks === null)) {
+    return true;
+  } else if (((al_len(head(ks)) > 2n) && al_equal(al_sub(head(ks), 0n, 2n), "m:"))) {
+    const nm = al_sub(head(ks), 2n, al_len(head(ks)));
+    const tlow = tail(xaAvlGet(head(ks), ctx));
+    if (((stringFind(nm, "/", 0n) >= 0n) ||
+      al_truthy(xaTrReservedNameP(nm)) ||
+      al_truthy(xaTrBuiltinNameP(nm)))) {
+      throw new Error(("Trait error: invalid method name " + (nm + (" in trait " + tlow))));
+    } else if ((al_truthy(xaSbHasP(("f:" + nm), ctx)) ||
+      al_truthy(xaSbHasP(("g:" + nm), ctx)) ||
+      al_truthy(xaSbHasP(("x:" + nm), ctx)))) {
+      throw new Error(("Trait error: method " + (nm + (" of trait " + (tlow + (" collides with the definition of " + (nm + " in this unit")))))));
+    } else {
+      return xaTrChkCollisions(tail(ks), ctx);
+    }
+  } else {
+    return xaTrChkCollisions(tail(ks), ctx);
+  }
+}
+
+/**
+ * Splits a declared return spec into `(type . refinement-predicate)`: a two-element `(T pred)` whose predicate
+ * mentions `result` or starts with a comparison or type predicate (the shapes `xa-split-ret-refinement-tp` reads as
+ * refinements) yields its predicate; any other spec yields `(spec . nil)`.
+ */
+function xaTrSplitRet(rawret) {
+  if ((pairp(rawret) &&
+    al_truthy(xaProperListP(rawret)) &&
+    pairp(tail(rawret)) &&
+    (tail(tail(rawret)) === null) &&
+    pairp(nth(1n, rawret)) &&
+    symbolp(head(rawret)) &&
+    (!(head(rawret) === null)) &&
+    (xaStrIn(stringDowncase(al_str(head(rawret))), "values", "fn", "struct", "?", "tuple") === null) &&
+    (al_truthy(xaRetMentionsResultP(nth(1n, rawret))) || al_truthy(xaRetPredHeadP(nth(1n, rawret)))))) {
+    return cons(head(rawret), nth(1n, rawret));
+  } else {
+    return cons(rawret, null);
+  }
+}
+
+/**
+ * Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
+ * call inside an inline refinement resolves like one in the body.
+ */
+function xaTrRwPrefs(ps, env, tps, ctx, st, acc) {
+  if ((pairp(ps) === null)) {
+    return [reverse(acc), st];
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && al_truthy(xaProperListP(p)) && pairp(tail(p)) && pairp(tail(tail(p))))) {
+      const r = xaTrRwExpr(nth(2n, p), env, tps, ctx, st);
+      return xaTrRwPrefs(tail(ps), env, tps, ctx, nth(2n, r), cons(cons(head(p), cons(nth(1n, p), cons(nth(0n, r), tail(tail(tail(p)))))), acc));
+    } else {
+      return xaTrRwPrefs(tail(ps), env, tps, ctx, st, cons(p, acc));
+    }
+  }
+}
+
+/**
+ * Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
+ * `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
+ */
+function xaTrRwCtrs(body, env, renv, tps, ctx, st, acc) {
+  if ((pairp(body) &&
+    pairp(head(body)) &&
+    symbolp(head(head(body))) &&
+    (!(head(head(body)) === null)) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(head(body)))), "requires", "ensures", "decreases")))) {
+    const c = head(body);
+    const r = xaTrRwArgs(tail(c), (al_equal(stringDowncase(al_str(head(c))), "ensures") ? renv : env), tps, ctx, st, null, null);
+    return xaTrRwCtrs(tail(body), env, renv, tps, ctx, nth(2n, r), cons(cons(head(c), nth(0n, r)), acc));
+  } else {
+    return [reverse(acc), body, st];
+  }
+}
+
+/**
+ * Rewrites a definition's signature and body: parameter refinements, the return refinement `rpred` and the leading
+ * contract clauses (both seeing `result` at the declared return type `rty`), then the body. Returns
+ * `(params return-predicate body state)`.
+ */
+function xaTrRwSigBody(ps, body, env, rty, rpred, tps, ctx, st) {
+  const pr = xaTrRwPrefs(ps, env, tps, ctx, st, null);
+  const renv = xaAvlPut("result", rty, env);
+  const rr = ((rpred === null) ? [null, null, nth(1n, pr)] : xaTrRwExpr(rpred, renv, tps, ctx, nth(1n, pr)));
+  const cr = xaTrRwCtrs(body, env, renv, tps, ctx, nth(2n, rr), null);
+  const br = xaTrRwBody(nth(1n, cr), env, tps, ctx, nth(2n, cr), null);
+  return [nth(0n, pr), nth(0n, rr), xaAppendFast(nth(0n, cr), nth(0n, br)), nth(2n, br)];
+}
+
+/** Rewrites one ordinary definition under its parameter environment: inline refinements, contracts and body. */
 function xaTrRwDef(f, hi, ctx, st) {
   const ps = nth(2n, f);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
-  const r = xaTrRwBody(nth(4n, sig), xaTrParamsEnv(ps, null), xaStrListToAvl(nth(2n, hi), null), ctx, st, null);
-  const tail_2 = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nth(0n, r)) : nth(0n, r));
-  const full = (al_truthy(nth(0n, sig)) ? cons(sym("->"), cons(nth(1n, sig), tail_2)) : tail_2);
-  return [cons(head(f), cons(nth(1n, f), cons(ps, full))), nth(2n, r)];
+  const spl = (al_truthy(nth(0n, sig)) ? xaTrSplitRet(nth(1n, sig)) : cons(null, null));
+  const r = xaTrRwSigBody(ps, nth(4n, sig), xaTrParamsEnv(ps, null), head(spl), tail(spl), xaStrListToAvl(nth(2n, hi), null), ctx, st);
+  const ret = ((tail(spl) === null) ? nth(1n, sig) : [head(spl), nth(1n, r)]);
+  const tail_2 = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nth(2n, r)) : nth(2n, r));
+  const full = (al_truthy(nth(0n, sig)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
+  return [cons(head(f), cons(nth(1n, f), cons(nth(0n, r), full))), nth(3n, r)];
 }
 
 /**
  * Builds one monomorphized instance of a constrained generic, rewriting its body at the bound types. The
  * specialized header keeps the unconstrained type parameters and every effect parameter of the template, so a
- * `!e` capability spec carried over from the template still names a declared effect variable.
+ * `!e` capability spec carried over from the template still names a declared effect variable. The body is walked
+ * with the concrete substitution in `tps`, so its local `let`, `lambda`, `bind` and `__xa_uniq` annotations are
+ * instantiated as well as its header.
  */
 function xaTrMakeSpec(it, ctx, st) {
   const fnlow = nth(0n, it);
@@ -20102,15 +21061,68 @@ function xaTrMakeSpec(it, ctx, st) {
   const hps = xaAppendFast(xaTrSyms(rest, null), xaTrEffSyms(nth(11n, g), null));
   const nps = xaTrSubstParams(nth(2n, g), tyenv, null);
   const nhdr = ((hps === null) ? stringToSymbol(nth(1n, it)) : cons(stringToSymbol(nth(1n, it)), hps));
-  const r = xaTrRwBody(nth(7n, g), xaTrParamsEnv(nps, null), xaStrListToAvl(rest, null), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)], null);
-  const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(0n, r)) : nth(0n, r));
-  const full = (
-    al_truthy(nth(3n, g))
-      ? cons(sym("->"), cons(xaTrSubstEnv(nth(4n, g), tyenv), tail_2))
-      : tail_2
+  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(4n, g)) : cons(null, null));
+  const rty = xaTrSubstEnv(head(spl), tyenv);
+  const r = xaTrRwSigBody(nps, nth(7n, g), xaTrParamsEnv(nps, null), rty, tail(spl), xaAvlPut(" ?sub", tyenv, xaStrListToAvl(rest, null)), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)]);
+  const ret = ((tail(spl) === null) ? rty : [rty, nth(1n, r)]);
+  const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(2n, r)) : nth(2n, r));
+  const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
+  const st2 = nth(3n, r);
+  return cons(
+    cons(nth(0n, g), cons(nhdr, cons(nth(0n, r), full))),
+    [nth(0n, st2), nth(1n, st2), nth(2n, st)]
   );
-  const st2 = nth(2n, r);
-  return cons(cons(nth(0n, g), cons(nhdr, cons(nps, full))), [nth(0n, st2), nth(1n, st2), nth(2n, st)]);
+}
+
+/** Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained. */
+function xaTrBoundsOf(nm, cps) {
+  if ((cps === null)) {
+    return true;
+  } else if (al_equal(nm, head(head(cps)))) {
+    return xaTrLowList(tail(head(cps)), null);
+  } else {
+    return xaTrBoundsOf(nm, tail(cps));
+  }
+}
+
+/** Lowercases every name of a list. */
+function xaTrLowList(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrLowList(tail(xs), cons(stringDowncase(head(xs)), acc));
+  }
+}
+
+/** Maps every type parameter of a template to its bounds for the abstract-mode rewriter. */
+function xaTrAbsTps(alltp, cps, acc) {
+  if ((alltp === null)) {
+    return acc;
+  } else {
+    return xaTrAbsTps(tail(alltp), cps, xaAvlPut(head(alltp), xaTrBoundsOf(head(alltp), cps), acc));
+  }
+}
+
+/**
+ * Builds the abstract check copy `<fn>__xat__chk` of a constrained generic template: the template with its type
+ * variables kept abstract (constraints dropped) and its body rewritten in abstract mode, where a trait call on a
+ * type variable must be covered by that variable's bounds and becomes a typed stub, and a constrained generic
+ * call checks its constraints and calls the callee's own check copy. Emitted as a private definition, the copy
+ * is typechecked and capability-checked like any dead code, so a template is checked even when nothing calls
+ * it, while the tree shaker drops the copy from the binary; nothing ever calls it.
+ */
+function xaTrMakeChk(fnlow, ctx, st) {
+  const g = tail(xaAvlGet(("g:" + fnlow), ctx));
+  const alltp = nth(10n, g);
+  const tps = xaAvlPut(" ?abs", true, xaTrAbsTps(alltp, nth(8n, g), null));
+  const hps = xaAppendFast(xaTrSyms(alltp, null), xaTrEffSyms(nth(11n, g), null));
+  const nhdr = cons(stringToSymbol(xaTrChkName(fnlow)), hps);
+  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(4n, g)) : cons(null, null));
+  const r = xaTrRwSigBody(nth(2n, g), nth(7n, g), xaTrParamsEnv(nth(2n, g), null), head(spl), tail(spl), tps, ctx, st);
+  const ret = ((tail(spl) === null) ? nth(4n, g) : [head(spl), nth(1n, r)]);
+  const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(2n, r)) : nth(2n, r));
+  const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
+  return [cons(sym("defun-local"), cons(nhdr, cons(nth(0n, r), full))), nth(3n, r)];
 }
 
 /** Drains the specialization worklist, emitting each instance and queueing the ones it reaches. */
@@ -20124,7 +21136,11 @@ function xaTrDrain(st, ctx, acc) {
   }
 }
 
-/** Walks the top level, dropping constrained generic templates and rewriting every other definition. */
+/**
+ * Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
+ * every other definition and expression; a form left wrapped by module flattening is rewritten inside its
+ * `__xa_mod_top` wrapper the same way.
+ */
 function xaTrRwTop(forms, ctx, st, acc) {
   if ((forms === null)) {
     return [reverse(acc), st];
@@ -20134,17 +21150,17 @@ function xaTrRwTop(forms, ctx, st, acc) {
       const hn = stringDowncase(al_str(head(f)));
       if ((al_truthy(xaStrIn(hn, "defun", "defun-local", "def", "def-")) && pairp(tail(tail(f))))) {
         const hi = xaParseFnHdr(nth(1n, f), "Function error");
-        if (al_truthy(xaSbHasP(("g:" + nth(0n, hi)), ctx))) {
-          return xaTrRwTop(tail(forms), ctx, st, acc);
-        } else {
-          const r = xaTrRwDef(f, hi, ctx, st);
-          return xaTrRwTop(tail(forms), ctx, nth(1n, r), cons(nth(0n, r), acc));
-        }
+        const r = (
+          al_truthy(xaSbHasP(("g:" + nth(0n, hi)), ctx))
+            ? xaTrMakeChk(nth(0n, hi), ctx, st)
+            : xaTrRwDef(f, hi, ctx, st)
+        );
+        return xaTrRwTop(tail(forms), ctx, nth(1n, r), cons(nth(0n, r), acc));
       } else if (al_truthy(xaStrIn(hn, "export", "extern-c", "export-c", "defmacro", "__xa_mod_priv_meta", "__xa_type_meta", "__xa_struct_meta", "__xa_data_meta"))) {
         return xaTrRwTop(tail(forms), ctx, st, cons(f, acc));
       } else if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
-        const r = xaTrRwExpr(nth(2n, f), null, null, ctx, st);
-        return xaTrRwTop(tail(forms), ctx, nth(2n, r), cons([sym("__xa_mod_top"), nth(1n, f), nth(0n, r)], acc));
+        const r = xaTrRwTop1([nth(2n, f)], ctx, st);
+        return xaTrRwTop(tail(forms), ctx, nth(1n, r), cons([sym("__xa_mod_top"), nth(1n, f), head(nth(0n, r))], acc));
       } else {
         const r = xaTrRwExpr(f, null, null, ctx, st);
         return xaTrRwTop(tail(forms), ctx, nth(2n, r), cons(nth(0n, r), acc));
@@ -20155,12 +21171,115 @@ function xaTrRwTop(forms, ctx, st, acc) {
   }
 }
 
-/** Pass B entry point: direct dispatch plus every reachable monomorphized instance, appended in order. */
+/** Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion. */
+function xaTrRwTop1(forms, ctx, st) {
+  return xaTrRwTop(forms, ctx, st, null);
+}
+
+/** Start index of the last `__xat_` marker of a generated name: the split point between `<fn>` and its suffix. */
+function xaTrLastXat(s, i, best) {
+  const j = stringFind(s, "__xat_", i);
+  if ((j < 0n)) {
+    return best;
+  } else {
+    return xaTrLastXat(s, (j + 1n), j);
+  }
+}
+
+/**
+ * Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
+ * copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
+ * no `__xat_` name and an impl helper name never contains `/`.
+ */
+function xaTrGenQualNames(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const nm = (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "defun", "defun-local", "def", "def-")))
+        ? xaTrDefName(f)
+        : null
+    );
+    return xaTrGenQualNames(tail(forms), (
+      (al_truthy(nm) && al_truthy(xaTrReservedNameP(nm)) && (stringFind(nm, "/", 0n) >= 0n))
+        ? cons(nm, acc)
+        : acc
+    ));
+  }
+}
+
+/** Grants one module authorization slot per generated module-qualified name. */
+function xaTrAuthCounts(names, ac) {
+  if ((names === null)) {
+    return ac;
+  } else {
+    return xaTrAuthCounts(tail(names), xaModAcInc(("fn:" + head(names)), ac));
+  }
+}
+
+/**
+ * Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
+ * module-private generic stays private to that module.
+ */
+function xaTrAuthPriv(names, pm) {
+  if ((names === null)) {
+    return pm;
+  } else {
+    const nm = head(names);
+    const tm = xaAvlGet(al_sub(nm, 0n, xaTrLastXat(nm, 0n, 0n)), pm);
+    return xaTrAuthPriv(tail(names), ((tm === null) ? pm : xaAvlPut(nm, tail(tm), pm)));
+  }
+}
+
+/** Rewrites the first module privacy record with the generated names authorized. */
+function xaTrAuthModLoop(forms, names, done, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if (((done === null) && pairp(f) && al_equal(head(f), sym("__xa_mod_priv_meta")) && pairp(tail(f)))) {
+      return xaTrAuthModLoop(tail(forms), names, true, cons(
+        [
+          sym("__xa_mod_priv_meta"),
+          xaTrAuthPriv(names, nth(1n, f)),
+          xaTrAuthCounts(names, xaNthSafe(2n, f))
+        ],
+        acc
+      ));
+    } else {
+      return xaTrAuthModLoop(tail(forms), names, done, cons(f, acc));
+    }
+  }
+}
+
+/**
+ * Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
+ * one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
+ * name, so the generated names are authorized here, keeping each owned by its module for privacy.
+ */
+function xaTrAuthMod(forms) {
+  const names = xaTrGenQualNames(forms, null);
+  if ((names === null)) {
+    return forms;
+  } else {
+    return xaTrAuthModLoop(forms, names, null, null);
+  }
+}
+
+/**
+ * Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
+ * abstract check copy per template, and every reachable monomorphized instance, appended in order.
+ */
 function xaTrPassB(forms, ctx0) {
   const ctx = xaTrCollectSigs(forms, xaTrCollectDmetas(forms, ctx0));
+  const _col = xaTrChkCollisions(xaAvlKeysStk([ctx], null), ctx);
   const r = xaTrRwTop(forms, ctx, [null, null, 0n], null);
   const d = xaTrDrain(nth(1n, r), ctx, null);
-  return xaAppendFast(nth(0n, r), head(d));
+  return xaTrAuthMod(xaAppendFast(nth(0n, r), head(d)));
 }
 
 /** Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation. */
@@ -21735,14 +22854,16 @@ function xaFeScanFormsOpts(forms, allowStash) {
 
 /**
  * Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
- * and allowing host stash ops in trusted evaluator builds.
+ * and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
+ * runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
+ * Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
  */
 function xaPrepFormsOpts(forms0, embed, allowStash) {
   const flags = xaFeScanFormsOpts(forms0, allowStash);
   const forms = ((!(al_equal((flags & 1n), 0n))) ? xaNvlForms(forms0) : forms0);
   const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
   const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
-  const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : modded));
+  const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
   if (al_truthy(embed)) {
     return xaPrepEmbedStd(expanded);
   } else {

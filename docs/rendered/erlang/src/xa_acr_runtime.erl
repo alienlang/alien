@@ -2996,6 +2996,40 @@ xa_acr_rt_core_routines() ->
         ],
         [
             routine,
+            "rt_acr_wake_sleeping_peer_io",
+            [[w, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_steal_enabled"]], 0], 0], [ret]],
+            [
+                'let',
+                [[ql, i64, ['load-acq', i64, ['i64->ptr', w], 152]]],
+                ['if', ['<=', ql, 0], [ret]],
+                [fence],
+                [
+                    'if',
+                    ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0],
+                    [tailcall, "rt_acr_signal_sleeping_peer", w]
+                ],
+                ['if', ['<=', ql, 1], [ret]]
+            ],
+            [
+                'let',
+                [
+                    [ep, i64, ['load-acq', i64, ['i64->ptr', w], 160]],
+                    [slot, i64, ['+', [load, i64, ['i64->ptr', w], 48], 124120]]
+                ],
+                [
+                    'if',
+                    ['!=', ep, [load, i64, ['i64->ptr', slot], 0]],
+                    [progn, [store, i64, ['i64->ptr', slot], 0, ep], [ret]]
+                ]
+            ],
+            [tailcall, "rt_acr_wake_sleeping_peer", w]
+        ],
+        [
+            routine,
             "rt_acr_signal_sleeping_peer",
             [[skip_w, i64]],
             '->',
@@ -3351,8 +3385,56 @@ xa_acr_rt_core_routines() ->
                     [wid, i64, [load, i64, ['i64->ptr', w], 72]],
                     [first_act, i64, 0],
                     [pushed_w, i64, 0],
-                    [cur, i64, wlist]
+                    [cur, i64, wlist],
+                    [rest_head, i64, 0],
+                    [rest_tail, i64, 0]
                 ],
+                ['call-void', "rt_spin_lock", w],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'let*',
+                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [act, i64, [load, i64, ['i64->ptr', cur], 40]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', act, 0],
+                                ['==', ['load-acq', i64, ['i64->ptr', act], 8], wid],
+                                ['==', [load, i64, ['i64->ptr', act], 16], 5]
+                            ],
+                            [
+                                'let',
+                                [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
+                                ['store-rel', i64, ['i64->ptr', cur], 56, 1],
+                                ['store-rel', i64, ['i64->ptr', act], 216, 1],
+                                [store, i64, ['i64->ptr', act], 128, 0],
+                                [store, i64, ['i64->ptr', act], 16, take],
+                                [
+                                    'if',
+                                    ['!=', take, 0],
+                                    ['set!', first_act, act],
+                                    [progn, ['call-void', "rt_acr_runq_push_locked", w, act], ['set!', pushed_w, 1]]
+                                ]
+                            ],
+                            [
+                                progn,
+                                [store, i64, ['i64->ptr', cur], 0, 0],
+                                [
+                                    'if',
+                                    ['==', rest_tail, 0],
+                                    ['set!', rest_head, cur],
+                                    [store, i64, ['i64->ptr', rest_tail], 0, cur]
+                                ],
+                                ['set!', rest_tail, cur]
+                            ]
+                        ],
+                        ['set!', cur, nxt]
+                    ]
+                ],
+                ['call-void', "rt_spin_unlock", w],
+                ['set!', cur, rest_head],
                 [
                     while,
                     ['!=', cur, 0],
@@ -3486,7 +3568,7 @@ xa_acr_rt_core_routines() ->
                         ['set!', cur, nxt]
                     ]
                 ],
-                ['if', ['!=', pushed_w, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]],
+                ['if', ['!=', pushed_w, 0], ['call-void', "rt_acr_wake_sleeping_peer_io", w]],
                 [ret, first_act]
             ]
         ],
@@ -8237,6 +8319,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_runq_dec_locked", ["i64", "i64"], nil],
             ["rt_acr_pop_ready", ["i64"], ["i64"]],
             ["rt_acr_wake_sleeping_peer", ["i64"], nil],
+            ["rt_acr_wake_sleeping_peer_io", ["i64"], nil],
             ["rt_acr_signal_sleeping_peer", ["i64"], nil],
             ["rt_acr_try_steal", ["i64"], ["i64"]],
             ["rt_acr_ensure_main", nil, ["i64"]],

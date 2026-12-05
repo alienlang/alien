@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1246 fns, 0 structs | 148 effectful]
+// [Alien pure view (rust) | 1275 fns, 0 structs | 149 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7362,12 +7362,12 @@ pub fn xae_tparam_set<K>(tps: Vec<K>, acc: HashMap<K, bool>) -> HashMap<K, bool>
 }
 
 /// Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins or the
-/// `__xat_` namespace the monomorphizer reserves for impl helpers and specializations.
+/// `__xat_` namespace the monomorphizer reserves for impl helpers and specializations: like the compiler, any name
+/// containing `__xat_` is refused (specialization names `<fn>__xat_<type>` included) with its diagnostic.
 pub fn xae_chk_reserved_name(nm: Symbol) -> bool {
     let low = string_downcase(nm.to_string());
-    if ((low.len() >= 6) &&
-        ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_")) {
-        xae_raise(concat("Reserved internal name: ", nm.to_string()))
+    if (string_find(low, "__xat_", 0) >= 0) {
+        xae_raise(concat("Trait error: forbidden internal compiler name ", low, ": the __xat_ prefix is reserved for trait lowering"))
     } else {
         let __xar_case_k = string_to_symbol(low);
         if __xar_case_k == sym("xa-pvec-ok-p") || __xar_case_k == sym("xa-pvec-len") || __xar_case_k == sym("xa-pvec-ref") || __xar_case_k == sym("xa-std-parse-lisp-try") {
@@ -7995,11 +7995,36 @@ pub fn xae_trait_chk_params(ps: Val, mlow: String, tname: String, smap: Val, tps
     }
 }
 
-/// Parses one `(m ((x a) ...) -> T [!eff])` trait method signature into #(name params ret eff self-idx arity),
-/// rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
+/// Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
+pub fn xae_trait_cap_form_p(x: Val) -> bool {
+    al_or(xae_sym_bang_p(x), || (if pairp(x) { xae_sym_bang_p(head(x)) } else { None }))
+}
+
+/// Validates the `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses that may follow a trait method's return
+/// type and effect clause, with the compiler's diagnostic for anything else.
+pub fn xae_trait_chk_contracts(cs: Val, mlow: String, tname: String) -> bool {
+    if (!pairp(cs)) {
+        true
+    } else if (pairp(head(cs)) &&
+        al_truthy(xae_proper_list_p(head(cs))) &&
+        symbolp(head(head(cs))) &&
+        pairp(tail(head(cs))) &&
+        al_truthy({
+            let h = string_downcase(head(head(cs)).to_string());
+            ((h == "requires") || ((h == "ensures") || (h == "decreases")))
+        })) {
+        xae_trait_chk_contracts(tail(cs), mlow, tname)
+    } else {
+        xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " has a malformed effect clause"))
+    }
+}
+
+/// Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
+/// #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
+/// signatures with no dispatchable parameter.
 pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, smap: Val) -> Val {
     let n = xae_proper_list_len_loop(msig, 0);
-    if ((n > 5) || (!pairp(msig)) || (!symbolp(head(msig))) || head(msig).is_none()) {
+    if ((!pairp(msig)) || (!symbolp(head(msig))) || head(msig).is_none()) {
         xae_raise(concat("Trait error: malformed method signature in trait ", tname))
     } else {
         let mraw = head(msig).to_string();
@@ -8007,7 +8032,10 @@ pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, s
         let params = (if (n >= 2) { head(tail(msig)) } else { None });
         let arrow = (if (n >= 3) { nth(2, msig) } else { None });
         let ret = (if (n >= 4) { nth(3, msig) } else { None });
-        let eff = (if (n == 5) { nth(4, msig) } else { None });
+        let tail_2 = (if (n >= 4) { tail(tail(tail(tail(msig)))) } else { None });
+        let has_eff = (if pairp(tail_2) { xae_trait_cap_form_p(head(tail_2)) } else { None });
+        let eff = (if al_truthy(has_eff) { head(tail_2) } else { None });
+        let ctrs = (if al_truthy(has_eff) { tail(tail_2) } else { tail_2 });
         let tpset = xae_tparam_set(vec![tp], HashMap::new());
         let owner = xae_trait_of_method(mlow, smap);
         if ((mraw.len() == 0) || (string_find(mraw, "/", 0) >= 0) || al_truthy(xae_sym_bang_p(head(msig)))) {
@@ -8020,8 +8048,11 @@ pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, s
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " must declare a return type"))
         } else if (xae_proper_list_len_loop(params, 0) < 1) {
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " requires at least 1 parameter"))
+        } else if al_truthy(xae_params_bind_result_p(params)) {
+            xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " may not name a parameter result (result names the return value in contracts)"))
         } else {
             let _rn = xae_chk_reserved_name(string_to_symbol(mlow));
+            let _ct = xae_trait_chk_contracts(ctrs, mlow, tname);
             let _ef = (if eff.is_none() { true } else { xae_check_cap_spec(eff, HashMap::new()) });
             let _uq = xae_trait_chk_unique(params, ret, mlow, tname);
             let _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset);
@@ -8030,7 +8061,7 @@ pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, s
             if (self_ < 0) {
                 xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " must take a parameter of type ", tp))
             } else {
-                vec![mlow, params, ret, eff, self_, xae_proper_list_len_loop(params, 0)]
+                vec![mlow, params, ret, eff, self_, xae_proper_list_len_loop(params, 0), ctrs]
             }
         }
     }
@@ -8061,6 +8092,28 @@ pub fn xae_trait_register_methods(ms: Val, tname: String, genv: Val) -> Val {
     }
 }
 
+/// Rejects a trait method that would take over a special form or an existing global binding (a builtin, a
+/// definition, an FFI import, a struct or ADT helper): its dispatcher would silently replace the binding, the
+/// capture the compiler refuses with the same diagnostics.
+pub fn xae_trait_chk_free(ms: Val, tname: String, genv: Val) -> Val {
+    if (!pairp(ms)) {
+        true
+    } else {
+        let mlow = al_at(head(ms), 0);
+        let v = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(mlow), xae_unbound_sentinel);
+        if (al_truthy(xae_mac_reserved_p(mlow)) ||
+            (al_truthy(functionp(v)) &&
+                (!(al_eq(v, xae_unbound_sentinel))) &&
+                al_eq(al_at(v(), 0), sym("xae-builtin")))) {
+            xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " may not take the name of a builtin, special form or keyword"))
+        } else if (!(al_eq(v, xae_unbound_sentinel))) {
+            xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " collides with the definition of ", mlow, " in this unit"))
+        } else {
+            xae_trait_chk_free(tail(ms), tname, genv)
+        }
+    }
+}
+
 /// Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
 /// signatures, and one dispatcher per method.
 pub fn xae_eval_trait(args: Val, genv: Val) -> Val {
@@ -8073,6 +8126,7 @@ pub fn xae_eval_trait(args: Val, genv: Val) -> Val {
             xae_raise(concat("Trait error: trait ", tname, " declares no methods"))
         } else {
             let ms = xae_parse_trait_methods(tail(args), tname, tp, HashMap::new(), smap, None);
+            let _fr = xae_trait_chk_free(ms, tname, genv);
             let g1 = xae_genv_with_structs(genv, map_put(map_put(smap, sym("__xat_any_trait"), true), xae_trait_key(tname), vec![tname, tp, ms]));
             (string_to_symbol(tname), xae_trait_register_methods(ms, tname, g1))
         }
@@ -8222,8 +8276,74 @@ pub fn xae_impl_chk_param_types(ps: Val, sigs: Val, mlow: String, tname: String,
     }
 }
 
+/// Tests whether a parameter list binds the name `result`, the name contracts give the return value: a trait or impl
+/// method parameter so named would be read by every `ensures` clause instead of the return value.
+pub fn xae_params_bind_result_p(ps: Val) -> bool {
+    if (!pairp(ps)) {
+        None
+    } else if (symbolp(head(ps)) &&
+        (!head(ps).is_none()) &&
+        (string_downcase(head(ps).to_string()) == "result")) {
+        true
+    } else if (pairp(head(ps)) &&
+        symbolp(head(head(ps))) &&
+        (!head(head(ps)).is_none()) &&
+        (string_downcase(head(head(ps)).to_string()) == "result")) {
+        true
+    } else {
+        xae_params_bind_result_p(tail(ps))
+    }
+}
+
+/// Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
+/// `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
+pub fn xae_trait_ctr_binds(tps: Val, ips: Val, acc: Val) -> Val {
+    if ((!pairp(tps)) || (!pairp(ips))) {
+        reverse(acc)
+    } else {
+        let tq = head(tps);
+        let iq = head(ips);
+        let tn = (if (pairp(tq) && symbolp(head(tq)) && (!head(tq).is_none())) { head(tq) } else { None });
+        let in_ = (if (pairp(iq) && symbolp(head(iq)) && (!head(iq).is_none())) { head(iq) } else { None });
+        xae_trait_ctr_binds(tail(tps), tail(ips), if (tn.is_none() ||
+                in_.is_none() ||
+                (string_downcase(tn.to_string()) == string_downcase(in_.to_string())) ||
+                (string_downcase(tn.to_string()) == "result")) {
+            acc
+        } else {
+            cons(vec![tn, in_], acc)
+        })
+    }
+}
+
+/// Wraps each contract predicate in the `let` of `binds` (when there is any).
+pub fn xae_trait_wrap_preds(ps: Val, binds: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else {
+        xae_trait_wrap_preds(tail(ps), binds, cons((if binds.is_none() { head(ps) } else { vec![sym("let"), binds, head(ps)] }), acc))
+    }
+}
+
+/// The predicates of every `requires` (kind "requires") or `ensures` clause of a trait method, in order, each in
+/// scope of the trait's parameter names bound to the impl's: capture-free by construction, the meaning the
+/// compiler and alien-lean's capture-avoiding substitution give the same contract.
+pub fn xae_trait_ctr_preds(cs: Val, kind: String, binds: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        reverse(acc)
+    } else if (pairp(head(cs)) &&
+        symbolp(head(head(cs))) &&
+        (string_downcase(head(head(cs)).to_string()) == kind)) {
+        xae_trait_ctr_preds(tail(cs), kind, binds, xae_rev_append(xae_trait_wrap_preds(tail(head(cs)), binds, None), acc))
+    } else {
+        xae_trait_ctr_preds(tail(cs), kind, binds, acc)
+    }
+}
+
 /// Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
-/// signature, giving it the same runtime parameter and return guards an ordinary typed def gets.
+/// signature, giving it the same runtime parameter and return guards an ordinary typed def gets. Its own
+/// `requires`/`ensures`/`decreases` clauses are split off like a def's, and the trait's contracts (renamed onto the
+/// impl's parameters) precede them, so `--check-contracts` checks an impl exactly as the compiler does.
 pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, tysym: Val, tp: String, genv: Val) -> Val {
     let n = xae_proper_list_len_loop(dform, 0);
     if ((n < 4) || (!al_truthy(xae_impl_def_head_p(head(dform))))) {
@@ -8237,6 +8357,8 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
             xae_raise(concat("Impl error: impl method of trait ", tname, " for ", ty, " must have a plain name"))
         } else if (!(string_downcase(hdr.to_string()) == mlow)) {
             xae_raise(concat("Impl error: expected method ", mlow, " of trait ", tname))
+        } else if al_truthy(xae_params_bind_result_p(params)) {
+            xae_raise(concat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " may not name a parameter result (result names the return value in contracts)"))
         } else if (!(pairp(after) &&
             symbolp(head(after)) &&
             (string_downcase(head(after).to_string()) == "->") &&
@@ -8249,6 +8371,10 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
             let rem = xae_split_defun_cap(tail(tail(after)), HashMap::new());
             let cinfo = xae_split_contracts_loop(rem, None, None, None);
             let body = al_at(cinfo, 3);
+            let binds = xae_trait_ctr_binds(al_at(rec, 1), params, None);
+            let tctrs = (if (rec.len() >= 7) { al_at(rec, 6) } else { None });
+            let treqs = xae_trait_ctr_preds(tctrs, "requires", binds, None);
+            let tens = xae_trait_ctr_preds(tctrs, "ensures", binds, None);
             let _ar = xae_impl_chk_arity(params, rec, mlow, tname, ty);
             let _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap);
             let _rt = xae_impl_chk_type(ret, al_at(rec, 2), concat("method ", mlow), "must return", tname, ty, tp, tysym, smap);
@@ -8263,8 +8389,8 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
             } else {
                 true
             };
-            let reqs = append(al_at(pinfo, 1), al_at(cinfo, 0));
-            let ens = al_at(cinfo, 1);
+            let reqs = append(al_at(pinfo, 1), append(treqs, al_at(cinfo, 0)));
+            let ens = append(tens, al_at(cinfo, 1));
             let decs = al_at(cinfo, 2);
             let _bv = xae_validate_exprs_types(body, smap, HashMap::new(), HashMap::new());
             let _qv = xae_validate_exprs_types(reqs, smap, HashMap::new(), HashMap::new());
@@ -8646,31 +8772,34 @@ pub fn xae_tcall_chk_body(body: Val, params: Val, tpset: Val, cs: Val, smap: Val
     }
 }
 
-/// Rejects a top-level def that would replace a trait method's dispatcher with an ordinary function.
+/// Rejects a top-level definition that would replace a trait method's dispatcher with an ordinary function, with
+/// the compiler's diagnostic for the same collision.
 pub fn xae_chk_not_trait_method(nm: Symbol, smap: Val) -> bool {
-    let tr = xae_trait_of_method(string_downcase(nm.to_string()), smap);
+    let low = string_downcase(nm.to_string());
+    let tr = xae_trait_of_method(low, smap);
     if tr.is_none() {
         true
     } else {
-        xae_raise(concat("Type error: ", string_downcase(nm.to_string()), " is a method of trait ", tr, " and cannot be redefined"))
+        xae_raise(concat("Trait error: method ", low, " of trait ", tr, " collides with the definition of ", low, " in this unit"))
     }
 }
 
-/// Keeps only [a-z0-9] of one already lowercased name component, the compiler's shared mangling contract.
+/// Lowercase hex digit of one nibble, the alphabet of the `z<hh>` byte escape.
+pub fn xae_xat_hex(v: i64) -> String {
+    (&"0123456789abcdef"[v..al_wrap((v + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Z-encodes one already lowercased name component, the compiler's shared mangling contract (`xa-tr-zenc`).
 pub fn xae_xat_sanitize_loop(s: String, i: i64, n: i64, acc: String) -> String {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
-        xae_xat_sanitize_loop(s, al_wrap((i + 1)), n, concat(acc, if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) {
-            (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            "_"
-        }))
+        xae_xat_sanitize_loop(s, al_wrap((i + 1)), n, concat(acc, (if (c == 122) { "zz" } else { (if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) { (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { concat("z", xae_xat_hex(al_div(c, 16)), xae_xat_hex(al_mod(c, 16))) }) })))
     }
 }
 
-/// Lowercases and sanitizes a trait, type or method component of a generated name.
+/// Lowercases and z-encodes a trait, type or method component of a generated name.
 pub fn xae_xat_sanitize(s: String) -> String {
     let low = string_downcase(s);
     xae_xat_sanitize_loop(low, 0, low.len(), "")
@@ -8730,9 +8859,67 @@ pub fn xae_xat_spec_tys_ok_p(cns: Val, tys: Val, smap: Val) -> bool {
     }
 }
 
+/// Concrete type one z-encoded component of a specialization name denotes: a primitive or a declared struct or data
+/// type whose encoded name equals it (the encoding is injective, so at most one does), or nil.
+pub fn xae_xat_comp_type(comp: String, smap: Val) -> Val {
+    let prim = xae_xat_comp_prim(comp, vec!["i64", "f64", "str", "sym", "bool"]);
+    if prim.is_none() {
+        xae_xat_comp_decl(comp, map_keys(smap))
+    } else {
+        prim
+    }
+}
+
+/// Primitive type whose encoded name equals a component, or nil.
+pub fn xae_xat_comp_prim(comp: String, cands: Val) -> Val {
+    if (!pairp(cands)) {
+        None
+    } else if (xae_xat_sanitize(head(cands)) == comp) {
+        head(cands)
+    } else {
+        xae_xat_comp_prim(comp, tail(cands))
+    }
+}
+
+/// Declared struct or data type (an `__stype:` / `__dtype:` registry key) whose encoded name equals a component.
+pub fn xae_xat_comp_decl(comp: String, ks: Val) -> Val {
+    if (!pairp(ks)) {
+        None
+    } else {
+        let k = head(ks).to_string();
+        let ty = if ((k.len() > 8) &&
+                (((&k[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__stype:") ||
+                    ((&k[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__dtype:"))) {
+            (&k[8..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            None
+        };
+        if ((!ty.is_none()) && (xae_xat_sanitize(ty) == comp)) {
+            ty
+        } else {
+            xae_xat_comp_decl(comp, tail(ks))
+        }
+    }
+}
+
+/// Concrete types of every component of a specialization suffix, or nil when one denotes no type.
+pub fn xae_xat_comp_types(comps: Val, smap: Val, acc: Val) -> Val {
+    if (!pairp(comps)) {
+        reverse(acc)
+    } else {
+        let ty = xae_xat_comp_type(head(comps), smap);
+        if ty.is_none() {
+            None
+        } else {
+            xae_xat_comp_types(tail(comps), smap, cons(ty, acc))
+        }
+    }
+}
+
 /// Resolves a `<fn>__xat_<type>...` specialization name to the constrained generic it instantiates, so source
-/// written against the compiler's naming contract runs unchanged. Only a name whose type components all satisfy
-/// the generic's constraints resolves; anything else stays an unbound symbol.
+/// written against the compiler's naming contract runs unchanged. The last `__xat_` splits the name (z-encoded
+/// components never contain `_`, so a suffix never holds another marker), and only a name whose components all
+/// denote types satisfying the generic's constraints resolves; anything else stays an unbound symbol.
 pub fn xae_xat_spec_lookup(s: Symbol, genv: Vec<Val>) -> Val {
     let nm = string_downcase(s.to_string());
     let i = xae_xat_rfind(nm, "__xat_");
@@ -8744,10 +8931,10 @@ pub fn xae_xat_spec_lookup(s: Symbol, genv: Vec<Val>) -> Val {
         let smap = xae_genv_structs(genv);
         let cns = smap.get(string_to_symbol(concat("__xat_gcons:", fnm)));
         let clo = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(fnm), xae_unbound_sentinel);
-        let tys = if (xae_proper_list_len_loop(cns, 0) == 1) {
-            vec![sfx]
+        let tys = if cns.is_none() {
+            None
         } else {
-            xae_xat_split_us(sfx, 0, 0, None)
+            xae_xat_comp_types(xae_xat_split_us(sfx, 0, 0, None), smap, None)
         };
         if (cns.is_none() ||
             al_eq(clo, xae_unbound_sentinel) ||
@@ -9689,7 +9876,8 @@ pub fn xae_xat_prescan_def(f: Val, smap: Val) -> Val {
                     )
                 )
             );
-            let rty = if al_truthy(has_ret) {
+            let rty = if (al_truthy(has_ret) &&
+                    (symbolp(head(tail(after))) || al_truthy(xae_proper_list_p(head(tail(after)))))) {
                 {
                     let rpair = xae_split_ret_refinement(head(tail(after)), smap, tpset);
                     xae_xat_decl_tyname(head(rpair), tpset, smap)
@@ -10961,6 +11149,8 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         } else {
             let aname = head(args);
             let csym = head(tail(args));
+            let _rsv = xae_chk_reserved_name(aname);
+            let _trm = xae_chk_not_trait_method(aname, xae_genv_structs(genv));
             let msg = concat("FFI error: cannot execute extern-c function '", aname.to_string(), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)");
             let clo = xae_make_clo_tr(vec![sym("_ffi_args")], vec![vec![sym("error"), msg]], None, genv, aname.to_string(), None, None, None, None, None, 0);
             let ng = xae_env_define_global(aname, clo, genv);
@@ -17068,6 +17258,10 @@ pub fn xae_pv_shape_match_cls(cls: Val) -> Val {
         true
     } else if (xae_pv_plen(head(cls), 0) < 1) {
         xae_raise("Malformed match clauses")
+    } else if (symbolp(head(head(cls))) &&
+        (!head(head(cls)).is_none()) &&
+        (string_downcase(head(head(cls)).to_string()) == "quote")) {
+        xae_pv_forbid("quote")
     } else {
         xae_pv_shape_match_cls(tail(cls))
     }
@@ -19368,6 +19562,24 @@ pub fn xae_mac_ret_refinement_p(rawret: Val) -> bool {
     }
 }
 
+/// Expands user macros inside every `def` member of an impl block (its parameters, return refinement and body),
+/// leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
+/// has lowered it to an ordinary definition.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_mac_exp_impl_members(ms: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val) -> Val {
+    if (!pairp(ms)) {
+        (reverse(acc), mid, tot)
+    } else {
+        let m = head(ms);
+        if (pairp(m) && al_truthy(xae_impl_def_head_p(head(m)))) {
+            let (out, m1, t1) = xae_mac_exp_top_loop(vec![m], mmap, mid, tot, menv, None);
+            xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc))
+        } else {
+            xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc))
+        }
+    }
+}
+
 /// Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val) -> Val {
@@ -19406,6 +19618,12 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 }
             } else if ((hn == "progn") && al_truthy(xae_proper_list_p(f))) {
                 xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
+            } else if ((hn == "impl") &&
+                al_truthy(xae_proper_list_p(f)) &&
+                pairp(tail(f)) &&
+                al_truthy(xae_mac_uses_any(vec![f], mmap))) {
+                let (ms, m1, t1) = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None);
+                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc))
             } else if ((hn == "struct") ||
                 (hn == "defstruct") ||
                 (hn == "data") ||
@@ -21738,6 +21956,252 @@ fn xae_plain_map_program_p(stk: Vec<Val>) -> bool {
     }
 }
 
+/// Tests whether a program declares any trait or impl at its top level.
+pub fn xae_has_trait_p(forms: Val) -> bool {
+    if (!pairp(forms)) {
+        None
+    } else if al_truthy({
+        let h = xae_top_head(head(forms));
+        ((h == "trait") || (h == "impl"))
+    }) {
+        true
+    } else {
+        xae_has_trait_p(tail(forms))
+    }
+}
+
+/// Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
+pub fn xae_top_head(f: Val) -> String {
+    if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
+        string_downcase(head(f).to_string())
+    } else {
+        ""
+    }
+}
+
+/// Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
+pub fn xae_trait_order_loop(forms: Val, decls: Val, traits: Val, rest: Val) -> Val {
+    if (!pairp(forms)) {
+        append(reverse(decls), append(reverse(traits), reverse(rest)))
+    } else {
+        let f = head(forms);
+        let h = xae_top_head(f);
+        if ((h == "struct") || (h == "defstruct") || (h == "data") || (h == "type")) {
+            xae_trait_order_loop(tail(forms), cons(f, decls), traits, rest)
+        } else if (h == "trait") {
+            xae_trait_order_loop(tail(forms), decls, cons(f, traits), rest)
+        } else {
+            xae_trait_order_loop(tail(forms), decls, traits, cons(f, rest))
+        }
+    }
+}
+
+/// Gives a trait program the compiler's whole-program view: every struct, ADT, alias and trait is declared before
+/// any impl, definition or expression runs, so an impl may precede the trait or type it names, and a trait's
+/// methods are checked against every struct and ADT helper. Local binders taking the reserved `__xat_` namespace
+/// are refused first, as the compiler refuses them in a trait program. Programs without traits keep their order.
+pub fn xae_trait_order(forms: Val) -> Val {
+    if al_truthy(xae_has_trait_p(forms)) {
+        let _lb = xae_xat_chk_locals(forms);
+        xae_trait_order_loop(forms, None, None, None)
+    } else {
+        forms
+    }
+}
+
+/// Rejects one local binder taking the reserved `__xat_` namespace with the compiler's diagnostic: in the compiled
+/// program such a binder would shadow the impl helper or specialization calls Pass B writes inside its scope.
+pub fn xae_xat_bind_chk(x: Val) -> bool {
+    if (symbolp(x) &&
+        (!x.is_none()) &&
+        (string_find(string_downcase(x.to_string()), "__xat_", 0) >= 0)) {
+        xae_raise(concat("Trait error: forbidden internal compiler name ", string_downcase(x.to_string()), ": the __xat_ prefix is reserved for trait lowering"))
+    } else {
+        true
+    }
+}
+
+/// Checks a parameter or binder list: plain symbols, `(name type ...)` entries, and a dotted or bare rest symbol.
+pub fn xae_xat_chk_params(ps: Val) -> bool {
+    if symbolp(ps) {
+        xae_xat_bind_chk(ps)
+    } else if (!pairp(ps)) {
+        true
+    } else {
+        let p = head(ps);
+        let _c = (if symbolp(p) { xae_xat_bind_chk(p) } else { (if (pairp(p) && symbolp(head(p))) { xae_xat_bind_chk(head(p)) } else { true }) });
+        xae_xat_chk_params(tail(ps))
+    }
+}
+
+/// Checks `let`-style bindings: `name`, `(name init)` and `((name type) init)`.
+pub fn xae_xat_chk_bnds(bs: Val) -> bool {
+    if (!pairp(bs)) {
+        true
+    } else {
+        let b = head(bs);
+        let _c = (if symbolp(b) { xae_xat_bind_chk(b) } else { (if (pairp(b) && symbolp(head(b))) { xae_xat_bind_chk(head(b)) } else { (if (pairp(b) && pairp(head(b)) && symbolp(head(head(b)))) { xae_xat_bind_chk(head(head(b))) } else { true }) }) });
+        xae_xat_chk_bnds(tail(bs))
+    }
+}
+
+/// Checks every symbol a `match` pattern binds (quoted literals excepted).
+pub fn xae_xat_chk_pat(stk: Val) -> bool {
+    if (!pairp(stk)) {
+        true
+    } else {
+        let p = head(stk);
+        if symbolp(p) {
+            xae_xat_bind_chk(p);
+            xae_xat_chk_pat(tail(stk))
+        } else if (pairp(p) &&
+            al_truthy({
+                let ph = xae_top_head(p);
+                ((ph == "quote") || (ph == "quasiquote"))
+            })) {
+            xae_xat_chk_pat(tail(stk))
+        } else if pairp(p) {
+            xae_xat_chk_pat(cons(head(p), cons(tail(p), tail(stk))))
+        } else {
+            xae_xat_chk_pat(tail(stk))
+        }
+    }
+}
+
+/// Checks the pattern of every clause of a `match` / `recv-match`.
+pub fn xae_xat_chk_clauses(cls: Val) -> bool {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let _p = (if pairp(head(cls)) { xae_xat_chk_pat(vec![head(head(cls))]) } else { true });
+        xae_xat_chk_clauses(tail(cls))
+    }
+}
+
+/// Pushes the initializer expressions of `let`-style bindings onto a worklist.
+pub fn xae_xat_bnd_inits(bs: Val, stk: Val) -> Val {
+    if (!pairp(bs)) {
+        stk
+    } else if (pairp(head(bs)) && pairp(tail(head(bs)))) {
+        xae_xat_bnd_inits(tail(bs), append(tail(head(bs)), stk))
+    } else {
+        xae_xat_bnd_inits(tail(bs), stk)
+    }
+}
+
+/// Pushes the refinement predicates of `(x T pred)` parameters onto a worklist.
+pub fn xae_xat_push_param_preds(ps: Val, stk: Val) -> Val {
+    if (!pairp(ps)) {
+        stk
+    } else if (pairp(head(ps)) && pairp(tail(head(ps))) && pairp(tail(tail(head(ps))))) {
+        xae_xat_push_param_preds(tail(ps), append(tail(tail(head(ps))), stk))
+    } else {
+        xae_xat_push_param_preds(tail(ps), stk)
+    }
+}
+
+/// Checks the binders of every `match` / `recv-match` clause pattern and pushes each clause's guard and body
+/// expressions onto a worklist.
+pub fn xae_xat_cls_exprs(cls: Val, stk: Val) -> Val {
+    if (!pairp(cls)) {
+        stk
+    } else if pairp(head(cls)) {
+        let _p = xae_xat_chk_pat(vec![head(head(cls))]);
+        xae_xat_cls_exprs(tail(cls), append(tail(head(cls)), stk))
+    } else {
+        xae_xat_cls_exprs(tail(cls), stk)
+    }
+}
+
+/// Walks a trait program (a worklist of forms) structurally, checking the binders of every `let`, `let*`,
+/// `par-let`, `lambda`, `bind`, `mv-let`, definition parameter and `match` / `recv-match` pattern, and walking
+/// initializers, refinements, guards and bodies as expressions; quoted data is skipped. Mirrors the binders the
+/// compiler's Pass B checks.
+pub fn xae_xat_chk_locals(stk: Val) -> bool {
+    if (!pairp(stk)) {
+        true
+    } else {
+        let f = head(stk);
+        let rem = tail(stk);
+        if (!pairp(f)) {
+            xae_xat_chk_locals(rem)
+        } else {
+            let h = xae_top_head(f);
+            let args = (if al_truthy(xae_proper_list_p(f)) { tail(f) } else { None });
+            if ((h == "quote") || (h == "quasiquote")) {
+                xae_xat_chk_locals(rem)
+            } else if ((h == "let") || (h == "let*") || (h == "par-let")) {
+                let _b = (if pairp(args) { xae_xat_chk_bnds(head(args)) } else { true });
+                xae_xat_chk_locals((if pairp(args) { xae_xat_bnd_inits(head(args), append(tail(args), rem)) } else { rem }))
+            } else if ((h == "lambda") || (h == "bind") || (h == "mv-let")) {
+                let _b = (if pairp(args) { xae_xat_chk_params(head(args)) } else { true });
+                xae_xat_chk_locals((if pairp(args) { xae_xat_push_param_preds(head(args), append(tail(args), rem)) } else { rem }))
+            } else if ((h == "def") || (h == "def-") || (h == "defun") || (h == "defun-local")) {
+                if (pairp(args) && pairp(tail(args))) {
+                    let _b = xae_xat_chk_params(head(tail(args)));
+                    xae_xat_chk_locals(xae_xat_push_param_preds(head(tail(args)), append(tail(tail(args)), rem)))
+                } else {
+                    xae_xat_chk_locals(rem)
+                }
+            } else if (h == "match") {
+                xae_xat_chk_locals((if pairp(args) { cons(head(args), xae_xat_cls_exprs(tail(args), rem)) } else { rem }))
+            } else if (h == "recv-match") {
+                xae_xat_chk_locals(xae_xat_cls_exprs(args, rem))
+            } else {
+                xae_xat_chk_locals(append((if al_truthy(xae_proper_list_p(f)) { f } else { None }), rem))
+            }
+        }
+    }
+}
+
+/// Lowercase names of the top-level `defmacro` forms of a program.
+pub fn xae_trait_macro_names(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        acc
+    } else if ((xae_top_head(head(forms)) == "defmacro") &&
+        pairp(tail(head(forms))) &&
+        symbolp(head(tail(head(forms)))) &&
+        (!head(tail(head(forms))).is_none())) {
+        xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(head(tail(head(forms))).to_string()), true))
+    } else {
+        xae_trait_macro_names(tail(forms), acc)
+    }
+}
+
+/// First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
+pub fn xae_trait_macro_hit_ms(ms: Val, tlow: String, mset: Val) -> Val {
+    if (!pairp(ms)) {
+        None
+    } else if (pairp(head(ms)) &&
+        symbolp(head(head(ms))) &&
+        (!head(head(ms)).is_none()) &&
+        mset.contains_key(string_downcase(head(head(ms)).to_string()))) {
+        cons(string_downcase(head(head(ms)).to_string()), tlow)
+    } else {
+        xae_trait_macro_hit_ms(tail(ms), tlow, mset)
+    }
+}
+
+/// Rejects a trait method named like a user macro before the macros expand, with the compiler's diagnostic: the
+/// macro would silently rewrite every call of the method into its expansion.
+pub fn xae_trait_chk_macros(forms: Val, mset: Val) -> bool {
+    if (!pairp(forms)) {
+        true
+    } else if ((xae_top_head(head(forms)) == "trait") &&
+        pairp(tail(head(forms))) &&
+        pairp(head(tail(head(forms)))) &&
+        symbolp(head(head(tail(head(forms)))))) {
+        let hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(head(head(tail(head(forms)))).to_string()), mset);
+        if hit.is_none() {
+            xae_trait_chk_macros(tail(forms), mset)
+        } else {
+            xae_raise(concat("Trait error: method ", head(hit), " of trait ", tail(hit), " collides with the definition of ", head(hit), " in this unit"))
+        }
+    } else {
+        xae_trait_chk_macros(tail(forms), mset)
+    }
+}
+
 /// Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -21756,6 +22220,11 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let expanded0 = head(mpr);
     let privmap = tail(mpr);
     let _pchk0 = (if al_truthy(hasm) { xae_mod_chk_all_privs_pre(expanded0, privmap) } else { true });
+    let _tmac = if (al_truthy(hasmac) && al_truthy(xae_has_trait_p(expanded0))) {
+        xae_trait_chk_macros(expanded0, xae_trait_macro_names(expanded0, HashMap::new()))
+    } else {
+        true
+    };
     let expanded1 = if al_truthy(xae_has_defmacro_p(expanded0)) {
         xae_norm_f64_lits(xae_mac_run_waves(expanded0, (xae_mac_max_mg(vec![expanded0], 0) + 1), 0))
     } else {
@@ -21781,7 +22250,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         g1
     };
-    let (v, ng) = xae_eval_forms_loop(expanded, g2, None);
+    let (v, ng) = xae_eval_forms_loop(xae_trait_order(expanded), g2, None);
     let smap2 = xae_genv_structs(ng);
     if ((!smap2.get(sym("__xat_any_gen")).is_none()) || (!smap2.get(sym("__xat_any_trait")).is_none())) {
         xae_xat_audit_program(expanded, smap2);

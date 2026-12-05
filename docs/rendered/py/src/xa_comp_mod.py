@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1010 fns, 0 structs | 112 effectful]
+# [Alien pure view (python) | 1029 fns, 0 structs | 115 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1678,21 +1678,21 @@ def xa_compile_air_x64_to_jit_sandbox(forms0, symalist, jitvbase, caps):
     return xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 
 # Find the JIT host's runtime architecture marker in its `rt_jit_symtab` alist: `air-a64` (AArch64 takes precedence
-# if both markers are present), `air-x64`, or nil when the table carries neither marker.
+# if both markers are present), `air-x64`, or nil when the table carries neither marker. `xa-jit-sym-skip` with the
+# marker lengths 13 and 17 (mask 139264) jumps between the only entries a marker name could match.
 def xa_jit_host_kind(symalist, air_x64_p):
-    if (symalist is None):
+    c = xa_jit_sym_skip(symalist, 139264)
+    if (c is None):
         if al_truthy(air_x64_p):
             return sym("air-x64")
         else:
             return None
+    elif al_equal(head(head(c)), "__xa_arch_a64"):
+        return sym("air-a64")
+    elif al_equal(head(head(c)), "__xa_arch_x64_air"):
+        return xa_jit_host_kind(tail(c), True)
     else:
-        nm = head(head(symalist))
-        if al_equal(nm, "__xa_arch_a64"):
-            return sym("air-a64")
-        elif al_equal(nm, "__xa_arch_x64_air"):
-            return xa_jit_host_kind(tail(symalist), True)
-        else:
-            return xa_jit_host_kind(tail(symalist), air_x64_p)
+        return xa_jit_host_kind(tail(c), air_x64_p)
 
 # Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
 # shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
@@ -1865,34 +1865,31 @@ def xa_jit_aln_whole_p(hmod, symalist):
     elif al_num_eq(al_len(need), 0):
         return None
     else:
-        return al_bool((not al_num_eq(al_len(xa_be_x64_jit_ext_need(symalist, need, {})), al_len(need))))
+        return al_bool((not al_num_eq(al_len(xa_jit_ext_table(symalist, need)), al_len(need))))
 
-# Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
-# the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
-# every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
-# lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
-# the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
-# codegen, optimized, register-allocated and JIT-compiled.
+# Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit: every front-end, lowering,
+# codegen, link and init diagnostic of the whole program fires as in the whole-program compile (`xa-jit-aln-canon`).
+# After user macro expansion the overlapped pipeline (`xa-jit-aln-overlap`) runs; if it raises anything, the
+# backend's whole-program JIT front end and the canonical demand compile run instead, outside the trap, so every
+# error (and which error wins) is exactly the canonical one. User macros are pure (sandboxed expanders), so the
+# fallback may expand them again.
 # !caps: (!jit !io !try)
 def xa_jit_aln_compile_x64(forms, symalist, jitvbase, entry):
-    fr = xa_be_x64_jit_frontend(forms)
-    full = head(fr)
-    kept = xa_jit_aln_demand_shake(full, tail(fr), entry)
-    if al_num_eq(xa_list_len(xa_cmod_xcmfunord(kept)), xa_list_len(xa_cmod_xcmfunord(full))):
-        return xa_be_x64_compile_jit_from_cmod(kept, symalist, jitvbase)
-    elif al_truthy(xa_jit_aln_ffi_p(full)):
-        return xa_be_x64_compile_jit_from_cmod(full, symalist, jitvbase)
+    uforms = xa_expand_user_macros(forms)
+    embed = al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+    r = xa_try((lambda : xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry)))
+    if al_equal(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
     else:
-        lr = xa_air_l_lower_mod_cmod_opts(
-            full,
-            xa_air_pick_top_fn(xa_cmod_xcmfuns(full), 0),
-            ["jit", True, None]
-        )
-        hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-        if al_truthy(xa_jit_aln_whole_p(hmod, symalist)):
-            return xa_be_x64_compile_jit_from_cmod(full, symalist, jitvbase)
-        else:
-            return xa_be_x64_compile_jit_from_cmod(kept, symalist, jitvbase)
+        fr = xa_be_x64_jit_frontend(forms)
+        return xa_jit_aln_canon(head(fr), tail(fr), symalist, jitvbase, entry)
+
+# Function count from which `xa-jit-x64-from-cmod` fans its optimizer and codegen out over the worker pool
+# (`xa-air-opt-hl-fns`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
+# this large compiles on the calling thread after the overlapped checks rather than inside one of their tasks (the
+# checks themselves, and the diagnostics lowering, are single-threaded).
+def xa_jit_aln_par_min():
+    return 24
 
 # W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 # with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
@@ -1902,7 +1899,7 @@ def xa_jit_compile(forms, symalist, jitvbase):
     if al_equal(__xar_case_k, sym("air-a64")):
         return xa_be_a64_compile_jit(forms, symalist, jitvbase)
     elif al_equal(__xar_case_k, sym("air-x64")):
-        return xa_be_x64_compile_jit(forms, symalist, jitvbase)
+        return xa_jit_x64_compile(forms, symalist, jitvbase)
     else:
         raise RuntimeError("xa-jit-compile: the JIT host runtime carries no architecture marker")
 
@@ -1919,7 +1916,7 @@ def xa_jit_compile_demand(forms, symalist, jitvbase, entry):
         if (stringp(entry) and (al_len(entry) > 0)):
             return xa_jit_aln_compile_x64(forms, symalist, jitvbase, entry)
         else:
-            return xa_be_x64_compile_jit(forms, symalist, jitvbase)
+            return xa_jit_x64_compile(forms, symalist, jitvbase)
     else:
         raise RuntimeError("xa-jit-compile: the JIT host runtime carries no architecture marker")
 
@@ -4440,26 +4437,11 @@ def xa_trm_trait_form_p(f):
 def xa_trm_impl_form_p(f):
     return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "impl")))
 
-# Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
-def xa_trm_sanitize_loop(s, i, n, acc):
-    if (i >= n):
-        return acc
-    else:
-        c = al_at(s, i)
-        okp = (
-            (al_bool((c >= 97)) and al_bool((c <= 122))) or
-            ((al_bool((c >= 48)) and al_bool((c <= 57))) or al_bool(al_num_eq(c, 95)))
-        )
-        return xa_trm_sanitize_loop(s, al_wrap((i + 1)), n, (acc + (al_sub(s, i, al_wrap((i + 1))) if al_truthy(okp) else "_")))
-
-# Lowercase and sanitize one component of a lowered impl function name.
-def xa_trm_sanitize(s0):
-    s = string_downcase(s0)
-    return xa_trm_sanitize_loop(s, 0, al_len(s), "")
-
-# Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+# Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+# gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+# is the very symbol the unit defines and the `__xa_impl_meta` record names.
 def xa_trm_impl_fn_name(trait, type_, method):
-    return ("__xat_impl_" + (xa_trm_sanitize(trait) + ("_" + (xa_trm_sanitize(type_) + ("_" + xa_trm_sanitize(method))))))
+    return xa_tr_impl_name(trait, type_, method)
 
 # Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
 # generics and trait calls even when only a dispatch site names it.
@@ -8046,7 +8028,8 @@ def xa_umac_chk_progn_defmacro_loop(stk):
             return xa_umac_chk_progn_defmacro_loop(rem)
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-# check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+# check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+# builds.
 def xa_umac_prep_opts(forms0, allow_stash, ifm):
     forms = xa_norm_vec_lits(forms0)
     _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash)
@@ -8056,6 +8039,7 @@ def xa_umac_prep_opts(forms0, allow_stash, ifm):
     mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(hasm) else forms)
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
+    _tmc = xa_tr_chk_macro_collide(mforms, ifm)
     start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
     return [hasm, mforms, start_id]
 
@@ -17665,21 +17649,12 @@ def xa_obj_a64_has_fn_p(fns, nm):
     else:
         return xa_obj_a64_has_fn_p(tail(fns), nm)
 
-# Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
-# machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
-# Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
-def xa_obj_a64_apple_pthread_swap(pthread_p, fns):
-    if (al_truthy(pthread_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
+# Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
+# (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
+# never start a thread keep their runtime list and get no extra IR.
+def xa_obj_a64_apple_pthread_swap(apple_p, fns):
+    if (al_truthy(apple_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
         return cons(xa_air_rt_pal_drop_fallback_tramp(fns, None), xa_air_rt_pal_a64_pthread_tramp_ir())
-    else:
-        return cons(fns, None)
-
-# x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
-# machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
-# Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
-def xa_obj_x64_android_pthread_swap(android_p, fns):
-    if (al_truthy(android_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
-        return cons(xa_air_rt_pal_drop_fallback_tramp(fns, None), xa_air_rt_pal_x64_pthread_tramp_ir())
     else:
         return cons(fns, None)
 
@@ -17818,8 +17793,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    pswap = xa_obj_x64_android_pthread_swap((xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None), xa_air_mod_funcs(rt_mod))
-    rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
+    rr = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
     cmod3 = head(rr)
     rt_irs = tail(rr)
     ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
@@ -17829,7 +17803,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
     t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
     t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
-    tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
+    tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2))
     exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
     cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
@@ -17921,7 +17895,7 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    pswap = xa_obj_a64_apple_pthread_swap((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), xa_air_mod_funcs(rt_mod))
+    pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod))
     rr = xa_obj_a64_compile_fns(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, None)
     cmod3 = head(rr)
     rt_irs = tail(rr)
@@ -18299,4 +18273,362 @@ def xa_compile_air_obj_cli():
     nursery_bytes = xa_obj_main_nursery_bytes(opts.get("gc-size"))
     xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes)
     return 0
+
+# The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
+# and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
+# comparison or hashing) that walks the ~1,170-entry runtime alist in registers; it takes `(car (car cell))` of every
+# cell it passes, so a malformed alist raises exactly where a name-comparing walk would.
+# local
+def xa_jit_sym_skip(symalist, lmask):
+    if (symalist is None):
+        return None
+    else:
+        nm = head(head(symalist))
+        if (stringp(nm) and
+            al_truthy((
+                lambda n:
+                    (al_bool((n >= 60)) or al_bool((not al_num_eq((lmask & al_wrap((1 << (n & 63)))), 0))))
+            )(al_len(nm)))):
+            return symalist
+        else:
+            return xa_jit_sym_skip(tail(symalist), lmask)
+
+# Bit `n` of the result is set for every name length `n` < 60 in `names`; -1 (every bit) once a name is 60 bytes or
+# longer, so `xa-jit-sym-skip` can rule out an alist entry by its length alone without missing a needed name.
+# local
+def xa_jit_sym_len_mask(names, mask):
+    if (names is None):
+        return mask
+    elif (mask < 0):
+        return mask
+    else:
+        n = al_len(head(names))
+        return xa_jit_sym_len_mask(tail(names), ((mask | al_wrap((1 << (n & 63)))) if (n < 60) else -1))
+
+# Bind the host symbols in `need` to their `rt_jit_symtab` addresses in one walk over `symalist`, inserting exactly
+# what `xa-be-x64-jit-ext-need` inserts in the same order (only names in `need`; a later duplicate wins), so the
+# external table and the linked bytes are identical. `xa-jit-sym-skip` passes over every entry whose name length bit
+# is clear in `lmask` (`xa-jit-sym-len-mask` of the needed names) without hashing its name: a unit typically needs a
+# handful of the ~1,170 host symbols, so only the few same-length names reach the string-keyed `need` probe.
+# local
+def xa_jit_ext_bind(symalist, need, lmask, tbl):
+    c = xa_jit_sym_skip(symalist, lmask)
+    if (c is None):
+        return tbl
+    else:
+        ent = head(c)
+        nm = head(ent)
+        return xa_jit_ext_bind(tail(c), need, lmask, (map_put(tbl, nm, tail(ent)) if (nm in need) else tbl))
+
+# The external table of a unit needing the host symbols in `need` (empty when it needs none).
+def xa_jit_ext_table(symalist, need):
+    if al_num_eq(al_len(need), 0):
+        return {}
+    else:
+        return xa_jit_ext_bind(symalist, need, xa_jit_sym_len_mask(map_keys(need), 0), {})
+
+# `xa-be-x64-emit-jit` (keep the two in step) with the host-symbol table bound by `xa-jit-ext-table`: links user, init
+# and top-level IR plus data into a W^X JIT package at `jitvbase` (user functions precede `xa_init_program`, top-level
+# code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
+# or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
+# backend entry's (`xa-compile-air-x64-to-jit`).
+def xa_jit_x64_emit(u_irs, init_ir, top_irs, udata, symalist, jitvbase):
+    u_n = xa_be_x64_jit_norm_irs(u_irs, None)
+    init_n = xa_norm_insts(init_ir)
+    top_n = xa_be_x64_jit_norm_irs(top_irs, None)
+    udata_n = xa_norm_insts(udata)
+    local_lbls = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_x64_jit_collect_lbls(udata_n, __th_4)
+                            )(xa_be_x64_jit_collect_irs_lbls(top_n, __th_3))
+                    )(xa_be_x64_jit_collect_lbls(init_n, __th_2))
+            )(xa_be_x64_jit_collect_irs_lbls(u_n, __th_1))
+    )({})
+    need = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_x64_jit_need_lbls(udata_n, local_lbls, __th_4)
+                            )(xa_be_x64_jit_need_irs(top_n, local_lbls, __th_3))
+                    )(xa_be_x64_jit_need_lbls(init_n, local_lbls, __th_2))
+            )(xa_be_x64_jit_need_irs(u_n, local_lbls, __th_1))
+    )({})
+    ext_tbl = xa_jit_ext_table(symalist, need)
+    jc = [local_lbls, ext_tbl, jitvbase]
+    sst0 = xa_stream_new(0, ext_tbl)
+    r1 = xa_be_x64_jit_stream_irs(u_n, jc, 0, {}, None, sst0)
+    r2 = xa_be_x64_jit_stream_irs([init_n], jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1))
+    r3 = xa_be_x64_jit_stream_irs(top_n, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
+    ven_rev = nth(3, r3)
+    sst4 = (nth(0, r3) if (ven_rev is None) else xa_stream_add_ir(reverse(ven_rev), jitvbase, nth(0, r3)))
+    return xa_stream_finish_jit(sst4, xa_be_x64_jit_rewrite_data(udata_n, local_lbls, ext_tbl, None), jitvbase)
+
+# `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
+# AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
+# JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
+def xa_jit_x64_from_cmod(cmod0, symalist, jitvbase):
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
+    fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
+    lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["jit", True, None])
+    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    hfuncs0 = xa_air_mod_funcs(hmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
+    data_map = xa_air_build_data_map_loop(xa_air_mod_data(hmod), {})
+    sb = al_bool((not (xa_cmod_sandbox_p(cmod0b) is None)))
+    lmod = (xa_air_opt_verify_hmod(True, hmod) if al_truthy(sb) else xa_air_opt_compile_hmod(None, hmod))
+    target = xa_air_ra_target_x64()
+    f_sp = xa_air_split_top_fn(xa_air_mod_funcs(lmod), top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
+    upr = xa_be_x64_jit_compile_irs(
+        head(f_sp),
+        fn_lbl_map,
+        data_map,
+        cmod0b,
+        sb,
+        sb,
+        al_bool((not al_truthy(sb))),
+        target,
+        None
+    )
+    tpr = xa_be_x64_jit_compile_irs(tail(f_sp), fn_lbl_map, data_map, tail(upr), sb, sb, None, target, None)
+    ipr = xa_be_x64_jit_init_program_ir(tail(tpr), top_fn, fn_lbl_map)
+    return xa_jit_x64_emit(head(upr), tail(ipr), head(tpr), xa_build_user_data(head(ipr)), symalist, jitvbase)
+
+# x86-64 W^X JIT compile of raw forms (the backend's whole-program JIT front end, then `xa-jit-x64-from-cmod`).
+# !caps: (!jit !io !try)
+def xa_jit_x64_compile(forms, symalist, jitvbase):
+    return xa_jit_x64_from_cmod(head(xa_be_x64_jit_frontend(forms)), symalist, jitvbase)
+
+# Front end of the overlapped demand compile from the prepared forms `mforms` through the function-caps check: scan,
+# `&rest` lowering, export uniqueness and function caps, the steps `xa-be-x64-jit-frontend` runs between its stdlib
+# prelude and its uniqueness check (keep the two in step; the canonical fallback calls that front end itself).
+# !caps: (!jit !io !try)
+def xa_jit_aln_fe_mod(mforms):
+    no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
+    mod0a = xa_cmod_new()
+    mod0 = (
+        xa_cmod_set_o2(mod0a, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
+        else mod0a
+    )
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(mforms, mod0))
+    return xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)
+
+# `xa-prep-forms-with` of the user-macro-expanded forms for the overlapped compile, returning `(forms . rchk)`. With
+# the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
+# in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
+# hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
+def xa_jit_aln_prep_fast(uforms, embed):
+    if al_truthy(embed):
+        return cons(xa_prep_forms_with(uforms, True), None)
+    else:
+        flags = xa_fe_scan_forms_opts(uforms, None)
+        forms = (xa_nvl_forms(uforms) if (not al_equal((flags & 1), 0)) else uforms)
+        hasmod = al_bool((not al_equal((flags & 2), 0)))
+        modded = (xa_expand_modules(forms) if al_truthy(hasmod) else forms)
+        expanded = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else modded)))
+        return cons(expanded, cons(uforms, expanded))
+
+# Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
+# check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
+# raises and sends the compile down the canonical order; returns t.
+def xa_jit_aln_chk_prep(rchk):
+    if (rchk is None):
+        return True
+    elif al_equal(xa_prep_forms_with(head(rchk), None), tail(rchk)):
+        return True
+    else:
+        raise RuntimeError("xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with")
+
+# Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
+# whole-program compile makes when the shake drops anything, so every lowering diagnostic fires in code that never
+# runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
+# failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
+# and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
+def xa_jit_aln_canon(full, uforms, symalist, jitvbase, entry):
+    kept = xa_jit_aln_demand_shake(full, uforms, entry)
+    if al_num_eq(xa_list_len(xa_cmod_xcmfunord(kept)), xa_list_len(xa_cmod_xcmfunord(full))):
+        return xa_jit_x64_from_cmod(kept, symalist, jitvbase)
+    elif al_truthy(xa_jit_aln_ffi_p(full)):
+        return xa_jit_x64_from_cmod(full, symalist, jitvbase)
+    elif al_eq(xa_jit_aln_diag(full, symalist), sym("whole")):
+        return xa_jit_x64_from_cmod(full, symalist, jitvbase)
+    else:
+        return xa_jit_x64_from_cmod(kept, symalist, jitvbase)
+
+# Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
+# call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
+# init failure the shaken compile would skip, else `kept`.
+def xa_jit_aln_diag(full, symalist):
+    lr = xa_air_l_lower_mod_cmod_opts(
+        full,
+        xa_air_pick_top_fn(xa_cmod_xcmfuns(full), 0),
+        ["jit", True, None]
+    )
+    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    if al_truthy(xa_jit_aln_whole_p(hmod, symalist)):
+        return sym("whole")
+    else:
+        return sym("kept")
+
+# `xa-jit-aln-whole-p` evidence of one slice of a module's scanned definitions, lowered exactly as
+# `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
+# and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
+# an FFI call) consed with whether every data item it produced builds at JIT init.
+def xa_jit_aln_diag_chunk(defs, fn_sigs, cbt, pure_clo, top_fn):
+    if (defs is None):
+        return cons({}, True)
+    else:
+        st0 = xa_air_l_mk_st(fn_sigs, cbt, None, 0)
+        st0a = xa_air_l_st_set_opts(st0, pure_clo, None, None, top_fn)
+        lr = xa_air_l_lower_defs_loop(defs, st0a, None)
+        if al_truthy(xa_air_err_p(lr)):
+            raise RuntimeError(tail(lr))
+        else:
+            return cons(xa_jit_aln_scan_fns(head(tail(lr)), {}), xa_jit_aln_data_ok_p(tail(tail(lr))))
+
+# Add every key of the `call.rt` target set `m` to `acc`.
+def xa_jit_aln_need_union(ks, m, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_jit_aln_need_union(tail(ks), m, map_put(acc, head(ks), True))
+
+# `xa-jit-aln-whole-p` over the per-slice evidence `rs` of `xa-jit-aln-diag-chunk`: t on an FFI call, on data the init
+# could reject, or when the slices' `call.rt` targets are not all bound in `symalist`.
+def xa_jit_aln_diag_whole_p(rs, symalist, need):
+    if (rs is None):
+        if al_num_eq(al_len(need), 0):
+            return None
+        else:
+            return al_bool((not al_num_eq(al_len(xa_jit_ext_table(symalist, need)), al_len(need))))
+    elif (head(head(rs)) is None):
+        return True
+    elif (not al_truthy(tail(head(rs)))):
+        return True
+    else:
+        return xa_jit_aln_diag_whole_p(tail(rs), symalist, xa_jit_aln_need_union(map_keys(head(head(rs))), head(head(rs)), need))
+
+# Parallel `xa-jit-aln-diag` of the overlapped demand compile: the whole-program AIR scan of `full` (closed-world
+# analysis and resolved signatures, raising its diagnostics), then its definitions lowered as four LPT-balanced slices
+# in one nested `par-let`, each returning only the small `xa-jit-aln-whole-p` evidence (no lowered CFG crosses
+# threads). Lowering a definition depends only on the scan result, so a slice raises exactly the errors the
+# sequential lowering raises for its definitions (the AOT build lowers whole programs the same way); the effect
+# fixpoint that follows lowering only rewrites effect masks, which no part of the verdict reads.
+def xa_jit_aln_diag_par(full, symalist):
+    op = xa_air_l_cmod_parse_opts(["jit", True, None])
+    pure_clo = xa_air_l_cmod_pure_clo_p(full, nth(1, op))
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(full), 0)
+    sr = xa_air_l_scan_cmod(full, top_fn, nth(2, op))
+    if al_truthy(xa_air_err_p(sr)):
+        raise RuntimeError(tail(sr))
+    else:
+        fn_sigs = nth(0, tail(sr))
+        cbt = xa_air_l_cb_data_tbl(xa_ffi_collect_callback_map(full))
+        ch = xa_air_lpt_partition(xa_air_weight_defs_loop(nth(1, tail(sr)), None), 4)
+        rs = (
+            lambda r0, r1, r2, r3:
+                [r0, r1, r2, r3]
+        )(xa_jit_aln_diag_chunk(nth(0, ch), fn_sigs, cbt, pure_clo, top_fn), xa_jit_aln_diag_chunk(nth(1, ch), fn_sigs, cbt, pure_clo, top_fn), xa_jit_aln_diag_chunk(nth(2, ch), fn_sigs, cbt, pure_clo, top_fn), xa_jit_aln_diag_chunk(nth(3, ch), fn_sigs, cbt, pure_clo, top_fn))
+        if al_truthy(xa_jit_aln_diag_whole_p(rs, symalist, {})):
+            return sym("whole")
+        else:
+            return sym("kept")
+
+# Deferred uniqueness check of the overlapped demand compile: `xa-check-unique-mod` validates and hands back its
+# module unchanged, which this re-verifies (a check that rewrote its module raises here, so the compile falls back
+# to the canonical order); returns t.
+def xa_jit_aln_chk_unique(mod):
+    if al_eq(xa_check_unique_mod(mod), mod):
+        return True
+    else:
+        raise RuntimeError("xa-jit-aln: the uniqueness check changed its module")
+
+# `xa-jit-x64-from-cmod` of `mod` overlapped with the deferred prelude, uniqueness and generic type checks:
+# inside one `par-let` when `mod` compiles sequentially anyway, else after them on the calling thread (see
+# `xa-jit-aln-par-min`).
+def xa_jit_aln_checked_compile(rchk, mod1c, gchk, mod, symalist, jitvbase):
+    if (xa_list_len(xa_cmod_xcmfunord(mod)) >= xa_jit_aln_par_min()):
+        _c = (
+            lambda cr, cu, cg:
+                ((cg if al_truthy(cu) else None) if al_truthy(cr) else None)
+        )(xa_jit_aln_chk_prep(rchk), xa_jit_aln_chk_unique(mod1c), xa_air_run_deferred_chk(gchk))
+        return xa_jit_x64_from_cmod(mod, symalist, jitvbase)
+    else:
+        # par-let
+        cr = xa_jit_aln_chk_prep(rchk)
+        cu = xa_jit_aln_chk_unique(mod1c)
+        cg = xa_air_run_deferred_chk(gchk)
+        p = xa_jit_x64_from_cmod(mod, symalist, jitvbase)
+        return p
+
+# Unquoted AST weight of the functions `names` of a module (`funs` records, see `xa-air-expr-weight-loop`), added to
+# `acc` and capped near `lim`.
+def xa_jit_aln_mod_weight(names, funs, acc, lim):
+    if ((names is None) or (acc >= lim)):
+        return acc
+    else:
+        hit = xa_sb_get(head(names), funs)
+        return xa_jit_aln_mod_weight(tail(names), funs, (acc if (hit is None) else xa_air_expr_weight_loop([nth(3, tail(hit))], acc, lim)), lim)
+
+# True when a checked demand module is large enough for the overlapped wave to pay for entering the worker pool
+# (thread start-up, the shared-heap publication GC): 8192 weight units of whole-program diagnostics lowering, or 2048
+# when the generic type checker (`gchk`, typically the embedded stdlib's typed helpers) rides along. Smaller units
+# stay single-threaded.
+def xa_jit_aln_overlap_worth_p(full, gchk):
+    w = xa_jit_aln_mod_weight(xa_cmod_xcmfunord(full), xa_cmod_xcmfuns(full), 0, 8192)
+    return (al_bool((w >= 8192)) or (al_bool((not (gchk is None))) and al_bool((w >= 2048))))
+
+# Overlapped demand compile from the user-macro-expanded forms: the same front end and decisions as the canonical
+# order (`xa-be-x64-jit-frontend`, `xa-jit-aln-canon`) on the same module, with the validation-only checks (the
+# prelude's reserved-name check, uniqueness, and the generic type checker handed back by
+# `xa-infer-types-mod-core`) deferred into one `par-let` wave together with the parallel whole-program diagnostics
+# lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
+# recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
+# package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
+# !caps: (!jit !io !try)
+def xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry):
+    pr = xa_jit_aln_prep_fast(uforms, embed)
+    rchk = tail(pr)
+    mod1c = xa_jit_aln_fe_mod(head(pr))
+    tr = xa_infer_types_mod_core(xa_infer_fixparams(xa_shake_mod(mod1c, None)), True, True, True)
+    full = head(tr)
+    gchk = tail(tr)
+    kept = xa_jit_aln_demand_shake(full, uforms, entry)
+    nk = xa_list_len(xa_cmod_xcmfunord(kept))
+    if (not al_truthy(xa_jit_aln_overlap_worth_p(full, gchk))):
+        _r = xa_jit_aln_chk_prep(rchk)
+        _u = xa_jit_aln_chk_unique(mod1c)
+        _g = xa_air_run_deferred_chk(gchk)
+        return xa_jit_aln_canon(full, uforms, symalist, jitvbase, entry)
+    elif al_num_eq(nk, xa_list_len(xa_cmod_xcmfunord(full))):
+        return xa_jit_aln_checked_compile(rchk, mod1c, gchk, kept, symalist, jitvbase)
+    elif al_truthy(xa_jit_aln_ffi_p(full)):
+        return xa_jit_aln_checked_compile(rchk, mod1c, gchk, full, symalist, jitvbase)
+    elif (nk >= xa_jit_aln_par_min()):
+        d = (
+            lambda cr, cu, cg, w:
+                w
+        )(xa_jit_aln_chk_prep(rchk), xa_jit_aln_chk_unique(mod1c), xa_air_run_deferred_chk(gchk), xa_jit_aln_diag_par(full, symalist))
+        return xa_jit_x64_from_cmod((full if al_eq(d, sym("whole")) else kept), symalist, jitvbase)
+    else:
+        r = (
+            lambda cr, cu, cg, w, p:
+                cons(w, p)
+        )(xa_jit_aln_chk_prep(rchk), xa_jit_aln_chk_unique(mod1c), xa_air_run_deferred_chk(gchk), xa_jit_aln_diag_par(full, symalist), xa_jit_x64_from_cmod(kept, symalist, jitvbase))
+        if al_eq(head(r), sym("whole")):
+            return xa_jit_x64_from_cmod(full, symalist, jitvbase)
+        else:
+            return tail(r)
 

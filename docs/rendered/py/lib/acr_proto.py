@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 87 fns, 4 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 4 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -531,15 +531,91 @@ def acr_proto__proto_field_bytes(num: int, data: str) -> Result[str, str]:
     else:
         return ok((acr_proto__encode_tag_raw(num, 2) + acr_proto__encode_varint_pos(n) + data))
 
-# Encode a length-delimited UTF-8 string field with field number num.
+# Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+# local
+def acr_proto__utf8_cont_p(b: int) -> bool:
+    return (al_bool((b >= 128)) and al_bool((b <= 191)))
+
+# Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+# local
+def acr_proto__valid_utf8_loop(s: str, pos: int, n: int) -> bool:
+    if (pos >= n):
+        return True
+    else:
+        b0 = al_at(s, pos)
+        if (b0 < 128):
+            return acr_proto__valid_utf8_loop(s, al_wrap((pos + 1)), n)
+        elif ((b0 >= 194) and (b0 <= 223)):
+            if ((al_wrap((pos + 1)) < n) and al_truthy(acr_proto__utf8_cont_p(al_at(s, al_wrap((pos + 1)))))):
+                return acr_proto__valid_utf8_loop(s, al_wrap((pos + 2)), n)
+            else:
+                return None
+        elif ((b0 >= 224) and (b0 <= 239)):
+            if (al_wrap((pos + 2)) >= n):
+                return None
+            else:
+                b1 = al_at(s, al_wrap((pos + 1)))
+                b2 = al_at(s, al_wrap((pos + 2)))
+                if (not al_truthy(acr_proto__utf8_cont_p(b2))):
+                    return None
+                elif al_num_eq(b0, 224):
+                    if ((b1 >= 160) and (b1 <= 191)):
+                        return acr_proto__valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                    else:
+                        return None
+                elif al_num_eq(b0, 237):
+                    if ((b1 >= 128) and (b1 <= 159)):
+                        return acr_proto__valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                    else:
+                        return None
+                elif al_truthy(acr_proto__utf8_cont_p(b1)):
+                    return acr_proto__valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                else:
+                    return None
+        elif ((b0 >= 240) and (b0 <= 244)):
+            if (al_wrap((pos + 3)) >= n):
+                return None
+            else:
+                b1 = al_at(s, al_wrap((pos + 1)))
+                b2 = al_at(s, al_wrap((pos + 2)))
+                b3 = al_at(s, al_wrap((pos + 3)))
+                if (not (al_truthy(acr_proto__utf8_cont_p(b2)) and al_truthy(acr_proto__utf8_cont_p(b3)))):
+                    return None
+                elif al_num_eq(b0, 240):
+                    if ((b1 >= 144) and (b1 <= 191)):
+                        return acr_proto__valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                    else:
+                        return None
+                elif al_num_eq(b0, 244):
+                    if ((b1 >= 128) and (b1 <= 143)):
+                        return acr_proto__valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                    else:
+                        return None
+                elif al_truthy(acr_proto__utf8_cont_p(b1)):
+                    return acr_proto__valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                else:
+                    return None
+        else:
+            return None
+
+# Return t iff s is valid RFC 3629 UTF-8.
+# local
+def acr_proto__valid_utf8_p(s: str) -> bool:
+    return acr_proto__valid_utf8_loop(s, 0, al_len(s))
+
+# Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
 def acr_proto__proto_field_string(num: int, s: str) -> Result[str, str]:
-    return acr_proto__proto_field_bytes(num, s)
+    if (not al_truthy(acr_proto__valid_utf8_p(s))):
+        return err("proto: string field contains invalid UTF-8")
+    else:
+        return acr_proto__proto_field_bytes(num, s)
 
 # Encode an embedded length-delimited submessage with field number num.
 def acr_proto__proto_field_submsg(num: int, msg_bytes: str) -> Result[str, str]:
     return acr_proto__proto_field_bytes(num, msg_bytes)
 
-# Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
+# Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+# verifying each field number and that wire-type matches the ProtoVal variant.
 # local
 def acr_proto__encode_fields_loop(fs: list[AcrProto__ProtoField], acc: list[str]) -> Result[str, str]:
     if (fs is None):
@@ -547,41 +623,72 @@ def acr_proto__encode_fields_loop(fs: list[AcrProto__ProtoField], acc: list[str]
     else:
         f = head(fs)
         num = acr_proto__protofield_num(f)
+        wt = acr_proto__protofield_wire_type(f)
         if ((num < 1) or (num > 536870911)):
             return err("tag: field number out of valid range 1..536870911")
         else:
             match acr_proto__protofield_val(f):
                 case AcrProto__PbVarint(u):
-                    return acr_proto__encode_fields_loop(tail(fs), cons(acr_proto__proto_encode_varint_u64(u), cons(acr_proto__encode_tag_raw(num, 0), acc)))
+                    if al_num_eq(wt, 0):
+                        return acr_proto__encode_fields_loop(tail(fs), cons(acr_proto__proto_encode_varint_u64(u), cons(acr_proto__encode_tag_raw(num, 0), acc)))
+                    else:
+                        return err("proto: ProtoField wire-type does not match PbVarint")
                 case AcrProto__PbFixed64(u):
-                    return acr_proto__encode_fields_loop(tail(fs), cons(acr_proto__proto_encode_fixed64_u64(u), cons(acr_proto__encode_tag_raw(num, 1), acc)))
+                    if al_num_eq(wt, 1):
+                        return acr_proto__encode_fields_loop(tail(fs), cons(acr_proto__proto_encode_fixed64_u64(u), cons(acr_proto__encode_tag_raw(num, 1), acc)))
+                    else:
+                        return err("proto: ProtoField wire-type does not match PbFixed64")
                 case AcrProto__PbBytes(bs):
                     blen = al_len(bs)
-                    if (blen > 16777216):
+                    if (not al_num_eq(wt, 2)):
+                        return err("proto: ProtoField wire-type does not match PbBytes")
+                    elif (blen > 16777216):
                         return err("proto: length-delimited field exceeds 16 MiB bound")
                     else:
                         return acr_proto__encode_fields_loop(tail(fs), cons(bs, cons(acr_proto__encode_varint_pos(blen), cons(acr_proto__encode_tag_raw(num, 2), acc))))
                 case AcrProto__PbFixed32(v):
-                    return acr_proto__encode_fields_loop(tail(fs), cons(bytes_u32(acr_proto__u32(v)), cons(acr_proto__encode_tag_raw(num, 5), acc)))
+                    if al_num_eq(wt, 5):
+                        return acr_proto__encode_fields_loop(tail(fs), cons(bytes_u32(acr_proto__u32(v)), cons(acr_proto__encode_tag_raw(num, 5), acc)))
+                    else:
+                        return err("proto: ProtoField wire-type does not match PbFixed32")
 
 # Encode a list of ProtoField records into Protobuf binary wire format, failing on an invalid tag.
 def acr_proto__proto_encode_fields(fields: list[AcrProto__ProtoField]) -> Result[str, str]:
     return acr_proto__encode_fields_loop(fields, None)
 
-# Encode a list of varints into packed payload bytes.
+# Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
 # local
-def acr_proto__pack_varints(xs: list[int], acc: list[str]) -> str:
+def acr_proto__pack_varints(xs: list[int], cnt: int, nbytes: int, acc: list[str]) -> Result[str, str]:
     if (xs is None):
-        return bytes_concat(reverse(acc))
+        return ok(bytes_concat(reverse(acc)))
+    elif (cnt >= 1048576):
+        return err("packed: exceeds maximum element count")
     else:
-        return acr_proto__pack_varints(tail(xs), cons(acr_proto__proto_encode_varint(head(xs)), acc))
+        chunk = acr_proto__proto_encode_varint(head(xs))
+        next_bytes = al_wrap((nbytes + al_len(chunk)))
+        if (next_bytes > 16777216):
+            return err("proto: length-delimited field exceeds 16 MiB bound")
+        else:
+            return acr_proto__pack_varints(tail(xs), al_wrap((cnt + 1)), next_bytes, cons(chunk, acc))
 
-# Encode a packed repeated varint field with field number num.
+# Encode a packed repeated varint field with field number num (always validating num).
 def acr_proto__proto_encode_packed_varint(num: int, xs: list[int]) -> Result[str, str]:
-    if (xs is None):
-        return ok("")
+    __xar_m = acr_proto__proto_encode_tag(num, 2)
+    if False:
+        return err(e)
+    elif False:
+        if (xs is None):
+            return ok("")
+        else:
+            __xar_m_2 = acr_proto__pack_varints(xs, 0, 0, None)
+            if False:
+                return err(e)
+            elif False:
+                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
+            else:
+                return None
     else:
-        return acr_proto__proto_field_bytes(num, acr_proto__pack_varints(xs, None))
+        return None
 
 # Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
 # local
@@ -613,22 +720,44 @@ def acr_proto__unpack_varints(data: str, n: int, pos: int, count: int, acc: list
 
 # Decode a packed repeated varint payload into a list of i64 values.
 def acr_proto__proto_decode_packed_varint(data: str) -> Result[list[int], str]:
-    return acr_proto__unpack_varints(data, al_len(data), 0, 0, None)
+    if (al_len(data) > 16777216):
+        return err("proto: length-delimited field exceeds 16 MiB bound")
+    else:
+        return acr_proto__unpack_varints(data, al_len(data), 0, 0, None)
 
-# Encode a list of sint64 values into packed ZigZag varint bytes.
+# Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
 # local
-def acr_proto__pack_sint64s(xs: list[int], acc: list[str]) -> str:
+def acr_proto__pack_sint64s(xs: list[int], cnt: int, nbytes: int, acc: list[str]) -> Result[str, str]:
     if (xs is None):
-        return bytes_concat(reverse(acc))
+        return ok(bytes_concat(reverse(acc)))
+    elif (cnt >= 1048576):
+        return err("packed: exceeds maximum element count")
     else:
-        return acr_proto__pack_sint64s(tail(xs), cons(acr_proto__proto_encode_sint64(head(xs)), acc))
+        chunk = acr_proto__proto_encode_sint64(head(xs))
+        next_bytes = al_wrap((nbytes + al_len(chunk)))
+        if (next_bytes > 16777216):
+            return err("proto: length-delimited field exceeds 16 MiB bound")
+        else:
+            return acr_proto__pack_sint64s(tail(xs), al_wrap((cnt + 1)), next_bytes, cons(chunk, acc))
 
-# Encode a packed repeated sint64 field with field number num.
+# Encode a packed repeated sint64 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_sint64(num: int, xs: list[int]) -> Result[str, str]:
-    if (xs is None):
-        return ok("")
+    __xar_m = acr_proto__proto_encode_tag(num, 2)
+    if False:
+        return err(e)
+    elif False:
+        if (xs is None):
+            return ok("")
+        else:
+            __xar_m_2 = acr_proto__pack_sint64s(xs, 0, 0, None)
+            if False:
+                return err(e)
+            elif False:
+                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
+            else:
+                return None
     else:
-        return acr_proto__proto_field_bytes(num, acr_proto__pack_sint64s(xs, None))
+        return None
 
 # Decode packed repeated sint64 values from a length-delimited byte slice.
 # local
@@ -648,22 +777,39 @@ def acr_proto__unpack_sint64s(data: str, n: int, pos: int, count: int, acc: list
 
 # Decode a packed repeated sint64 payload into a list of i64 values.
 def acr_proto__proto_decode_packed_sint64(data: str) -> Result[list[int], str]:
-    return acr_proto__unpack_sint64s(data, al_len(data), 0, 0, None)
+    if (al_len(data) > 16777216):
+        return err("proto: length-delimited field exceeds 16 MiB bound")
+    else:
+        return acr_proto__unpack_sint64s(data, al_len(data), 0, 0, None)
 
-# Encode a list of fixed32 values into packed 4-byte LE chunks.
+# Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
 # local
-def acr_proto__pack_fixed32s(xs: list[int], acc: list[str]) -> str:
+def acr_proto__pack_fixed32s(xs: list[int], cnt: int, acc: list[str]) -> Result[str, str]:
     if (xs is None):
-        return bytes_concat(reverse(acc))
+        return ok(bytes_concat(reverse(acc)))
+    elif (cnt >= 1048576):
+        return err("packed: exceeds maximum element count")
     else:
-        return acr_proto__pack_fixed32s(tail(xs), cons(acr_proto__proto_encode_fixed32(head(xs)), acc))
+        return acr_proto__pack_fixed32s(tail(xs), al_wrap((cnt + 1)), cons(acr_proto__proto_encode_fixed32(head(xs)), acc))
 
-# Encode a packed repeated fixed32 field with field number num.
+# Encode a packed repeated fixed32 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_fixed32(num: int, xs: list[int]) -> Result[str, str]:
-    if (xs is None):
-        return ok("")
+    __xar_m = acr_proto__proto_encode_tag(num, 2)
+    if False:
+        return err(e)
+    elif False:
+        if (xs is None):
+            return ok("")
+        else:
+            __xar_m_2 = acr_proto__pack_fixed32s(xs, 0, None)
+            if False:
+                return err(e)
+            elif False:
+                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
+            else:
+                return None
     else:
-        return acr_proto__proto_field_bytes(num, acr_proto__pack_fixed32s(xs, None))
+        return None
 
 # Decode packed repeated fixed32 values from a length-delimited byte slice.
 # local
@@ -683,25 +829,41 @@ def acr_proto__unpack_fixed32s(data: str, n: int, pos: int, count: int, acc: lis
 
 # Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
 def acr_proto__proto_decode_packed_fixed32(data: str) -> Result[list[int], str]:
-    if (not al_num_eq((al_len(data) % 4), 0)):
+    if (al_len(data) > 16777216):
+        return err("proto: length-delimited field exceeds 16 MiB bound")
+    elif (not al_num_eq((al_len(data) % 4), 0)):
         return err("packed fixed32: byte length is not a multiple of 4")
     else:
         return acr_proto__unpack_fixed32s(data, al_len(data), 0, 0, None)
 
-# Encode a list of fixed64 values into packed 8-byte LE chunks.
+# Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
 # local
-def acr_proto__pack_fixed64s(xs: list[int], acc: list[str]) -> str:
+def acr_proto__pack_fixed64s(xs: list[int], cnt: int, acc: list[str]) -> Result[str, str]:
     if (xs is None):
-        return bytes_concat(reverse(acc))
+        return ok(bytes_concat(reverse(acc)))
+    elif (cnt >= 1048576):
+        return err("packed: exceeds maximum element count")
     else:
-        return acr_proto__pack_fixed64s(tail(xs), cons(acr_proto__proto_encode_fixed64(head(xs)), acc))
+        return acr_proto__pack_fixed64s(tail(xs), al_wrap((cnt + 1)), cons(acr_proto__proto_encode_fixed64(head(xs)), acc))
 
-# Encode a packed repeated fixed64 field with field number num.
+# Encode a packed repeated fixed64 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_fixed64(num: int, xs: list[int]) -> Result[str, str]:
-    if (xs is None):
-        return ok("")
+    __xar_m = acr_proto__proto_encode_tag(num, 2)
+    if False:
+        return err(e)
+    elif False:
+        if (xs is None):
+            return ok("")
+        else:
+            __xar_m_2 = acr_proto__pack_fixed64s(xs, 0, None)
+            if False:
+                return err(e)
+            elif False:
+                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
+            else:
+                return None
     else:
-        return acr_proto__proto_field_bytes(num, acr_proto__pack_fixed64s(xs, None))
+        return None
 
 # Decode packed repeated fixed64 values from a length-delimited byte slice.
 # local
@@ -721,7 +883,9 @@ def acr_proto__unpack_fixed64s(data: str, n: int, pos: int, count: int, acc: lis
 
 # Decode a packed repeated fixed64 payload into a list of i64 values.
 def acr_proto__proto_decode_packed_fixed64(data: str) -> Result[list[int], str]:
-    if (not al_num_eq((al_len(data) % 8), 0)):
+    if (al_len(data) > 16777216):
+        return err("proto: length-delimited field exceeds 16 MiB bound")
+    elif (not al_num_eq((al_len(data) % 8), 0)):
         return err("packed fixed64: byte length is not a multiple of 8")
     else:
         return acr_proto__unpack_fixed64s(data, al_len(data), 0, 0, None)

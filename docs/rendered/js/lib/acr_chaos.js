@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 89 fns, 16 structs | 16 effectful]
+// [Alien pure view (js) | 91 fns, 16 structs | 16 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -268,6 +268,28 @@ function acr_chaos__timerInsert(item, q, acc) {
   }
 }
 
+/** Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow. */
+// local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function acr_chaos__satAddNonneg(a, b) {
+  if ((b > al_wrap((1152921504606846975n - a)))) {
+    return 1152921504606846975n;
+  } else {
+    return al_wrap((a + b));
+  }
+}
+
+/** Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion. */
+// local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function acr_chaos__satAddSigned(a, b) {
+  if ((b >= 0n)) {
+    return acr_chaos__satAddNonneg(a, b);
+  } else {
+    return al_wrap((a + b));
+  }
+}
+
 /** Start at a nonnegative virtual millisecond timestamp. */
 /** @param {bigint} start @returns {AcrChaos__SimClock} */
 function acr_chaos__simClockNew(start) {
@@ -299,10 +321,10 @@ function acr_chaos__simClockScheduleAt(clk, atMs, node, tag, payload) {
   );
 }
 
-/** Schedule relative to now; negative delays are immediate. */
+/** Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max. */
 /** @param {AcrChaos__SimClock} clk @param {bigint} delay @param {string} node @param {string} tag @param {string} payload @returns {AcrChaos__SimClock} */
 function acr_chaos__simClockSchedule(clk, delay, node, tag, payload) {
-  return acr_chaos__simClockScheduleAt(clk, (acr_chaos__simClockNow(clk) + ((delay < 0n) ? 0n : delay)), node, tag, payload);
+  return acr_chaos__simClockScheduleAt(clk, acr_chaos__satAddNonneg(acr_chaos__simClockNow(clk), ((delay < 0n) ? 0n : delay)), node, tag, payload);
 }
 
 /** Pop one timer and jump to its deadline; empty queues return nil without changing time. */
@@ -344,11 +366,11 @@ function acr_chaos__chaosClockCancel(clk, seq) {
   );
 }
 
-/** Advance monotonically without discarding overdue timers. */
+/** Advance monotonically without discarding overdue timers, saturating at i64 max. */
 /** @param {AcrChaos__SimClock} clk @param {bigint} delta @returns {AcrChaos__SimClock} */
 function acr_chaos__simClockAdvance(clk, delta) {
   return acr_chaos__makeSimclock(
-    (acr_chaos__simClockNow(clk) + ((delta < 0n) ? 0n : delta)),
+    acr_chaos__satAddNonneg(acr_chaos__simClockNow(clk), ((delta < 0n) ? 0n : delta)),
     acr_chaos__simclockNextSeq(clk),
     acr_chaos__simclockQueue(clk)
   );
@@ -567,10 +589,10 @@ function acr_chaos__simWorldSetSkew(w, node, skew) {
   ), sym("skew"), node, node, al_str(skew));
 }
 
-/** Local perceived time may be negative; only the global clock is monotonic. */
+/** Local perceived time may be negative; positive overflow saturates at i64 max. */
 /** @param {AcrChaos__SimWorld} w @param {string} node @returns {bigint} */
 function acr_chaos__simWorldNodeTime(w, node) {
-  return (acr_chaos__simWorldNow(w) + al_map_get_or(acr_chaos__simworldClockSkew(w), node, 0n));
+  return acr_chaos__satAddSigned(acr_chaos__simWorldNow(w), al_map_get_or(acr_chaos__simworldClockSkew(w), node, 0n));
 }
 
 /** Block a directed link, without blocking reverse traffic. */
@@ -710,16 +732,23 @@ function acr_chaos__setQueue(w, q, rng, seq) {
   );
 }
 
-/** Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans. */
+/**
+ * Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+ * clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
+ */
 // local
 /** @param {AcrChaos__ChaosRng} rng @param {AcrChaos__FaultConfig} cfg @returns {[bigint, AcrChaos__ChaosRng]} */
 function acr_chaos__sampleDelay(rng, cfg) {
-  const p = acr_chaos__chaosRngRange(rng, acr_chaos__faultconfigMinDelayMs(cfg), acr_chaos__faultconfigMaxDelayMs(cfg));
+  const lo = acr_chaos__faultconfigMinDelayMs(cfg);
+  const hi0 = acr_chaos__faultconfigMaxDelayMs(cfg);
+  const hi = ((al_wrap((hi0 - lo)) >= 1152921504606846975n) ? al_wrap((hi0 - 1n)) : hi0);
+  const p = acr_chaos__chaosRngRange(rng, lo, hi);
   const r = acr_chaos__chaosRngProb(tail(p), acr_chaos__faultconfigReorderPct(cfg));
   if (al_truthy(head(r))) {
-    const span = ((acr_chaos__faultconfigMaxDelayMs(cfg) - acr_chaos__faultconfigMinDelayMs(cfg)) + 1n);
-    const extra = acr_chaos__chaosRngRange(tail(r), span, (span * 4n));
-    return cons((head(p) + head(extra)), tail(extra));
+    const span = al_wrap((al_wrap((hi - lo)) + 1n));
+    const extraHi = ((span > 288230376151711743n) ? 1152921504606846975n : al_wrap((span * 4n)));
+    const extra = acr_chaos__chaosRngRange(tail(r), span, extraHi);
+    return cons(acr_chaos__satAddNonneg(head(p), head(extra)), tail(extra));
   } else {
     return cons(head(p), tail(r));
   }
@@ -730,7 +759,14 @@ function acr_chaos__sampleDelay(rng, cfg) {
 /** @param {AcrChaos__SimWorld} w @param {string} a @param {string} b @param {string} payload @param {bigint} delay @param {AcrChaos__ChaosRng} rng @returns {AcrChaos__SimWorld} */
 function acr_chaos__enqueueMsg(w, a, b, payload, delay, rng) {
   const seq = acr_chaos__simworldNextSeq(w);
-  return acr_chaos__setQueue(w, acr_chaos__eventInsert(acr_chaos__makeSimevent((acr_chaos__simWorldNow(w) + delay), seq, sym("msg"), a, b, payload), acr_chaos__simworldQueue(w), null), rng, (seq + 1n));
+  return acr_chaos__setQueue(w, acr_chaos__eventInsert(acr_chaos__makeSimevent(
+    acr_chaos__satAddNonneg(acr_chaos__simWorldNow(w), ((delay < 0n) ? 0n : delay)),
+    seq,
+    sym("msg"),
+    a,
+    b,
+    payload
+  ), acr_chaos__simworldQueue(w), null), rng, (seq + 1n));
 }
 
 /** Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws. */
@@ -767,7 +803,7 @@ function acr_chaos__simWorldScheduleTimer(w, delay, node, payload) {
   } else {
     const seq = acr_chaos__simworldNextSeq(w);
     return acr_chaos__setQueue(w, acr_chaos__eventInsert(acr_chaos__makeSimevent(
-      (acr_chaos__simWorldNow(w) + ((delay < 0n) ? 0n : delay)),
+      acr_chaos__satAddNonneg(acr_chaos__simWorldNow(w), ((delay < 0n) ? 0n : delay)),
       seq,
       sym("timer"),
       node,
@@ -862,8 +898,9 @@ function acr_chaos__seedsLoop(seed, n, steps, cfg, init, stepFn, inv) {
   } else {
     const p = init(seed, acr_chaos__simWorldNew(seed, cfg));
     const fail = acr_chaos__runSeed(seed, steps, head(p), tail(p), stepFn, inv);
+    const nextSeed = ((seed === 1152921504606846975n) ? -1152921504606846976n : al_wrap((seed + 1n)));
     if ((fail === null)) {
-      return acr_chaos__seedsLoop((seed + 1n), (n - 1n), steps, cfg, init, stepFn, inv);
+      return acr_chaos__seedsLoop(nextSeed, (n - 1n), steps, cfg, init, stepFn, inv);
     } else {
       return fail;
     }
@@ -923,7 +960,7 @@ function acr_chaos__faultQueue(q, op, out) {
     } else if ((al_truthy(hit) && al_eq(acr_chaos__faultopKind(op), sym("delay")))) {
       const d = acr_chaos__faultopParam(op);
       return acr_chaos__faultQueue(tail(q), op, acr_chaos__eventInsert(acr_chaos__makeSimevent(
-        (acr_chaos__simeventDeliverMs(ev) + ((d < 0n) ? 0n : d)),
+        acr_chaos__satAddNonneg(acr_chaos__simeventDeliverMs(ev), ((d < 0n) ? 0n : d)),
         acr_chaos__simeventSeq(ev),
         acr_chaos__simeventKind(ev),
         acr_chaos__simeventSrc(ev),
@@ -1311,6 +1348,8 @@ function acr_chaos__proxyLoop(rng, cfg, nodes, dead, parts, q, seq, stats) {
         const d = (acr_chaos__proxypendingDueMs(head(pending)) - now);
         if ((d <= 0n)) {
           return 1n;
+        } else if ((d > 5000n)) {
+          return 5000n;
         } else {
           return d;
         }
@@ -1423,7 +1462,13 @@ function acr_chaos__proxyLoop(rng, cfg, nodes, dead, parts, q, seq, stats) {
           if ((head(delay) <= 0n)) {
             return acr_chaos__proxyLoop(tail(delay), cfg, liveNodes, deadNodes, parts, pending, seq, acr_chaos__deliver(liveNodes, deadNodes, parts, st, a, b, payload));
           } else {
-            return acr_chaos__proxyLoop(tail(delay), cfg, liveNodes, deadNodes, parts, acr_chaos__pendingInsert(acr_chaos__makeProxypending((acr_chaos__wallMs() + head(delay)), seq, a, b, payload), pending, null), (seq + 1n), acr_chaos__makeChaosproxystats(
+            return acr_chaos__proxyLoop(tail(delay), cfg, liveNodes, deadNodes, parts, acr_chaos__pendingInsert(acr_chaos__makeProxypending(
+              acr_chaos__satAddNonneg(acr_chaos__wallMs(), head(delay)),
+              seq,
+              a,
+              b,
+              payload
+            ), pending, null), (seq + 1n), acr_chaos__makeChaosproxystats(
               acr_chaos__chaosproxystatsDelivered(st),
               acr_chaos__chaosproxystatsDropped(st),
               acr_chaos__chaosproxystatsPartitioned(st),
