@@ -5991,64 +5991,46 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         (t nil)))
     nil))
 
-;; Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-;; Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-(def xac-prune-maybe-contract-with ((f any) (tmap xac-StrIntMap)) -> bool
+;; Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+;; requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+;; type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+;; refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+(def xac-prune-maybe-contract-p ((f any)) -> bool
   (let ((after (cdr (cddr f)))
         (res-tp (xac-hdr-result-tparam-p (cadr f))))
     (or (xac-params-have-refinement-p (nth 2 f))
         (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after))
-             (xac-ret-has-refinement-p (cadr after) tmap res-tp))
+             (xac-ret-has-refinement-p (cadr after) (map) res-tp))
         (xac-split-contracts-has-any-p
           (xac-skip-cap-spec (if (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after)))
                                (cddr after)
                                after))
           nil))))
 
-;; Check whether a def may carry any contract using no extra user type map.
-(def xac-prune-maybe-contract-p ((f any)) -> bool
-  (xac-prune-maybe-contract-with f (map)))
-
-;; Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-(def xac-prune-candidate-with ((f any) (tmap xac-StrIntMap)) -> bool
-  (and (not (null (xac-prune-def-name f))) (not (xac-prune-maybe-contract-with f tmap))))
-
 ;; Is a module-body form a prunable candidate (a contract-free def)?
 (def xac-prune-candidate-p ((f any)) -> bool
-  (xac-prune-candidate-with f (map)))
-
-;; Build the initial type map for a module body by binding the module's own declared types unqualified.
-(def xac-prune-mod-tmap ((mname str) (base-tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> xac-StrIntMap
-  (let ((mt (get mtyps mname)))
-    (if (null mt)
-      base-tmap
-      (xac-bind-imported-tkeys (map-keys mt) mname nil t base-tmap))))
+  (and (not (null (xac-prune-def-name f))) (not (xac-prune-maybe-contract-p f))))
 
 ;; Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 ;; (module ...) forms; roots are every other form (module export lists excluded).
-(def xac-prune-split-loop ((forms (list any)) (cands (list any)) (roots (list any)) (base-tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (pair (list any) (list any))
+(def xac-prune-split-loop ((forms (list any)) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
   (if (null forms)
     (cons cands roots)
     (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)))
-        (let* ((mname (string-downcase (str (cadr f))))
-               (mod-t (xac-prune-mod-tmap mname base-tmap mtyps))
-               (sub (xac-prune-split-body (cddr f) cands roots mname mod-t mtyps)))
-          (xac-prune-split-loop (cdr forms) (car sub) (cdr sub) base-tmap mtyps))
-        (xac-prune-split-loop (cdr forms) cands (cons f roots) base-tmap mtyps)))))
+      (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+        (let ((sub (xac-prune-split-body (cddr f) cands roots)))
+          (xac-prune-split-loop (cdr forms) (car sub) (cdr sub)))
+        (xac-prune-split-loop (cdr forms) cands (cons f roots))))))
 
-;; Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-(def xac-prune-split-body ((body any) (cands (list any)) (roots (list any)) (mname str) (tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (pair (list any) (list any))
+;; Classify the forms of one module body for xac-prune-split-loop.
+(def xac-prune-split-body ((body any) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
   (cond
     ((not (pairp body)) (cons cands roots))
-    ((and (pairp (car body)) (eq (car (car body)) 'import))
-     (let ((nt (xac-apply-imp-types (car body) mname tmap (map) mtyps)))
-       (xac-prune-split-body (cdr body) cands (cons (car body) roots) mname nt mtyps)))
-    ((xac-prune-candidate-with (car body) tmap)
-     (xac-prune-split-body (cdr body) (cons (car body) cands) roots mname tmap mtyps))
+    ((xac-prune-candidate-p (car body))
+     (xac-prune-split-body (cdr body) (cons (car body) cands) roots))
     ((and (pairp (car body)) (eq (car (car body)) 'export))
-     (xac-prune-split-body (cdr body) cands roots mname tmap mtyps))
-    (t (xac-prune-split-body (cdr body) cands (cons (car body) roots) mname tmap mtyps))))
+     (xac-prune-split-body (cdr body) cands roots))
+    (t (xac-prune-split-body (cdr body) cands (cons (car body) roots)))))
 
 ;; One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
 ;; name is referenced. Returns (changed kept-ids names).
@@ -6084,33 +6066,26 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (t (xac-prune-export-syms (cdr xs) dropped (cons (car xs) acc)))))
 
 ;; Rewrite one module body, dropping pruned candidate defs and their export entries.
-(def xac-prune-body ((body any) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any)) (mname str) (tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (list any)
+(def xac-prune-body ((body any) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
   (cond
     ((not (pairp body)) (reverse acc))
-    ((and (pairp (car body)) (eq (car (car body)) 'import))
-     (let ((nt (xac-apply-imp-types (car body) mname tmap (map) mtyps)))
-       (xac-prune-body (cdr body) kept dropped (cons (car body) acc) mname nt mtyps)))
-    ((and (xac-prune-candidate-with (car body) tmap) (not (has kept (xac-prune-def-name (car body)))))
-     (xac-prune-body (cdr body) kept dropped acc mname tmap mtyps))
+    ((and (xac-prune-candidate-p (car body)) (not (has kept (xac-prune-def-name (car body)))))
+     (xac-prune-body (cdr body) kept dropped acc))
     ((and (pairp (car body)) (eq (car (car body)) 'export))
      (xac-prune-body (cdr body) kept dropped
-       (cons (cons 'export (xac-prune-export-syms (cdr (car body)) dropped nil)) acc)
-       mname tmap mtyps))
-    (t (xac-prune-body (cdr body) kept dropped (cons (car body) acc) mname tmap mtyps))))
+       (cons (cons 'export (xac-prune-export-syms (cdr (car body)) dropped nil)) acc)))
+    (t (xac-prune-body (cdr body) kept dropped (cons (car body) acc)))))
 
 ;; Rewrite top-level forms with every module body pruned.
-(def xac-prune-forms-loop ((forms (list any)) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any)) (base-tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (list any)
+(def xac-prune-forms-loop ((forms (list any)) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (xac-prune-forms-loop (cdr forms) kept dropped
-        (cons (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)))
-                (let* ((mname (string-downcase (str (cadr f))))
-                       (mod-t (xac-prune-mod-tmap mname base-tmap mtyps)))
-                  (cons 'module (cons (cadr f) (xac-prune-body (cddr f) kept dropped nil mname mod-t mtyps))))
+        (cons (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+                (cons 'module (cons (cadr f) (xac-prune-body (cddr f) kept dropped nil)))
                 f)
-              acc)
-        base-tmap mtyps))))
+              acc)))))
 
 ;; Names of pruned (unreachable) candidates that no kept candidate shares a base name with.
 (def xac-prune-dropped ((names (list str)) (kept xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
@@ -6121,17 +6096,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 
 ;; Prune a parsed program: returns (cons pruned-forms dropped-count).
 (def xac-prune-verify-forms ((forms (list any))) -> (pair (list any) i64)
-  (let* ((st (xac-collect-mod-tdecls-state forms nil (map) (map)))
-         (base-t (car st))
-         (mtyps (cdr st))
-         (sp (xac-prune-split-loop forms nil nil base-t mtyps))
+  (let* ((sp (xac-prune-split-loop forms nil nil))
          (cands (car sp))
          (names0 (xac-prune-scan-syms (cdr sp) (map)))
          (kept (xac-prune-fix cands (map) names0))
          (dropped (xac-prune-dropped (map-keys (xac-prune-cand-names cands (map))) kept (map))))
     (if (null (map-keys dropped))
       (cons forms 0)
-      (cons (xac-prune-forms-loop forms kept dropped nil base-t mtyps) (len (map-keys dropped))))))
+      (cons (xac-prune-forms-loop forms kept dropped nil) (len (map-keys dropped))))))
 
 ;; Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
 ;; failing closed unless the pruned program round-trips through the reader.
