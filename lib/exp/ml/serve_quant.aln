@@ -10,7 +10,6 @@
 (module exp.ml.serve_quant
   (import exp.str :as strx)
   (import exp.sh :as sh)
-  (import exp.ml.bin_codec :as bc)
   (import exp.ml.tensor :as ten)
   (import exp.ml.recsys :as rec)
   (import exp.ml.recsys_serve :as rs)
@@ -97,31 +96,6 @@
   (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
 
-  ;; Packs an f32-vec into little-endian IEEE-754 f32 bytes.
-  (def- pack-f32-vec-bytes-loop ((fv f32-vec) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (pack-f32-vec-bytes-loop fv (fx+ i 1) n
-                               (cons (bytes-u32 (bc/f32-rounded-to-bits (f32-vec-ref fv i))) acc))))
-
-  ;; Packs a list of f64 values into little-endian f32 bytes.
-  (def- pack-f64-list-bytes-loop ((xs (list f64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-f64-list-bytes-loop (cdr xs) (cons (bytes-u32 (bc/f32-rounded-to-bits (car xs))) acc))))
-
-  ;; Packs a list of i64 values into little-endian 64-bit bytes.
-  (def- pack-i64-list-bytes-loop ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-i64-list-bytes-loop (cdr xs) (cons (bytes-u64 (car xs)) acc))))
-
-  ;; Unpacks the first i+1 little-endian f32 values of raw into a list of f64.
-  (def- unpack-f32-prefix-loop ((raw str) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (unpack-f32-prefix-loop raw (fx- i 1) (cons (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4))) acc))))
-
   ;; Computes the product of a shape list.
   (def- shape-numel ((sh (list i64)) (acc i64)) -> i64
     (if (null sh) acc (shape-numel (cdr sh) (* acc (car sh)))))
@@ -205,16 +179,16 @@
 
   ;; Uploads a list of i64 values.
   (def- (lupload-i64 !e) ((link (RtLink !e)) (xs (list i64))) -> (pair sym any) !e
-    (funcall (rtlink-upload link) "i64" (len xs) (pack-i64-list-bytes-loop xs nil)))
+    (funcall (rtlink-upload link) "i64" (len xs) (rs/pack-i64-list-bytes xs)))
 
   ;; Uploads an f32-vec.
   (def- (lupload-f32v !e) ((link (RtLink !e)) (fv f32-vec)) -> (pair sym any) !e
     (let ((n (f32-vec-len fv)))
-      (funcall (rtlink-upload link) "f32" n (pack-f32-vec-bytes-loop fv 0 n nil))))
+      (funcall (rtlink-upload link) "f32" n (rs/pack-f32-vec-bytes fv))))
 
   ;; Uploads a list of f64 values as f32.
   (def- (lupload-f64l !e) ((link (RtLink !e)) (xs (list f64))) -> (pair sym any) !e
-    (funcall (rtlink-upload link) "f32" (len xs) (pack-f64-list-bytes-loop xs nil)))
+    (funcall (rtlink-upload link) "f32" (len xs) (rs/pack-f64-list-f32-bytes xs)))
 
   ;; Queries daemon INFO active_bytes (-1 when the daemon does not report it); transport errors propagate.
   (def (link-info-active-bytes! !e) ((link (RtLink !e))) -> (pair sym any) !e
@@ -652,7 +626,7 @@
             ((eq (car rd) 'err) rd)
             ((fx< (len (cdr rd)) (fx* n-out 4))
              (cons 'err "rts-link: output buffer shorter than batch size"))
-            (t (cons 'ok (unpack-f32-prefix-loop (cdr rd) (fx- n-out 1) nil))))))))
+            (t (cons 'ok (rs/unpack-f32-prefix (cdr rd) n-out))))))))
 
   ;; Runs a compiled plan with a first-use rollback, returning (ok . (flat . mdl')).
   (def- (exec-plan! !e) ((link (RtLink !e)) (mdl ServeModel) (b-bkt i64) (l-bkt i64)
@@ -748,25 +722,30 @@
                     (cons 'ok (cons (cdr rx) mdl2)))))))))))
 
   ;; Executes a fused-engine batch (DLRM fused/bf16/int8/int4, MMoE, DCNv2) through one bucketed PLAN_RUN.
-  (def- (eval-fused-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (batch rs/CoalescedBatch) (max-batch i64))
+  ;; The requests are packed straight into the dense / TBE index / TBE offset upload bytes (no CsrBag tensors,
+  ;; id lists or per-element byte chunks); returns (ok . (flat . mdl')) or (err . msg).
+  (def- (eval-fused-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (reqs (list any)) (max-batch i64))
     -> (pair sym any) !e
     (let* ((schema (servemodel-schema mdl))
            (nd (rs/serveschema-num-dense schema))
-           (b (rs/coalescedbatch-batch-size batch))
-           (bucket (rs/bucket-batch-size b max-batch))
-           (dense (rs/pad-dense-f32 (rs/coalescedbatch-dense-f32 batch) b bucket nd))
-           (csr (rs/coalesce-batch-to-tbe-csr batch b bucket))
-           (rd (lupload-f32v link dense)))
+           (pk (rs/pack-tbe-request-batch reqs nd (len (rs/serveschema-table-names schema)) max-batch))
+           (b (rs/tbepackedbatch-batch-size pk))
+           (bucket (rs/tbepackedbatch-bucket pk))
+           (rd (lupload link "f32" (fx* bucket nd) (rs/tbepackedbatch-dense-bytes pk))))
       (if (eq (car rd) 'err)
         rd
-        (let ((ri (upload-ints-loop! link (list (car csr) (cdr csr)) (list (cdr rd)))))
+        (let ((ri (lupload link "i64" (rs/tbepackedbatch-idx-count pk) (rs/tbepackedbatch-idx-bytes pk))))
           (if (eq (car ri) 'err)
-            ri
-            (let* ((nt (rs/serveschema-num-tasks schema))
-                   (rx (exec-plan! link mdl bucket 0 (cdr ri) (fx* bucket nt))))
-              (if (eq (car rx) 'err)
-                rx
-                (cons 'ok (cons (take-f64 (car (cdr rx)) (fx* b nt) nil) (cdr (cdr rx)))))))))))
+            (progn (lfree link (cdr rd)) ri)
+            (let ((ro (lupload link "i64" (rs/tbepackedbatch-off-count pk) (rs/tbepackedbatch-off-bytes pk))))
+              (if (eq (car ro) 'err)
+                (progn (lfree link (cdr rd)) (lfree link (cdr ri)) ro)
+                (let* ((nt (rs/serveschema-num-tasks schema))
+                       (rx (exec-plan! link mdl bucket 0 (list (cdr rd) (cdr ri) (cdr ro)) (fx* bucket nt))))
+                  (if (eq (car rx) 'err)
+                    rx
+                    (cons 'ok (list (take-f64 (car (cdr rx)) (fx* b nt) nil) (cdr (cdr rx))
+                                    (rs/tbepackedbatch-split-lengths pk) b)))))))))))
 
   ;; Takes the first n values.
   (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
@@ -801,21 +780,39 @@
   (def- rev-prepend-items ((xs (list rs/PredictItem)) (acc (list rs/PredictItem))) -> (list rs/PredictItem)
     (if (null xs) acc (rev-prepend-items (cdr xs) (cons (car xs) acc))))
 
-  ;; Evaluates a micro-batch of validated requests on a model. Returns
-  ;; (ok . (list flat-outputs mdl' split-lengths batch-size)) with num-tasks outputs per item, or (err . msg).
-  (def (eval-batch-with! !e) ((link (RtLink !e)) (mdl ServeModel) (reqs (list rs/PredictRequest))
+  ;; Decodes validated binary bodies (passed through by the server) into PredictRequests for the engines that
+  ;; consume parsed items (legacy per-table bags, HSTU); returns (ok . reqs) or (err . msg).
+  (def- decode-wire-reqs ((reqs (list any)) (schema rs/ServeSchema) (acc (list rs/PredictRequest))) -> (pair sym any)
+    (cond
+      ((null reqs) (cons 'ok (reverse acc)))
+      ((stringp (car reqs))
+       (let ((r (rs/decode-predict-binary (car reqs) (rs/serveschema-num-dense schema)
+                                          (len (rs/serveschema-table-names schema)) 1073741824
+                                          (rs/serveschema-table-sizes schema))))
+         (if (eq (car r) 'err) r (decode-wire-reqs (cdr reqs) schema (cons (cdr r) acc)))))
+      (t (decode-wire-reqs (cdr reqs) schema (cons (car reqs) acc)))))
+
+  ;; Evaluates a micro-batch of validated requests on a model. Each request is a PredictRequest or an
+  ;; application/x-alien-recsys body already accepted by rs/scan-predict-binary (fused engines pack it
+  ;; zero-copy; legacy and HSTU decode it). Returns (ok . (list flat-outputs mdl' split-lengths batch-size))
+  ;; with num-tasks outputs per item, or (err . msg).
+  (def (eval-batch-with! !e) ((link (RtLink !e)) (mdl ServeModel) (reqs (list any))
                               (max-batch i64)) -> (pair sym any) !e
     (let ((schema (servemodel-schema mdl)))
-      (if (eq (servemodel-model-type mdl) 'hstu)
-        (let* ((ci (collect-items reqs nil nil))
-               (r (eval-hstu-batch! link mdl (car ci) max-batch)))
-          (if (eq (car r) 'err) r (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (cdr ci) (len (car ci))))))
-        (let* ((batch (rs/coalesce-predict-requests reqs (rs/serveschema-num-dense schema)
-                                                   (len (rs/serveschema-table-names schema))))
-               (r (if (eq (servemodel-engine mdl) 'legacy)
-                    (eval-legacy-batch! link mdl batch max-batch)
-                    (eval-fused-batch! link mdl batch max-batch))))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (rs/coalescedbatch-split-lengths batch)
-                            (rs/coalescedbatch-batch-size batch)))))))))
+      (if (and (not (eq (servemodel-model-type mdl) 'hstu)) (not (eq (servemodel-engine mdl) 'legacy)))
+        (eval-fused-batch! link mdl reqs max-batch)
+        (let ((rd (decode-wire-reqs reqs schema nil)))
+          (cond
+            ((eq (car rd) 'err) rd)
+            ((eq (servemodel-model-type mdl) 'hstu)
+             (let* ((ci (collect-items (cdr rd) nil nil))
+                    (r (eval-hstu-batch! link mdl (car ci) max-batch)))
+               (if (eq (car r) 'err) r (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (cdr ci) (len (car ci)))))))
+            (t
+             (let* ((batch (rs/coalesce-predict-requests (cdr rd) (rs/serveschema-num-dense schema)
+                                                        (len (rs/serveschema-table-names schema))))
+                    (r (eval-legacy-batch! link mdl batch max-batch)))
+               (if (eq (car r) 'err)
+                 r
+                 (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (rs/coalescedbatch-split-lengths batch)
+                                 (rs/coalescedbatch-batch-size batch))))))))))))

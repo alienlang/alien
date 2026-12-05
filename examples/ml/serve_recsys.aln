@@ -631,20 +631,29 @@
       (send relay (list 'worker-reply (httpreply-worker target) (httpreply-batch target)
                         (httpreply-receiver target) (httpreply-nonce target) answer)))))
 
-;; Queued prediction request (validated) with its absolute per-request deadline.
+;; Queued prediction request (validated) with its absolute per-request deadline. A binary body accepted by
+;; rs/scan-predict-binary-schema is kept verbatim in wire (req is then an empty placeholder) and passed through
+;; to the worker undecoded; JSON, recommend and HSTU requests carry the parsed req and an empty wire.
 (struct QueuedReq
   (reply HttpReply)
   (req rs/PredictRequest)
   (is-bin bool)
   (enqueue-ns i64)
   (wire-bytes i64)
-  (deadline-ns i64))
+  (deadline-ns i64)
+  (wire str)
+  (n-items i64))
 
-;; Extracts PredictRequest objects from a FIFO-ordered list of QueuedReq entries.
-(def- queued-to-reqs ((qs (list QueuedReq)) (acc (list rs/PredictRequest))) -> (list rs/PredictRequest)
+;; Returns the executor input of a queued request: its validated binary body when passed through, else its
+;; parsed PredictRequest.
+(def- queuedreq-src ((q QueuedReq)) -> any
+  (if (fx> (len (queuedreq-wire q)) 0) (queuedreq-wire q) (queuedreq-req q)))
+
+;; Extracts the executor inputs (binary bodies or PredictRequests) of a FIFO-ordered list of QueuedReq entries.
+(def- queued-to-reqs ((qs (list QueuedReq)) (acc (list any))) -> (list any)
   (if (null qs)
     (reverse acc)
-    (queued-to-reqs (cdr qs) (cons (queuedreq-req (car qs)) acc))))
+    (queued-to-reqs (cdr qs) (cons (queuedreq-src (car qs)) acc))))
 
 ;; Computes remaining milliseconds until deadline-ns (ceiling to >= 1ms when positive, 0 when expired).
 (def- remaining-ms ((deadline-ns i64)) -> i64 !io
@@ -780,7 +789,7 @@
   (if (null qs)
     (cons 'ok (list mdl n-ok n-items (reverse lats)))
     (let* ((q (car qs))
-           (r (sq/eval-batch-with! (sess-link sess) mdl (list (queuedreq-req q)) max-batch)))
+           (r (sq/eval-batch-with! (sess-link sess) mdl (list (queuedreq-src q)) max-batch)))
       (if (eq (car r) 'ok)
         (let* ((flat (nth 0 (cdr r)))
                (mdl2 (nth 1 (cdr r)))
@@ -1300,19 +1309,27 @@
 (def- pending-wire-bytes ((qs (list QueuedReq)) (n i64)) -> i64
   (if (null qs) n (pending-wire-bytes (cdr qs) (fx+ n (queuedreq-wire-bytes (car qs))))))
 
-;; Parses and admits one prediction request (JSON or binary) against the active model configuration.
+;; Empty placeholder request carried by passed-through binary QueuedReqs.
+(def- wire-placeholder-req () -> rs/PredictRequest
+  (rs/make-predictrequest nil ""))
+
+;; Validates and admits one prediction request against the active model configuration. Non-HSTU binary bodies
+;; are only scanned (same checks and 400 messages as a full decode, zero allocation) and passed through.
 (def- admit-predict-req! ((st CoordState) (reply HttpReply) (body str) (is-bin bool)
                          (enq-ns i64) (dl-ns i64)) -> CoordState (!io !actors !try)
   (let* ((schema (coordstate-active-schema st))
          (mb (coordstate-max-batch st))
-         (rp (if is-bin
-               (rs/decode-predict-binary-schema body schema mb)
-               (rs/parse-predict-request-schema body schema mb))))
-    (admit-parsed-req! st reply rp (len body) is-bin enq-ns dl-ns)))
+         (pass (and is-bin (not (eq (rs/serveschema-model-type schema) 'hstu))))
+         (rp (cond
+               (pass (rs/scan-predict-binary-schema body schema mb))
+               (is-bin (rs/decode-predict-binary-schema body schema mb))
+               (t (rs/parse-predict-request-schema body schema mb)))))
+    (admit-parsed-req! st reply rp (len body) is-bin enq-ns dl-ns (if pass body ""))))
 
-;; Admits an already parsed (ok . PredictRequest) / (err . msg) into the open micro-batch window.
+;; Admits a validated request into the open micro-batch window: rp is (ok . PredictRequest), or (ok . item-count)
+;; when raw holds the passed-through binary body, or (err . msg) which is answered 400.
 (def- admit-parsed-req! ((st CoordState) (reply HttpReply) (rp (pair sym any)) (wire i64) (is-bin bool)
-                         (enq-ns i64) (dl-ns i64)) -> CoordState (!io !actors !try)
+                         (enq-ns i64) (dl-ns i64) (raw str)) -> CoordState (!io !actors !try)
   (let ((mb (coordstate-max-batch st)))
     (if (eq (car rp) 'err)
       (progn
@@ -1321,9 +1338,10 @@
                              (coordstate-pending st) (coordstate-pending-reqs st)
                              (coordstate-pending-items st) (coordstate-deadline-ns st)
                              (coordstate-ready-q st) (coordstate-ready-reqs st)))
-      (let* ((req (cdr rp))
-             (n-items (len (rs/predictrequest-items req)))
-             (qitem (make-queuedreq reply req is-bin enq-ns wire dl-ns))
+      (let* ((raw-p (fx> (len raw) 0))
+             (req (if raw-p (wire-placeholder-req) (cdr rp)))
+             (n-items (if raw-p (cdr rp) (len (rs/predictrequest-items req))))
+             (qitem (make-queuedreq reply req is-bin enq-ns wire dl-ns raw n-items))
              (pi (coordstate-pending-items st))
              (pr (coordstate-pending-reqs st))
              (mw (coordstate-max-wait-ms st)))
@@ -1482,7 +1500,7 @@
         (progn
           (send-http-reply! (queuedreq-reply q) (list 'timeout "prediction timed out"))
           (prune-queued-loop (cdr xs) now acc items (fx+ n-exp 1)))
-        (prune-queued-loop (cdr xs) now (cons q acc) (fx+ items (len (rs/predictrequest-items (queuedreq-req q))))
+        (prune-queued-loop (cdr xs) now (cons q acc) (fx+ items (queuedreq-n-items q))
                            n-exp)))))
 
 ;; Prunes expired requests from every ready batch, dropping batches that become empty.
@@ -1507,9 +1525,35 @@
           (prune-raw-loop (cdr xs) now acc (fx+ n-exp 1)))
         (prune-raw-loop (cdr xs) now (cons r acc) n-exp)))))
 
+;; True iff a queued request of xs has reached its deadline at now (allocation-free pre-check).
+(def- any-queued-expired-p ((xs (list QueuedReq)) (now i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((>= now (queuedreq-deadline-ns (car xs))) t)
+    (t (any-queued-expired-p (cdr xs) now))))
+
+;; True iff a request of any ready batch has reached its deadline at now.
+(def- any-ready-expired-p ((xs (list ReadyBatch)) (now i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((any-queued-expired-p (readybatch-qs (car xs)) now) t)
+    (t (any-ready-expired-p (cdr xs) now))))
+
+;; True iff a held raw request has reached its deadline at now.
+(def- any-raw-expired-p ((xs (list RawPendingReq)) (now i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((>= now (rawpendingreq-deadline-ns (car xs))) t)
+    (t (any-raw-expired-p (cdr xs) now))))
+
 ;; Prunes all expired pending, ready and held requests (#230: a fresh request is never stuck behind dead ones).
+;; The allocation-free scan keeps the per-message cost O(queue) reads when nothing has expired.
 (def- prune-expired! ((st CoordState)) -> CoordState (!io !actors)
-  (if (fx= 0 (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
+  (if (or (fx= 0 (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
+          (let ((now0 (sys-time-ns)))
+            (not (or (any-queued-expired-p (coordstate-pending st) now0)
+                     (any-ready-expired-p (coordstate-ready-q st) now0)
+                     (any-raw-expired-p (coordstate-held-raw st) now0)))))
     st
     (let* ((now (sys-time-ns))
            (pp (prune-queued-loop (reverse (coordstate-pending st)) now nil 0 0))
@@ -1525,16 +1569,33 @@
                                (if (null kept-p) 0 (coordstate-deadline-ns st1))
                                (nth 0 pr) (nth 1 pr)))))))
 
+;; Re-validates one queued request against a target schema, returning (ok . QueuedReq') or (err . msg). A
+;; passed-through binary body is decoded under its own (previously validated) header and checked with the same
+;; validate-predict-request-for-schema rules and messages as a parsed request; it stays passed through unless
+;; the target is HSTU, which needs the parsed items.
+(def- revalidate-queued-req ((q QueuedReq) (schema rs/ServeSchema) (mb i64)) -> (pair sym any)
+  (let* ((raw (queuedreq-wire q))
+         (raw-p (fx> (len raw) 0))
+         (dr (if raw-p
+               (rs/decode-predict-binary raw (bytes-u32-at raw 12) (bytes-u32-at raw 16) 1073741824 nil)
+               (cons 'ok (queuedreq-req q))))
+         (rv (if (eq (car dr) 'ok) (rs/validate-predict-request-for-schema (cdr dr) schema mb) dr)))
+    (cond
+      ((eq (car rv) 'err) rv)
+      ((not raw-p) (cons 'ok q))
+      ((eq (rs/serveschema-model-type schema) 'hstu)
+       (cons 'ok (queuedreq-with-wire (queuedreq-with-req q (cdr dr)) "")))
+      (t (cons 'ok q)))))
+
 ;; Re-validates queued requests against a target schema, answering each mismatch 400.
 (def- revalidate-queued-loop ((xs (list QueuedReq)) (schema rs/ServeSchema) (mb i64) (acc (list QueuedReq))
                               (items i64) (n-bad i64)) -> (list any) (!io !actors)
   (if (null xs)
     (list (reverse acc) items n-bad)
     (let* ((q (car xs))
-           (rv (rs/validate-predict-request-for-schema (queuedreq-req q) schema mb)))
+           (rv (revalidate-queued-req q schema mb)))
       (if (eq (car rv) 'ok)
-        (revalidate-queued-loop (cdr xs) schema mb (cons q acc)
-                                (fx+ items (len (rs/predictrequest-items (queuedreq-req q)))) n-bad)
+        (revalidate-queued-loop (cdr xs) schema mb (cons (cdr rv) acc) (fx+ items (queuedreq-n-items (cdr rv))) n-bad)
         (progn
           (send-http-reply! (queuedreq-reply q)
                             (list 'bad-request (cat "model config changed during reload: " (str (cdr rv)))))
@@ -1778,7 +1839,7 @@
     (let ((q (car xs)))
       (if (http-reply-equal-p (queuedreq-reply q) target)
         (filter-queued-request (cdr xs) target acc items)
-        (filter-queued-request (cdr xs) target (cons q acc) (fx+ items (len (rs/predictrequest-items (queuedreq-req q)))))))))
+        (filter-queued-request (cdr xs) target (cons q acc) (fx+ items (queuedreq-n-items q)))))))
 
 ;; Retains FIFO ready batches while dropping a cancelled request (and any newly empty batch).
 (def- filter-ready-loop ((xs (list ReadyBatch)) (target HttpReply) (acc (list ReadyBatch)) (n i64))
@@ -1994,7 +2055,7 @@
                    (admit-parsed-req! st0 reply
                                       (rs/validate-predict-request-for-schema (nth 2 msg) (coordstate-active-schema st0)
                                                                               (coordstate-max-batch st0))
-                                      4096 nil (nth 4 msg) dl-ns)))
+                                      4096 nil (nth 4 msg) dl-ns "")))
                 ((or (not (null tx)) (not (null (coordstate-reload-queue st0))))
                  (let ((raw (make-rawpendingreq reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))
                    (coordstate-with-held-reqs (coordstate-with-held-raw st0 (cons raw (coordstate-held-raw st0)))
