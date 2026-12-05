@@ -104,7 +104,7 @@
     "    (send parent (fx+ msg 1))))\n"
     "(def xa-cli-main () (!io !actors !net !fs-ro)\n"
     "  (let* ((me (self))\n"
-    "         (p (spawn p2b-acr-worker me))\n"
+    "         (p (spawn p2b-acr-worker (list me)))\n"
     "         (srv (unix-listen \"/tmp/p2b_acr_test.sock\"))\n"
     "         (_s (send p 41))\n"
     "         (r (recv))\n"
