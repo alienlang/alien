@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in f: return expected (pair sym any), got (pair sym (or fn i64))

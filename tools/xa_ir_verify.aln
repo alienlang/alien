@@ -5304,9 +5304,11 @@
     (xav-vk-fx-mask-loop (if (fx= (fxand mask (xav-bit r)) 0) vk (xav-vk-set vk r 1)) mask (fx+ r 1))))
 
 ;; Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-;; frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+;; frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
+;; pointers (`aux >> 32`, field 8) of state `st`.
 (def xav-fx-vk-mask ((mask i64) (st list)) -> i64
-  (xav-fx-vk-mask-loop (fxand mask (fxand (fxxor 12336 65535) (fxxor (fxand (nth 3 st) 65535) 65535))) (nth 10 st) 0))
+  (let ((deny (fxor 12336 (fxor (fxand (nth 3 st) 65535) (fxand (fxshr (nth 8 st) 32) 65535)))))
+    (xav-fx-vk-mask-loop (fxand mask (fxxor deny 65535)) (nth 10 st) 0)))
 
 ;; Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
 (def xav-fx-vk-mask-loop ((mask i64) (fpm xai-fp-map) (r i64)) -> i64
@@ -7150,6 +7152,20 @@
       (list 0 "xfn_aneg148")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 7) (list 4 0 7) (list 28 7 7) (list 5 "ne" 9) (list 148 1 0 7 0 0) (list 3 5 -24 1) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 159. PRE-1 (rev-2 R56): R2-03 keeps untagged heap-object pointers (aux >> 32) raw across `test r, 7`
+    ;; so an untagged pointer cannot be stored in a GC root slot and dereferenced stale after a safepoint
+    (xav-amir-neg "air-mir-neg-fx-guard-untag-ptr" "xfn_aneg149" 2 t
+      (list 0 "xfn_aneg149")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 5 -24) (list 14 1 0 -1) (list 13 1 7) (list 5 "ne" 9) (list 3 5 -24 1) (list 9 "rt_b_cons")
+      (list 2 1 5 -24) (list 2 2 1 8) (list 3 5 -24 2) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 157. ... nor laundered through imul after `test r, 7` into a tagged GC root (aux.fx stays clear)
+    (xav-amir-neg "air-mir-neg-fx-guard-untag-imul-launder" "xfn_aneg150" 2 t
+      (list 0 "xfn_aneg150")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 2 0 5 -24) (list 14 1 0 -1) (list 13 1 7) (list 5 "ne" 9) (list 4 11 1) (list 37 1 11) (list 3 5 -24 1) (list 9 "rt_b_cons")
       (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
@@ -7394,7 +7410,9 @@
     (cons "air-mir-neg-zero-guard-rbp-copy" "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fixconst-guard-nontag0" "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fixconst-guard-polarity" "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-zero-guard-copy-clobbered" "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot")))
+    (cons "air-mir-neg-zero-guard-copy-clobbered" "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-untag-ptr" "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-untag-imul-launder" "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -7435,6 +7453,11 @@
 (def xav-air-funcall-mv-path () -> str
   "tests/regress/sol1_r5_funcall_mv.aln")
 
+;; Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
+;; results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
+(def xav-air-mulfx-path () -> str
+  "tests/regress/sol4_r28_mul_const_trusted_ok.aln")
+
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
   (list
@@ -7447,7 +7470,7 @@
 ;; Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 (def xav-st-crash-res (kind (msg str))
   (cond
-    ((or (eq kind 'neg-air) (eq kind 'gcd))
+    ((or (eq kind 'neg-air) (eq kind 'gcd) (eq kind 'sh))
      (vec nil 0 0 nil msg))
     ((eq kind 'enc)
      (vec nil msg nil))
@@ -7465,8 +7488,8 @@
         ((or ok2 (not (equal err2 "empty xa-air-mir-dump (no AIR or MIR input)"))) "empty AIR/MIR dump was not rejected")
         (t nil)))))
 
-;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-;; the positive MIR fixtures and module-shape checks) using shared runtime tables.
+;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
+;; injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -7488,6 +7511,10 @@
       ((eq kind 'gcd)
        (let ((cases (xav-gcd-unit-cases)))
          (bind (ok ncnt logs err) (xav-run-gcd-units-rt-loop cases comp 0 verbose nil)
+           (vec ok ncnt (xav-list-len cases) logs err))))
+      ((eq kind 'sh)
+       (let ((cases (xav-sh-unit-cases)))
+         (bind (ok ncnt logs err) (xav-run-sh-units-rt-loop cases comp rt-tbls 0 verbose nil)
            (vec ok ncnt (xav-list-len cases) logs err))))
       ((eq kind 'enc)
        (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
@@ -7676,17 +7703,21 @@
           (xav-collect-air-o2-loop (cdr targets) rmap
             (fx+ tot-af (at r 2)) (fx+ tot-mf (at r 3)) (fx+ tot-mi (at r 4)) verbose))))))
 
-;; Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
-;; AIR part HEAD, the gcd unit count and the encoder part REST.
-(def xav-st-gcd-summary (rg (head str) (rest str)) !io
+;; Final self-test summary: fail when the xa-gcd-run unit job `rg` or the stub-hoist pass unit job `rs` failed
+;; (printing their logs), else join the AIR part HEAD, both unit counts and the encoder part REST.
+(def xav-st-gcd-summary (rg rs (head str) (rest str)) !io
   (cond
     ((null rg) (values nil "xa-gcd-run unit checks: missing worker result"))
+    ((null rs) (values nil "stub-hoist unit checks: missing worker result"))
     (t
      (progn
        (if (pairp (at rg 3)) (xav-print-lines (at rg 3)) nil)
-       (if (null (at rg 0))
-         (values nil (str (at rg 4)))
-         (values t (cat head " gcd_units=" (str (at rg 1)) "/" (str (at rg 2)) " " rest)))))))
+       (if (pairp (at rs 3)) (xav-print-lines (at rs 3)) nil)
+       (cond
+         ((null (at rg 0)) (values nil (str (at rg 4))))
+         ((null (at rs 0)) (values nil (str (at rs 4))))
+         (t (values t (cat head " gcd_units=" (str (at rg 1)) "/" (str (at rg 2))
+                           " sh_units=" (str (at rs 1)) "/" (str (at rs 2)) " " rest))))))))
 
 ;; Collect one positive AIR regression source's (`tag`: reg_n22, reg_r3) AIR/M4b/AIR-O2 results from `rmap` and add
 ;; them to the running totals.
@@ -7737,7 +7768,7 @@
            (fx+ mi (fx+ (at r1 4) (at r2 4)))
            nil))))))
 
-;; Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+;; Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
 (def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
   (bind (ok1 af1 mf1 mi1 err1) (xav-collect-air-reg rmap "reg_n22" af mf mi verbose)
     (if (null ok1)
@@ -7745,7 +7776,10 @@
       (bind (ok2 af2 mf2 mi2 err2) (xav-collect-air-reg rmap "reg_r3" af1 mf1 mi1 verbose)
         (if (null ok2)
           (values nil af2 mf2 mi2 err2)
-          (xav-collect-air-reg-tailfall rmap af2 mf2 mi2 verbose))))))
+          (bind (ok3 af3 mf3 mi3 err3) (xav-collect-air-reg rmap "reg_mulfx" af2 mf2 mi2 verbose)
+            (if (null ok3)
+              (values nil af3 mf3 mi3 err3)
+              (xav-collect-air-reg-tailfall rmap af3 mf3 mi3 verbose))))))))
 
 ;; Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 ;; --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -7803,8 +7837,108 @@
           (t (xav-run-gcd-units-rt-loop (cdr cases) comp (fx+ cnt 1) verbose
                (if verbose (cons (cat "  [OK] " name " -> " (xav-trim out)) logs-rev) logs-rev))))))))
 
-;; Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
-;; fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+;; Counted two-slot frame prologue shared by the stub-hoist pass units: `push-i 2` and two nil-initialized GC slots.
+(def xav-sh-pro2 () -> list
+  '((0 "xfn_p") (18 5) (1 5 4) (20 2) (20 7) (20 7) (12 4 16)))
+
+;; Stub-hoist pass units `(name gc-count mir hoisted-p)` over verifier-clean functions. The six fixnum-guard hazards
+;; (a GC-root or raw-area store above `test r, 7`, an `or`/`and`/reload guard split, a copy across an implied
+;; `test f, f` guard) must stay unrewritten, and two `sete`-function copies whose implied proof an in-block write
+;; kills (a `cmov` of the flag, a reload of the copied register) must still hoist.
+(def xav-sh-unit-cases () -> list
+  (list
+    (list "sh-fx-groot" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 0 7) (4 11 3) (37 0 11) (13 0 7) (5 "e" ".Ls") (142 5 -24 7) (9 "rt_b_cons") (7 ".Lt")
+          (0 ".Ls") (3 5 -24 0) (7 ".Lt") (0 ".Lt") (9 "rt_b_cons") (1 4 5) (19 5) (21)))
+      nil)
+    (list "sh-fx-or" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 6 7) (4 11 3) (37 6 11) (1 0 7) (25 0 6) (13 0 7) (5 "e" ".Ls") (4 8 7) (9 "rt_b_cons")
+          (7 ".Lend") (0 ".Ls") (4 8 16) (7 ".Lt") (0 ".Lt") (3 5 -24 6) (9 "rt_b_cons") (0 ".Lend") (1 4 5) (19 5)
+          (21)))
+      nil)
+    (list "sh-fx-and" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 6 7) (4 11 3) (37 6 11) (1 0 6) (31 0 7) (28 0 0) (5 "ne" ".Ls") (3 5 -24 6) (9 "rt_b_cons")
+          (7 ".Lend") (0 ".Ls") (4 8 16) (7 ".Lt") (0 ".Lt") (9 "rt_b_cons") (7 ".Lend") (0 ".Lend") (1 4 5) (19 5)
+          (21)))
+      nil)
+    (list "sh-fx-rld" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (3 5 -24 7) (2 1 5 -24) (13 1 7) (5 "e" ".Ls") (4 8 7) (9 "rt_b_cons") (7 ".Lend") (0 ".Ls")
+          (4 8 16) (7 ".Lt") (0 ".Lt") (2 0 5 -24) (4 11 3) (37 0 11) (3 5 -16 0) (9 "rt_b_cons") (0 ".Lend")
+          (1 4 5) (19 5) (21)))
+      nil)
+    (list "sh-fx-impl2" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 6 7) (4 11 3) (37 6 11) (1 1 6) (31 1 7) (140 "e" 2) (141 2) (7 ".L2") (0 ".L2") (28 2 2)
+          (5 "ne" ".Ls") (4 8 7) (7 ".Lend") (0 ".Ls") (1 8 6) (7 ".Lt") (0 ".Lt") (3 5 -24 8) (9 "rt_b_cons")
+          (0 ".Lend") (1 4 5) (19 5) (21)))
+      nil)
+    (list "sh-fx-rawslot" 4
+      '((0 "xfn_p") (18 5) (1 5 4) (20 4) (20 7) (20 7) (20 7) (20 7) (12 4 16) (0 ".L1") (1 0 7) (4 11 3)
+        (37 0 11) (13 0 7) (5 "e" ".Ls") (3 5 -56 6) (9 "rt_b_cons") (7 ".Lend") (0 ".Ls") (3 5 -56 0) (7 ".Lt")
+        (0 ".Lt") (4 2 8) (2 1 5 -56) (3 5 -40 1) (9 "rt_b_cons") (0 ".Lend") (1 4 5) (19 5) (21))
+      nil)
+    (list "sh-sete-cmov" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 6 7) (4 11 3) (37 6 11) (1 1 6) (31 1 7) (140 "e" 2) (141 2) (7 ".L2") (0 ".L2")
+          (76 "ne" 2 7) (28 2 2) (5 "ne" ".Ls") (4 8 7) (7 ".Lend") (0 ".Ls") (1 8 7) (7 ".Lt") (0 ".Lt")
+          (3 5 -24 8) (9 "rt_b_cons") (0 ".Lend") (1 4 5) (19 5) (21)))
+      t)
+    (list "sh-sete-reload" 2
+      (xav-append-fast (xav-sh-pro2)
+        '((0 ".L1") (1 6 7) (4 11 3) (37 6 11) (1 1 6) (31 1 7) (140 "e" 2) (141 2) (7 ".L2") (0 ".L2")
+          (2 6 5 -16) (28 2 2) (5 "ne" ".Ls") (4 8 7) (7 ".Lend") (0 ".Ls") (1 8 6) (7 ".Lt") (0 ".Lt")
+          (3 5 -24 8) (9 "rt_b_cons") (0 ".Lend") (1 4 5) (19 5) (21)))
+      t)))
+
+;; One MIR function wrapped as the xa-air-mir-dump form the verifier checks (frame metadata `gc-count`, 80, guarded).
+(def xav-sh-dump ((mir list) (ngc i64)) -> list
+  (list 'xa-air-mir-dump "sh" nil nil (list (list "xfn_p" ngc 80 t mir nil))))
+
+;; Check one stub-hoist pass unit end to end: the fixture verifies, the live compiler's `xa-be-x64-stub-hoist` output
+;; still verifies, and the pass rewrote the fixture exactly when expected. Returns nil or an error message.
+(def xav-sh-unit-err (c (comp str) (rt-tbls list)) -> (? str) (!exec !try)
+  (let ((name (nth 0 c))
+        (ngc (nth 1 c))
+        (mir (nth 2 c)))
+    (bind (ok0 msg0 _a0 _f0 _i0) (xav-verify-air-form-rt (xav-sh-dump mir ngc) rt-tbls)
+      (if (null ok0)
+        (cat name ": fixture is not verifier-clean (" msg0 ")")
+        (bind (okc out) (xav-run-cmd (list comp "--call" "xa-be-x64-stub-hoist" "--args"
+                                       (cat "(" (str mir) " nil nil -1000000000)"))
+                          name)
+          (if (null okc)
+            (cat name ": " out)
+            (let ((pr (xa-try (lambda () (parse-lisp out)))))
+              (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1)))))
+                (cat name ": unreadable stub-hoist output " (xav-trunc out 120))
+                (let* ((res (car (at pr 1)))
+                       (hoisted (not (equal res mir))))
+                  (bind (ok1 msg1 _a1 _f1 _i1) (xav-verify-air-form-rt (xav-sh-dump res ngc) rt-tbls)
+                    (cond
+                      ((null ok1) (cat name ": stub-hoist output fails verification: " msg1))
+                      ((not (eq hoisted (nth 3 c)))
+                       (cat name ": stub-hoist " (if hoisted "rewrote" "refused") " the fixture (expected "
+                            (if (nth 3 c) "a hoist" "no rewrite") ")"))
+                      (t nil))))))))))))
+
+;; Run every stub-hoist pass unit against the compiler, collecting log lines instead of printing (worker-safe):
+;; (values ok-p passed logs err), failing on the first mismatch.
+(def xav-run-sh-units-rt-loop (cases (comp str) (rt-tbls list) (cnt i64) verbose logs-rev) (!exec !try)
+  (if (null cases)
+    (values t cnt (reverse logs-rev) nil)
+    (let ((e (xav-sh-unit-err (car cases) comp rt-tbls)))
+      (if (not (null e))
+        (values nil cnt (reverse logs-rev) (cat "stub-hoist unit " e))
+        (xav-run-sh-units-rt-loop (cdr cases) comp rt-tbls (fx+ cnt 1) verbose
+          (if verbose (cons (cat "  [OK] " (nth 0 (car cases)) " -> output verifies") logs-rev) logs-rev))))))
+
+;; Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+;; AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
+;; cross-check in parallel LPT order.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
@@ -7831,10 +7965,14 @@
                      (vec 'air-o2 "air:reg_r3:o2" r3-lp "reg_r3_air_o2")
                      (vec 'air "air:reg_tailfall:air" tf-lp "reg_tailfall_air" nil)
                      (vec 'air "air:reg_tailfall:m4b" tf-lp "reg_tailfall_m4b" t)
+                     (vec 'air "air:reg_mulfx:air" (xav-air-mulfx-path) "reg_mulfx_air" nil)
+                     (vec 'air "air:reg_mulfx:m4b" (xav-air-mulfx-path) "reg_mulfx_m4b" t)
+                     (vec 'air-o2 "air:reg_mulfx:o2" (xav-air-mulfx-path) "reg_mulfx_air_o2")
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
                      (vec 'gcd "gcd")
+                     (vec 'sh "sh")
                      (vec 'neg-air "neg:air")))
          (rmap (xav-st-run-pool all-jobs comp td rt-tbls verbose jobs)))
     (bind (ok-ap0 af0 mf0 mi0 err-ap0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
@@ -7857,7 +7995,7 @@
                           (if (stringp (at renc 2)) (print (at renc 2)) nil)
                           (if (null (at renc 0))
                             (values nil (cat "encoder cross-check failed: " (at renc 1)))
-                            (xav-st-gcd-summary (get rmap "gcd")
+                            (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                               (cat "targets=5x2+4xO2 air_fns=" (str af)
                                    " mir_fns=" (str mf)
                                    " mir_insts=" (str mi)
@@ -7869,12 +8007,14 @@
 ;;; ============================================================================
 
 ;; The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-;; the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+;; the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
+;; and stub-hoist pass units.
 (def xav-self-test-usage () -> str
   (cat "  --self-test         Run AIR/MIR (" (str (xav-list-len (xav-air-self-test-targets))) "x2+"
-       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + 8 regress + "
+       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + 11 regress + "
        (str (xav-list-len (xav-air-negative-tests))) " neg), "
-       (str (xav-list-len (xav-gcd-unit-cases))) " gcd units & encoder cross-check"))
+       (str (xav-list-len (xav-gcd-unit-cases))) " gcd + "
+       (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist units & encoder cross-check"))
 
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
