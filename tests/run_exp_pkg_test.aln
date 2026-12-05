@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop]   (default: all)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
@@ -14,6 +14,8 @@
 ;;;   prop  exp.prop property-testing suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
 ;;;         compile checks of exp.prop and its JSON/xa-try adapters, and the live tools/scripts/alien-prop.aln smoke
 ;;;         test (tests/exp_prop_cli_test.aln).
+;;;   regex exp.regex suite (--strict-types --caps none), its AArch64 -O2 build under qemu-aarch64 ([SKIP] without it)
+;;;         and the ReDoS wall-clock guard (tests/exp_regex_redos_test.aln, --caps io)
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -358,7 +360,33 @@
     (run-marker-check repo-dir "exp_prop_cli live tools/scripts/alien-prop.aln smoke"
       (list alien "-O1" "--lib-dir" "lib" "--file" "tests/exp_prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
 
-;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp or prop), returning the (pass . fail) tally.
+;; Builds the exp.regex suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
+(def run-regex-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_regex aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_regex_a64"))
+             (t1 (run-marker-check repo-dir "exp_regex build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                         "tests/exp_regex_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_regex aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section regex: the exp.regex suite in every mode and on AArch64, plus the ReDoS timing guard in every mode.
+(def run-regex (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "exp_regex --strict-types --caps none" "tests/exp_regex_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-regex-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_regex_redos --strict-types --caps io" "tests/exp_regex_redos_test.aln"
+      (list "--strict-types" "--caps" "io") "REDOS_OK" (all-modes))))
+
+;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop or regex), returning the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
@@ -367,8 +395,9 @@
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
          (t4 (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3))
          (t5 (if (or all-p (equal section "fastpaths")) (run-fastpaths repo-dir alien tmp-dir t4) t4))
-         (t6 (if (or all-p (equal section "lsp")) (run-lsp repo-dir alien t5) t5)))
-    (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6)))
+         (t6 (if (or all-p (equal section "lsp")) (run-lsp repo-dir alien t5) t5))
+         (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6)))
+    (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -376,9 +405,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

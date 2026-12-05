@@ -2591,6 +2591,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/prop.aln",
 		"lib/exp/prop_json.aln",
 		"lib/exp/prop_try.aln",
+		"lib/exp/regex.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2647,6 +2648,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_lsp_e2e_test.aln",
 		"tests/exp_prop_test.aln",
 		"tests/exp_prop_cli_test.aln",
+		"tests/exp_regex_test.aln",
+		"tests/exp_regex_redos_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2889,6 +2892,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-prop-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prop"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-regex-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"regex"}),
 			envS,
 			wd,
 			nil,
