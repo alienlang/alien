@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 981 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 1006 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19019,13 +19019,13 @@ pub fn xan_t9c_hdr_name(hdr: Val) -> Val {
     }
 }
 
-/// Scan a def header's parameter list for a (tyvar Trait) pair that marks the whole header as constrained.
+/// Scan a def header's parameter list for a `(tyvar Trait ...)` constraint list that marks the header as constrained.
 pub fn xan_t9c_any_constraint_p(ps: Val) -> Val {
     if ps.is_none() {
         None
     } else if (pairp(head(ps)) &&
         al_truthy(xan_proper_list_p(head(ps))) &&
-        (xan_proper_list_len(head(ps)) == 2)) {
+        (xan_proper_list_len(head(ps)) >= 2)) {
         true
     } else {
         xan_t9c_any_constraint_p(tail(ps))
@@ -19591,7 +19591,26 @@ pub fn xan_t9c_rest_param_p(ps: Val) -> Val {
     }
 }
 
-/// Validate the parameters of a constrained generic header: every value parameter carries a trait constraint.
+/// Validate one type parameter's list of trait bounds `(Trait1 Trait2 ...)`, rejecting undeclared or duplicate bounds.
+pub fn xan_t9c_parse_trait_bounds(ts: Val, traits: Val, seen: Val, ctx: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let tr = head(ts);
+        if (!(symbolp(tr) && (!tr.is_none()) && (!(al_eq(tr, true))))) {
+            xan_err_cat("Malformed trait constraint in ", ctx)
+        } else if (!traits.contains_key(xan_t9c_lc(tr))) {
+            xan_err_cat("Undeclared trait constraint in ", concat(ctx, concat(": ", tr.to_string())))
+        } else if seen.contains_key(xan_t9c_lc(tr)) {
+            xan_err_cat("Duplicate trait constraint in ", concat(ctx, concat(": ", tr.to_string())))
+        } else {
+            let tlc = xan_t9c_lc(tr);
+            xan_t9c_parse_trait_bounds(tail(ts), traits, map_put(seen, tlc, true), ctx, cons(tlc, acc))
+        }
+    }
+}
+
+/// Validate the parameters of a constrained generic header: every value parameter carries one or more trait bounds.
 pub fn xan_t9c_parse_ghdr(ps: Val, traits: Val, gname: Val, seen: Val, tvs: Val, trs: Val, eps: Val) -> Val {
     if ps.is_none() {
         cons(true, vec![reverse(tvs), reverse(trs), reverse(eps)])
@@ -19610,9 +19629,8 @@ pub fn xan_t9c_parse_ghdr(ps: Val, traits: Val, gname: Val, seen: Val, tvs: Val,
             xan_err_cat("Every value type parameter must carry a trait constraint in ", ctx)
         } else if (!(pairp(p) &&
             al_truthy(xan_proper_list_p(p)) &&
-            (xan_proper_list_len(p) == 2) &&
-            symbolp(head(p)) &&
-            symbolp(nth(1, p)))) {
+            (xan_proper_list_len(p) >= 2) &&
+            symbolp(head(p)))) {
             xan_err_cat("Malformed type parameter constraint in ", ctx)
         } else if (head(p).is_none() ||
             al_eq(head(p), true) ||
@@ -19622,10 +19640,8 @@ pub fn xan_t9c_parse_ghdr(ps: Val, traits: Val, gname: Val, seen: Val, tvs: Val,
             xan_err_cat("Invalid constrained type parameter in ", ctx)
         } else if seen.contains_key(xan_t9c_lc(head(p))) {
             xan_err_cat("Duplicate type parameter in ", ctx)
-        } else if (!(traits.contains_key(xan_t9c_lc(nth(1, p))))) {
-            xan_err_cat("Undeclared trait constraint in ", concat(ctx, concat(": ", (nth(1, p)).to_string())))
         } else {
-            xan_t9c_parse_ghdr(tail(ps), traits, gname, map_put(seen, xan_t9c_lc(head(p)), true), cons(head(p), tvs), cons(xan_t9c_lc(nth(1, p)), trs), eps)
+            xan_let_ok((bnds(xan_t9c_parse_trait_bounds(tail(p), traits, HashMap::new(), ctx, None)))(), xan_t9c_parse_ghdr(tail(ps), traits, gname, map_put(seen, xan_t9c_lc(head(p)), true), cons(head(p), tvs), cons(bnds, trs), eps))
         }
     }
 }
@@ -19648,14 +19664,54 @@ pub fn xan_t9c_parse_generic(f: Val, traits: Val) -> Val {
     }
 }
 
-/// Declared return type of a def form when it is one of the modelled scalars, else nil.
+/// Unwrap an inline refined scalar return type `(T pred)` to `T` only when `T` is a modelled scalar or a
+/// type variable in `tvs`, so parameterized types such as `(vec (or i64 str))` are never misread as refinements.
+pub fn xan_t9c_ret_ref_p(rt: Val, tvs: Val) -> Val {
+    if pairp(rt) {
+        if al_truthy(xan_proper_list_p(rt)) {
+            if (xan_proper_list_len(rt) == 2) {
+                if symbolp(head(rt)) {
+                    if pairp(head(tail(rt))) {
+                        al_or(
+                            xan_t9c_modeled_type_p(head(rt)),
+                            || (if (!tvs.is_none()) { xan_t9c_member_lc_p(head(rt), tvs) } else { None })
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
+pub fn xan_t9c_ret_base(rt: Val, tvs: Val) -> Val {
+    if al_truthy(xan_t9c_ret_ref_p(rt, tvs)) {
+        head(rt)
+    } else {
+        rt
+    }
+}
+
+/// Declared return type of a def form when its base is one of the modelled scalars, else nil.
 pub fn xan_t9c_def_ret(f: Val) -> Val {
     let tail_2 = tail(tail(tail(f)));
-    if (pairp(tail_2) &&
-        al_truthy(xan_arrow_sym_p(head(tail_2))) &&
-        pairp(tail(tail_2)) &&
-        al_truthy(xan_t9c_modeled_type_p(head(tail(tail_2))))) {
-        head(tail(tail_2))
+    if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
+        let base = xan_t9c_ret_base(head(tail(tail_2)), None);
+        if al_truthy(xan_t9c_modeled_type_p(base)) {
+            base
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -19838,21 +19894,50 @@ pub fn xan_t9c_tuple_join(tys: Val, rest: Val, acc: Val) -> Val {
     }
 }
 
-/// Cartesian product of the impl types of each constraint: the exact set of instances that must be verified.
+/// Filter a candidate concrete type list to those that also appear in `other`, preserving order.
+pub fn xan_t9c_filter_types(tys: Val, other: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        reverse(acc)
+    } else if al_truthy(xan_t9c_member_lc_p(head(tys), other)) {
+        xan_t9c_filter_types(tail(tys), other, cons(head(tys), acc))
+    } else {
+        xan_t9c_filter_types(tail(tys), other, acc)
+    }
+}
+
+/// Concrete types implementing every trait in `tr-list`, in declaration order of the first trait.
+pub fn xan_t9c_intersect_types_loop(trs: Val, impltypes: Val, cur: Val) -> Val {
+    if (trs.is_none() || cur.is_none()) {
+        cur
+    } else {
+        xan_t9c_intersect_types_loop(tail(trs), impltypes, xan_t9c_filter_types(cur, al_map_get_or(impltypes, head(trs), None), None))
+    }
+}
+
+/// Concrete types satisfying all trait bounds of one constrained type parameter.
+pub fn xan_t9c_intersect_types(tr_list: Val, impltypes: Val) -> Val {
+    if tr_list.is_none() {
+        None
+    } else {
+        xan_t9c_intersect_types_loop(tail(tr_list), impltypes, al_map_get_or(impltypes, head(tr_list), None))
+    }
+}
+
+/// Cartesian product of the impl types satisfying each constraint: the exact set of instances that must be verified.
 pub fn xan_t9c_tuples(trs: Val, impltypes: Val) -> Val {
     if trs.is_none() {
         vec![None]
     } else {
-        xan_t9c_tuple_join(al_map_get_or(impltypes, head(trs), None), xan_t9c_tuples(tail(trs), impltypes), None)
+        xan_t9c_tuple_join(xan_t9c_intersect_types(head(trs), impltypes), xan_t9c_tuples(tail(trs), impltypes), None)
     }
 }
 
-/// Every constraint of a generic needs at least one impl, else its instances could never be verified.
+/// Every constraint set of a generic needs at least one concrete type implementing all its traits.
 pub fn xan_t9c_check_constraints(trs: Val, impltypes: Val, gname: Val) -> Val {
     if trs.is_none() {
         cons(true, None)
-    } else if (al_map_get_or(impltypes, head(trs), None)).is_none() {
-        xan_err_cat("Missing impl for trait constraint ", concat(head(trs), concat(" of ", gname.to_string())))
+    } else if (xan_t9c_intersect_types(head(trs), impltypes)).is_none() {
+        xan_err_cat("Missing impl for trait constraint ", concat(head(head(trs)), concat(" of ", gname.to_string())))
     } else {
         xan_t9c_check_constraints(tail(trs), impltypes, gname)
     }
@@ -19887,21 +19972,20 @@ pub fn xan_t9c_subst_ty_list(tys: Val, tymap: Val, acc: Val) -> Val {
     }
 }
 
-/// Substitute type variables in a typed parameter list, leaving parameter names untouched.
+/// Substitute type variables in a typed or inline-refined parameter list, leaving parameter names untouched.
 pub fn xan_t9c_subst_params(ps: Val, tymap: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
         let p = head(ps);
         xan_t9c_subst_params(tail(ps), tymap, cons(
-            if (pairp(p) &&
-                    al_truthy(xan_proper_list_p(p)) &&
-                    (xan_proper_list_len(p) == 2) &&
-                    symbolp(head(p))) {
-                vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap)]
-            } else {
-                p
-            },
+            (if (pairp(p) &&
+                al_truthy(xan_proper_list_p(p)) &&
+                (xan_proper_list_len(p) == 2) &&
+                symbolp(head(p))) { vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap)] } else { (if (pairp(p) &&
+                al_truthy(xan_proper_list_p(p)) &&
+                (xan_proper_list_len(p) == 3) &&
+                symbolp(head(p))) { vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap), xan_t9c_subst_body(nth(2, p), tymap)] } else { p }) }),
             acc
         ))
     }
@@ -19945,7 +20029,7 @@ pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
         xan_t9c_subst_body_list(e, tymap, None)
     } else if al_eq(head(e), sym("quote")) {
         e
-    } else if ((al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*"))) &&
+    } else if ((al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
         (xan_proper_list_len(e) >= 3) &&
         al_truthy(xan_proper_list_p(head(tail(e))))) {
         cons(
@@ -19955,12 +20039,28 @@ pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
                 xan_t9c_subst_body_list(tail(tail(e)), tymap, None)
             )
         )
+    } else if ((al_eq(head(e), sym("bind")) || al_eq(head(e), sym("mv-let"))) &&
+        (xan_proper_list_len(e) >= 4) &&
+        al_truthy(xan_proper_list_p(head(tail(e))))) {
+        cons(
+            head(e),
+            cons(
+                xan_t9c_subst_params(head(tail(e)), tymap, None),
+                cons(
+                    xan_t9c_subst_body(nth(2, e), tymap),
+                    xan_t9c_subst_body_list(tail(tail(tail(e))), tymap, None)
+                )
+            )
+        )
     } else if (al_eq(head(e), sym("lambda")) &&
         (xan_proper_list_len(e) >= 3) &&
         al_truthy(xan_proper_list_p(head(tail(e))))) {
         cons(
             head(e),
-            cons(xan_t9c_subst_params(head(tail(e)), tymap, None), xan_t9c_subst_tail(tail(tail(e)), tymap))
+            cons(
+                xan_t9c_subst_params(head(tail(e)), tymap, None),
+                xan_t9c_subst_tail(tail(tail(e)), tymap, None)
+            )
         )
     } else {
         xan_t9c_subst_body_list(e, tymap, None)
@@ -19976,13 +20076,18 @@ pub fn xan_t9c_subst_body_list(es: Val, tymap: Val, acc: Val) -> Val {
     }
 }
 
-/// Substitute type variables across a def tail, covering the return type and every body type position.
-pub fn xan_t9c_subst_tail(tail_2: Val, tymap: Val) -> Val {
+/// Substitute type variables across a def tail, covering plain and refined return types and body type positions.
+pub fn xan_t9c_subst_tail(tail_2: Val, tymap: Val, tvs: Val) -> Val {
     if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
+        let rt = head(tail(tail_2));
         cons(
             head(tail_2),
             cons(
-                xan_t9c_subst_ty(head(tail(tail_2)), tymap),
+                if al_truthy(xan_t9c_ret_ref_p(rt, tvs)) {
+                    vec![xan_t9c_subst_ty(head(rt), tymap), xan_t9c_subst_body(head(tail(rt)), tymap)]
+                } else {
+                    xan_t9c_subst_ty(rt, tymap)
+                },
                 xan_t9c_subst_body_list(tail(tail(tail_2)), tymap, None)
             )
         )
@@ -19991,11 +20096,11 @@ pub fn xan_t9c_subst_tail(tail_2: Val, tymap: Val) -> Val {
     }
 }
 
-/// Declared return type of a constrained generic, before substitution.
+/// Declared return base type of a constrained generic, before substitution.
 pub fn xan_t9c_gret(g: Val) -> Val {
     let tail_2 = al_at(g, 6);
     if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
-        head(tail(tail_2))
+        xan_t9c_ret_base(head(tail(tail_2)), al_at(g, 2))
     } else {
         None
     }
@@ -20175,20 +20280,31 @@ pub fn xan_t9c_typeof_call(e: Val, env: Val, gt: Val) -> Val {
     }
 }
 
+/// Extract the declared type from a typed `(name ty)` or inline-refined `(name ty pred)` parameter, or nil.
+pub fn xan_t9c_param_type(p: Val) -> Val {
+    if (pairp(p) &&
+        al_truthy(xan_proper_list_p(p)) &&
+        symbolp(head(p)) &&
+        al_truthy({
+            let n = xan_proper_list_len(p);
+            ((n == 2) || (n == 3))
+        })) {
+        nth(1, p)
+    } else {
+        None
+    }
+}
+
 /// Match declared parameter types against inferred argument types, binding each type variable consistently.
 pub fn xan_t9c_solve_loop(ps: Val, args: Val, env: Val, gt: Val, tvs: Val, bm: Val, gname: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         cons(true, bm)
     } else {
-        let p = head(ps);
-        if (!(pairp(p) &&
-            al_truthy(xan_proper_list_p(p)) &&
-            (xan_proper_list_len(p) == 2) &&
-            symbolp(nth(1, p)) &&
-            al_truthy(xan_t9c_member_lc_p(nth(1, p), tvs)))) {
+        let pty = xan_t9c_param_type(head(ps));
+        if (!(symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs)))) {
             xan_t9c_solve_loop(tail(ps), tail(args), env, gt, tvs, bm, gname)
         } else {
-            let tvlc = xan_t9c_lc(nth(1, p));
+            let tvlc = xan_t9c_lc(pty);
             let aty = xan_t9c_typeof(head(args), env, gt);
             if aty.is_none() {
                 xan_err_cat("Cannot infer the concrete type of an argument to constrained generic ", gname)
@@ -20201,13 +20317,24 @@ pub fn xan_t9c_solve_loop(ps: Val, args: Val, env: Val, gt: Val, tvs: Val, bm: V
     }
 }
 
-/// Order a solved binding into header order, checking every solution implements the constraint it was bound for.
+/// True when `tylc` implements every trait in `tr-list`.
+pub fn xan_t9c_has_all_impls(tr_list: Val, tylc: Val, implset: Val) -> Val {
+    if tr_list.is_none() {
+        true
+    } else if (!(implset.contains_key(xan_t9c_impl_key(head(tr_list), tylc)))) {
+        None
+    } else {
+        xan_t9c_has_all_impls(tail(tr_list), tylc, implset)
+    }
+}
+
+/// Order a solved binding into header order, checking every solution implements every trait bound on it.
 pub fn xan_t9c_order_sol(tvs: Val, trs: Val, bm: Val, gt: Val, gname: Val, acc: Val) -> Val {
     if tvs.is_none() {
         cons(true, reverse(acc))
     } else if (!bm.contains_key(xan_t9c_lc(head(tvs)))) {
         xan_err_cat("Unresolved type parameter in call to constrained generic ", gname)
-    } else if (!(xan_t9c_gt_implset(gt).contains_key(xan_t9c_impl_key(head(trs), xan_t9c_lc(bm.get(xan_t9c_lc(head(tvs)))))))) {
+    } else if (!(al_truthy(xan_t9c_has_all_impls(head(trs), xan_t9c_lc(bm.get(xan_t9c_lc(head(tvs)))), xan_t9c_gt_implset(gt))))) {
         xan_err_cat("Missing impl for the type argument of constrained generic ", gname)
     } else {
         xan_t9c_order_sol(tail(tvs), tail(trs), bm, gt, gname, cons(bm.get(xan_t9c_lc(head(tvs))), acc))
@@ -20223,41 +20350,34 @@ pub fn xan_t9c_solve(g: Val, args: Val, env: Val, gt: Val) -> Val {
     }
 }
 
-/// Type environment of a typed parameter list, holding only the modelled scalar types resolution can use.
+/// Type environment of a typed or refined parameter list, holding only the modelled scalar types resolution can use.
 pub fn xan_t9c_param_env(ps: Val, env: Val) -> Val {
     if ps.is_none() {
         env
     } else {
         let p = head(ps);
-        xan_t9c_param_env(tail(ps), (if (pairp(p) &&
-            al_truthy(xan_proper_list_p(p)) &&
-            (xan_proper_list_len(p) == 2) &&
-            symbolp(head(p)) &&
-            al_truthy(xan_t9c_modeled_type_p(nth(1, p)))) { map_put(env, xan_t9c_lc(head(p)), nth(1, p)) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }))
+        let pty = xan_t9c_param_type(p);
+        xan_t9c_param_env(tail(ps), (if ((!pty.is_none()) && al_truthy(xan_t9c_modeled_type_p(pty))) { map_put(env, xan_t9c_lc(head(p)), pty) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }))
     }
 }
 
-/// Map each parameter declared at a type variable to that variable, so a trait call inside a generic body is
-/// checked against the constraint the header actually declares.
+/// Map each parameter declared at a type variable to a singleton list of that variable, so trait and generic calls
+/// inside a generic body are checked against the constraints the header actually declares.
 pub fn xan_t9c_param_tvenv(ps: Val, tvs: Val, env: Val) -> Val {
     if ps.is_none() {
         env
     } else {
         let p = head(ps);
-        xan_t9c_param_tvenv(tail(ps), tvs, if (pairp(p) &&
-                al_truthy(xan_proper_list_p(p)) &&
-                (xan_proper_list_len(p) == 2) &&
-                symbolp(head(p)) &&
-                symbolp(nth(1, p)) &&
-                al_truthy(xan_t9c_member_lc_p(nth(1, p), tvs))) {
-            map_put(env, xan_t9c_lc(head(p)), xan_t9c_lc(nth(1, p)))
+        let pty = xan_t9c_param_type(p);
+        xan_t9c_param_tvenv(tail(ps), tvs, if (symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs))) {
+            map_put(env, xan_t9c_lc(head(p)), vec![xan_t9c_lc(pty)])
         } else {
             env
         })
     }
 }
 
-/// Constraint map of a generic header, pairing each type variable with the trait it must satisfy.
+/// Constraint map of a generic header, pairing each type variable with the list of traits it must satisfy.
 pub fn xan_t9c_cmap(tvs: Val, trs: Val, acc: Val) -> Val {
     if (tvs.is_none() || trs.is_none()) {
         acc
@@ -20350,8 +20470,241 @@ pub fn xan_t9c_rw_items(es: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: 
     }
 }
 
-/// Rewrite let/let* bindings, extending the type environment with each binder's declared or inferred type.
-/// A parallel `let` reads both environments from the entry scope, so one binder never sees another's tag.
+/// String membership check used for trait-bound lists and type-variable tag sets.
+pub fn xan_t9c_str_mem_p(s: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (s == head(xs)) {
+        true
+    } else {
+        xan_t9c_str_mem_p(s, tail(xs))
+    }
+}
+
+/// Deduplicated union of two lowercase type-variable tag lists.
+pub fn xan_t9c_tvs_union(a: Val, b: Val) -> Val {
+    if a.is_none() {
+        b
+    } else if al_truthy(xan_t9c_str_mem_p(head(a), b)) {
+        xan_t9c_tvs_union(tail(a), b)
+    } else {
+        xan_t9c_tvs_union(tail(a), cons(head(a), b))
+    }
+}
+
+/// Final expression of a non-empty body sequence, or nil when empty.
+pub fn xan_t9c_last_expr(es: Val) -> Val {
+    if es.is_none() {
+        None
+    } else if tail(es).is_none() {
+        head(es)
+    } else {
+        xan_t9c_last_expr(tail(es))
+    }
+}
+
+/// Propagate type-variable tags across `let`/`let*`/`par-let` bindings for expression-level constraint tracking.
+pub fn xan_t9c_tvs_binds(bs: Val, seq: Val, itv: Val, ctv: Val, gt: Val) -> Val {
+    if bs.is_none() {
+        ctv
+    } else {
+        let b = head(bs);
+        let ut = (if al_truthy(seq) { ctv } else { itv });
+        if (!(pairp(b) && al_truthy(xan_proper_list_p(b)) && (xan_proper_list_len(b) == 2))) {
+            xan_t9c_tvs_binds(tail(bs), seq, itv, ctv, gt)
+        } else {
+            let nm = if (pairp(head(b)) && al_truthy(xan_proper_list_p(head(b))) && symbolp(head(head(b)))) {
+                head(head(b))
+            } else {
+                head(b)
+            };
+            let tags = xan_t9c_tvs_of(nth(1, b), ut, gt);
+            let ntv = (if (!symbolp(nm)) { ctv } else { (if tags.is_none() { map_del(ctv, xan_t9c_lc(nm)) } else { map_put(ctv, xan_t9c_lc(nm), tags) }) });
+            xan_t9c_tvs_binds(tail(bs), seq, itv, ntv, gt)
+        }
+    }
+}
+
+/// Propagate positional `(values ...)` type-variable tags into `bind`/`mv-let` binders.
+pub fn xan_t9c_tvs_bind_vals(ps: Val, vs: Val, itv: Val, ctv: Val, gt: Val) -> Val {
+    if ps.is_none() {
+        ctv
+    } else {
+        let p = head(ps);
+        let nm = (if (pairp(p) && symbolp(head(p))) { head(p) } else { (if symbolp(p) { p } else { None }) });
+        let tags = (if pairp(vs) { xan_t9c_tvs_of(head(vs), itv, gt) } else { None });
+        let ntv = (if nm.is_none() { ctv } else { (if tags.is_none() { map_del(ctv, xan_t9c_lc(nm)) } else { map_put(ctv, xan_t9c_lc(nm), tags) }) });
+        xan_t9c_tvs_bind_vals(tail(ps), (if pairp(vs) { tail(vs) } else { None }), itv, ntv, gt)
+    }
+}
+
+/// Union of type-variable tags produced across every clause body of a `cond` expression.
+pub fn xan_t9c_tvs_cond(cls: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        acc
+    } else {
+        let c = head(cls);
+        xan_t9c_tvs_cond(tail(cls), tvenv, gt, if (pairp(c) && al_truthy(xan_proper_list_p(c)) && pairp(tail(c))) {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), tvenv, gt), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Union of type-variable tags produced across every clause body of a `case` expression.
+pub fn xan_t9c_tvs_case(cls: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        acc
+    } else {
+        let c = head(cls);
+        xan_t9c_tvs_case(tail(cls), tvenv, gt, if (pairp(c) && al_truthy(xan_proper_list_p(c)) && pairp(tail(c))) {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), tvenv, gt), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Union of type-variable tags produced across every arm body of a `match` expression.
+pub fn xan_t9c_tvs_match(cls: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+    if cls.is_none() {
+        acc
+    } else {
+        let c = head(cls);
+        xan_t9c_tvs_match(tail(cls), tvenv, gt, if (pairp(c) && al_truthy(xan_proper_list_p(c)) && pairp(tail(c))) {
+            {
+                let ntv = xan_t9c_drop_pat(head(c), tvenv);
+                xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), ntv, gt), acc)
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect type-variable tags of arguments passed at parameter positions typed at `gtvlc` in a generic call.
+pub fn xan_t9c_tvs_gen_ret(ps: Val, args: Val, gtvlc: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+    if (ps.is_none() || args.is_none()) {
+        acc
+    } else {
+        let pty = xan_t9c_param_type(head(ps));
+        xan_t9c_tvs_gen_ret(tail(ps), tail(args), gtvlc, tvenv, gt, if (symbolp(pty) && (!pty.is_none()) && (xan_t9c_lc(pty) == gtvlc)) {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(head(args), tvenv, gt), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
+/// `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+pub fn xan_t9c_tvs_of(e: Val, tvenv: Val, gt: Val) -> Val {
+    if (tvenv.is_none() || (tvenv.len() == 0)) {
+        None
+    } else if (symbolp(e) && (!e.is_none())) {
+        al_map_get_or(tvenv, xan_t9c_lc(e), None)
+    } else if (!(pairp(e) && al_truthy(xan_proper_list_p(e)) && symbolp(head(e)))) {
+        None
+    } else {
+        let hd = head(e);
+        let hlc = xan_t9c_lc(head(e));
+        if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float"))) {
+            None
+        } else if (al_eq(hd, sym("if")) && (xan_proper_list_len(e) == 4)) {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(nth(2, e), tvenv, gt), xan_t9c_tvs_of(nth(3, e), tvenv, gt))
+        } else if al_eq(hd, sym("cond")) {
+            xan_t9c_tvs_cond(tail(e), tvenv, gt, None)
+        } else if (al_eq(hd, sym("case")) && (xan_proper_list_len(e) >= 2)) {
+            xan_t9c_tvs_case(tail(tail(e)), tvenv, gt, None)
+        } else if ((al_eq(hd, sym("match")) || al_eq(hd, sym("recv-match"))) && (xan_proper_list_len(e) >= 2)) {
+            xan_t9c_tvs_match(tail(tail(e)), tvenv, gt, None)
+        } else if ((al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena"))) && pairp(tail(e))) {
+            xan_t9c_tvs_of(xan_t9c_last_expr(tail(e)), tvenv, gt)
+        } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
+            (xan_proper_list_len(e) >= 3) &&
+            al_truthy(xan_proper_list_p(head(tail(e))))) {
+            xan_t9c_tvs_of(xan_t9c_last_expr(tail(tail(e))), xan_t9c_tvs_binds(head(tail(e)), al_eq(hd, sym("let*")), tvenv, tvenv, gt), gt)
+        } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let"))) &&
+            (xan_proper_list_len(e) >= 4) &&
+            al_truthy(xan_proper_list_p(head(tail(e))))) {
+            let prod = nth(2, e);
+            let vs = if (pairp(prod) && al_truthy(xan_proper_list_p(prod)) && al_eq(head(prod), sym("values"))) {
+                tail(prod)
+            } else {
+                None
+            };
+            let ntv = xan_t9c_tvs_bind_vals(head(tail(e)), vs, tvenv, xan_t9c_drop_params(head(tail(e)), tvenv), gt);
+            xan_t9c_tvs_of(xan_t9c_last_expr(tail(tail(tail(e)))), ntv, gt)
+        } else if xan_t9c_gt_mmap(gt).contains_key(hlc) {
+            let trec = xan_t9c_gt_traits(gt).get(xan_t9c_gt_mmap(gt).get(hlc));
+            let mrec = xan_t9c_find_method(al_at(trec, 2), hlc);
+            if ((!mrec.is_none()) &&
+                pairp(tail(e)) &&
+                (xan_t9c_lc(al_at(mrec, 2)) == xan_t9c_lc(al_at(trec, 1)))) {
+                xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
+            } else {
+                None
+            }
+        } else if xan_t9c_gt_gmap(gt).contains_key(hlc) {
+            let g = xan_t9c_gt_gmap(gt).get(hlc);
+            let rt = xan_t9c_gret(g);
+            if (symbolp(rt) && (!rt.is_none()) && al_truthy(xan_t9c_member_lc_p(rt, al_at(g, 2)))) {
+                xan_t9c_tvs_gen_ret(al_at(g, 5), tail(e), xan_t9c_lc(rt), tvenv, gt, None)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
+pub fn xan_t9c_tvs_have_trait_p(tvs: Val, trlc: Val, cmap: Val) -> Val {
+    if tvs.is_none() {
+        true
+    } else if (!(al_truthy(xan_t9c_str_mem_p(trlc, al_map_get_or(cmap, head(tvs), None))))) {
+        None
+    } else {
+        xan_t9c_tvs_have_trait_p(tail(tvs), trlc, cmap)
+    }
+}
+
+/// True when every caller type variable in `tvs` declares every trait required in `req-trs`.
+pub fn xan_t9c_tvs_have_all_p(tvs: Val, req_trs: Val, cmap: Val) -> Val {
+    if req_trs.is_none() {
+        true
+    } else if (!(al_truthy(xan_t9c_tvs_have_trait_p(tvs, head(req_trs), cmap)))) {
+        None
+    } else {
+        xan_t9c_tvs_have_all_p(tvs, tail(req_trs), cmap)
+    }
+}
+
+/// Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic.
+pub fn xan_t9c_check_gen_args(ps: Val, args: Val, g: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
+    if (ps.is_none() || args.is_none()) {
+        cons(true, None)
+    } else {
+        let pty = xan_t9c_param_type(head(ps));
+        if (!(symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, al_at(g, 2))))) {
+            xan_t9c_check_gen_args(tail(ps), tail(args), g, tvenv, cmap, gt, ctx)
+        } else {
+            let arg_tvs = xan_t9c_tvs_of(head(args), tvenv, gt);
+            let g_cmap = xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new());
+            let req_trs = al_map_get_or(g_cmap, xan_t9c_lc(pty), None);
+            if (!(al_truthy(xan_t9c_tvs_have_all_p(arg_tvs, req_trs, cmap)))) {
+                xan_err_cat("Unconstrained call to constrained generic ", concat((al_at(g, 1)).to_string(), concat(" in ", ctx)))
+            } else {
+                xan_t9c_check_gen_args(tail(ps), tail(args), g, tvenv, cmap, gt, ctx)
+            }
+        }
+    }
+}
+
+/// Rewrite let/let*/par-let bindings, extending the type environment with each binder's declared or inferred type.
+/// A parallel `let` or `par-let` reads both environments from the entry scope, so one binder never sees another's tag.
 pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: Val, itv: Val, cenv: Val, ctv: Val, acc: Val) -> Val {
     if bs.is_none() {
         cons(true, vec![reverse(acc), cenv, ctv])
@@ -20374,6 +20727,7 @@ pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: V
                     None
                 };
                 let ty = (if al_truthy(xan_t9c_modeled_type_p(dty)) { dty } else { xan_t9c_typeof(nth(1, b), ue, gt) });
+                let tvs = xan_t9c_tvs_of(nth(1, b), ut, gt);
                 if (!symbolp(nm)) {
                     cons(None, concat("Malformed let binder in ", ctx))
                 } else if (xan_t9c_gt_mmap(gt).contains_key(xan_t9c_lc(nm)) ||
@@ -20384,8 +20738,8 @@ pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: V
                         map_put(cenv, xan_t9c_lc(nm), ty)
                     } else {
                         map_del(cenv, xan_t9c_lc(nm))
-                    }, if (symbolp(nth(1, b)) && ut.contains_key(xan_t9c_lc(nth(1, b)))) {
-                        map_put(ctv, xan_t9c_lc(nm), ut.get(xan_t9c_lc(nth(1, b))))
+                    }, if (!tvs.is_none()) {
+                        map_put(ctv, xan_t9c_lc(nm), tvs)
                     } else {
                         map_del(ctv, xan_t9c_lc(nm))
                     }, cons(vec![head(b), iv], acc))
@@ -20395,9 +20749,25 @@ pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: V
     }
 }
 
-/// Rewrite a let/let* form under the environment its own binders establish.
+/// Rewrite a let/let*/par-let form under the environment its own binders establish.
 pub fn xan_t9c_rw_let(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
     xan_let_ok((br(xan_t9c_rw_binds(head(tail(e)), cmap, gt, ctx, al_eq(head(e), sym("let*")), env, tvenv, env, tvenv, None)))(), xan_let_ok((bod(xan_t9c_rw_items(tail(tail(e)), al_at(br, 1), al_at(br, 2), cmap, gt, ctx, None)))(), cons(true, cons(head(e), cons(al_at(br, 0), bod)))))
+}
+
+/// Rewrite a `bind`/`mv-let` form, rejecting shadowed trait/generic names and updating binder environments.
+pub fn xan_t9c_rw_bind(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
+    let ps = head(tail(e));
+    let prod = nth(2, e);
+    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(ps, None), gt, ctx)))(pr(xan_t9c_rw(prod, env, tvenv, cmap, gt, ctx))), {
+        let vs = if (pairp(prod) && al_truthy(xan_proper_list_p(prod)) && al_eq(head(prod), sym("values"))) {
+            tail(prod)
+        } else {
+            None
+        };
+        let nenv = xan_t9c_param_env(ps, env);
+        let ntv = xan_t9c_tvs_bind_vals(ps, vs, tvenv, xan_t9c_drop_params(ps, tvenv), gt);
+        xan_let_ok((bod(xan_t9c_rw_items(tail(tail(tail(e))), nenv, ntv, cmap, gt, ctx, None)))(), cons(true, cons(head(e), cons(ps, cons(pr, bod)))))
+    })
 }
 
 /// Rewrite a lambda, typing its parameters and shadowing any outer binder of the same name.
@@ -20453,9 +20823,7 @@ pub fn xan_t9c_rw_trait_call(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, c
     let args = tail(e);
     if (!(xan_proper_list_len(args) == xan_proper_list_len(al_at(mrec, 1)))) {
         xan_err_cat("Trait method call arity mismatch for ", concat(m.to_string(), concat(" in ", ctx)))
-    } else if (symbolp(head(args)) &&
-        tvenv.contains_key(xan_t9c_lc(head(args))) &&
-        (!(al_map_get_or(cmap, tvenv.get(xan_t9c_lc(head(args))), "") == trlc))) {
+    } else if (!(al_truthy(xan_t9c_tvs_have_trait_p(xan_t9c_tvs_of(head(args), tvenv, gt), trlc, cmap)))) {
         xan_err_cat("Unconstrained trait method call: ", concat(m.to_string(), concat(" in ", ctx)))
     } else {
         let rty = xan_t9c_typeof(head(args), env, gt);
@@ -20469,10 +20837,14 @@ pub fn xan_t9c_rw_trait_call(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, c
     }
 }
 
-/// Resolve a call to a constrained generic into the monomorphic instance its argument types select.
+/// Resolve a call to a constrained generic into the monomorphic instance its argument types select,
+/// after checking that any caller type variable passed in satisfies the callee's trait bounds.
 pub fn xan_t9c_rw_generic_call(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
     let g = xan_t9c_gt_gmap(gt).get(xan_t9c_lc(head(e)));
-    xan_let_ok((sol(xan_t9c_solve(g, tail(e), env, gt)))(as_(xan_t9c_rw_items(tail(e), env, tvenv, cmap, gt, ctx, None))), cons(true, cons(xan_t9c_inst_name(al_at(g, 1), sol), as_)))
+    xan_let_ok((sol(xan_t9c_solve(g, tail(e), env, gt)))(
+        _ck(xan_t9c_check_gen_args(al_at(g, 5), tail(e), g, tvenv, cmap, gt, ctx)),
+        as_(xan_t9c_rw_items(tail(e), env, tvenv, cmap, gt, ctx, None))
+    ), cons(true, cons(xan_t9c_inst_name(al_at(g, 1), sol), as_)))
 }
 
 /// Rewrite one expression, resolving every trait method call and constrained generic call to a monomorphic target.
@@ -20487,10 +20859,14 @@ pub fn xan_t9c_rw(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) ->
         al_eq(head(e), sym("__xa_vec_lit")) ||
         al_eq(head(e), sym("__xan_float"))) {
         cons(true, e)
-    } else if ((al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*"))) &&
+    } else if ((al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
         (xan_proper_list_len(e) >= 3) &&
         al_truthy(xan_proper_list_p(head(tail(e))))) {
         xan_t9c_rw_let(e, env, tvenv, cmap, gt, ctx)
+    } else if ((al_eq(head(e), sym("bind")) || al_eq(head(e), sym("mv-let"))) &&
+        (xan_proper_list_len(e) >= 4) &&
+        al_truthy(xan_proper_list_p(head(tail(e))))) {
+        xan_t9c_rw_bind(e, env, tvenv, cmap, gt, ctx)
     } else if (al_eq(head(e), sym("lambda")) &&
         (xan_proper_list_len(e) >= 3) &&
         al_truthy(xan_proper_list_p(head(tail(e))))) {
@@ -20509,6 +20885,75 @@ pub fn xan_t9c_rw(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) ->
     }
 }
 
+/// Rewrite trait/generic calls inside inline parameter refinement predicates `(name ty pred)`.
+pub fn xan_t9c_rw_params(ps: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let p = head(ps);
+        if (pairp(p) &&
+            al_truthy(xan_proper_list_p(p)) &&
+            (xan_proper_list_len(p) == 3) &&
+            symbolp(head(p))) {
+            xan_let_ok((pr(xan_t9c_rw(nth(2, p), env, tvenv, cmap, gt, ctx)))(), xan_t9c_rw_params(tail(ps), env, tvenv, cmap, gt, ctx, cons(vec![head(p), nth(1, p), pr], acc)))
+        } else {
+            xan_t9c_rw_params(tail(ps), env, tvenv, cmap, gt, ctx, cons(p, acc))
+        }
+    }
+}
+
+/// Rewrite a def's contract/body forms, binding `result` to the return type only inside `ensures` clauses.
+pub fn xan_t9c_rw_def_body(es: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val, ret_ty: Val, ret_tvs: Val, acc: Val) -> Val {
+    if es.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let e = head(es);
+        let is_ens = if pairp(e) {
+            if al_truthy(xan_proper_list_p(e)) {
+                (symbolp(head(e)) && (xan_t9c_lc(head(e)) == "ensures"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let e_env = if (al_truthy(is_ens) && al_truthy(xan_t9c_modeled_type_p(ret_ty))) {
+            map_put(env, "result", ret_ty)
+        } else {
+            env
+        };
+        let e_tv = if (al_truthy(is_ens) && (!ret_tvs.is_none())) {
+            map_put(tvenv, "result", ret_tvs)
+        } else {
+            tvenv
+        };
+        xan_let_ok((r(xan_t9c_rw(e, e_env, e_tv, cmap, gt, ctx)))(), xan_t9c_rw_def_body(tail(es), env, tvenv, cmap, gt, ctx, ret_ty, ret_tvs, cons(r, acc)))
+    }
+}
+
+/// Rewrite a def tail starting after params: preserve `-> RetType` (rewriting inline refinement preds with `result`),
+/// preserve any capability annotation, and rewrite contracts and body forms.
+pub fn xan_t9c_rw_tail(tl: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val, ret_tvs: Val) -> Val {
+    let has_ret = if pairp(tl) {
+        (if al_truthy(xan_arrow_sym_p(head(tl))) { pairp(tail(tl)) } else { None })
+    } else {
+        None
+    };
+    let rt = (if al_truthy(has_ret) { head(tail(tl)) } else { None });
+    let is_ref = (if al_truthy(has_ret) { xan_t9c_ret_ref_p(rt, None) } else { None });
+    let rbase = (if al_truthy(has_ret) { xan_t9c_ret_base(rt, None) } else { None });
+    let rest1 = (if al_truthy(has_ret) { tail(tail(tl)) } else { tl });
+    let r_env = (if al_truthy(xan_t9c_modeled_type_p(rbase)) { map_put(env, "result", rbase) } else { env });
+    let r_tv = (if (!ret_tvs.is_none()) { map_put(tvenv, "result", ret_tvs) } else { tvenv });
+    xan_let_ok((rt2(
+        if al_truthy(is_ref) {
+            xan_let_ok((pr(xan_t9c_rw(head(tail(rt)), r_env, r_tv, cmap, gt, ctx)))(), cons(true, vec![head(rt), pr]))
+        } else {
+            cons(true, rt)
+        }
+    ))(bd(xan_t9c_rw_def_body(rest1, env, tvenv, cmap, gt, ctx, rbase, ret_tvs, None))), cons(true, (if al_truthy(has_ret) { cons(head(tl), cons(rt2, bd)) } else { bd })))
+}
+
 /// Emit the lowered functions of one impl block in the order its trait declares them, carrying the trait's
 /// contracts ahead of the impl's own so every obligation of the trait is proved at the concrete type.
 pub fn xan_t9c_emit_impl(ms: Val, trlc: Val, tylc: Val, implmeth: Val, gt: Val, acc: Val) -> Val {
@@ -20520,7 +20965,7 @@ pub fn xan_t9c_emit_impl(ms: Val, trlc: Val, tylc: Val, implmeth: Val, gt: Val, 
         let env = xan_t9c_param_env(al_at(r, 1), HashMap::new());
         let ctx = concat("impl method ", nm.to_string());
         xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(al_at(r, 1), None), gt, ctx)))(
-            cs(xan_t9c_rw_items(al_at(r, 3), env, HashMap::new(), HashMap::new(), gt, ctx, None)),
+            cs(xan_t9c_rw_def_body(al_at(r, 3), env, HashMap::new(), HashMap::new(), gt, ctx, al_at(r, 2), None, None)),
             bd(xan_t9c_rw_items(al_at(r, 4), env, HashMap::new(), HashMap::new(), gt, ctx, None))
         ), xan_t9c_emit_impl(tail(ms), trlc, tylc, implmeth, gt, cons(
             cons(
@@ -20536,9 +20981,21 @@ pub fn xan_t9c_emit_impl(ms: Val, trlc: Val, tylc: Val, implmeth: Val, gt: Val, 
 pub fn xan_t9c_emit_inst(g: Val, tys: Val, gt: Val) -> Val {
     let tymap = xan_t9c_bind_tymap(al_at(g, 2), tys, HashMap::new());
     let nm = xan_t9c_inst_name(al_at(g, 1), tys);
-    let ps = xan_t9c_subst_params(al_at(g, 5), tymap, None);
+    let ps0 = xan_t9c_subst_params(al_at(g, 5), tymap, None);
+    let env = xan_t9c_param_env(ps0, HashMap::new());
+    let tvenv = xan_t9c_param_tvenv(al_at(g, 5), al_at(g, 2), HashMap::new());
+    let cmap = xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new());
+    let gret = xan_t9c_gret(g);
+    let ret_tvs = if (symbolp(gret) && (!gret.is_none()) && al_truthy(xan_t9c_member_lc_p(gret, al_at(g, 2)))) {
+        vec![xan_t9c_lc(gret)]
+    } else {
+        None
+    };
     let ctx = concat("constrained generic instance ", nm.to_string());
-    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(ps, None), gt, ctx)))(tl(xan_t9c_rw_items(xan_t9c_subst_tail(al_at(g, 6), tymap), xan_t9c_param_env(ps, HashMap::new()), xan_t9c_param_tvenv(al_at(g, 5), al_at(g, 2), HashMap::new()), xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new()), gt, ctx, None))), cons(
+    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(ps0, None), gt, ctx)))(
+        ps(xan_t9c_rw_params(ps0, env, tvenv, cmap, gt, ctx, None)),
+        tl(xan_t9c_rw_tail(xan_t9c_subst_tail(al_at(g, 6), tymap, al_at(g, 2)), env, tvenv, cmap, gt, ctx, ret_tvs))
+    ), cons(
         true,
         cons(
             al_at(g, 0),
@@ -20556,9 +21013,14 @@ pub fn xan_t9c_emit_insts(g: Val, tuples: Val, gt: Val, acc: Val) -> Val {
     }
 }
 
-/// Rewrite an ordinary def in place so its contracts and body call lowered impls and monomorphic instances.
+/// Rewrite an ordinary def in place so its parameter refinements, contracts, and body call lowered targets.
 pub fn xan_t9c_emit_def(f: Val, gt: Val) -> Val {
-    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(nth(2, f), None), gt, concat("function ", xan_t9c_hdr_name(head(tail(f))).to_string()))))(tl(xan_t9c_rw_items(tail(tail(tail(f))), xan_t9c_param_env(nth(2, f), HashMap::new()), HashMap::new(), HashMap::new(), gt, concat("function ", xan_t9c_hdr_name(head(tail(f))).to_string()), None))), cons(true, cons(head(f), cons(head(tail(f)), cons(nth(2, f), tl)))))
+    let ctx = concat("function ", xan_t9c_hdr_name(head(tail(f))).to_string());
+    let env = xan_t9c_param_env(nth(2, f), HashMap::new());
+    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(nth(2, f), None), gt, ctx)))(
+        ps(xan_t9c_rw_params(nth(2, f), env, HashMap::new(), HashMap::new(), gt, ctx, None)),
+        tl(xan_t9c_rw_tail(tail(tail(tail(f))), env, HashMap::new(), HashMap::new(), gt, ctx, None))
+    ), cons(true, cons(head(f), cons(head(tail(f)), cons(ps, tl)))))
 }
 
 /// Rewrite one top-level form at a time, replacing trait and impl blocks and constrained generics with lowerings.
@@ -22777,7 +23239,7 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
     let ord = concat("(trait (Ord a)\n", "  (cmp ((x a) (y a)) -> i64\n", "    (ensures (and (or (not (>= result 0)) (>= x y))\n", "                  (or (not (< result 0)) (< x y))))))\n");
     let ord_impl = concat("(impl (Ord i64)\n", "  (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n");
     let tag = concat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7)) ");
-    let ok_src = concat(ord, "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n", "(trait (Tag c) (tg ((x c)) -> i64))\n", ord_impl, "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n", "(impl (Show str) (def shw ((x str)) -> i64 2))\n", "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n", "  (ensures (and (>= result x) (>= result y)))\n", "  (if (>= (cmp x y) 0) x y))\n", "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n", "(def (flag (c Tag)) ((v c)) -> i64\n", "  (ensures (>= result 0))\n", "  (let ((r (tg v))) (if (>= r 0) r 0)))\n", "(def max-i64 ((p i64) (q i64)) -> i64\n", "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n", "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n", "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n", "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n", "(def cmp-direct ((p i64) (q i64)) -> i64\n", "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n", "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n", "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= result 1)) (shw (+ p 1)))\n", "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n", "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n");
+    let ok_src = concat(ord, "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n", "(trait (Tag c) (tg ((x c)) -> i64))\n", ord_impl, "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n", "(impl (Show str) (def shw ((x str)) -> i64 2))\n", "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n", "  (ensures (and (>= result x) (>= result y)))\n", "  (if (>= (cmp x y) 0) x y))\n", "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n", "(def (flag (c Tag)) ((v c)) -> i64\n", "  (ensures (>= result 0))\n", "  (let ((r (tg v))) (if (>= r 0) r 0)))\n", "(def max-i64 ((p i64) (q i64)) -> i64\n", "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n", "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n", "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n", "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n", "(def cmp-direct ((p i64) (q i64)) -> i64\n", "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n", "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n", "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= result 1)) (shw (+ p 1)))\n", "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n", "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n", "(def (ord-show (a Ord Show)) ((x a) (y a)) -> i64\n", "  (ensures (>= result 1))\n", "  (if (>= (cmp x y) 0) (shw x) (shw y)))\n", "(def use-ord-show ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (ord-show p q))\n", "(def ens-result-trait ((p i64)) -> i64\n", "  (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= (cmp result p) 0))\n", "  (+ p 1))\n", "(def ref-param-trait ((p i64 (> p 0))) -> i64 (ensures (>= result 1)) (shw p))\n", "(def parlet-rebind-trait ((x i64)) -> i64 (ensures (= result 2)) (par-let ((x \"k\")) (shw x)))\n");
     let ok_r = xan_verify_source(ok_src);
     let bad_srcs = vec![
         concat(ord, "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"),
@@ -22870,6 +23332,13 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
         concat("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def f () -> i64 (ensures (= result 2)) (case 'shw (shw 1) (else 2)))"),
         concat("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def f ((s sym)) -> i64 (ensures (= result 2)) (case s (shw 1) (else 2)))"),
         concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (let ((u v)) (cmp u u)))", " (def top ((n i64)) -> i64 (g n))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (par-let ((u v)) (cmp u u)))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (bind (u) (values v) (cmp u u)))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (cmp (if t v v) v))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (let ((u (if t v v))) (cmp u u)))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (f (a Ord)) ((x a)) -> i64 (cmp x x))", " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (f v))"),
+        concat(ord, ord_impl, "(def (f (a Ord Ord)) ((x a)) -> i64 (cmp x x))"),
+        concat(ord, ord_impl, "(trait (OnlyStr b) (os ((x b)) -> i64))", " (impl (OnlyStr str) (def os ((x str)) -> i64 0))", " (def (f (a Ord OnlyStr)) ((x a)) -> i64 (cmp x x))"),
         concat(ord, ord_impl, "(def __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 0)"),
         concat(ord, ord_impl, "(def h ((__xat_x i64)) -> i64 __xat_x)"),
         concat(ord, ord_impl, "(def (mx (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))", " (def h ((x i64)) -> i64 (mx__xat_i64 x x))"),
