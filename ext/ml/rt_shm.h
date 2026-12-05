@@ -324,6 +324,10 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uin
                     if (st->cu.cuMemcpyDtoH_v2(resp + RT_SHM_BIN_HDR, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
                         err_msg = "ERR_CUDA cuMemcpyDtoH_v2 failed";
                     }
+                } else if (s->is_mmap) {
+                    if (!rt_memcpy_sigbus_guarded(resp + RT_SHM_BIN_HDR, s->host_ptr, s->nbytes)) {
+                        err_msg = "ERR_IO binary download mmap I/O error (SIGBUS: backing file truncated)";
+                    }
                 } else {
                     memcpy(resp + RT_SHM_BIN_HDR, s->host_ptr, s->nbytes);
                 }

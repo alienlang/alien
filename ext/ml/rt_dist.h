@@ -2670,6 +2670,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                                        uint64_t *out_h, uint64_t *out_wire_bytes,
                                        char *errcode, char *errbuf, size_t errsz) {
     if (out_wire_bytes) *out_wire_bytes = 0;
+    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     if (qmode == RT_DIST_Q_F32) {
         RtDistGroup *pg0 = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
         if (!pg0) return false;

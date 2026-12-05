@@ -715,6 +715,19 @@ static void live_flash_interior(RtState *st) {
     }
     for (size_t i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
+
+/* DIST_ALLTOALLV_QUANT must honor dist_reject_capture during CUDA Graph capture. */
+static void qcomms_capture_case(RtState *st, const uint64_t *h) {
+    int64_t ss[1] = {16}, rs[1] = {16};
+    uint64_t out_h = 0, wire_b = 0;
+    CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+    code[0] = message[0] = '\0';
+    CHECK(!rt_dist_all_to_all_v_quant(st, 99, 1, h[0], RT_DIST_Q_BF16, 4, 1, ss, rs,
+                                      &out_h, &wire_b, code, message, sizeof(message)));
+    CHECK(strcmp(code, "ERR_INVALID_ARG") == 0 && strstr(message, "CUDA Graph capture") != NULL);
+    CHECK(out_h == 0 && wire_b == 0 && !st->poisoned);
+    CHECK(rt_cgraph_abort_capture(st));
+}
 #undef H
 
 static void mock_cases(RtState *st) {
@@ -729,6 +742,7 @@ static void mock_cases(RtState *st) {
     partial_cases(st, h);
     single_capture_cases(st, h);
     gemm_restore_case(st, h);
+    qcomms_capture_case(st, h);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 

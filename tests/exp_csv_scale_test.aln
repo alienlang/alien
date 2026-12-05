@@ -20,9 +20,26 @@
                   (equal (at rows 99999) (vec "123" "alpha" "7.5")))
            (best src (fx- left 1) (if (fx< ns fastest) ns fastest)) -1))))))
 
-;; Enforce a 100 ms parse budget for 100,000 rows and report measured throughput.
+;; Format parsed rows and check exact roundtrip; take the best sample to guard against O(N^2) buffer copies.
+(def- best-fmt ((rows (vec (vec str))) (want str) (left i64) (fastest i64)) -> i64 !io
+  (if (fx= left 0) fastest
+    (let* ((start (sys-time-ns)) (encoded (csv/csv-format rows)) (ns (fx- (sys-time-ns) start)))
+      (match encoded
+        ((res/Err _) -1)
+        ((res/Ok out)
+         (if (equal out want)
+           (best-fmt rows want (fx- left 1) (if (fx< ns fastest) ns fastest)) -1))))))
+
+;; Enforce 100 ms budgets for 100,000-row parse and format and report measured throughput.
 (def main () -> str !io
-  (let* ((src (fixture "123,alpha,7.5\r\n" 100000)) (ns (best src 5 1000000000)))
-    (if (and (fx>= ns 0) (fx< ns 100000000))
-      (cat "CSV_SCALE_OK " (str (len src)) " bytes, 100000 rows, " (str ns) " ns")
-      (cat "FAIL: 100k-row CSV parse ns=" (str ns)))))
+  (let* ((src (fixture "123,alpha,7.5\r\n" 100000))
+         (ns (best src 5 1000000000)))
+    (if (or (fx< ns 0) (fx>= ns 100000000))
+      (cat "FAIL: 100k-row CSV parse ns=" (str ns))
+      (match (csv/csv-parse src)
+        ((res/Err m) (cat "FAIL: 100k-row CSV parse err=" m))
+        ((res/Ok rows)
+         (let ((fns (best-fmt rows src 5 1000000000)))
+           (if (and (fx>= fns 0) (fx< fns 100000000))
+             (cat "CSV_SCALE_OK " (str (len src)) " bytes, 100000 rows, parse=" (str ns) " ns, fmt=" (str fns) " ns")
+             (cat "FAIL: 100k-row CSV format ns=" (str fns)))))))))

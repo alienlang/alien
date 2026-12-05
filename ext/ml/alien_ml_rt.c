@@ -3349,6 +3349,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
                     return true;
                 }
                 src = tmp;
+            } else if (s->nbytes > 0 && s->is_mmap) {
+                if (!rt_memcpy_sigbus_guarded(tmp, s->host_ptr, s->nbytes)) {
+                    send_err(fd, req_id, 0, "ERR_IO",
+                             "DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)");
+                    return true;
+                }
+                src = tmp;
             }
             char payload[512 * 2 + 48];
             int pfx = snprintf(payload, sizeof(payload), "INLINE %zu", s->nbytes);
