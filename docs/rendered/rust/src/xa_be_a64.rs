@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1033 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1040 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2419,19 +2419,32 @@ pub fn xa_be_a64_obj_collect_bss_defs(pairs: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
+/// Build a map of symbol name -> computed byte size from .text symbol definition records.
+pub fn xa_be_a64_obj_sym_size_map(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else {
+        let d = head(defs);
+        xa_be_a64_obj_sym_size_map(tail(defs), map_put(acc, xa_obj_sym_name(d), xa_obj_sym_size(d)))
+    }
+}
+
 /// Resolve user-supplied global-defs entries (5-tuple, (c-name . lbl-name), or string) to ObjBundle sym records.
-pub fn xa_be_a64_obj_resolve_globals(gdefs: Val, text_lbls: Val, data_lbls: Val, bss_lbls: Val, acc: Val) -> Val {
+pub fn xa_be_a64_obj_resolve_globals(gdefs: Val, text_lbls: Val, data_lbls: Val, bss_lbls: Val, t_sz_m: Val, acc: Val) -> Val {
     if gdefs.is_none() {
         reverse(acc)
     } else {
         let g = head(gdefs);
         if (pairp(g) && (xa_list_len(g) >= 5) && numberp(xa_obj_sym_off(g))) {
-            xa_be_a64_obj_resolve_globals(tail(gdefs), text_lbls, data_lbls, bss_lbls, cons(g, acc))
+            xa_be_a64_obj_resolve_globals(tail(gdefs), text_lbls, data_lbls, bss_lbls, t_sz_m, cons(g, acc))
         } else {
             let cname = (if stringp(g) { g } else { (if (pairp(g) && (xa_list_len(g) >= 5)) { xa_obj_sym_name(g) } else { (if pairp(g) { head(g) } else { panic!("{}", "xa-be-a64-emit-obj-bundle: invalid global-def") }) }) });
             let lname = (if stringp(g) { g } else { (if (pairp(g) && (xa_list_len(g) >= 5)) { (if stringp(xa_obj_sym_off(g)) { xa_obj_sym_off(g) } else { cname }) } else { (if pairp(g) { tail(g) } else { cname }) }) });
-            let sym_2 = (if text_lbls.contains_key(lname) { xa_obj_mk_sym(cname, sym("text"), head(text_lbls.get(lname)), 0, sym("func")) } else { (if data_lbls.contains_key(lname) { xa_obj_mk_sym(cname, sym("data"), head(data_lbls.get(lname)), 0, sym("obj")) } else { (if bss_lbls.contains_key(lname) { xa_obj_mk_sym(cname, sym("bss"), bss_lbls.get(lname), 0, sym("obj")) } else { panic!("{}", concat("xa-be-a64-emit-obj-bundle: global symbol not defined: ", lname.to_string())) }) }) });
-            xa_be_a64_obj_resolve_globals(tail(gdefs), text_lbls, data_lbls, bss_lbls, cons(sym_2, acc))
+            let sym_2 = (if text_lbls.contains_key(lname) { {
+                let sz = (if t_sz_m.contains_key(lname) { t_sz_m.get(lname) } else { 0 });
+                xa_obj_mk_sym(cname, sym("text"), head(text_lbls.get(lname)), sz, sym("func"))
+            } } else { (if data_lbls.contains_key(lname) { xa_obj_mk_sym(cname, sym("data"), head(data_lbls.get(lname)), 0, sym("obj")) } else { (if bss_lbls.contains_key(lname) { xa_obj_mk_sym(cname, sym("bss"), bss_lbls.get(lname), 0, sym("obj")) } else { panic!("{}", concat("xa-be-a64-emit-obj-bundle: global symbol not defined: ", lname.to_string())) }) }) });
+            xa_be_a64_obj_resolve_globals(tail(gdefs), text_lbls, data_lbls, bss_lbls, t_sz_m, cons(sym_2, acc))
         }
     }
 }
@@ -2573,9 +2586,58 @@ pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls
     }
 }
 
+/// Attach optional human-readable display names and accurate function st_size to AArch64 .text symbol records.
+pub fn xa_be_a64_obj_apply_sym_names(syms: Val, text_sz: Val, name_m: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(syms);
+        let nm = nth(0, s);
+        let off = nth(2, s);
+        let dot_p = ((nm.len() > 0) && (al_at(nm, 0) == 46));
+        let sz = if al_truthy(dot_p) {
+            0
+        } else {
+            {
+                let nxt = xa_be_a64_obj_next_nondot_off(tail(syms), text_sz);
+                if (nxt > off) {
+                    al_wrap((nxt - off))
+                } else {
+                    0
+                }
+            }
+        };
+        let hit = (if name_m.is_none() { None } else { name_m.get(nm) });
+        xa_be_a64_obj_apply_sym_names(tail(syms), text_sz, name_m, cons(
+            if stringp(hit) {
+                vec![nm, nth(1, s), off, sz, nth(4, s), hit]
+            } else {
+                vec![nm, nth(1, s), off, sz, nth(4, s)]
+            },
+            acc
+        ))
+    }
+}
+
+/// Find the offset of the next non-dot symbol record in syms, or sec-end if none.
+pub fn xa_be_a64_obj_next_nondot_off(syms: Val, sec_end: Val) -> Val {
+    if syms.is_none() {
+        sec_end
+    } else {
+        let s = head(syms);
+        let nm = nth(0, s);
+        if ((nm.len() > 0) && (al_at(nm, 0) == 46)) {
+            xa_be_a64_obj_next_nondot_off(tail(syms), sec_end)
+        } else {
+            nth(2, s)
+        }
+    }
+}
+
 /// Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 pub fn xa_be_a64_emit_obj_bundle(code_forms: Val, data_forms: Val, bss_size: Val, global_defs: Val, ext_syms: Val, tgt_desc: Val, opts: Val) -> Val {
     let cinfo = xa_be_a64_layout_code_fixpoint(code_forms, 0, 0);
+    let text_sz = nth(0, cinfo);
     let text_lbls = nth(1, cinfo);
     let wcode = nth(2, cinfo);
     let dlay = xa_be_a64_layout_loop(data_forms, 0, 0, None, HashMap::new());
@@ -2594,11 +2656,14 @@ pub fn xa_be_a64_emit_obj_bundle(code_forms: Val, data_forms: Val, bss_size: Val
     let dmap = xa_obj_map_num_drelocs(tail(dres), text_lbls, data_lbls, nth(2, tmap), nth(1, tmap), None);
     let text_relocs = nth(0, tmap);
     let data_relocs = nth(0, dmap);
-    let t_defs = xa_be_a64_obj_collect_defs(wcode, sym("text"), text_lbls, sym("func"), HashMap::new(), None);
+    let sym_names = xa_be_a64_obj_opt(opts, sym("sym-names"), None);
+    let t_defs0 = xa_be_a64_obj_collect_defs(wcode, sym("text"), text_lbls, sym("func"), HashMap::new(), None);
+    let t_defs = xa_be_a64_obj_apply_sym_names(t_defs0, text_sz, sym_names, None);
     let d_defs = xa_be_a64_obj_collect_defs(data_forms, sym("data"), data_lbls, sym("obj"), HashMap::new(), None);
     let b_defs = xa_be_a64_obj_collect_bss_defs(bss_pairs, HashMap::new(), None);
     let local_defs = xa_append_fast(t_defs, xa_append_fast(d_defs, xa_append_fast(b_defs, reverse(nth(1, dmap)))));
-    let resolved_globals = xa_be_a64_obj_resolve_globals(global_defs, text_lbls, data_lbls, bss_lbls, None);
+    let t_sz_m = xa_be_a64_obj_sym_size_map(t_defs, HashMap::new());
+    let resolved_globals = xa_be_a64_obj_resolve_globals(global_defs, text_lbls, data_lbls, bss_lbls, t_sz_m, None);
     let os = xa_tgt_os(tgt_desc);
     let obj_fmt = xa_tgt_obj_fmt(tgt_desc);
     let lib_p = xa_be_a64_obj_opt(opts, sym("lib-p"), None);
@@ -10196,8 +10261,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_u8_vec_ref") ||
                 (rt_name == "rt_b_unix_write") ||
                 (rt_name == "rt_b_write_file") ||
-                (rt_name == "rt_call_clo_vec") ||
-                (rt_name == "rt_ffi_free_buf")) {
+                (rt_name == "rt_call_clo_vec")) {
                 2
             } else if ((rt_name == "rt_b_u8_vec_set") ||
                 (rt_name == "rt_fbip_map_put") ||
@@ -10224,7 +10288,6 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_sys_readdir") ||
                 (rt_name == "rt_b_unix_accept") ||
                 (rt_name == "rt_b_unix_listen") ||
-                (rt_name == "rt_ffi_alloc_buf") ||
                 (rt_name == "rt_unwind_return")) {
                 1
             } else if ((rt_name == "rt_b_append_file") ||
@@ -10328,9 +10391,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_map_get_sym_raw") ||
                 (rt_name == "rt_b_map_has_sym_raw")) {
                 2
-            } else if ((rt_name == "rt_b_bytes_find_byte") ||
-                (rt_name == "rt_b_bytes_patch_u32") ||
-                (rt_name == "rt_b_sys_fd_read_ptr")) {
+            } else if ((rt_name == "rt_b_bytes_find_byte") || (rt_name == "rt_b_bytes_patch_u32")) {
                 3
             } else if (rt_name == "rt_map_get_str_range") {
                 4
@@ -10345,7 +10406,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_symbol_to_string") ||
                 (rt_name == "rt_b_u8_vec_from_list")) {
                 1
-            } else if ((rt_name == "rt_b_bytes_write_file") || (rt_name == "rt_b_sys_fd_write_ptr")) {
+            } else if (rt_name == "rt_b_bytes_write_file") {
                 3
             } else {
                 -1
@@ -10357,8 +10418,6 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_i32_vec_from_list") ||
                 (rt_name == "rt_b_i64_vec_from_list")) {
                 1
-            } else if (rt_name == "rt_b_sys_fd_read_bytes") {
-                2
             } else if (rt_name == "rt_sha256_blocks_shani") {
                 3
             } else {
@@ -10368,8 +10427,6 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         23 => {
             if (rt_name == "rt_b_unix_write_bounded") {
                 3
-            } else if (rt_name == "rt_b_sys_fd_write_bytes") {
-                4
             } else {
                 -1
             }
@@ -10377,13 +10434,6 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         24 => {
             if (rt_name == "rt_arena_unwind_to_depth") {
                 2
-            } else {
-                -1
-            }
-        }
-        26 => {
-            if (rt_name == "rt_b_sys_fd_read_exact_ptr") {
-                3
             } else {
                 -1
             }
@@ -27707,6 +27757,8 @@ pub fn xa_be_a64_rt_data_pal(apple_p: Val) -> Val {
             vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_init_state"],
             vec![sym("u64"), 0],
+            vec![sym("lbl"), "rt_lib_err_active"],
+            vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_init_owner"],
             vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_tc_count"],
@@ -31584,8 +31636,82 @@ pub fn xa_be_a64_tramp_init_gc_slots(i: Val, m: Val, acc: Val) -> Val {
     }
 }
 
-/// Marshal incoming C arguments from `[sp + base + 160..287]` into Alien `val`s stored in counted GC slots.
-pub fn xa_be_a64_tramp_marshal_args(params: Val, idx: Val, gidx: Val, fidx: Val, base: Val, acc: Val) -> Val {
+/// Count GPR and FPR argument slots required by an AArch64 export-c parameter list, returning (ngpr . nfpr).
+pub fn xa_be_a64_tramp_count_args(params: Val, gi: Val, fi: Val) -> Val {
+    if params.is_none() {
+        cons(gi, fi)
+    } else {
+        let p = head(params);
+        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
+        if ((fty == "f64") || (fty == "f32")) {
+            xa_be_a64_tramp_count_args(tail(params), gi, al_wrap((fi + 1)))
+        } else {
+            xa_be_a64_tramp_count_args(tail(params), al_wrap((gi + 1)), fi)
+        }
+    }
+}
+
+/// Emit leaf-pure AArch64 argument range checks without modifying x0..x7; branch to lslow on overflow.
+pub fn xa_be_a64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let p = head(params);
+        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
+        if (fty == "i64") {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ubfm"), 16, gi, 61, 60], __th_1);
+            let __th_3 = cons(vec![sym("sbfm"), 16, 16, 3, 63], __th_2);
+            let __th_4 = cons(vec![sym("cmp-r"), 16, gi], __th_3);
+            let __th_5 = cons(vec![sym("bcond"), "ne", lslow], __th_4);
+            xa_be_a64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_5)
+        } else if ((fty == "u64") || (fty == "c-ptr")) {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ubfm"), 16, gi, 60, 63], __th_1);
+            let __th_3 = cons(vec![sym("cbnz"), 16, lslow], __th_2);
+            xa_be_a64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_3)
+        } else {
+            xa_be_a64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
+        }
+    }
+}
+
+/// Tag validated leaf-pure C scalar arguments in-place in AAPCS64 GPRs (x0..x7).
+pub fn xa_be_a64_tramp_leaf_tag_args(params: Val, gi: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let p = head(params);
+        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
+        if ((fty == "i64") || (fty == "u64") || (fty == "c-ptr")) {
+            xa_be_a64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), cons(vec![sym("ubfm"), gi, gi, 61, 60], acc))
+        } else if (fty == "i32") {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("sbfm"), gi, gi, 0, 31], __th_1);
+            let __th_3 = cons(vec![sym("ubfm"), gi, gi, 61, 60], __th_2);
+            xa_be_a64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_3)
+        } else if (fty == "u32") {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ubfm"), gi, gi, 0, 31], __th_1);
+            let __th_3 = cons(vec![sym("ubfm"), gi, gi, 61, 60], __th_2);
+            xa_be_a64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_3)
+        } else if (fty == "bool") {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ubfm"), gi, gi, 0, 7], __th_1);
+            let __th_3 = cons(vec![sym("adr-ldr-x"), 16, "rt_val_t"], __th_2);
+            let __th_4 = cons(vec![sym("movz"), 17, 7, 0], __th_3);
+            let __th_5 = cons(vec![sym("cmp-i"), gi, 0], __th_4);
+            let __th_6 = cons(vec![sym("csel"), gi, 16, 17, "ne"], __th_5);
+            xa_be_a64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_6)
+        } else {
+            panic!("{}", concat("xa-be-a64-tramp-leaf-tag-args: unsupported type: ", fty));
+        }
+    }
+}
+
+/// Marshal incoming C arguments from `[sp + base + 160..287]` into Alien `val`s stored in counted GC slots,
+/// inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
+pub fn xa_be_a64_tramp_marshal_args(params: Val, idx: Val, gidx: Val, fidx: Val, base: Val, c_sym: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
@@ -31595,29 +31721,45 @@ pub fn xa_be_a64_tramp_marshal_args(params: Val, idx: Val, gidx: Val, fidx: Val,
         let gpr_off = al_wrap((base + al_wrap((160 + al_wrap((gidx * 8))))));
         let fpr_off = al_wrap((base + al_wrap((224 + al_wrap((fidx * 8))))));
         if (fty == "i64") {
+            let l_dn = concat(".Ltramp_ai64_", concat(c_sym, concat("_", idx.to_string())));
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, __th_1);
-            let __th_3 = cons(vec![sym("bl"), "rt_ffi_i64_to_val"], __th_2);
-            let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_4)
+            let __th_3 = cons(vec![sym("ubfm"), 16, 0, 61, 60], __th_2);
+            let __th_4 = cons(vec![sym("sbfm"), 17, 16, 3, 63], __th_3);
+            let __th_5 = cons(vec![sym("cmp-r"), 17, 0], __th_4);
+            let __th_6 = cons(vec![sym("bcond"), "ne", concat(l_dn, "_s")], __th_5);
+            let __th_7 = cons(vec![sym("mov-rr"), 0, 16], __th_6);
+            let __th_8 = cons(vec![sym("b"), l_dn], __th_7);
+            let __th_9 = cons(vec![sym("lbl"), concat(l_dn, "_s")], __th_8);
+            let __th_10 = cons(vec![sym("bl"), "rt_ffi_i64_to_val"], __th_9);
+            let __th_11 = cons(vec![sym("lbl"), l_dn], __th_10);
+            let __th_12 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_11);
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_12)
         } else if ((fty == "u64") || (fty == "c-ptr")) {
+            let l_dn = concat(".Ltramp_au64_", concat(c_sym, concat("_", idx.to_string())));
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, __th_1);
-            let __th_3 = cons(vec![sym("bl"), "rt_ffi_u64_to_val"], __th_2);
-            let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_4)
+            let __th_3 = cons(vec![sym("ubfm"), 16, 0, 60, 63], __th_2);
+            let __th_4 = cons(vec![sym("cbnz"), 16, concat(l_dn, "_s")], __th_3);
+            let __th_5 = cons(vec![sym("ubfm"), 0, 0, 61, 60], __th_4);
+            let __th_6 = cons(vec![sym("b"), l_dn], __th_5);
+            let __th_7 = cons(vec![sym("lbl"), concat(l_dn, "_s")], __th_6);
+            let __th_8 = cons(vec![sym("bl"), "rt_ffi_u64_to_val"], __th_7);
+            let __th_9 = cons(vec![sym("lbl"), l_dn], __th_8);
+            let __th_10 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_9);
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_10)
         } else if (fty == "i32") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("sw"), 0, 31, gpr_off, 17, __th_1);
             let __th_3 = cons(vec![sym("ubfm"), 0, 0, 61, 60], __th_2);
             let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_4)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_4)
         } else if (fty == "u32") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("w"), 0, 31, gpr_off, 17, __th_1);
             let __th_3 = cons(vec![sym("ubfm"), 0, 0, 61, 60], __th_2);
             let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_4)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_4)
         } else if (fty == "bool") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("b"), 0, 31, gpr_off, 17, __th_1);
@@ -31626,26 +31768,26 @@ pub fn xa_be_a64_tramp_marshal_args(params: Val, idx: Val, gidx: Val, fidx: Val,
             let __th_5 = cons(vec![sym("cmp-i"), 0, 0], __th_4);
             let __th_6 = cons(vec![sym("csel"), 0, 16, 17, "ne"], __th_5);
             let __th_7 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_6);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_7)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_7)
         } else if (fty == "f64") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("d"), 0, 31, fpr_off, 17, __th_1);
             let __th_3 = cons(vec![sym("bl"), "rt_ffi_box_f64"], __th_2);
             let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, __th_4)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, c_sym, __th_4)
         } else if (fty == "f32") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("s"), 0, 31, fpr_off, 17, __th_1);
             let __th_3 = cons(vec![sym("fcvt-ds"), 0, 0], __th_2);
             let __th_4 = cons(vec![sym("bl"), "rt_ffi_box_f64"], __th_3);
             let __th_5 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_4);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, __th_5)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, c_sym, __th_5)
         } else if (fty == "c-str") {
             let __th_1 = acc;
             let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, __th_1);
             let __th_3 = cons(vec![sym("bl"), "rt_ffi_cstr_to_val"], __th_2);
             let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, __th_3);
-            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, __th_4)
+            xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, c_sym, __th_4)
         } else {
             panic!("{}", concat("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: ", fty.to_string()));
         }
@@ -31675,14 +31817,36 @@ pub fn xa_be_a64_tramp_load_alien_args(i: Val, m: Val, acc: Val) -> Val {
     }
 }
 
-/// Marshal an Alien return `val` in `x0` to C ABI (`x0`, `d0`, `s0`, or void) and save across cleanup.
-pub fn xa_be_a64_tramp_marshal_ret(ret_ty: Val, ret_off: Val, acc: Val) -> Val {
+/// Marshal an Alien return `val` in `x0` to C ABI (`x0`, `d0`, `s0`, or void) and save across cleanup,
+/// inlining the fixnum fast path for i64/u64/c-ptr returns.
+pub fn xa_be_a64_tramp_marshal_ret(ret_ty: Val, ret_off: Val, c_sym: Val, acc: Val) -> Val {
     if (ret_ty == "void") {
         acc
     } else if (ret_ty == "i64") {
-        xa_be_a64_emit_store_off_onto(sym("x"), 0, 31, ret_off, 17, cons(vec![sym("bl"), "rt_ffi_val_to_i64"], acc))
+        let l_sl = concat(".Ltramp_ri64s_", c_sym);
+        let l_dn = concat(".Ltramp_ri64d_", c_sym);
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("ubfm"), 16, 0, 0, 2], __th_1);
+        let __th_3 = cons(vec![sym("cbnz"), 16, l_sl], __th_2);
+        let __th_4 = cons(vec![sym("sbfm"), 0, 0, 3, 63], __th_3);
+        let __th_5 = cons(vec![sym("b"), l_dn], __th_4);
+        let __th_6 = cons(vec![sym("lbl"), l_sl], __th_5);
+        let __th_7 = cons(vec![sym("bl"), "rt_ffi_val_to_i64"], __th_6);
+        let __th_8 = cons(vec![sym("lbl"), l_dn], __th_7);
+        xa_be_a64_emit_store_off_onto(sym("x"), 0, 31, ret_off, 17, __th_8)
     } else if ((ret_ty == "u64") || (ret_ty == "c-ptr")) {
-        xa_be_a64_emit_store_off_onto(sym("x"), 0, 31, ret_off, 17, cons(vec![sym("bl"), "rt_ffi_val_to_u64"], acc))
+        let l_sl = concat(".Ltramp_ru64s_", c_sym);
+        let l_dn = concat(".Ltramp_ru64d_", c_sym);
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("ubfm"), 16, 0, 0, 2], __th_1);
+        let __th_3 = cons(vec![sym("cbnz"), 16, l_sl], __th_2);
+        let __th_4 = cons(vec![sym("tbnz"), 0, 63, l_sl], __th_3);
+        let __th_5 = cons(vec![sym("sbfm"), 0, 0, 3, 63], __th_4);
+        let __th_6 = cons(vec![sym("b"), l_dn], __th_5);
+        let __th_7 = cons(vec![sym("lbl"), l_sl], __th_6);
+        let __th_8 = cons(vec![sym("bl"), "rt_ffi_val_to_u64"], __th_7);
+        let __th_9 = cons(vec![sym("lbl"), l_dn], __th_8);
+        xa_be_a64_emit_store_off_onto(sym("x"), 0, 31, ret_off, 17, __th_9)
     } else if (ret_ty == "i32") {
         xa_be_a64_emit_store_off_onto(sym("x"), 0, 31, ret_off, 17, cons(vec![sym("bl"), "rt_ffi_val_to_i32"], acc))
     } else if (ret_ty == "u32") {
@@ -31715,9 +31879,9 @@ pub fn xa_be_a64_tramp_zero_ret(ret_ty: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl, with hard-terminated
-/// counted Alien frame (`[tramp_fp]=0`), root scrubbing, reentrant TC save/restore, and x18 preservation.
-pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val) -> Val {
+/// Emit an AArch64 C-ABI export trampoline with optional TC-free leaf-pure fast path (leaf-lbl),
+/// non-reentrant fast path (TC[70040]==0 && TC[70072]==0), and inline TC[70064] cleanup guard.
+pub fn xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val, leaf_lbl: Val) -> Val {
     let c_sym = xa_ffi_exp_c_sym(export_decl);
     let alien_fn = if stringp(alien_fn_lbl) {
         alien_fn_lbl
@@ -31727,13 +31891,30 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl);
     let m = xa_list_len(params);
+    let arg_cnts = xa_be_a64_tramp_count_args(params, 0, 0);
+    let ngpr = head(arg_cnts);
+    let nfpr = tail(arg_cnts);
     let gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16);
     let tramp_fp_off = al_wrap((gc_bytes - 16));
     let base = gc_bytes;
-    let frame_sz = al_wrap((base + 416));
+    let frame_sz = al_wrap((base + 432));
     let ret_off = al_wrap((base + 408));
+    let reent_off = al_wrap((base + 416));
+    let slow_lbl = concat(".Ltramp_slow_", c_sym);
     let fail_lbl = concat(".Ltramp_fail_", c_sym);
-    let catch_lbl = concat(".Ltramp_catch_", c_sym);
+    let reent_in_lbl = concat(".Ltramp_rin_", c_sym);
+    let body_lbl = concat(".Ltramp_body_", c_sym);
+    let clr_f_lbl = concat(".Ltramp_clrf_", c_sym);
+    let clr_r_lbl = concat(".Ltramp_clrr_", c_sym);
+    let cln_f_lbl = concat(".Ltramp_clnf_", c_sym);
+    let cln_r_lbl = concat(".Ltramp_clnr_", c_sym);
+    let clr_exf_lbl = concat(".Ltramp_cexf_", c_sym);
+    let clr_exr_lbl = concat(".Ltramp_cexr_", c_sym);
+    let reent_ex_lbl = concat(".Ltramp_rex_", c_sym);
+    let ret_ok_lbl = concat(".Ltramp_rok_", c_sym);
+    let catch_f_lbl = concat(".Ltramp_catf_", c_sym);
+    let catch_r_lbl = concat(".Ltramp_catr_", c_sym);
+    let catch_epi_lbl = concat(".Ltramp_cepi_", c_sym);
     let epi_lbl = concat(".Ltramp_epi_", c_sym);
     let cb_zero = concat(".Ltramp_cbz_", c_sym);
     let cb_nj = concat(".Ltramp_cbn_", c_sym);
@@ -31743,10 +31924,49 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
         xa_be_a64_tramp_reg_pairs(19, 28, al_wrap((base + 16)), None)
     );
     let c_fprs = xa_be_a64_tramp_reg_pairs(8, 15, al_wrap((base + 96)), None);
-    let in_gprs = xa_be_a64_tramp_reg_pairs(0, 7, al_wrap((base + 160)), None);
-    let in_fprs = xa_be_a64_tramp_reg_pairs(0, 7, al_wrap((base + 224)), None);
+    let in_gprs = if (ngpr > 0) {
+        xa_be_a64_tramp_reg_pairs(0, al_wrap(((if (ngpr > 8) { 8 } else { ngpr }) - 1)), al_wrap((base + 160)), None)
+    } else {
+        None
+    };
+    let in_fprs = if (nfpr > 0) {
+        xa_be_a64_tramp_reg_pairs(0, al_wrap(((if (nfpr > 8) { 8 } else { nfpr }) - 1)), al_wrap((base + 224)), None)
+    } else {
+        None
+    };
     let tc_specs = xa_be_a64_tramp_tc_specs();
-    let a0 = vec![vec![sym("lbl"), c_sym]];
+    let a0 = if stringp(leaf_lbl) {
+        {
+            let lf0 = {
+                let __th_1 = vec![vec![sym("lbl"), c_sym]];
+                let __th_2 = cons(vec![sym("adr-lbl"), 16, "rt_lib_init_state"], __th_1);
+                let __th_3 = cons(vec![sym("ldar-x"), 16, 16], __th_2);
+                let __th_4 = cons(vec![sym("cmp-i"), 16, 1], __th_3);
+                let __th_5 = cons(vec![sym("bcond"), "ne", slow_lbl], __th_4);
+                let __th_6 = cons(vec![sym("adr-lbl"), 16, "rt_lib_err_active"], __th_5);
+                let __th_7 = cons(vec![sym("ldar-x"), 16, 16], __th_6);
+                cons(vec![sym("cbnz"), 16, slow_lbl], __th_7)
+            };
+            let lf1 = xa_be_a64_tramp_leaf_chk_args(params, 0, slow_lbl, lf0);
+            let lf2 = xa_be_a64_tramp_leaf_tag_args(params, 0, lf1);
+            let lf3 = {
+                let __th_1 = lf2;
+                let __th_2 = cons(vec![sym("sub-i"), 31, 31, 16], __th_1);
+                let __th_3 = cons(vec![sym("str-x"), 30, 31, 0], __th_2);
+                let __th_4 = cons(vec![sym("bl"), leaf_lbl], __th_3);
+                let __th_5 = cons(vec![sym("ldr-x"), 30, 31, 0], __th_4);
+                cons(vec![sym("add-i"), 31, 31, 16], __th_5)
+            };
+            let lf4 = (if (ret_ty == "void") { lf3 } else { (if (ret_ty == "i64") { cons(vec![sym("sbfm"), 0, 0, 3, 63], lf3) } else { (if (ret_ty == "bool") { {
+                let __th_1 = lf3;
+                let __th_2 = cons(vec![sym("cmp-i"), 0, 7], __th_1);
+                cons(vec![sym("cset"), 0, "ne"], __th_2)
+            } } else { lf3 }) }) });
+            cons(vec![sym("lbl"), slow_lbl], cons(vec![sym("ret")], lf4))
+        }
+    } else {
+        vec![vec![sym("lbl"), c_sym]]
+    };
     let a1 = xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - frame_sz)), 17, a0);
     let a2 = xa_be_a64_tramp_save_regs(sym("x"), c_gprs, a1);
     let a3 = xa_be_a64_tramp_save_regs(sym("d"), c_fprs, a2);
@@ -31762,14 +31982,6 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
     };
     let a7 = {
         let __th_1 = a6;
-        let __th_2 = xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_1);
-        let __th_3 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_2);
-        let __th_4 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_3);
-        let __th_5 = cons(vec![sym("add-i"), 16, 16, 1], __th_4);
-        xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_5)
-    };
-    let a8 = {
-        let __th_1 = a7;
         let __th_2 = xa_be_a64_emit_add_off_onto(29, 31, tramp_fp_off, 17, __th_1);
         let __th_3 = cons(vec![sym("str-x"), 31, 29, 0], __th_2);
         let __th_4 = xa_be_a64_emit_imm64_onto(16, m, __th_3);
@@ -31781,12 +31993,60 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
         let __th_10 = cons(vec![sym("movz"), 21, 7, 0], __th_9);
         cons(vec![sym("movz"), 22, 7, 0], __th_10)
     };
+    let a8 = {
+        let __th_1 = a7;
+        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_1);
+        let __th_3 = xa_be_a64_emit_load_off_onto(sym("x"), 9, 28, 70072, 17, __th_2);
+        let __th_4 = cons(vec![sym("orr-r"), 16, 16, 9], __th_3);
+        let __th_5 = cons(vec![sym("cbnz"), 16, reent_in_lbl], __th_4);
+        let __th_6 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 31, reent_off, 17, __th_5);
+        let __th_7 = cons(vec![sym("movz"), 16, 1, 0], __th_6);
+        let __th_8 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_7);
+        let __th_9 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_8);
+        let __th_10 = cons(vec![sym("cbz"), 16, clr_f_lbl], __th_9);
+        let __th_11 = cons(vec![sym("bl"), "rt_ffi_clear_last_err"], __th_10);
+        let __th_12 = cons(vec![sym("lbl"), clr_f_lbl], __th_11);
+        let __th_13 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 320, 17, __th_12);
+        let __th_14 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 31, al_wrap((base + 304)), 17, __th_13);
+        let __th_15 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 504, 17, __th_14);
+        let __th_16 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 31, al_wrap((base + 312)), 17, __th_15);
+        let __th_17 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 65496, 17, __th_16);
+        let __th_18 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 31, al_wrap((base + 368)), 17, __th_17);
+        let __th_19 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 216, 17, __th_18);
+        let __th_20 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 31, al_wrap((base + 384)), 17, __th_19);
+        let __th_21 = xa_be_a64_emit_store_off_onto(sym("x"), 29, 28, 344, 17, __th_20);
+        let __th_22 = cons(vec![sym("add-i"), 16, 31, 0], __th_21);
+        let __th_23 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 352, 17, __th_22);
+        let __th_24 = cons(vec![sym("adr-lbl"), 16, catch_f_lbl], __th_23);
+        let __th_25 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 360, 17, __th_24);
+        let __th_26 = cons(vec![sym("add-i12"), 10, 28, 2], __th_25);
+        let __th_27 = cons(vec![sym("add-i"), 10, 10, 512], __th_26);
+        let __th_28 = cons(vec![sym("str-x"), 31, 10, 0], __th_27);
+        let __th_29 = cons(vec![sym("str-x"), 29, 10, 8], __th_28);
+        let __th_30 = cons(vec![sym("add-i"), 16, 31, 0], __th_29);
+        let __th_31 = cons(vec![sym("str-x"), 16, 10, 16], __th_30);
+        let __th_32 = cons(vec![sym("adr-lbl"), 16, "rt_bad_ret"], __th_31);
+        let __th_33 = cons(vec![sym("str-x"), 16, 10, 24], __th_32);
+        let __th_34 = cons(vec![sym("str-x"), 10, 28, 208], __th_33);
+        let __th_35 = cons(vec![sym("b"), body_lbl], __th_34);
+        let __th_36 = cons(vec![sym("lbl"), reent_in_lbl], __th_35);
+        let __th_37 = cons(vec![sym("movz"), 16, 1, 0], __th_36);
+        let __th_38 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 31, reent_off, 17, __th_37);
+        let __th_39 = xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_38);
+        let __th_40 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_39);
+        let __th_41 = cons(vec![sym("cbz"), 16, clr_r_lbl], __th_40);
+        let __th_42 = cons(vec![sym("bl"), "rt_ffi_clear_last_err"], __th_41);
+        let __th_43 = cons(vec![sym("lbl"), clr_r_lbl], __th_42);
+        let __th_44 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_43);
+        let __th_45 = cons(vec![sym("add-i"), 16, 16, 1], __th_44);
+        xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_45)
+    };
     let a9 = {
         let __th_1 = a8;
         let __th_2 = xa_be_a64_emit_store_off_onto(sym("x"), 29, 28, 344, 17, __th_1);
         let __th_3 = cons(vec![sym("add-i"), 16, 31, 0], __th_2);
         let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 352, 17, __th_3);
-        let __th_5 = cons(vec![sym("adr-lbl"), 16, catch_lbl], __th_4);
+        let __th_5 = cons(vec![sym("adr-lbl"), 16, catch_r_lbl], __th_4);
         let __th_6 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 360, 17, __th_5);
         let __th_7 = cons(vec![sym("ldr-x"), 9, 28, 208], __th_6);
         let __th_8 = cons(vec![sym("cmp-i"), 9, 0], __th_7);
@@ -31814,32 +32074,104 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
         let __th_30 = cons(vec![sym("str-x"), 16, 10, 16], __th_29);
         let __th_31 = cons(vec![sym("adr-lbl"), 16, "rt_bad_ret"], __th_30);
         let __th_32 = cons(vec![sym("str-x"), 16, 10, 24], __th_31);
-        cons(vec![sym("str-x"), 10, 28, 208], __th_32)
+        let __th_33 = cons(vec![sym("str-x"), 10, 28, 208], __th_32);
+        cons(vec![sym("lbl"), body_lbl], __th_33)
     };
     let a10 = {
         let __th_1 = a9;
-        let __th_2 = xa_be_a64_tramp_marshal_args(params, 0, 0, 0, base, __th_1);
+        let __th_2 = xa_be_a64_tramp_marshal_args(params, 0, 0, 0, base, c_sym, __th_1);
         let __th_3 = xa_be_a64_tramp_load_alien_args(0, m, __th_2);
         let __th_4 = cons(vec![sym("bl"), alien_fn], __th_3);
-        xa_be_a64_tramp_marshal_ret(ret_ty, ret_off, __th_4)
+        xa_be_a64_tramp_marshal_ret(ret_ty, ret_off, c_sym, __th_4)
     };
-    let a11 = {
+    let a11f = {
         let __th_1 = a10;
-        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_1);
-        let __th_3 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
-        let __th_4 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_3);
-        let __th_5 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_4);
-        let __th_6 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_5);
-        let __th_7 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_6);
-        let __th_8 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_7);
-        let __th_9 = cons(vec![sym("sub-i"), 16, 16, 1], __th_8);
-        xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_9)
+        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, reent_off, 17, __th_1);
+        let __th_3 = cons(vec![sym("cbnz"), 16, reent_ex_lbl], __th_2);
+        let __th_4 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70064, 17, __th_3);
+        let __th_5 = cons(vec![sym("cbz"), 16, cln_f_lbl], __th_4);
+        let __th_6 = cons(vec![sym("movz"), 0, 0, 0], __th_5);
+        let __th_7 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_6);
+        let __th_8 = cons(vec![sym("lbl"), cln_f_lbl], __th_7);
+        let __th_9 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_8);
+        let __th_10 = cons(vec![sym("cbz"), 16, clr_exf_lbl], __th_9);
+        let __th_11 = cons(vec![sym("bl"), "rt_ffi_clear_last_err"], __th_10);
+        let __th_12 = cons(vec![sym("lbl"), clr_exf_lbl], __th_11);
+        let __th_13 = cons(vec![sym("str-x"), 31, 28, 208], __th_12);
+        cons(vec![sym("str-x"), 31, 28, 224], __th_13)
+    };
+    let a11fb = (if (m > 8) { xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 200, 17, a11f) } else { a11f });
+    let a11 = {
+        let __th_1 = a11fb;
+        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 304)), 17, __th_1);
+        let __th_3 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_2);
+        let __th_4 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 312)), 17, __th_3);
+        let __th_5 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 504, 17, __th_4);
+        let __th_6 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 368)), 17, __th_5);
+        let __th_7 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 65496, 17, __th_6);
+        let __th_8 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 384)), 17, __th_7);
+        let __th_9 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 216, 17, __th_8);
+        let __th_10 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_9);
+        let __th_11 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_10);
+        let __th_12 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_11);
+        let __th_13 = cons(vec![sym("b"), ret_ok_lbl], __th_12);
+        let __th_14 = cons(vec![sym("lbl"), reent_ex_lbl], __th_13);
+        let __th_15 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_14);
+        let __th_16 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70064, 17, __th_15);
+        let __th_17 = cons(vec![sym("cmp-r"), 16, 0], __th_16);
+        let __th_18 = cons(vec![sym("bcond"), "eq", cln_r_lbl], __th_17);
+        let __th_19 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_18);
+        let __th_20 = cons(vec![sym("lbl"), cln_r_lbl], __th_19);
+        let __th_21 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_20);
+        let __th_22 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_21);
+        let __th_23 = cons(vec![sym("cbz"), 16, clr_exr_lbl], __th_22);
+        let __th_24 = cons(vec![sym("bl"), "rt_ffi_clear_last_err"], __th_23);
+        let __th_25 = cons(vec![sym("lbl"), clr_exr_lbl], __th_24);
+        let __th_26 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_25);
+        let __th_27 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_26);
+        let __th_28 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_27);
+        let __th_29 = cons(vec![sym("sub-i"), 16, 16, 1], __th_28);
+        let __th_30 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_29);
+        cons(vec![sym("lbl"), ret_ok_lbl], __th_30)
     };
     let a12 = (if (ret_ty == "void") { a11 } else { (if (ret_ty == "f64") { xa_be_a64_emit_load_off_onto(sym("d"), 0, 31, ret_off, 17, a11) } else { (if (ret_ty == "f32") { xa_be_a64_emit_load_off_onto(sym("s"), 0, 31, ret_off, 17, a11) } else { xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, ret_off, 17, a11) }) }) });
     let a13 = cons(vec![sym("b"), epi_lbl], a12);
-    let a14 = {
+    let a14f = {
         let __th_1 = a13;
-        let __th_2 = cons(vec![sym("lbl"), catch_lbl], __th_1);
+        let __th_2 = cons(vec![sym("lbl"), catch_f_lbl], __th_1);
+        let __th_3 = cons(vec![sym("movz"), 19, 7, 0], __th_2);
+        let __th_4 = cons(vec![sym("movz"), 20, 7, 0], __th_3);
+        let __th_5 = cons(vec![sym("movz"), 21, 7, 0], __th_4);
+        let __th_6 = cons(vec![sym("movz"), 22, 7, 0], __th_5);
+        let __th_7 = xa_be_a64_emit_load_off_onto(sym("x"), 29, 28, 344, 17, __th_6);
+        let __th_8 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 352, 17, __th_7);
+        let __th_9 = cons(vec![sym("add-i"), 31, 16, 0], __th_8);
+        let __th_10 = cons(vec![sym("bl"), "rt_ffi_set_last_err_val"], __th_9);
+        let __th_11 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 368)), 17, __th_10);
+        let __th_12 = cons(vec![sym("movz"), 1, 1, 0], __th_11);
+        let __th_13 = cons(vec![sym("bl"), "rt_arena_unwind_to_depth"], __th_12);
+        let __th_14 = cons(vec![sym("movz"), 0, 0, 0], __th_13);
+        let __th_15 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_14);
+        let __th_16 = cons(vec![sym("str-x"), 31, 28, 208], __th_15);
+        let __th_17 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 63392, 17, __th_16);
+        let __th_18 = cons(vec![sym("str-x"), 31, 28, 200], __th_17);
+        let __th_19 = cons(vec![sym("str-x"), 31, 28, 224], __th_18);
+        let __th_20 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 304)), 17, __th_19);
+        let __th_21 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_20);
+        let __th_22 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 312)), 17, __th_21);
+        let __th_23 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 504, 17, __th_22);
+        let __th_24 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 368)), 17, __th_23);
+        let __th_25 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 65496, 17, __th_24);
+        let __th_26 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 31, al_wrap((base + 384)), 17, __th_25);
+        let __th_27 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 216, 17, __th_26);
+        let __th_28 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_27);
+        let __th_29 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_28);
+        let __th_30 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_29);
+        cons(vec![sym("b"), catch_epi_lbl], __th_30)
+    };
+    let a14 = {
+        let __th_1 = a14f;
+        let __th_2 = cons(vec![sym("lbl"), catch_r_lbl], __th_1);
         let __th_3 = cons(vec![sym("movz"), 19, 7, 0], __th_2);
         let __th_4 = cons(vec![sym("movz"), 20, 7, 0], __th_3);
         let __th_5 = cons(vec![sym("movz"), 21, 7, 0], __th_4);
@@ -31854,15 +32186,14 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
         let __th_14 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_13);
         let __th_15 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_14);
         let __th_16 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_15);
-        let __th_17 = cons(vec![sym("movz"), 16, 1, 0], __th_16);
-        let __th_18 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70048, 17, __th_17);
-        let __th_19 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_18);
-        let __th_20 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_19);
-        let __th_21 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_20);
-        let __th_22 = cons(vec![sym("sub-i"), 16, 16, 1], __th_21);
-        let __th_23 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_22);
-        let __th_24 = xa_be_a64_tramp_zero_ret(ret_ty, __th_23);
-        cons(vec![sym("b"), epi_lbl], __th_24)
+        let __th_17 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_16);
+        let __th_18 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_17);
+        let __th_19 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_18);
+        let __th_20 = cons(vec![sym("sub-i"), 16, 16, 1], __th_19);
+        let __th_21 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_20);
+        let __th_22 = cons(vec![sym("lbl"), catch_epi_lbl], __th_21);
+        let __th_23 = xa_be_a64_tramp_zero_ret(ret_ty, __th_22);
+        cons(vec![sym("b"), epi_lbl], __th_23)
     };
     let a15 = {
         let __th_1 = a14;
@@ -31875,6 +32206,11 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
         cons(vec![sym("ret")], __th_7)
     };
     reverse(a15)
+}
+
+/// Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl.
+pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val) -> Val {
+    xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, None)
 }
 
 /// Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
