@@ -14928,6 +14928,7 @@ func xaAirRtPalLibRoutines() any {
 				},
 				[]any{alSym("tc-store"), alSym("ffi-saved-hp"), []any{alSym("hp-get")}},
 				[]any{alSym("tc-store"), alSym("ffi-saved-hl"), []any{alSym("hl-get")}},
+				[]any{alSym("tc-store"), alSym("ffi-tramp-prev"), 1},
 			},
 		},
 		[]any{
