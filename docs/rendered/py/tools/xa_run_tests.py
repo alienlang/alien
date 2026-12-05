@@ -2134,7 +2134,8 @@ def xrt_fmt_check_files(repo_root):
         "lib/exp/graph.aln",
         "lib/exp/diff.aln",
         "lib/exp/datetime.aln",
-        "lib/exp/markdown.aln"
+        "lib/exp/markdown.aln",
+        "lib/exp/semver.aln"
     ]
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = [
@@ -2212,7 +2213,8 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_datetime_test.aln",
         "tests/exp_datetime_cron_time.aln",
         "tests/exp_markdown_test.aln",
-        "tests/exp_markdown_redos_test.aln"
+        "tests/exp_markdown_redos_test.aln",
+        "tests/exp_semver_test.aln"
     ]
     return append(
         src_fs,
@@ -2296,6 +2298,7 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-diff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["diff"]), env_s, wd, None),
         xrt_cmd_job("exp-datetime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datetime"]), env_s, wd, None),
         xrt_cmd_job("exp-markdown-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["markdown"]), env_s, wd, None),
+        xrt_cmd_job("exp-semver-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["semver"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
