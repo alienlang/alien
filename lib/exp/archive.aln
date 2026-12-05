@@ -447,12 +447,16 @@
       (let ((b (byte s i)))
         (ascii-fallback-loop s (fx+ i 1) lim (cons (bytes-byte (if (and (fx>= b 32) (fx< b 127)) b 95)) acc)))))
 
-  ;; Builds a <= 100 B ASCII fallback name preserving trailing '/' for directories.
+  ;; Builds a <= 100 B ASCII fallback name preserving trailing '/' for directories and guaranteed path-safe.
   (def- tar-fallback-name ((wire-path str) (is-dir bool)) -> str
-    (let ((n (len wire-path)))
-      (if is-dir
-        (cat (ascii-fallback-loop wire-path 0 (imin 99 (fx- n 1)) nil) "/")
-        (ascii-fallback-loop wire-path 0 (imin 100 n) nil))))
+    (let* ((n (len wire-path))
+           (cand
+             (if is-dir
+               (cat (ascii-fallback-loop wire-path 0 (imin 99 (fx- n 1)) nil) "/")
+               (ascii-fallback-loop wire-path 0 (imin 100 n) nil))))
+      (match (validate-entry-path cand (if is-dir 'dir 'file))
+        ((res/Ok _) cand)
+        ((res/Err _) (if is-dir "pax_entry/" "pax_entry")))))
 
   ;; Fixed-point length calculation for a PAX record "<len> <key>=<val>\n".
   (def- pax-len-fix ((blen i64) (d i64)) -> i64
@@ -602,9 +606,9 @@
         ((fx>= b0 128) (res/Err "archive: tar invalid base-256 field"))
         (t (tar-octal-skip s start end allow-empty)))))
 
-  ;; Verifies a 512-byte TAR header checksum against both unsigned and signed byte sums.
+  ;; Verifies a 512-byte TAR header octal checksum against both unsigned and signed byte sums.
   (def- tar-check-chksum ((raw str) (pos i64)) -> (res/Result bool str)
-    (match (parse-tar-num raw (fx+ pos 148) (fx+ pos 156) nil nil)
+    (match (tar-octal-skip raw (fx+ pos 148) (fx+ pos 156) nil)
       ((res/Err _e) (res/Err "archive: tar invalid checksum field"))
       ((res/Ok stored)
        (let* ((u1 (sum-u8-loop raw pos (fx+ pos 148) 0))
@@ -617,15 +621,30 @@
            (res/Ok t)
            (res/Err "archive: tar header checksum mismatch"))))))
 
-  ;; Parses a strict non-negative decimal integer in s[i .. end) with overflow guard.
+  ;; Parses a strict non-negative 61-bit decimal integer in s[i .. end) with exact overflow guard.
   (def- parse-dec-nonneg ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (res/Result i64 str)
     (if (fx>= i end)
       (if (fx= digits 0) (res/Err "archive: invalid decimal integer") (res/Ok acc))
       (let ((b (byte s i)))
         (if (and (fx>= b 48) (fx<= b 57))
-          (if (fx> acc 115292150460684696)
-            (res/Err "archive: decimal integer overflow")
-            (parse-dec-nonneg s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)) (fx+ digits 1)))
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              (res/Err "archive: decimal integer overflow")
+              (parse-dec-nonneg s (fx+ i 1) end (fx+ (fx* acc 10) d) (fx+ digits 1))))
+          (res/Err "archive: invalid decimal digit")))))
+
+  ;; Parses a strict negative 61-bit decimal magnitude in s[i .. end) down to -2^60 (-1152921504606846976).
+  (def- parse-dec-neg ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (if (fx= digits 0) (res/Err "archive: invalid decimal integer") (res/Ok acc))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((d (fx- b 48)))
+            (if (or (fx< acc -115292150460684697)
+                    (and (fx= acc -115292150460684697) (fx> d 6)))
+              (res/Err "archive: decimal integer overflow")
+              (parse-dec-neg s (fx+ i 1) end (fx- (fx* acc 10) d) (fx+ digits 1))))
           (res/Err "archive: invalid decimal digit")))))
 
   ;; Verifies fractional digits after '.' in a PAX mtime value are all ASCII digits '0'..'9'.
@@ -644,14 +663,21 @@
                (start (if neg 1 0))
                (dot (find-byte-in s start n 46))
                (int-end (if (fx< dot 0) n dot)))
-          (if (and (fx>= dot 0) (or (fx>= (fx+ dot 1) n) (not (all-dec-digits? s (fx+ dot 1) n))))
-            (res/Err "archive: tar invalid PAX mtime fraction")
-            (match (parse-dec-nonneg s start int-end 0 0)
-              ((res/Err e) (res/Err e))
-              ((res/Ok v) (res/Ok (if neg (fx- 0 v) v)))))))))
+          (cond
+            ((and (fx>= dot 0) (or (fx>= (fx+ dot 1) n) (not (all-dec-digits? s (fx+ dot 1) n))))
+             (res/Err "archive: tar invalid PAX mtime fraction"))
+            (neg (parse-dec-neg s start int-end 0 0))
+            (t (parse-dec-nonneg s start int-end 0 0)))))))
+
+  ;; Returns t when a PAX keyword is valid UTF-8 with no NUL, control bytes, DEL, or leading space (GNU tar skips leading blanks).
+  (def- pax-key-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (utf8-valid? s)
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127) (and (fx= b 32) (fx= i 0))) nil (pax-key-ok-loop s (fx+ i 1) n)))))
 
   ;; Parses POSIX.1-2001 PAX extended header records in raw[i .. end), updating pm.
-  ;; Rejects GNU.sparse.* keys everywhere and forbids path/size keys inside global ('g') PAX headers.
+  ;; Rejects sparse/linkpath/filetype keys, malformed keys, duplicate keys, and global ('g') path/size overrides.
   (def- parse-pax-records ((raw str) (i i64) (end i64) (pm PaxMeta) (is-global bool)) -> (res/Result PaxMeta str)
     (if (fx= i end)
       (res/Ok pm)
@@ -676,33 +702,45 @@
                       (let ((key (sub raw kv-start eqp))
                             (val (sub raw (fx+ eqp 1) kv-end)))
                         (cond
-                          ((and (fx>= (len key) 11) (string-eq-at key 0 "GNU.sparse."))
+                          ((not (pax-key-ok-loop key 0 (len key)))
+                           (res/Err "archive: tar invalid PAX key"))
+                          ((or (and (fx>= (len key) 11) (string-eq-at key 0 "GNU.sparse."))
+                               (and (fx>= (len key) 12) (string-eq-at key 0 "STAR.sparse.")))
                            (res/Err (cat "archive: tar unsupported sparse PAX key: " key)))
+                          ((equal key "linkpath")
+                           (res/Err "archive: tar unsupported PAX linkpath key"))
+                          ((and (equal key "SCHILY.filetype")
+                                (not (or (equal val "regular") (equal val "directory"))))
+                           (res/Err (cat "archive: tar unsupported PAX filetype: " val)))
                           ((equal key "path")
-                           (if is-global
-                             (res/Err "archive: tar global PAX header forbids path key")
-                             (parse-pax-records raw rec-end end
-                               (make-paxmeta t val (paxmeta-has-size pm) (paxmeta-size pm)
-                                             (paxmeta-has-mtime pm) (paxmeta-mtime pm))
-                               is-global)))
-                          ((equal key "size")
-                           (if is-global
-                             (res/Err "archive: tar global PAX header forbids size key")
-                             (match (parse-dec-nonneg val 0 (len val) 0 0)
-                               ((res/Err _e) (res/Err "archive: tar invalid PAX size"))
-                               ((res/Ok sz)
-                                (parse-pax-records raw rec-end end
-                                  (make-paxmeta (paxmeta-has-path pm) (paxmeta-path pm) t sz
+                           (cond
+                             (is-global (res/Err "archive: tar global PAX header forbids path key"))
+                             ((paxmeta-has-path pm) (res/Err "archive: tar duplicate PAX path key"))
+                             (t (parse-pax-records raw rec-end end
+                                  (make-paxmeta t val (paxmeta-has-size pm) (paxmeta-size pm)
                                                 (paxmeta-has-mtime pm) (paxmeta-mtime pm))
-                                  is-global)))))
+                                  is-global))))
+                          ((equal key "size")
+                           (cond
+                             (is-global (res/Err "archive: tar global PAX header forbids size key"))
+                             ((paxmeta-has-size pm) (res/Err "archive: tar duplicate PAX size key"))
+                             (t (match (parse-dec-nonneg val 0 (len val) 0 0)
+                                  ((res/Err _e) (res/Err "archive: tar invalid PAX size"))
+                                  ((res/Ok sz)
+                                   (parse-pax-records raw rec-end end
+                                     (make-paxmeta (paxmeta-has-path pm) (paxmeta-path pm) t sz
+                                                   (paxmeta-has-mtime pm) (paxmeta-mtime pm))
+                                     is-global))))))
                           ((equal key "mtime")
-                           (match (parse-pax-mtime val)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok mt)
-                              (parse-pax-records raw rec-end end
-                                (make-paxmeta (paxmeta-has-path pm) (paxmeta-path pm)
-                                              (paxmeta-has-size pm) (paxmeta-size pm) t mt)
-                                is-global))))
+                           (if (paxmeta-has-mtime pm)
+                             (res/Err "archive: tar duplicate PAX mtime key")
+                             (match (parse-pax-mtime val)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok mt)
+                                (parse-pax-records raw rec-end end
+                                  (make-paxmeta (paxmeta-has-path pm) (paxmeta-path pm)
+                                                (paxmeta-has-size pm) (paxmeta-size pm) t mt)
+                                  is-global)))))
                           (t (parse-pax-records raw rec-end end pm is-global)))))))))))))))
 
   ;; Classifies TAR header magic at pos: 1 = POSIX USTAR, 2 = GNU old-tar, 0 = unsupported.
@@ -782,11 +820,11 @@
                               (t (let ((nxt (fx+ data-off (fx+ h-size (tar-pad-len h-size)))))
                                    (if (fx> nxt n)
                                      (res/Err "archive: tar truncated global PAX payload")
-                                     (match (parse-pax-records raw data-off (fx+ data-off h-size) gpax t)
+                                     (match (parse-pax-records raw data-off (fx+ data-off h-size) (pax-empty) t)
                                        ((res/Err e) (res/Err e))
                                        ((res/Ok gpm)
                                         (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
-                                                         gpm (pax-empty) nil "" nil seen cnt tot acc))))))))
+                                                         (pax-merge gpax gpm) (pax-empty) nil "" nil seen cnt tot acc))))))))
                            ((fx= tf 76)
                             (cond
                               ((or has-npax has-gnu) (res/Err "archive: tar stacked GNU longname header"))
@@ -812,32 +850,38 @@
                                                  (and (fx= tf 0) (fx= sz 0) (ends-with-slash? raw-path)))
                                            'dir
                                            'file)))
-                              (match (validate-entry-path raw-path kind)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok canon)
-                                 (cond
-                                   ((and (eq kind 'dir) (not (fx= sz 0)))
-                                    (res/Err "archive: directory entry must have empty payload"))
-                                   ((fx>= cnt max-e)
-                                    (res/Err "archive: entry count exceeds max-entries"))
-                                   ((> sz max-eb)
-                                    (res/Err "archive: entry size exceeds max-entry-bytes"))
-                                   ((> sz (fx- max-tb tot))
-                                    (res/Err "archive: total size exceeds max-total-bytes"))
-                                   ((and rej-dup (has seen canon))
-                                    (res/Err (cat "archive: duplicate path: " canon)))
-                                   (t
-                                    (if (> sz (fx- n data-off))
-                                      (res/Err "archive: tar truncated entry payload")
-                                      (let ((nxt (fx+ data-off (fx+ sz (tar-pad-len sz)))))
-                                        (if (fx> nxt n)
-                                          (res/Err "archive: tar truncated entry payload")
-                                          (let* ((payload (if (fx= sz 0) "" (sub raw data-off (fx+ data-off sz))))
-                                                 (ent (make-archiveentry canon kind payload (fxand mode 4095) mt))
-                                                 (seen2 (if rej-dup (put seen canon t) seen)))
-                                            (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
-                                                             gpax (pax-empty) nil "" nil seen2
-                                                             (fx+ cnt 1) (fx+ tot sz) (cons ent acc))))))))))))
+                              (cond
+                                ((not (fx= (byte raw (fx+ pos 157)) 0))
+                                 (res/Err "archive: tar unexpected linkname on non-link entry"))
+                                ((and (paxmeta-has-size epax) (not (fx= h-size 0)) (not (fx= h-size sz)))
+                                 (res/Err "archive: tar PAX/USTAR size mismatch"))
+                                (t
+                                 (match (validate-entry-path raw-path kind)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok canon)
+                                    (cond
+                                      ((and (eq kind 'dir) (not (fx= sz 0)))
+                                       (res/Err "archive: directory entry must have empty payload"))
+                                      ((fx>= cnt max-e)
+                                       (res/Err "archive: entry count exceeds max-entries"))
+                                      ((> sz max-eb)
+                                       (res/Err "archive: entry size exceeds max-entry-bytes"))
+                                      ((> sz (fx- max-tb tot))
+                                       (res/Err "archive: total size exceeds max-total-bytes"))
+                                      ((and rej-dup (has seen canon))
+                                       (res/Err (cat "archive: duplicate path: " canon)))
+                                      (t
+                                       (if (> sz (fx- n data-off))
+                                         (res/Err "archive: tar truncated entry payload")
+                                         (let ((nxt (fx+ data-off (fx+ sz (tar-pad-len sz)))))
+                                           (if (fx> nxt n)
+                                             (res/Err "archive: tar truncated entry payload")
+                                             (let* ((payload (if (fx= sz 0) "" (sub raw data-off (fx+ data-off sz))))
+                                                    (ent (make-archiveentry canon kind payload (fxand mode 4095) mt))
+                                                    (seen2 (if rej-dup (put seen canon t) seen)))
+                                               (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
+                                                                gpax (pax-empty) nil "" nil seen2
+                                                                (fx+ cnt 1) (fx+ tot sz) (cons ent acc))))))))))))))
                            (t (res/Err (cat "archive: tar unsupported entry typeflag: " (str tf)))))))))))))))))))
 
   ;; Unpacks a POSIX USTAR/PAX .tar byte string using explicit security and size limits.
@@ -876,7 +920,7 @@
   (def- targz-stream-limit ((opts ArchiveUnpackOpts)) -> i64
     (let* ((me (imin (clamp-nonneg (archiveunpackopts-max-entries opts)) 32768))
            (mt (imin (clamp-nonneg (archiveunpackopts-max-total-bytes opts)) 67108864))
-           (hdr-budget (imin (fx* me 1024) (imax (fxshr mt 2) 8192))))
+           (hdr-budget (imin (fx* me 1024) (imax mt 65536))))
       (imin 67108864 (fx+ (fx+ mt hdr-budget) 12288))))
 
   ;; Unpacks a .tar.gz archive under opts, bounding gzip inflation before parsing TAR headers.
@@ -915,6 +959,14 @@
            (dos-date (fxor (fxor (fxshl (fx- yr 1980) 9) (fxshl mon 5)) day)))
       (cons dos-time dos-date)))
 
+  ;; Returns the exact number of calendar days in month mon (1..12) of Gregorian year yr.
+  (def- dos-days-in-month ((yr i64) (mon i64)) -> i64
+    (cond
+      ((or (fx= mon 4) (fx= mon 6) (fx= mon 9) (fx= mon 11)) 30)
+      ((fx= mon 2)
+       (if (and (fx= (fxmod yr 4) 0) (or (not (fx= (fxmod yr 100) 0)) (fx= (fxmod yr 400) 0))) 29 28))
+      (t 31)))
+
   ;; Converts MS-DOS (dos-time, dos-date) to Unix timestamp seconds (0 if fields are out of calendar range).
   (def- dos-to-unix ((dos-time i64) (dos-date i64)) -> i64
     (let ((yr (fx+ 1980 (fxand (fxshr dos-date 9) 127)))
@@ -923,7 +975,8 @@
           (hr (fxand (fxshr dos-time 11) 31))
           (mn (fxand (fxshr dos-time 5) 63))
           (sc (fxshl (fxand dos-time 31) 1)))
-      (if (or (fx< mon 1) (fx> mon 12) (fx< day 1) (fx> day 31) (fx> hr 23) (fx> mn 59) (fx> sc 59))
+      (if (or (fx< mon 1) (fx> mon 12) (fx< day 1) (fx> day (dos-days-in-month yr mon))
+              (fx> hr 23) (fx> mn 59) (fx> sc 59))
         0
         (let* ((y (if (fx<= mon 2) (fx- yr 1) yr))
                (era (fx/ y 400))
@@ -934,11 +987,37 @@
                (days (fx- (fx+ (fx* era 146097) doe) 719468)))
           (fx+ (fx+ (fx* days 86400) (fx* hr 3600)) (fx+ (fx* mn 60) sc))))))
 
-  ;; Builds a 9-byte Info-ZIP Extended Timestamp (0x5455) extra field for exact mtime in [0, 2^31 - 1], else "".
+  ;; Builds a 9-byte Info-ZIP Extended Timestamp (0x5455) extra field for exact signed 32-bit mtime in [-2^31, 2^31 - 1], else "".
+  ;; Note: pre-1970 negative timestamps round-trip cleanly here per Info-ZIP signed time_t, though unsigned-UT readers (e.g. bsdtar) map them past 2038.
   (def- zip-ut-extra ((mtime i64)) -> str
-    (if (and (>= mtime 0) (<= mtime 2147483647))
+    (if (and (>= mtime -2147483648) (<= mtime 2147483647))
       (bytes-concat (list (u16-le 21589) (u16-le 5) (bytes-byte 1) (u32-le mtime)))
       ""))
+
+  ;; Validates ZIP extra field TLV structure (tolerating 1-3 byte zipalign zero padding), rejecting OOB records, ZIP64 (0x0001),
+  ;; and failing closed on malformed, stale-CRC, or non-matching 0x7075 Unicode Path fields to avoid cross-reader differentials.
+  (def- validate-zip-extra ((raw str) (i i64) (end i64) (raw-name str)) -> (res/Result bool str)
+    (cond
+      ((fx= i end) (res/Ok t))
+      ((fx> (fx+ i 4) end)
+       (if (all-zero-loop raw i end) (res/Ok t) (res/Err "archive: zip malformed extra field")))
+      (t
+       (let* ((hid (u16-at raw i))
+              (dsz (u16-at raw (fx+ i 2)))
+              (dstart (fx+ i 4))
+              (dend (fx+ dstart dsz)))
+         (cond
+           ((fx> dend end) (res/Err "archive: zip extra field out of bounds"))
+           ((and (fx= hid 1) (fx> dsz 0)) (res/Err "archive: zip64 unsupported"))
+           ((fx= hid 28789)
+            (cond
+              ((or (fx< dsz 5) (not (fx= (byte raw dstart) 1)))
+               (res/Err "archive: zip malformed unicode path extra field"))
+              ((or (not (fx= (u32-at raw (fx+ dstart 1)) (z/crc32 raw-name)))
+                   (not (equal (sub raw (fx+ dstart 5) dend) raw-name)))
+               (res/Err "archive: zip unicode path extra field mismatch"))
+              (t (validate-zip-extra raw dend end raw-name))))
+           (t (validate-zip-extra raw dend end raw-name)))))))
 
   ;; Scans a ZIP extra field range raw[i .. end) for Info-ZIP Extended Timestamp (0x5455) mtime, returning fallback if absent.
   (def- zip-find-ut-mtime ((raw str) (i i64) (end i64) (fallback i64)) -> i64
@@ -1164,7 +1243,9 @@
               (estart (fx+ nstart nlen))
               (cstart (fx+ estart elen))
               (nxt (fx+ cstart clen))
-              (is-unix (fx= (fxshr vmade 8) 3))
+              (os-code (fxshr vmade 8))
+              (is-unix (or (fx= os-code 3) (fx= os-code 19)))
+              (is-dos (or (fx= os-code 0) (fx= os-code 10) (fx= os-code 14)))
               (u-mode (fxshr ext-attr 16))
               (u-ftype (fxand u-mode 61440)))
          (cond
@@ -1172,12 +1253,15 @@
            ((not (fx= disk-start 0)) (res/Err "archive: zip multi-disk archives unsupported"))
            ((or (fx= comp 4294967295) (fx= uncomp 4294967295) (fx= loc-off 4294967295))
             (res/Err "archive: zip64 unsupported"))
-           ((not (fx= (fxand flags 65) 0)) (res/Err "archive: zip encrypted entries unsupported"))
+           ((not (fx= (fxand flags 8257) 0)) (res/Err "archive: zip encrypted entries unsupported"))
+           ((not (fx= (fxand flags 32) 0)) (res/Err "archive: zip unsupported general purpose flags"))
            ((not (or (fx= method 0) (fx= method 8)))
             (res/Err (cat "archive: zip unsupported compression method: " (str method))))
            ((and (fx= method 0) (not (fx= comp uncomp)))
             (res/Err "archive: zip stored size mismatch"))
-           ((and is-unix (not (or (fx= u-ftype 0) (fx= u-ftype 32768) (fx= u-ftype 16384))))
+           ((not (or (fx= u-ftype 0) (fx= u-ftype 32768) (fx= u-ftype 16384)))
+            (res/Err "archive: zip unsupported special or symlink entry"))
+           ((and is-dos (not (fx= (fxand ext-attr 8) 0)))
             (res/Err "archive: zip unsupported special or symlink entry"))
            ((> uncomp max-eb) (res/Err "archive: entry size exceeds max-entry-bytes"))
            ((> uncomp (fx- max-tb decl-tot)) (res/Err "archive: total size exceeds max-total-bytes"))
@@ -1185,28 +1269,36 @@
             (res/Err "archive: zip deflate compressed size exceeds amplification bound"))
            (t
             (let* ((raw-name (sub raw nstart estart))
-                   (is-dir (or (ends-with-slash? raw-name) (and is-unix (fx= u-ftype 16384))))
+                   (dos-dir (and is-dos (not (fx= (fxand ext-attr 16) 0))))
+                   (is-dir (or (ends-with-slash? raw-name) (fx= u-ftype 16384) dos-dir))
                    (kind (if is-dir 'dir 'file)))
-              (match (validate-entry-path raw-name kind)
-                ((res/Err e) (res/Err e))
-                ((res/Ok canon)
-                  (cond
-                    ((and is-dir (not (fx= uncomp 0)))
-                     (res/Err "archive: directory entry must have empty payload"))
-                    ((and rej-dup (has seen canon))
-                     (res/Err (cat "archive: duplicate path: " canon)))
-                    (t
-                     (let* ((perm (fxand u-mode 4095))
-                            (mode
-                              (cond
-                                ((and is-unix (fx> perm 0)) perm)
-                                (is-dir 493)
-                                (t 420)))
-                            (mtime (zip-find-ut-mtime raw estart cstart (dos-to-unix dtime ddate)))
-                            (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
-                            (seen2 (if rej-dup (put seen canon t) seen)))
-                       (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
-                                     seen2 (fx+ decl-tot uncomp) (cons rec acc))))))))))))))
+              (cond
+                ((and (fx= u-ftype 32768) (ends-with-slash? raw-name))
+                 (res/Err (cat "archive: unsafe path: file path ends with /: " raw-name)))
+                (t
+                 (match (validate-zip-extra raw estart cstart raw-name)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _ex-ok)
+                    (match (validate-entry-path raw-name kind)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok canon)
+                       (cond
+                         ((and is-dir (not (fx= uncomp 0)))
+                          (res/Err "archive: directory entry must have empty payload"))
+                         ((and rej-dup (has seen canon))
+                          (res/Err (cat "archive: duplicate path: " canon)))
+                         (t
+                          (let* ((perm (fxand u-mode 4095))
+                                 (mode
+                                   (cond
+                                     ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
+                                     (is-dir 493)
+                                     (t 420)))
+                                 (mtime (zip-find-ut-mtime raw estart cstart (dos-to-unix dtime ddate)))
+                                 (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
+                                 (seen2 (if rej-dup (put seen canon t) seen)))
+                            (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
+                                          seen2 (fx+ decl-tot uncomp) (cons rec acc))))))))))))))))))
 
   ;; Matches a 16-byte (with 0x08074b50 signature) or 12-byte Data Descriptor at data-end against CD fields.
   (def- match-data-descriptor ((raw str) (data-end i64) (cd-off i64) (crc i64) (comp i64) (uncomp i64)) -> i64
@@ -1226,8 +1318,7 @@
 
   ;; Validates each Local File Header against its Central Directory record and collects byte spans.
   (def- verify-zip-locals ((raw str) (cd-off i64) (cds (list ZipCdRec))
-                           (work-acc (list ZipWorkRec)) (span-acc (list ZipSpan)))
-    -> (res/Result (pair (list ZipWorkRec) (list ZipSpan)) str)
+                           (work-acc (list ZipWorkRec)) (span-acc (list ZipSpan))) -> (res/Result (pair (list ZipWorkRec) (list ZipSpan)) str)
     (if (null cds)
       (res/Ok (cons (reverse work-acc) (reverse span-acc)))
       (let* ((cd (car cds))
@@ -1244,12 +1335,17 @@
                   (lh-nlen (u16-at raw (fx+ lo 26)))
                   (lh-elen (u16-at raw (fx+ lo 28)))
                   (nstart (fx+ lo 30))
-                  (dstart (fx+ (fx+ nstart lh-nlen) lh-elen))
+                  (estart (fx+ nstart lh-nlen))
+                  (dstart (fx+ estart lh-elen))
                   (dend (fx+ dstart (zipcdrec-comp cd)))
                   (has-dd (not (fx= (fxand lh-flags 8) 0))))
              (cond
-               ((not (fx= (fxand lh-flags 65) 0))
+               ((not (fx= (fxand lh-flags 8257) 0))
                 (res/Err "archive: zip encrypted local header unsupported"))
+               ((not (fx= (fxand lh-flags 32) 0))
+                (res/Err "archive: zip unsupported general purpose flags"))
+               ((not (fx= (fxand lh-flags 2056) (fxand (zipcdrec-flags cd) 2056)))
+                (res/Err "archive: zip local/central header flags mismatch"))
                ((not (fx= lh-method (zipcdrec-method cd)))
                 (res/Err "archive: zip local/central header method mismatch"))
                ((fx> dend cd-off)
@@ -1257,28 +1353,33 @@
                ((or (not (fx= lh-nlen (len (zipcdrec-raw-name cd))))
                     (not (string-eq-at raw nstart (zipcdrec-raw-name cd))))
                 (res/Err "archive: zip local/central header filename mismatch"))
-               (has-dd
-                (let ((dd-sz (match-data-descriptor raw dend cd-off
-                                                    (zipcdrec-crc cd) (zipcdrec-comp cd) (zipcdrec-uncomp cd))))
-                  (cond
-                    ((or (and (not (fx= lh-crc 0)) (not (fx= lh-crc (zipcdrec-crc cd))))
-                         (and (not (fx= lh-comp 0)) (not (fx= lh-comp (zipcdrec-comp cd))))
-                         (and (not (fx= lh-uncomp 0)) (not (fx= lh-uncomp (zipcdrec-uncomp cd)))))
-                     (res/Err "archive: zip local/central header size or crc mismatch"))
-                    ((fx< dd-sz 0)
-                     (res/Err "archive: zip invalid or mismatched data descriptor"))
-                    (t (let ((lend (fx+ dend dd-sz)))
-                         (verify-zip-locals raw cd-off (cdr cds)
-                                            (cons (make-zipworkrec cd dstart dend lend) work-acc)
-                                            (cons (make-zipspan lo lend) span-acc)))))))
                (t
-                (if (or (not (fx= lh-crc (zipcdrec-crc cd)))
-                        (not (fx= lh-comp (zipcdrec-comp cd)))
-                        (not (fx= lh-uncomp (zipcdrec-uncomp cd))))
-                  (res/Err "archive: zip local/central header size or crc mismatch")
-                  (verify-zip-locals raw cd-off (cdr cds)
-                                     (cons (make-zipworkrec cd dstart dend dend) work-acc)
-                                     (cons (make-zipspan lo dend) span-acc)))))))))))
+                (match (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _ex-ok)
+                    (cond
+                      (has-dd
+                       (let ((dd-sz (match-data-descriptor raw dend cd-off
+                                                           (zipcdrec-crc cd) (zipcdrec-comp cd) (zipcdrec-uncomp cd))))
+                         (cond
+                           ((or (and (not (fx= lh-crc 0)) (not (fx= lh-crc (zipcdrec-crc cd))))
+                                (and (not (fx= lh-comp 0)) (not (fx= lh-comp (zipcdrec-comp cd))))
+                                (and (not (fx= lh-uncomp 0)) (not (fx= lh-uncomp (zipcdrec-uncomp cd)))))
+                            (res/Err "archive: zip local/central header size or crc mismatch"))
+                           ((fx< dd-sz 0)
+                            (res/Err "archive: zip invalid or mismatched data descriptor"))
+                           (t (let ((lend (fx+ dend dd-sz)))
+                                (verify-zip-locals raw cd-off (cdr cds)
+                                                   (cons (make-zipworkrec cd dstart dend lend) work-acc)
+                                                   (cons (make-zipspan lo lend) span-acc)))))))
+                      ((or (not (fx= lh-crc (zipcdrec-crc cd)))
+                           (not (fx= lh-comp (zipcdrec-comp cd)))
+                           (not (fx= lh-uncomp (zipcdrec-uncomp cd))))
+                       (res/Err "archive: zip local/central header size or crc mismatch"))
+                      (t
+                       (verify-zip-locals raw cd-off (cdr cds)
+                                          (cons (make-zipworkrec cd dstart dend dend) work-acc)
+                                          (cons (make-zipspan lo dend) span-acc))))))))))))))
 
   ;; True when span a orders before span b by start offset (tie-breaking by end offset).
   (def- span-le? ((a ZipSpan) (b ZipSpan)) -> bool
