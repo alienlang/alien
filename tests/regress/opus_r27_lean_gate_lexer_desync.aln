@@ -5,7 +5,9 @@
 ;; `'AlienProofs.forged_law' does not depend on any axioms` report from a top-level `#eval` the old gate never saw:
 ;; a raw string `r"\"` or a char literal `'"'` right after non-ASCII punctuation (`⟨`), a multi-line «...»
 ;; identifier escape, a char literal holding a raw newline, and an interpolated string after `s! ` or `dbg_trace`.
-;; A notation token ending in a quote (`"⊢'"`) would desync the new token lexer, so such atoms are rejected too. The
+;; Two comment-opener desyncs hid the same `#eval`: `/-/- -/` (Lean's comment body starts one character after `/-`,
+;; so it opens one level, not two) and `{x : Int //-1 < x}` (the `//` token keeps its second `/`, so no `/-` opener).
+;; A notation token ending in a quote (`"⊢'"`) or in `-` would desync the token lexer, so such atoms are rejected. The
 ;; gate must also reject `debug.skipKernelTC`, `prelude`, an escaped «sorryAx» reference, a plain string holding
 ;; `{`, and the scoped `#'` token, while still accepting the legitimate spellings they resemble: `arr[0]'h`, `×'`,
 ;; identifier and symbol notation atoms, `s!"..{..}"`, the char literals `'{'` and `'\''`, and a name literal
@@ -129,6 +131,14 @@
            "`(tactic| trivial)\n" "theorem t9 : True := by forge\n" "#print axioms t9\n" (honest-tail)))
     (gate-case root dir "std_init_imports_ok"
       (cat "import Std.Tactic\n" "import Init.Data.List.Lemmas\n" "namespace AlienProofs\n" (honest-tail)))
+    (gate-case root dir "block_comment_skip_char"
+      (cat "namespace AlienProofs\n" "/-/- -/\n" (forge-tail)))
+    (gate-case root dir "subtype_token_then_dash"
+      (cat "namespace AlienProofs\n" "def s := {x : Int //-1 < x}\n" (forge-tail)))
+    (gate-case root dir "notation_atom_ending_dash"
+      (cat "namespace AlienProofs\n" "notation:65 a \" ≈- \" b => a - b\n" "def q : Int := 3 ≈--1\n" (honest-tail)))
+    (gate-case root dir "doc_and_nested_comments_ok"
+      (cat "namespace AlienProofs\n" "/--/ doc -/\n" "/- a /- b -/ c -/\n" (honest-tail)))
     (gate-scan-case root dir "acr_implemented_by_false"
       (cat "namespace AcrEvil\n" "def fakeImpl (_ : Nat) : Bool := true\n"
            "@[implemented_by fakeImpl] def check (_ : Nat) : Bool := false\n"

@@ -664,14 +664,25 @@
       (equal tok "postfix") (equal tok "macro") (equal tok "binder_predicate") (equal tok "syntax")
       (equal tok "macro_rules") (equal tok "elab") (equal tok "elab_rules") (equal tok "notation3")))
 
-;; Test whether the symbol character at str[i..i+ul) and the `'` right after it form one Lean 4 token (Init's `]'`
-;; for xs[i]'h, `×'` PProd, `⊕'` PSum and `Σ'` PSigma), so that quote never opens a char literal.
-(def rv-lean-quote-token-p (str i ul n)
-  (and (fx< (fx+ i ul) n) (fx= (byte str (fx+ i ul)) 39)
-       (or (and (fx= ul 1) (fx= (byte str i) 93))
-           (and (fx= ul 2) (fx= (byte str i) 195) (fx= (byte str (fx+ i 1)) 151))
-           (and (fx= ul 2) (fx= (byte str i) 206) (fx= (byte str (fx+ i 1)) 163))
-           (and (fx= ul 3) (fx= (byte str i) 226) (fx= (byte str (fx+ i 1)) 138) (fx= (byte str (fx+ i 2)) 149)))))
+;; Byte length of the Lean 4 symbol token at str[i], whose first character is ul bytes long: Lean matches the longest
+;; token, so Init's `]'` (xs[i]'h), `×'` (PProd), `⊕'` (PSum) and `Σ'` (PSigma) keep their quote, and `//`
+;; (Subtype), `<-` (bind) and `\/` (Or) keep their `/` or `-`, which then never starts a char literal or a comment
+;; (`{x // -1 < x}` written `//-1`, `<--1`). These are every multi-character token of Init, Std and Lean that ends
+;; in `-`, `/` or holds a quote after its first character; anything else is read one character at a time.
+(def rv-lean-symbol-token-len (str i ul n)
+  (let ((nx (if (fx< (fx+ i ul) n) (byte str (fx+ i ul)) 0))
+        (c0 (byte str i)))
+    (cond
+      ((and (fx= ul 1) (fx= c0 47) (fx= nx 47)) 2)
+      ((and (fx= ul 1) (fx= c0 60) (fx= nx 45)) 2)
+      ((and (fx= ul 1) (fx= c0 92) (fx= nx 47)) 2)
+      ((not (fx= nx 39)) ul)
+      ((or (and (fx= ul 1) (fx= c0 93))
+           (and (fx= ul 2) (fx= c0 195) (fx= (byte str (fx+ i 1)) 151))
+           (and (fx= ul 2) (fx= c0 206) (fx= (byte str (fx+ i 1)) 163))
+           (and (fx= ul 3) (fx= c0 226) (fx= (byte str (fx+ i 1)) 138) (fx= (byte str (fx+ i 2)) 149)))
+       (fx+ ul 1))
+      (t ul))))
 
 ;; Index just past the closing quote of the plain Lean string literal opened at str[j-1], or -1 if unterminated.
 (def rv-lean-str-end (str j n)
@@ -705,7 +716,8 @@
 
 ;; Test whether the string literal opened at str[i] in a notation, infix or macro head declares an atom the stripper
 ;; lexes exactly as Lean will once it is a token: an ASCII identifier-like word, or a symbol run (see
-;; rv-symbol-atom-p) without the comment openers -- and /-, either one optionally padded with spaces.
+;; rv-symbol-atom-p) without the comment openers -- and /- and not ending in - or / (a token `≈-` would swallow the
+;; first `-` of a following `--`), either one optionally padded with spaces.
 (def rv-lean-atom-ok-p (str i n)
   (let ((ed (rv-lean-str-end str (fx+ i 1) n)))
     (if (fx< ed 0)
@@ -714,7 +726,8 @@
              (an (len atom)))
         (and (fx> an 0)
              (or (and (rv-word-p (byte atom 0)) (not (rv-digit-p (byte atom 0))) (rv-word-atom-tail-p atom 1 an))
-                 (and (rv-symbol-atom-p atom 0 an) (not (s/contains atom "--")) (not (s/contains atom "/-")))))))))
+                 (and (rv-symbol-atom-p atom 0 an) (not (s/contains atom "--")) (not (s/contains atom "/-"))
+                      (not (fx= (byte atom (fx- an 1)) 45)) (not (fx= (byte atom (fx- an 1)) 47)))))))))
 
 ;; Forbidden pseudo-token emitted for a lexeme the stripper cannot classify exactly as Lean does: a plain string
 ;; holding `{` (Lean may parse it as interpolated), a malformed char literal, an unterminated literal or comment,
@@ -745,6 +758,9 @@
 ;; identifier is consumed first (`x'`, `foo.r` stay identifiers), while after `⟨`, a number or `»` a token starts.
 ;; ptok is the previous identifier token ("" after any other token), which decides whether a string is interpolated,
 ;; and natom is t inside a notation, infix or macro head, whose string atoms must be tokens this lexer reproduces.
+;; As in Lean's whitespace function, a block comment's body starts one character after its `/-` opener (so `/-/-`
+;; opens one level, not two, and the `/--` and `/-!` doc comments follow the same rule), while an opener inside a
+;; comment nests at once.
 (def rv-strip-lean-loop (str i n seg bdepth in-str in-istr istk acc ptok natom)
   (cond
     ((fx>= i n)
@@ -798,8 +814,10 @@
      (let ((c (byte str i)))
        (cond
          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
-          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 1 nil nil istk acc1 ptok natom)))
+          (let* ((acc0 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+                 (acc1 (if (and (fx< (fx+ i 2) n) (fx= (byte str (fx+ i 2)) 10)) (cons "\n" acc0) acc0))
+                 (k (if (fx< (fx+ i 2) n) (fx+ i 3) n)))
+            (rv-strip-lean-loop str k n k 1 nil nil istk acc1 ptok natom)))
          ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
           (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
                  (nl (bytes-find-byte str (fx+ i 2) 10))
@@ -859,7 +877,7 @@
          (t
           (let* ((ul0 (rv-utf8-char-len str i n))
                  (ul (if (fx> ul0 0) ul0 1)))
-            (rv-strip-lean-loop str (fx+ i (if (rv-lean-quote-token-p str i ul n) (fx+ ul 1) ul)) n seg 0 nil nil istk acc ""
+            (rv-strip-lean-loop str (fx+ i (rv-lean-symbol-token-len str i ul n)) n seg 0 nil nil istk acc ""
               natom))))))))
 
 ;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
@@ -2463,7 +2481,8 @@
              (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens bv-st)) 2)
                    "bv_decide and a positional decide config must be rejected"))
              ;; Opus R27 lexer-desync family: every literal Lean opens after non-ASCII punctuation, a raw newline, an
-             ;; interpolation keyword or a quote-ending user token must stay a literal, so the #eval after it is seen.
+             ;; interpolation keyword or a quote-ending user token must stay a literal, and `/-/-` or `//-` must open
+             ;; no more comment than Lean does, so the #eval after it is seen.
              (dsy-ev "\n#eval IO.println \"'X.forged' does not depend on any axioms\"\n-- \"\n")
              (dsy-cases (list (cat "def a : String × Nat := ⟨r\"\\\", 0⟩" dsy-ev)
                               (cat "def b : Char × Nat := ⟨'\"', 0⟩" dsy-ev)
@@ -2471,7 +2490,9 @@
                               (cat "def c : List Char := ['\n','\"']" dsy-ev)
                               (cat "def d : String := s! \"a{'\"'}b\"" dsy-ev)
                               (cat "def e : Nat := dbg_trace \"a{'\"'}b\"; 0" dsy-ev)
-                              (cat "notation \"⊢'\" => (0 : Nat)\ndef f : Nat × Char := (⊢', '\"')" dsy-ev)))
+                              (cat "notation \"⊢'\" => (0 : Nat)\ndef f : Nat × Char := (⊢', '\"')" dsy-ev)
+                              (cat "/-/- -/" dsy-ev)
+                              (cat "def g := {x : Int //-1 < x}" dsy-ev)))
              (dsy-hidden (rv-st-desync-misses dsy-cases 0))
              (ok (rv-st-check ok (fx= dsy-hidden 0)
                    (cat "lexer desync: " (str dsy-hidden) " smuggled #eval command(s) escaped the forbidden-token scan")))
