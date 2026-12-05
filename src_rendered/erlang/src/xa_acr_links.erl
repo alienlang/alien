@@ -75,6 +75,112 @@ xa_acr_links_routines() ->
         ],
         [
             routine,
+            "rt_acr_otp_link_remove_lid_locked",
+            [[act, i64], [lid, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, [load, i64, ['i64->ptr', act], 176]], [prev, i64, 0]],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'let*',
+                        [
+                            [nxt, i64, [load, i64, ['i64->ptr', cur], 8]],
+                            [praw, i64, [load, i64, ['i64->ptr', cur], 0]],
+                            [peer, i64, ['and', praw, -2]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['!=', peer, 0], ['==', ['and', [load, i64, ['i64->ptr', peer], 0], 4294967295], lid]],
+                            [
+                                progn,
+                                ['if', ['!=', ['and', praw, 1], 0], [ret, 2]],
+                                [
+                                    'if',
+                                    ['==', prev, 0],
+                                    [store, i64, ['i64->ptr', act], 176, nxt],
+                                    [store, i64, ['i64->ptr', prev], 8, nxt]
+                                ],
+                                ['call-void', "rt_w2p_mon_free", cur],
+                                ['call-void', "rt_acr_desc_release", peer],
+                                [ret, 1]
+                            ]
+                        ],
+                        ['set!', prev, cur],
+                        ['set!', cur, nxt]
+                    ]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_otp_link_mark_locked",
+            [[act, i64], [peer, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, [load, i64, ['i64->ptr', act], 176]]],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', cur], 0], peer],
+                        [progn, [store, i64, ['i64->ptr', cur], 0, ['or', peer, 1]], [ret, 1]]
+                    ],
+                    ['set!', cur, [load, i64, ['i64->ptr', cur], 8]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_otp_link_unmark_locked",
+            [[act, i64], [peer, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, [load, i64, ['i64->ptr', act], 176]], [prev, i64, 0], [tag, i64, ['or', peer, 1]]],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'let',
+                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 8]]],
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', cur], 0], tag],
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['==', prev, 0],
+                                    [store, i64, ['i64->ptr', act], 176, nxt],
+                                    [store, i64, ['i64->ptr', prev], 8, nxt]
+                                ],
+                                ['call-void', "rt_w2p_mon_free", cur],
+                                ['call-void', "rt_acr_desc_release", peer],
+                                [ret, 1]
+                            ]
+                        ],
+                        ['set!', prev, cur],
+                        ['set!', cur, nxt]
+                    ]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_otp_force_exit",
             [[target, i64]],
             '->',
@@ -416,7 +522,24 @@ xa_acr_links_routines() ->
                                     ]
                                 ]
                             ],
-                            ['if', ['!=', target, 0], ['call-void', "rt_acr_desc_release", target]]
+                            ['if', ['!=', target, 0], ['call-void', "rt_acr_desc_release", target]],
+                            [
+                                'if',
+                                ['!=', target, self_act],
+                                [
+                                    'let',
+                                    [[mlk, i64, ['+', self_act, 64]], [st, i64, 0]],
+                                    [
+                                        while,
+                                        ['==', 1, 1],
+                                        ['call-void', "rt_spin_lock", mlk],
+                                        ['set!', st, [call, "rt_acr_otp_link_remove_lid_locked", self_act, dst_local]],
+                                        ['call-void', "rt_spin_unlock", mlk],
+                                        ['if', ['!=', st, 2], [break]],
+                                        ['sys-void', sched_yield]
+                                    ]
+                                ]
+                            ]
                         ]
                     ],
                     [ret, [true]]
@@ -622,27 +745,43 @@ xa_acr_links_routines() ->
                         ['!=', cur, 0],
                         [
                             'let',
-                            [[peer, i64, [load, i64, ['i64->ptr', cur], 0]], [nxt, i64, [load, i64, ['i64->ptr', cur], 8]]],
+                            [
+                                [peer, i64, ['and', [load, i64, ['i64->ptr', cur], 0], -2]],
+                                [nxt, i64, [load, i64, ['i64->ptr', cur], 8]]
+                            ],
                             ['call-void', "rt_w2p_mon_free", cur],
                             [
                                 'if',
                                 ['and', ['!=', peer, 0], ['!=', peer, dying_act]],
                                 [
                                     'let',
-                                    [[plk, i64, ['+', peer, 64]], [removed, i64, 0], [palive, i64, 0], [ptrap, i64, 0]],
+                                    [[plk, i64, ['+', peer, 64]], [marked, i64, 0], [palive, i64, 0], [ptrap, i64, 0]],
                                     ['call-void', "rt_spin_lock", plk],
-                                    ['set!', removed, [call, "rt_acr_otp_link_remove_locked", peer, dying_act]],
+                                    ['set!', marked, [call, "rt_acr_otp_link_mark_locked", peer, dying_act]],
                                     ['set!', palive, ['load-acq', i64, ['i64->ptr', peer], 88]],
                                     ['set!', ptrap, ['load-acq', i64, ['i64->ptr', peer], 184]],
                                     ['call-void', "rt_spin_unlock", plk],
                                     [
                                         'if',
-                                        ['and', ['!=', removed, 0], ['!=', palive, 0]],
+                                        ['and', ['!=', marked, 0], ['!=', palive, 0]],
                                         [
                                             'if',
                                             ['!=', ptrap, 0],
                                             ['call-void', "rt_acr_otp_deliver_exit_sym", peer, raw_pid, ['if', ['==', is_err, 0], 0, 1]],
                                             ['if', ['!=', is_err, 0], ['call-void', "rt_acr_otp_force_exit", peer]]
+                                        ]
+                                    ],
+                                    [
+                                        'if',
+                                        ['!=', marked, 0],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_spin_lock", plk],
+                                            [
+                                                'let',
+                                                [['_r', i64, [call, "rt_acr_otp_link_unmark_locked", peer, dying_act]]],
+                                                ['call-void', "rt_spin_unlock", plk]
+                                            ]
                                         ]
                                     ]
                                 ]
@@ -1624,6 +1763,9 @@ xa_acr_links_expected_sigs() ->
     [
         ["rt_acr_otp_link_has_locked", ["i64", "i64"], ["i64"]],
         ["rt_acr_otp_link_remove_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_remove_lid_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_mark_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_unmark_locked", ["i64", "i64"], ["i64"]],
         ["rt_acr_otp_force_exit", ["i64"], nil],
         ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], nil],
         ["rt_acr_link", ["val"], ["val"]],
