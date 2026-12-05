@@ -1936,8 +1936,10 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 }
                 return true;
             }
-            return rt_op_gemm(st, sa, sb, op->dims[0], op->dims[1], op->dims[2],
-                              op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
+            /* Same engine and bits as the GEMM verb (rt_gemm.h), so a compiled plan runs the 2-D tiled
+             * f32 kernel too; everything it does not cover falls back to rt_op_gemm. */
+            return rt_gemm2_op(st, sa, sb, op->dims[0], op->dims[1], op->dims[2],
+                               op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_BMM: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
@@ -1957,8 +1959,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 }
                 return true;
             }
-            return rt_op_bmm(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
-                             op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
+            return rt_gemm2_bmm_op(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                   op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_REDUCE_AXIS: {
             RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
