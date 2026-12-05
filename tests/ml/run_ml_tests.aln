@@ -1215,7 +1215,10 @@
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
   (cond
     ((equal section "cuda")
-     (run-cuda repo-dir alien tmp-dir (tally-init)))
+     (let ((tally (run-cuda repo-dir alien tmp-dir (tally-init))))
+       (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
+         (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
+         nil "GPU_NUMERICS_FUZZ_PASSED" tally)))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
        nil "xa-cli-main" "M8_LLAMA_ALL_PASSED" (ml-modes) (tally-init)))

@@ -1255,10 +1255,18 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!in || rank < 1 || rank > 8 || !shape || !in_strides || !out_strides || out_numel < 0)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid copy_strided args");
+    int64_t in_st_n[8], out_st_n[8];
     for (int d = 0; d < rank; ++d) {
         if (shape[d] < 0)
             return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "negative shape dim");
+        /* An extent-1 dim never advances, so the bounds proof below leaves its
+         * stride unconstrained; zero it so the odometer carry (si += stride,
+         * then si -= coord * stride) cannot overflow int64. */
+        in_st_n[d] = shape[d] > 1 ? in_strides[d] : 0;
+        out_st_n[d] = shape[d] > 1 ? out_strides[d] : 0;
     }
+    in_strides = in_st_n;
+    out_strides = out_st_n;
     int64_t total = 1;
     for (int d = 0; d < rank; ++d) {
         if (shape[d] == 0) { total = 0; break; }

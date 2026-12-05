@@ -8,14 +8,14 @@
 (module exp.ml.cuda_graph
   (import exp.str :as s)
   (import exp.ml.runtime :as rt)
-  (export cg-begin! cg-end! cg-run! cg-free!
+  (export cg-enable-fast-ipc! cg-begin! cg-end! cg-run! cg-run-many! cg-free!
           cg-alloc! cg-copy-into! cg-gemm-into! cg-bmm-into!
           cg-tbe-fwd! cg-tbe-bwd-adagrad!
           cg-dlrm-interact-fwd! cg-dlrm-interact-bwd!
           cg-bias-relu-fwd! cg-relu-bias-bwd!
           cg-bce-fwd-bwd! cg-hinge-fwd-bwd!
           cg-adam-advance! cg-adam-step!
-          cg-copy-2d-to-3d! cg-copy-3d-to-2d! cg-copy-2d-slice!)
+          cg-copy-2d-to-3d! cg-copy-3d-to-2d! cg-copy-2d-slice! cg-copy-2d-slice-scaled!)
 
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-id () -> i64 !io
@@ -59,11 +59,21 @@
   (def cg-end! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (rpc-i64! sess "CGRAPH_END"))
 
+  ;; Enables shared-memory replay for this session (POSIX SHM SPSC ring is active from rt-start).
+  (def cg-enable-fast-ipc! ((sess rt/RtSession)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-enable-fast-ipc! sess))
+
   ;; Launches a captured CUDA Graph (repeat times, optional sync).
   (def cg-run! ((sess rt/RtSession) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)
     (if (and (fx> gid 0) (fx<= gid 2147483647) (fx> repeat 0) (fx<= repeat 2147483647))
       (rpc! sess (cat "CGRAPH_RUN " (str gid) " " (bool-s do-sync) " " (str repeat)))
       (cons 'err "CGRAPH_RUN requires positive graph id and repeat within int32")))
+
+  ;; Enqueues repeated graph launches with optional final sync and no event timing.
+  (def cg-run-many! ((sess rt/RtSession) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (if (and (fx> gid 0) (fx<= gid 2147483647) (fx> repeat 0) (fx<= repeat 2147483647))
+      (rpc! sess (cat "CGRAPH_RUN_MANY " (str gid) " " (bool-s do-sync) " " (str repeat)))
+      (cons 'err "CGRAPH_RUN_MANY requires positive graph id and repeat within int32")))
 
   ;; Destroys a captured CUDA Graph executable.
   (def cg-free! ((sess rt/RtSession) (gid i64)) -> (pair sym any) (!io !net !try)
@@ -183,4 +193,11 @@
                           (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64))
     -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "COPY_2D_SLICE" " " (str src) " " (str dst) " " (str b) " "
-                    (str ss) " " (str soff) " " (str ds) " " (str doff) " " (str w)))))
+                    (str ss) " " (str soff) " " (str ds) " " (str doff) " " (str w))))
+
+  ;; Packs and scales a 2D slice in one node. Destination rows must be disjoint.
+  (def cg-copy-2d-slice-scaled! ((sess rt/RtSession) (src i64) (dst i64)
+                                 (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_2D_SLICE" " " (str src) " " (str dst) " " (str b) " "
+                    (str ss) " " (str soff) " " (str ds) " " (str doff) " " (str w) " " (str scale)))))

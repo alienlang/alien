@@ -12,7 +12,7 @@
   (import exp.ml.ops :as ops)
   (export tree-leaves tree-leaves-with-paths tree-map tree-map-with-path
           tree-map2 tree-fold tree-count-params
-          make-tag-leaf value-and-grad value-and-grad-tagged grad grad-tagged)
+          make-tag-leaf value-and-grad value-and-grad-tagged value-and-vjp grad grad-tagged)
 
   (type Id120 (pair i64 i64))
 
@@ -827,12 +827,11 @@
               (t
                (backward-loop (cdr topo-rev) trace-tag active grads))))))))
 
-  ;; Runs O(V+E) two-phase active-marked reverse-mode AD from scalar loss.
-  (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> any
+  ;; Runs O(V+E) active-marked reverse-mode AD with the supplied output cotangent.
+  (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any) (seed ten/Tensor)) -> any
     (let* ((topo-rev (topo-sort loss trace-tag leaf-id-set))
            (topo-fwd (reverse topo-rev))
            (active (mark-active-loop topo-fwd trace-tag leaf-id-set (map)))
-           (seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss)))
            ((grads0 !map) (map)))
       (backward-loop topo-rev trace-tag active (put grads0 (ten/tensor-id loss) seed))))
 
@@ -840,8 +839,9 @@
   ;; Public reverse-mode AD API
   ;; ---------------------------------------------------------------------------
 
-  ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
-  (def (value-and-grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> (pair ten/Tensor any) !e
+  ;; Shares leaf stamping and cotangent collection between scalar gradients and VJPs.
+  (def- (value-and-reverse-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)
+                                        (tag-str str) (seed (? ten/Tensor))) -> (pair ten/Tensor any) !e
     (let* ((lwp (tree-leaves-with-paths params))
            (trace-tag (compute-trace-tag tag-str lwp))
            (stamped-params (tree-map-with-path
@@ -853,12 +853,17 @@
       (cond
         ((not (ten/tensor-p loss))
          (error "value-and-grad-tagged: loss-fn must return a Tensor"))
-        ((not (fx= (ten/tensor-numel loss) 1))
+        ((and (null seed) (not (fx= (ten/tensor-numel loss) 1)))
          (error "value-and-grad-tagged: loss must be a scalar or 1-element Tensor"))
-        ((not (or (eq (ten/tensor-dtype loss) 'f32) (eq (ten/tensor-dtype loss) 'f64)))
+        ((and (null seed) (not (or (eq (ten/tensor-dtype loss) 'f32) (eq (ten/tensor-dtype loss) 'f64))))
          (error "value-and-grad-tagged: loss must have floating-point dtype (f32 or f64)"))
+        ((and seed (not (and (float-dtype-p (ten/tensor-dtype loss))
+                            (eq (ten/tensor-dtype seed) (ten/tensor-dtype loss))
+                            (equal (ten/tensor-shape seed) (ten/tensor-shape loss)))))
+         (error "value-and-vjp: cotangent must match floating-point output shape and dtype"))
         (t
-         (let* ((grad-map (backward loss trace-tag leaf-id-set))
+         (let* ((dout (if seed seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss))))
+                (grad-map (backward loss trace-tag leaf-id-set dout))
                 (grad-tree (tree-map
                              (lambda ((stamped-leaf ten/Tensor)) -> ten/Tensor
                                (let* ((tid (ten/tensor-id stamped-leaf)))
@@ -868,6 +873,14 @@
                                                      (ten/tensor-dtype stamped-leaf)))))
                              stamped-params)))
            (cons loss grad-tree))))))
+
+  ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
+  (def (value-and-grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> (pair ten/Tensor any) !e
+    (value-and-reverse-tagged loss-fn params tag-str nil))
+
+  ;; Computes the output and pulls its supplied cotangent back to the parameter PyTree.
+  (def (value-and-vjp !e) ((f (fn (any) ten/Tensor !e)) (params any) (dout ten/Tensor)) -> (pair ten/Tensor any) !e
+    (value-and-reverse-tagged f params "vjp" dout))
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using the default tag.
   (def (value-and-grad !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)) -> (pair ten/Tensor any) !e

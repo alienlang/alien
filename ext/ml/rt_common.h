@@ -37,7 +37,18 @@
 #include <sys/auxv.h>
 #endif
 
-#define RT_HANDLE_SLOT_BITS 13
+/* GCC defines __SANITIZE_ADDRESS__ under -fsanitize=address; clang only exposes
+ * __has_feature(address_sanitizer). ASan builds must bypass the host pool so freed
+ * slot buffers reach ASan's quarantine and every slot keeps exact-size redzones. */
+#if defined(__SANITIZE_ADDRESS__)
+#define RT_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RT_ASAN 1
+#endif
+#endif
+
+#define RT_HANDLE_SLOT_BITS 15
 #define RT_MAX_SLOTS (1 << RT_HANDLE_SLOT_BITS)
 /* Keep opaque handles positive and within Alien's signed 61-bit integer. */
 #define RT_HANDLE_GEN_MASK ((UINT64_C(1) << (60 - RT_HANDLE_SLOT_BITS)) - 1)
@@ -51,9 +62,15 @@
 #define RT_MAX_ALIASES 32
 #define RT_POOL_DEFAULT_THREADS 8
 #define RT_POOL_MAX_THREADS 16
-#define RT_MAX_LINE_BYTES (4 * 1024 * 1024)
+#define RT_MAX_LINE_BYTES (16 * 1024 * 1024)
 #define RT_MAX_BLOB_READ_BYTES (256ULL * 1024ULL * 1024ULL)
-#define RT_MAX_SLOT_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RT_MAX_TENSOR_BLOB_BYTES (4ULL * 1024ULL * 1024ULL * 1024ULL)
+/* Pre-capture blocks FREEd during a CUDA Graph capture, returned to cu_pool after CGRAPH_END. */
+#define RT_MAX_DEFERRED_FREES 256
+/* Persistent cuBLAS workspace attached at handle creation (never allocated during capture). */
+#define RT_CUBLAS_WORKSPACE_BYTES ((size_t)32 * 1024 * 1024)
+#define RT_CUBLAS_MAX_WORKSPACES 20
+#define RT_MAX_SLOT_BYTES (64ULL * 1024ULL * 1024ULL * 1024ULL)
 
 static inline void rt_cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -136,6 +153,8 @@ typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
 
 #include "rt_device_abi.h"
 
+#define RT_XFORM_MAX_FNS 24
+
 typedef struct {
     void *dl_handle;
     bool loaded;
@@ -184,13 +203,17 @@ typedef struct {
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
     CUresult (*cuGraphExecDestroy)(CUgraphExec);
     CUresult (*cuGraphDestroy)(CUgraph);
+    /* Optional: relaxed-mode cuMemAlloc during capture, and VRAM accounting for INFO */
+    CUresult (*cuThreadExchangeStreamCaptureMode)(CUstreamCaptureMode *);
+    CUresult (*cuMemGetInfo_v2)(size_t *, size_t *);
     /* Reusable per-session batch timing events */
     CUevent ev_start;
     CUevent ev_stop;
     bool has_batch_events;
     bool is_capturing;
     bool is_mock;
-    int capturing_gid;
+    int capturing_gid;  /* slot index in [1, RT_MAX_CGRAPHS-1] while capturing */
+    int cgraph_serial;  /* monotonic serial counter for non-reusable graph IDs */
     /* Built-in PTX 7.0 half-precision (bf16/f16) cast & strided-copy kernels */
     CUmodule half_mod;
     CUfunction fn_f32_to_bf16;
@@ -205,6 +228,21 @@ typedef struct {
     CUfunction fn_f16_to_bf16;
     CUfunction fn_copy_u16;
     CUfunction fn_copy_strided_u16;
+    /* Built-in PTX 7.0 vectorized 64-bit f32 elementwise, broadcast & mask kernels (S15) */
+    CUmodule vec_mod;
+    CUfunction fn_vec_add_f32;
+    CUfunction fn_vec_sub_f32;
+    CUfunction fn_vec_mul_f32;
+    CUfunction fn_vec_div_f32;
+    CUfunction fn_vec_bcast_f32;
+    CUfunction fn_vec_exp_f32;
+    CUfunction fn_vec_silu_f32;
+    CUfunction fn_vec_rsqrt_f32;
+    CUfunction fn_vec_tril_mask_f32;
+    CUfunction fn_vec_copy_row_strided_f32;
+    CUfunction fn_vec_copy_row_strided_u32_f32;
+    CUfunction fn_vec_reduce_row_f32;
+    CUfunction fn_vec_softmax_row_f32;
     /* Built-in PTX 7.0 fused RecSys + Optimizer kernels */
     CUmodule recsys_mod;
     CUfunction fn_tbe_fwd;
@@ -213,6 +251,10 @@ typedef struct {
     CUfunction fn_tbe_dedup_lookup;
     CUfunction fn_tbe_zero_grads;
     CUfunction fn_tbe_bwd_accum;
+    /* ALIEN_ML_DETERMINISTIC TBE backward (fixed CSR-order row sums, S16). */
+    CUfunction fn_tbe_dedup_insert_det;
+    CUfunction fn_tbe_dedup_link_det;
+    CUfunction fn_tbe_bwd_accum_det;
     CUfunction fn_tbe_adagrad_apply;
     CUfunction fn_interact_fwd;
     CUfunction fn_interact_bwd;
@@ -237,6 +279,55 @@ typedef struct {
     CUfunction fn_plan_bucketize;
     CUfunction fn_plan_argsort;
     CUfunction fn_plan_unique_cons;
+    /* Built-in PTX 7.0 fused Transformer kernel pack (rt_cuda_xform_ops.h) */
+    CUmodule xform_mod;
+    CUfunction xform_fn[RT_XFORM_MAX_FNS];
+    int xform_sm_count;
+    /* Built-in PTX FlashAttention kernels indexed by dtype, then head dimension. */
+    struct {
+        CUmodule mod;
+        CUfunction fwd[2][3], decode[2][3], delta[2], dq[2][3], dkv[2][3];
+    } flash;
+    /* Built-in PTX 7.0 Mixed-Precision (bf16/f16) RecSys v2 kernels */
+    CUmodule recsys_v2_mod;
+    CUfunction fn_v2_tbe_fwd_bf16_vec;
+    CUfunction fn_v2_tbe_fwd_bf16_scalar;
+    CUfunction fn_v2_tbe_fwd_f16_vec;
+    CUfunction fn_v2_tbe_fwd_f16_scalar;
+    CUfunction fn_v2_tbe_ht_clear;
+    CUfunction fn_v2_tbe_dedup_insert;
+    CUfunction fn_v2_tbe_dedup_lookup;
+    CUfunction fn_v2_tbe_zero_grads;
+    CUfunction fn_v2_tbe_zero_grads_v4;
+    CUfunction fn_v2_tbe_bwd_accum_bf16;
+    CUfunction fn_v2_tbe_adagrad_bf16;
+    CUfunction fn_v2_tbe_adagrad_bf16_vec;
+    CUfunction fn_v2_tbe_bwd_accum_f16;
+    CUfunction fn_v2_tbe_adagrad_f16;
+    CUfunction fn_v2_interact_fwd_bf16;
+    CUfunction fn_v2_interact_bwd_bf16;
+    CUfunction fn_v2_interact_bwd_bf16_smem;
+    CUfunction fn_v2_bias_relu_fwd_bf16;
+    CUfunction fn_v2_relu_bias_bwd_bf16;
+    CUfunction fn_v2_bce_fwd_bwd_bf16;
+    CUfunction fn_v2_adam_step_bf16;
+    CUfunction fn_v2_copy_2d_to_3d_bf16;
+    CUfunction fn_v2_copy_3d_to_2d_bf16;
+    CUfunction fn_v2_copy_2d_slice_bf16;
+    CUfunction fn_v2_unpack_sharded_bf16;
+    /* Built-in PTX 7.0 multi-tensor optimizer engine (rt_cuda_optim.h) */
+    CUmodule optim_mod;
+    void *optim_ctx;
+    void (*optim_ctx_free)(void *);
+    CUmodule quant_mod;
+    CUfunction quant_fn[8];
+    /* PagedAttention decode + paged KV write state (RtPagedAttnState*, rt_cuda_paged_attn.h) */
+    void *paged_attn;
+    /* On-GPU sampling engine (rt_cuda_sampling.h): opaque ctx + teardown hook */
+    void *sampling;
+    void (*sampling_teardown)(void *st);
+    CUmodule w4t_mod;
+    CUfunction fn_w4t_pack, fn_w4t_gemv[3]; /* f16 fast, bf16 fast, general */
 } CudaApi;
 
 typedef struct {
@@ -248,10 +339,27 @@ typedef struct {
 
 typedef struct {
     bool in_use;
+    bool failed_capture;
+    int id; /* monotonic session-local graph id = serial * RT_MAX_CGRAPHS + slot */
     CUgraphExec exec;
     /* Scratch VRAM buffers owned by this graph while live, returned to cu_pool on CGRAPH_FREE */
     int n_pinned_pool;
+    int cap_pinned_pool;
     CudaPoolEntry *pinned_pool;
+    /* Device blocks handed out during this graph's capture: freeing one while the graph
+     * lives parks it in pinned_pool rather than cu_pool, so replays never alias it. */
+    int n_owned;
+    int cap_owned;
+    CUdeviceptr *owned;
+    /* Slot generations referenced by captured FlashAttention nodes. */
+    uint64_t *flash_handles;
+    size_t n_flash_handles, flash_handle_capacity;
+    /* Snapshot of live external handles at CGRAPH_END (for #168 stale-handle guard). */
+    uint64_t *ref_handles;
+    int n_ref_handles;
+    int ref_active_handles;
+    uint64_t ref_allocations;
+    uint64_t cap_seq; /* capture order: later graphs may reference blocks owned by earlier ones */
 } RtCudaGraph;
 
 typedef struct {
@@ -309,6 +417,13 @@ typedef struct {
                                                  void *, cudaDataType_t, int, long long int,
                                                  int,
                                                  cublasComputeType_t, cublasGemmAlgo_t);
+    /* Optional (cuBLAS >= 11): persistent device workspace so cuBLAS never allocates inside
+     * CUDA Graph capture. cublasSetStream resets it, so it is re-attached after every switch. */
+    cublasStatus_t (*cublasSetWorkspace_v2)(cublasHandle_t, void *, size_t);
+    /* One workspace per stream the handle has been bound to (work on different streams may run
+     * concurrently, so they must not share scratch). Allocated outside capture only. */
+    struct { CUstream stream; CUdeviceptr ptr; } ws[RT_CUBLAS_MAX_WORKSPACES];
+    int n_ws;
 } CublasApi;
 
 typedef struct {
@@ -382,6 +497,9 @@ typedef struct RtCompiledPlan RtCompiledPlan;
 typedef struct {
     bool is_cuda;
     bool poisoned;
+    /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
+     * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
+    bool deterministic;
     int epoch_depth;
     int active_handles;
     int free_slot_head;  /* 0 when the recycled slot list is empty */
@@ -399,6 +517,7 @@ typedef struct {
     int lock_fd;
     CudaApi cu;
     CublasApi cublas;
+    struct RtCublasLt *cublaslt;
     int device_id;
     int device_count;
     char device_name[128];
@@ -406,6 +525,11 @@ typedef struct {
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
+    /* External-input guard: a block allocated before CGRAPH_BEGIN and FREEd mid-capture is
+     * parked here (not in cu_pool, where a later capture-time allocation could alias memory
+     * the captured work reads on every replay) and drained right after the capture ends. */
+    CudaPoolEntry deferred_frees[RT_MAX_DEFERRED_FREES];
+    int n_deferred_frees;
     HostPoolEntry host_pool[RT_HOST_POOL_MAX];
     int host_pool_len;
     size_t host_pool_bytes;
@@ -421,6 +545,7 @@ typedef struct {
     RtKernel kernels[RT_MAX_KERNELS];
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
     RtCompiledPlan *plans[RT_MAX_PLANS];
+    void *streams_state;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;
@@ -468,6 +593,9 @@ static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
  * Do not let a later RPC continue using those allocations. */
 static inline CUresult rt_cuda_sync(RtState *st) {
+    /* Synchronizing a capturing stream is illegal and would invalidate the capture: report
+     * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning. */
+    if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
     if (r == CUDA_SUCCESS) st->cuda_syncs++;
     else st->poisoned = true;
@@ -916,6 +1044,8 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
 static bool rt_write_file_all(int fd, const void *buf, size_t len);
 static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx);
 static void rt_pool_destroy(RtPool *p);
+static void rt_cuda_streams_sync_comm(RtState *st);
+static void rt_cuda_streams_shutdown(RtState *st);
 
 static int rt_pool_default_threads(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
