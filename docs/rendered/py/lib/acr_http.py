@@ -2388,10 +2388,15 @@ def acr_http__parse_tcp_request[V](fd: int, raw: str, base: int, end: int, rd_tm
     else:
         method = al_at(rl, 1)
         version = al_at(rl, 4)
-        ka = acr_http__should_keep_alive_p(version, headers)
         te = headers.get("transfer-encoding")
+        has_te = al_bool((not (te is None)))
+        ka = (
+            None
+            if (al_truthy(has_te) and al_equal(version, "HTTP/1.0"))
+            else acr_http__should_keep_alive_p(version, headers)
+        )
         cl = headers.get("content-length")
-        framed = (al_bool((not (te is None))) or al_bool((not (cl is None))))
+        framed = (has_te if al_truthy(has_te) else al_bool((not (cl is None))))
         next = al_wrap((end + 4))
         br = (
             acr_http__read_tcp_request_body(fd, acr_http__after_header(raw, end), te, cl, cfg.get(sym(":max-body-bytes")), rd_tmo)
@@ -2858,8 +2863,12 @@ def acr_http__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, cfg: d
                 path = al_at(rl, 2)
                 query = al_at(rl, 3)
                 version = al_at(rl, 4)
-                ka = acr_http__should_keep_alive_p(version, headers)
                 has_te = al_bool(("transfer-encoding" in headers))
+                ka = (
+                    None
+                    if (al_truthy(has_te) and al_equal(version, "HTTP/1.0"))
+                    else acr_http__should_keep_alive_p(version, headers)
+                )
                 te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
                 has_cl = al_bool(("content-length" in headers))
                 if (al_truthy(has_te) and al_truthy(has_cl)):
