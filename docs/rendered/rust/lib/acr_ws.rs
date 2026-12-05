@@ -2165,7 +2165,7 @@ pub mod acr_ws {
     }
 
     /// Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_ws_serve_opts<R>(port: i64, handler: impl Fn(WsConn) -> R, opts: WsOpts) -> Option<WsServer> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
@@ -2180,8 +2180,15 @@ pub mod acr_ws {
                 }),
                 None
             );
-            let specs = vec![vec![sym("ws-listener"), ws_accept_loop, vec![lfd, reaper, poll_ms]]];
-            let sup_pid: Pid<WsSupCmd> = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let specs = vec![
+                sup::acr_child_spec(
+                    sym("ws-listener"),
+                    (|| {
+                        ws_accept_loop(lfd, reaper, poll_ms)
+                    })
+                )
+            ];
+            let sup_pid: Pid<WsSupCmd> = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
             let _ready = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -2204,7 +2211,7 @@ pub mod acr_ws {
     }
 
     /// Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_ws_serve<R>(port: i64, handler: impl Fn(WsConn) -> R) -> Option<WsServer> {
         acr_ws_serve_opts(port, handler, acr_ws_default_opts())
     }
@@ -3310,7 +3317,7 @@ pub mod acr_ws {
     /// Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
     /// only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
     /// by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_wss_serve_opts<R>(port: i64, cert_der: String, priv_seed: String, handler: impl Fn(WsConn) -> R, opts: WsOpts) -> Option<WsServer> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
@@ -3325,8 +3332,15 @@ pub mod acr_ws {
                 }),
                 None
             );
-            let specs = vec![vec![sym("wss-listener"), ws_accept_loop, vec![lfd, reaper, poll_ms]]];
-            let sup_pid: Pid<WsSupCmd> = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let specs = vec![
+                sup::acr_child_spec(
+                    sym("wss-listener"),
+                    (|| {
+                        ws_accept_loop(lfd, reaper, poll_ms)
+                    })
+                )
+            ];
+            let sup_pid: Pid<WsSupCmd> = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
             let _ready = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -3349,7 +3363,7 @@ pub mod acr_ws {
     }
 
     /// Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_wss_serve<R>(port: i64, cert_der: String, priv_seed: String, handler: impl Fn(WsConn) -> R) -> Option<WsServer> {
         acr_wss_serve_opts(port, cert_der, priv_seed, handler, acr_ws_default_opts())
     }

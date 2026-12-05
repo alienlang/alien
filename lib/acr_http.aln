@@ -1561,18 +1561,18 @@
     (if (fx<= n 0) nil (cons fd (http-shared-listeners fd (fx- n 1)))))
 
   ;; Builds supervisor specs for all listeners so shutdown covers the entire group.
-  ;; The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
-  (def- (http-listener-specs e) ((listeners (list i64)) (reaper (pid HttpReaperMsg)) (poll-ms i64)
-                                 (acc (list e))) -> (list e) (!io !actors !dyn)
-    (if (null listeners) acc
-      (let ((spec (if (fx= 0 1) 'spec
-                    (list 'http-listener accept-loop-actor (list (car listeners) reaper poll-ms)))))
-        (http-listener-specs (cdr listeners) reaper poll-ms (cons spec acc)))))
+  ;; Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
+  (def- (http-listener-specs !e) ((listeners (list i64)) (reaper (pid HttpReaperMsg)) (poll-ms i64))
+                                 -> (list (sup/ChildSpec sym sym !e)) (!io !actors !e)
+    (if (null listeners) nil
+      (cons (sup/acr-child-spec 'http-listener
+              (lambda () (accept-loop-actor (car listeners) reaper poll-ms)))
+        (http-listener-specs (cdr listeners) reaper poll-ms))))
 
   ;; Acquires all listeners before starting actors, returning nil if any bind fails.
   (def- (http-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
                                       (opts (? (map sym u)))
-                                      (n i64) (reuseport bool)) -> (? (map sym x)) (!io !actors !dyn !e)
+                                      (n i64) (reuseport bool)) -> (? (map sym x)) (!io !actors !e)
     (let ((lp (if reuseport (net/acr-tcp-listen-reuseport-opt port) (net/acr-tcp-listen-opt port))))
       (if (null lp)
         nil
@@ -1591,8 +1591,8 @@
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
                (poll-ms (opt-i64 opts ':accept-poll-ms 200))
                (reaper (spawn (lambda () (conn-reaper-loop handler cfg (self) (map))) nil))
-                   (specs (http-listener-specs accept-listeners reaper poll-ms nil))
-                   (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
+                   (specs (http-listener-specs accept-listeners reaper poll-ms))
+                   (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                    (handle (hrec (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper))))
               (recv-match
                 ((list 'sup-ready p _) :when (equal p sup-pid) handle)
@@ -1602,7 +1602,7 @@
   ;; :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
   (def (acr-http-start u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
                                     (opts (? (map sym u)))) -> r
-                                   (!io !actors !dyn !e)
+                                   (!io !actors !e)
     (let* ((n (opt-i64 opts ':acceptors (if (fx< port 0) 1 4)))
            (reuseport (and (mapp opts) (has opts ':reuseport) (not (null (get opts ':reuseport)))))
            (srv (if (fx= 0 1) 'server
@@ -1611,12 +1611,12 @@
 
   ;; Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
   (def (acr-http-listen v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))) -> r
-                                  (!io !actors !dyn !e)
+                                  (!io !actors !e)
     (acr-http-start port handler (map)))
 
   ;; Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
   (def (acr-http-serve v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))) -> r
-                                 (!io !actors !dyn !e)
+                                 (!io !actors !e)
     (acr-http-start port handler (map)))
 
   ;; Returns the bound TCP port number of a running HTTP server handle.
@@ -1849,7 +1849,7 @@
   ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
   (def- (https-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
                                        (cert-der str) (priv-seed str) (opts (? (map sym u))))
-                                      -> (? (map sym x)) (!io !fs-ro !actors !dyn !e)
+                                      -> (? (map sym x)) (!io !fs-ro !actors !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -1863,9 +1863,9 @@
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
                (hs-tmo (opt-i64 opts ':handshake-timeout-ms rd-tmo))
                (reaper (spawn (lambda () (https-reaper-loop handler cfg (self) (map))) nil))
-               (specs (list (list 'https-listener https-accept-loop-actor
-                                  (list lfd cert-der priv-seed reaper hs-tmo))))
-               (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (specs (list (sup/acr-child-spec 'https-listener
+                              (lambda () (https-accept-loop-actor lfd cert-der priv-seed reaper hs-tmo)))))
+               (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
@@ -1875,13 +1875,13 @@
   ;; Returned server handle works with acr-http-port and acr-http-stop.
   (def (acr-https-serve-opts u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
                                           (cert-der str) (priv-seed str) (opts (? (map sym u)))) -> r
-                                         (!io !fs-ro !actors !dyn !e)
+                                         (!io !fs-ro !actors !e)
     (let ((srv (if (fx= 0 1) 'server (https-start-impl port handler cert-der priv-seed opts))))
       srv))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
   (def (acr-https-serve v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
-                                   (cert-der str) (priv-seed str)) -> r (!io !fs-ro !actors !dyn !e)
+                                   (cert-der str) (priv-seed str)) -> r (!io !fs-ro !actors !e)
     (acr-https-serve-opts port handler cert-der priv-seed (map)))
 
   ;; Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
@@ -2191,7 +2191,7 @@
   ;; Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
   (def (acr-http-serve-multi u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
                                           (n-acceptors i64) (opts (? (map sym u)))) -> r
-                                         (!io !actors !dyn !e)
+                                         (!io !actors !e)
     (let ((srv (if (fx= 0 1) 'server
                 (http-start-impl port handler opts
                   (if (fx< n-acceptors 1) 1 (if (fx> n-acceptors 16) 16 n-acceptors)) t))))
