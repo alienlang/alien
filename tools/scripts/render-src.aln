@@ -2,7 +2,10 @@
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
 ;;; tools/xa_*.aln, lib/*.aln, examples/*.aln) into <out-dir>/<lang>/<rel>.<ext>
-;;; using pure Alien SHA-256 and a bounded LPT worker pool.
+;;; using pure Alien SHA-256 and a bounded LPT worker pool. Rendered outputs are also
+;;; published to a shared content-addressed derived cache keyed by renderer fingerprint,
+;;; source content and language, so a fresh worktree, branch switch or rebase installs
+;;; them byte for byte instead of re-rendering.
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -32,6 +35,12 @@
           "  --render-bin <path>    Path to alien-render binary"
           "                         (default: build/alien-render, or $RENDER_BIN)"
           "  -f, --force            Re-render all sources ignoring incremental stamps"
+          "                         (also ignores shared derived-cache hits; entries are still stored)"
+          "  --no-derived-cache     Ignore the shared content-hash derived cache for this run"
+          "                         ($ALIEN_DERIVED_CACHE, $ALIEN_NO_DERIVED_CACHE=1 and"
+          "                         $ALIEN_SCRIPT_NO_CACHE=1 control it from the environment;"
+          "                         the default root is <git-common-dir>/alien-derived-cache,"
+          "                         falling back to .build_cache/derived outside a git checkout)"
           "  --prune                Remove stale rendered files for deleted .aln sources (default)"
           "  --no-prune             Do not remove stale rendered files"
           "  -q, --quiet            Suppress summary output (errors still go to stderr)"
@@ -161,6 +170,8 @@
          (rs-parse-args-loop rest (put opts "prune" nil)))
         ((or (equal tok "-q") (equal tok "--quiet"))
          (rs-parse-args-loop rest (put opts "quiet" t)))
+        ((equal tok "--no-derived-cache")
+         (rs-parse-args-loop rest (put opts "no-derived-cache" t)))
         ((or (equal tok "-j") (equal tok "--jobs"))
          (if (rs-missing-value-p rest)
            (cli/err (cat "missing value for " tok))
@@ -224,7 +235,8 @@
          (m6 (put m5 "force" nil))
          (m7 (put m6 "prune" t))
          (m8 (put m7 "quiet" nil))
-         (defaults (put m8 "help" nil)))
+         (m9 (put m8 "no-derived-cache" nil))
+         (defaults (put m9 "help" nil)))
     (rs-parse-args-loop args defaults)))
 
 ;; Rejects empty, NUL-containing, root "/", or lexically root-equivalent directory targets.
@@ -478,37 +490,277 @@
           (cli/err (cat "refusing unsafe " label ": '" raw "'")))
          (t (cli/ok t)))))))
 
-;; Creates stamp-dir under umask 077 and enforces exact mode 0700 without symlinks; skips shell fork when already 0700.
-(def rs-ensure-stamp-dir (raw stripped) (!fs !exec !try)
+;; Creates a private cache directory under umask 077 and enforces exact mode 0700 without symlinks; skips the shell fork when already 0700.
+(def rs-ensure-0700-dir (raw stripped label) (!fs !exec !try)
   (cond
     ((rs-dir-symlink-p raw stripped)
-     (cli/err (cat "refusing symlinked stamp directory: " raw)))
+     (cli/err (cat "refusing symlinked " label ": " raw)))
     ((rs-lstat-dir-mode-0700-p stripped)
      (let ((rc (fs/realpath-m stripped)))
        (cond
          ((not (car rc))
-          (cli/err (cat "invalid stamp directory: " raw " (" (cdr rc) ")")))
+          (cli/err (cat "invalid " label ": " raw " (" (cdr rc) ")")))
          ((equal (cdr rc) "/")
-          (cli/err (cat "refusing unsafe stamp directory: '" raw "'")))
+          (cli/err (cat "refusing unsafe " label ": '" raw "'")))
          (t (cli/ok t)))))
     (t
      (let* ((script "umask 077 && { [ -d \"$1\" ] || mkdir -p -- \"$1\"; } && exec chmod u=rwx,go=,u-s,g-s,-t -- \"$1\"")
             (ex (sys-exec (list "/bin/sh" "-c" script "_" stripped) "")))
        (cond
          ((not (fx= (car ex) 0))
-          (cli/err (cat "failed to prepare mode 0700 stamp directory: " raw)))
+          (cli/err (cat "failed to prepare mode 0700 " label ": " raw)))
          ((rs-dir-symlink-p raw stripped)
-          (cli/err (cat "refusing symlinked stamp directory: " raw)))
+          (cli/err (cat "refusing symlinked " label ": " raw)))
          ((not (rs-lstat-dir-mode-0700-p stripped))
-          (cli/err (cat "failed to set mode 0700 on stamp directory: " raw)))
+          (cli/err (cat "failed to set mode 0700 on " label ": " raw)))
          (t
           (let ((rc (fs/realpath-m stripped)))
             (cond
               ((not (car rc))
-               (cli/err (cat "invalid stamp directory: " raw " (" (cdr rc) ")")))
+               (cli/err (cat "invalid " label ": " raw " (" (cdr rc) ")")))
               ((equal (cdr rc) "/")
-               (cli/err (cat "refusing unsafe stamp directory: '" raw "'")))
+               (cli/err (cat "refusing unsafe " label ": '" raw "'")))
               (t (cli/ok t))))))))))
+
+;; Creates stamp-dir as a mode 0700 private directory, keeping the historical stamp diagnostics.
+(def rs-ensure-stamp-dir (raw stripped) (!fs !exec !try)
+  (rs-ensure-0700-dir raw stripped "stamp directory"))
+
+;; ---------------------------------------------------------------------------
+;; Shared Content-Addressable Derived Cache
+;; ---------------------------------------------------------------------------
+
+;; Resolves the git common directory shared by every worktree by reading .git directly (zero git forks); nil when absent.
+(def- rs-git-common-dir () (!fs-ro !try)
+  (let ((st (sys-lstat ".git")))
+    (cond
+      ((null st) nil)
+      ((fx= (fxand (nth 2 st) 61440) 16384) ".git")
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) nil)
+      (t
+       (let ((rd (rs-try-read-file ".git")))
+         (if (not (cli/ok-p rd))
+           nil
+           (let ((line (s/trim (cdr rd))))
+             (if (not (s/starts-with line "gitdir: "))
+               nil
+               (let ((gd (s/trim (sub line 8 (len line)))))
+                 (if (or (fx= (len gd) 0) (path/has-nul-p gd))
+                   nil
+                   (let ((cr (rs-try-read-file (sh/path-join gd "commondir"))))
+                     (if (not (cli/ok-p cr))
+                       gd
+                       (let ((rel (s/trim (cdr cr))))
+                         (cond
+                           ((or (fx= (len rel) 0) (path/has-nul-p rel)) gd)
+                           ((fx= (byte rel 0) 47) rel)
+                           (t (path/normalize-lexical (sh/path-join gd rel)))))))))))))))))
+
+;; Resolves the shared derived-output cache root: $ALIEN_DERIVED_CACHE, else <git-common-dir>/alien-derived-cache,
+;; else .build_cache/derived. Returns nil when $ALIEN_NO_DERIVED_CACHE=1, $ALIEN_SCRIPT_NO_CACHE=1, or the path is unsafe.
+(def rs-derived-cache-root (env-map) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (rs-derived-cache-root-io env-map)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Reads the configured or discovered cache root without guarding against raising path probes.
+(def- rs-derived-cache-root-io (env-map) (!fs-ro !try)
+  (let ((explicit (rs-env-or env-map "ALIEN_DERIVED_CACHE" "")))
+    (cond
+      ((equal (rs-env-or env-map "ALIEN_NO_DERIVED_CACHE" "0") "1") nil)
+      ((equal (rs-env-or env-map "ALIEN_SCRIPT_NO_CACHE" "0") "1") nil)
+      ((fx> (len explicit) 0)
+       (if (rs-unsafe-dir-path-p explicit) nil (path/strip-trailing-slash explicit)))
+      (t
+       (let ((gc (rs-git-common-dir)))
+         (if (or (null gc) (rs-unsafe-dir-path-p gc))
+           ".build_cache/derived"
+           (sh/path-join (path/strip-trailing-slash gc) "alien-derived-cache")))))))
+
+;; Returns the per-renderer generation directory holding cache entries for one alien-render fingerprint.
+(def- rs-cache-gen-path (root render-sha)
+  (sh/path-join (sh/path-join root "render") render-sha))
+
+;; Tests whether every entry under <root>/render is a 64-hex generation this cache created.
+(def- rs-cache-gens-shaped-p (gens-root entries) !fs-ro
+  (if (null entries)
+    t
+    (let ((e (car entries)))
+      (if (or (equal e ".") (equal e "..") (rs-hex64-p e))
+        (rs-cache-gens-shaped-p gens-root (cdr entries))
+        nil))))
+
+;; Tests whether a cache root holds nothing but entries this cache owns, so the clean-cache marker is never
+;; planted in a directory that also holds unrelated files.
+(def- rs-cache-shaped-p (root entries) !fs-ro
+  (if (null entries)
+    t
+    (let ((e (car entries)))
+      (cond
+        ((or (equal e ".") (equal e "..")
+             (equal e "assemble") (equal e "templates") (equal e "doclinks")
+             (equal e ".alien-cache-marker") (s/starts-with e ".tmp."))
+         (rs-cache-shaped-p root (cdr entries)))
+        ((equal e "render")
+         (let ((gens-root (sh/path-join root "render")))
+           (if (and (rs-lstat-dir-p gens-root)
+                    (rs-cache-gens-shaped-p gens-root (sys-readdir gens-root)))
+             (rs-cache-shaped-p root (cdr entries))
+             nil)))
+        (t nil)))))
+
+;; Drops the .alien-cache-marker that `make clean-cache` requires, only into a directory this run created or one
+;; holding cache entries alone, so clean-cache can never be pointed at unrelated files.
+(def- rs-cache-mark (root fresh) (!fs !try)
+  (let ((marker (sh/path-join root ".alien-cache-marker")))
+    (if (or (not (null (sys-lstat marker)))
+            (and (not fresh) (not (rs-cache-shaped-p root (sys-readdir root)))))
+      nil
+      (sh/write-atomic marker
+        "alien cache directory created by tools/scripts/render-src.aln; make clean-cache may delete it\n" 384))))
+
+;; Prepares <root>/render/<render-sha> as a private mode-0700 cache generation and marks it used by this run,
+;; returning its path or nil when the cache is unusable (a bad cache path never fails a render).
+(def- rs-prepare-cache-gen-io (root render-sha) (!fs !exec !try)
+  (if (or (null root) (not (rs-hex64-p render-sha)))
+    nil
+    (let ((fresh (null (sys-lstat root)))
+          (r1 (rs-ensure-0700-dir root root "derived cache directory")))
+      (if (not (cli/ok-p r1))
+        nil
+        (let* ((marked (rs-cache-mark root fresh))
+               (gen (rs-cache-gen-path root render-sha))
+               (r2 (rs-ensure-0700-dir gen gen "derived cache directory")))
+          (if (not (cli/ok-p r2))
+            nil
+            (progn
+              (sh/write-atomic (sh/path-join gen ".last-used") (cat render-sha "\n") 384)
+              gen)))))))
+
+;; Fails closed to an uncached render when the cache path raises (symlink loop, unreadable parent, full disk).
+(def- rs-prepare-cache-gen (root render-sha) (!fs !exec !try)
+  (let ((r (xa-try (lambda () (rs-prepare-cache-gen-io root render-sha)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Builds the content-addressed entry path for one rendered output inside a cache generation.
+(def- rs-cache-entry-path (gen-dir src-sha lang)
+  (if (or (null gen-dir) (not (rs-hex64-p src-sha)))
+    nil
+    (sh/path-join gen-dir (cat src-sha "." lang))))
+
+;; Installs a sha256-verified cache entry straight into the output path, returning t only on a byte-checked hit.
+(def- rs-cache-fetch-io (entry out-path) (!fs !try)
+  (if (or (null entry) (fs/symlink-p entry) (not (rs-lstat-reg-p entry)))
+    nil
+    (let ((side (cat entry ".sha256")))
+      (if (or (fs/symlink-p side) (not (rs-lstat-reg-p side)))
+        nil
+        (let ((sr (rs-try-read-file side)))
+          (if (not (cli/ok-p sr))
+            nil
+            (let ((want (s/rstrip-nl (cdr sr))))
+              (if (not (rs-hex64-p want))
+                nil
+                (let ((rd (rs-try-read-file entry)))
+                  (if (not (cli/ok-p rd))
+                    nil
+                    (let ((bytes (cdr rd)))
+                      (if (not (equal (s/bytes-to-hex (sha256 bytes)) want))
+                        nil
+                        (sh/write-atomic out-path bytes 420)))))))))))))
+
+;; A cache path that raises (symlink loop, unreadable parent) degrades to a normal render instead of failing it.
+(def- rs-cache-fetch (entry out-path) (!fs !try)
+  (let ((r (xa-try (lambda () (rs-cache-fetch-io entry out-path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Confirms the source still hashes to the digest that keyed this entry, so a mid-render edit (even one that keeps
+;; size, mode and second-resolution mtime) can never publish one source's output under another's key.
+(def- rs-source-digest-matches-p (src src-sha) (!fs !try)
+  (let ((r (xa-try (lambda () (rs-sha256-file src)))))
+    (and (eq (at r 0) 'ok)
+         (cli/ok-p (at r 1))
+         (equal (cdr (at r 1)) src-sha))))
+
+;; Publishes rendered bytes into the shared cache, writing the verified sidecar before the entry so readers never see a bare entry.
+(def- rs-cache-store-io (entry bytes) (!fs !try)
+  (if (null entry)
+    nil
+    (let ((side (cat entry ".sha256")))
+      (cond
+        ((or (fs/symlink-p entry) (fs/symlink-p side)) nil)
+        ((sh/write-atomic side (cat (s/bytes-to-hex (sha256 bytes)) "\n") 384)
+         (sh/write-atomic entry bytes 384))
+        (t nil)))))
+
+;; Publishing is best effort: a raising or full cache never turns a good render into a failure.
+(def- rs-cache-store (entry bytes) (!fs !try)
+  (let ((r (xa-try (lambda () (rs-cache-store-io entry bytes)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Collects #(name mtime) for every 64-hex renderer generation directory under <root>/render, ignoring anything
+;; else so pruning can never touch a directory this cache did not create.
+(def- rs-cache-gens-loop (gens-root entries acc) !fs-ro
+  (if (null entries)
+    acc
+    (let ((ent (car entries)))
+      (if (not (rs-hex64-p ent))
+        (rs-cache-gens-loop gens-root (cdr entries) acc)
+        (let ((st (sys-lstat (sh/path-join gens-root ent))))
+          (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))
+            (rs-cache-gens-loop gens-root (cdr entries) (cons (vec ent (nth 1 st)) acc))
+            (rs-cache-gens-loop gens-root (cdr entries) acc)))))))
+
+;; Returns the newest modification time among generations excluding those already selected as keepers.
+(def- rs-cache-newest (gens keep best)
+  (if (null gens)
+    best
+    (let ((g (car gens)))
+      (if (and (not (has keep (at g 0)))
+               (or (null best) (> (at g 1) (at best 1))))
+        (rs-cache-newest (cdr gens) keep g)
+        (rs-cache-newest (cdr gens) keep best)))))
+
+;; Selects the n most recently used generations to retain, on top of the generation this run just used.
+(def- rs-cache-keep-set (gens n keep)
+  (if (fx<= n 0)
+    keep
+    (let ((best (rs-cache-newest gens keep nil)))
+      (if (null best)
+        keep
+        (rs-cache-keep-set gens (fx- n 1) (put keep (at best 0) t))))))
+
+;; Deletes every generation directory outside the keep set, sparing any generation another agent used recently.
+(def- rs-cache-drop-loop (gens-root gens keep floor) (!fs-ro !exec)
+  (if (null gens)
+    nil
+    (let* ((g (car gens))
+           (name (at g 0)))
+      (if (or (has keep name) (> (at g 1) floor))
+        (rs-cache-drop-loop gens-root (cdr gens) keep floor)
+        (progn
+          (sh/rm-rf (sh/path-join gens-root name))
+          (rs-cache-drop-loop gens-root (cdr gens) keep floor))))))
+
+;; Evicts all but the few most recently used renderer generations, bounding shared-cache growth across rebuilds.
+;; The generation this run used is always kept, and so is anything used inside the grace window, so a concurrent
+;; agent rendering from another worktree never has its generation deleted underneath it.
+(def- rs-prune-cache-gens-io (root render-sha keep-count grace) (!fs !fs-ro !exec !try)
+  (let* ((gen (rs-cache-gen-path root render-sha))
+         (stamp (sys-lstat (sh/path-join gen ".last-used")))
+         (gens-root (sh/path-join root "render")))
+    (if (or (null stamp) (not (rs-lstat-dir-p gens-root)))
+      nil
+      (let* ((now (nth 1 stamp))
+             (gens (rs-cache-gens-loop gens-root (sys-readdir gens-root) nil))
+             (keep (rs-cache-keep-set gens keep-count (put (make-map) render-sha t))))
+        (rs-cache-drop-loop gens-root gens keep (- now grace))))))
+
+;; Pruning is best effort: an unreadable or racing cache directory never fails the render.
+(def- rs-prune-cache-gens (root render-sha keep-count grace) (!fs !fs-ro !exec !try)
+  (if (or (null root) (not (rs-hex64-p render-sha)))
+    nil
+    (let ((r (xa-try (lambda () (rs-prune-cache-gens-io root render-sha keep-count grace)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil))))
 
 ;; Ensures one direct child directory of a verified non-symlink parent via single sys-lstat fast path.
 (def- rs-ensure-child-dir (child label) (!fs !try)
@@ -790,7 +1042,7 @@
           (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
             (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
               cache-cutoff src-cache snap-sec (fx+ skipped 1) need-acc c2 dirty)
-            (let ((job (vec sz src stamp-path expected rel st)))
+            (let ((job (vec sz src stamp-path expected rel st src-sha)))
               (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
                 cache-cutoff src-cache snap-sec skipped (cons job need-acc) c2 dirty))))
         (let* ((snap2 (if (null snap-sec) (rs-sample-fs-sec stamp-dir) snap-sec))
@@ -812,7 +1064,7 @@
               (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
                 (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
                   cache-cutoff src-cache snap2 (fx+ skipped 1) need-acc c2 t)
-                (let ((job (vec sz src stamp-path expected rel st-now)))
+                (let ((job (vec sz src stamp-path expected rel st-now src-sha)))
                   (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
                     cache-cutoff src-cache snap2 skipped (cons job need-acc) c2 t))))))))))
 
@@ -906,17 +1158,18 @@
     ((or (equal lang "erlang") (equal lang "cpp")) 2)
     (t 1)))
 
-;; Appends one task descriptor #(weight fidx src lang lflag out-path) per language for a validated source job.
-(def rs-append-job-tasks (sz fidx src rel out-dir langs acc)
+;; Appends one task descriptor #(weight fidx src lang lflag out-path cache-entry cache-read src-sha) per language for a validated source job.
+(def rs-append-job-tasks (sz fidx src rel out-dir langs src-sha gen-dir cache-read acc)
   (if (null langs)
     acc
     (let* ((lang (car langs))
            (lflag (rs-lang-flag lang))
            (ext (rs-lang-ext lang))
            (w (* sz (rs-lang-weight lang)))
+           (entry (rs-cache-entry-path gen-dir src-sha lang))
            (out-path (sh/path-join (sh/path-join out-dir lang) (cat rel "." ext))))
-      (rs-append-job-tasks sz fidx src rel out-dir (cdr langs)
-        (cons (vec w fidx src lang lflag out-path) acc)))))
+      (rs-append-job-tasks sz fidx src rel out-dir (cdr langs) src-sha gen-dir cache-read
+        (cons (vec w fidx src lang lflag out-path entry cache-read src-sha) acc)))))
 
 ;; Comparator ordering render tasks largest estimated work first, tie-breaking by file index then language.
 (def- rs-task-lpt-le-p (a b)
@@ -960,7 +1213,7 @@
   (rs-merge-tasks-all (rs-msort-init tasks nil)))
 
 ;; Preflights jobs for symlinked stamps/outputs and flattens valid jobs into cost-weighted LPT per-lang tasks.
-(def rs-preflight-jobs-loop (jobs fidx out-dir langs job-info failed tasks-rev) (!io !fs-ro !try)
+(def rs-preflight-jobs-loop (jobs fidx out-dir langs gen-dir cache-read job-info failed tasks-rev) (!io !fs-ro !try)
   (if (null jobs)
     (vec job-info failed (rs-sort-tasks-lpt (reverse tasks-rev)))
     (let* ((job (car jobs))
@@ -970,18 +1223,19 @@
            (expected (at job 3))
            (rel (at job 4))
            (pre-st (at job 5))
+           (src-sha (at job 6))
            (ji2 (put job-info fidx (vec stamp-path expected src pre-st))))
       (if (fs/symlink-p stamp-path)
         (progn
           (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked stamp file: " stamp-path))
-          (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 (put failed fidx t) tasks-rev))
+          (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs gen-dir cache-read ji2 (put failed fidx t) tasks-rev))
         (let ((bad-out (rs-find-symlink-output out-dir rel langs)))
           (if (not (null bad-out))
             (progn
               (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " bad-out))
-              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 (put failed fidx t) tasks-rev))
-            (let ((t2 (rs-append-job-tasks sz fidx src rel out-dir langs tasks-rev)))
-              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 failed t2))))))))
+              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs gen-dir cache-read ji2 (put failed fidx t) tasks-rev))
+            (let ((t2 (rs-append-job-tasks sz fidx src rel out-dir langs src-sha gen-dir cache-read tasks-rev)))
+              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs gen-dir cache-read ji2 failed t2))))))))
 
 ;; Spawn and monitor the bounded render pool; each worker handles one output at a time.
 (def rs-spawn-workers (parent render-exec run-nonce n acc) (!exec !fs !actors !try)
@@ -1037,15 +1291,20 @@
          (cons (put failed fidx t) updated))))))
 
 ;; Run one renderer directly to a sibling temp file via --out and atomically rename into place (zero pipe copy).
+;; A verified shared-cache entry for this (renderer, source, lang) triple is installed directly, skipping the renderer.
 (def rs-render-task (render-exec run-nonce task) (!exec !fs !try)
   (let* ((fidx (at task 1))
          (src (at task 2))
          (lflag (at task 4))
          (out-path (at task 5))
+         (entry (at task 6))
+         (cache-read (at task 7))
+         (src-sha (at task 8))
          (tmp-path (sh/path-join (sh/dirname out-path) (cat ".tmp.rs." run-nonce "." (str fidx) "." lflag))))
     (cond
       ((fs/symlink-p out-path)
        (list (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path)))
+      ((and cache-read (rs-cache-fetch entry out-path)) nil)
       ((not (null (sys-lstat tmp-path)))
        (list (cat "[RENDER-SRC] ERROR: temp path already exists: " tmp-path)))
       (t
@@ -1068,13 +1327,25 @@
                   (sys-unlink tmp-path)
                   (list (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path))))
                ((rs-lstat-reg-p tmp-path)
-                (if (sys-rename tmp-path out-path)
-                  nil
-                  (progn
-                    (sys-unlink tmp-path)
-                    (list (cat "[RENDER-SRC] ERROR: failed to install " out-path)))))
+                (let ((bytes (if (null entry)
+                               nil
+                               (let ((rd (rs-try-read-file tmp-path)))
+                                 (if (cli/ok-p rd) (cdr rd) nil)))))
+                  (if (sys-rename tmp-path out-path)
+                    (progn
+                      (if (and (not (null bytes)) (rs-source-digest-matches-p src src-sha))
+                        (rs-cache-store entry bytes)
+                        nil)
+                      nil)
+                    (progn
+                      (sys-unlink tmp-path)
+                      (list (cat "[RENDER-SRC] ERROR: failed to install " out-path))))))
                ((and (fx> (len (at res 1)) 0) (sh/write-atomic out-path (at res 1) 420))
-                nil)
+                (progn
+                  (if (rs-source-digest-matches-p src src-sha)
+                    (rs-cache-store entry (at res 1))
+                    nil)
+                  nil))
                (t
                 (progn
                   (sys-unlink tmp-path)
@@ -1218,7 +1489,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Executes the validated render pipeline: directory setup, racy-git-safe stat hashing, bounded LPT rendering, pruning, and summary.
-(def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet) (!io !fs !exec !actors !try)
+(def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet derived-root) (!io !fs !exec !actors !try)
   (let* ((out-dir (path/strip-trailing-slash out-dir-raw))
          (stamp-dir (path/strip-trailing-slash stamp-dir-raw))
          (langs-canon (string-join langs " "))
@@ -1261,9 +1532,11 @@
                               (cache-dirty (at pv 3))
                               (snap-sec (at pv 4))
                               (need-count (length need-jobs))
+                              (gen-dir (if (fx= need-count 0) nil (rs-prepare-cache-gen derived-root render-sha)))
                               (run-res (if (fx= need-count 0)
                                          (cons (make-map) 0)
-                                         (let* ((pf (rs-preflight-jobs-loop need-jobs 0 out-dir langs (make-map) (make-map) nil))
+                                         (let* ((pf (rs-preflight-jobs-loop need-jobs 0 out-dir langs gen-dir (not force)
+                                                      (make-map) (make-map) nil))
                                                 (job-info (at pf 0))
                                                 (failed0 (at pf 1))
                                                 (tasks (at pf 2))
@@ -1284,6 +1557,9 @@
                              (if prune
                                (rs-prune-stale out-dir stamp-dir langs sources-set keys-set)
                                nil)
+                             (if (null gen-dir)
+                               nil
+                               (rs-prune-cache-gens derived-root render-sha 1 1800))
                              (if (and (or cache-dirty (null stat-cache)) (not (null snap-sec)))
                                (rs-save-stat-cache stamp-dir snap-sec render-bin bin-st render-sha cache-entries)
                                nil)
@@ -1299,7 +1575,8 @@
 ;; Validates parsed CLI options and dispatches the incremental source rendering pipeline.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (env-map (rs-getenv-many (list "OUT_DIR" "STAMP_DIR" "RENDER_BIN" "RENDER_JOBS")))
+         (env-map (rs-getenv-many (list "OUT_DIR" "STAMP_DIR" "RENDER_BIN" "RENDER_JOBS"
+                                        "ALIEN_DERIVED_CACHE" "ALIEN_NO_DERIVED_CACHE" "ALIEN_SCRIPT_NO_CACHE")))
          (parsed (rs-parse-args args env-map)))
     (if (not (cli/ok-p parsed))
       (rs-die (cdr parsed))
@@ -1333,8 +1610,10 @@
               ((not (cli/ok-p langs-res))
                (rs-die (cdr langs-res)))
               (t
-               (let ((sources (rs-discover-sources)))
+               (let ((sources (rs-discover-sources))
+                     (derived-root (if (get opts "no-derived-cache") nil (rs-derived-cache-root env-map))))
                  (if (null sources)
                    (rs-die "no renderable sources found; run from the repository root")
                    (rs-run-pipeline jobs (cdr langs-res) sources out-dir-raw stamp-dir-raw render-bin
-                                    (get opts "force") (get opts "prune") (get opts "quiet"))))))))))))
+                                    (get opts "force") (get opts "prune") (get opts "quiet")
+                                    derived-root)))))))))))
