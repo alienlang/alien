@@ -36,12 +36,6 @@
 %% One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
 -record(wssrdout, {st, msg}).
 
-%% Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
-%% -type wssupcmd() :: acr_supervisor:supctl().
-
-%% Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-%% -type wssupnotice() :: acr_supervisor:supnotice().
-
 %% Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 %% -type wsconnreply() :: wswriterreply() | wsreaderreply().
 
@@ -1677,6 +1671,40 @@ ws_valid_host_p(Host) ->
         false -> nil
     end.
 
+%% Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
+%% framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
+% @macro
+ws_with_req_head(Block, Path, Hdrs, Body) ->
+    ['let*', [[blen, [len, Block]], ['first-crlf', ['string-find', Block, "\r\n", 0]], [rline, ['if', ['fx>=', 'first-crlf', 0], [sub, Block, 0, 'first-crlf'], Block]], ['hdr-start', ['if', ['fx>=', 'first-crlf', 0], ['fx+', 'first-crlf', 2], blen]], [Path, ['if', ['head-framing-ok-p', Block], ['parse-ws-req-line', rline], nil]], [Hdrs, ['if', [null, Path], nil, ['parse-headers-loop', Block, 'hdr-start', blen, [map]]]]], Body].
+
+%% Bind hdrs from a parsed HTTP/1.1 101 response head (nil unless status line and framing are valid), then
+%% evaluate body. Shared by the plain-TCP and TLS clients.
+% @macro
+ws_with_resp_head(Block, Hdrs, Body) ->
+    ['let*', [[blen, [len, Block]], ['first-crlf', ['string-find', Block, "\r\n", 0]], [sline, ['if', ['fx>=', 'first-crlf', 0], [sub, Block, 0, 'first-crlf'], Block]], ['hdr-start', ['if', ['fx>=', 'first-crlf', 0], ['fx+', 'first-crlf', 2], blen]], [Hdrs, ['if', ['and', ['head-framing-ok-p', Block], ['ws-status-101-p', sline]], ['parse-headers-loop', Block, 'hdr-start', blen, [map]], nil]]], Body].
+
+%% Validate the Upgrade request in order: request line, version, then headers.
+%% Run the matching rejection and return nil, or run the success form.
+% @macro
+ws_upgrade_dispatch(Path, Hdrs, BadReq, BadVer, BadHdrs, Ok) ->
+    ['cond', [['or', [null, Path], [null, Hdrs]], BadReq, nil], [['not', [equal, ['get-or', Hdrs, "sec-websocket-version", ""], "13"]], BadVer, nil], [['not', ['and', ['ws-valid-host-p', ['get-or', Hdrs, "host", ""]], ['header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['ws-valid-client-key-p', ['get-or', Hdrs, "sec-websocket-key", ""]]]], BadHdrs, nil], [true, Ok]].
+
+%% The 101 Switching Protocols response wire text carrying the computed accept value.
+% @macro
+ws_101_wire(Accept) ->
+    [cat, "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", Accept, "\r\n\r\n"].
+
+%% The client Upgrade request for host:port at req-path with key ws-key.
+% @macro
+ws_client_req_wire(ReqPath, Host, Port, WsKey) ->
+    [cat, "GET ", ReqPath, " HTTP/1.1\r\n", "Host: ", Host, ":", [str, Port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", WsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"].
+
+%% t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
+%% an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+% @macro
+ws_client_resp_ok_p(Hdrs, ExpectedAccept) ->
+    ['and', ['not', [null, Hdrs]], ['header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['not', [has, Hdrs, "sec-websocket-protocol"]], ['not', [has, Hdrs, "sec-websocket-extensions"]], ['bytes-ct-eq', ['get-or', Hdrs, "sec-websocket-accept", ""], ExpectedAccept]].
+
 %% Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 % local
 % !caps: (!io !fs-ro !actors)
@@ -1686,55 +1714,36 @@ ws_upgrade_impl(Fd, Opts, Owner) ->
     WrTmo = wsopts_write_timeout_ms(Opts),
     case read_http_hdr_block(Fd, "", 16384, RdTmo, 0) of
         {wshdrerr, _, _} -> nil;
-        {wshdrok, Block, Rest} -> Blen = al_len(Block),
-        FirstCrlf = string_find(Block, "\r\n", 0),
-        Rline = case (FirstCrlf >= 0) of
-            true -> al_sub(Block, 0, FirstCrlf);
-            false -> Block
-        end,
-        HdrStart = case (FirstCrlf >= 0) of
-            true -> al_wrap((FirstCrlf + 2));
-            false -> Blen
-        end,
-        Path = case al_truthy(head_framing_ok_p(Block)) of
-            true -> parse_ws_req_line(Rline);
-            false -> nil
-        end,
-        Hdrs = case (Path =:= nil orelse Path =:= []) of
-            true -> nil;
-            false -> parse_headers_loop(Block, HdrStart, Blen, #{})
-        end,
-        case ((Path =:= nil orelse Path =:= []) orelse (Hdrs =:= nil orelse Hdrs =:= [])) of
-            true -> send_upgrade_reject(Fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", WrTmo),
-            nil;
-            false -> case (not (al_map_get_or(Hdrs, "sec-websocket-version", "") =:= "13")) of
-                true -> send_upgrade_reject(
+        {wshdrok, Block, Rest} -> ws_with_req_head(
+            Block,
+            path,
+            hdrs,
+            ws_upgrade_dispatch(
+                path,
+                hdrs,
+                send_upgrade_reject(Fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", WrTmo),
+                send_upgrade_reject(
                     Fd,
                     "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n",
                     "Unsupported WebSocket Version",
                     WrTmo
                 ),
-                nil;
-                false -> case (not (al_truthy(ws_valid_host_p(al_map_get_or(Hdrs, "host", ""))) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
-                    al_truthy(ws_valid_client_key_p(al_map_get_or(Hdrs, "sec-websocket-key", ""))))) of
-                    true -> send_upgrade_reject(
-                        Fd,
-                        "HTTP/1.1 400 Bad Request\r\n",
-                        "Missing or Invalid WebSocket Headers",
-                        WrTmo
-                    ),
-                    nil;
-                    false -> Accept = acr_ws_accept_key(maps:get("sec-websocket-key", Hdrs, nil)),
-                    Resp = ("HTTP/1.1 101 Switching Protocols\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Accept: " ++ Accept ++ "\r\n\r\n"),
+                send_upgrade_reject(
+                    Fd,
+                    "HTTP/1.1 400 Bad Request\r\n",
+                    "Missing or Invalid WebSocket Headers",
+                    WrTmo
+                ),
+                begin
+                    Accept = acr_ws_accept_key(maps:get("sec-websocket-key", hdrs, nil)),
+                    Resp = ws_101_wire(Accept),
                     case (not al_truthy(tcp_write_all(Fd, Resp, WrTmo))) of
                         true -> nil;
-                        false -> ws_make_conn(Fd, nil, Opts, Rest, Path, Hdrs, Owner)
+                        false -> ws_make_conn(Fd, nil, Opts, Rest, path, hdrs, Owner)
                     end
                 end
-            end
-        end;
+            )
+        );
         _ -> nil
     end.
 
@@ -1783,7 +1792,7 @@ acr_ws_connect_opts(Host, Port, Path, Opts) ->
                     Nonce16 = acr_ws_rand_bytes(16),
                     WsKey = acr_ws_base64_encode(Nonce16),
                     ExpectedAccept = acr_ws_accept_key(WsKey),
-                    Req = ("GET " ++ ReqPath ++ " HTTP/1.1\r\n" ++ "Host: " ++ Host ++ ":" ++ al_str(Port) ++ "\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Key: " ++ WsKey ++ "\r\n" ++ "Sec-WebSocket-Version: 13\r\n\r\n"),
+                    Req = ws_client_req_wire(ReqPath, Host, Port, WsKey),
                     case (not al_truthy(tcp_write_all(Fd, Req, WrTmo))) of
                         true ->
                             acr_net:acr_tcp_close(Fd),
@@ -1792,31 +1801,16 @@ acr_ws_connect_opts(Host, Port, Path, Opts) ->
                             case read_http_hdr_block(Fd, "", 16384, RdTmo, 0) of
                                 {wshdrerr, _, _} -> acr_net:acr_tcp_close(Fd),
                                 nil;
-                                {wshdrok, Block, Rest} -> Blen = al_len(Block),
-                                FirstCrlf = string_find(Block, "\r\n", 0),
-                                Sline = case (FirstCrlf >= 0) of
-                                    true -> al_sub(Block, 0, FirstCrlf);
-                                    false -> Block
-                                end,
-                                HdrStart = case (FirstCrlf >= 0) of
-                                    true -> al_wrap((FirstCrlf + 2));
-                                    false -> Blen
-                                end,
-                                Hdrs = case (al_truthy(head_framing_ok_p(Block)) andalso al_truthy(ws_status_101_p(Sline))) of
-                                    true -> parse_headers_loop(Block, HdrStart, Blen, #{});
-                                    false -> nil
-                                end,
-                                case ((not (Hdrs =:= nil orelse Hdrs =:= [])) andalso
-                                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
-                                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
-                                    (not maps:is_key("sec-websocket-protocol", Hdrs)) andalso
-                                    (not maps:is_key("sec-websocket-extensions", Hdrs)) andalso
-                                    al_truthy(bytes_ct_eq(al_map_get_or(Hdrs, "sec-websocket-accept", ""), ExpectedAccept))) of
-                                    true -> ws_make_conn(Fd, true, Opts, Rest, ReqPath, Hdrs, nil);
-                                    false ->
-                                        acr_net:acr_tcp_close(Fd),
-                                        nil
-                                end;
+                                {wshdrok, Block, Rest} -> ws_with_resp_head(
+                                    Block,
+                                    hdrs,
+                                    case al_truthy(ws_client_resp_ok_p(hdrs, ExpectedAccept)) of
+                                        true -> ws_make_conn(Fd, true, Opts, Rest, ReqPath, hdrs, nil);
+                                        false ->
+                                            acr_net:acr_tcp_close(Fd),
+                                            nil
+                                    end
+                                );
                                 _ -> nil
                             end
                     end
@@ -2226,27 +2220,22 @@ ws_accept_loop(Lfd, Reaper, PollMs) ->
     end,
     ws_accept_loop(Lfd, Reaper, PollMs).
 
+%% Open the shared WS/WSS TCP listener and supervise the accept loop feeding its reaper.
+%% Return the server handle, or nil if the port cannot be bound.
+% @macro
+ws_serve_listener(Port, Opts, Child, ReaperExpr) ->
+    ['let', [[lp, ['net/acr-tcp-listen-opt', Port]]], ['if', [null, lp], nil, ['let*', [[lfd, [car, lp]], ['bound-port', [cdr, lp]], ['poll-ms', ['wsopts-accept-poll-ms', Opts]], [reaper, ReaperExpr], [specs, [list, ['sup/acr-child-spec', Child, [lambda, nil, ['ws-accept-loop', lfd, reaper, 'poll-ms']]]]], [['sup-pid', [pid, 'sup/supctl']], ['sup/start-supervisor-typed-opts', [quote, 'one-for-one'], specs, 100, 60]], ['_ready', ['recv-match', [[list, [quote, 'sup-ready'], p, '_'], ':when', [equal, p, 'sup-pid'], [quote, ok]], [[':after', 5000], [quote, timeout]]]]], ['make-wsserver', lfd, 'bound-port', 'sup-pid', reaper]]]].
+
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
 % !caps: (!io !fs-ro !actors !e)
 % -spec acr_ws_serve_opts(integer(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_ws_serve_opts(Port, Handler, Opts) ->
-    Lp = acr_net:acr_tcp_listen_opt(Port),
-    case (Lp =:= nil orelse Lp =:= []) of
-        true -> nil;
-        false ->
-            Lfd = al_car(Lp),
-            BoundPort = al_cdr(Lp),
-            PollMs = wsopts_accept_poll_ms(Opts),
-            Reaper = spawn(fun() -> al_apply(fun() -> ws_reaper_loop(Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [acr_supervisor:acr_child_spec('ws-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
-            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
-            _Ready = receive
-                ['sup-ready', P, _] when (P =:= SupPid) -> ok
-            after 5000 ->
-                timeout
-            end,
-            make_wsserver(Lfd, BoundPort, SupPid, Reaper)
-    end.
+    ws_serve_listener(
+        Port,
+        Opts,
+        'ws-listener',
+        spawn(fun() -> al_apply(fun() -> ws_reaper_loop(Handler, Opts, self(), #{}) end, nil) end)
+    ).
 
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
 % !caps: (!io !fs-ro !actors !e)
@@ -2543,24 +2532,52 @@ wss_pump_window() ->
 wss_rd_init(Leftover) ->
     make_wssrd(Leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil, nil, nil).
 
+%% Copy a WssRd, replacing the named fields: (wssrd-copy st buf expr off expr ...). Every other field is
+%% read from st through its accessor, in declaration order.
+% @macro
+wssrd_copy(St, Kvs) ->
+    Defaults = [
+        al_cons(buf, ['wssrd-buf', St]),
+        al_cons(off, ['wssrd-off', St]),
+        al_cons(pend, ['wssrd-pend', St]),
+        al_cons('pend-len', ['wssrd-pend-len', St]),
+        al_cons(need, ['wssrd-need', St]),
+        al_cons('frag-op', ['wssrd-frag-op', St]),
+        al_cons('frag-len', ['wssrd-frag-len', St]),
+        al_cons('frag-parts', ['wssrd-frag-parts', St]),
+        al_cons('frag-count', ['wssrd-frag-count', St]),
+        al_cons(eof, ['wssrd-eof', St]),
+        al_cons(closed, ['wssrd-closed', St]),
+        al_cons('pong-out', ['wssrd-pong-out', St]),
+        al_cons('pong-pend', ['wssrd-pong-pend', St])
+    ],
+    Find = fun(Self, K, Xs) -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> nil;
+            false ->
+                case (al_car(Xs) =:= K) of
+                    true -> Xs;
+                    false -> Self(Self, K, al_cdr(al_cdr(Xs)))
+                end
+        end end,
+    Fill = fun(Self_1, Fields) -> case (Fields =:= nil orelse Fields =:= []) of
+            true -> nil;
+            false ->
+                Field = al_car(Fields),
+                Hit = Find(Find, al_car(Field), Kvs),
+                al_cons(case (Hit =:= nil orelse Hit =:= []) of
+    true -> al_cdr(Field);
+    false -> al_car(al_cdr(Hit))
+end, Self_1(Self_1, al_cdr(Fields)))
+        end end,
+    (['make-wssrd'] ++ Fill(Fill, Defaults)).
+
 %% Copy a reader state with new buffer position, need, and fragment state.
 % local
 % -spec wss_rd_with(wssrd(), string(), integer(), integer(), integer(), integer(), list(string()), integer()) -> wssrd().
 wss_rd_with(St, Buf, Off, Need, FragOp, FragLen, FragParts, FragCount) ->
-    make_wssrd(
-        Buf,
-        Off,
-        wssrd_pend(St),
-        wssrd_pend_len(St),
-        Need,
-        FragOp,
-        FragLen,
-        FragParts,
-        FragCount,
-        wssrd_eof(St),
-        wssrd_closed(St),
-        wssrd_pong_out(St),
-        wssrd_pong_pend(St)
+    wssrd_copy(
+        St,
+        [Buf, Buf, Off, Off, Need, Need, FragOp, FragOp, FragLen, FragLen, FragParts, FragParts, FragCount, FragCount]
     ).
 
 %% Terminal reader state: every buffer released and further reads answered with nil.
@@ -2575,81 +2592,31 @@ wss_rd_closed(St) ->
 wss_rd_compact(St) ->
     Buf = wssrd_buf(St),
     Tail = al_sub(Buf, wssrd_off(St), al_len(Buf)),
-    make_wssrd(
-        bytes_concat(al_cons(Tail, lists:reverse(wssrd_pend(St)))),
-        0,
-        nil,
-        0,
-        wssrd_need(St),
-        wssrd_frag_op(St),
-        wssrd_frag_len(St),
-        wssrd_frag_parts(St),
-        wssrd_frag_count(St),
-        wssrd_eof(St),
-        wssrd_closed(St),
-        wssrd_pong_out(St),
-        wssrd_pong_pend(St)
+    wssrd_copy(
+        St,
+        [Buf, bytes_concat(al_cons(Tail, lists:reverse(wssrd_pend(St)))), off, 0, pend, nil, 'pend-len', 0]
     ).
 
 %% Queue one plaintext chunk from the pump without copying the buffer.
 % local
 % -spec wss_rd_add_chunk(wssrd(), string()) -> wssrd().
 wss_rd_add_chunk(St, Chunk) ->
-    make_wssrd(
-        wssrd_buf(St),
-        wssrd_off(St),
-        al_cons(Chunk, wssrd_pend(St)),
-        al_wrap((wssrd_pend_len(St) + al_len(Chunk))),
-        wssrd_need(St),
-        wssrd_frag_op(St),
-        wssrd_frag_len(St),
-        wssrd_frag_parts(St),
-        wssrd_frag_count(St),
-        wssrd_eof(St),
-        wssrd_closed(St),
-        wssrd_pong_out(St),
-        wssrd_pong_pend(St)
+    wssrd_copy(
+        St,
+        [pend, al_cons(Chunk, wssrd_pend(St)), 'pend-len', al_wrap((wssrd_pend_len(St) + al_len(Chunk)))]
     ).
 
 %% Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
 % local
 % -spec wss_rd_set_eof(wssrd()) -> wssrd().
 wss_rd_set_eof(St) ->
-    make_wssrd(
-        wssrd_buf(St),
-        wssrd_off(St),
-        wssrd_pend(St),
-        wssrd_pend_len(St),
-        wssrd_need(St),
-        wssrd_frag_op(St),
-        wssrd_frag_len(St),
-        wssrd_frag_parts(St),
-        wssrd_frag_count(St),
-        true,
-        wssrd_closed(St),
-        wssrd_pong_out(St),
-        wssrd_pong_pend(St)
-    ).
+    wssrd_copy(St, [eof, true]).
 
 %% Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
 % local
 % -spec wss_rd_pong(wssrd(), boolean(), string() | nil) -> wssrd().
 wss_rd_pong(St, Out, Pending) ->
-    make_wssrd(
-        wssrd_buf(St),
-        wssrd_off(St),
-        wssrd_pend(St),
-        wssrd_pend_len(St),
-        wssrd_need(St),
-        wssrd_frag_op(St),
-        wssrd_frag_len(St),
-        wssrd_frag_parts(St),
-        wssrd_frag_count(St),
-        wssrd_eof(St),
-        wssrd_closed(St),
-        Out,
-        Pending
-    ).
+    wssrd_copy(St, ['pong-out', Out, 'pong-pend', Pending]).
 
 %% Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
 %% stretch a receive past its deadline; the acknowledgement comes back to this reader.
@@ -3245,49 +3212,30 @@ wss_upgrade_impl(TlsConn, Opts, Owner) ->
 ) of
         {wsstlshdrerr, C1, _, _} -> acr_tls:acr_tls_close(C1),
         nil;
-        {wsstlshdrok, C1_1, Block, Rest} -> Blen = al_len(Block),
-        FirstCrlf = string_find(Block, "\r\n", 0),
-        Rline = case (FirstCrlf >= 0) of
-            true -> al_sub(Block, 0, FirstCrlf);
-            false -> Block
-        end,
-        HdrStart = case (FirstCrlf >= 0) of
-            true -> al_wrap((FirstCrlf + 2));
-            false -> Blen
-        end,
-        Path = case al_truthy(head_framing_ok_p(Block)) of
-            true -> parse_ws_req_line(Rline);
-            false -> nil
-        end,
-        Hdrs = case (Path =:= nil orelse Path =:= []) of
-            true -> nil;
-            false -> parse_headers_loop(Block, HdrStart, Blen, #{})
-        end,
-        case ((Path =:= nil orelse Path =:= []) orelse (Hdrs =:= nil orelse Hdrs =:= [])) of
-            true -> wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-            nil;
-            false -> case (not (al_map_get_or(Hdrs, "sec-websocket-version", "") =:= "13")) of
-                true -> wss_reject(
+        {wsstlshdrok, C1_1, Block, Rest} -> ws_with_req_head(
+            Block,
+            path,
+            hdrs,
+            ws_upgrade_dispatch(
+                path,
+                hdrs,
+                wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                wss_reject(
                     C1_1,
                     ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" ++ "Content-Length: 0\r\nConnection: close\r\n\r\n")
                 ),
-                nil;
-                false -> case (not (al_truthy(ws_valid_host_p(al_map_get_or(Hdrs, "host", ""))) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
-                    al_truthy(ws_valid_client_key_p(al_map_get_or(Hdrs, "sec-websocket-key", ""))))) of
-                    true -> wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-                    nil;
-                    false -> Accept = acr_ws_accept_key(maps:get("sec-websocket-key", Hdrs, nil)),
-                    Resp = ("HTTP/1.1 101 Switching Protocols\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Accept: " ++ Accept ++ "\r\n\r\n"),
+                wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                begin
+                    Accept = acr_ws_accept_key(maps:get("sec-websocket-key", hdrs, nil)),
+                    Resp = ws_101_wire(Accept),
                     C2 = wss_tls_write_all(C1_1, Resp),
                     case (C2 =:= nil orelse C2 =:= []) of
                         true -> nil;
-                        false -> wss_make_conn(C2, nil, Opts, Rest, Path, Hdrs, Owner)
+                        false -> wss_make_conn(C2, nil, Opts, Rest, path, hdrs, Owner)
                     end
                 end
-            end
-        end;
+            )
+        );
         _ -> nil
     end.
 
@@ -3301,7 +3249,7 @@ wss_client_upgrade(TlsConn, Host, Port, ReqPath, Opts) ->
     Nonce16 = acr_ws_rand_bytes(16),
     WsKey = acr_ws_base64_encode(Nonce16),
     ExpectedAccept = acr_ws_accept_key(WsKey),
-    Req = ("GET " ++ ReqPath ++ " HTTP/1.1\r\n" ++ "Host: " ++ Host ++ ":" ++ al_str(Port) ++ "\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Key: " ++ WsKey ++ "\r\n" ++ "Sec-WebSocket-Version: 13\r\n\r\n"),
+    Req = ws_client_req_wire(ReqPath, Host, Port, WsKey),
     C1 = wss_tls_write_all(TlsConn, Req),
     case (C1 =:= nil orelse C1 =:= []) of
         true -> nil;
@@ -3321,31 +3269,16 @@ wss_client_upgrade(TlsConn, Host, Port, ReqPath, Opts) ->
 ) of
                 {wsstlshdrerr, C2, _, _} -> acr_tls:acr_tls_close(C2),
                 nil;
-                {wsstlshdrok, C2_1, Block, Rest} -> Blen = al_len(Block),
-                FirstCrlf = string_find(Block, "\r\n", 0),
-                Sline = case (FirstCrlf >= 0) of
-                    true -> al_sub(Block, 0, FirstCrlf);
-                    false -> Block
-                end,
-                HdrStart = case (FirstCrlf >= 0) of
-                    true -> al_wrap((FirstCrlf + 2));
-                    false -> Blen
-                end,
-                Hdrs = case (al_truthy(head_framing_ok_p(Block)) andalso al_truthy(ws_status_101_p(Sline))) of
-                    true -> parse_headers_loop(Block, HdrStart, Blen, #{});
-                    false -> nil
-                end,
-                case ((not (Hdrs =:= nil orelse Hdrs =:= [])) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
-                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
-                    (not maps:is_key("sec-websocket-protocol", Hdrs)) andalso
-                    (not maps:is_key("sec-websocket-extensions", Hdrs)) andalso
-                    al_truthy(bytes_ct_eq(al_map_get_or(Hdrs, "sec-websocket-accept", ""), ExpectedAccept))) of
-                    true -> wss_make_conn(C2_1, true, Opts, Rest, ReqPath, Hdrs, nil);
-                    false ->
-                        acr_tls:acr_tls_close(C2_1),
-                        nil
-                end;
+                {wsstlshdrok, C2_1, Block, Rest} -> ws_with_resp_head(
+                    Block,
+                    hdrs,
+                    case al_truthy(ws_client_resp_ok_p(hdrs, ExpectedAccept)) of
+                        true -> wss_make_conn(C2_1, true, Opts, Rest, ReqPath, hdrs, nil);
+                        false ->
+                            acr_tls:acr_tls_close(C2_1),
+                            nil
+                    end
+                );
                 _ -> nil
             end
     end.
@@ -3487,23 +3420,12 @@ wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active) ->
 % !caps: (!io !fs-ro !actors !e)
 % -spec acr_wss_serve_opts(integer(), string(), string(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
-    Lp = acr_net:acr_tcp_listen_opt(Port),
-    case (Lp =:= nil orelse Lp =:= []) of
-        true -> nil;
-        false ->
-            Lfd = al_car(Lp),
-            BoundPort = al_cdr(Lp),
-            PollMs = wsopts_accept_poll_ms(Opts),
-            Reaper = spawn(fun() -> al_apply(fun() -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [acr_supervisor:acr_child_spec('wss-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
-            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
-            _Ready = receive
-                ['sup-ready', P, _] when (P =:= SupPid) -> ok
-            after 5000 ->
-                timeout
-            end,
-            make_wsserver(Lfd, BoundPort, SupPid, Reaper)
-    end.
+    ws_serve_listener(
+        Port,
+        Opts,
+        'wss-listener',
+        spawn(fun() -> al_apply(fun() -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, self(), #{}) end, nil) end)
+    ).
 
 %% Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
 % !caps: (!io !fs-ro !actors !e)
@@ -3547,13 +3469,6 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
-
-al_map_get_or(M, K, D) when is_map(M) ->
-    case maps:find(K, M) of
-        {ok, V} -> V;
-        error -> D
-    end;
-al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

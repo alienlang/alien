@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1085 fns, 0 structs | 117 effectful]
+// [Alien pure view (rust) | 1092 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6117,6 +6117,7 @@ pub fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
 /// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: !jit
 pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val) -> Val {
+    let _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0, None, None));
     let has_mac = xa_umac_has_defmacro_p(forms0);
     let has_mod = (if al_truthy(has_mac) { None } else { xa_mod_has_forms_p(forms0) });
     let mforms0 = (if al_truthy(has_mac) { xa_expand_program_if(forms0, ifm) } else { (if al_truthy(has_mod) { xa_xif_expand_mod_forms(forms0, ifm, partial) } else { forms0 }) });
@@ -9504,8 +9505,9 @@ pub fn xa_umac_tag_forms(xs: Val, in_pg: Val, stk: Val) -> Val {
     }
 }
 
-/// `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
-/// would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+/// `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+/// one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+/// (macro-emitted progns are spliced and collected later).
 pub fn xa_umac_chk_progn_defmacro_loop(stk: Val) -> Val {
     if pairp(stk).is_none() {
         true
@@ -9517,6 +9519,8 @@ pub fn xa_umac_chk_progn_defmacro_loop(stk: Val) -> Val {
             let hn = string_downcase(head(f).to_string());
             if (al_truthy(head(it)) && (hn == "defmacro")) {
                 panic!("{}", concat("defmacro must be a top-level form, not inside (progn ...): ", format_sexp(nth(1, f))));
+            } else if (al_truthy(head(it)) && ((hn == "trait") || (hn == "impl"))) {
+                panic!("{}", concat("Trait error: ", concat(hn, " must be a top-level form, not inside (progn ...)")));
             } else if ((hn == "module") && pairp(tail(tail(f)))) {
                 xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(tail(tail(f)), head(it), rem))
             } else if (hn == "progn") {
@@ -9532,19 +9536,21 @@ pub fn xa_umac_chk_progn_defmacro_loop(stk: Val) -> Val {
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 /// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-/// builds.
+/// builds; returns `(hasm mforms start-id imp-unqual)`.
 pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
     let _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash);
     let _chkx = xa_umac_chk_no_xam_defs(forms);
     let _nchk = xa_mod_chk_nested_modimp(forms);
     let hasm = xa_mod_has_forms_p(forms);
-    let mforms = (if al_truthy(hasm) { xa_expand_modules_if(forms, ifm) } else { forms });
+    let mres = (if al_truthy(hasm) { xa_expand_modules_if_ext(forms, ifm) } else { cons(forms, None) });
+    let mforms = head(mres);
+    let imp_unqual = tail(mres);
     let _pchk = (if al_truthy(hasm) { xa_mod_enforce_privs(mforms) } else { None });
     let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
     let _tmc = xa_tr_chk_macro_collide(mforms, ifm);
     let start_id = (xa_umac_max_mg_loop(vec![mforms], 0) + 1);
-    vec![hasm, mforms, start_id]
+    vec![hasm, mforms, start_id, imp_unqual]
 }
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -9805,8 +9811,10 @@ pub fn xa_umac_prune_dead_helpers(forms: Val, hset: Val) -> Val {
     }
 }
 
-/// Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-pub fn xa_umac_plan_pass_in(forms: Val, allow_pre: Val) -> Val {
+/// Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+/// macros, compile dispatchers+walker bundle, and partition forms into work batches.
+pub fn xa_umac_plan_pass_if(forms: Val, allow_pre: Val, ifm: Val) -> Val {
+    let _tmc = (if al_truthy(allow_pre) { true } else { xa_tr_chk_macro_collide(forms, ifm) });
     let col = xa_umac_collect_macros(forms, None, None);
     let all_mset = head(col);
     let macs = tail(col);
@@ -9834,25 +9842,34 @@ pub fn xa_umac_plan_pass_in(forms: Val, allow_pre: Val) -> Val {
     }
 }
 
-/// Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
-pub fn xa_umac_plan_pass(forms: Val) -> Val {
-    xa_umac_plan_pass_in(forms, None)
+/// Plan one macro-expansion wave with no sibling interface metadata.
+pub fn xa_umac_plan_pass_in(forms: Val, allow_pre: Val) -> Val {
+    xa_umac_plan_pass_if(forms, allow_pre, None)
 }
 
-/// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
+/// Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
+pub fn xa_umac_plan_pass(forms: Val) -> Val {
+    xa_umac_plan_pass_if(forms, None, None)
+}
+
+/// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+/// in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+/// rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+/// (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+/// Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
 // !caps: !jit
-pub fn xa_umac_run_pass_h(forms: Val, start_id: Val, pass_num: Val, allow_pre: Val, hset: Val, left: Val) -> Val {
+pub fn xa_umac_run_pass_core(forms: Val, start_id: Val, pass_num: Val, allow_pre: Val, hset: Val, left: Val, ifm: Val, seen_unit: Val, imp_unqual: Val) -> Val {
+    let uforms = (if al_truthy(allow_pre) { xa_xao_after_sep(forms) } else { forms });
+    let seen_unit2 = xa_tr_macro_names(uforms, seen_unit);
+    let _tmc = xa_tr_chk_macro_set(uforms, ifm, seen_unit2);
+    let _tic = xa_tr_chk_unqual_imports(uforms, ifm, imp_unqual);
     if xa_umac_has_defmacro_p(forms).is_none() {
-        cons(true, cons(forms, hset))
+        cons(true, vec![forms, hset, seen_unit2])
     } else if (pass_num >= 16) {
         cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     } else {
-        let _pchk = if (pass_num == 0) {
-            xa_mod_chk_privs_pre((if al_truthy(allow_pre) { xa_xao_after_sep(forms) } else { forms }))
-        } else {
-            true
-        };
-        let plan = xa_umac_plan_pass_in(forms, allow_pre);
+        let _pchk = (if (pass_num == 0) { xa_mod_chk_privs_pre(uforms) } else { true });
+        let plan = xa_umac_plan_pass_if(forms, allow_pre, ifm);
         if head(plan).is_none() {
             plan
         } else {
@@ -9869,31 +9886,50 @@ pub fn xa_umac_run_pass_h(forms: Val, start_id: Val, pass_num: Val, allow_pre: V
                 let bo = tail(bres);
                 let nforms = xa_umac_splice_skel(skel, nth(0, bo), None);
                 let nid = nth(1, bo);
-                if al_truthy(xa_umac_has_defmacro_p(nforms)) {
-                    xa_umac_run_pass_h(nforms, nid, (pass_num + 1), allow_pre, hset2, nth(3, bo))
-                } else {
-                    cons(true, cons(nforms, hset2))
-                }
+                xa_umac_run_pass_core(nforms, nid, (pass_num + 1), allow_pre, hset2, nth(3, bo), ifm, seen_unit2, imp_unqual)
             }
         }
     }
 }
 
-/// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+/// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+/// against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+// !caps: !jit
+pub fn xa_umac_run_pass_if(forms: Val, start_id: Val, pass_num: Val, allow_pre: Val, hset: Val, left: Val, ifm: Val) -> Val {
+    let res = xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm, None, None);
+    if head(res).is_none() {
+        res
+    } else {
+        cons(true, cons(nth(0, tail(res)), nth(1, tail(res))))
+    }
+}
+
+/// Execute iterative macro-expansion waves with no sibling interface metadata.
+// !caps: !jit
+pub fn xa_umac_run_pass_h(forms: Val, start_id: Val, pass_num: Val, allow_pre: Val, hset: Val, left: Val) -> Val {
+    xa_umac_run_pass_if(forms, start_id, pass_num, allow_pre, hset, left, None)
+}
+
+/// Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+/// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
 // !caps: (!try !jit)
-pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val) -> Val {
+pub fn xa_umac_run_pass_try_core(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val, seen_all: Val, imp_unqual: Val) -> Val {
     let htry = xa_try(
         (|| {
-            xa_umac_has_defmacro_p(forms)
+            let seen2 = xa_tr_macro_names(forms, seen_all);
+            let _tmc = xa_tr_chk_macro_set(forms, None, seen2);
+            let _tic = xa_tr_chk_unqual_imports(forms, None, imp_unqual);
+            cons(xa_umac_has_defmacro_p(forms), seen2)
         })
     );
     if (!(al_at(htry, 0) == sym("ok"))) {
         cons(None, (if stringp(al_at(htry, 1)) { al_at(htry, 1) } else { format_sexp(al_at(htry, 1)) }))
-    } else if (al_at(htry, 1)).is_none() {
+    } else if (head(al_at(htry, 1))).is_none() {
         cons(true, cons(forms, hset))
     } else if (pass_num >= 16) {
         cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     } else {
+        let seen2 = tail(al_at(htry, 1));
         let ptry = xa_try(
             (|| {
                 let _pchk = (if (pass_num == 0) { xa_mod_chk_privs_pre(forms) } else { true });
@@ -9928,12 +9964,18 @@ pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Va
                     } else {
                         let nforms = al_at(stry, 1);
                         let nid = nth(1, bo);
-                        xa_umac_run_pass_try_h(nforms, nid, (pass_num + 1), hset2, nth(3, bo))
+                        xa_umac_run_pass_try_core(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual)
                     }
                 }
             }
         }
     }
+}
+
+/// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+// !caps: (!try !jit)
+pub fn xa_umac_run_pass_try_h(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val) -> Val {
+    xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, None, None)
 }
 
 /// macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
@@ -9986,12 +10028,13 @@ pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val, ifm: Val) 
         let hasm = nth(0, pr);
         let mforms = nth(1, pr);
         let start_id = nth(2, pr);
-        let res = xa_umac_run_pass_h(mforms, start_id, 0, None, None, xa_umac_total_fuel());
+        let imp_unqual = nth(3, pr);
+        let res = xa_umac_run_pass_core(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual);
         if head(res).is_none() {
             res
         } else {
-            let out0 = head(tail(res));
-            let hset = tail(tail(res));
+            let out0 = nth(0, tail(res));
+            let hset = nth(1, tail(res));
             let out1 = (if al_truthy(hasm) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
             let _chk = xa_check_no_internal_ops_opts(out1, allow_stash);
             let out = xa_umac_prune_dead_helpers(out1, hset);
@@ -10034,7 +10077,8 @@ pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
             let hasm = nth(0, pr);
             let mforms = nth(1, pr);
             let start_id = nth(2, pr);
-            let res = xa_umac_run_pass_try_h(mforms, start_id, 0, None, xa_umac_total_fuel());
+            let imp_unqual = nth(3, pr);
+            let res = xa_umac_run_pass_try_core(mforms, start_id, 0, None, xa_umac_total_fuel(), None, imp_unqual);
             if head(res).is_none() {
                 res
             } else {
@@ -11899,9 +11943,10 @@ pub fn xa_xao_read_pre_mods(entries: Val, acc: Val) -> Val {
     }
 }
 
-/// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+/// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+/// post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
 // !caps: !jit
-pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
+pub fn xa_xao_expand_unit_core(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
     let uforms = xa_norm_vec_lits(unit_forms);
     let prelude = xa_norm_vec_lits(prelude_items);
     let _chk1 = xa_check_no_internal_syms_only(uforms);
@@ -11932,11 +11977,14 @@ pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val
     } else {
         None
     };
-    let umforms = if al_truthy(hasm) {
-        xa_expand_modules_with_mods_opt(uforms, outer_types, seed_mods, None)
+    let mres = if al_truthy(hasm) {
+        xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, None, None)
     } else {
-        uforms
+        cons(uforms, None)
     };
+    let umforms = head(mres);
+    let top_unqual = tail(mres);
+    let imp_names = (if top_unqual.is_none() { None } else { xa_avl_keys_stk(vec![top_unqual], None) });
     let umchk = (if al_truthy(hasm) { xa_mod_enforce_privs(umforms) } else { umforms });
     let ufn_names = xa_xao_unit_fn_names(umchk, None);
     let other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None);
@@ -11945,22 +11993,39 @@ pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val
     if (xa_umac_has_defmacro_p(uforms).is_none() &&
         hasm.is_none() &&
         (xa_umac_mentions_any(uforms, pmset)).is_none()) {
-        uforms
+        vec![uforms, None, None]
     } else {
         let _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None));
         let start_id = (xa_umac_max_mg_loop(vec![other_p, umforms], 0) + 1);
         let combined = xa_append_fast(other_p, cons(vec![sym("__xa_xao_unit_sep__")], umforms));
-        let res = xa_umac_run_pass_h(combined, start_id, 0, true, None, xa_umac_total_fuel());
+        let res = xa_umac_run_pass_core(combined, start_id, 0, true, None, xa_umac_total_fuel(), None, None, top_unqual);
         if head(res).is_none() {
             panic!("{}", concat("Macro expansion error: ", tail(res)));
         } else {
-            let uout0 = xa_xao_after_sep(head(tail(res)));
-            let hset = tail(tail(res));
+            let uout0 = xa_xao_after_sep(nth(0, tail(res)));
+            let hset = nth(1, tail(res));
+            let seen_unit = nth(2, tail(res));
+            let mac_names = (if seen_unit.is_none() { None } else { xa_avl_keys_stk(vec![seen_unit], None) });
             let uout1 = (if al_truthy(hasm) { xa_mod_enforce_privs(xa_mh_strip(uout0)) } else { uout0 });
             let _chk4 = xa_check_no_internal_ops(uout1);
-            xa_umac_prune_dead_helpers(uout1, hset)
+            vec![xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names]
         }
     }
+}
+
+/// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+// !caps: !jit
+pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
+    nth(0, xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str))
+}
+
+/// Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+/// wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+// !caps: !jit
+pub fn xa_xao_expand_unit_xme(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
+    let res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
+    let hdr = concat(";; xao-xme-meta: ", concat(xa_std_format_sexp(vec![nth(1, res), nth(2, res)]), "\n"));
+    concat(hdr, xa_std_format_program(nth(0, res)))
 }
 
 /// Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -16191,6 +16256,41 @@ pub fn xa_air_m4b_tramp_try_unwind_ir_td(acc: Val, tc_r15_p: Val, ffi_p: Val) ->
         )
     } else {
         xa_air_m4b_tramp_try_unwind_ir_opts(acc, ffi_p)
+    }
+}
+
+/// Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+/// `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+/// it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+/// sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+pub fn xa_air_m4b_tramp_par_sb_ir_td(acc: Val, tc_r15_p: Val, android_p: Val) -> Val {
+    if (al_truthy(tc_r15_p) && al_truthy(android_p)) {
+        xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            cmp_ri(1, 0),
+            jcc("ne", ".Lm4b_jit_r15_deny"),
+            mov_ri(0, 0),
+            mov_gsr(200, 0),
+            mov_rr(11, 7),
+            jmp(".Lm4b_cclo_unpack"),
+            label(".Lm4b_jit_r15_deny"),
+            mov_ri(0, 7),
+            ret()
+        )
+    } else {
+        xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p)
     }
 }
 
@@ -20427,7 +20527,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p);
     let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (if al_truthy(lib_p) { lib_p } else { has_ffi }));
-    let t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p);
+    let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, tc_r15_p, (if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None }));
     let tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
     let exp_ir = xa_be_x64_emit_export_c_tramps_td(
         exps,

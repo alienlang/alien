@@ -573,19 +573,26 @@ settings_valid(S, Off, Seen) ->
             end
     end.
 
+%% Bind adjacent QUIC varint results without attempting the second read when the first fails.
+% @macro
+with_vlq_pair(Names, S, Off, Body) ->
+    Fst = al_car(Names),
+    Snd = al_car(al_cdr(Names)),
+    (['let*'] ++ [[[Fst, ['q/quic-vlq-decode', S, Off]], [Snd, ['if', [null, Fst], nil, ['q/quic-vlq-decode', S, [cdr, Fst]]]]]] ++ Body).
+
 %% Decode the pairs of a validated SETTINGS payload.
 % local
 % -spec dec_settings(string(), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
 dec_settings(S, Off, Acc) ->
-    K = acr_quic:quic_vlq_decode(S, Off),
-    V = case (K =:= nil orelse K =:= []) of
-        true -> nil;
-        false -> acr_quic:quic_vlq_decode(S, al_cdr(K))
-    end,
-    case ((K =:= nil orelse K =:= []) orelse (V =:= nil orelse V =:= [])) of
-        true -> lists:reverse(Acc);
-        false -> dec_settings(S, al_cdr(V), al_cons(al_cons(al_car(K), al_car(V)), Acc))
-    end.
+    with_vlq_pair(
+        k(v),
+        S,
+        Off,
+        [case ((k =:= nil orelse k =:= []) orelse (v =:= nil orelse v =:= [])) of
+            true -> lists:reverse(Acc);
+            false -> dec_settings(S, al_cdr(v), al_cons(al_cons(al_car(k), al_car(v)), Acc))
+        end]
+    ).
 
 %% Decode a payload that must be exactly one varint.
 % local
@@ -661,25 +668,25 @@ frame_status(S, Off) ->
 % local
 % -spec frame_at(string(), integer()) -> {h3frame(), integer()} | nil.
 frame_at(S, Off) ->
-    T1 = acr_quic:quic_vlq_decode(S, Off),
-    L1 = case (T1 =:= nil orelse T1 =:= []) of
-        true -> nil;
-        false -> acr_quic:quic_vlq_decode(S, al_cdr(T1))
-    end,
-    case ((T1 =:= nil orelse T1 =:= []) orelse (L1 =:= nil orelse L1 =:= [])) of
-        true -> nil;
-        false ->
-            P0 = al_cdr(L1),
-            N = al_car(L1),
-            F = case ((N < 0) orelse (N > al_wrap((al_len(S) - P0)))) of
-                true -> nil;
-                false -> make_frame(al_car(T1), al_sub(S, P0, al_wrap((P0 + N))))
-            end,
-            case (F =:= nil orelse F =:= []) of
-                true -> nil;
-                false -> al_cons(F, al_wrap((P0 + N)))
-            end
-    end.
+    with_vlq_pair(
+        t1(l1),
+        S,
+        Off,
+        [case ((t1 =:= nil orelse t1 =:= []) orelse (l1 =:= nil orelse l1 =:= [])) of
+            true -> nil;
+            false ->
+                P0 = al_cdr(l1),
+                N = al_car(l1),
+                F = case ((N < 0) orelse (N > al_wrap((al_len(S) - P0)))) of
+                    true -> nil;
+                    false -> make_frame(al_car(t1), al_sub(S, P0, al_wrap((P0 + N))))
+                end,
+                case (F =:= nil orelse F =:= []) of
+                    true -> nil;
+                    false -> al_cons(F, al_wrap((P0 + N)))
+                end
+        end]
+    ).
 
 %% Decode every frame in a complete buffer.
 % local
@@ -1392,35 +1399,37 @@ request_frame_code(S, Off, FromServer) ->
     case (Off >= al_len(S)) of
         true -> 0;
         false ->
-            T1 = acr_quic:quic_vlq_decode(S, Off),
-            L1 = case (T1 =:= nil orelse T1 =:= []) of
-                true -> nil;
-                false -> acr_quic:quic_vlq_decode(S, al_cdr(T1))
-            end,
-            Ft = case (T1 =:= nil orelse T1 =:= []) of
-                true -> -1;
-                false -> al_car(T1)
-            end,
-            case ((Ft =:= 2) orelse
-                (Ft =:= 3) orelse
-                (Ft =:= 4) orelse
-                (Ft =:= 6) orelse
-                (Ft =:= 7) orelse
-                (Ft =:= 8) orelse
-                (Ft =:= 9) orelse
-                (Ft =:= 13)) of
-                true -> 261;
-                false -> case (Ft =:= 5) of
-                    true -> case al_truthy(FromServer) of
-                        true -> 264;
-                        false -> 261
-                    end;
-                    false -> case ((L1 =:= nil orelse L1 =:= []) orelse (al_car(L1) > al_wrap((al_len(S) - al_cdr(L1))))) of
-                        true -> 262;
-                        false -> request_frame_code(S, al_wrap((al_cdr(L1) + al_car(L1))), FromServer)
+            with_vlq_pair(
+                t1(l1),
+                S,
+                Off,
+                [begin
+                    Ft = case (t1 =:= nil orelse t1 =:= []) of
+                        true -> -1;
+                        false -> al_car(t1)
+                    end,
+                    case ((Ft =:= 2) orelse
+                        (Ft =:= 3) orelse
+                        (Ft =:= 4) orelse
+                        (Ft =:= 6) orelse
+                        (Ft =:= 7) orelse
+                        (Ft =:= 8) orelse
+                        (Ft =:= 9) orelse
+                        (Ft =:= 13)) of
+                        true -> 261;
+                        false -> case (Ft =:= 5) of
+                            true -> case al_truthy(FromServer) of
+                                true -> 264;
+                                false -> 261
+                            end;
+                            false -> case ((l1 =:= nil orelse l1 =:= []) orelse (al_car(l1) > al_wrap((al_len(S) - al_cdr(l1))))) of
+                                true -> 262;
+                                false -> request_frame_code(S, al_wrap((al_cdr(l1) + al_car(l1))), FromServer)
+                            end
+                        end
                     end
-                end
-            end
+                end]
+            )
     end.
 
 %% Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
@@ -1503,15 +1512,15 @@ bad_ctl_code(Buf, Got) ->
 % local
 % -spec declared_len(string()) -> integer().
 declared_len(Buf) ->
-    T1 = acr_quic:quic_vlq_decode(Buf, 0),
-    L1 = case (T1 =:= nil orelse T1 =:= []) of
-        true -> nil;
-        false -> acr_quic:quic_vlq_decode(Buf, al_cdr(T1))
-    end,
-    case (L1 =:= nil orelse L1 =:= []) of
-        true -> -1;
-        false -> al_car(L1)
-    end.
+    with_vlq_pair(
+        t1(l1),
+        Buf,
+        0,
+        [case (l1 =:= nil orelse l1 =:= []) of
+            true -> -1;
+            false -> al_car(l1)
+        end]
+    ).
 
 %% Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
 %% SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame

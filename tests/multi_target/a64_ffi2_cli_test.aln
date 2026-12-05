@@ -554,7 +554,7 @@
 
 ;; Static rejection table for iOS, Android, Windows, wasm32, modulemap and api-level misuse.
 (def reject-table (alien comp tdir)
-  (let ((src (pj tdir "w5.aln")) (exsrc (pj tdir "ex.aln")) (acsrc (pj tdir "ac.aln")) (o (pj tdir "rej.o")))
+  (let ((src (pj tdir "w5.aln")) (exsrc (pj tdir "ex.aln")) (o (pj tdir "rej.o")))
     (list
       (cons (list alien "--target" "aarch64-apple-ios" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on aarch64-apple-ios"))
       (cons (list alien "--target" "aarch64-apple-ios-sim" "--link-exe" (pj tdir "x") "--file" src) (list "--link-exe is not supported on aarch64-apple-ios-sim"))
@@ -563,13 +563,15 @@
       (cons (list alien "--target" "aarch64-apple-ios-sim" "--jit-aln" src) (list "--jit-aln is not supported on aarch64-apple-ios-sim"))
       (cons (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-ios" "--out-obj" o "--shake" "--file" src)
             (list "aarch64-apple-ios requires --lib"))
-      (cons (list alien "--target" "aarch64-linux-android" "--lib" "--out-obj" o "--file" acsrc) (list "capability not supported on target: actors"))
+      (cons (list alien "--target" "x86-64-linux-android" "--acr" "--acr-coop" "--out-obj" o "--file" src)
+            (list "--acr-coop and --acr-rt-qos are not supported for x86-64-linux-android ACR objects"))
       (cons (list alien "--target" "x86-64-linux-android" "--lib" "--out-obj" o "--file" exsrc) (list "capability not supported on target: exec"))
       (cons (list alien "--target" "aarch64-linux-android" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on aarch64-linux-android"))
       (cons (list alien "--target" "android-x64" "--file" src) (list "--out-elf is not supported on x86-64-linux-android"))
       (cons (list alien "--target" "aarch64-linux-android" "--android-api" "20" "--out-obj" o "--file" src) (list "invalid --android-api value: 20"))
       (cons (list alien "--target" "aarch64-linux" "--android-api" "30" "--out-obj" o "--file" src) (list "--android-api is only supported on Android targets"))
-      (cons (list alien "--target" "aarch64-linux-android" "--acr" "--file" src) (list "--acr is not supported on aarch64-linux-android"))
+      (cons (list alien "--target" "aarch64-linux-android" "--acr" "--file" src)
+            (list "--acr on aarch64-linux-android builds an ELF64 object: use --out-obj"))
       (cons (list alien "--target" "win64" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on x86-64-pc-windows-msvc"))
       (cons (list alien "--target" "win64" "--link-exe" (pj tdir "x.exe") "--run" "main" "--file" src) (list "--run is not supported on x86-64-pc-windows-msvc"))
       (cons (list alien "--target" "wasm32" "--link-shared" (pj tdir "x.so") "--file" src)
@@ -585,7 +587,6 @@
 ;; Run the rejection matrix; NDK/lld-link "missing tool" cases skip when those tools are actually installed.
 (def run-reject-group (st alien comp tdir) (!io !fs !exec !try)
   (let* ((_w1 (write-file (pj tdir "ex.aln") "(def run-it () (!exec !try) (sys-exec (list \"/bin/true\") \"\"))\n(export-c \"run_it\" run-it () -> i64)\n"))
-         (_w2 (write-file (pj tdir "ac.aln") "(def w () 1)\n(def sp () !actors (spawn (lambda () (w))))\n(export-c \"sp_it\" sp () -> i64)\n"))
          (src (pj tdir "w5.aln"))
          (env (list (cons "ANDROID_NDK_HOME" nil) (cons "ANDROID_NDK_ROOT" nil) (cons "ANDROID_NDK" nil)))
          (st1 (reject-cases st env (reject-table alien comp tdir)))
@@ -746,6 +747,76 @@
          (if has-xb
            (chk st2 (sh/dir-p (pj out "W5Demo.xcframework")) "xcodebuild -create-xcframework produced W5Demo.xcframework")
            (chk st2 (s/contains (at r1 1) "[SKIP] xcodebuild not found") "build-xcframework reports [SKIP] xcodebuild not found")))))))
+
+;; ------------------------------------------------------------------------------------------------
+;; Group 8b: Linux-portable SwiftPM package generation for the ExactMarkdown C export.
+;; ------------------------------------------------------------------------------------------------
+
+;; Reject malformed versions or colliding names before writing build or package artifacts.
+(def- check-swift-package-rejections (st (argv (list str)) (out str) (pkg str) cases) (!io !fs-ro !exec)
+  (if (null cases)
+    st
+    (let* ((case (car cases))
+           (r (run (append argv (cdr case))))
+           (next (chk st (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "error: " (car case)))
+                              (not (sh/exists-p out)) (not (sh/exists-p pkg)))
+                     (cat "SwiftPM rejects " (str (cdr case)) " before emitting artifacts"))))
+      (check-swift-package-rejections next argv out pkg (cdr cases)))))
+
+;; Check that dry-run writes an ExactMarkdown package with separate Swift and Clang modules.
+(def- run-swift-package-group (st (bin-dir str) (tdir str)) (!io !fs !exec !try)
+  (let* ((out (pj tdir "xcf_exact"))
+         (pkg (pj tdir "swift_exact"))
+         (argv (list (pj bin-dir "alien-run") "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
+                     "--alien" (pj bin-dir "alien") "--file" "tests/multi_target/exact_markdown_poc/exact_md.aln"
+                     "--swift-module" "ExactMarkdownKit" "--lib-prefix" "exact_" "--dry-run"))
+         (r (run (append argv (list "--name" "ExactMarkdown" "--out" out "--emit-swift-package" pkg
+                                    "--minos-macos" "15.1" "--minos-ios" "18.2"))))
+         (manifest (slurp (pj pkg "Package.swift")))
+         (runtime (slurp (pj pkg "Sources/ExactMarkdownKitSwift/ExactMarkdownKitRuntime.swift")))
+         (suite (slurp (pj pkg "Tests/ExactMarkdownKitSwiftTests/ExactMarkdownKitSwiftTests.swift")))
+         (headers (pj out "slices/macos-arm64/Headers"))
+         (header (slurp (pj headers "ExactMarkdown.h")))
+         (modulemap (slurp (pj headers "module.modulemap")))
+         (plist (slurp (pj out "xcframework-preview/Info.plist")))
+         (st1 (chk st (and (ok-p r) (s/contains (at r 1) "--dry-run requested")
+                            (not (sh/dir-p (pj pkg "ExactMarkdown.xcframework"))))
+                   (cat "ExactMarkdown SwiftPM dry-run never calls xcodebuild"
+                        (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
+         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(\"15.1\"), .iOS(\"18.2\")"
+                                               ".binaryTarget(name: \"ExactMarkdown\", path: \"ExactMarkdown.xcframework\")"
+                                               ".target(name: \"ExactMarkdownKitSwift\", dependencies: [\"ExactMarkdown\"])"
+                                               ".testTarget(name: \"ExactMarkdownKitSwiftTests\", dependencies: [\"ExactMarkdownKitSwift\"])"))
+                   "SwiftPM manifest declares macOS 15.1 and iOS 18.2 and the binary, wrapper and test targets"))
+         (st3 (chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
+                                                    "exact_alien_lib_shutdown()" "exact_alien_lib_thread_detach()" "exact_alien_last_error()"))
+                             (all-subs header (list "exact_alien_lib_init(void)" "exact_md_style_wire(")))
+                   "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export"))
+         (st4 (chk st3 (and (all-subs suite (list "import ExactMarkdownKitSwift"
+                                                 "XCTAssertGreaterThan(ExactMarkdownKitRuntime.abiVersion, 0)"
+                                                 "ExactMarkdownKitRuntime.initialize() == 0"
+                                                 "XCTAssertNil(ExactMarkdownKitRuntime.lastError())"
+                                                 "XCTAssertEqual(ExactMarkdownKitRuntime.detachCurrentThread(), 0)"))
+                             (not (s/contains suite "ExactMarkdownKitRuntime.shutdown(")))
+                   "SwiftPM lifecycle test leaves the runtime usable by other XCTest cases"))
+         (st5 (chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
+                             (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
+                   "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview"))
+         (bad-out (pj tdir "xcf_invalid"))
+         (bad-pkg (pj tdir "swift_invalid"))
+         (bad-argv (append argv (list "--out" bad-out "--emit-swift-package" bad-pkg))))
+    (check-swift-package-rejections st5 bad-argv bad-out bad-pkg
+      (list (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15..1")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15.1\"\n")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" ".18")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.2.0.1")
+            (list "--name Swift collides" "--name" "Swift")
+            (list "--name XCTest collides" "--name" "XCTest")
+            (list "--name _ collides" "--name" "_")
+            (list "--name ExactMarkdownKitSwift collides" "--name" "ExactMarkdownKitSwift")
+            (list "--name ExactMarkdownKitSwiftTests collides" "--name" "ExactMarkdownKitSwiftTests")))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 9: standalone export-c / ffi-callback TC anchor (R4 #1, #4): C callers that keep their own values in every
@@ -1150,7 +1221,8 @@
              (s7 (run-cli-forwarding-group s6 alien tdir))
              (s8a (run-ndk-shim-group s7 tools alien tdir))
              (s8b (run-xcframework-group s8a bin-dir tdir))
-             (s8c (run-sa-tc-group s8b tools alien tdir))
+             (s8swift (run-swift-package-group s8b bin-dir tdir))
+             (s8c (run-sa-tc-group s8swift tools alien tdir))
              (s8d (run-rest-o2-group s8c tools alien tdir))
              (s8e (run-apple-staticlib-group s8d tools alien tdir))
              (s8 (run-bool-ret-group s8e tools alien tdir))

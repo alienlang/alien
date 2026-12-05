@@ -47,10 +47,22 @@
     explicit
     (find-first-exec (list (sh/path-join "build" name)))))
 
-;; Truncate verbose command output for concise failure diagnostics.
+;; Keep the trailing max-len bytes of s so final failure/assertion lines remain visible.
+(def- tail-trunc ((s str) (max-len i64)) -> str
+  (let ((n (len s)))
+    (if (fx<= n max-len)
+      s
+      (cat "..." (sub s (fx- n (fx- max-len 3)) n)))))
+
+;; Truncate verbose command output for concise failure diagnostics, preserving stderr and stdout tail.
 (def- short-diag ((out str) (err str)) -> str
-  (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
-    (s/trunc joined 280 "...")))
+  (let ((o (s/trim out))
+        (e (s/trim err)))
+    (cond
+      ((and (fx> (len o) 0) (fx> (len e) 0))
+       (cat (tail-trunc o 160) " | " (s/trunc e 240 "...")))
+      ((fx> (len e) 0) (s/trunc e 280 "..."))
+      (t (tail-trunc o 280)))))
 
 ;; Compile one fixture with build/alien-compiler using entry (O1/O2/coop), returning #(rc out err ms).
 (def- acr-compile-fixture ((acr-comp str) (entry str) (src str) (out-elf str)) (!io !fs-ro !exec)
@@ -150,13 +162,17 @@
 
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
-;; and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
+;; and W=1 cells of t16_guard_headroom; ALIEN_ACR_MAX_LIVE=256 for t42_acr_sessions), recording pass/fail and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
                             (equal name "t27_large_frame_stack_guard")
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
-         (env1 (if small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0) env0))
+         ;; t42_acr_sessions counts free live-actor slots, which needs a small ALIEN_ACR_MAX_LIVE.
+         (env1 (cond
+                 (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
+                 ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
+                 (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
          (migration-p (equal tier "O2 migrate"))
          (base-env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env1) env1))
@@ -629,6 +645,7 @@
                                  "t51_acr_churn_fastpath"
                                  "t52_acr_timers_mbox_scale"
                                  "t58_acr_http_crown"
+                                 "t59_acr_ring_handoff"
                                  "t54_acr_dio_hol_isolation"
                                  "t56_acr_io_uring_reactor"
                                  "t19_acr_bugs_regress"

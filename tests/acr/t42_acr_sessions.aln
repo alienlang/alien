@@ -1,6 +1,8 @@
 ;;; Run with --acr --strict-types --lib-dir lib. An outer timeout is the
 ;;; watchdog for blocking API calls. ALIEN_ACR_MAX_MBOX=4 additionally checks
-;;; the runtime's physical capacity during four-credit bursts and tight loops.
+;;; the runtime's physical capacity during four-credit bursts and tight loops,
+;;; and ALIEN_ACR_MAX_LIVE=256 (set by both ACR runners) enables the live-slot
+;;; leak checks for closed channels and failed channel starts.
 
 (import acr_session :as s)
 (import acr_supervisor :as sup)
@@ -622,13 +624,14 @@
     (check (null (recv-timeout 0)) "zero stale DOWN after 100 repeated post-close sends and closes"))
   ;; 4. Repeated close with 2 unrelated queued messages under ALIEN_ACR_MAX_MBOX=4 and owner exit cleanup.
   (mbox4-queued-close-rounds 0 100)
-  ;; 5. Close after consumer crash, followed by repeated sends and closes.
+  ;; 5. Close after consumer crash reports the crash once; the finished close released the coordinator, so
+  ;; repeated sends and closes then report the closed channel.
   (let ((ch (s/bounded-chan-new 2 crash-stream)))
     (check (eq (s/bounded-chan-send ch 1) t) "send 1 before consumer crash")
     (check (closed-bool (s/bounded-chan-close ch) 'error) "first close reports consumer crash")
-    (check (closed-bool (s/bounded-chan-close ch) 'error) "second close after crash-close returns SessionClosed")
-    (check (closed-bool (s/bounded-chan-send ch 2) 'error) "send after crash-close returns SessionClosed")
-    (check (closed-bool (s/bounded-chan-close ch) 'error) "close after send-after-crash-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-close ch) 'closed) "second close after crash-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-send ch 2) 'closed) "send after crash-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-close ch) 'closed) "close after send-after-crash-close returns SessionClosed")
     (check (null (recv-timeout 0)) "zero stale DOWN after crash-close post-close ops"))
   ;; 6. Close after early normal consumer exit, followed by double-close and send-after-close.
   (let ((ch (s/bounded-chan-new 4 ignore-stream)))
@@ -636,11 +639,8 @@
       (check (and (s/sessionclosed-p st)
                   (or (eq (s/sessionclosed-reason st) 'normal) (eq (s/sessionclosed-reason st) 'noproc)))
              "early exit close reports SessionClosed")
-      (if (s/sessionclosed-p st)
-        (let ((why (s/sessionclosed-reason st)))
-          (check (closed-bool (s/bounded-chan-close ch) why) "double-close after early exit")
-          (check (closed-bool (s/bounded-chan-send ch 99) why) "send after early exit close"))
-        nil))
+      (check (closed-bool (s/bounded-chan-close ch) 'closed) "double-close after early exit")
+      (check (closed-bool (s/bounded-chan-send ch 99) 'closed) "send after early exit close"))
     (check (null (recv-timeout 0)) "zero stale DOWN after early exit post-close ops"))
   ;; 7. Owner with trap-exit enabled sees zero spurious exit/DOWN notices across send, close, and post-close ops.
   (let ((prev-trap (sup/trap-exit t)))
@@ -697,9 +697,101 @@
            "cap=4 producer killed mid-send wakes consumer cleanly")
     (check (null (recv-timeout 0)) "zero stale mail after producer-kill mid-send tests")))
 
+;; Park a filler actor until it is told to stop, so it holds exactly one live-actor slot.
+(def- parked-filler () -> bool !actors
+  (recv-match ('stop t)))
+
+;; Spawn and monitor one parked filler, or return nil when ALIEN_ACR_MAX_LIVE refuses the spawn.
+(def- try-spawn-filler () -> (? (pid sym)) (!actors !try)
+  (let* ((r (xa-try (lambda () (spawn (lambda () (parked-filler)) nil))))
+         (v (at r 1)))
+    (if (and (eq (at r 0) 'ok) (pidp v))
+      (progn
+        (monitor v)
+        v)
+      nil)))
+
+;; Fill free live-actor slots with parked fillers, stopping at the first refused spawn or after cap fillers.
+(def- fill-slots ((cap i64) (n i64) (acc (list (pid sym)))) -> (list (pid sym)) (!actors !try)
+  (if (fx>= n cap)
+    acc
+    (let ((p (try-spawn-filler)))
+      (if (null p)
+        acc
+        (fill-slots cap (fx+ n 1) (cons p acc))))))
+
+;; Stop every filler and consume its DOWN, so no slot or notice outlives a measurement.
+(def- stop-fillers ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps)
+    t
+    (let ((p (car ps)))
+      (send p 'stop)
+      (recv-match ((list 'down from _) :when (equal from p) t))
+      (stop-fillers (cdr ps)))))
+
+;; Count free ALIEN_ACR_MAX_LIVE slots by filling them, or return -1 when more than 4096 are free (the
+;; runners set ALIEN_ACR_MAX_LIVE=256; a larger limit is too costly to fill, so slot checks are skipped).
+(def- free-slots () -> i64 (!actors !try)
+  (let* ((ps (fill-slots 4097 0 nil))
+         (n (len ps)))
+    (stop-fillers ps)
+    (if (fx> n 4096) -1 n)))
+
+;; Open, use, and close n channels from the calling actor, checking every close and post-close reply.
+(def- chan-cycles ((i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (let ((ch (s/bounded-chan-new 2 drain-chan)))
+      (check (eq (s/bounded-chan-send ch i) t) "long-lived owner send")
+      (check (eq (s/bounded-chan-close ch) t) "long-lived owner close")
+      (check (closed-bool (s/bounded-chan-send ch i) 'closed) "long-lived owner send after close")
+      (chan-cycles (fx+ i 1) n))))
+
+;; Regression: a finished close must release the coordinator while the producer lives on, so a long-lived
+;; native or green producer can open and close more channels than ALIEN_ACR_MAX_LIVE without leaking actors.
+(def- test-long-lived-owner-close-releases () -> bool (!actors !io !try)
+  (let* ((free0 (free-slots))
+         (n (if (fx< free0 0) 64 (fx+ (fx* 2 free0) 8))))
+    (chan-cycles 0 n)
+    (if (fx>= free0 0)
+      (check (fx= (free-slots) free0) "closed channels of a long-lived native owner hold zero actors")
+      nil)
+    (let* (((me (pid sym)) (self))
+           (owner (spawn (lambda ()
+                           (chan-cycles 0 n)
+                           (send me 'cycles-done)
+                           (recv-match ('exit t)))
+                         nil)))
+      (monitor owner)
+      (check (eq (recv-match ('cycles-done 'done) ((list 'down from _) :when (equal from owner) 'died)) 'done)
+             "long-lived green owner finishes its open/close cycles")
+      (if (fx>= free0 0)
+        (check (fx= (free-slots) (fx- free0 1)) "closed channels of a live green owner hold zero actors")
+        nil)
+      (send owner 'exit)
+      (recv-match ((list 'down from _) :when (equal from owner) t)))
+    (check (null (recv-timeout 0)) "zero stale mail after long-lived owner cycles")))
+
+;; Regression: when the consumer spawn hits ALIEN_ACR_MAX_LIVE, bounded-chan-new must raise without leaving its
+;; coordinator parked forever beside a producer that survives the error.
+(def- test-failed-start-no-orphan () -> bool (!actors !io !try)
+  (let ((free0 (free-slots)))
+    (if (fx< free0 2)
+      t
+      (let* ((fillers (fill-slots (fx- free0 1) 0 nil))
+             (r (xa-try (lambda () (s/bounded-chan-new 2 drain-chan)))))
+        (check (fx= (len fillers) (fx- free0 1)) "fill all but one live-actor slot")
+        (check (eq (at r 0) 'err) "bounded-chan-new raises when its consumer cannot be spawned")
+        (stop-fillers fillers)
+        (check (fx= (free-slots) free0) "failed bounded-chan-new leaves no orphaned coordinator")
+        (check (null (recv-timeout 0)) "zero stale mail after a failed bounded-chan-new")))))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
+  ;; Slot-counting regressions run first, while no other test actor can still be exiting.
+  (test-long-lived-owner-close-releases)
+  (test-failed-start-no-orphan)
   (test-calls)
   (test-choices)
   (test-wrong-step)

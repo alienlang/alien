@@ -421,28 +421,43 @@
     ;; Populates 40-byte out_i buffer: [0]=mode, [8]=size, [16]=mtime_sec.
     (routine "rt_acr_dio_stat_at" ((dirfd i64) (cpath i64) (stx_flags i64) (fstat_flags i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      (let ((buf ptr (alloca 256)))
-        (memset buf 0 256)
-        (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
-          (if (== rc 0)
-            (progn
-              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-              (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
-              (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
-              (ret 0)))
-          (if (or (== rc -38) (== rc -1))
-            (progn
-              (memset buf 0 256)
-              (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
+      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
+      (impl
+        (android
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags)))
+              (if (!= rc 0) (ret rc))
+              (let ((mode i64 (if (== (arch-id) 0)
+                                (and (zext i64 (load i32 buf 24)) 4294967295)
+                                (and (zext i64 (load i32 buf 16)) 4294967295))))
+                (store i64 (i64->ptr out_i) 0 mode)
+                (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
+                (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
+                (ret 0)))))
+        (portable
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
               (if (== rc 0)
-                (let ((mode i64 (if (== (arch-id) 0)
-                                  (and (zext i64 (load i32 buf 24)) 4294967295)
-                                  (and (zext i64 (load i32 buf 16)) 4294967295))))
-                  (store i64 (i64->ptr out_i) 0 mode)
-                  (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
-                  (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
-                  (ret 0)))))
-          (ret rc))))
+                (progn
+                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+                  (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
+                  (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
+                  (ret 0)))
+              (if (or (== rc -38) (== rc -1))
+                (progn
+                  (memset buf 0 256)
+                  (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
+                  (if (== rc 0)
+                    (let ((mode i64 (if (== (arch-id) 0)
+                                      (and (zext i64 (load i32 buf 24)) 4294967295)
+                                      (and (zext i64 (load i32 buf 16)) 4294967295))))
+                      (store i64 (i64->ptr out_i) 0 mode)
+                      (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
+                      (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
+                      (ret 0)))))
+              (ret rc))))))
 
     ;; Stat an open fd via AT_EMPTY_PATH (4096) into 48-byte i64 buffer out_i.
     (routine "rt_acr_dio_stat_fd" ((fd i64) (out_i i64)) -> (i64)
@@ -2024,16 +2039,23 @@
           (progn
             (call-void "rt_acr_dio_fd_read_line" 0 0 arg0 job)
             (ret)))
-        ;; OP 15: sys-exec
-        (if (== op 15)
-          (progn
-            (call-void "rt_acr_dio_exec_sys_exec" job)
-            (ret)))
-        ;; OP 16: proc-spawn
-        (if (== op 16)
-          (progn
-            (call-void "rt_acr_dio_exec_proc_spawn" job)
-            (ret)))
+        ;; OP 15: sys-exec / OP 16: proc-spawn. Android denies !exec at compile time and its app sandbox forbids
+        ;; fork + execve, so both fail closed there without linking the raw clone(SIGCHLD) child path.
+        (impl
+          (android
+            (if (or (== op 15) (== op 16))
+              (progn
+                (store i64 (i64->ptr job) 88 1)
+                (ret))))
+          (portable
+            (if (== op 15)
+              (progn
+                (call-void "rt_acr_dio_exec_sys_exec" job)
+                (ret)))
+            (if (== op 16)
+              (progn
+                (call-void "rt_acr_dio_exec_proc_spawn" job)
+                (ret)))))
         ;; OP 17: proc-write
         (if (== op 17)
           (progn
@@ -2111,6 +2133,18 @@
       (impl
         (apple
           ;; Apple: libSystem pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
+          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                (tid_out i64 (ptr->i64 (alloca 8)))
+                (entry i64 (if (!= lane 0)
+                             (sym-addr "rt_acr_dio_fast_worker_entry")
+                             (sym-addr "rt_acr_dio_worker_entry"))))
+            (if (== tc 0) (ret -1))
+            (if (< (call "rt_pal_thread_spawn_tc" entry wid tc tid_out) 0)
+              (progn (sys-void munmap tc 131072) (ret -1)))
+            (ret 0)))
+        ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+        (android
+          ;; Android: Bionic pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
           (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                 (tid_out i64 (ptr->i64 (alloca 8)))
                 (entry i64 (if (!= lane 0)

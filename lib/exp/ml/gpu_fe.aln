@@ -139,8 +139,8 @@
           (ok (ir/e-lit 'f64 x))
           (let* ((bits (bc/f32-to-bits x))
                  (exp-bits (fxand bits 2139095040)))
-            (if (or (fx= exp-bits 2139095040)
-                    (not (num/f64-le (num/f64-abs x) 3.4028235e38)))
+            ;; A finite f64 beyond the largest f32 may still round to that finite value.
+            (if (fx= exp-bits 2139095040)
               (err (cat "f32 literal out of range: " (str x)))
               (ok (ir/e-lit 'f32 (bc/bits-to-f32 bits)))))))))
 
@@ -1330,6 +1330,52 @@
                            (cdr forms)
                            (push-rev-onto (nth 0 (cdr r)) acc-rev))))))
 
+  ;; Lower a let body only after its binding group succeeds.
+  (defmacro lower-scoped-stmt (ctx args missing bindings)
+    `(if (null ,args)
+       (err ,missing)
+       (let ((br ,bindings))
+         (if (not (ok-p br))
+           br
+           (let* ((b-stmts (nth 0 (cdr br)))
+                  (env1 (nth 1 (cdr br)))
+                  (nid1 (nth 2 (cdr br)))
+                  (bodyr (lower-stmt-list ,ctx env1 nid1 (cdr ,args) nil)))
+             (if (not (ok-p bodyr))
+               bodyr
+               (ok (list (fast-append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
+
+  ;; Specialize the store-lowering sequence while keeping address-space diagnostics distinct.
+  (defmacro lower-store-stmt (ctx env nid args op lookup name-of elem-of index-ty ctor arity-msg index-msg)
+    `(if (not (len3-p ,args))
+       (err ,arity-msg)
+       (let ((target-r (,lookup ,ctx (car ,args) ,op)))
+         (if (not (ok-p target-r))
+           target-r
+           (let* ((target (cdr target-r))
+                  (target-name (,name-of target))
+                  (ety (,elem-of target))
+                  (ri (lower-expr ,ctx ,env ,nid (cadr ,args) ',index-ty)))
+             (if (not (ok-p ri))
+               ri
+               (let* ((i-pre (nth 0 (cdr ri)))
+                      (i-e (nth 1 (cdr ri)))
+                      (nid1 (nth 2 (cdr ri))))
+                 (if (not (eq (ir/expr-ty i-e) ',index-ty))
+                   (err (cat ,index-msg (str (ir/expr-ty i-e))))
+                   (let ((rv (lower-expr ,ctx ,env nid1 (car (cddr ,args)) ety)))
+                     (if (not (ok-p rv))
+                       rv
+                       (let* ((v-pre (nth 0 (cdr rv)))
+                              (v-e (nth 1 (cdr rv)))
+                              (nid2 (nth 2 (cdr rv))))
+                         (if (not (eq (ir/expr-ty v-e) ety))
+                           (err (cat ,(cat op " value type mismatch: expected ")
+                                     (str ety) ", got " (str (ir/expr-ty v-e))))
+                           (let ((sb (seq-bind-before ,ctx nid2 i-pre i-e v-pre)))
+                             (ok (list (fast-append (nth 0 sb) (list (,ctor target-name ety (nth 1 sb) v-e)))
+                                       (nth 2 sb))))))))))))))))
+
   ;; Lowers a single DSL statement into (ok (list stmts next-id)).
   (def- lower-stmt ((ctx any) (env any) (nid i64) (form any)) -> (pair sym any)
     (if (or (not (proper-list-p form)) (null form) (not (symbolp (car form))))
@@ -1340,31 +1386,11 @@
           ((eq hd 'ptx-raw)
            (err "ptx-raw is not permitted in the verified portable profile"))
           ((eq hd 'let)
-           (if (null args)
-             (err "let requires a bindings list")
-             (let ((br (lower-let-parallel-binds ctx env nid (car args) (map) nil nil)))
-               (if (not (ok-p br))
-                 br
-                 (let* ((b-stmts (nth 0 (cdr br)))
-                        (env1 (nth 1 (cdr br)))
-                        (nid1 (nth 2 (cdr br)))
-                        (bodyr (lower-stmt-list ctx env1 nid1 (cdr args) nil)))
-                   (if (not (ok-p bodyr))
-                     bodyr
-                     (ok (list (fast-append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
+           (lower-scoped-stmt ctx args "let requires a bindings list"
+             (lower-let-parallel-binds ctx env nid (car args) (map) nil nil)))
           ((eq hd 'let*)
-           (if (null args)
-             (err "let* requires a bindings list")
-             (let ((br (lower-let-seq-binds ctx env nid (car args) (map) nil)))
-               (if (not (ok-p br))
-                 br
-                 (let* ((b-stmts (nth 0 (cdr br)))
-                        (env1 (nth 1 (cdr br)))
-                        (nid1 (nth 2 (cdr br)))
-                        (bodyr (lower-stmt-list ctx env1 nid1 (cdr args) nil)))
-                   (if (not (ok-p bodyr))
-                     bodyr
-                     (ok (list (fast-append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
+           (lower-scoped-stmt ctx args "let* requires a bindings list"
+             (lower-let-seq-binds ctx env nid (car args) (map) nil)))
           ((eq hd 'set!)
            (if (not (len2-p args))
              (err "set! requires 2 arguments: (set! var expr)")
@@ -1395,67 +1421,15 @@
                                         (str (ir/expr-ty ve))))
                               (ok (list (fast-append pre (list (ir/s-set uname vty ve))) nid1)))))))))))))
           ((eq hd 'put!)
-           (if (not (len3-p args))
-             (err "put! requires 3 arguments: (put! slice idx val)")
-             (let ((pr (lookup-mut-global-slice ctx (car args) "put!")))
-               (if (not (ok-p pr))
-                 pr
-                 (let* ((p (cdr pr))
-                        (sname (ir/girparam-name p))
-                        (ety (ir/girparam-elem-ty p))
-                        (ri (lower-expr ctx env nid (cadr args) 'i64)))
-                   (if (not (ok-p ri))
-                     ri
-                     (let* ((i-pre (nth 0 (cdr ri)))
-                            (i-e (nth 1 (cdr ri)))
-                            (nid1 (nth 2 (cdr ri))))
-                       (if (not (eq (ir/expr-ty i-e) 'i64))
-                         (err (cat "put! global slice index must be i64, got " (str (ir/expr-ty i-e))))
-                         (let ((rv (lower-expr ctx env nid1 (car (cddr args)) ety)))
-                           (if (not (ok-p rv))
-                             rv
-                             (let* ((v-pre (nth 0 (cdr rv)))
-                                    (v-e (nth 1 (cdr rv)))
-                                    (nid2 (nth 2 (cdr rv))))
-                               (if (not (eq (ir/expr-ty v-e) ety))
-                                 (err (cat "put! value type mismatch: expected "
-                                           (str ety)
-                                           ", got "
-                                           (str (ir/expr-ty v-e))))
-                                 (let ((sb (seq-bind-before ctx nid2 i-pre i-e v-pre)))
-                                   (ok (list (fast-append (nth 0 sb) (list (ir/s-store-global sname ety (nth 1 sb) v-e)))
-                                             (nth 2 sb))))))))))))))))
+           (lower-store-stmt ctx env nid args "put!" lookup-mut-global-slice
+             ir/girparam-name ir/girparam-elem-ty i64 ir/s-store-global
+             "put! requires 3 arguments: (put! slice idx val)"
+             "put! global slice index must be i64, got "))
           ((eq hd 'shared-put!)
-           (if (not (len3-p args))
-             (err "shared-put! requires 3 arguments: (shared-put! smem idx val)")
-             (let ((sr (lookup-smem ctx (car args) "shared-put!")))
-               (if (not (ok-p sr))
-                 sr
-                 (let* ((s (cdr sr))
-                        (aname (ir/girsmem-name s))
-                        (ety (ir/girsmem-elem-ty s))
-                        (ri (lower-expr ctx env nid (cadr args) 'i32)))
-                   (if (not (ok-p ri))
-                     ri
-                     (let* ((i-pre (nth 0 (cdr ri)))
-                            (i-e (nth 1 (cdr ri)))
-                            (nid1 (nth 2 (cdr ri))))
-                       (if (not (eq (ir/expr-ty i-e) 'i32))
-                         (err (cat "shared-put! index must be i32, got " (str (ir/expr-ty i-e))))
-                         (let ((rv (lower-expr ctx env nid1 (car (cddr args)) ety)))
-                           (if (not (ok-p rv))
-                             rv
-                             (let* ((v-pre (nth 0 (cdr rv)))
-                                    (v-e (nth 1 (cdr rv)))
-                                    (nid2 (nth 2 (cdr rv))))
-                               (if (not (eq (ir/expr-ty v-e) ety))
-                                 (err (cat "shared-put! value type mismatch: expected "
-                                           (str ety)
-                                           ", got "
-                                           (str (ir/expr-ty v-e))))
-                                 (let ((sb (seq-bind-before ctx nid2 i-pre i-e v-pre)))
-                                   (ok (list (fast-append (nth 0 sb) (list (ir/s-store-shared aname ety (nth 1 sb) v-e)))
-                                             (nth 2 sb))))))))))))))))
+           (lower-store-stmt ctx env nid args "shared-put!" lookup-smem
+             ir/girsmem-name ir/girsmem-elem-ty i32 ir/s-store-shared
+             "shared-put! requires 3 arguments: (shared-put! smem idx val)"
+             "shared-put! index must be i32, got "))
           ((eq hd 'atomic-add)
            (let ((ar (lower-atomic-parts ctx env nid args)))
              (if (not (ok-p ar))

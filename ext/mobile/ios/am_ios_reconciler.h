@@ -70,9 +70,11 @@ typedef struct {
                       uint32_t handler_id, uint32_t view_epoch,
                       uint64_t bind_incarnation, uint32_t scroll_gen,
                       uint32_t jump_seq);
+    /* Entries and their UTF-8 titles are borrowed for this call only. */
     int (*present_stack)(void *ctx, const AmIosPresentation *entries, uint8_t depth,
                          uint32_t view_epoch);
     int (*list_window)(void *ctx, uint32_t node_id, const AmIosListWindow *window);
+    /* target_y_q4 is a logical offset clamped to the final scroll range. */
     int (*scroll_to)(void *ctx, uint32_t node_id, int64_t target_y_q4,
                      uint32_t jump_seq, uint64_t bind_incarnation,
                      bool restore);

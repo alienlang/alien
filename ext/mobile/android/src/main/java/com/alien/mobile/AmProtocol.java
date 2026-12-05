@@ -321,6 +321,24 @@ public final class AmProtocol {
         return v;
     }
 
+    /** Saturating signed 64-bit addition (mirrors C am_sat_add_i64, R15 H-2). */
+    public static long satAddLong(long a, long b) {
+        long r = a + b;
+        if (((a ^ r) & (b ^ r)) < 0L) {
+            return (a >= 0L) ? Long.MAX_VALUE : Long.MIN_VALUE;
+        }
+        return r;
+    }
+
+    /** Saturating signed 64-bit subtraction (mirrors C am_sat_sub_i64, R15 H-2). */
+    public static long satSubLong(long a, long b) {
+        long r = a - b;
+        if (((a ^ b) & (a ^ r)) < 0L) {
+            return (a >= 0L) ? Long.MAX_VALUE : Long.MIN_VALUE;
+        }
+        return r;
+    }
+
     public static long lazyMaxWindowSpanQ4(long displayScaleQ4) {
         return (AM_WINDOW_SPAN_MAX_PX * 256L) / displayScaleQ4;
     }
@@ -342,26 +360,29 @@ public final class AmProtocol {
         if (contentHQ4 <= sPhys) {
             return 0L;
         }
-        long maxBase = contentHQ4 - sPhys;
-        long ideal = windowOriginYQ4 - (sPhys - windowSpanQ4) / 2L;
+        long maxBase = satSubLong(contentHQ4, sPhys);
+        long ideal = satSubLong(windowOriginYQ4, satSubLong(sPhys, windowSpanQ4) / 2L);
         return clampLong(ideal, 0L, maxBase);
     }
 
     public static boolean lazyIsViewportCovered(long y, long contentHQ4, long listFrameHQ4,
                                                 long logicalBaseYQ4, long sPhys,
                                                 long windowOriginYQ4, long windowSpanQ4) {
-        long maxScroll = Math.max(0L, contentHQ4 - listFrameHQ4);
+        long maxScroll = satSubLong(contentHQ4, listFrameHQ4);
+        if (maxScroll < 0L) maxScroll = 0L;
         if (y < 0L || y > maxScroll) {
             return false;
         }
+        long yEnd = satAddLong(y, listFrameHQ4);
         long needStart = clampLong(y, 0L, contentHQ4);
-        long needEnd = clampLong(y + listFrameHQ4, 0L, contentHQ4);
+        long needEnd = clampLong(yEnd, 0L, contentHQ4);
         if (needStart >= needEnd) {
             return true;
         }
         boolean surfaceOk = (contentHQ4 <= sPhys)
-            || (y >= logicalBaseYQ4 && y + listFrameHQ4 <= logicalBaseYQ4 + sPhys);
-        boolean windowOk = (needStart >= windowOriginYQ4 && needEnd <= windowOriginYQ4 + windowSpanQ4);
+            || (y >= logicalBaseYQ4 && yEnd <= satAddLong(logicalBaseYQ4, sPhys));
+        boolean windowOk = (needStart >= windowOriginYQ4
+            && needEnd <= satAddLong(windowOriginYQ4, windowSpanQ4));
         return surfaceOk && windowOk;
     }
 
@@ -415,14 +436,37 @@ public final class AmProtocol {
         wrU32(b, off + 4, (v >>> 32) & 0xFFFFFFFFL);
     }
 
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
+    private static final ThreadLocal<CharsetDecoder> STRICT_UTF8_DECODER =
+        new ThreadLocal<CharsetDecoder>() {
+            @Override
+            protected CharsetDecoder initialValue() {
+                return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            }
+        };
+
     /** Strictly decode UTF-8 bytes, throwing IllegalArgumentException on malformed UTF-8. */
     public static String decodeUtf8Strict(byte[] b, int off, int len) {
         if (len == 0) {
             return "";
         }
-        CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        /* Fast path: every byte in [0x00, 0x7F] is valid 1-byte UTF-8 (including NUL). */
+        int end = off + len;
+        boolean ascii = true;
+        for (int i = off; i < end; i++) {
+            if (b[i] < 0) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) {
+            return new String(b, off, len, StandardCharsets.US_ASCII);
+        }
+        CharsetDecoder dec = STRICT_UTF8_DECODER.get();
+        dec.reset();
         try {
             return dec.decode(ByteBuffer.wrap(b, off, len)).toString();
         } catch (CharacterCodingException e) {
@@ -431,23 +475,73 @@ public final class AmProtocol {
     }
 
     public static byte[] encodeUtf8(String s) {
-        return (s == null || s.isEmpty()) ? new byte[0] : s.getBytes(StandardCharsets.UTF_8);
+        return (s == null || s.isEmpty()) ? EMPTY_BYTES : s.getBytes(StandardCharsets.UTF_8);
     }
 
     /* ===================================================================== */
     /* AMEV v1 Encoders                                                      */
     /* ===================================================================== */
 
+    /** Write a 0-record AMEV v1 header into dst[0..20) and return 20. */
+    public static int encodeEmptyAmevInto(byte[] dst, long viewEpoch, long lastFrameSeq, int flags) {
+        wrU32(dst, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
+        wrU16(dst, 4, AM_PROTO_VERSION);
+        wrU16(dst, 6, flags);
+        wrU32(dst, 8, viewEpoch);
+        wrU32(dst, 12, lastFrameSeq);
+        wrU32(dst, 16, 0L);
+        return AM_AMEV_HDR_SIZE;
+    }
+
     /** Encode an empty 0-record AMEV v1 packet (e.g. AM_EV_FLAG_REQUEST_RESET). */
     public static byte[] encodeEmptyAmev(long viewEpoch, long lastFrameSeq, int flags) {
         byte[] buf = new byte[AM_AMEV_HDR_SIZE];
-        wrU32(buf, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
-        wrU16(buf, 4, AM_PROTO_VERSION);
-        wrU16(buf, 6, flags);
-        wrU32(buf, 8, viewEpoch);
-        wrU32(buf, 12, lastFrameSeq);
-        wrU32(buf, 16, 0L);
+        encodeEmptyAmevInto(buf, viewEpoch, lastFrameSeq, flags);
         return buf;
+    }
+
+    /**
+     * Write a 1-record AMEV v1 packet into dst (if large enough) and return written length,
+     * or return -requiredLength if dst is too small.
+     */
+    public static int encodeSingleEventInto(byte[] dst,
+                                            long viewEpoch, long lastFrameSeq, int flags,
+                                            int kind, long targetNodeId, long handlerId,
+                                            long timestampMs, long arg0,
+                                            int arg1, int arg2, int arg3, int arg4,
+                                            long auxSeq, byte[] strBytes) {
+        int strLen = (strBytes == null) ? 0 : strBytes.length;
+        if (strLen > AM_STR_MAX_BYTES) {
+            throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
+        }
+        int total = AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE + strLen;
+        if (dst == null || dst.length < total) {
+            return -total;
+        }
+        wrU32(dst, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
+        wrU16(dst, 4, AM_PROTO_VERSION);
+        wrU16(dst, 6, flags);
+        wrU32(dst, 8, viewEpoch);
+        wrU32(dst, 12, lastFrameSeq);
+        wrU32(dst, 16, 1L);
+
+        int r = AM_AMEV_HDR_SIZE;
+        dst[r]     = (byte) (kind & 0xFF);
+        dst[r + 1] = 0;
+        wrU16(dst, r + 2, strLen);
+        wrU32(dst, r + 4, targetNodeId);
+        wrU32(dst, r + 8, handlerId);
+        wrU32(dst, r + 12, timestampMs);
+        wrI64(dst, r + 16, arg0);
+        wrI32(dst, r + 24, arg1);
+        wrI32(dst, r + 28, arg2);
+        wrI32(dst, r + 32, arg3);
+        wrI32(dst, r + 36, arg4);
+        wrU32(dst, r + 40, auxSeq);
+        if (strLen > 0) {
+            System.arraycopy(strBytes, 0, dst, r + AM_AMEV_REC_HDR_SIZE, strLen);
+        }
+        return total;
     }
 
     /** Encode a 1-record AMEV v1 packet with optional UTF-8 string payload. */
@@ -461,29 +555,8 @@ public final class AmProtocol {
             throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
         }
         byte[] buf = new byte[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE + strBytes.length];
-        wrU32(buf, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
-        wrU16(buf, 4, AM_PROTO_VERSION);
-        wrU16(buf, 6, flags);
-        wrU32(buf, 8, viewEpoch);
-        wrU32(buf, 12, lastFrameSeq);
-        wrU32(buf, 16, 1L);
-
-        int r = AM_AMEV_HDR_SIZE;
-        buf[r]     = (byte) (kind & 0xFF);
-        buf[r + 1] = 0;
-        wrU16(buf, r + 2, strBytes.length);
-        wrU32(buf, r + 4, targetNodeId);
-        wrU32(buf, r + 8, handlerId);
-        wrU32(buf, r + 12, timestampMs);
-        wrI64(buf, r + 16, arg0);
-        wrI32(buf, r + 24, arg1);
-        wrI32(buf, r + 28, arg2);
-        wrI32(buf, r + 32, arg3);
-        wrI32(buf, r + 36, arg4);
-        wrU32(buf, r + 40, auxSeq);
-        if (strBytes.length > 0) {
-            System.arraycopy(strBytes, 0, buf, r + AM_AMEV_REC_HDR_SIZE, strBytes.length);
-        }
+        encodeSingleEventInto(buf, viewEpoch, lastFrameSeq, flags, kind, targetNodeId,
+            handlerId, timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
         return buf;
     }
 
@@ -562,5 +635,492 @@ public final class AmProtocol {
             throw new IllegalArgumentException("Trailing bytes in AMEF packet");
         }
         return new AmEffectPacket(codeEpoch, list);
+    }
+
+    /* ===================================================================== */
+    /* Unboxed Primitive O(1) Hash Containers (Zero Long Boxing on Hot Path) */
+    /* ===================================================================== */
+
+    private static final long MAP_EMPTY_KEY   = Long.MIN_VALUE;
+    private static final long MAP_DELETED_KEY = Long.MIN_VALUE + 1L;
+
+    private static int mixHash64(long k) {
+        long x = k * 0x9E3779B97F4A7C15L;
+        return (int) (x ^ (x >>> 32));
+    }
+
+    private static int tableSizeFor(int expected) {
+        int cap = 8;
+        int need = Math.max(8, (expected * 5) / 3 + 2);
+        while (cap < need && cap < (1 << 30)) {
+            cap <<= 1;
+        }
+        return cap;
+    }
+
+    /** Open-addressing primitive long -> V hash map (O(1) lookups, zero Long boxing). */
+    public static final class LongObjMap<V> {
+        private long[] keys;
+        private Object[] vals;
+        private int mask;
+        private int size;
+        private int used;
+
+        public LongObjMap() {
+            this(8);
+        }
+
+        public LongObjMap(int expectedEntries) {
+            int cap = tableSizeFor(expectedEntries);
+            this.keys = new long[cap];
+            this.vals = new Object[cap];
+            java.util.Arrays.fill(this.keys, MAP_EMPTY_KEY);
+            this.mask = cap - 1;
+        }
+
+        public int size() {
+            return size;
+        }
+
+        public boolean isEmpty() {
+            return size == 0;
+        }
+
+        public int capacity() {
+            return keys.length;
+        }
+
+        public boolean isSlotOccupied(int slot) {
+            long k = keys[slot];
+            return k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY;
+        }
+
+        public long keyAt(int slot) {
+            return keys[slot];
+        }
+
+        @SuppressWarnings("unchecked")
+        public V valueAt(int slot) {
+            return (V) vals[slot];
+        }
+
+        @SuppressWarnings("unchecked")
+        public V get(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return (V) vals[idx];
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return null;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public boolean containsKey(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return true;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return false;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        public V put(long key, V val) {
+            if ((used + 1) * 5 >= keys.length * 3) {
+                rehash((size * 2 >= keys.length) ? (keys.length << 1) : keys.length);
+            }
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            int firstDeleted = -1;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    V old = (V) vals[idx];
+                    vals[idx] = val;
+                    return old;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    int target = (firstDeleted >= 0) ? firstDeleted : idx;
+                    if (firstDeleted < 0) {
+                        used++;
+                    }
+                    ks[target] = key;
+                    vals[target] = val;
+                    size++;
+                    return null;
+                }
+                if (k == MAP_DELETED_KEY && firstDeleted < 0) {
+                    firstDeleted = idx;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        public V remove(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    V old = (V) vals[idx];
+                    ks[idx] = MAP_DELETED_KEY;
+                    vals[idx] = null;
+                    size--;
+                    return old;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return null;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public void clear() {
+            if (used > 0) {
+                java.util.Arrays.fill(keys, MAP_EMPTY_KEY);
+                java.util.Arrays.fill(vals, null);
+                size = 0;
+                used = 0;
+            }
+        }
+
+        private void rehash(int newCap) {
+            long[] oldKeys = keys;
+            Object[] oldVals = vals;
+            long[] newKeys = new long[newCap];
+            Object[] newVals = new Object[newCap];
+            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
+            int newMask = newCap - 1;
+            int count = 0;
+            for (int i = 0; i < oldKeys.length; i++) {
+                long k = oldKeys[i];
+                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
+                    int idx = mixHash64(k) & newMask;
+                    while (newKeys[idx] != MAP_EMPTY_KEY) {
+                        idx = (idx + 1) & newMask;
+                    }
+                    newKeys[idx] = k;
+                    newVals[idx] = oldVals[i];
+                    count++;
+                }
+            }
+            this.keys = newKeys;
+            this.vals = newVals;
+            this.mask = newMask;
+            this.size = count;
+            this.used = count;
+        }
+    }
+
+    /** Open-addressing primitive long -> long hash map (O(1) lookups, zero boxing). */
+    public static final class LongLongMap {
+        private long[] keys;
+        private long[] vals;
+        private int mask;
+        private int size;
+        private int used;
+
+        public LongLongMap() {
+            this(8);
+        }
+
+        public LongLongMap(int expectedEntries) {
+            int cap = tableSizeFor(expectedEntries);
+            this.keys = new long[cap];
+            this.vals = new long[cap];
+            java.util.Arrays.fill(this.keys, MAP_EMPTY_KEY);
+            this.mask = cap - 1;
+        }
+
+        public int size() {
+            return size;
+        }
+
+        public boolean isEmpty() {
+            return size == 0;
+        }
+
+        public int capacity() {
+            return keys.length;
+        }
+
+        public boolean isSlotOccupied(int slot) {
+            long k = keys[slot];
+            return k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY;
+        }
+
+        public long keyAt(int slot) {
+            return keys[slot];
+        }
+
+        public long valueAt(int slot) {
+            return vals[slot];
+        }
+
+        public long getOrDefault(long key, long defaultValue) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return vals[idx];
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return defaultValue;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public boolean containsKey(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return true;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return false;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public void put(long key, long val) {
+            if ((used + 1) * 5 >= keys.length * 3) {
+                rehash((size * 2 >= keys.length) ? (keys.length << 1) : keys.length);
+            }
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            int firstDeleted = -1;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    vals[idx] = val;
+                    return;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    int target = (firstDeleted >= 0) ? firstDeleted : idx;
+                    if (firstDeleted < 0) {
+                        used++;
+                    }
+                    ks[target] = key;
+                    vals[target] = val;
+                    size++;
+                    return;
+                }
+                if (k == MAP_DELETED_KEY && firstDeleted < 0) {
+                    firstDeleted = idx;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public boolean remove(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    ks[idx] = MAP_DELETED_KEY;
+                    size--;
+                    return true;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return false;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public void clear() {
+            if (used > 0) {
+                java.util.Arrays.fill(keys, MAP_EMPTY_KEY);
+                size = 0;
+                used = 0;
+            }
+        }
+
+        private void rehash(int newCap) {
+            long[] oldKeys = keys;
+            long[] oldVals = vals;
+            long[] newKeys = new long[newCap];
+            long[] newVals = new long[newCap];
+            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
+            int newMask = newCap - 1;
+            int count = 0;
+            for (int i = 0; i < oldKeys.length; i++) {
+                long k = oldKeys[i];
+                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
+                    int idx = mixHash64(k) & newMask;
+                    while (newKeys[idx] != MAP_EMPTY_KEY) {
+                        idx = (idx + 1) & newMask;
+                    }
+                    newKeys[idx] = k;
+                    newVals[idx] = oldVals[i];
+                    count++;
+                }
+            }
+            this.keys = newKeys;
+            this.vals = newVals;
+            this.mask = newMask;
+            this.size = count;
+            this.used = count;
+        }
+    }
+
+    /** Open-addressing primitive long hash set (O(1) lookups, zero boxing). */
+    public static final class LongSet {
+        private long[] keys;
+        private int mask;
+        private int size;
+        private int used;
+
+        public LongSet() {
+            this(8);
+        }
+
+        public LongSet(int expectedEntries) {
+            int cap = tableSizeFor(expectedEntries);
+            this.keys = new long[cap];
+            java.util.Arrays.fill(this.keys, MAP_EMPTY_KEY);
+            this.mask = cap - 1;
+        }
+
+        public int size() {
+            return size;
+        }
+
+        public boolean isEmpty() {
+            return size == 0;
+        }
+
+        public int capacity() {
+            return keys.length;
+        }
+
+        public boolean isSlotOccupied(int slot) {
+            long k = keys[slot];
+            return k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY;
+        }
+
+        public long keyAt(int slot) {
+            return keys[slot];
+        }
+
+        public boolean contains(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return true;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return false;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public boolean add(long key) {
+            if ((used + 1) * 5 >= keys.length * 3) {
+                rehash((size * 2 >= keys.length) ? (keys.length << 1) : keys.length);
+            }
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            int firstDeleted = -1;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    return false;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    int target = (firstDeleted >= 0) ? firstDeleted : idx;
+                    if (firstDeleted < 0) {
+                        used++;
+                    }
+                    ks[target] = key;
+                    size++;
+                    return true;
+                }
+                if (k == MAP_DELETED_KEY && firstDeleted < 0) {
+                    firstDeleted = idx;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public boolean remove(long key) {
+            long[] ks = keys;
+            int m = mask;
+            int idx = mixHash64(key) & m;
+            while (true) {
+                long k = ks[idx];
+                if (k == key) {
+                    ks[idx] = MAP_DELETED_KEY;
+                    size--;
+                    return true;
+                }
+                if (k == MAP_EMPTY_KEY) {
+                    return false;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        public void clear() {
+            if (used > 0) {
+                java.util.Arrays.fill(keys, MAP_EMPTY_KEY);
+                size = 0;
+                used = 0;
+            }
+        }
+
+        private void rehash(int newCap) {
+            long[] oldKeys = keys;
+            long[] newKeys = new long[newCap];
+            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
+            int newMask = newCap - 1;
+            int count = 0;
+            for (int i = 0; i < oldKeys.length; i++) {
+                long k = oldKeys[i];
+                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
+                    int idx = mixHash64(k) & newMask;
+                    while (newKeys[idx] != MAP_EMPTY_KEY) {
+                        idx = (idx + 1) & newMask;
+                    }
+                    newKeys[idx] = k;
+                    count++;
+                }
+            }
+            this.keys = newKeys;
+            this.mask = newMask;
+            this.size = count;
+            this.used = count;
+        }
     }
 }

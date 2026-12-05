@@ -45,13 +45,13 @@ build/alien-compiler --jit-aln bench/mini_alien.aln --call bm-live-codegen --arg
   `EVAL <sexp-formatted-result>`
 
 ### 3. `parallel-batch <repo-root> <workers>`
-- Fixed 14-file list repeated 4 times (`56` jobs total):
-  `src/xa_ir_asm.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_air.aln`, `src/xa_air_lower.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64.aln`, `src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
-- Dispatch all 56 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, Node.js `worker_threads` with `SharedArrayBuffer` + `Atomics.add`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
+- Fixed 18-file list repeated 4 times (`72` jobs total):
+  `src/xa_ir_asm.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_air.aln`, `src/xa_air_lower.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64.aln`, `src/xa_comp_mac.aln`, `src/xa_comp_traits.aln`, `src/xa_comp_types.aln`, `src/xa_comp_o2.aln`, `src/xa_comp_caps.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
+- Dispatch all 72 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, Node.js `worker_threads` with `SharedArrayBuffer` + `Atomics.add`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
 - **Erlang scheduler fairness (`+S 4:4`)**: The harness compiles (`ERL_AFLAGS="+S 4:4" erlc ...`) and runs (`erl +S 4:4 -noshell ...`) Erlang with 4 BEAM schedulers online so BEAM does not pay an artificial startup/coordination tax spawning 100+ idle schedulers on high-vCPU hosts, while matching the 4-worker concurrency of `parallel-batch`.
 - Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
-- Sum across all 56 jobs and print exact line:
-  `PAR files=56 defuns=<D> forms=<F> nodes=<N>`
+- Sum across all 72 jobs and print exact line:
+  `PAR files=72 defuns=<D> forms=<F> nodes=<N>`
 
 ### 4. `live-codegen <n-funcs> <iters-per-func>`
 - Default test call: `live-codegen 20 50000`.

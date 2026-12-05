@@ -1613,7 +1613,11 @@ xrt_compiler_modules() ->
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_wasm.aln",
-        "src/xa_comp_analysis.aln",
+        "src/xa_comp_mac.aln",
+        "src/xa_comp_traits.aln",
+        "src/xa_comp_types.aln",
+        "src/xa_comp_o2.aln",
+        "src/xa_comp_caps.aln",
         "src/xa_comp_mod.aln",
         "src/xa_acr_driver.aln",
         "src/xa_acr_x64_switch.aln",
@@ -2520,7 +2524,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/graph.aln",
         "lib/exp/diff.aln",
         "lib/exp/datetime.aln",
-        "lib/exp/markdown.aln"
+        "lib/exp/markdown.aln",
+        "lib/exp/semver.aln",
+        "lib/exp/http1.aln",
+        "lib/exp/csv.aln",
+        "lib/exp/template.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2592,13 +2600,20 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_sql_test.aln",
         "tests/exp_toml_test.aln",
         "tests/exp_toml_dos_time.aln",
+        "tests/exp_toml_mem_test.aln",
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
         "tests/exp_datetime_test.aln",
         "tests/exp_datetime_cron_time.aln",
         "tests/exp_markdown_test.aln",
-        "tests/exp_markdown_redos_test.aln"
+        "tests/exp_markdown_redos_test.aln",
+        "tests/exp_semver_test.aln",
+        "tests/exp_http1_test.aln",
+        "tests/exp_csv_test.aln",
+        "tests/exp_csv_scale_test.aln",
+        "tests/exp_template_test.aln",
+        "tests/exp_template_bomb_time.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2941,6 +2956,38 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-markdown-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["markdown"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-semver-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["semver"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-http1-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["http1"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-csv-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["csv"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-template-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["template"]),
             EnvS,
             Wd,
             nil

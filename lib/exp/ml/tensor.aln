@@ -15,6 +15,7 @@
           tensor-id tensor-numel tensor-rank tensor-contiguous-p
           tensor-is-symbolic-p tensor-is-pure-p tensor-is-rt-p tensor-rt-handle
           hash-op-id make-op-tensor make-view-tensor make-lora-eff-tensor
+          fast-shape-valid-p fast-shape-broadcast fast-shape-matmul fast-shape-expand
           tensor-from-f32-list tensor-from-f64-list
           tensor-from-i32-list tensor-from-i64-list tensor-from-bool-list
           tensor-scalar-f32 tensor-scalar-f64
@@ -155,30 +156,191 @@
   ;; Deterministic 120-bit content hashing
   ;; ---------------------------------------------------------------------------
 
+  ;; Absorbs word pair (x, y) into state (a . b) bit-identically to num's two hash120 avalanche rounds;
+  ;; fx/ by 2^k is fxshr's floor shift minus a retag, and only masks of values already in [0, 2^60) are elided.
+  (def- h120-absorb ((a i64) (b i64) (x i64) (y i64)) -> Id120
+    (let* ((p0 (fxxor a x))
+           (p1 (fxand (fx* (fxxor p0 (fx/ p0 1073741824)) 484763065) 1152921504606846975))
+           (p2 (fxand (fx* (fxxor p1 (fx/ p1 134217728)) 321982955) 1152921504606846975))
+           (a1 (fxxor p2 (fx/ p2 2147483648)))
+           (q0 (fxxor b (fxxor y a1)))
+           (q1 (fxand (fx* (fxxor q0 (fx/ q0 1073741824)) 321982955) 1152921504606846975))
+           (q2 (fxand (fx* (fxxor q1 (fx/ q1 134217728)) 484763065) 1152921504606846975))
+           (b1 (fxxor q2 (fx/ q2 2147483648))))
+      (cons (fxxor a1 (fx/ b1 131072)) b1)))
+
+  ;; Same result as num/hash120-mix-int (a non-fixnum n fails the same i64 guard as there).
+  (def- h120-int ((h Id120) (n i64)) -> Id120
+    (let ((v0 (fxand n 1152921504606846975)))
+      (h120-absorb (car h) (cdr h) v0 (fxxor (fx/ v0 2) (if (fx< n 0) 2654435769 1013904223)))))
+
+  ;; Same result as (num/hash120-mix-id h (tensor-id x)) without consing the ID pair.
+  (def- h120-id ((h Id120) (x Tensor)) -> Id120
+    (h120-absorb (car h) (cdr h) (tensor-id-lo x) (tensor-id-hi x)))
+
+  ;; Absorbs the bytes of s from i on, as num/hash120-mix-str's 7-byte chunk and tail-byte loop.
+  (def- h120-str-loop ((a i64) (b i64) (s str) (i i64) (n i64)) -> Id120
+    (cond
+      ((fx>= i n) (cons a b))
+      ((fx<= (fx+ i 7) n)
+       (let* ((w0 (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8)))
+              (w1 (fxor (fxshl (byte s (fx+ i 2)) 16) (fxshl (byte s (fx+ i 3)) 24)))
+              (w2 (fxor (fxshl (byte s (fx+ i 4)) 32) (fxshl (byte s (fx+ i 5)) 40)))
+              (h (h120-absorb a b (fxor (fxor w0 w1) (fxor w2 (fxshl (byte s (fx+ i 6)) 48))) i)))
+         (h120-str-loop (car h) (cdr h) s (fx+ i 7) n)))
+      (t
+       (let ((h (h120-absorb a b (fxor (byte s i) (fxshl (fxand i 268435455) 8)) 1013904223)))
+         (h120-str-loop (car h) (cdr h) s (fx+ i 1) n)))))
+
+  ;; Same result as num/hash120-mix-str (length-prefixed string bytes).
+  (def- h120-str ((h Id120) (s str)) -> Id120
+    (let* ((n (len s))
+           (h1 (h120-int h n)))
+      (h120-str-loop (car h1) (cdr h1) s 0 n)))
+
+  ;; Names the dtype symbols every node hashes without allocating a fresh (str v) string.
+  (def- sym-name ((v sym)) -> str
+    (cond
+      ((eq v 'f32) "f32")
+      ((eq v 'i64) "i64")
+      ((eq v 'f64) "f64")
+      ((eq v 'bool) "bool")
+      ((eq v 'i32) "i32")
+      ((eq v 'bf16) "bf16")
+      ((eq v 'f16) "f16")
+      ((eq v 'u8) "u8")
+      (t (str v))))
+
   ;; Mixes an arbitrary canonical attribute value into a 120-bit hash state.
   (def- hash-any ((h Id120) (v any)) -> Id120
     (cond
-      ((null v) (num/hash120-mix-int h 0))
-      ((numberp v) (num/hash120-mix-int (num/hash120-mix-int h 1) v))
+      ((null v) (h120-int h 0))
+      ((numberp v) (h120-int (h120-int h 1) v))
       ((f64p v)
        (let* ((bits (bc/f64-to-bits v))
-              (h1 (num/hash120-mix-int h 2)))
-         (num/hash120-mix-int (num/hash120-mix-int h1 (car bits)) (cdr bits))))
-      ((eq v t) (num/hash120-mix-int h 3))
-      ((symbolp v) (num/hash120-mix-str (num/hash120-mix-int h 4) (str v)))
-      ((stringp v) (num/hash120-mix-str (num/hash120-mix-int h 5) v))
-      ((tensor-p v) (num/hash120-mix-id (num/hash120-mix-int h 6) (tensor-id v)))
-      ((pairp v)
-       (let* ((h1 (num/hash120-mix-int h 7))
-              (h2 (hash-any h1 (car v))))
-         (hash-any h2 (cdr v))))
-      (t (num/hash120-mix-int h 8))))
+              (h1 (h120-int h 2)))
+         (h120-int (h120-int h1 (car bits)) (cdr bits))))
+      ((eq v t) (h120-int h 3))
+      ((symbolp v) (h120-str (h120-int h 4) (sym-name v)))
+      ((stringp v) (h120-str (h120-int h 5) v))
+      ((tensor-p v) (h120-id (h120-int h 6) v))
+      ((pairp v) (hash-any (hash-any (h120-int h 7) (car v)) (cdr v)))
+      (t (h120-int h 8))))
 
   ;; Mixes a list of Tensor IDs into a 120-bit hash state.
   (def- hash-tensor-list ((h Id120) (ts (list Tensor))) -> Id120
     (if (null ts)
       h
-      (hash-tensor-list (num/hash120-mix-id h (tensor-id (car ts))) (cdr ts))))
+      (hash-tensor-list (h120-id h (car ts)) (cdr ts))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast exact shape helpers (any case off the cheap path defers to exp.ml.shape)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classifies a shape for sh/shape-valid-p: 1 valid, 0 invalid, -1 when only the exact
+  ;; generic check can decide (a non-integer dim, or a partial product that may leave fixnum range).
+  (def- shape-valid-scan ((xs (list i64)) (prod i64)) -> i64
+    (if (null xs)
+      1
+      (let ((d (car xs)))
+        (cond
+          ((not (numberp d)) -1)
+          ((or (< d 0) (> d 1125899906842623)) 0)
+          ((fx= d 0) (shape-valid-scan (cdr xs) prod))
+          ((and (fx< prod 1073741824) (fx< d 1073741824))
+           (let ((p (fx* prod d)))
+             (if (fx> p 1125899906842623) 0 (shape-valid-scan (cdr xs) p))))
+          (t -1)))))
+
+  ;; Same result as sh/shape-valid-p, without its per-dimension integer division on the common path.
+  (def fast-shape-valid-p ((shape (list i64))) -> bool
+    (let ((r (shape-valid-scan shape 1)))
+      (if (fx< r 0) (sh/shape-valid-p shape) (fx= r 1))))
+
+  ;; Right-aligns equal-length tails of two valid shapes, or returns 'fail on an incompatible pair.
+  (def- bcast-zip ((a (list i64)) (b (list i64))) -> any
+    (if (null a)
+      '()
+      (let* ((da (car a))
+             (db (car b))
+             (d (cond ((fx= da db) da) ((fx= da 1) db) ((fx= db 1) da) (t -1))))
+        (if (fx< d 0)
+          'fail
+          (let ((rest (bcast-zip (cdr a) (cdr b))))
+            (if (eq rest 'fail) 'fail (cons d rest)))))))
+
+  ;; Copies the k leading dims of the longer shape in front of the broadcast of the aligned tails.
+  (def- bcast-lead ((long (list i64)) (k i64) (short (list i64))) -> any
+    (if (fx<= k 0)
+      (bcast-zip long short)
+      (let ((rest (bcast-lead (cdr long) (fx- k 1) short)))
+        (if (eq rest 'fail) 'fail (cons (car long) rest)))))
+
+  ;; Same result as sh/shape-broadcast: (ok . out-shape) or its exact (err . msg).
+  (def fast-shape-broadcast ((a (list i64)) (b (list i64))) -> (pair sym any)
+    (if (and (fast-shape-valid-p a) (fast-shape-valid-p b))
+      (let* ((ra (length a))
+             (rb (length b))
+             (out (if (fx>= ra rb) (bcast-lead a (fx- ra rb) b) (bcast-lead b (fx- rb ra) a))))
+        (if (and (not (eq out 'fail)) (fast-shape-valid-p out))
+          (cons 'ok out)
+          (sh/shape-broadcast a b)))
+      (sh/shape-broadcast a b)))
+
+  ;; Same result as sh/shape-matmul: (ok out-shape batch m k n) or its exact error.
+  (def fast-shape-matmul ((a (list i64)) (b (list i64))) -> (pair sym any)
+    (let ((ra (length a))
+          (rb (length b)))
+      (if (or (fx< ra 2) (fx< rb 2) (not (fast-shape-valid-p a)) (not (fast-shape-valid-p b)))
+        (sh/shape-matmul a b)
+        (let ((m (list-nth-i64 a (fx- ra 2)))
+              (ka (list-nth-i64 a (fx- ra 1)))
+              (kb (list-nth-i64 b (fx- rb 2)))
+              (n (list-nth-i64 b (fx- rb 1))))
+          (if (not (fx= ka kb))
+            (sh/shape-matmul a b)
+            (let ((br (fast-shape-broadcast (list-take-i64 a (fx- ra 2)) (list-take-i64 b (fx- rb 2)))))
+              (if (not (eq (car br) 'ok))
+                (sh/shape-matmul a b)
+                (let ((out (append (cdr br) (list m n))))
+                  (if (fast-shape-valid-p out)
+                    (cons 'ok (list out (cdr br) m ka n))
+                    (sh/shape-matmul a b))))))))))
+
+  ;; Expands right-aligned source strides onto equal-length target dims, or returns 'fail.
+  (def- expand-zip ((ss (list i64)) (st (list i64)) (ts (list i64))) -> any
+    (if (null ss)
+      '()
+      (let* ((sd (car ss))
+             (s (car st))
+             (v (cond
+                  ((or (not (numberp s)) (< s 0) (> s 1152921504606846975)) -1)
+                  ((fx= sd (car ts)) s)
+                  ((fx= sd 1) 0)
+                  (t -1))))
+        (if (fx< v 0)
+          'fail
+          (let ((rest (expand-zip (cdr ss) (cdr st) (cdr ts))))
+            (if (eq rest 'fail) 'fail (cons v rest)))))))
+
+  ;; Prefixes zero strides for the k leading target dims the source does not have.
+  (def- expand-lead ((k i64) (ss (list i64)) (st (list i64)) (ts (list i64))) -> any
+    (if (fx<= k 0)
+      (expand-zip ss st ts)
+      (let ((rest (expand-lead (fx- k 1) ss st (cdr ts))))
+        (if (eq rest 'fail) 'fail (cons 0 rest)))))
+
+  ;; Same result as sh/shape-expand: (ok target-shape strides) or its exact error.
+  (def fast-shape-expand ((src-shape (list i64)) (src-strides (list i64)) (target (list i64))) -> (pair sym any)
+    (let ((rs (length src-shape))
+          (rt (length target)))
+      (if (and (fx= rs (length src-strides)) (fx<= rs rt)
+               (fast-shape-valid-p target) (fast-shape-valid-p src-shape))
+        (let ((st (expand-lead (fx- rt rs) src-shape src-strides target)))
+          (if (eq st 'fail)
+            (sh/shape-expand src-shape src-strides target)
+            (cons 'ok (list target st))))
+        (sh/shape-expand src-shape src-strides target))))
 
   ;; Reuses the immutable hash prefix for common op names without changing any tensor IDs.
   ;; Each literal is (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") name).
@@ -211,24 +373,104 @@
       ((eq op 'gelu) '(921480560335590304 . 547505659514194571))
       ((eq op 'silu) '(1047387540200537558 . 370989920421617))
       ((eq op 'relu) '(511961787090273056 . 1080351236398512001))
-      (t (num/hash120-mix-str '(254461368352339318 . 276529672599032204) (str op)))))
+      (t (h120-str '(254461368352339318 . 276529672599032204) (str op)))))
+
+  ;; State after op-hash-prefix and the input count n for the hottest op arities, else computed.
+  ;; Each literal is (num/hash120-mix-int (op-hash-prefix op) n).
+  (def- op-prefix-n ((op sym) (n i64)) -> Id120
+    (let ((pre (cond
+                 ((fx= n 2)
+                  (cond
+                    ((eq op 'mul) '(294406516719971325 . 780745619343619928))
+                    ((eq op 'add) '(23698013798117165 . 613840967097655647))
+                    ((eq op 'matmul) '(1037503602519047345 . 575678869633149776))
+                    ((eq op 'sub) '(959831336211790198 . 304191546687458521))
+                    ((eq op 'div) '(862734348754717765 . 1090832975998263204))
+                    ((eq op 'gather) '(396201946586078771 . 511902290086492602))
+                    ((eq op 'concat) '(604728232349636670 . 686305780440175694))
+                    ((eq op 'bmm) '(302602276357894481 . 225473524432713517))
+                    ((eq op 'max) '(131690217026985485 . 826066220871207876))
+                    (t nil)))
+                 ((fx= n 1)
+                  (cond
+                    ((eq op 'expand) '(226499985603381375 . 421594892791439174))
+                    ((eq op 'reshape) '(435751746074521007 . 376125188907033187))
+                    ((eq op 'transpose) '(47854676397782074 . 628570490037728619))
+                    ((eq op 'slice) '(78182315989455066 . 497171727954119303))
+                    ((eq op 'cast) '(211455245844124221 . 914976415691818832))
+                    ((eq op 'sum) '(548291457353631994 . 303168931251864763))
+                    ((eq op 'reduce-max) '(908580558735617641 . 157073384709261807))
+                    ((eq op 'exp) '(834936252061110783 . 185096312470933668))
+                    ((eq op 'tanh) '(451525249674479306 . 750328709069288093))
+                    ((eq op 'contiguous) '(594996287949361081 . 706916340913861932))
+                    ((eq op 'rsqrt) '(18586401510038164 . 557320327678685962))
+                    ((eq op 'neg) '(286649694252537525 . 485177785351287530))
+                    (t nil)))
+                 ((fx= n 3)
+                  (cond
+                    ((eq op 'where) '(140890944720616530 . 762746927867964124))
+                    ((eq op 'layer-norm) '(846096348922277155 . 35498164807912750))
+                    (t nil)))
+                 (t nil))))
+      (if (null pre) (h120-int (op-hash-prefix op) n) pre)))
 
   ;; Computes a 120-bit content address from the operation, inputs, and canonical attrs.
   (def hash-op-id ((op-sym sym) (inputs (list Tensor)) (attrs any)) -> Id120
-    (let* ((h1 (op-hash-prefix op-sym))
-           (h2 (num/hash120-mix-int h1 (length inputs)))
-           (h3 (hash-tensor-list h2 inputs)))
-      (hash-any h3 attrs)))
+    (hash-any (hash-tensor-list (op-prefix-n op-sym (length inputs)) inputs) attrs))
+
+  ;; State after hashing a zero-input op's prefix, input count 0, and its leading (7 dtype 7) attr words.
+  ;; Each literal is the uncached chain from op-hash-prefix; nil for combinations without one.
+  (def- zero-input-prefix ((op sym) (dtype sym)) -> (? Id120)
+    (cond
+      ((eq op 'fill)
+       (cond
+         ((eq dtype 'f32) '(1053863086609476926 . 362520785242857290))
+         ((eq dtype 'f64) '(895962834904483310 . 986385220438334500))
+         ((eq dtype 'i64) '(359609433127281910 . 243562544011250498))
+         ((eq dtype 'bool) '(411684730373166887 . 270769334429469700))
+         ((eq dtype 'i32) '(336185208573424996 . 879667703026418249))
+         ((eq dtype 'bf16) '(638368915885654515 . 596252988943472397))
+         ((eq dtype 'f16) '(654362293482187433 . 613373201660162404))
+         ((eq dtype 'u8) '(918551793760358739 . 833744136195656739))
+         (t nil)))
+      ((eq op 'arange)
+       (cond
+         ((eq dtype 'i64) '(328275010280657659 . 934011589915728802))
+         ((eq dtype 'f32) '(892897089227227322 . 914429370163274413))
+         ((eq dtype 'i32) '(404980394847344364 . 900363518618485522))
+         ((eq dtype 'f64) '(1128176491574165517 . 159995674670175447))
+         (t nil)))
+      (t nil)))
+
+  ;; Same ID as (hash-op-id op inputs (list dtype shape attrs)), without consing that attr list.
+  (def- op-node-id ((op sym) (inputs (list Tensor)) (dtype sym) (shape (list i64)) (attrs any)) -> Id120
+    (let* ((pre (if (null inputs) (zero-input-prefix op dtype) nil))
+           (h1 (if (null pre)
+                 (h120-int (hash-any (h120-int (hash-tensor-list (op-prefix-n op (length inputs)) inputs) 7)
+                                     dtype)
+                           7)
+                 pre))
+           (h2 (h120-int (hash-any h1 shape) 7)))
+      (h120-int (hash-any h2 attrs) 0)))
+
+  ;; Same ID as make-view-tensor's (hash-op-id view-op (list src) (list dtype shape strides offset attrs)).
+  (def- view-node-id ((view-op sym) (src Tensor) (shape (list i64)) (strides (list i64)) (offset i64) (attrs any)) -> Id120
+    (let* ((h1 (h120-int (h120-id (op-prefix-n view-op 1) src) 7))
+           (h2 (h120-int (hash-any h1 (tensor-dtype src)) 7))
+           (h3 (h120-int (hash-any h2 shape) 7))
+           (h4 (h120-int (hash-any h3 strides) 7))
+           (h5 (h120-int (hash-any h4 offset) 7)))
+      (h120-int (hash-any h5 attrs) 0)))
 
   ;; Builds a lazy op Tensor node with contiguous strides and nil storage (no rewrites).
   (def- make-op-tensor-raw ((op-sym sym) (dtype sym) (shape (list i64)) (inputs (list Tensor)) (attrs any)) -> Tensor
-    (let* ((id (hash-op-id op-sym inputs (list dtype shape attrs)))
+    (let* ((id (op-node-id op-sym inputs dtype shape attrs))
            (strides (sh/shape-contiguous-strides shape)))
       (make-tensor (car id) (cdr id) dtype shape strides 0 nil (list 'op op-sym inputs attrs))))
 
   ;; Builds a zero-copy view Tensor sharing src storage and recording the view op node.
   (def make-view-tensor ((view-op sym) (src Tensor) (shape (list i64)) (strides (list i64)) (offset i64) (attrs any)) -> Tensor
-    (let* ((id (hash-op-id view-op (list src) (list (tensor-dtype src) shape strides offset attrs))))
+    (let* ((id (view-node-id view-op src shape strides offset attrs)))
       (make-tensor (car id) (cdr id) (tensor-dtype src) shape strides offset
                    (tensor-storage src) (list 'op view-op (list src) attrs))))
 
@@ -239,7 +481,7 @@
   ;; Validates shape and element count for list-based tensor constructors.
   (def- check-list-shape ((fn-name str) (shape (list i64)) (n i64)) -> bool
     (cond
-      ((not (sh/shape-valid-p shape))
+      ((not (fast-shape-valid-p shape))
        (error (cat fn-name ": invalid shape")))
       ((not (fx= (sh/shape-numel shape) n))
        (error (cat fn-name ": element count does not match shape")))
@@ -251,7 +493,7 @@
       (cons pv h)
       (let* ((v (num/f32-round (to-f64 (car xs))))
              (bits (bc/f32-rounded-to-bits v))
-             (h1 (num/hash120-mix-int h bits)))
+             (h1 (h120-int h bits)))
         (build-f32-pvec (cdr xs) (pvec-push pv v) h1))))
 
   ;; Builds a pure-buf pvec and 120-bit hash for f64 elements.
@@ -260,7 +502,7 @@
       (cons pv h)
       (let* ((v (to-f64 (car xs)))
              (bits (bc/f64-to-bits v))
-             (h1 (num/hash120-mix-int (num/hash120-mix-int h (car bits)) (cdr bits))))
+             (h1 (h120-int (h120-int h (car bits)) (cdr bits))))
         (build-f64-pvec (cdr xs) (pvec-push pv v) h1))))
 
   ;; Builds a pure-buf pvec and 120-bit hash for i32 elements.
@@ -268,7 +510,7 @@
     (if (null xs)
       (cons pv h)
       (let* ((v (num/u32-to-i32 (num/i32-to-u32 (car xs))))
-             (h1 (num/hash120-mix-int h v)))
+             (h1 (h120-int h v)))
         (build-i32-pvec (cdr xs) (pvec-push pv v) h1))))
 
   ;; Builds a pure-buf pvec and 120-bit hash for i64 elements.
@@ -276,7 +518,7 @@
     (if (null xs)
       (cons pv h)
       (let* ((v (car xs))
-             (h1 (num/hash120-mix-int h v)))
+             (h1 (h120-int h v)))
         (build-i64-pvec (cdr xs) (pvec-push pv v) h1))))
 
   ;; Builds a pure-buf pvec (0/1) and 120-bit hash for bool elements.
@@ -284,13 +526,14 @@
     (if (null xs)
       (cons pv h)
       (let* ((v (if (car xs) 1 0))
-             (h1 (num/hash120-mix-int h v)))
+             (h1 (h120-int h v)))
         (build-bool-pvec (cdr xs) (pvec-push pv v) h1))))
 
   ;; Creates a realized f32 Tensor from a shape and flat list of f64 values.
   (def tensor-from-f32-list ((shape (list i64)) (vals (list f64))) -> Tensor
     (let* ((_ (check-list-shape "tensor-from-f32-list" shape (length vals)))
-           (h0 (hash-any (num/hash120-mix-str (num/hash120-init) "const-f32") shape))
+           ;; (932025409582580662 . 502930366438311672) is (num/hash120-mix-str (num/hash120-init) "const-f32").
+           (h0 (hash-any '(932025409582580662 . 502930366438311672) shape))
            (res (build-f32-pvec vals (pvec-empty) h0))
            (pv (car res))
            (id (cdr res)))
@@ -300,7 +543,8 @@
   ;; Creates a realized f64 Tensor from a shape and flat list of f64 values.
   (def tensor-from-f64-list ((shape (list i64)) (vals (list f64))) -> Tensor
     (let* ((_ (check-list-shape "tensor-from-f64-list" shape (length vals)))
-           (h0 (hash-any (num/hash120-mix-str (num/hash120-init) "const-f64") shape))
+           ;; (1114546775999671842 . 936136419322069228) is (num/hash120-mix-str (num/hash120-init) "const-f64").
+           (h0 (hash-any '(1114546775999671842 . 936136419322069228) shape))
            (res (build-f64-pvec vals (pvec-empty) h0))
            (pv (car res))
            (id (cdr res)))
@@ -310,7 +554,8 @@
   ;; Creates a realized i32 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i32-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let* ((_ (check-list-shape "tensor-from-i32-list" shape (length vals)))
-           (h0 (hash-any (num/hash120-mix-str (num/hash120-init) "const-i32") shape))
+           ;; (391601230265048876 . 208919606728928726) is (num/hash120-mix-str (num/hash120-init) "const-i32").
+           (h0 (hash-any '(391601230265048876 . 208919606728928726) shape))
            (res (build-i32-pvec vals (pvec-empty) h0))
            (pv (car res))
            (id (cdr res)))
@@ -320,7 +565,8 @@
   ;; Creates a realized i64 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i64-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let* ((_ (check-list-shape "tensor-from-i64-list" shape (length vals)))
-           (h0 (hash-any (num/hash120-mix-str (num/hash120-init) "const-i64") shape))
+           ;; (782793376644462894 . 1110293978991269582) is (num/hash120-mix-str (num/hash120-init) "const-i64").
+           (h0 (hash-any '(782793376644462894 . 1110293978991269582) shape))
            (res (build-i64-pvec vals (pvec-empty) h0))
            (pv (car res))
            (id (cdr res)))
@@ -330,7 +576,8 @@
   ;; Creates a realized bool Tensor from a shape and flat list of booleans.
   (def tensor-from-bool-list ((shape (list i64)) (vals (list bool))) -> Tensor
     (let* ((_ (check-list-shape "tensor-from-bool-list" shape (length vals)))
-           (h0 (hash-any (num/hash120-mix-str (num/hash120-init) "const-bool") shape))
+           ;; (1072340009873062680 . 146337433294183741) is (num/hash120-mix-str (num/hash120-init) "const-bool").
+           (h0 (hash-any '(1072340009873062680 . 146337433294183741) shape))
            (res (build-bool-pvec vals (pvec-empty) h0))
            (pv (car res))
            (id (cdr res)))
@@ -347,21 +594,21 @@
 
   ;; Wraps an alien-ml-rt buffer handle into a realized Tensor with O(1) ID.
   (def tensor-from-rt-handle ((handle i64) (dtype sym) (shape (list i64))) -> Tensor
-    (if (not (sh/shape-valid-p shape))
+    (if (not (fast-shape-valid-p shape))
       (error "tensor-from-rt-handle: invalid shape")
-      (let* ((h0 (num/hash120-mix-str (num/hash120-init) "rt"))
-             (h1 (num/hash120-mix-int h0 handle))
-             (id (hash-any h1 (list dtype shape))))
+      ;; The literal is (num/hash120-mix-str (num/hash120-init) "rt"); the rest hashes (list dtype shape).
+      (let* ((h1 (h120-int '(914465718809866633 . 278403104415366285) handle))
+             (id (h120-int (hash-any (h120-int (hash-any (h120-int h1 7) dtype) 7) shape) 0)))
         (make-tensor (car id) (cdr id) dtype shape (sh/shape-contiguous-strides shape) 0
                      (list 'rt-handle handle) (list 'const)))))
 
   ;; Creates an unrealized symbolic Tensor placeholder with O(1) ID.
   (def tensor-symbolic ((name str) (dtype sym) (shape (list i64))) -> Tensor
-    (if (not (sh/shape-valid-p shape))
+    (if (not (fast-shape-valid-p shape))
       (error "tensor-symbolic: invalid shape")
-      (let* ((h0 (num/hash120-mix-str (num/hash120-init) "symbolic"))
-             (h1 (num/hash120-mix-str h0 name))
-             (id (hash-any h1 (list dtype shape))))
+      ;; The literal is (num/hash120-mix-str (num/hash120-init) "symbolic"); the rest hashes (list dtype shape).
+      (let* ((h1 (h120-str '(117343406757634495 . 763403432826250044) name))
+             (id (h120-int (hash-any (h120-int (hash-any (h120-int h1 7) dtype) 7) shape) 0)))
         (make-tensor (car id) (cdr id) dtype shape (sh/shape-contiguous-strides shape) 0
                      nil (list 'symbolic name)))))
 
@@ -375,7 +622,7 @@
 
   ;; Creates a lazy Tensor filled with a constant scalar value.
   (def tensor-full ((shape (list i64)) (dtype sym) (val any)) -> Tensor
-    (if (not (sh/shape-valid-p shape))
+    (if (not (fast-shape-valid-p shape))
       (error "tensor-full: invalid shape")
       (let* ((nv (normalize-scalar dtype val)))
         (make-op-tensor-raw 'fill dtype shape '() (list nv)))))
@@ -407,8 +654,37 @@
   (def t-transpose ((t Tensor) (d0 i64) (d1 i64)) -> Tensor
     (let* ((res (unwrap-shape-res "t-transpose" (sh/shape-transpose (tensor-shape t) (tensor-strides t) d0 d1)))
            (ns (car res))
-           (nst (car (cdr res))))
-      (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1))))
+           (nst (car (cdr res)))
+           (undo (transpose-inverse-source t d0 d1 ns nst)))
+      (if (null undo)
+        (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1))
+        undo)))
+
+  ;; Normalizes a possibly negative axis against rank.
+  (def- norm-axis ((d i64) (rank i64)) -> i64
+    (if (fx< d 0) (fx+ d rank) d))
+
+  ;; Returns src when t is transpose(src) over the same axis pair, so transposing it back yields
+  ;; src itself (same shape, strides, offset and storage) instead of a double-transpose view
+  ;; that lowering would materialize; nil otherwise.
+  (def- transpose-inverse-source ((t Tensor) (d0 i64) (d1 i64) (ns (list i64)) (nst (list i64))) -> (? Tensor)
+    (let ((node (tensor-node t)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose))
+        (let* ((src (car (at node 2)))
+               (attrs (at node 3))
+               (rank (length ns))
+               (a0 (norm-axis d0 rank))
+               (a1 (norm-axis d1 rank))
+               (e0 (norm-axis (car attrs) rank))
+               (e1 (norm-axis (cadr attrs) rank)))
+          (if (and (or (and (fx= a0 e0) (fx= a1 e1)) (and (fx= a0 e1) (fx= a1 e0)))
+                   (eq (tensor-storage t) (tensor-storage src))
+                   (fx= (tensor-offset t) (tensor-offset src))
+                   (equal ns (tensor-shape src))
+                   (equal nst (tensor-strides src)))
+            src
+            nil))
+        nil)))
 
   ;; Permutes the dimensions of a Tensor according to order as a zero-copy view.
   (def t-permute ((t Tensor) (order (list i64))) -> Tensor
@@ -470,7 +746,7 @@
 
   ;; Broadcasts a Tensor to target-shape using zero-stride views.
   (def t-expand ((t Tensor) (target-shape (list i64))) -> Tensor
-    (let* ((res (unwrap-shape-res "t-expand" (sh/shape-expand (tensor-shape t) (tensor-strides t) target-shape)))
+    (let* ((res (unwrap-shape-res "t-expand" (fast-shape-expand (tensor-shape t) (tensor-strides t) target-shape)))
            (ns (car res))
            (nst (car (cdr res))))
       (make-view-tensor 'expand t ns nst (tensor-offset t) (list target-shape))))
@@ -529,7 +805,7 @@
   ;; Builds the matmul node x @ y with its broadcast output shape.
   (def- lowrank-matmul-node ((x Tensor) (y Tensor)) -> Tensor
     (let ((info (unwrap-shape-res "lora low-rank matmul"
-                  (sh/shape-matmul (tensor-shape x) (tensor-shape y)))))
+                  (fast-shape-matmul (tensor-shape x) (tensor-shape y)))))
       (make-op-tensor 'matmul (tensor-dtype x) (car info) (list x y) '())))
 
   ;; Builds x @ e (or x @ e^T when transposed) for e = w + s*(a @ b) as
@@ -1028,6 +1304,14 @@
              (nv (eval-cast-flt dt (f64* dv scale))))
         (eval-scale-row dst-off scale dt (fx+ j 1) d (pvec-set dst (fx+ dst-off j) nv)))))
 
+  ;; Rejects a first CSR offset outside [0, l] as the runtime does, which also covers B = 0 where
+  ;; no per-bag check runs.
+  (def- eval-check-first-offset ((opv any) (l i64) (who str)) -> bool
+    (let ((o0 (pvec-ref opv 0)))
+      (if (or (fx< o0 0) (fx> o0 l))
+        (error (cat "ml-eval-pure: " who " offset out of bounds"))
+        t)))
+
   ;; Loops entries k in [s0, s1) for one bag of embedding-bag forward.
   (def- eval-eb-bag-loop ((tpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (dt sym) (dst any)) -> any
     (if (fx>= k s1)
@@ -1068,7 +1352,8 @@
              (vpv (ensure-pure-contiguous-vec vals))
              (opv (ensure-pure-contiguous-vec offs))
              (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
-             (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty))))
+             (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty)))
+             (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag")))
         (eval-eb-bags-loop tpv vpv opv wpv v 0 bsz d mode dt init))))
 
   ;; Loops entries k in [s0, s1) for one bag of embedding-bag backward.
@@ -1108,7 +1393,8 @@
              (vpv (ensure-pure-contiguous-vec vals))
              (opv (ensure-pure-contiguous-vec offs))
              (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
-             (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty))))
+             (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty)))
+             (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag-bwd")))
         (eval-eb-bwd-bags-loop gpv vpv opv wpv v 0 bsz d mode dt init))))
 
   ;; Computes sum of squared effective grads for row v of RowWiseAdagrad.
@@ -1970,20 +2256,22 @@
                 (ml (car attrs))
                 (pv-raw (car (cdr attrs)))
                 (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
-                (init (fill-pvec-loop (fx* (fx* bsz ml) (car (cdr vsh))) pv (pvec-empty))))
+                (init (fill-pvec-loop (fx* (fx* bsz ml) (car (cdr vsh))) pv (pvec-empty)))
+                (opv (ensure-pure-contiguous-vec offs))
+                (_o (eval-check-first-offset opv (car vsh) "jagged-to-padded")))
            (realize-with-pvec x (eval-j2p-loop (ensure-pure-contiguous-vec vals)
-                                               (ensure-pure-contiguous-vec offs)
-                                               0 bsz ml (car (cdr vsh)) (car vsh) init))))
+                                               opv 0 bsz ml (car (cdr vsh)) (car vsh) init))))
         ((eq op 'padded-to-jagged)
          (let* ((dense (car ins)) (offs (car (cdr ins)))
                 (dsh (tensor-shape dense))
                 (bsz (car dsh)) (ml (car (cdr dsh))) (d (car (cdr (cdr dsh))))
                 (l (car attrs))
                 (zero (if (float-dtype-p dt) 0.0 0))
-                (init (fill-pvec-loop (fx* l d) zero (pvec-empty))))
+                (init (fill-pvec-loop (fx* l d) zero (pvec-empty)))
+                (opv (ensure-pure-contiguous-vec offs))
+                (_o (eval-check-first-offset opv l "padded-to-jagged")))
            (realize-with-pvec x (eval-p2j-loop (ensure-pure-contiguous-vec dense)
-                                               (ensure-pure-contiguous-vec offs)
-                                               0 bsz ml d l init))))
+                                               opv 0 bsz ml d l init))))
         ((eq op 'argsort)
          (let* ((a (car ins))
                 (ax (car attrs))

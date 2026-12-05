@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1085 fns, 0 structs | 117 effectful]
+// [Alien pure view (js) | 1092 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6234,6 +6234,7 @@ function xaXifUdefsSigTypes(defs, acc) {
  */
 /** @caps !jit */
 function xaXaoIfaceCore(forms0, ifm, pins, partial) {
+  const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0, null, null));
   const hasMac = xaUmacHasDefmacroP(forms0);
   const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0));
   const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0, ifm, partial) : forms0));
@@ -9767,8 +9768,9 @@ function xaUmacTagForms(xs, inPg, stk) {
 }
 
 /**
- * `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
- * would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+ * `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+ * one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+ * (macro-emitted progns are spliced and collected later).
  */
 function xaUmacChkPrognDefmacroLoop(stk) {
   if ((pairp(stk) === null)) {
@@ -9781,6 +9783,8 @@ function xaUmacChkPrognDefmacroLoop(stk) {
       const hn = stringDowncase(al_str(head(f)));
       if ((al_truthy(head(it)) && al_equal(hn, "defmacro"))) {
         throw new Error(("defmacro must be a top-level form, not inside (progn ...): " + formatSexp(nth(1n, f))));
+      } else if ((al_truthy(head(it)) && (al_equal(hn, "trait") || al_equal(hn, "impl")))) {
+        throw new Error(("Trait error: " + (hn + " must be a top-level form, not inside (progn ...)")));
       } else if ((al_equal(hn, "module") && pairp(tail(tail(f))))) {
         return xaUmacChkPrognDefmacroLoop(xaUmacTagForms(tail(tail(f)), head(it), rem));
       } else if (al_equal(hn, "progn")) {
@@ -9797,7 +9801,7 @@ function xaUmacChkPrognDefmacroLoop(stk) {
 /**
  * Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
  * check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
- * builds.
+ * builds; returns `(hasm mforms start-id imp-unqual)`.
  */
 function xaUmacPrepOpts(forms0, allowStash, ifm) {
   const forms = xaNormVecLits(forms0);
@@ -9805,12 +9809,14 @@ function xaUmacPrepOpts(forms0, allowStash, ifm) {
   const _chkx = xaUmacChkNoXamDefs(forms);
   const _nchk = xaModChkNestedModimp(forms);
   const hasm = xaModHasFormsP(forms);
-  const mforms = (al_truthy(hasm) ? xaExpandModulesIf(forms, ifm) : forms);
+  const mres = (al_truthy(hasm) ? xaExpandModulesIfExt(forms, ifm) : cons(forms, null));
+  const mforms = head(mres);
+  const impUnqual = tail(mres);
   const _pchk = (al_truthy(hasm) ? xaModEnforcePrivs(mforms) : null);
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
   const _tmc = xaTrChkMacroCollide(mforms, ifm);
   const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
-  return [hasm, mforms, startId];
+  return [hasm, mforms, startId, impUnqual];
 }
 
 /** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
@@ -10083,8 +10089,12 @@ function xaUmacPruneDeadHelpers(forms, hset) {
   }
 }
 
-/** Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches. */
-function xaUmacPlanPassIn(forms, allowPre) {
+/**
+ * Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+ * macros, compile dispatchers+walker bundle, and partition forms into work batches.
+ */
+function xaUmacPlanPassIf(forms, allowPre, ifm) {
+  const _tmc = (al_truthy(allowPre) ? true : xaTrChkMacroCollide(forms, ifm));
   const col = xaUmacCollectMacros(forms, null, null);
   const allMset = head(col);
   const macs = tail(col);
@@ -10112,25 +10122,36 @@ function xaUmacPlanPassIn(forms, allowPre) {
   }
 }
 
-/** Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed. */
-function xaUmacPlanPass(forms) {
-  return xaUmacPlanPassIn(forms, null);
+/** Plan one macro-expansion wave with no sibling interface metadata. */
+function xaUmacPlanPassIn(forms, allowPre) {
+  return xaUmacPlanPassIf(forms, allowPre, null);
 }
 
-/** Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates. */
+/** Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed. */
+function xaUmacPlanPass(forms) {
+  return xaUmacPlanPassIf(forms, null, null);
+}
+
+/**
+ * Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+ * in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+ * rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+ * (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+ * Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+ */
 /** @caps !jit */
-function xaUmacRunPassH(forms, startId, passNum, allowPre, hset, left) {
+function xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, seenUnit, impUnqual) {
+  const uforms = (al_truthy(allowPre) ? xaXaoAfterSep(forms) : forms);
+  const seenUnit2 = xaTrMacroNames(uforms, seenUnit);
+  const _tmc = xaTrChkMacroSet(uforms, ifm, seenUnit2);
+  const _tic = xaTrChkUnqualImports(uforms, ifm, impUnqual);
   if ((xaUmacHasDefmacroP(forms) === null)) {
-    return cons(true, cons(forms, hset));
+    return cons(true, [forms, hset, seenUnit2]);
   } else if ((passNum >= 16n)) {
     return cons(null, "Macro expansion meta-pass limit exceeded (max 16)");
   } else {
-    const _pchk = (
-      al_equal(passNum, 0n)
-        ? xaModChkPrivsPre((al_truthy(allowPre) ? xaXaoAfterSep(forms) : forms))
-        : true
-    );
-    const plan = xaUmacPlanPassIn(forms, allowPre);
+    const _pchk = (al_equal(passNum, 0n) ? xaModChkPrivsPre(uforms) : true);
+    const plan = xaUmacPlanPassIf(forms, allowPre, ifm);
     if ((head(plan) === null)) {
       return plan;
     } else {
@@ -10147,31 +10168,54 @@ function xaUmacRunPassH(forms, startId, passNum, allowPre, hset, left) {
         const bo = tail(bres);
         const nforms = xaUmacSpliceSkel(skel, nth(0n, bo), null);
         const nid = nth(1n, bo);
-        if (al_truthy(xaUmacHasDefmacroP(nforms))) {
-          return xaUmacRunPassH(nforms, nid, (passNum + 1n), allowPre, hset2, nth(3n, bo));
-        } else {
-          return cons(true, cons(nforms, hset2));
-        }
+        return xaUmacRunPassCore(nforms, nid, (passNum + 1n), allowPre, hset2, nth(3n, bo), ifm, seenUnit2, impUnqual);
       }
     }
   }
 }
 
-/** Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server. */
+/**
+ * Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+ * against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+ */
+/** @caps !jit */
+function xaUmacRunPassIf(forms, startId, passNum, allowPre, hset, left, ifm) {
+  const res = xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, null, null);
+  if ((head(res) === null)) {
+    return res;
+  } else {
+    return cons(true, cons(nth(0n, tail(res)), nth(1n, tail(res))));
+  }
+}
+
+/** Execute iterative macro-expansion waves with no sibling interface metadata. */
+/** @caps !jit */
+function xaUmacRunPassH(forms, startId, passNum, allowPre, hset, left) {
+  return xaUmacRunPassIf(forms, startId, passNum, allowPre, hset, left, null);
+}
+
+/**
+ * Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+ * imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+ */
 /** @caps (!try !jit) */
-function xaUmacRunPassTryH(forms, startId, passNum, hset, left) {
+function xaUmacRunPassTryCore(forms, startId, passNum, hset, left, seenAll, impUnqual) {
   const htry = xaTry(
     (() => {
-      return xaUmacHasDefmacroP(forms);
+      const seen2 = xaTrMacroNames(forms, seenAll);
+      const _tmc = xaTrChkMacroSet(forms, null, seen2);
+      const _tic = xaTrChkUnqualImports(forms, null, impUnqual);
+      return cons(xaUmacHasDefmacroP(forms), seen2);
     })
   );
   if ((!(al_equal(al_at(htry, 0n), sym("ok"))))) {
     return cons(null, (stringp(al_at(htry, 1n)) ? al_at(htry, 1n) : formatSexp(al_at(htry, 1n))));
-  } else if ((al_at(htry, 1n) === null)) {
+  } else if ((head(al_at(htry, 1n)) === null)) {
     return cons(true, cons(forms, hset));
   } else if ((passNum >= 16n)) {
     return cons(null, "Macro expansion meta-pass limit exceeded (max 16)");
   } else {
+    const seen2 = tail(al_at(htry, 1n));
     const ptry = xaTry(
       (() => {
         const _pchk = (al_equal(passNum, 0n) ? xaModChkPrivsPre(forms) : true);
@@ -10206,12 +10250,18 @@ function xaUmacRunPassTryH(forms, startId, passNum, hset, left) {
           } else {
             const nforms = al_at(stry, 1n);
             const nid = nth(1n, bo);
-            return xaUmacRunPassTryH(nforms, nid, (passNum + 1n), hset2, nth(3n, bo));
+            return xaUmacRunPassTryCore(nforms, nid, (passNum + 1n), hset2, nth(3n, bo), seen2, impUnqual);
           }
         }
       }
     }
   }
+}
+
+/** Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server. */
+/** @caps (!try !jit) */
+function xaUmacRunPassTryH(forms, startId, passNum, hset, left) {
+  return xaUmacRunPassTryCore(forms, startId, passNum, hset, left, null, null);
 }
 
 /**
@@ -10267,12 +10317,13 @@ function xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm) {
     const hasm = nth(0n, pr);
     const mforms = nth(1n, pr);
     const startId = nth(2n, pr);
-    const res = xaUmacRunPassH(mforms, startId, 0n, null, null, xaUmacTotalFuel());
+    const impUnqual = nth(3n, pr);
+    const res = xaUmacRunPassCore(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual);
     if ((head(res) === null)) {
       return res;
     } else {
-      const out0 = head(tail(res));
-      const hset = tail(tail(res));
+      const out0 = nth(0n, tail(res));
+      const hset = nth(1n, tail(res));
       const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
       const _chk = xaCheckNoInternalOpsOpts(out1, allowStash);
       const out = xaUmacPruneDeadHelpers(out1, hset);
@@ -10315,7 +10366,8 @@ function xaExpandUserMacrosTry(forms0) {
       const hasm = nth(0n, pr);
       const mforms = nth(1n, pr);
       const startId = nth(2n, pr);
-      const res = xaUmacRunPassTryH(mforms, startId, 0n, null, xaUmacTotalFuel());
+      const impUnqual = nth(3n, pr);
+      const res = xaUmacRunPassTryCore(mforms, startId, 0n, null, xaUmacTotalFuel(), null, impUnqual);
       if ((head(res) === null)) {
         return res;
       } else {
@@ -12176,9 +12228,12 @@ function xaXaoReadPreMods(entries, acc) {
   }
 }
 
-/** Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers. */
+/**
+ * Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+ * post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
+ */
 /** @caps !jit */
-function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
+function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
   const uforms = xaNormVecLits(unitForms);
   const prelude = xaNormVecLits(preludeItems);
   const _chk1 = xaCheckNoInternalSymsOnly(uforms);
@@ -12212,7 +12267,14 @@ function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
       ? xaXaoOtherModsForUnit(uforms, outerMods, null)
       : null
   );
-  const umforms = (al_truthy(hasm) ? xaExpandModulesWithModsOpt(uforms, outerTypes, seedMods, null) : uforms);
+  const mres = (
+    al_truthy(hasm)
+      ? xaExpandModulesWithModsExt(uforms, outerTypes, seedMods, null, null)
+      : cons(uforms, null)
+  );
+  const umforms = head(mres);
+  const topUnqual = tail(mres);
+  const impNames = ((topUnqual === null) ? null : xaAvlKeysStk([topUnqual], null));
   const umchk = (al_truthy(hasm) ? xaModEnforcePrivs(umforms) : umforms);
   const ufnNames = xaXaoUnitFnNames(umchk, null);
   const otherP = xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, null);
@@ -12221,22 +12283,41 @@ function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
   if (((xaUmacHasDefmacroP(uforms) === null) &&
     (hasm === null) &&
     (xaUmacMentionsAny(uforms, pmset) === null))) {
-    return uforms;
+    return [uforms, null, null];
   } else {
     const _clash0 = xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, null));
     const startId = (xaUmacMaxMgLoop([otherP, umforms], 0n) + 1n);
     const combined = xaAppendFast(otherP, cons([sym("__xa_xao_unit_sep__")], umforms));
-    const res = xaUmacRunPassH(combined, startId, 0n, true, null, xaUmacTotalFuel());
+    const res = xaUmacRunPassCore(combined, startId, 0n, true, null, xaUmacTotalFuel(), null, null, topUnqual);
     if ((head(res) === null)) {
       throw new Error(("Macro expansion error: " + tail(res)));
     } else {
-      const uout0 = xaXaoAfterSep(head(tail(res)));
-      const hset = tail(tail(res));
+      const uout0 = xaXaoAfterSep(nth(0n, tail(res)));
+      const hset = nth(1n, tail(res));
+      const seenUnit = nth(2n, tail(res));
+      const macNames = ((seenUnit === null) ? null : xaAvlKeysStk([seenUnit], null));
       const uout1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(uout0)) : uout0);
       const _chk4 = xaCheckNoInternalOps(uout1);
-      return xaUmacPruneDeadHelpers(uout1, hset);
+      return [xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames];
     }
   }
+}
+
+/** Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers. */
+/** @caps !jit */
+function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
+  return nth(0n, xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr));
+}
+
+/**
+ * Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+ * wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+ */
+/** @caps !jit */
+function xaXaoExpandUnitXme(unitForms, preludeItems, unitIdxStr) {
+  const res = xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr);
+  const hdr = (";; xao-xme-meta: " + (xaStdFormatSexp([nth(1n, res), nth(2n, res)]) + "\n"));
+  return (hdr + xaStdFormatProgram(nth(0n, res)));
 }
 
 /** Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string. */
@@ -16443,6 +16524,43 @@ function xaAirM4bTrampTryUnwindIrTd(acc, tcR15P, ffiP) {
   }
 }
 
+/**
+ * Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+ * `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+ * it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+ * sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+ */
+function xaAirM4bTrampParSbIrTd(acc, tcR15P, androidP) {
+  if ((al_truthy(tcR15P) && al_truthy(androidP))) {
+    return xaAsm(
+      acc,
+      label("rt_clone_thread"),
+      movRi(0n, -38n),
+      ret(),
+      label("rt_sb_longjmp"),
+      movRr(0n, 7n),
+      movRgs(5n, 344n),
+      movRgs(4n, 352n),
+      movRgs(3n, 376n),
+      movRgs(14n, 384n),
+      movRgs(11n, 360n),
+      jmpR(11n),
+      label("rt_jit_invoke_tramp"),
+      cmpRi(1n, 0n),
+      jcc("ne", ".Lm4b_jit_r15_deny"),
+      movRi(0n, 0n),
+      movGsr(200n, 0n),
+      movRr(11n, 7n),
+      jmp(".Lm4b_cclo_unpack"),
+      label(".Lm4b_jit_r15_deny"),
+      movRi(0n, 7n),
+      ret()
+    );
+  } else {
+    return xaAirM4bTrampParSbIrOpts(acc, tcR15P);
+  }
+}
+
 /** Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber). */
 function xaAirM4bTrampParSbIrOpts(acc, tcR15P) {
   if (al_truthy(tcR15P)) {
@@ -20637,7 +20755,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
-  const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
+  const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
   const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);

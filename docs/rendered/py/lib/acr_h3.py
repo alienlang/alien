@@ -568,15 +568,21 @@ def acr_h3__settings_valid(s: str, off: int, seen: dict[int, bool]) -> bool:
             else:
                 return acr_h3__settings_valid(s, tail(v), map_put(seen, head(k), True))
 
+# Bind adjacent QUIC varint results without attempting the second read when the first fails.
+# macro
+def acr_h3__with_vlq_pair(names, s, off, *body):
+    fst = head(names)
+    snd = head(tail(names))
+    return [sym("let*"), [[fst, [sym("q/quic-vlq-decode"), s, off]], [snd, [sym("if"), [sym("null"), fst], None, [sym("q/quic-vlq-decode"), s, [sym("cdr"), fst]]]]], *body]
+
 # Decode the pairs of a validated SETTINGS payload.
 # local
 def acr_h3__dec_settings(s: str, off: int, acc: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    k = q.quic_vlq_decode(s, off)
-    v = (None if (k is None) else q.quic_vlq_decode(s, tail(k)))
-    if ((k is None) or (v is None)):
-        return reverse(acc)
-    else:
-        return acr_h3__dec_settings(s, tail(v), cons(cons(head(k), head(v)), acc))
+    return acr_h3__with_vlq_pair(k(v), s, off, (
+        reverse(acc)
+        if ((k is None) or (v is None))
+        else acr_h3__dec_settings(s, tail(v), cons(cons(head(k), head(v)), acc))
+    ))
 
 # Decode a payload that must be exactly one varint.
 # local
@@ -643,22 +649,24 @@ def acr_h3__frame_status(s: str, off: int) -> int:
 # Decode the complete frame at off as (frame . next).
 # local
 def acr_h3__frame_at(s: str, off: int) -> tuple[AcrH3__H3Frame, int] | None:
-    t1 = q.quic_vlq_decode(s, off)
-    l1 = (None if (t1 is None) else q.quic_vlq_decode(s, tail(t1)))
-    if ((t1 is None) or (l1 is None)):
-        return None
-    else:
-        p0 = tail(l1)
-        n = head(l1)
-        f = (
-            None
-            if ((n < 0) or (n > al_wrap((al_len(s) - p0))))
-            else acr_h3__make_frame(head(t1), al_sub(s, p0, al_wrap((p0 + n))))
-        )
-        if (f is None):
-            return None
-        else:
-            return cons(f, al_wrap((p0 + n)))
+    return acr_h3__with_vlq_pair(t1(l1), s, off, (
+        None
+        if ((t1 is None) or (l1 is None))
+        else (
+            lambda p0:
+                (
+                    lambda n:
+                        (
+                            lambda f:
+                                (None if (f is None) else cons(f, al_wrap((p0 + n))))
+                        )((
+                                None
+                                if ((n < 0) or (n > al_wrap((al_len(s) - p0))))
+                                else acr_h3__make_frame(head(t1), al_sub(s, p0, al_wrap((p0 + n))))
+                            ))
+                )(head(l1))
+        )(tail(l1))
+    ))
 
 # Decode every frame in a complete buffer.
 # local
@@ -1337,27 +1345,17 @@ def acr_h3__request_frame_code(s: str, off: int, from_server: bool) -> int:
     if (off >= al_len(s)):
         return 0
     else:
-        t1 = q.quic_vlq_decode(s, off)
-        l1 = (None if (t1 is None) else q.quic_vlq_decode(s, tail(t1)))
-        ft = (-1 if (t1 is None) else head(t1))
-        if (al_num_eq(ft, 2) or
-            al_num_eq(ft, 3) or
-            al_num_eq(ft, 4) or
-            al_num_eq(ft, 6) or
-            al_num_eq(ft, 7) or
-            al_num_eq(ft, 8) or
-            al_num_eq(ft, 9) or
-            al_num_eq(ft, 13)):
-            return 261
-        elif al_num_eq(ft, 5):
-            if al_truthy(from_server):
-                return 264
-            else:
-                return 261
-        elif ((l1 is None) or (head(l1) > al_wrap((al_len(s) - tail(l1))))):
-            return 262
-        else:
-            return acr_h3__request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server)
+        return acr_h3__with_vlq_pair(t1(l1), s, off, (
+            lambda ft:
+                (261 if (al_num_eq(ft, 2) or
+                    al_num_eq(ft, 3) or
+                    al_num_eq(ft, 4) or
+                    al_num_eq(ft, 6) or
+                    al_num_eq(ft, 7) or
+                    al_num_eq(ft, 8) or
+                    al_num_eq(ft, 9) or
+                    al_num_eq(ft, 13)) else ((264 if al_truthy(from_server) else 261) if al_num_eq(ft, 5) else (262 if ((l1 is None) or (head(l1) > al_wrap((al_len(s) - tail(l1))))) else acr_h3__request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server))))
+        )((-1 if (t1 is None) else head(t1))))
 
 # Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
 def acr_h3__h3_request_frame_check(wire: str, from_server: bool) -> int:
@@ -1418,12 +1416,7 @@ def acr_h3__bad_ctl_code(buf: str, got: bool) -> int:
 # Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
 # local
 def acr_h3__declared_len(buf: str) -> int:
-    t1 = q.quic_vlq_decode(buf, 0)
-    l1 = (None if (t1 is None) else q.quic_vlq_decode(buf, tail(t1)))
-    if (l1 is None):
-        return -1
-    else:
-        return head(l1)
+    return acr_h3__with_vlq_pair(t1(l1), buf, 0, (-1 if (l1 is None) else head(l1)))
 
 # Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
 # SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame

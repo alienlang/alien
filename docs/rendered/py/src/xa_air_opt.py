@@ -3872,9 +3872,11 @@ def xa_air_opt_h_inline_data_ok_p(args, data_kinds):
         else:
             return xa_air_opt_h_inline_data_ok_p(tail(args), data_kinds)
 
-# Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/refine/case/
-# low-level ops, consuming ops, unique facts, disallowed op flags, or mutable data references.
-def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds):
+# Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
+# consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
+# multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
+# always preserves `'var` invariants after parameter substitution).
+def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
     op = xa_air_inst_op(ins)
     opstr = str(op)
     info = xa_air_op_info(op)
@@ -3884,6 +3886,28 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds):
         flags = xa_air_v_op_flags(info)
         if al_truthy(xa_air_v_any_call_op_p(opstr)):
             return None
+        elif al_equal(opstr, "h.refine"):
+            args = xa_air_inst_args(ins)
+            a0 = (head(args) if pairp(args) else None)
+            ty0 = (
+                xa_air_v_op_type(a0, valtbl)
+                if ((not (a0 is None)) and al_eq(xa_air_v_op_tag(a0), sym("var")))
+                else None
+            )
+            return (
+                (
+                    al_bool((not (ty0 is None))) and
+                    (
+                        al_equal(str(ty0), "val") and
+                        (
+                            al_bool((not al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))) and
+                            al_bool((not al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl))))
+                        )
+                    )
+                )
+                if al_truthy(allow_refine_p)
+                else None
+            )
         elif (al_equal(opstr, "h.catch.enter") or
             al_equal(opstr, "h.catch.exit") or
             al_equal(opstr, "h.arena.enter") or
@@ -3910,13 +3934,13 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds):
             return True
 
 # Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-def xa_air_opt_h_inline_insts_ok_p(insts, i, n, valtbl, data_kinds):
+def xa_air_opt_h_inline_insts_ok_p(insts, i, n, valtbl, data_kinds, allow_refine_p):
     if (i >= n):
         return True
-    elif (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds))):
+    elif (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, allow_refine_p))):
         return None
     else:
-        return xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds)
+        return xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, allow_refine_p)
 
 # Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
 def xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, allow_ctrl_p):
@@ -4026,7 +4050,7 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
         if ((al_wrap((ntot + nb)) <= max_insts) and
             (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) and
             al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl)) and
-            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds)) and
+            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds, True)) and
             al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, True)) and
             al_truthy(xa_air_opt_h_inline_term_refs_valid_p(xa_air_term_args(term), blkidx))):
             return xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot, nret, max_insts)
@@ -4055,7 +4079,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                     (
                         (
                             (
-                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, data_kinds)
+                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, data_kinds, None)
                                 if al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn), valtbl))
                                 else None
                             )
@@ -4223,9 +4247,6 @@ def xa_air_opt_h_inline_rename_dsts(cdsts, inst_facts, op, used_names, cur_vt, c
         return xa_air_opt_h_inline_rename_dsts(tail(cdsts), inst_facts, op, nused, ncur_vt, ncnt, nsubst, cons([ndname, dty], acc))
 
 # Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
-# `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
-# keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
-# is then dead-coded or folded by cfold.
 def xa_air_opt_h_inline_clone_insts(cinsts, i, n, call_src, used_names, cur_vt, cnt, inl_subst, acc):
     if (i >= n):
         return [used_names, cur_vt, cnt, inl_subst, acc]
@@ -4233,16 +4254,7 @@ def xa_air_opt_h_inline_clone_insts(cinsts, i, n, call_src, used_names, cur_vt, 
         cins = al_vec_ref(cinsts, i)
         op = xa_air_inst_op(cins)
         cfacts = xa_air_inst_facts(cins)
-        oargs = xa_air_inst_args(cins)
-        sargs = xa_air_opt_h_inline_subst_ops(oargs, inl_subst, None)
-        nargs = (
-            cons(head(oargs), tail(sargs))
-            if (al_equal((op if stringp(op) else str(op)), "h.refine") and
-                pairp(sargs) and
-                pairp(oargs) and
-                (not al_eq(xa_air_v_op_tag(head(sargs)), sym("var"))))
-            else sargs
-        )
+        nargs = xa_air_opt_h_inline_subst_ops(xa_air_inst_args(cins), inl_subst, None)
         dr = xa_air_opt_h_inline_rename_dsts(xa_air_inst_dsts(cins), cfacts, op, used_names, cur_vt, cnt, inl_subst, None)
         ndsts = nth(0, dr)
         u1 = nth(1, dr)
@@ -4682,10 +4694,14 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_nam
         ok = (
             (
                 (
-                    al_equal(xa_list_len(caller_rets), 1) and
-                    al_equal(head(caller_rets), head(xa_air_fn_rets(callee)))
+                    (
+                        al_equal(xa_list_len(caller_rets), 1) and
+                        al_equal(head(caller_rets), head(xa_air_fn_rets(callee)))
+                    )
+                    if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee))
+                    else None
                 )
-                if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee))
+                if (xa_air_term_attrs(term) is None)
                 else None
             )
             if (not (callee is None))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 34 fns, 13 structs | 24 effectful]
+% [Alien pure view (erlang) | 36 fns, 13 structs | 26 effectful]
 % effects: spawn=4
 -module(acr_session).
 -export([session_spawn_bounded/2, session_spawn/1, session_call/2, session_send/2, session_recv/1, session_select/2, session_offer/1, session_close/1, bounded_chan_new/2, bounded_chan_send/2, bounded_chan_recv/1, bounded_chan_close/1, protocol_dual/1, protocol_compatible_p/2, protocol_deadlock_free_p/3]).
@@ -38,14 +38,14 @@
 %% The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
 %% -type boundedframe(A) :: {boundeditem, A} | {boundedend} | {boundedabort, atom()} | {boundedpending, integer()}.
 
-%% Single-shot acknowledgement from the coordinator to the producer.
+%% Single-shot acknowledgement from the coordinator to the producer, also used once as its start-up notice.
 %% -type chanreply() :: {chanack, pid(), boolean() | sessionclosed()}.
 
 %% Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads).
 %% -type pendingsend(A) :: {nopendingsend} | {haspendingsend, A}.
 
 %% Messages delivered to the per-channel credit and atomic handoff coordinator.
-%% -type chanctrlmsg(A) :: {chanbind, pid()} | {chansendreq, pid(), A} | {chanclosereq, pid()} | {chancredit, pid(), integer()} | {chandrained, pid()}.
+%% -type chanctrlmsg(A) :: {chansendreq, pid(), A} | {chanclosereq, pid()} | {chancredit, pid(), integer()} | {chandrained, pid()}.
 
 %% Finite graph node. Payload labels are application-level type names;
 %% choice edge order is significant (left then right).
@@ -372,24 +372,24 @@ chan_ctrl_owner_dead(Worker, Reason, Sent) ->
         [down, From_2, _] when (From_2 =:= Worker) -> true
     end.
 
-%% After the consumer dies or close completes, keep answering further sends and closes
-%% immediately with SessionClosed and exit once the producer terminates.
+%% After the consumer dies before close, answer further sends immediately with SessionClosed;
+%% answer the producer's close the same way and exit, or exit once the producer terminates.
 % local
 % !caps: !actors
-% -spec chan_ctrl_closed(pid(), atom()) -> boolean().
-chan_ctrl_closed(Owner, Reason) ->
+% -spec chan_ctrl_dead(pid(), atom()) -> boolean().
+chan_ctrl_dead(Owner, Reason) ->
     receive
         {chansendreq, Reply, _} -> (Reply ! {chanack, self(), make_sessionclosed(Reason)}),
-        chan_ctrl_closed(Owner, Reason);
+        chan_ctrl_dead(Owner, Reason);
         {chanclosereq, Reply_1} -> (Reply_1 ! {chanack, self(), make_sessionclosed(Reason)}),
-        chan_ctrl_closed(Owner, Reason);
-        {chancredit, _, _} -> chan_ctrl_closed(Owner, Reason);
-        {chandrained, _} -> chan_ctrl_closed(Owner, Reason);
+        true;
+        {chancredit, _, _} -> chan_ctrl_dead(Owner, Reason);
+        {chandrained, _} -> chan_ctrl_dead(Owner, Reason);
         [down, From, _] when (From =:= Owner) -> true
     end.
 
-%% Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
-%% If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
+%% Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator, then
+%% answer the close and exit. If the producer dies first, the consumer already has BoundedEnd and exits cleanly.
 % local
 % !caps: !actors
 % -spec chan_ctrl_joining(pid(), pid(), boolean()) -> boolean().
@@ -398,13 +398,10 @@ chan_ctrl_joining(Owner, Worker, Drained) ->
         {chancredit, From, _} when (From =:= Worker) -> chan_ctrl_joining(Owner, Worker, Drained);
         {chandrained, From_1} when (From_1 =:= Worker) -> chan_ctrl_joining(Owner, Worker, true);
         [down, From_2, Reason] when (From_2 =:= Worker) -> case (al_truthy(Drained) andalso (Reason =:= normal)) of
-            true ->
-                (Owner ! {chanack, self(), true}),
-                chan_ctrl_closed(Owner, closed);
-            false ->
-                (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
-                chan_ctrl_closed(Owner, Reason)
-        end;
+            true -> (Owner ! {chanack, self(), true});
+            false -> (Owner ! {chanack, self(), make_sessionclosed(Reason)})
+        end,
+        true;
         [down, From_3, _] when (From_3 =:= Owner) -> true
     end.
 
@@ -428,11 +425,15 @@ chan_ctrl_recv(Owner, Worker, Credits, PendingSend, WaitingClose) ->
             false -> chan_ctrl_loop(Owner, Worker, Credits, {nopendingsend}, true)
         end;
         {chancredit, From, Count} when (From =:= Worker) -> chan_ctrl_loop(Owner, Worker, al_wrap((Credits + Count)), PendingSend, WaitingClose);
-        [down, From_1, Reason] when (From_1 =:= Worker) -> case (al_truthy(WaitingClose) orelse al_truthy(pending_send_p(PendingSend))) of
-            true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)});
-            false -> nil
-        end,
-        chan_ctrl_closed(Owner, Reason);
+        [down, From_1, Reason] when (From_1 =:= Worker) -> case al_truthy(WaitingClose) of
+            true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
+            true;
+            false -> case al_truthy(pending_send_p(PendingSend)) of
+                true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
+                chan_ctrl_dead(Owner, Reason);
+                false -> chan_ctrl_dead(Owner, Reason)
+            end
+        end;
         [down, From_2, Reason_1] when (From_2 =:= Owner) -> case (Credits > 0) of
             true ->
                 (Worker ! {boundedabort, Reason_1}),
@@ -464,9 +465,11 @@ chan_ctrl_loop(Owner, Worker, Credits, PendingSend, WaitingClose) ->
         _ -> nil
     end.
 
-%% Start a private consumer and credit coordinator. Consumer credit returns are
-%% batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
-%% preserving mailbox headroom for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+%% Start a credit coordinator that spawns and monitors the private consumer itself and then reports ready, so
+%% neither actor can be orphaned: a producer that dies at any point leaves the coordinator to abort the consumer,
+%% and a failed consumer spawn ends the coordinator, which this call raises as an error. Consumer credit returns
+%% are batched at ceil(capacity/2) so at most 2 credit messages can be in flight, preserving mailbox headroom
+%% for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
 % !caps: (!actors !e)
 % -spec bounded_chan_new(integer(), fun((boundedreceiver(A)) -> Ignored)) -> boundedchan(A).
 bounded_chan_new(Capacity, Consume) ->
@@ -476,21 +479,46 @@ bounded_chan_new(Capacity, Consume) ->
             Owner = self(),
             Batch = al_wrap(al_div(al_wrap((Capacity + 1)), 2)),
             Ctrl = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
-    receive
-        {chanbind, Worker} -> erlang:monitor(process, Worker),
-        chan_ctrl_loop(Owner, Worker, Capacity, {nopendingsend}, nil);
-        [down, From, _] when (From =:= Owner) -> true
-    end end, nil) end),
-            Worker_1 = spawn(fun() -> al_apply(fun() -> Reader = self(),
-    Consume(make_boundedreceiver(Reader, Ctrl, Batch)) end, nil) end),
-            Peer = Worker_1,
+    Me = self(),
+    RawWorker = spawn(fun() -> al_apply(fun() -> Reader = self(),
+    Consume(make_boundedreceiver(Reader, Me, Batch)) end, nil) end),
+    Worker = RawWorker,
+    erlang:monitor(process, Worker),
+    (Owner ! {chanack, self(), true}),
+    chan_ctrl_loop(Owner, Worker, Capacity, {nopendingsend}, nil) end, nil) end),
             erlang:monitor(process, Ctrl),
-            (Ctrl ! {chanbind, Peer}),
-            make_boundedchan(Owner, Ctrl, Capacity)
+            receive
+                {chanack, From, _} when (From =:= Ctrl) -> make_boundedchan(Owner, Ctrl, Capacity);
+                [down, From_1, Reason] when (From_1 =:= Ctrl) -> error(("bounded-chan-new: coordinator exited before start: " ++ al_str(Reason)))
+            end
+    end.
+
+%% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p).
+%% Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
+%% Answer an operation on a coordinator that has exited. A finished close already consumed its DOWN; the DOWN
+%% of a coordinator that crashed or was killed is consumed here once it has arrived, reporting its reason.
+% local
+% !caps: !actors
+% -spec chan_exited_result(pid()) -> sessionclosed().
+chan_exited_result(Ctrl) ->
+    receive
+        [down, From, Reason] when (From =:= Ctrl) -> make_sessionclosed(Reason)
+    after 0 ->
+        make_sessionclosed(closed)
     end.
 
 %% Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-%% Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
+%% Sends after SessionClosed or after close return SessionClosed immediately without blocking.
 % !caps: !actors
 % -spec bounded_chan_send(boundedchan(A), A) -> boolean() | sessionclosed().
 bounded_chan_send(Ch, Value) ->
@@ -498,12 +526,14 @@ bounded_chan_send(Ch, Value) ->
     Ctrl = boundedchan_ctrl(Ch),
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
-        false ->
-            (Ctrl ! {chansendreq, Owner, Value}),
+        false -> case (not al_truthy(a___acr_rt_pid_alive(Ctrl))) of
+            true -> chan_exited_result(Ctrl);
+            false -> (Ctrl ! {chansendreq, Owner, Value}),
             receive
                 {chanack, From, Result} when (From =:= Ctrl) -> Result;
                 [down, From_1, Reason] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason)
             end
+        end
     end.
 
 %% Pop any local batched credit count without blocking.
@@ -547,9 +577,9 @@ bounded_chan_recv(Receiver) ->
             end
     end.
 
-%% Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
-%% or sends after close or SessionClosed return SessionClosed immediately without blocking;
-%% the coordinator exits automatically once the owner terminates.
+%% Atomically send credited EOF through the coordinator, join the consumer, and consume the coordinator's
+%% DOWN, so a finished close leaves no actor behind even in a long-lived producer. Closes or sends after
+%% close or SessionClosed return SessionClosed immediately without blocking.
 % !caps: !actors
 % -spec bounded_chan_close(boundedchan(A)) -> boolean() | sessionclosed().
 bounded_chan_close(Ch) ->
@@ -557,12 +587,15 @@ bounded_chan_close(Ch) ->
     Ctrl = boundedchan_ctrl(Ch),
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
-        false ->
-            (Ctrl ! {chanclosereq, Owner}),
+        false -> case (not al_truthy(a___acr_rt_pid_alive(Ctrl))) of
+            true -> chan_exited_result(Ctrl);
+            false -> (Ctrl ! {chanclosereq, Owner}),
             receive
-                {chanack, From, Res} when (From =:= Ctrl) -> Res;
+                {chanack, From, Res} when (From =:= Ctrl) -> await_down(Ctrl),
+                Res;
                 [down, From_1, Reason] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason)
             end
+        end
     end.
 
 %% Swap node directions without changing the graph topology or labels.
@@ -746,6 +779,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
