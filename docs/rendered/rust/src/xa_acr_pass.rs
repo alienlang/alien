@@ -54,6 +54,8 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_link", "actors", 1]
         } else if (b == "__acr_rt_unlink") {
             vec!["rt_acr_unlink", "actors", 1]
+        } else if (b == "__acr_rt_pid_alive") {
+            vec!["rt_acr_pid_alive", "actors", 1]
         } else if (b == "__acr_rt_trap_exit") {
             vec!["rt_acr_trap_exit", "actors", 1]
         } else if (b == "__acr_rt_exit_signal") {

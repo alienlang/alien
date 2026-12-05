@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 22 structs | 82 effectful]
+// [Alien pure view (go) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -1185,19 +1185,20 @@ func makeVersionspece[S any, Q any, R any, K any, X any](version AlSym, handleCa
 // only this instantiation pays for dynamic invocation.
 type VersionSpec[S any, Q any, R any, K any, X any] = VersionSpecE[S, Q, R, K, X]
 
-// Stable accessor name for the version symbol at any effect instantiation.
+// Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+// callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
 // !caps: !e
 func versionspecVersion[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) AlSym {
 	return versionspeceVersion(spec)
 }
 
-// Stable accessor name for the release metadata at any effect instantiation.
+// Stable, pure accessor name for the release metadata at any effect instantiation.
 // !caps: !e
 func versionspecMetadata[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) map[AlSym]string {
 	return versionspeceMetadata(spec)
 }
 
-// Stable accessor name for the attached artifact record at any effect instantiation.
+// Stable, pure accessor name for the attached artifact record at any effect instantiation.
 // !caps: !e
 func versionspecXaoInfo[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) *XaoInfo {
 	return versionspeceXaoInfo(spec)

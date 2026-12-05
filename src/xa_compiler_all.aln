@@ -222614,6 +222614,25 @@ HE U2 ^ !HE0 xA8w
                     (sys-void sched_yield))))))
           (ret (true)))))
 
+    ;; (__acr_rt_pid_alive pid) -> t iff a local pid names a live actor (one `monitor` would watch rather than
+    ;; answer with an immediate noproc DOWN); nil once reaping has started. A remote pid answers t (watch it with
+    ;; monitor). Reaping clears act+88 before it delivers any DOWN, so a caller that consumed the DOWN sees nil.
+    (routine "rt_acr_pid_alive" ((target_pid_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let ((wp i64 (val->i64 target_pid_val)))
+        (if (or (!= (and wp 7) 5) (!= (and (load i64 (i64->ptr (- wp 5)) 0) 248) 72))
+          (progn (call-void "rt_fatal_str" (data "acr_d_msg_not_pid")) (ret (nil))))
+        (let* ((raw_pid i64 (load i64 (i64->ptr (- wp 5)) 8))
+               (dst_node i64 (shr raw_pid 32))
+               (dst_local i64 (and raw_pid 4294967295))
+               (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
+          (if (and (!= dst_node my_node) (!= dst_node 0)) (ret (true)))
+          (let ((target i64 (call "rt_acr_tbl_lookup" dst_local)))
+            (if (== target 0) (ret (nil)))
+            (let ((live i64 (load-acq i64 (i64->ptr target) 88)))
+              (call-void "rt_acr_desc_release" target)
+              (ret (if (!= live 0) (true) (nil))))))))
+
     ;; Set current actor's trap_exit flag (act+184) and return the previous boolean value.
     (routine "rt_acr_trap_exit" ((flag_val val)) -> (val)
       (let* ((self_act i64 (call "rt_acr_current_actor"))
@@ -223282,6 +223301,7 @@ HE U2 ^ !HE0 xA8w
     (list "rt_acr_otp_deliver_exit_sym" (list "i64" "i64" "i64") nil)
     (list "rt_acr_link" (list "val") (list "val"))
     (list "rt_acr_unlink" (list "val") (list "val"))
+    (list "rt_acr_pid_alive" (list "val") (list "val"))
     (list "rt_acr_trap_exit" (list "val") (list "val"))
     (list "rt_acr_exit_signal" (list "val" "val") (list "val"))
     (list "rt_acr_propagate_links" (list "i64" "i64") nil)
@@ -238708,6 +238728,7 @@ HE U2 ^ !HE0 xA8w
       (cond
         ((equal b "__acr_rt_link") (list "rt_acr_link" "actors" 1))
         ((equal b "__acr_rt_unlink") (list "rt_acr_unlink" "actors" 1))
+        ((equal b "__acr_rt_pid_alive") (list "rt_acr_pid_alive" "actors" 1))
         ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
         ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
         ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))
