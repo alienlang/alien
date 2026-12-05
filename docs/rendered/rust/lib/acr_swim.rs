@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -396,14 +404,14 @@ pub mod acr_swim {
             let st = swimmember_status(mb);
             let ok = if (!(k == skip1)) {
                 if (!(k == skip2)) {
-                    (if al_truthy(only_alive) { al_eq(st, sym("alive")) } else { (!(al_eq(st, sym("dead")))) })
+                    (if al_truthy(&(only_alive)) { al_eq(st, sym("alive")) } else { (!(al_eq(st, sym("dead")))) })
                 } else {
                     None
                 }
             } else {
                 None
             };
-            collect_peers_loop(tail(ks), m, skip1, skip2, only_alive, (if al_truthy(ok) { cons(mb, acc) } else { acc }))
+            collect_peers_loop(tail(ks), m, skip1, skip2, only_alive, (if al_truthy(&(ok)) { cons(mb, acc) } else { acc }))
         }
     }
 
@@ -521,7 +529,7 @@ pub mod acr_swim {
                     (rinc > cur_inc) ||
                     ((rinc == cur_inc) && (status_rank(rst) > status_rank(swimmember_status(cur))))
                 );
-                if al_truthy(wins) {
+                if al_truthy(&(wins)) {
                     with_members(st, map_put(members, rid, make_swimmember(rid, rpid, rst, rinc, since)))
                 } else {
                     st
@@ -746,17 +754,18 @@ pub mod acr_swim {
     // local
     fn rr_pick(ms: Vec<SwimMember>, cursor: String, succ: String, has_succ: bool, least: String) -> String {
         if ms.is_none() {
-            if al_truthy(has_succ) {
+            if al_truthy(&(has_succ)) {
                 succ
             } else {
                 least
             }
         } else {
             let id = swimmember_id(head(ms));
-            if (al_truthy(str_lt(cursor, id)) && ((!al_truthy(has_succ)) || al_truthy(str_lt(id, succ)))) {
-                rr_pick(tail(ms), cursor, id, true, (if al_truthy(str_lt(id, least)) { id } else { least }))
+            if (al_truthy(&(str_lt(cursor, id))) &&
+                ((!al_truthy(&(has_succ))) || al_truthy(&(str_lt(id, succ))))) {
+                rr_pick(tail(ms), cursor, id, true, (if al_truthy(&(str_lt(id, least))) { id } else { least }))
             } else {
-                rr_pick(tail(ms), cursor, succ, has_succ, (if al_truthy(str_lt(id, least)) { id } else { least }))
+                rr_pick(tail(ms), cursor, succ, has_succ, (if al_truthy(&(str_lt(id, least))) { id } else { least }))
             }
         }
     }
@@ -919,7 +928,7 @@ pub mod acr_swim {
     fn take_relay(rs: Vec<SwimRelay>, seq: i64, target_id: String, target_pid: SwimPid, requester: SwimPid, acc: Vec<SwimRelay>) -> (bool, Vec<SwimRelay>) {
         if rs.is_none() {
             cons(None, acc)
-        } else if al_truthy(relay_matches(head(rs), seq, target_id, target_pid, requester)) {
+        } else if al_truthy(&(relay_matches(head(rs), seq, target_id, target_pid, requester))) {
             cons(true, rev_append_relays(acc, tail(rs)))
         } else {
             take_relay(tail(rs), seq, target_id, target_pid, requester, cons(head(rs), acc))
@@ -931,7 +940,7 @@ pub mod acr_swim {
     // !caps: !actors
     fn on_indirect_ack(st: SwimState, seq: i64, target_id: String, target_pid: SwimPid, requester: SwimPid) -> SwimState {
         let r = take_relay(swimstate_relays(st), seq, target_id, target_pid, requester, None);
-        if (!al_truthy(head(r))) {
+        if (!al_truthy(&(head(r)))) {
             st
         } else {
             let st1 = with_relays(st, tail(r));
@@ -1125,7 +1134,7 @@ pub mod acr_swim {
                     }
                     acr_swim::SwimMsg::SwimUpdateCrdt(key, val, reply_to) => {
                         let cm = swimstate_crdts(st0);
-                        if (cm.contains_key(key) && (!(al_truthy(crdt::crdt_same_variant(cm.get(key), val))))) {
+                        if (cm.contains_key(key) && (!(al_truthy(&(crdt::crdt_same_variant(cm.get(key), val)))))) {
                             send(
                                 reply_to,
                                 acr_swim::SwimReply::SwimRejected(swimstate_me(st0), "incompatible CRDT variant for key")

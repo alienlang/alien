@@ -651,8 +651,8 @@
         "xa_air_rt_w1_num" "xa_air_rt_w1_data" "xa_air_rt_w1_sys"
         "xa_air_rt_w2_sb" "xa_air_rt_w2_par" "xa_air_rt_x64_tmpl"
         "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
-        "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_ra"
-        "xa_be_x64" "xa_be_a64" "xa_be_wasm"
+        "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_opt_airh" "xa_air_opt_airl_a" "xa_air_opt_airl_b" "xa_air_opt_selftest" "xa_air_ra" "xa_air_ra_live" "xa_air_ra_alloc" "xa_air_ra_emit"
+        "xa_be_x64" "xa_be_a64" "xa_be_wasm" "xa_be_wasm_isel"
         "xa_comp_mac" "xa_comp_traits" "xa_comp_types" "xa_comp_o2" "xa_comp_caps" "xa_comp_mod"
         "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
         "xa_acr_runtime" "xa_acr_dirty_io" "xa_acr_reactor" "xa_acr_par" "xa_acr_pass"
@@ -719,6 +719,12 @@
 ;; Match top-level function definition heads (`defun`, `defun-local`, `def`, `def-`).
 (def xat-is-defun-head (hd)
   (or (eq hd 'defun) (eq hd 'defun-local) (eq hd 'def) (eq hd 'def-)))
+
+;; Match the two definition heads a `(trait ...)` body may use for a default method. The private `def-` and
+;; `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in `src/xa_comp_traits.aln` is the
+;; compiler's own answer), so a trait entry written with one is never audited here as a default method.
+(def xat-is-trait-def-head (hd)
+  (or (eq hd 'defun) (eq hd 'def)))
 
 ;; Match `struct` / `defstruct` definition heads during arity collection.
 (def xat-is-struct-head (hd)
@@ -815,7 +821,8 @@
     ((pairp t0) t)
     ((symbolp t0)
      (let ((s (string-downcase (str t0))))
-       (or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "f64") (equal s "float")
+       (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+           (equal s "num") (equal s "number") (equal s "f64") (equal s "float")
            (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
            (equal s "bool") (equal s "boolean") (equal s "any") (equal s "list") (equal s "pair")
            (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "!vec")
@@ -979,17 +986,62 @@
                   rest)))
     (xat-strip-contracts (xat-strip-cap body0))))
 
+;; Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+(def xat-super-kw-p (x)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":super")))
+
+;; Trait body entries with every `:super <spec>` pair dropped, so method collection and shape checks never read
+;; a supertrait specification as a method signature.
+(def xat-trait-members (ms acc)
+  (cond
+    ((null (pairp ms)) (reverse acc))
+    ((xat-super-kw-p (car ms))
+     (xat-trait-members (if (pairp (cdr ms)) (cddr ms) nil) acc))
+    (t (xat-trait-members (cdr ms) (cons (car ms) acc)))))
+
+;; The `(Trait Type)` header of an `(impl ...)` form, skipping a Wave-T11 leading constraint list
+;; `((a Ord))` whose first entry is itself a pair, or nil when the form carries no header.
+(def xat-impl-hdr (f)
+  (cond
+    ((null (and (pairp f) (pairp (cdr f)) (pairp (cadr f)))) nil)
+    ((pairp (car (cadr f))) (if (pairp (cddr f)) (nth 2 f) nil))
+    (t (cadr f))))
+
+;; The method clauses of an `(impl ...)` form, skipping its header and any Wave-T11 leading constraint list.
+(def xat-impl-clauses-of (f)
+  (cond
+    ((null (and (pairp f) (pairp (cdr f)) (pairp (cadr f)))) nil)
+    ((pairp (car (cadr f))) (if (pairp (cddr f)) (cdr (cddr f)) nil))
+    (t (cddr f))))
+
 ;; Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
-;; calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+;; calls that dispatch through the trait are neither unbound nor mis-arity in the static audit. A Wave-T11
+;; default method `(def lt ((x a) ...) -> T body)` registers under its own name, never under `def`.
 (def xat-add-trait-methods (sigs arities names)
+  (xat-add-trait-methods-loop (xat-trait-members sigs nil) arities names))
+
+;; Fold trait body entries (already `:super`-filtered) into the arity and name tables.
+(def xat-add-trait-methods-loop (sigs arities names)
   (if (null (pairp sigs))
     (values arities names)
-    (let ((sg (car sigs)))
-      (if (and (pairp sg) (not (null (car sg))) (symbolp (car sg)) (pairp (cdr sg)))
-        (bind (ar _var) (xat-params-fixed-arity (cadr sg) 0)
-          (xat-add-trait-methods (cdr sigs) (put arities (str (car sg)) ar)
-            (cons (str (car sg)) names)))
-        (xat-add-trait-methods (cdr sigs) arities names)))))
+    (let* ((sg0 (car sigs))
+           (defp (and (pairp sg0) (symbolp (car sg0)) (not (null (car sg0)))
+                      (xat-is-defun-head (car sg0)) (pairp (cdr sg0))))
+           (nm
+             (cond
+               (defp (xat-def-hdr-sym (cadr sg0)))
+               ((pairp sg0) (car sg0))
+               (t nil)))
+           (ps
+             (cond
+               (defp (if (pairp (cddr sg0)) (nth 2 sg0) nil))
+               ((pairp (cdr sg0)) (cadr sg0))
+               (t nil))))
+      (if (and (not (null nm)) (symbolp nm) (not (null ps)))
+        (bind (ar _var) (xat-params-fixed-arity ps 0)
+          (xat-add-trait-methods-loop (cdr sigs) (put arities (str nm) ar)
+            (cons (str nm) names)))
+        (xat-add-trait-methods-loop (cdr sigs) arities names)))))
 
 ;; Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 (def xat-collect-arities-loop (forms arities names tdecls)
@@ -1399,19 +1451,33 @@
           ((eq (car f) 'trait)
            (if (and (pairp (cdr f)) (pairp (cadr f)) (not (null (xat-type-hdr-sym (cadr f))))
                     (pairp (cddr f)) (xat-trait-sigs-ok-p (cddr f)))
-             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials
+               (xat-audit-trait-defaults (xat-trait-members (cddr f) nil) arities builtins specials issues))
              (xat-static-audit-loop (cdr forms) arities builtins specials (cons "trait:bad_hdr" issues))))
           ((eq (car f) 'impl)
-           (if (and (pairp (cdr f)) (pairp (cadr f)) (fx= (xat-list-len (cadr f)) 2)
-                    (not (null (car (cadr f)))) (symbolp (car (cadr f)))
-                    (not (null (cadr (cadr f)))) (symbolp (cadr (cadr f)))
-                    (pairp (cddr f)))
-             (xat-static-audit-loop (cdr forms) arities builtins specials
-               (xat-audit-impl-clauses (cddr f) arities builtins specials issues))
-             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "impl:bad_hdr" issues))))
+           (let ((ih (xat-impl-hdr f)))
+             (if (and (pairp ih) (fx= (xat-list-len ih) 2)
+                      (not (null (car ih))) (symbolp (car ih))
+                      (not (null (cadr ih)))
+                      (or (symbolp (cadr ih))
+                          (and (pairp (cadr ih)) (symbolp (car (cadr ih))) (not (null (car (cadr ih))))))
+                      (pairp (xat-impl-clauses-of f)))
+               (xat-static-audit-loop (cdr forms) arities builtins specials
+                 (xat-audit-impl-clauses (xat-impl-clauses-of f) arities builtins specials issues))
+               (xat-static-audit-loop (cdr forms) arities builtins specials (cons "impl:bad_hdr" issues)))))
           (t
            (xat-static-audit-loop (cdr forms) arities builtins specials issues)))
         (xat-static-audit-loop (cdr forms) arities builtins specials issues)))))
+
+;; Audit the Wave-T11 default method bodies of a trait declaration exactly like impl methods, skipping the bare
+;; method signatures beside them (a signature declares no body to audit).
+(def xat-audit-trait-defaults (ms arities builtins specials issues)
+  (cond
+    ((null (pairp ms)) issues)
+    ((and (pairp (car ms)) (symbolp (car (car ms))) (xat-is-trait-def-head (car (car ms))))
+     (xat-audit-trait-defaults (cdr ms) arities builtins specials
+       (xat-audit-impl-clauses (list (car ms)) arities builtins specials issues)))
+    (t (xat-audit-trait-defaults (cdr ms) arities builtins specials issues))))
 
 ;; Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
 ;; body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
@@ -1432,8 +1498,13 @@
         (xat-audit-impl-clauses (cdr cls) arities builtins specials
           (cons "impl:bad_method" issues))))))
 
-;; Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+;; Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature, accepting the Wave-T11
+;; `:super <spec>` entries and default `(def m ((x a) ...) -> T body)` methods a trait body may carry.
 (def xat-trait-sigs-ok-p (sigs)
+  (xat-trait-sigs-ok-loop (xat-trait-members sigs nil)))
+
+;; Check the shape of every `:super`-filtered trait body entry.
+(def xat-trait-sigs-ok-loop (sigs)
   (cond
     ((null sigs) t)
     ((not (pairp sigs)) nil)
@@ -1441,9 +1512,14 @@
      (let ((sg (car sigs)))
        (and (pairp sg) (xat-proper-list-p sg)
             (not (null (car sg))) (symbolp (car sg))
-            (pairp (cdr sg)) (xat-proper-list-p (cadr sg)) (pairp (cadr sg))
-            (fx>= (xat-list-len sg) 4)
-            (xat-trait-sigs-ok-p (cdr sigs)))))))
+            (pairp (cdr sg))
+            (if (xat-is-defun-head (car sg))
+              (and (not (null (xat-def-hdr-sym (cadr sg))))
+                   (pairp (cddr sg)) (xat-proper-list-p (nth 2 sg))
+                   (fx>= (xat-list-len sg) 4))
+              (and (xat-proper-list-p (cadr sg)) (pairp (cadr sg))
+                   (fx>= (xat-list-len sg) 4)))
+            (xat-trait-sigs-ok-loop (cdr sigs)))))))
 
 ;; Entry point for the Phase 0 static-analysis audit over all parsed compiler forms.
 (def xat-static-audit (forms arities)
@@ -1583,7 +1659,9 @@
     (let ((f (car forms)))
       (cond
         ((and (pairp f) (symbolp (car f)) (eq (car f) 'impl) (pairp (cdr f)) (pairp (cddr f)))
-         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (cddr f) bad)))
+         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (xat-impl-clauses-of f) bad)))
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cddr f)))
+         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (xat-trait-members (cddr f) nil) bad)))
         ((and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f)))
          (let ((hsym (xat-def-hdr-sym (cadr f))))
            (if (null hsym)
@@ -2089,6 +2167,87 @@
 ;; Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
 ;; trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
 ;; malformed trait/impl declarations.
+;; Verify the Phase 0 auditor handles Wave T11 syntax: `int`/`num` primitive type annotations, a trait header
+;; carrying `:super <spec>`, default `(def ...)` methods inside a trait body, and parameterized
+;; `(impl ((a Ord)) (Ord (list a)) ...)` blocks, while still catching real bugs inside both of the new shapes.
+(def xat-phase0-t11-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(struct xa-t11-pi (v int))\n"
+             "(struct xa-t11-pn (v num))\n"
+             "(trait (xa-t11-eq a) (xa-t11-eqp ((x a) (y a)) -> bool))\n"
+             "(trait (xa-t11-ord a) :super (xa-t11-eq a)\n"
+             "  (xa-t11-cmp ((x a) (y a)) -> int)\n"
+             "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n"
+             "(impl (xa-t11-ord i64)\n"
+             "  (def xa-t11-cmp ((x int) (y int)) -> int (fx- x y)))\n"
+             "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n"
+             "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int 0))\n"
+             "(def xa-t11-scale ((x num) (k num)) -> num (* x k))\n"
+             "(def (xa-t11-max (a xa-t11-ord)) ((x a) (y a)) -> a (if (xa-t11-lt x y) y x))\n"))
+         (bad-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-ord a)\n"
+                 "  (xa-t11-cmp ((x a) (y a)) -> int)\n"
+                 "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n"
+                 "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n"
+                 "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int (fx+ 1 zz)))\n"
+                 "(def xa-t11-call ((x int)) -> bool (xa-t11-lt x))\n"))))
+         (bad-def-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-bad a) :super (xa-t11-eq a)\n"
+                 "  (def xa-t11-dflt ((x a)) -> int (fx+ 1 ww)))\n"))))
+         (bad-tr
+           (xat-audit-tail-rec
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-num a)\n"
+                 "  (def xa-t11-dbl ((x a)) -> int (if (fx= x 0) 0 (fx+ 1 (xa-t11-dbl (fx- x 1))))))\n"
+                 "(impl ((a xa-t11-num)) (xa-t11-num (list a))\n"
+                 "  (def xa-t11-tri ((x (list a))) -> int (fx+ 1 (xa-t11-tri x))))\n"))))
+         (bad-decl-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-bad2 a) :super (xa-t11-eq a) (xa-t11-m))\n"
+                 "(impl ((a xa-t11-bad2)) xa-t11-bad2 (def xa-t11-m ((x int)) -> int 1))\n")))))
+    (bind (ok-err ok-ar ok-names ok-tnames) (xat-sc-positive "t11 positive" ok-src)
+      (cond
+        (ok-err ok-err)
+        ((not (fx= (map-get-or ok-ar "make-xa-t11-pi" -1) 1))
+         "t11 misread an `int` struct field type as a second field")
+        ((not (fx= (map-get-or ok-ar "make-xa-t11-pn" -1) 1))
+         "t11 misread a `num` struct field type as a second field")
+        ((null (member "xa-t11-ord" ok-tnames))
+         "t11 dropped the type name of a trait declaring a supertrait")
+        ((not (fx= (map-get-or ok-ar "xa-t11-cmp" -1) 2))
+         "t11 miscounted the declared arity of a trait method past a :super entry")
+        ((not (fx= (map-get-or ok-ar "xa-t11-lt" -1) 2))
+         "t11 miscounted the arity of a trait default method")
+        ((null (member "xa-t11-lt" ok-names))
+         "t11 dropped a trait default method from the namespace audit")
+        ((has ok-ar "def")
+         "t11 registered a trait default method under the `def` keyword")
+        ((null (member "xa-t11-cmp:unbound:zz" bad-iss))
+         "t11 missed an unbound variable in a parameterized impl method body")
+        ((null (member "xa-t11-call:arity:xa-t11-lt" bad-iss))
+         "t11 missed an under-applied call to a trait default method")
+        ((null (member "xa-t11-dflt:unbound:ww" bad-def-iss))
+         "t11 missed an unbound variable in a trait default method body")
+        ((null (member "xa-t11-dbl" bad-tr))
+         "t11 missed non-tail direct self-recursion in a trait default method")
+        ((null (member "xa-t11-tri" bad-tr))
+         "t11 missed non-tail direct self-recursion in a parameterized impl method")
+        ((null (member "trait:bad_hdr" bad-decl-iss))
+         "t11 accepted a trait method signature with no parameter list past a :super entry")
+        ((null (member "impl:bad_hdr" bad-decl-iss))
+         "t11 accepted a parameterized impl with no (Trait Type) header")
+        (t nil)))))
+
 (def xat-phase0-t9c-selfcheck ()
   (let* ((ok-src
            (cat
@@ -3178,18 +3337,19 @@
                           (t9a-sc (xat-phase0-t9a-selfcheck))
                           (t9b-sc (xat-phase0-t9b-selfcheck))
                           (t9c-sc (xat-phase0-t9c-selfcheck))
+                          (t11-sc (xat-phase0-t11-selfcheck))
                           (sl-sc (xat-phase0-size-lint-selfcheck))
-                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc sl-sc) nil (xat-objdump-selfcheck)))
-                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc sl-sc obj-err) nil (xat-check-std-embed-parity dir)))
-                          (rg-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc sl-sc obj-err embed-err)
+                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc) nil (xat-objdump-selfcheck)))
+                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (rg-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err)
                                     nil
                                     (xat-phase0-regress-lint (get cfg "regress-dir"))))
                           (root (xat-sl-root dir))
                           (t-sl (sys-time-ns))
-                          (ml-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc sl-sc obj-err embed-err rg-err)
+                          (ml-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err)
                                     nil
                                     (xat-phase0-modlist-sync root)))
-                          (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc sl-sc obj-err embed-err rg-err ml-err)
+                          (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err)
                                       nil
                                       (xat-phase0-size-lint root)))
                           (sl-ms (xat-ms-since t-sl))
@@ -3207,6 +3367,8 @@
                         (cat "Phase 0 Wave T9B auditor self-check: " t9b-sc))
                        ((not (null t9c-sc))
                         (cat "Phase 0 Wave T9C auditor self-check: " t9c-sc))
+                       ((not (null t11-sc))
+                        (cat "Phase 0 Wave T11 auditor self-check: " t11-sc))
                        ((not (null sl-sc))
                         (cat "Phase 0 size-lint self-check: " sl-sc))
                        (obj-err

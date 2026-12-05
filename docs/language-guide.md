@@ -21,6 +21,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Binding & Well-Formedness Checks](#static-binding--well-formedness-checks)
 4. [Data Types, Generics, `struct`, `data`, and `match`](#data-types-generics-struct-data-and-match)
    - [Optional Gradual & Generic Type Hints](#optional-gradual--generic-type-hints)
+   - [Exact Numeric Types (`int`, `num`)](#exact-numeric-types-int-num)
    - [Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation](#reading-alien-types-typescript-rust--lean-4-mental-translation)
    - [Live Rendered Examples (`alien-render`)](#live-rendered-examples-alien-render)
    - [Parameterized Built-In Containers](#parameterized-built-in-containers)
@@ -163,7 +164,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4693) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2359) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -196,7 +197,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4693) / [`aSymRepr`](../tools/xa_lean.aln#L4679)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2359) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2345)).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -278,7 +279,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 
 | Category | Type Names |
 |---|---|
-| Scalars & atoms | `i64` (alias `int`), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
+| Scalars & atoms | `i64` (alias `fixnum`), `int` (exact, arbitrary precision), `num` (alias `number`, any number), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
 | Nullable & closed union types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`), `(or T1 T2 ...)` (closed union of alternative types) |
 | Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
 | Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
@@ -296,6 +297,34 @@ Parameters and return types may also carry **inline refinements** `(x i64 (> x 0
 
 **Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default. Dial it down with `--no-typecheck` for exploratory scripting (keeping runtime type guards intact), or dial it up with `--strict-types` to forbid implicit or explicit `any` and unparameterized containers across all user definitions; see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for the full continuum (`alien-run`, `--eval-fast`, `--jit-aln`, `--fast`, `--no-typecheck`, `-O1`/`-O2`, `--strict-types`, `--check-contracts`, `--verify-native`, and `--verify`).
 
+### Exact Numeric Types (`int`, `num`)
+
+Alien has three integer-or-number annotations. They share one runtime representation and differ only in which values they admit:
+
+| Type | Admits | Rejects |
+|---|---|---|
+| `i64` (alias `fixnum`) | exact integers in `-1152921504606846976 .. 1152921504606846975` | exact integers outside that range, `f64`, non-numbers |
+| `int` | every exact integer: a fixnum **and** an arbitrary-precision BigInt | `f64`, non-numbers |
+| `num` | every number: fixnum, BigInt, or `f64` | non-numbers |
+
+```lisp
+(def fact ((n int)) -> int
+  (if (<= n 1) 1 (* n (fact (- n 1)))))
+
+(def scale ((x num) (k num)) -> num (* x k))
+
+(def total ((xs (list int))) -> int (apply + xs))
+```
+
+- **Guards are enforced, not inferred away**: all three checks run unconditionally at run time on both native targets and in `alien-eval`. `i64` tests the 61-bit fixnum range, `int` tests exact integerhood (the [`numberp`](api-reference.md#predicates--equality-9) builtin, which is `nil` for an `f64`), and `num` tests `numberp` or [`f64p`](api-reference.md#predicates--equality-9). Only closed-world `def-` guard elision may drop one, and only when every call site provably satisfies it.
+- **`int` is exact, not machine-sized**: Alien integer arithmetic promotes to BigInt on overflow instead of wrapping or trapping, so `(fact 30)` produces the exact value and `-> int` accepts it. The same function annotated `-> i64` raises `i64 overflow: value is outside the 61-bit i64 range ...` on the first result that leaves fixnum range. Annotate `i64` when the 61-bit bound is a wanted invariant (indices, lengths, counters, anything feeding `fx*` operations), `int` when the value is a mathematical integer that may grow.
+- **`num` is the join of exact and floating point**: `num` is the one annotation that accepts an exact integer and an IEEE-754 `f64`, which is what mixed-arithmetic helpers should declare. It converts nothing: a `num` parameter receives the value exactly as written, and `f64p` / `numberp` still tell the two representations apart inside the body (`numberp` is `nil` for an `f64`, so it narrows a `num` to the exact-integer case).
+- **Valid in every type position**: `def`/`def-`/`defun` parameters and `-> T` returns, typed `lambda` parameters and returns, typed `let`/`let*`/`bind`/`mv-let` binders, `struct` fields, `data` variant fields, `(? int)`, closed unions `(or int str)`, containers `(list int)` / `(vec num)` / `(map str int)` / `(pvec int)`, function types `(fn (int) num)`, `(tuple int num)`, `(values int num)`, `(type ...)` aliases, typed `&rest`, and `impl` targets such as `(impl (Ord int) ...)`.
+- **Dispatch picks the most specific impl**: with `(impl (Ord i64) ...)`, `(impl (Ord int) ...)` and `(impl (Ord num) ...)` all in scope, a fixnum selects the `i64` impl, a BigInt the `int` impl, and an `f64` the `num` impl. Dropping a narrower impl widens dispatch to the next one that admits the value, and a value no impl admits is rejected exactly like any other missing `impl`.
+- **`int` vs `i64` compatibility**: `int` is the arbitrary-precision exact integer and `i64` (alias `fixnum`) is the signed 61-bit tagged fixnum, so every `i64` value is an `int` and widening `i64 -> int` always succeeds. `int` used to be a plain alias of `i64`; its guard now accepts every value the old one did plus BigInts, so existing `int` annotations keep compiling and keep passing. Write `i64` or `fixnum` where the old narrow meaning was intended. An integer literal outside the signed 64-bit range `[-9223372036854775808, 9223372036854775807]` can only be an `int`: it never infers `i64`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` and an `i64` annotation on it is rejected. Narrowing the other way is never free: use [`fixnump`](api-reference.md#predicates--equality-9) to prove the 61-bit range before any `fx` operation, as in `(if (fixnump x) (fx+ x 1) 0)`.
+- **`fixnump` narrows `int` and `num` to `i64`**: `(fixnump x)` is `t` exactly when `x` is an exact integer inside `-1152921504606846976 .. 1152921504606846975`, and `nil` for a wider BigInt, an `f64` and every non-number. In the true branch of a `fixnump` test the compiler, `alien-eval`, `alien-verify` and `alien-lean` all narrow an `int` or `num` value to `i64`, which is what makes the `fx` operators available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
+- **Shadowing `num` and `number`**: both are builtin type names, and an explicit user declaration may shadow either cleanly: `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` and `(trait (Num a) ...)` all take the name, and from that point the annotation `num` means the declaration. Neither name may be a trait or generic type PARAMETER, where it would silently capture the builtin: `(trait (Ord num) ...)`, `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are rejected. A declaration inside a `(module ...)` takes the module-qualified identity as usual.
+
 ### Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation
 
 If you are coming from TypeScript, Rust, or another mainstream typed language, Alien's type syntax follows one uniform rule: **generic type and effect parameters attach directly to the declared name as `(Name tp1 tp2 ... !e)`**, while value parameters (for `def`/`def-`) or fields (for `struct`/`data`) come immediately after. In particular, `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` is **not** a two-argument untyped function: `(swap a b)` corresponds to `swap<A, B>`, and `((p (pair a b)))` is its single typed value parameter `(p: [A, B])`. Similarly, `(def (option-map a b !e) ...)` declares two type parameters `a`, `b` and one effect variable `!e`.
@@ -304,6 +333,7 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 
 | Alien Form | TypeScript Equivalent (`--render ts`) | Rust Equivalent (`--render rust`) | Lean 4 Model (`--lean` / `--verify`) |
 |---|---|---|---|
+| `int`, `num` | `bigint`, `(bigint \| number)` | `AlienInt` (`i128` alias), `AlienNum` (integer-or-`f64` enum) | Exact `Int`-valued `AVal`; `num` admits the float case |
 | `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | `Vec<T>` | `List AVal` / `AVal` (`pvec` guarded) |
 | `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | `HashMap<K, V>`, `(A, B)` | Pure finite map / pair in `AVal` |
 | `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (extract with `if let Some(value) = s`) | Nullable `AVal` (`nil` or guarded `T`) |
@@ -318,6 +348,9 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(struct (Router !e) ...)` applied as `(Router !io)` | `interface Router { ... }`, used as `Router` | `struct Router { ... }`, used as `Router` | Effect argument erased (it has no value representation) |
 | `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
 | `(trait (Ord a) ...)`, `(impl (Ord i64) ...)`, `(def (max-of (a Ord)) ...)` | `export interface Ord<A = unknown>`, `const Ord_i64: Ord<bigint>`, `function maxOf<A extends Ord>(...)` | `pub trait Ord { ... }`, `impl Ord for i64 { ... }`, `pub fn max_of<A: Ord + Clone>(...)` | Monomorphized concrete instances extracted directly (no dictionaries) |
+| `(trait (Ord a) :super (Eq a) ...)` | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | Structural: the supertrait's own instances are extracted |
+| `(def m ...)` default inside a `trait` | `export const OrdDefaults = { ... }` | Default method body inside the `trait` | Verified once per instantiation that inherits it |
+| `(impl ((a Ord)) (Ord (list a)) ...)` | generic factory `<A extends Ord>(): Ord<readonly A[]>` | `impl<A: Ord + Clone> Ord for Vec<A>` | One theorem per element instantiation |
 | `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
 | `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
 | `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | `type Table<V> = HashMap<String, V>;` | Expanded capture-avoidingly before extraction |
@@ -327,7 +360,7 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(!vec T)`, `(!map K V)` | `/** @unique ... */ readonly T[]` | Move-only `mut v: Vec<T>` (vs `&Vec<T>` borrows) | Pure value semantics (uniqueness is representation-only) |
 | `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards (`if (!(x > 0)) throw ...`) | `debug_assert!(x > 0)` / `debug_assert!(result >= 0)` | Proved propositions (`(_h_req : x > 0) ... result >= 0`) |
 
-Note that `alien-render --lang ts` uses `bigint` for Alien integers and `number` for `f64`. This representation does not widen a compiled Alien `i64` guard: guarded `i64` values must fit a signed 61-bit fixnum. Leave genuinely arbitrary-precision payloads gradual rather than adding an `i64` annotation that would reject them.
+Note that `alien-render --lang ts` uses `bigint` for Alien integers and `number` for `f64`. This representation does not widen a compiled Alien `i64` guard: guarded `i64` values must fit a signed 61-bit fixnum. Annotate a genuinely arbitrary-precision payload `int` (or leave it gradual) rather than adding an `i64` annotation that would reject it.
 
 ### Live Rendered Examples (`alien-render`)
 
@@ -757,6 +790,7 @@ A declaration header may end with one or more `!`-prefixed **effect parameters**
 - **Application**: An effect parameter is filled positionally by a capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set), a declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias), or a non-empty capability/effect-variable list (`(Router (!io !fs))`, `(ChildSpec (!io !actors))`). The empty spec `(Router ())` is rejected (use `!pure`).
 - **Effects travel with stored callbacks**: Reading a field is pure, so `(Route-k r)` on a `(Route str i64 !io)` needs no capability. A callback read out of an effect-parameterized value keeps that instantiation in its type, so calling `(Router-handle r)` on a `(Router !io)`, directly or through a polymorphic getter, needs `!io` on its caller. Instantiate with `!pure` for callbacks that pure code may call.
 - **Erasure**: Effect arguments carry no value representation. `(Router !io)` and `(Router !pure)` share one runtime layout, one set of runtime guards, and one rendered target type (`Router`), so adding `!e` to a declaration never changes its data.
+- **Covariant effect arguments, invariant value arguments**: An effect parameter is **covariant when every one of its occurrences in the declaration's field types is positive**. A value whose effect argument is a subset of what the position expects then flows into it, so a `(Router !pure)` is accepted where a `(Router !io)` is expected, and joining two branches that yield `(Router !io)` and `(Router !fs)` gives `(Router (!io !fs))`. The widening only ever runs in that direction: a `(Router !io)` is rejected where `(Router !pure)` is expected, which is exactly what keeps pure code from reaching an effectful stored callback. An effect parameter that occurs even once in a **negative** position (a `fn` parameter, a `vec` or `map` element, or a non-covariant slot of another type) requires an exact match instead, since widening it would let an effectful callback be supplied where a pure one was promised. Value type parameters stay **invariant**: `(Route str i64 !io)` is not a `(Route any i64 !io)`.
 - **No casts into effect claims**: Because nothing checks an erased effect at runtime, a value of unknown type (`any`, an untyped binder, a bare `list`/`vec`/`map`/`fn`, an element of an `any` collection) is never accepted where a type makes a definite effect claim: an effect argument such as `(Router !pure)`, a strict `(fn (i64) i64 !pure)`, a user `struct`/`data` whose declared fields make one (`(struct Holder2 (r (Router !pure)))` claims even with no `!e` of its own), or a type parameter a call instantiates with such a type (the generic body is re-checked for casts of unknown values into that parameter, also when the generic declares no result type). `apply` binds a generic callee's type variables to the arguments it passes, so `(apply id (list r))` has `r`'s type. `(Holder2-p x)` does not narrow an `any` `x` into such a struct, and a type variable that met an unknown value stays `any`. A lookup in a typed map, `(get m k)` on a `(map str (Router !pure))`, keeps the value type, since a missing key yields `nil`, through which no handler can run.
 - **Value type parameters are unaffected**: `(Route v w !e)` still has exactly two value type parameters, so `(Route str i64 !io)` renders as `Route<String, i64>`.
 - **Capabilities are still checked**: `!e` describes the effects a stored function may perform; the caller's own `!caps` tag and [`--caps`](verification-and-security.md#5-static-effect--capability-system-caps--dyn) isolation continue to govern what actually runs.
@@ -804,6 +838,41 @@ Alien supports lightweight compile-time traits (`trait`), concrete implementatio
   (if (fx> (cmp x y) 0) x y))
 ```
 
+Supertraits, default methods, and parameterized impls build on that core:
+
+```lisp
+(trait (Eq a)
+  (eqv ((x a) (y a)) -> bool)
+  ;; Default method: inherited by every impl that does not define its own.
+  (def neq ((x a) (y a)) -> bool (not (eqv x y))))
+
+(trait (Ord a) :super (Eq a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Eq int)
+  (def eqv ((x int) (y int)) -> bool (= x y)))
+
+(impl (Ord int)
+  (def cmp ((x int) (y int)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))
+
+;; Parameterized impls: lists are comparable whenever their elements are.
+(impl ((a Eq)) (Eq (list a))
+  (def eqv ((x (list a)) (y (list a))) -> bool
+    (cond
+      ((and (null x) (null y)) t)
+      ((or (null x) (null y)) nil)
+      (t (and (eqv (car x) (car y)) (eqv (cdr x) (cdr y)))))))
+
+(impl ((a Ord)) (Ord (list a))
+  (def cmp ((x (list a)) (y (list a))) -> i64
+    (cond
+      ((and (null x) (null y)) 0)
+      ((null x) -1)
+      ((null y) 1)
+      (t (let ((c (cmp (car x) (car y))))
+           (if (fx= c 0) (cmp (cdr x) (cdr y)) c))))))
+```
+
 - **`trait` declarations**: `(trait (Name a) (method ((p T) ...) -> R) ...)` declares a named set of method headers over **one** type variable `a`. Each method header specifies its parameter list and return type and carries **no body**.
 - **`impl` blocks**: `(impl (Name ConcreteType) (def method ((p ConcreteType) ...) -> R body...) ...)` supplies implementations of the trait's methods for **one concrete type**. Members inside `impl` are ordinary `def` forms whose signatures match the trait's headers with the trait's type variable instantiated to `ConcreteType`.
 - **Constrained generic headers & composition with generics and effects**:
@@ -818,17 +887,21 @@ Alien supports lightweight compile-time traits (`trait`), concrete implementatio
 - **Constraint rules & what is rejected**:
   - **Missing `impl`**: Calling a constrained generic at a concrete type with no `impl` for a required trait is a compile error.
   - **Unknown trait**: Naming an undeclared trait in an `impl` header or a constraint list `(a Unknown)` is rejected statically.
-  - **Incomplete or mismatched `impl`**: Omitting a method declared by the trait, defining a method not declared by the trait, or mismatching the trait's method arity or parameter/return types for that concrete type is rejected.
+  - **Incomplete or mismatched `impl`**: Omitting a method the trait declares without a default, defining a method the trait does not declare, or mismatching the trait's method arity or parameter/return types for that concrete type is rejected.
   - **Duplicate declarations**: Declaring the same `trait` name twice or providing two `impl` blocks for the same `(Trait ConcreteType)` pair is rejected.
-  - **Malformed forms**: A `trait` header with zero or more than one type variable, a `trait` method header carrying a body, an `impl` member that is not a `def` form, or a non-concrete type in an `impl` header is rejected.
+  - **Malformed forms**: A `trait` header with zero or more than one type variable, a bodyless `trait` method header written in `def` form, an `impl` member that is not a `def` form, a `:super` naming an undeclared trait or forming a cycle, and a non-concrete type in a non-parameterized `impl` header are rejected. (A `trait` member that carries a body is a default method, not an error; see **Default trait methods** above.)
   - **First-class trait values**: Writing a trait name in a value-type position (parameter type, return type, `struct`/`data` field, or container element) instead of a constraint on a type variable is rejected.
   - **Unconstrained method use**: Calling a trait method on a type variable that does not carry that trait constraint is rejected.
+- **Supertraits (`:super`)**: A trait header may require other traits ahead of its own methods: `(trait (Ord a) :super (Eq a) ...)` for one supertrait and `(trait (Ord a) :super ((Eq a) (Show a)) ...)` for several. Every named supertrait must already be declared, supertrait cycles are rejected, and registering `(impl (Ord Point) ...)` requires the supertrait impls (`(impl (Eq Point) ...)`) to exist first. Supertrait constraints are granted **transitively** on a constrained generic, so `(def (dedup (a Ord)) ...)` may call `Eq` and `Show` methods on `a` without naming those traits, while methods of unrelated traits stay rejected.
+- **Default trait methods**: A `(trait ...)` body may hold a full `(def m (params) -> R body...)` instead of a bodyless header. An `impl` that omits `m` inherits the default; one that defines `m` overrides it; and completeness checking counts a defaulted method as satisfied. A default body may call the trait's other methods and its supertraits' methods on the same type variable, so `(def neq ((x a) (y a)) -> bool (not (eqv x y)))` is written once and inherited by every impl. A default is still subject to the ordinary signature, arity, and effect checks.
+- **Parameterized impls**: An `impl` may be generic over constrained type variables: `(impl ((a Ord)) (Ord (list a)) ...)`, `(impl ((a Ord) (b Ord)) (Ord (pair a b)) ...)`, and the same shape over a generic `struct` or `data` type, `(impl ((a Show)) (Show (Box a)) ...)`. The leading constraint list binds the impl's own type variables, and the trait application that follows names the type constructor the impl covers. Dispatch recurses on the element's runtime type, so `cmp` on a `(list Point)` selects the `(list a)` impl and compares elements through `(impl (Ord Point) ...)`. Each dispatch to a parameterized impl checks the values in directly typed positions in full and only the first element of each list, vector, `pvec` or map-valued position (recursively through nested parameterized impls), so the check is O(1) in container length; any later element of the wrong type is rejected when a trait method is dispatched on it. A `(fn ...)` field carries no inspectable element and is skipped. An empty container satisfies the constraint vacuously, the supertraits' impls must satisfy their own constraints for the same value, and coherence is enforced exactly as for concrete impls: two impls covering the same `(Trait TypeConstructor)` pair are rejected.
+- **Dispatch reads every trait-typed argument**: a trait method's impl is chosen from all arguments whose declared type is the trait's type variable, joined to the most specific impl that admits them all, so `(cmp x y)` and `(cmp y x)` select the same impl.
 - **Module-scoped `trait` and `impl`**: `(trait ...)` and `(impl ...)` may appear inside `(module m ...)`. A module trait takes the canonical identity `m/Name` (and methods `m/method`), exported via `(export Name ...)` and imported with `(import m)` or `(import m :as alias)`. Unexported traits remain private to `m`, and so do the mangled `__xat_impl_*` helpers of their impls. Impls written inside `m` or in an importing caller register under the same canonical `(m/Name Type)` key, preserving whole-program coherence across modules and `.xao` units.
-- **Toolchain & verification support**: The compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 8 targets handle `trait`, `impl`, and constrained generic headers (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)). Native verification (`alien-verify`) and Lean 4 extraction (`alien-lean`) verify monomorphized top-level `trait`/`impl` instances (including pure structs/ADTs) and fail closed on module-scoped `trait`/`impl` declarations (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
+- **Toolchain & verification support**: The compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 8 targets handle `trait`, `impl`, and constrained generic headers (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)). Native verification (`alien-verify`) and Lean 4 extraction (`alien-lean`) verify monomorphized `trait`/`impl` instances (including pure structs/ADTs), module-scoped `(trait ...)` and `(impl ...)` declarations included: a module's trait is flattened to its canonical `m/Name` identity and verified like a top-level one (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps closed unions, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, and length-indexed vectors across all 8 targets as follows:
+`alien-render` maps closed unions, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors, the exact numeric types `int` and `num`, and the `trait` extensions (`:super` supertraits, default methods, parameterized impls) across all 8 targets as follows:
 
 | Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | compact |
 |---|---|---|---|---|---|---|---|---|
@@ -839,12 +912,23 @@ Alien supports lightweight compile-time traits (`trait`), concrete implementatio
 | `(Route str i64 !io)` | `Route[str, int]` | `Route<string, bigint>` | `Route<string, bigint>` | `Route<String, i64>` | `Route[string, int64]` | `route(string(), integer())` | `Route<std::string, int64_t>` | `(Route str i64 !io)` preserved |
 | `(vec T N)` | `Annotated[list[T], N]` | `Array<T>` | `readonly T[] /* len=N */` | `[T; N]` | `[]T /* len=N */` | `list(T)` (lists carry no length) | `std::vector<T> /* len=N */` | `(vec T N)` preserved |
 | `(f64-vec N)` | `Annotated[list[float], N]` | `Float64Array` | `Float64Array /* len=N */` | `[f64; N]` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `(f64-vec N)` preserved |
+| `int` | `int` | `bigint` | `bigint` | `AlienInt` (`i128` alias) | `AlInt` (`int64` alias) | `integer()` | `AlInt` (`int64_t` alias) | `int` preserved |
+| `num` | `int \| float` | `(bigint \| number)` | `(bigint \| number)` | `AlienNum` (enum) | `any` | `number()` | `AlVal` | `num` preserved |
+| `(trait (Ord a) :super (Eq a) ...)` | `class Ord[A](Eq[A], Protocol)` | `@see Eq` supertrait lines | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | supertrait impls embedded with type arguments | `% Supertraits:` note | `concept Ord = Eq<A> && requires ...` | `:super` preserved |
+| `(def m ...)` default in a `trait` | concrete `Protocol` method | frozen `OrdDefaults` object | `export const OrdDefaults` | default method in the trait | `OrdDefaults[A]` struct embedded by each impl | `% -optional_callbacks` plus default function | constrained template default | preserved verbatim |
+| `(impl ((a Ord)) (Ord (list a)) ...)` | `class Ord_list_a[A: Ord]` | `@template` on the frozen impl object | generic factory returning `Ord<readonly A[]>` | `impl<A: Ord + Clone> Ord for Vec<A>` | explicitly instantiated generic impl struct | guard-based dispatch plus `% requires:` notes | constrained template overloads | preserved verbatim |
+
+**Range limits of the `int` views.** Python, JS, TS and Erlang represent an exact integer exactly. Rust spells `int` as `AlienInt` (`i128`): `int` arithmetic is checked and panics past the `i128` range, and an integer literal outside it is a compile error. C++20 spells it as a 64-bit `AlInt` (`int64_t`): arithmetic is checked and throws `std::overflow_error` past the `int64_t` range, as does evaluating a larger literal. Go spells it as a 64-bit `AlInt` (`int64`): arithmetic is checked and panics past the `int64` range, and a larger literal is a compile error. Each target's rendered preamble states its own limit, so a view can never silently return a truncated answer.
+
+**Mixing exact and floating point in a `num`.** A `num` holds either an exact integer or an `f64`, and mixing the two in arithmetic is a type error in Alien itself (`(+ 1 2.5)` fails with `Expected integer`). Each view reproduces that failure rather than silently coercing: a `TypeError` in JS, TS and Python, `badarith` in Erlang, a panic in Rust and Go, and `std::domain_error` in C++20. Only `+`, `-` and `*` route through the checked helpers; `/` and `mod` are unchanged. The exact-integer side of a `num` carries the same range limits as `int` in Rust, C++20 and Go.
+
+The Rust `AlienInt` alias and `AlienNum` enum, and the C++20 and Go `AlInt` aliases, are emitted only in files whose types or calls actually use them, never because the name appears in a comment or a string literal.
 
 Rust and Erlang have no variadic calls, so a call to a variadic function packs its trailing arguments into the single tail argument those views declare (`sum_all(1, vec![2, 3])`, `sum_all(1, [2, 3])`); Python, JS, TS, and Go call such functions natively.
 
 Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a length-indexed vector to a native fixed-size array.
 
-`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them. For the 8-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
+`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them, including `:super` clauses, default trait methods, and parameterized `impl` headers. For the 8-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
 
 ### Opt-In Strict Typing (`--strict-types`)
 
@@ -1230,7 +1314,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L11561); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L11635); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.

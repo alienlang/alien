@@ -8,8 +8,6 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
-func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -390,22 +388,11 @@ func b64Pad4CharP(c int64) bool {
 
 // Validate an RFC 6455 Sec-WebSocket-Key: canonical Base64 of 16 bytes (24 chars ending in "[AQgw]==").
 func wsValidClientKeyP(key string) bool {
-	return alAnd(
-		(alLen(key) == 24),
-		func() any {
-			return alAnd(
-				(alAt(key, 22) == 61),
-				func() any {
-					return alAnd(
-						(alAt(key, 23) == 61),
-						func() any {
-							return alAnd(b64Pad4CharP(alAt(key, 21)), func() any { return b64CharsOkLoop(key, 0, 21) })
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((alLen(key) == 24) &&
+		(alAt(key, 22) == 61) &&
+		(alAt(key, 23) == 61) &&
+		alTruthy(b64Pad4CharP(alAt(key, 21))) &&
+		alTruthy(b64CharsOkLoop(key, 0, 21)))
 }
 
 // Constant-time byte-string equality check for Sec-WebSocket-Accept verification.
@@ -553,7 +540,7 @@ func wireAtomLoop(s string, i int64, n int64) bool {
 
 // Validate that s is non-empty and contains no whitespace or control bytes.
 func wireAtomP(s string) bool {
-	return alAnd((alLen(s) > 0), func() any { return wireAtomLoop(s, 0, alLen(s)) })
+	return ((alLen(s) > 0) && alTruthy(wireAtomLoop(s, 0, alLen(s))))
 }
 
 // Check whether comma-separated token list val contains token needle-lc (case-insensitive).
@@ -626,12 +613,9 @@ func crPairedLoop(s string, pos int64, n int64) bool {
 
 // Return t if an HTTP Upgrade header block has no NUL byte and no bare CR or bare LF.
 func headFramingOkP(blk string) bool {
-	return alAnd(
-		(bytesFindByte(blk, 0, 0) < 0),
-		func() any {
-			return alAnd(crPairedLoop(blk, 0, alLen(blk)), func() any { return lfPairedLoop(blk, 0) })
-		},
-	)
+	return ((bytesFindByte(blk, 0, 0) < 0) &&
+		alTruthy(crPairedLoop(blk, 0, alLen(blk))) &&
+		alTruthy(lfPairedLoop(blk, 0)))
 }
 
 // Validate the field-name token directly in the source. No whitespace is allowed before the colon.
@@ -641,33 +625,21 @@ func headerNameLoop(s string, i int64, end int64) bool {
 		return true
 	} else {
 		b := alAt(s, i)
-		return alAnd(
-			alOr(
-				((b >= 48) && (b <= 57)),
-				func() any {
-					return alOr(
-						asciiUpperP(b),
-						func() any {
-							return (((b >= 97) && (b <= 122)) ||
-								(b == 33) ||
-								((b >= 35) && (b <= 39)) ||
-								(b == 42) ||
-								(b == 43) ||
-								(b == 45) ||
-								(b == 46) ||
-								(b == 94) ||
-								(b == 95) ||
-								(b == 96) ||
-								(b == 124) ||
-								(b == 126))
-						},
-					)
-				},
-			),
-			func() any {
-				return headerNameLoop(s, alWrap((i + 1)), end)
-			},
-		)
+		return ((((b >= 48) && (b <= 57)) ||
+				alTruthy(asciiUpperP(b)) ||
+				((b >= 97) && (b <= 122)) ||
+				(b == 33) ||
+				((b >= 35) && (b <= 39)) ||
+				(b == 42) ||
+				(b == 43) ||
+				(b == 45) ||
+				(b == 46) ||
+				(b == 94) ||
+				(b == 95) ||
+				(b == 96) ||
+				(b == 124) ||
+				(b == 126)) &&
+			alTruthy(headerNameLoop(s, alWrap((i + 1)), end)))
 	}
 }
 

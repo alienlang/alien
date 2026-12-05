@@ -1,0 +1,2987 @@
+// [Alien pure view (rust) | 150 fns, 0 structs | 2 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Recursively compile each argument pattern of an operator application pattern.
+pub fn xao_compile_pat_args(args: Val, vars: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        xao_compile_pat_args(tail(args), vars, cons(xao_compile_pat(head(args), vars), acc))
+    }
+}
+
+/// Compile an S-expression rewrite pattern into tagged pvar, plit, and papp nodes.
+pub fn xao_compile_pat(sexp: Val, vars: Val) -> Val {
+    if (symbolp(sexp) && al_truthy(&(member(sexp, vars)))) {
+        cons(sym("pvar"), sexp)
+    } else if (!pairp(sexp)) {
+        cons(sym("plit"), sexp)
+    } else if (symbolp(head(sexp)) && al_eq(head(sexp), sym("quote"))) {
+        cons(sym("plit"), sexp)
+    } else if (symbolp(head(sexp)) && al_truthy(&(xao_proper_list_p(sexp)))) {
+        vec![sym("papp"), head(sexp), xao_compile_pat_args(tail(sexp), vars, None)]
+    } else {
+        cons(sym("plit"), sexp)
+    }
+}
+
+/// Collect pattern variables in left-to-right pre-order to detect reordering, duplication, or drops.
+pub fn xao_pat_var_seq_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(stk);
+        let rem = tail(stk);
+        let tag = head(p);
+        if al_eq(tag, sym("pvar")) {
+            xao_pat_var_seq_loop(rem, cons(tail(p), acc))
+        } else if al_eq(tag, sym("papp")) {
+            xao_pat_var_seq_loop(xao_append_fast(nth(2, p), rem), acc)
+        } else {
+            xao_pat_var_seq_loop(rem, acc)
+        }
+    }
+}
+
+/// Return the ordered sequence of pattern variable occurrences in a compiled pattern.
+pub fn xao_pat_var_seq(pat: Val) -> Val {
+    xao_pat_var_seq_loop(vec![pat], None)
+}
+
+/// Count total nodes in a compiled pattern using an explicit stack.
+pub fn xao_pat_size_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let p = head(stk);
+        let rem = tail(stk);
+        if al_eq(head(p), sym("papp")) {
+            xao_pat_size_loop(xao_append_fast(nth(2, p), rem), al_wrap((acc + 1)))
+        } else {
+            xao_pat_size_loop(rem, al_wrap((acc + 1)))
+        }
+    }
+}
+
+/// Return the AST node size of a compiled pattern for tiered rewrite scheduling.
+pub fn xao_pat_size(pat: Val) -> Val {
+    xao_pat_size_loop(vec![pat], 0)
+}
+
+/// Deduplicate a list of symbols while preserving first-occurrence order.
+pub fn xao_uniq_syms_loop(xs: XaoSymList, acc: XaoSymList) -> XaoSymList {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xao_uniq_syms_loop(tail(xs), xao_add_uniq_sym(head(xs), acc))
+    }
+}
+
+/// Check that every required element appears in a list of available elements.
+pub fn xao_all_in_list_p<A>(need: Vec<A>, have: Vec<A>) -> bool {
+    if need.is_none() {
+        true
+    } else if al_truthy(&(member(head(need), have))) {
+        xao_all_in_list_p(tail(need), have)
+    } else {
+        None
+    }
+}
+
+/// Construct a compiled 11-slot rewrite law vector with explicit purity and type/totality guards.
+pub fn xao_make_law_ex(name: Symbol, is_bidi: bool, vars: XaoSymList, lhs_sexp: Val, rhs_sexp: Val, fpure: XaoSymList, bpure: XaoSymList, fwd_reqs: XaoReqList, bwd_reqs: XaoReqList) -> Vec<Val> {
+    let plhs = xao_compile_pat(lhs_sexp, vars);
+    let prhs = xao_compile_pat(rhs_sexp, vars);
+    let lseq = xao_pat_var_seq(plhs);
+    let rseq = xao_pat_var_seq(prhs);
+    let luniq = xao_uniq_syms_loop(lseq, None);
+    let runiq = xao_uniq_syms_loop(rseq, None);
+    let allv = xao_uniq_syms_loop(xao_append_fast(luniq, runiq), None);
+    let lsz = xao_pat_size(plhs);
+    let rsz = xao_pat_size(prhs);
+    vec![name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, fwd_reqs, bwd_reqs]
+}
+
+/// Build (var . total) guard requirements for every variable in `vars`.
+pub fn xao_total_reqs_for_vars(vars: XaoSymList, acc: XaoReqList) -> XaoReqList {
+    if vars.is_none() {
+        reverse(acc)
+    } else {
+        xao_total_reqs_for_vars(tail(vars), cons(cons(head(vars), sym("total")), acc))
+    }
+}
+
+/// Construct a custom rewrite law vector, requiring purity and totality for any variable reordered, dropped, or duplicated.
+pub fn xao_make_law(name: Symbol, is_bidi: bool, vars: XaoSymList, lhs_sexp: Val, rhs_sexp: Val) -> Vec<Val> {
+    let plhs = xao_compile_pat(lhs_sexp, vars);
+    let prhs = xao_compile_pat(rhs_sexp, vars);
+    let lseq = xao_pat_var_seq(plhs);
+    let rseq = xao_pat_var_seq(prhs);
+    let luniq = xao_uniq_syms_loop(lseq, None);
+    let runiq = xao_uniq_syms_loop(rseq, None);
+    let allv = xao_uniq_syms_loop(xao_append_fast(luniq, runiq), None);
+    let same_seq = (lseq == rseq);
+    let fpure = (if al_truthy(&(same_seq)) { None } else { allv });
+    let bpure = (if al_truthy(&(same_seq)) { None } else { allv });
+    let treqs = (if al_truthy(&(same_seq)) { None } else { xao_total_reqs_for_vars(allv, None) });
+    let lsz = xao_pat_size(plhs);
+    let rsz = xao_pat_size(prhs);
+    vec![name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, treqs, treqs]
+}
+
+/// Return the symbol name of a compiled rewrite law.
+pub fn xao_law_name(law: Vec<Val>) -> Symbol {
+    al_at(law, 0)
+}
+
+/// Return true if a compiled rewrite law is bidirectional.
+pub fn xao_law_bidi(law: Vec<Val>) -> bool {
+    al_at(law, 1)
+}
+
+/// Return the deduplicated pattern variable list of a compiled law.
+pub fn xao_law_vars(law: Vec<Val>) -> XaoSymList {
+    al_at(law, 2)
+}
+
+/// Return the compiled LHS pattern of a rewrite law.
+pub fn xao_law_lhs(law: Vec<Val>) -> Val {
+    al_at(law, 3)
+}
+
+/// Return the compiled RHS pattern of a rewrite law.
+pub fn xao_law_rhs(law: Vec<Val>) -> Val {
+    al_at(law, 4)
+}
+
+/// Return the list of pattern variables that must be pure for forward (LHS->RHS) application.
+pub fn xao_law_fwd_pure(law: Vec<Val>) -> XaoSymList {
+    al_at(law, 5)
+}
+
+/// Return the list of pattern variables that must be pure for backward (RHS->LHS) application.
+pub fn xao_law_bwd_pure(law: Vec<Val>) -> XaoSymList {
+    al_at(law, 6)
+}
+
+/// Return the compiled LHS pattern node size.
+pub fn xao_law_lhs_sz(law: Vec<Val>) -> i64 {
+    al_at(law, 7)
+}
+
+/// Return the compiled RHS pattern node size.
+pub fn xao_law_rhs_sz(law: Vec<Val>) -> i64 {
+    al_at(law, 8)
+}
+
+/// Return type/totality guard requirements for forward (LHS->RHS) law application.
+pub fn xao_law_fwd_reqs(law: Vec<Val>) -> XaoReqList {
+    if (law.len() >= 11) {
+        al_at(law, 9)
+    } else {
+        None
+    }
+}
+
+/// Return type/totality guard requirements for backward (RHS->LHS) law application.
+pub fn xao_law_bwd_reqs(law: Vec<Val>) -> XaoReqList {
+    al_vec_get_or(law, 10, None)
+}
+
+/// Reject unsafe rewrite directions with bare-variable LHS or unbound RHS variables.
+pub fn xao_dir_safe_p(pat: Val, repl: Val) -> bool {
+    if al_eq(head(pat), sym("pvar")) {
+        None
+    } else {
+        let lv = xao_pat_var_seq(pat);
+        let rv = xao_pat_var_seq(repl);
+        xao_all_in_list_p(rv, lv)
+    }
+}
+
+/// Insert compiled laws into a linear HAMT map keyed by law name.
+pub fn xao_build_law_map_loop(laws: Vec<Vec<Val>>, m: XaoUniqLawMap) -> XaoUniqLawMap {
+    if laws.is_none() {
+        m
+    } else {
+        let law = head(laws);
+        xao_build_law_map_loop(tail(laws), map_put(m, xao_law_name(law), law))
+    }
+}
+
+/// Build a name-indexed lookup map of compiled rewrite laws for the proof verifier and cert emitter.
+pub fn xao_build_law_map(laws: Vec<Vec<Val>>) -> XaoLawMap {
+    xao_build_law_map_loop(laws, HashMap::new())
+}
+
+/// Parse and structurally validate one custom (law ...) or (bidi-law ...) S-expression.
+pub fn xao_parse_law_form(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(&(xao_list_len_eq(form, 5))))) {
+        cons(None, concat("invalid law form (expected 5 elements): ", format_sexp(form)))
+    } else {
+        let hd = nth(0, form);
+        let name = nth(1, form);
+        let vars = nth(2, form);
+        let lhs = nth(3, form);
+        let rhs = nth(4, form);
+        if (!(al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")))) {
+            cons(None, concat("expected law or bidi-law, got: ", format_sexp(hd)))
+        } else if (!symbolp(name)) {
+            cons(None, concat("law name must be symbol: ", format_sexp(name)))
+        } else if (!(al_truthy(&(xao_proper_list_p(vars))) && al_truthy(&(xao_all_symbols_p(vars))))) {
+            cons(None, concat("law vars must be symbol list: ", format_sexp(vars)))
+        } else {
+            let is_bidi = al_eq(hd, sym("bidi-law"));
+            let law = xao_make_law(name, is_bidi, vars, lhs, rhs);
+            if (!(al_truthy(&(xao_dir_safe_p(xao_law_lhs(law), xao_law_rhs(law)))))) {
+                cons(None, concat("unsafe law LHS->RHS (bare var or unbound RHS var): ", name.to_string()))
+            } else if (al_truthy(&(is_bidi)) && (!(al_truthy(&(xao_dir_safe_p(xao_law_rhs(law), xao_law_lhs(law))))))) {
+                cons(None, concat("unsafe bidi-law RHS->LHS: ", name.to_string()))
+            } else {
+                cons(true, law)
+            }
+        }
+    }
+}
+
+/// Randomised differential sanity check for USER-SUPPLIED laws.  Both sides are evaluated
+/// with the runtime's integer semantics: + - * are unbounded integers, fx+ fx- fx* wrap to the signed 61-bit
+/// fixnum range exactly like the native fx ops, fxand/fxor/fxxor act on 61-bit values.  Variables are sampled
+/// from 0, +-1, small values, powers of two up to 2^62 (and +-1 around them), values around the fixnum limits and
+/// pseudo-random 61-bit integers.  A law whose sides are evaluable and ever differ is rejected.  Laws using any
+/// operator or literal we cannot evaluate here are not checked (trusted; a per-law note is printed on stderr).
+/// This is a sanity filter, NOT a proof.
+/// Compute 2^k as an exact integer for 61-bit fixnum wraparound and differential law sampling.
+pub fn xao_ls_pow2(k: Val) -> Val {
+    if (k <= 0) {
+        1
+    } else if (k < 60) {
+        al_wrap((1 << (k & 63)))
+    } else if (k == 60) {
+        1152921504606846976
+    } else if (k == 61) {
+        2305843009213693952
+    } else if (k == 62) {
+        4611686018427387904
+    } else {
+        (2 * xao_ls_pow2(al_wrap((k - 1))))
+    }
+}
+
+/// Wrap an unbounded integer into Alien's signed 61-bit fixnum range for differential law testing.
+pub fn xao_ls_fix_wrap(v: Val) -> Val {
+    (al_mod((v + 1152921504606846976), 2305843009213693952) - 1152921504606846976)
+}
+
+/// Return true if an operator is a 61-bit wrapping/bitwise fixnum op handled by the law sanity checker.
+pub fn xao_ls_fix_op_p(op: Val) -> Val {
+    (
+        al_eq(op, sym("fx+")) ||
+        (
+            al_eq(op, sym("fx-")) ||
+            (
+                al_eq(op, sym("fx*")) ||
+                (al_eq(op, sym("fxand")) || (al_eq(op, sym("fxor")) || al_eq(op, sym("fxxor"))))
+            )
+        )
+    )
+}
+
+/// Evaluate all argument patterns under a sampled integer environment, short-circuiting if unevaluable.
+pub fn xao_ls_eval_args(args: Val, env: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let r = xao_ls_eval(head(args), env);
+        if r.is_none() {
+            None
+        } else {
+            xao_ls_eval_args(tail(args), env, cons(tail(r), acc))
+        }
+    }
+}
+
+/// Fold variadic unbounded +, -, or * across evaluated integer arguments in the law sanity checker.
+pub fn xao_ls_fold(op: Val, xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if al_eq(op, sym("+")) {
+        xao_ls_fold(op, tail(xs), (acc + head(xs)))
+    } else if al_eq(op, sym("-")) {
+        xao_ls_fold(op, tail(xs), (acc - head(xs)))
+    } else if al_eq(op, sym("*")) {
+        xao_ls_fold(op, tail(xs), (acc * head(xs)))
+    } else {
+        acc
+    }
+}
+
+/// Apply exact integer or 61-bit wrapping fixnum semantics during differential custom-law testing.
+pub fn xao_ls_apply(op: Val, vs: Val) -> Val {
+    if vs.is_none() {
+        None
+    } else if ((al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) && tail(vs).is_none()) {
+        if al_eq(op, sym("-")) {
+            cons(true, (0 - head(vs)))
+        } else {
+            cons(true, head(vs))
+        }
+    } else if (al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) {
+        cons(true, xao_ls_fold(op, tail(vs), head(vs)))
+    } else if al_truthy(&(xao_ls_fix_op_p(op))) {
+        if (pairp(tail(vs)) && tail(tail(vs)).is_none()) {
+            let a = xao_ls_fix_wrap(head(vs));
+            let b = xao_ls_fix_wrap(head(tail(vs)));
+            cons(
+                true,
+                (if al_eq(op, sym("fx+")) { xao_ls_fix_wrap((a + b)) } else { (if al_eq(op, sym("fx-")) { xao_ls_fix_wrap((a - b)) } else { (if al_eq(op, sym("fx*")) { xao_ls_fix_wrap((a * b)) } else { (if al_eq(op, sym("fxand")) { (a & b) } else { (if al_eq(op, sym("fxor")) { (a | b) } else { (a ^ b) }) }) }) }) })
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// pat: compiled pattern; returns (cons t int) or nil when not evaluable
+pub fn xao_ls_eval(pat: Val, env: Val) -> Val {
+    let tag = head(pat);
+    if al_eq(tag, sym("pvar")) {
+        let v = env.get(tail(pat));
+        if v.is_none() {
+            None
+        } else {
+            cons(true, head(v))
+        }
+    } else if al_eq(tag, sym("plit")) {
+        if al_truthy(&(xao_int_lit_p(tail(pat)))) {
+            cons(true, tail(pat))
+        } else {
+            None
+        }
+    } else if al_eq(tag, sym("papp")) {
+        let vs = xao_ls_eval_args(nth(2, pat), env, None);
+        if (vs.is_none() && (!(nth(2, pat)).is_none())) {
+            None
+        } else {
+            xao_ls_apply(nth(1, pat), vs)
+        }
+    } else {
+        None
+    }
+}
+
+/// first thing in pat the evaluator cannot handle (operator name / literal text), or nil
+pub fn xao_ls_unsupported_args(args: Val) -> Val {
+    if args.is_none() {
+        None
+    } else {
+        let r = xao_ls_unsupported(head(args));
+        if al_truthy(&(r)) {
+            r
+        } else {
+            xao_ls_unsupported_args(tail(args))
+        }
+    }
+}
+
+/// Return the first operator or non-integer literal in a pattern that the differential law checker cannot evaluate.
+pub fn xao_ls_unsupported(pat: Val) -> Val {
+    let tag = head(pat);
+    if al_eq(tag, sym("pvar")) {
+        None
+    } else if al_eq(tag, sym("plit")) {
+        if al_truthy(&(xao_int_lit_p(tail(pat)))) {
+            None
+        } else {
+            format_sexp(tail(pat))
+        }
+    } else if al_eq(tag, sym("papp")) {
+        let op = nth(1, pat);
+        if (al_eq(op, sym("+")) ||
+            al_eq(op, sym("-")) ||
+            al_eq(op, sym("*")) ||
+            al_truthy(&(xao_ls_fix_op_p(op)))) {
+            xao_ls_unsupported_args(nth(2, pat))
+        } else {
+            op.to_string()
+        }
+    } else {
+        "?"
+    }
+}
+
+/// value pool for sampling: index -> integer
+pub fn xao_ls_special(k: Val) -> Val {
+    let m = al_mod(k, 12);
+    if (m == 0) {
+        0
+    } else if (m == 1) {
+        1
+    } else if (m == 2) {
+        -1
+    } else if (m == 3) {
+        1152921504606846975
+    } else if (m == 4) {
+        -1152921504606846976
+    } else if (m == 5) {
+        1152921504606846974
+    } else if (m == 6) {
+        -1152921504606846975
+    } else if (m == 7) {
+        2305843009213693952
+    } else if (m == 8) {
+        4611686018427387904
+    } else if (m == 9) {
+        2
+    } else if (m == 10) {
+        -2
+    } else {
+        1073741824
+    }
+}
+
+/// Sample a single integer test value spanning small ints, fixnum boundaries, powers of two, and random 61-bit values.
+pub fn xao_ls_sample(s2: Val, s3: Val) -> Val {
+    let kind = al_mod(al_div(s2, 16), 5);
+    let sel = al_mod(al_div(s2, 4096), 4096);
+    if (kind == 0) {
+        (al_mod(sel, 41) - 20)
+    } else if (kind == 1) {
+        xao_ls_special(sel)
+    } else if (kind == 2) {
+        let p = xao_ls_pow2(al_mod(sel, 63));
+        let d = (al_mod(al_div(sel, 64), 3) - 1);
+        let v = (p + d);
+        if (al_mod(al_div(sel, 256), 2) == 0) {
+            v
+        } else {
+            (0 - v)
+        }
+    } else if (kind == 3) {
+        xao_ls_fix_wrap(((s3 * 1073741824) + s2))
+    } else {
+        (al_mod(sel, 9) - 4)
+    }
+}
+
+/// Generate a deterministic pseudo-random integer assignment for all pattern variables of a custom law.
+pub fn xao_ls_assign(vars: Val, seed: Val, env: Val) -> Val {
+    if vars.is_none() {
+        env
+    } else {
+        let s2 = al_mod(((seed * 1103515245) + 12345), 2147483648);
+        let s3 = al_mod(((s2 * 1103515245) + 12345), 2147483648);
+        let v = xao_ls_sample(s2, s3);
+        xao_ls_assign(tail(vars), s3, map_put(env, head(vars), vec![v]))
+    }
+}
+
+/// Run one differential trial comparing LHS and RHS values of a custom law (1=eq, -1=differ, 0=unevaluable).
+pub fn xao_ls_trial(law: Val, i: Val) -> Val {
+    let env = xao_ls_assign(xao_law_vars(law), (977 + (i * 7919)), HashMap::new());
+    let l = xao_ls_eval(xao_law_lhs(law), env);
+    let r = xao_ls_eval(xao_law_rhs(law), env);
+    if (l.is_none() || r.is_none()) {
+        0
+    } else if (tail(l) == tail(r)) {
+        1
+    } else {
+        -1
+    }
+}
+
+/// returns nil when ok / not checkable, else an error string
+pub fn xao_law_sanity_loop(law: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let r = xao_ls_trial(law, i);
+        if (r == -1) {
+            concat("custom law ", xao_law_name(law).to_string(), " rejected: its two sides differ on an integer assignment (randomised differential check)")
+        } else if (r == 0) {
+            None
+        } else {
+            xao_law_sanity_loop(law, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Run 512 randomized differential integer trials to reject blatantly unsound custom rewrite laws.
+pub fn xao_law_sanity(law: Val) -> Val {
+    xao_law_sanity_loop(law, 0, 512)
+}
+
+/// stderr note for a law the check cannot evaluate (it stays trusted)
+// !caps: (!io !fs)
+pub fn xao_law_unchecked_note(law: Val) -> Val {
+    let u = {
+        let a = xao_ls_unsupported(xao_law_lhs(law));
+        if al_truthy(&(a)) {
+            a
+        } else {
+            xao_ls_unsupported(xao_law_rhs(law))
+        }
+    };
+    if u.is_none() {
+        None
+    } else {
+        xao_write_stderr(concat("custom law ", xao_law_name(law).to_string(), ": not checked (uses unsupported operator ", u, "); trusted\n"))
+    }
+}
+
+/// Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+pub fn xao_parse_law_forms_loop(forms: Vec<Val>, bmap: XaoSymSet, acc: Vec<Vec<Val>>) -> (bool, Val) {
+    if forms.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xao_let_ok(
+            law(xao_parse_law_form(head(forms)))(),
+            {
+                let lname = xao_law_name(law);
+                if (al_eq(lname, sym("const-fold")) || bmap.contains_key(lname)) {
+                    cons(None, concat("custom law name collides with built-in law: ", lname.to_string()))
+                } else {
+                    let bad = xao_law_sanity(law);
+                    if bad.is_none() {
+                        xao_parse_law_forms_loop(tail(forms), bmap, cons(law, acc))
+                    } else {
+                        cons(None, bad)
+                    }
+                }
+            }
+        )
+    }
+}
+
+/// Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
+pub fn xao_parse_law_forms(forms: Vec<Val>) -> (bool, Val) {
+    let bad = xao_improper_code(forms);
+    if (!bad.is_none()) {
+        cons(None, concat("invalid law form (improper/dotted list not allowed): ", format_sexp(bad)))
+    } else {
+        xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
+    }
+}
+
+/// Read, parse, and sanity-check a custom --laws file.
+// !caps: (!fs-ro !try)
+pub fn xao_load_laws_file(path: String) -> (bool, Val) {
+    if (!al_truthy(&(xao_regular_file_p(path)))) {
+        cons(None, concat("laws file not found: ", path))
+    } else {
+        let rd = xa_try(
+            (|| {
+                read_file(path)
+            })
+        );
+        if (!(al_eq(al_at(rd, 0), sym("ok")))) {
+            cons(None, concat("cannot read file: ", path))
+        } else {
+            let pres = xao_parse_lisp(al_at(rd, 1));
+            if head(pres).is_none() {
+                cons(None, concat("failed to parse laws file ", path, ": ", tail(pres)))
+            } else {
+                xao_parse_law_forms(tail(pres))
+            }
+        }
+    }
+}
+
+/// Emit the name-only view from the same declarations without expanding the law forms.
+// macro
+pub fn xao_law_suite_names(laws: Val) -> Val {
+    if laws.is_none() {
+        None
+    } else {
+        vec![sym("cons"), vec![sym("quote"), head(tail(head(laws)))], vec![sym("xao-law-suite-names"), unquote_splicing(tail(laws))]]
+    }
+}
+
+/// Preserve the original law construction while deriving the name list from the same declarations.
+// macro
+pub fn xao_builtin_law_suite(bindings: Val, laws: Val) -> Val {
+    vec![sym("progn"), vec![sym("def"), sym("xao-builtin-law-names"), None, vec![sym("xao-law-suite-names"), unquote_splicing(laws)]], vec![sym("def"), sym("xao-builtin-laws"), None, vec![sym("let"), bindings, vec![sym("list"), unquote_splicing(laws)]]]]
+}
+
+/// Return true if an operator supports constant folding in the e-graph and proof verifier: fixnum ops only, since the
+/// compiler types generic + - * results as `any` and a folded i64 literal could expose a static type error.
+pub fn xao_const_fold_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("fx+") {
+        true
+    } else if __xar_case_k == sym("fx-") {
+        true
+    } else if __xar_case_k == sym("fx*") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Folding to a boxed literal can change identity through constant pooling.
+pub fn xao_fold_fixnum_result(r: Val) -> Val {
+    if al_truthy(&(xao_fixnum_fits(r))) {
+        cons(true, r)
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Evaluate a binary fixnum-op constant fold when both operands are integers and the result fits in a tagged fixnum
+/// (generic + - * never fold: see xao-const-fold-op-p).
+pub fn xao_eval_const_fold(op: Val, a: Val, b: Val) -> Val {
+    if (!(al_truthy(&(xao_int_lit_p(a))) && al_truthy(&(xao_int_lit_p(b))))) {
+        cons(None, None)
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("fx+") {
+            xao_fold_fx_bin(_plus_, a, b)
+        } else if __xar_case_k == sym("fx-") {
+            xao_fold_fx_bin(_wild, a, b)
+        } else if __xar_case_k == sym("fx*") {
+            xao_fold_fx_bin(_star_, a, b)
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// Generic + - * fold for the root exception and proof emission only (the compiler types generic arithmetic as `any`,
+/// so a folded fixnum literal is safe only where the declared return type is i64).
+pub fn xao_eval_generic_fold(op: Val, a: Val, b: Val) -> Val {
+    if (!(al_truthy(&(xao_int_lit_p(a))) && al_truthy(&(xao_int_lit_p(b))))) {
+        cons(None, None)
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("+") {
+            xao_fold_fixnum_result((a + b))
+        } else if __xar_case_k == sym("-") {
+            xao_fold_fixnum_result((a - b))
+        } else if __xar_case_k == sym("*") {
+            xao_fold_fixnum_result((a * b))
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// Match a list of compiled patterns pointwise against a list of S-expression arguments.
+pub fn xao_match_sexp_list(pats: Val, exprs: Val, env: Val) -> Val {
+    if (pats.is_none() && exprs.is_none()) {
+        cons(true, env)
+    } else if (pats.is_none() || exprs.is_none()) {
+        None
+    } else {
+        let r1 = xao_match_sexp(head(pats), head(exprs), env);
+        if r1.is_none() {
+            None
+        } else {
+            xao_match_sexp_list(tail(pats), tail(exprs), tail(r1))
+        }
+    }
+}
+
+/// Match a compiled law pattern against a concrete S-expression for zero-trust proof step verification.
+pub fn xao_match_sexp(pat: Val, expr: Val, env: Val) -> Val {
+    let tag = head(pat);
+    if al_eq(tag, sym("pvar")) {
+        let v = tail(pat);
+        if env.contains_key(v) {
+            if (env.get(v) == expr) {
+                cons(true, env)
+            } else {
+                None
+            }
+        } else {
+            cons(true, map_put(env, v, expr))
+        }
+    } else if al_eq(tag, sym("plit")) {
+        if (tail(pat) == expr) {
+            cons(true, env)
+        } else {
+            None
+        }
+    } else if al_eq(tag, sym("papp")) {
+        if (pairp(expr) &&
+            symbolp(head(expr)) &&
+            al_eq(head(expr), nth(1, pat)) &&
+            al_truthy(&(xao_proper_list_p(tail(expr))))) {
+            xao_match_sexp_list(nth(2, pat), tail(expr), env)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Instantiate a list of compiled argument patterns under a matched substitution environment.
+pub fn xao_subst_sexp_list(pats: Val, env: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xao_let_ok(
+            (v(xao_subst_sexp(head(pats), env)))(),
+            xao_subst_sexp_list(tail(pats), env, cons(v, acc))
+        )
+    }
+}
+
+/// Instantiate a compiled RHS pattern under a matched substitution environment to check a proof step.
+pub fn xao_subst_sexp(pat: Val, env: Val) -> Val {
+    let tag = head(pat);
+    if al_eq(tag, sym("pvar")) {
+        let v = tail(pat);
+        if env.contains_key(v) {
+            cons(true, env.get(v))
+        } else {
+            cons(None, None)
+        }
+    } else if al_eq(tag, sym("plit")) {
+        cons(true, tail(pat))
+    } else if al_eq(tag, sym("papp")) {
+        xao_let_ok(
+            (args(xao_subst_sexp_list(nth(2, pat), env, None)))(),
+            cons(true, cons(nth(1, pat), args))
+        )
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Return true if an expression is an exact integer literal (excluding f64 floats).
+pub fn xao_int_lit_p(expr: Val) -> Val {
+    (numberp(expr) && (!f64p(expr)))
+}
+
+/// Return true if a variable is statically known to hold a 61-bit fixnum.
+pub fn xao_var_is_fix_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
+    (al_eq(k, sym("fix")) || al_eq(k, true))
+}
+
+/// Return true if a variable is statically known to hold an exact integer (fixnum, BigInt, or a declared `int`).
+pub fn xao_var_is_int_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
+    (
+        al_eq(k, sym("int")) ||
+        (al_eq(k, sym("fix")) || (al_eq(k, sym("exact-int")) || al_eq(k, true)))
+    )
+}
+
+/// Return true if a symbol carries a fail-closed `int`/`num` fact: a binder of declared static type `int` or `num`,
+/// or the name of a callee or field accessor whose declared result type is one of them. An exact integer carries no
+/// fix61 range and a `num` may be a float, so no fixnum-only rewrite may observe either.
+pub fn xao_var_is_nonfix_typed_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
+    (
+        al_eq(k, sym("exact-int")) ||
+        (al_eq(k, sym("num")) || (al_eq(k, sym("ret-exact-int")) || al_eq(k, sym("ret-num"))))
+    )
+}
+
+/// Return true if a symbol carries a `num` fact, as a binder of declared type `num` or as the name of a callee or
+/// field accessor whose declared result type is `num`.
+pub fn xao_var_is_num_typed_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
+    (al_eq(k, sym("num")) || al_eq(k, sym("ret-num")))
+}
+
+/// Return true if a variable is statically known to hold a proper list.
+pub fn xao_var_is_list_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    al_eq(al_map_get_or(int_vars, s, None), sym("list"))
+}
+
+/// Return the final element of a non-empty proper list.
+pub fn xao_last_elem<A>(xs: Vec<A>) -> A {
+    if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xao_last_elem(tail(xs))
+    }
+}
+
+/// Return true if an operator is one of the 61-bit fixnum arithmetic or bitwise ops.
+pub fn xao_fix_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("fx+") {
+        true
+    } else if __xar_case_k == sym("fx-") {
+        true
+    } else if __xar_case_k == sym("fx*") {
+        true
+    } else if __xar_case_k == sym("fxand") {
+        true
+    } else if __xar_case_k == sym("fxor") {
+        true
+    } else if __xar_case_k == sym("fxxor") {
+        true
+    } else if __xar_case_k == sym("fxshl") {
+        true
+    } else if __xar_case_k == sym("fxshr") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Return true if a unary operator always returns an integer when it does not trap.
+pub fn xao_int_ret1_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("len") {
+        true
+    } else if __xar_case_k == sym("length") {
+        true
+    } else if __xar_case_k == sym("string-length") {
+        true
+    } else if __xar_case_k == sym("vec-len") {
+        true
+    } else if __xar_case_k == sym("map-len") {
+        true
+    } else if __xar_case_k == sym("char-code") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Verify that every argument expression produces an exact integer result.
+pub fn xao_int_expr_list_p(args: Val, shadow: Val, int_vars: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if al_truthy(&(xao_int_result_p(head(args), shadow, int_vars))) {
+        xao_int_expr_list_p(tail(args), shadow, int_vars)
+    } else {
+        None
+    }
+}
+
+/// Conservatively prove that an expression evaluates to an exact integer whenever it does not trap.
+pub fn xao_int_result_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    if al_truthy(&(xao_int_lit_p(expr))) {
+        true
+    } else if symbolp(expr) {
+        xao_var_is_int_p(expr, int_vars)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr)))) {
+        let op = head(expr);
+        let alen = xao_proper_list_len(tail(expr));
+        if shadow.contains_key(op) {
+            None
+        } else if al_truthy(&(xao_fix_op_p(op))) {
+            ((alen == 2) || (al_eq(op, sym("fx-")) && (alen == 1)))
+        } else if al_truthy(&(xao_int_ret1_op_p(op))) {
+            (alen == 1)
+        } else if (al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) {
+            if ((alen == 2) || (al_eq(op, sym("-")) && (alen == 1))) {
+                xao_int_expr_list_p(tail(expr), shadow, int_vars)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Conservatively prove that an expression evaluates to a 61-bit fixnum (safe for eq identity preservation).
+pub fn xao_fix_result_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    if al_truthy(&(xao_int_lit_p(expr))) {
+        xao_fixnum_fits(expr)
+    } else if symbolp(expr) {
+        xao_var_is_fix_p(expr, int_vars)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr)))) {
+        let op = head(expr);
+        let alen = xao_proper_list_len(tail(expr));
+        if (!shadow.contains_key(op)) {
+            if al_truthy(&(xao_fix_op_p(op))) {
+                ((alen == 2) || (al_eq(op, sym("fx-")) && (alen == 1)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Verify that every expression in a list is both total (trap-free) and produces a 61-bit fixnum.
+pub fn xao_total_fix_list_p(args: Val, shadow: Val, int_vars: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if al_truthy(&(xao_total_fix_p(head(args), shadow, int_vars))) {
+        xao_total_fix_list_p(tail(args), shadow, int_vars)
+    } else {
+        None
+    }
+}
+
+/// Prove that an expression evaluates without trapping to a 61-bit fixnum.
+pub fn xao_total_fix_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    if al_truthy(&(xao_int_lit_p(expr))) {
+        xao_fixnum_fits(expr)
+    } else if symbolp(expr) {
+        xao_var_is_fix_p(expr, int_vars)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr)))) {
+        let op = head(expr);
+        let args = tail(expr);
+        if (shadow.contains_key(op) || (!al_truthy(&(xao_fix_op_p(op))))) {
+            None
+        } else {
+            let alen = xao_proper_list_len(args);
+            if ((alen == 2) || (al_eq(op, sym("fx-")) && (alen == 1))) {
+                xao_total_fix_list_p(args, shadow, int_vars)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Verify that every expression in a list is both total (trap-free) and produces an exact integer.
+pub fn xao_total_int_list_p(args: Val, shadow: Val, int_vars: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if al_truthy(&(xao_total_int_p(head(args), shadow, int_vars))) {
+        xao_total_int_list_p(tail(args), shadow, int_vars)
+    } else {
+        None
+    }
+}
+
+/// Prove that an expression evaluates without trapping to an exact integer.
+pub fn xao_total_int_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    if al_truthy(&(xao_int_lit_p(expr))) {
+        true
+    } else if symbolp(expr) {
+        xao_var_is_int_p(expr, int_vars)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr)))) {
+        let op = head(expr);
+        let args = tail(expr);
+        if shadow.contains_key(op) {
+            None
+        } else if (al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) {
+            let alen = xao_proper_list_len(args);
+            if ((alen == 2) || (al_eq(op, sym("-")) && (alen == 1))) {
+                xao_total_int_list_p(args, shadow, int_vars)
+            } else {
+                None
+            }
+        } else if al_truthy(&(xao_fix_op_p(op))) {
+            let alen = xao_proper_list_len(args);
+            if ((alen == 2) || (al_eq(op, sym("fx-")) && (alen == 1))) {
+                xao_total_fix_list_p(args, shadow, int_vars)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Conservatively prove that an expression produces a proper list whenever it does not trap.
+pub fn xao_list_result_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    if expr.is_none() {
+        (!shadow.contains_key(sym("__xa_nil_sym")))
+    } else if symbolp(expr) {
+        xao_var_is_list_p(expr, int_vars)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr)))) {
+        let op = head(expr);
+        if al_eq(op, sym("quote")) {
+            if al_truthy(&(xao_list_len_eq(expr, 2))) {
+                xao_proper_list_p(head(tail(expr)))
+            } else {
+                None
+            }
+        } else if shadow.contains_key(op) {
+            None
+        } else if al_eq(op, sym("list")) {
+            true
+        } else if al_eq(op, sym("reverse")) {
+            xao_list_len_eq(tail(expr), 1)
+        } else if al_eq(op, sym("cons")) {
+            if al_truthy(&(xao_list_len_eq(tail(expr), 2))) {
+                xao_list_result_p(nth(2, expr), shadow, int_vars)
+            } else {
+                None
+            }
+        } else if al_eq(op, sym("append")) {
+            let args = tail(expr);
+            if args.is_none() {
+                true
+            } else {
+                xao_list_result_p(xao_last_elem(args), shadow, int_vars)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Return true if a unary type/boolean predicate never traps on any Alien value.
+pub fn xao_total_pred1_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("not") {
+        true
+    } else if __xar_case_k == sym("null") {
+        true
+    } else if __xar_case_k == sym("pairp") {
+        true
+    } else if __xar_case_k == sym("numberp") {
+        true
+    } else if __xar_case_k == sym("stringp") {
+        true
+    } else if __xar_case_k == sym("symbolp") {
+        true
+    } else if __xar_case_k == sym("vecp") {
+        true
+    } else if __xar_case_k == sym("mapp") {
+        true
+    } else if __xar_case_k == sym("pidp") {
+        true
+    } else if __xar_case_k == sym("f64p") {
+        true
+    } else if __xar_case_k == sym("f32-vecp") {
+        true
+    } else if __xar_case_k == sym("f64-vecp") {
+        true
+    } else if __xar_case_k == sym("i32-vecp") {
+        true
+    } else if __xar_case_k == sym("u8-vecp") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Return true if an operator is a binary exact-integer comparison (<, >, <=, >=, =).
+pub fn xao_total_cmp_int_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("<") {
+        true
+    } else if __xar_case_k == sym(">") {
+        true
+    } else if __xar_case_k == sym("<=") {
+        true
+    } else if __xar_case_k == sym(">=") {
+        true
+    } else if __xar_case_k == sym("=") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Return true if an operator is a binary fixnum comparison (fx<, fx>, fx<=, fx>=, fx=).
+pub fn xao_total_cmp_fix_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("fx<") {
+        true
+    } else if __xar_case_k == sym("fx>") {
+        true
+    } else if __xar_case_k == sym("fx<=") {
+        true
+    } else if __xar_case_k == sym("fx>=") {
+        true
+    } else if __xar_case_k == sym("fx=") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Verify that every expression in a list is guaranteed not to trap under type/effect context `tctx`.
+pub fn xao_total_expr_list_ctx_p(args: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if al_truthy(&(xao_total_expr_ctx_p(head(args), shadow, int_vars, tctx))) {
+        xao_total_expr_list_ctx_p(tail(args), shadow, int_vars, tctx)
+    } else {
+        None
+    }
+}
+
+/// Conservatively prove that an expression terminates without trapping and references only in-scope variables under `tctx`.
+pub fn xao_total_expr_ctx_p(expr: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if (!pairp(expr)) {
+        if (symbolp(expr) && (!(al_eq(expr, true))) && (!expr.is_none())) {
+            let ivk = al_map_get_or(int_vars, expr, None);
+            (
+                al_eq(al_map_get_or(shadow, expr, None), true) ||
+                ((!ivk.is_none()) && (!(al_eq(ivk, sym("non-int")))))
+            )
+        } else {
+            true
+        }
+    } else if (!(symbolp(head(expr)) && al_truthy(&(xao_proper_list_p(expr))))) {
+        None
+    } else {
+        let op = head(expr);
+        let args = tail(expr);
+        if al_eq(op, sym("quote")) {
+            xao_list_len_eq(args, 1)
+        } else if al_eq(op, sym("if")) {
+            let alen = xao_proper_list_len(args);
+            if ((alen == 2) || (alen == 3)) {
+                xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx)
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("and")) || al_eq(op, sym("or")) || al_eq(op, sym("progn"))) {
+            xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx)
+        } else if shadow.contains_key(op) {
+            None
+        } else {
+            let alen = xao_proper_list_len(args);
+            if al_truthy(&(xao_total_pred1_op_p(op))) {
+                (if (alen == 1) { xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx) } else { None })
+            } else if (al_eq(op, sym("eq")) ||
+                al_eq(op, sym("equal")) ||
+                al_eq(op, sym("cons")) ||
+                al_eq(op, sym("append"))) {
+                (if (alen == 2) { xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx) } else { None })
+            } else if al_eq(op, sym("reverse")) {
+                (if (alen == 1) { xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx) } else { None })
+            } else if (al_eq(op, sym("list")) || al_eq(op, sym("vec"))) {
+                xao_total_expr_list_ctx_p(args, shadow, int_vars, tctx)
+            } else if (al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) {
+                if ((alen == 2) || (al_eq(op, sym("-")) && (alen == 1))) {
+                    xao_total_int_list_p(args, shadow, int_vars)
+                } else {
+                    None
+                }
+            } else if al_truthy(&(xao_total_cmp_int_op_p(op))) {
+                (if (alen == 2) { xao_total_int_list_p(args, shadow, int_vars) } else { None })
+            } else if al_truthy(&(xao_fix_op_p(op))) {
+                if ((alen == 2) || (al_eq(op, sym("fx-")) && (alen == 1))) {
+                    xao_total_fix_list_p(args, shadow, int_vars)
+                } else {
+                    None
+                }
+            } else if al_truthy(&(xao_total_cmp_fix_op_p(op))) {
+                (if (alen == 2) { xao_total_fix_list_p(args, shadow, int_vars) } else { None })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Conservatively prove that an expression terminates without trapping and references only in-scope variables (default empty type context).
+pub fn xao_total_expr_p(expr: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_total_expr_ctx_p(expr, shadow, int_vars, None)
+}
+
+/// Dispatch a law's type/totality guard kind under type/effect context `tctx`.
+pub fn xao_expr_satisfies_req_ctx_p(e: Val, kind: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if al_eq(kind, sym("int")) {
+        xao_int_result_p(e, shadow, int_vars)
+    } else if al_eq(kind, sym("fix")) {
+        xao_fix_result_p(e, shadow, int_vars)
+    } else if al_eq(kind, sym("total-int")) {
+        xao_total_int_p(e, shadow, int_vars)
+    } else if al_eq(kind, sym("total-fix")) {
+        xao_total_fix_p(e, shadow, int_vars)
+    } else if al_eq(kind, sym("list")) {
+        xao_list_result_p(e, shadow, int_vars)
+    } else if al_eq(kind, sym("total")) {
+        xao_total_expr_ctx_p(e, shadow, int_vars, tctx)
+    } else {
+        None
+    }
+}
+
+/// Dispatch a law's type/totality guard kind (int, fix, total-int, total-fix, list, total) on an expression.
+pub fn xao_expr_satisfies_req_p(e: Val, kind: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_expr_satisfies_req_ctx_p(e, kind, shadow, int_vars, None)
+}
+
+/// Return true if any pattern in a list references a lexically shadowed operator or literal symbol.
+pub fn xao_pat_uses_shadow_list_p(pats: Val, shadow: Val) -> Val {
+    if pats.is_none() {
+        None
+    } else if al_truthy(&(xao_pat_uses_shadow_p(head(pats), shadow))) {
+        true
+    } else {
+        xao_pat_uses_shadow_list_p(tail(pats), shadow)
+    }
+}
+
+/// Check whether a compiled law pattern mentions any shadowed operator, t, or nil binding.
+pub fn xao_pat_uses_shadow_p(pat: Val, shadow: Val) -> Val {
+    if (shadow.is_none() || (shadow.len() == 0)) {
+        None
+    } else {
+        let tag = head(pat);
+        if al_eq(tag, sym("papp")) {
+            if shadow.contains_key(nth(1, pat)) {
+                true
+            } else {
+                xao_pat_uses_shadow_list_p(nth(2, pat), shadow)
+            }
+        } else if al_eq(tag, sym("plit")) {
+            let v = tail(pat);
+            if v.is_none() {
+                shadow.contains_key(sym("__xa_nil_sym"))
+            } else if symbolp(v) {
+                shadow.contains_key(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Verify that every matched variable requiring purity bound a pure expression under type/effect context `tctx`.
+pub fn xao_check_env_pure_ctx(pvars: Val, env: Val, impure_fns: Val, shadow: Val, tctx: Val) -> Val {
+    if pvars.is_none() {
+        true
+    } else {
+        let v = head(pvars);
+        if (!env.contains_key(v)) {
+            None
+        } else if al_truthy(&(xao_pure_expr_sh_ctx_p(env.get(v), shadow, impure_fns, tctx))) {
+            xao_check_env_pure_ctx(tail(pvars), env, impure_fns, shadow, tctx)
+        } else {
+            None
+        }
+    }
+}
+
+/// Verify that every matched variable requiring purity bound a pure expression.
+pub fn xao_check_env_pure(pvars: Val, env: Val, impure_fns: Val, shadow: Val) -> Val {
+    xao_check_env_pure_ctx(pvars, env, impure_fns, shadow, None)
+}
+
+/// Verify that every matched variable satisfies its law's type and totality guard requirements under `tctx`.
+pub fn xao_check_env_reqs_ctx(reqs: Val, env: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if reqs.is_none() {
+        true
+    } else {
+        let rq = head(reqs);
+        let v = head(rq);
+        let kind = tail(rq);
+        if (!env.contains_key(v)) {
+            None
+        } else if al_truthy(&(xao_expr_satisfies_req_ctx_p(env.get(v), kind, shadow, int_vars, tctx))) {
+            xao_check_env_reqs_ctx(tail(reqs), env, shadow, int_vars, tctx)
+        } else {
+            None
+        }
+    }
+}
+
+/// Verify that every matched variable satisfies its law's type and totality guard requirements.
+pub fn xao_check_env_reqs(reqs: Val, env: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_check_env_reqs_ctx(reqs, env, shadow, int_vars, None)
+}
+
+/// Built-in laws whose result is statically narrower than the redex: the compiler types and/or forms, car/cdr of a
+/// cons, (append nil x) and generic + - * results as `any`, while the result is a typed variable or literal, so the
+/// rewrite could expose a static type error in typed or dead code.
+pub fn xao_type_narrowing_law_p(rname: Val) -> bool {
+    (
+        al_eq(rname, sym("and-true")) ||
+        (
+            al_eq(rname, sym("and-false")) ||
+            (
+                al_eq(rname, sym("or-false")) ||
+                (
+                    al_eq(rname, sym("or-true")) ||
+                    (
+                        al_eq(rname, sym("append-nil-l")) ||
+                        (
+                            al_eq(rname, sym("car-cons")) ||
+                            (
+                                al_eq(rname, sym("cdr-cons")) ||
+                                (
+                                    al_eq(rname, sym("add-zero-r")) ||
+                                    (
+                                        al_eq(rname, sym("add-zero-l")) ||
+                                        (
+                                            al_eq(rname, sym("sub-zero-r")) ||
+                                            (
+                                                al_eq(rname, sym("sub-self")) ||
+                                                (
+                                                    al_eq(rname, sym("mul-one-r")) ||
+                                                    (
+                                                        al_eq(rname, sym("mul-one-l")) ||
+                                                        (
+                                                            al_eq(rname, sym("mul-zero-r")) ||
+                                                            (
+                                                                al_eq(rname, sym("mul-zero-l")) ||
+                                                                (al_eq(rname, sym("add-sub-cancel")) || al_eq(rname, sym("sub-add-cancel")))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Static class the compiler certainly gives an if branch: fixnum literals, fixnum-kind variables (i64/int/fixnum
+/// parameters, fixnum lets) and fixnum/length ops are i64, other literals have their own class; nil means unknown.
+pub fn xao_branch_class(e: Val, shadow: Val, int_vars: XaoSymAnyMap) -> Val {
+    if al_truthy(&(xao_int_lit_p(e))) {
+        if al_truthy(&(xao_fixnum_fits(e))) {
+            sym("i64")
+        } else {
+            sym("bigint")
+        }
+    } else if symbolp(e) {
+        if al_eq(al_map_get_or(int_vars, e, None), sym("fix")) {
+            sym("i64")
+        } else {
+            None
+        }
+    } else if numberp(e) {
+        sym("f64")
+    } else if stringp(e) {
+        sym("str")
+    } else if al_truthy(&(xao_fl_form_p(e))) {
+        sym("f64")
+    } else if (!(pairp(e) && symbolp(head(e)) && al_truthy(&(xao_proper_list_p(e))))) {
+        None
+    } else if al_eq(head(e), sym("quote")) {
+        if (al_truthy(&(xao_list_len_eq(e, 2))) && symbolp(head(tail(e))) && (!head(tail(e)).is_none())) {
+            sym("sym")
+        } else {
+            None
+        }
+    } else if shadow.contains_key(head(e)) {
+        None
+    } else if al_truthy(&(xao_fix_op_p(head(e)))) {
+        if (al_truthy(&(xao_list_len_eq(e, 3))) ||
+            (al_eq(head(e), sym("fx-")) && al_truthy(&(xao_list_len_eq(e, 2))))) {
+            sym("i64")
+        } else {
+            None
+        }
+    } else if al_truthy(&(xao_int_ret1_op_p(head(e)))) {
+        if al_truthy(&(xao_list_len_eq(e, 2))) {
+            sym("i64")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// An if-true/if-false rewrite keeps the static type only when both branches are equal or share a certain class
+/// (the compiler types (if t a b) as the join of both branches, `any` when they differ).
+pub fn xao_if_branches_same_class_p(a: Val, b: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
+    if (a == b) {
+        true
+    } else {
+        {
+            let ca = xao_branch_class(a, shadow, int_vars);
+            ((!ca.is_none()) && al_eq(ca, xao_branch_class(b, shadow, int_vars)))
+        }
+    }
+}
+
+/// Literal, quoted symbol or fixnum variable: statically valid and bound, so dropping it never hides an unbound name
+/// or a bad call that made the original fail to compile.
+pub fn xao_trivial_term_p(e: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
+    if (!(xao_branch_class(e, shadow, int_vars)).is_none()) {
+        (if (!pairp(e)) { true } else { al_or(xao_fl_form_p(e), || al_eq(head(e), sym("quote"))) })
+    } else {
+        None
+    }
+}
+
+/// if-true/if-false: the kept and dropped branches must share a certain class (the compiler joins them) and the dropped
+/// branch must be trivial, or both branches equal.
+pub fn xao_if_drop_ok_p(kept: Val, dropped: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
+    if (kept == dropped) {
+        true
+    } else {
+        if al_truthy(&(xao_trivial_term_p(dropped, shadow, int_vars))) {
+            xao_if_branches_same_class_p(kept, dropped, shadow, int_vars)
+        } else {
+            None
+        }
+    }
+}
+
+/// Root exception: at the root of a def body declaring a plain return type of class k, a narrowing rewrite whose result
+/// certainly has class k passes the return check, and callers only see the declaration; car/cdr-cons drop trivially.
+pub fn xao_root_narrow_ok_p(rname: Val, env: Val, res: Val, shadow: Val, int_vars: XaoSymAnyMap, k: Val) -> bool {
+    if (!k.is_none()) {
+        if al_eq(xao_branch_class(res, shadow, int_vars), k) {
+            (if al_eq(rname, sym("car-cons")) { if env.contains_key(sym("b")) {
+                xao_trivial_term_p(env.get(sym("b")), shadow, int_vars)
+            } else {
+                None
+            } } else { (if al_eq(rname, sym("cdr-cons")) { if env.contains_key(sym("a")) {
+                xao_trivial_term_p(env.get(sym("a")), shadow, int_vars)
+            } else {
+                None
+            } } else { true }) })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Return true if a built-in rewrite law is an i64/integer-specific algebraic rule.
+pub fn xao_i64_law_p(rname: Val) -> bool {
+    (
+        al_eq(rname, sym("fxmul-2-r")) ||
+        (
+            al_eq(rname, sym("fxmul-4-r")) ||
+            (
+                al_eq(rname, sym("fxmul-8-r")) ||
+                (
+                    al_eq(rname, sym("fxmul-2-l")) ||
+                    (
+                        al_eq(rname, sym("fxmul-4-l")) ||
+                        (
+                            al_eq(rname, sym("fxmul-8-l")) ||
+                            (
+                                al_eq(rname, sym("fxadd-zero-r")) ||
+                                (
+                                    al_eq(rname, sym("fxadd-zero-l")) ||
+                                    (
+                                        al_eq(rname, sym("fxsub-zero-r")) ||
+                                        (
+                                            al_eq(rname, sym("fxsub-self")) ||
+                                            (
+                                                al_eq(rname, sym("fxadd-sub-cancel")) ||
+                                                (
+                                                    al_eq(rname, sym("fxsub-add-cancel")) ||
+                                                    (
+                                                        al_eq(rname, sym("fxmul-one-r")) ||
+                                                        (
+                                                            al_eq(rname, sym("fxmul-one-l")) ||
+                                                            (
+                                                                al_eq(rname, sym("fxmul-zero-r")) ||
+                                                                (
+                                                                    al_eq(rname, sym("fxmul-zero-l")) ||
+                                                                    (
+                                                                        al_eq(rname, sym("fxand-zero-r")) ||
+                                                                        (
+                                                                            al_eq(rname, sym("fxand-zero-l")) ||
+                                                                            (
+                                                                                al_eq(rname, sym("fxor-zero-r")) ||
+                                                                                (
+                                                                                    al_eq(rname, sym("fxor-zero-l")) ||
+                                                                                    (
+                                                                                        al_eq(rname, sym("fxxor-zero-r")) ||
+                                                                                        (
+                                                                                            al_eq(rname, sym("fxxor-zero-l")) ||
+                                                                                            (
+                                                                                                al_eq(rname, sym("fxxor-self")) ||
+                                                                                                (
+                                                                                                    al_eq(rname, sym("fxshl-zero")) ||
+                                                                                                    (
+                                                                                                        al_eq(rname, sym("fxshr-zero")) ||
+                                                                                                        (
+                                                                                                            al_eq(rname, sym("fxadd-comm")) ||
+                                                                                                            (
+                                                                                                                al_eq(rname, sym("fxadd-assoc")) ||
+                                                                                                                (
+                                                                                                                    al_eq(rname, sym("fxmul-comm")) ||
+                                                                                                                    (
+                                                                                                                        al_eq(rname, sym("fxmul-distrib")) ||
+                                                                                                                        (
+                                                                                                                            al_eq(rname, sym("add-zero-r")) ||
+                                                                                                                            (
+                                                                                                                                al_eq(rname, sym("add-zero-l")) ||
+                                                                                                                                (
+                                                                                                                                    al_eq(rname, sym("sub-zero-r")) ||
+                                                                                                                                    (
+                                                                                                                                        al_eq(rname, sym("sub-self")) ||
+                                                                                                                                        (
+                                                                                                                                            al_eq(rname, sym("mul-one-r")) ||
+                                                                                                                                            (
+                                                                                                                                                al_eq(rname, sym("mul-one-l")) ||
+                                                                                                                                                (
+                                                                                                                                                    al_eq(rname, sym("mul-zero-r")) ||
+                                                                                                                                                    (
+                                                                                                                                                        al_eq(rname, sym("mul-zero-l")) ||
+                                                                                                                                                        (
+                                                                                                                                                            al_eq(rname, sym("add-sub-cancel")) ||
+                                                                                                                                                            (
+                                                                                                                                                                al_eq(rname, sym("sub-add-cancel")) ||
+                                                                                                                                                                (
+                                                                                                                                                                    al_eq(rname, sym("add-comm")) ||
+                                                                                                                                                                    (
+                                                                                                                                                                        al_eq(rname, sym("add-assoc")) ||
+                                                                                                                                                                        (al_eq(rname, sym("mul-comm")) || al_eq(rname, sym("mul-distrib")))
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Built-in laws that stay sound on a value whose declared static type is exact `int`: the exact ring rewrites over
+/// Z and the structural, type-agnostic ones. Every other rewrite, the fixnum-only `fx` family and all custom laws
+/// included, fails closed on an `int` or `num` operand instead of assuming 61-bit wrap-or-trap semantics.
+pub fn xao_exact_int_safe_law_p(rname: Val) -> bool {
+    (
+        al_eq(rname, sym("add-comm")) ||
+        (
+            al_eq(rname, sym("add-assoc")) ||
+            (
+                al_eq(rname, sym("mul-comm")) ||
+                (
+                    al_eq(rname, sym("mul-distrib")) ||
+                    (
+                        al_eq(rname, sym("add-zero-r")) ||
+                        (
+                            al_eq(rname, sym("add-zero-l")) ||
+                            (
+                                al_eq(rname, sym("sub-zero-r")) ||
+                                (
+                                    al_eq(rname, sym("sub-self")) ||
+                                    (
+                                        al_eq(rname, sym("mul-one-r")) ||
+                                        (
+                                            al_eq(rname, sym("mul-one-l")) ||
+                                            (
+                                                al_eq(rname, sym("mul-zero-r")) ||
+                                                (
+                                                    al_eq(rname, sym("mul-zero-l")) ||
+                                                    (
+                                                        al_eq(rname, sym("add-sub-cancel")) ||
+                                                        (
+                                                            al_eq(rname, sym("sub-add-cancel")) ||
+                                                            (
+                                                                al_eq(rname, sym("if-true")) ||
+                                                                (
+                                                                    al_eq(rname, sym("if-false")) ||
+                                                                    (
+                                                                        al_eq(rname, sym("if-same")) ||
+                                                                        (
+                                                                            al_eq(rname, sym("and-true")) ||
+                                                                            (
+                                                                                al_eq(rname, sym("and-false")) ||
+                                                                                (
+                                                                                    al_eq(rname, sym("or-false")) ||
+                                                                                    (
+                                                                                        al_eq(rname, sym("or-true")) ||
+                                                                                        (
+                                                                                            al_eq(rname, sym("append-nil-l")) ||
+                                                                                            (al_eq(rname, sym("car-cons")) || al_eq(rname, sym("cdr-cons")))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
+/// subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
+/// narrows the scan to the numeric kind alone.
+// local
+fn xao_expr_has_kind_loop(stk: Vec<Val>, int_vars: XaoSymAnyMap, num_only: bool) -> bool {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if pairp(e) {
+            xao_expr_has_kind_loop(cons(head(e), cons(tail(e), rem)), int_vars, num_only)
+        } else if vecp(e) {
+            xao_expr_has_kind_loop(xao_push_vec_elems(e, al_wrap((e.len() - 1)), rem), int_vars, num_only)
+        } else if (symbolp(e) &&
+            (!e.is_none()) &&
+            al_truthy(&(if al_truthy(&(num_only)) {
+                xao_var_is_num_typed_p(e, int_vars)
+            } else {
+                xao_var_is_nonfix_typed_p(e, int_vars)
+            }))) {
+            true
+        } else {
+            xao_expr_has_kind_loop(rem, int_vars, num_only)
+        }
+    }
+}
+
+/// Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
+pub fn xao_expr_has_nonfix_typed_p(e: Val, int_vars: XaoSymAnyMap) -> bool {
+    xao_expr_has_kind_loop(vec![e], int_vars, None)
+}
+
+/// Return true if an expression mentions any value of declared static type `num`/`number`.
+pub fn xao_expr_has_num_typed_p(e: Val, int_vars: XaoSymAnyMap) -> bool {
+    xao_expr_has_kind_loop(vec![e], int_vars, true)
+}
+
+/// Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
+/// of the operands survive every binding form instead of decaying into a plain integer or non-int fact: nil when no
+/// `int` or `num` value is involved, `'exact-int` when no `num` value is involved and the expression provably
+/// produces an exact integer, and `'num` otherwise.
+pub fn xao_expr_taint_kind(e: Val, shadow: Val, int_vars: XaoSymAnyMap) -> Val {
+    if (!(al_truthy(&(xao_expr_has_nonfix_typed_p(e, int_vars))))) {
+        None
+    } else if ((!(al_truthy(&(xao_expr_has_num_typed_p(e, int_vars))))) &&
+        al_truthy(&(xao_int_result_p(e, shadow, int_vars)))) {
+        sym("exact-int")
+    } else {
+        sym("num")
+    }
+}
+
+/// Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
+/// fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
+pub fn xao_scrutinee_pvar_kind(e: Val, may_be_non_int: bool, shadow: Val, int_vars: XaoSymAnyMap) -> Val {
+    let tk = xao_expr_taint_kind(e, shadow, int_vars);
+    if (!tk.is_none()) {
+        tk
+    } else if al_truthy(&(may_be_non_int)) {
+        sym("non-int")
+    } else {
+        None
+    }
+}
+
+/// Record one type-environment kind for a list of binder symbols.
+pub fn xao_intvars_put_syms(syms: Vec<Val>, k: Val, iv: XaoSymAnyMap) -> XaoSymAnyMap {
+    if syms.is_none() {
+        iv
+    } else {
+        let s = head(syms);
+        if symbolp(s) {
+            xao_intvars_put_syms(tail(syms), k, map_put(iv, s, k))
+        } else {
+            xao_intvars_put_syms(tail(syms), k, iv)
+        }
+    }
+}
+
+/// Bind match pattern variables with the kind their scrutinee forces: no fact, `'non-int`, or the scrutinee's
+/// fail-closed `int`/`num` taint, which a pattern variable must inherit so a fixnum rewrite cannot observe it.
+pub fn xao_intvars_bind_pat_vars(pvars: Vec<Val>, k: Val, iv: XaoSymAnyMap) -> XaoSymAnyMap {
+    if k.is_none() {
+        xao_intvars_del_syms(pvars, iv)
+    } else if al_eq(k, sym("non-int")) {
+        xao_intvars_mark_non_int_syms(pvars, iv)
+    } else {
+        xao_intvars_put_syms(pvars, k, iv)
+    }
+}
+
+/// Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
+pub fn xao_env_has_nonfix_typed_p(ks: Val, env: Val, int_vars: XaoSymAnyMap) -> bool {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xao_expr_has_nonfix_typed_p(env.get(head(ks)), int_vars))) {
+        true
+    } else {
+        xao_env_has_nonfix_typed_p(tail(ks), env, int_vars)
+    }
+}
+
+/// Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
+/// operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
+pub fn xao_law_exact_int_blocked_p(rname: Val, ks: Val, env: Val, int_vars: XaoSymAnyMap) -> bool {
+    if (!al_truthy(&(xao_exact_int_safe_law_p(rname)))) {
+        xao_env_has_nonfix_typed_p(ks, env, int_vars)
+    } else {
+        None
+    }
+}
+
+/// Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
+pub fn xao_push_ni_exprs(xs: Val, sh: Val, iv: Val, stk: Val) -> Val {
+    if xs.is_none() {
+        stk
+    } else {
+        xao_push_ni_exprs(tail(xs), sh, iv, cons(vec![head(xs), sh, iv], stk))
+    }
+}
+
+/// Push result-position cond clause tails onto the non-int worklist and report whether a catch-all clause was seen.
+pub fn xao_push_ni_cond(clauses: Val, sh: Val, iv: Val, stk: Val, has_ca: Val) -> Val {
+    if clauses.is_none() {
+        cons(has_ca, stk)
+    } else {
+        let cl = head(clauses);
+        if (!(pairp(cl) && al_truthy(&(xao_proper_list_p(cl))))) {
+            cons(None, None)
+        } else {
+            let tst = head(cl);
+            let ca = if al_truthy(&(has_ca)) {
+                has_ca
+            } else {
+                if symbolp(tst) {
+                    (if (!sh.contains_key(tst)) { xao_cond_marker_p(tst) } else { None })
+                } else {
+                    None
+                }
+            };
+            xao_push_ni_cond(tail(clauses), sh, iv, cons(vec![xao_last_elem(cl), sh, iv], stk), ca)
+        }
+    }
+}
+
+/// Push result-position case clause tails onto the non-int worklist and report whether an else/t catch-all clause was seen.
+pub fn xao_push_ni_case(clauses: Val, sh: Val, iv: Val, stk: Val, has_ca: Val) -> Val {
+    if clauses.is_none() {
+        cons(has_ca, stk)
+    } else {
+        let cl = head(clauses);
+        if (!(pairp(cl) && al_truthy(&(xao_proper_list_p(cl))) && pairp(tail(cl)))) {
+            cons(None, None)
+        } else {
+            let ca = if al_truthy(&(has_ca)) {
+                has_ca
+            } else {
+                (al_eq(head(cl), sym("else")) || al_eq(head(cl), true))
+            };
+            xao_push_ni_case(tail(clauses), sh, iv, cons(vec![xao_last_elem(tail(cl)), sh, iv], stk), ca)
+        }
+    }
+}
+
+/// Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
+/// scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
+pub fn xao_push_ni_match(clauses: Val, sh: Val, iv: Val, scrut_k: Val, stk: Val) -> Val {
+    if clauses.is_none() {
+        cons(true, stk)
+    } else {
+        let cl = head(clauses);
+        if (!(pairp(cl) && al_truthy(&(xao_proper_list_p(cl))) && pairp(tail(cl)))) {
+            cons(None, None)
+        } else {
+            let (pat, _hg, _g, body, _wkw) = xao_split_match_clause(cl);
+            if body.is_none() {
+                cons(None, None)
+            } else {
+                let pvars = xao_collect_match_pat_vars(pat, None);
+                let csh = xao_shadow_add_syms(pvars, sh);
+                let civ = xao_intvars_bind_pat_vars(pvars, scrut_k, iv);
+                xao_push_ni_match(tail(clauses), sh, iv, scrut_k, cons(vec![xao_last_elem(body), csh, civ], stk))
+            }
+        }
+    }
+}
+
+/// Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders, with declared `int`
+/// and `num` binders taking their fail-closed kind and untyped binders inheriting their value's `int`/`num` taint.
+pub fn xao_bind_mv_values_loop(vars: Val, vals: Val, shadow: Val, eval_iv: Val, target_iv: Val, tctx: Val) -> Val {
+    if vars.is_none() {
+        target_iv
+    } else {
+        let v = head(vars);
+        let ps = xao_param_sym(v);
+        let pt = xao_param_type(v);
+        let dk = xao_declared_type_kind(pt);
+        let has_val = pairp(vals);
+        let tk = (if al_truthy(&(has_val)) { xao_expr_taint_kind(head(vals), shadow, eval_iv) } else { None });
+        let nvals = (if al_truthy(&(has_val)) { tail(vals) } else { None });
+        if ps.is_none() {
+            xao_bind_mv_values_loop(tail(vars), nvals, shadow, eval_iv, target_iv, tctx)
+        } else {
+            let iv1 = (if (!dk.is_none()) { map_put(target_iv, ps, dk) } else { (if (!tk.is_none()) { map_put(target_iv, ps, tk) } else { (if (al_truthy(&(xao_non_int_type_p(pt))) ||
+                (!al_truthy(&(has_val))) ||
+                al_truthy(&(xao_expr_may_be_non_int_ctx_p(head(vals), shadow, eval_iv, tctx)))) { map_put(target_iv, ps, sym("non-int")) } else { map_del(target_iv, ps) }) }) });
+            xao_bind_mv_values_loop(tail(vars), nvals, shadow, eval_iv, iv1, tctx)
+        }
+    }
+}
+
+/// Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
+/// with declared `int` and `num` binders keeping their own fail-closed kind.
+pub fn xao_bind_mv_single_loop(vars: Val, rhs_ni: bool, rhs_tk: Val, target_iv: Val) -> Val {
+    if vars.is_none() {
+        target_iv
+    } else {
+        let v = head(vars);
+        let ps = xao_param_sym(v);
+        let pt = xao_param_type(v);
+        let dk = xao_declared_type_kind(pt);
+        if ps.is_none() {
+            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv)
+        } else {
+            let iv1 = (if (!dk.is_none()) { map_put(target_iv, ps, dk) } else { (if (!rhs_tk.is_none()) { map_put(target_iv, ps, rhs_tk) } else { (if (al_truthy(&(rhs_ni)) || al_truthy(&(xao_non_int_type_p(pt)))) { map_put(target_iv, ps, sym("non-int")) } else { map_del(target_iv, ps) }) }) });
+            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1)
+        }
+    }
+}
+
+/// Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
+pub fn xao_bind_update_mv_intvars(vars: Val, rhs: Val, shadow: Val, eval_iv: Val, target_iv: Val, tctx: Val) -> Val {
+    if (pairp(rhs) &&
+        al_truthy(&(xao_proper_list_p(rhs))) &&
+        al_eq(head(rhs), sym("values")) &&
+        (!shadow.contains_key(sym("values")))) {
+        xao_bind_mv_values_loop(vars, tail(rhs), shadow, eval_iv, target_iv, tctx)
+    } else {
+        xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv)
+    }
+}
+
+/// Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
+pub fn xao_expr_may_be_non_int_loop_ctx(stk: Val, tctx: Val) -> bool {
+    if stk.is_none() {
+        None
+    } else {
+        let item = head(stk);
+        let e = al_at(item, 0);
+        let sh = al_at(item, 1);
+        let iv = al_at(item, 2);
+        let rem = tail(stk);
+        if al_truthy(&(xao_int_lit_p(e))) {
+            xao_expr_may_be_non_int_loop_ctx(rem, tctx)
+        } else if (e.is_none() || al_eq(e, true) || stringp(e) || f64p(e) || al_truthy(&(xao_fl_form_p(e)))) {
+            true
+        } else if symbolp(e) {
+            let k = al_map_get_or(iv, e, None);
+            if (al_eq(k, sym("non-int")) || al_eq(k, sym("list")) || al_eq(k, sym("num"))) {
+                true
+            } else {
+                xao_expr_may_be_non_int_loop_ctx(rem, tctx)
+            }
+        } else if (!(pairp(e) && al_truthy(&(xao_proper_list_p(e))) && symbolp(head(e)))) {
+            true
+        } else {
+            let hd = head(e);
+            let args = tail(e);
+            if al_truthy(&(xao_int_result_p(e, sh, iv))) {
+                xao_expr_may_be_non_int_loop_ctx(rem, tctx)
+            } else if sh.contains_key(hd) {
+                true
+            } else if al_eq(hd, sym("if")) {
+                if al_truthy(&(xao_list_len_eq(args, 3))) {
+                    xao_expr_may_be_non_int_loop_ctx(cons(vec![head(tail(args)), sh, iv], cons(vec![nth(2, args), sh, iv], rem)), tctx)
+                } else {
+                    true
+                }
+            } else if (al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena")) || al_eq(hd, sym("catch-return"))) {
+                if pairp(args) {
+                    xao_expr_may_be_non_int_loop_ctx(cons(vec![xao_last_elem(args), sh, iv], rem), tctx)
+                } else {
+                    true
+                }
+            } else if al_eq(hd, sym("or")) {
+                if pairp(args) {
+                    xao_expr_may_be_non_int_loop_ctx(xao_push_ni_exprs(args, sh, iv, rem), tctx)
+                } else {
+                    true
+                }
+            } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
+                (xao_proper_list_len(e) >= 3) &&
+                al_truthy(&(xao_proper_list_p(head(tail(e))))) &&
+                al_truthy(&(xao_valid_let_binds_with_p(head(tail(e)), None, tctx)))) {
+                let bnds = head(tail(e));
+                let body = tail(tail(e));
+                let muts = xao_collect_setq_vars_list(body, xao_binds_rhs_setq_syms(bnds, None));
+                let iv0 = xao_intvars_del_mut_syms(muts, iv);
+                let (bsh, biv0) = xao_let_update_envs_ctx(bnds, sh, iv0, sh, iv0, tctx);
+                let biv = xao_intvars_del_mut_syms(muts, biv0);
+                xao_expr_may_be_non_int_loop_ctx(cons(vec![xao_last_elem(body), bsh, biv], rem), tctx)
+            } else if (al_eq(hd, sym("let*")) &&
+                (xao_proper_list_len(e) >= 3) &&
+                al_truthy(&(xao_proper_list_p(head(tail(e))))) &&
+                al_truthy(&(xao_valid_let_binds_with_p(head(tail(e)), None, tctx)))) {
+                let bnds = head(tail(e));
+                let body = tail(tail(e));
+                let muts = xao_collect_setq_vars_list(body, xao_binds_rhs_setq_syms(bnds, None));
+                let iv0 = xao_intvars_del_mut_syms(muts, iv);
+                let (bsh, biv) = xao_letstar_final_envs_ctx(bnds, sh, iv0, muts, tctx);
+                xao_expr_may_be_non_int_loop_ctx(cons(vec![xao_last_elem(body), bsh, biv], rem), tctx)
+            } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let"))) &&
+                (xao_proper_list_len(e) >= 4) &&
+                al_truthy(&(xao_proper_list_p(head(tail(e))))) &&
+                al_truthy(&(xao_valid_typed_binders_with_p(head(tail(e)), tctx)))) {
+                let vars = head(tail(e));
+                let rhs = nth(2, e);
+                let body = tail(tail(tail(e)));
+                let bsh = xao_shadow_add_params(vars, sh);
+                let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(rhs, None), iv);
+                let biv = xao_bind_update_mv_intvars(vars, rhs, sh, iv, iv0, tctx);
+                xao_expr_may_be_non_int_loop_ctx(cons(vec![xao_last_elem(body), bsh, biv], rem), tctx)
+            } else if al_eq(hd, sym("cond")) {
+                let r = xao_push_ni_cond(args, sh, iv, rem, None);
+                if al_truthy(&(head(r))) {
+                    xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                } else {
+                    true
+                }
+            } else if (al_eq(hd, sym("case")) && pairp(args)) {
+                let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(head(args), None), iv);
+                let r = xao_push_ni_case(tail(args), sh, iv0, rem, None);
+                if al_truthy(&(head(r))) {
+                    xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                } else {
+                    true
+                }
+            } else if (al_eq(hd, sym("match")) && pairp(args) && pairp(tail(args))) {
+                let scrut = head(args);
+                let scrut_k = xao_scrutinee_pvar_kind(scrut, xao_expr_may_be_non_int_ctx_p(scrut, sh, iv, tctx), sh, iv);
+                let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(scrut, None), iv);
+                let r = xao_push_ni_match(tail(args), sh, iv0, scrut_k, rem);
+                if al_truthy(&(head(r))) {
+                    xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Return true if an expression may evaluate to a non-i64 value under type/effect context `tctx`.
+pub fn xao_expr_may_be_non_int_ctx_p(e: Val, shadow: Val, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
+    xao_expr_may_be_non_int_loop_ctx(vec![vec![e, shadow, int_vars]], tctx)
+}
+
+/// Return true if an expression may evaluate to a non-i64 value (default empty type context).
+pub fn xao_expr_may_be_non_int_p(e: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
+    xao_expr_may_be_non_int_loop_ctx(vec![vec![e, shadow, int_vars]], None)
+}
+
+/// Return true if any law-matched substitution entry maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
+pub fn xao_env_has_non_int_ctx_p(ks: Val, env: Val, shadow: Val, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xao_expr_may_be_non_int_ctx_p(env.get(head(ks)), shadow, int_vars, tctx))) {
+        true
+    } else {
+        xao_env_has_non_int_ctx_p(tail(ks), env, shadow, int_vars, tctx)
+    }
+}
+
+/// Return true if any law-matched substitution entry maps to a potentially non-i64 expression under `shadow` and `int-vars`.
+pub fn xao_env_has_non_int_p(ks: Val, env: Val, shadow: Val, int_vars: XaoSymAnyMap) -> bool {
+    xao_env_has_non_int_ctx_p(ks, env, shadow, int_vars, None)
+}
+
+/// Static-type guard for one law instance under type/effect context `tctx`. The T11 exact-int gate runs first: an
+/// `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
+pub fn xao_law_type_ok_k_ctx_p(rname: Val, env: Val, res: Val, shadow: Val, int_vars: XaoSymAnyMap, k: Val, tctx: Val) -> bool {
+    if al_truthy(&(xao_law_exact_int_blocked_p(rname, map_keys(env), env, int_vars))) {
+        None
+    } else if (al_truthy(&(xao_i64_law_p(rname))) &&
+        al_truthy(&(xao_env_has_non_int_ctx_p(map_keys(env), env, shadow, int_vars, tctx)))) {
+        None
+    } else if al_eq(k, sym("untyped")) {
+        true
+    } else if al_truthy(&(xao_type_narrowing_law_p(rname))) {
+        xao_root_narrow_ok_p(rname, env, res, shadow, int_vars, k)
+    } else if al_eq(rname, sym("if-true")) {
+        if env.contains_key(sym("a")) {
+            if env.contains_key(sym("b")) {
+                xao_if_drop_ok_p(env.get(sym("a")), env.get(sym("b")), shadow, int_vars)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if al_eq(rname, sym("if-false")) {
+        if env.contains_key(sym("a")) {
+            if env.contains_key(sym("b")) {
+                xao_if_drop_ok_p(env.get(sym("b")), env.get(sym("a")), shadow, int_vars)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        true
+    }
+}
+
+/// Static-type guard for one law instance (default empty type context).
+pub fn xao_law_type_ok_k_p(rname: Val, env: Val, res: Val, shadow: Val, int_vars: XaoSymAnyMap, k: Val) -> bool {
+    xao_law_type_ok_k_ctx_p(rname, env, res, shadow, int_vars, k, None)
+}
+
+/// Independently verify a single root-level rewrite step (const-fold or forward/backward law) with full guards.
+pub fn xao_verify_root_step(sub_from: Val, sub_to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_verify_root_step_k_ctx(sub_from, sub_to, rule_name, dir, law_map, impure_fns, shadow, int_vars, None, None)
+}
+
+/// Root step verifier under type mode `k` and effect/alias context `tctx`.
+pub fn xao_verify_root_step_k_ctx(sub_from: Val, sub_to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, k: Val, tctx: Val) -> Val {
+    if al_eq(rule_name, sym("const-fold")) {
+        if (al_eq(dir, sym("fwd")) &&
+            pairp(sub_from) &&
+            al_truthy(&(xao_list_len_eq(sub_from, 3))) &&
+            symbolp(head(sub_from)) &&
+            (!shadow.contains_key(head(sub_from)))) {
+            let ev0 = xao_eval_const_fold(nth(0, sub_from), nth(1, sub_from), nth(2, sub_from));
+            let ev = if (al_truthy(&(head(ev0))) || (!(al_eq(k, sym("i64")) || al_eq(k, sym("untyped"))))) {
+                ev0
+            } else {
+                xao_eval_generic_fold(nth(0, sub_from), nth(1, sub_from), nth(2, sub_from))
+            };
+            (if al_truthy(&(head(ev))) { (numberp(sub_to) && (tail(ev) == sub_to)) } else { None })
+        } else {
+            None
+        }
+    } else if (!law_map.contains_key(rule_name)) {
+        None
+    } else {
+        let law = law_map.get(rule_name);
+        if (al_truthy(&(xao_pat_uses_shadow_p(xao_law_lhs(law), shadow))) ||
+            al_truthy(&(xao_pat_uses_shadow_p(xao_law_rhs(law), shadow)))) {
+            None
+        } else if al_eq(dir, sym("fwd")) {
+            let m = xao_match_sexp(xao_law_lhs(law), sub_from, HashMap::new());
+            if m.is_none() {
+                None
+            } else {
+                let env = tail(m);
+                if (!(al_truthy(&(xao_check_env_pure_ctx(xao_law_fwd_pure(law), env, impure_fns, shadow, tctx))) &&
+                    al_truthy(&(xao_check_env_reqs_ctx(xao_law_fwd_reqs(law), env, shadow, int_vars, tctx))) &&
+                    al_truthy(&(xao_law_type_ok_k_ctx_p(rule_name, env, sub_to, shadow, int_vars, k, tctx))))) {
+                    None
+                } else {
+                    let inst = xao_subst_sexp(xao_law_rhs(law), env);
+                    (if al_truthy(&(head(inst))) { (tail(inst) == sub_to) } else { None })
+                }
+            }
+        } else if (al_eq(dir, sym("bwd")) && al_truthy(&(xao_law_bidi(law)))) {
+            let m = xao_match_sexp(xao_law_rhs(law), sub_from, HashMap::new());
+            if m.is_none() {
+                None
+            } else {
+                let env = tail(m);
+                if (!(al_truthy(&(xao_check_env_pure_ctx(xao_law_bwd_pure(law), env, impure_fns, shadow, tctx))) &&
+                    al_truthy(&(xao_check_env_reqs_ctx(xao_law_bwd_reqs(law), env, shadow, int_vars, tctx))) &&
+                    al_truthy(&(xao_law_type_ok_k_ctx_p(rule_name, env, sub_to, shadow, int_vars, k, tctx))))) {
+                    None
+                } else {
+                    let inst = xao_subst_sexp(xao_law_lhs(law), env);
+                    (if al_truthy(&(head(inst))) { (tail(inst) == sub_to) } else { None })
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Root step verifier under type mode k (see xao-law-type-ok-k-p) without extra effect/alias context.
+pub fn xao_verify_root_step_k(sub_from: Val, sub_to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, k: Val) -> Val {
+    xao_verify_root_step_k_ctx(sub_from, sub_to, rule_name, dir, law_map, impure_fns, shadow, int_vars, k, None)
+}
+
+/// Find exact single differing pair in two equal-length lists; returns (nil) if 0 or >1 diffs,
+/// or (cons t (cons a b)) if exactly 1 diff.
+pub fn xao_find_single_diff_loop(xs: Val, ys: Val, found: Val) -> Val {
+    if (xs.is_none() && ys.is_none()) {
+        if found.is_none() {
+            None
+        } else {
+            cons(true, found)
+        }
+    } else if ((!pairp(xs)) || (!pairp(ys))) {
+        None
+    } else if (head(xs) == head(ys)) {
+        xao_find_single_diff_loop(tail(xs), tail(ys), found)
+    } else if (!found.is_none()) {
+        None
+    } else {
+        xao_find_single_diff_loop(tail(xs), tail(ys), cons(head(xs), head(ys)))
+    }
+}
+
+/// Find the unique differing binding RHS between two structurally identical let binding lists.
+pub fn xao_find_single_bind_diff(b1: Val, b2: Val, found: Val) -> Val {
+    if (b1.is_none() && b2.is_none()) {
+        if found.is_none() {
+            None
+        } else {
+            cons(true, found)
+        }
+    } else if ((!pairp(b1)) || (!pairp(b2))) {
+        None
+    } else {
+        let p1 = head(b1);
+        let p2 = head(b2);
+        if (!(pairp(p1) &&
+            pairp(p2) &&
+            al_truthy(&(xao_list_len_eq(p1, 2))) &&
+            al_truthy(&(xao_list_len_eq(p2, 2))) &&
+            (head(p1) == head(p2)))) {
+            None
+        } else if (head(tail(p1)) == head(tail(p2))) {
+            xao_find_single_bind_diff(tail(b1), tail(b2), found)
+        } else if (!found.is_none()) {
+            None
+        } else {
+            xao_find_single_bind_diff(tail(b1), tail(b2), cons(head(tail(p1)), head(tail(p2))))
+        }
+    }
+}
+
+/// Infer fix/int/list/non-int type knowledge for a binding under `tctx`, respecting declared non-int annotations and RHS non-int propagation.
+/// A declared `int` or `num` binder keeps its fail-closed kind, and an untyped binder inherits the `int`/`num` taint
+/// of its RHS, so neither can be refined into a fixnum fact by the shape of the right-hand side.
+pub fn xao_bind_update_intvars_into_ctx(b: Val, shadow: Val, eval_iv: Val, target_iv: Val, tctx: Val) -> Val {
+    let vs = xao_bind_var_sym(b);
+    if vs.is_none() {
+        target_iv
+    } else {
+        let has_rhs = (if pairp(b) { xao_list_len_eq(b, 2) } else { None });
+        let bt = xao_bind_var_type(b);
+        let dk = xao_declared_type_kind(bt);
+        let tk = (if al_truthy(&(has_rhs)) { xao_expr_taint_kind(head(tail(b)), shadow, eval_iv) } else { None });
+        if (!dk.is_none()) {
+            map_put(target_iv, vs, dk)
+        } else if al_truthy(&(xao_non_int_type_p(bt))) {
+            if (al_truthy(&(has_rhs)) &&
+                al_truthy(&(xao_list_type_p(bt))) &&
+                al_truthy(&(xao_list_result_p(head(tail(b)), shadow, eval_iv)))) {
+                map_put(target_iv, vs, sym("list"))
+            } else {
+                map_put(target_iv, vs, sym("non-int"))
+            }
+        } else if (!tk.is_none()) {
+            map_put(target_iv, vs, tk)
+        } else if (al_truthy(&(has_rhs)) && al_truthy(&(xao_fix_result_p(head(tail(b)), shadow, eval_iv)))) {
+            map_put(target_iv, vs, sym("fix"))
+        } else if (al_truthy(&(has_rhs)) && al_truthy(&(xao_int_result_p(head(tail(b)), shadow, eval_iv)))) {
+            map_put(target_iv, vs, sym("int"))
+        } else if (al_truthy(&(has_rhs)) && al_truthy(&(xao_list_result_p(head(tail(b)), shadow, eval_iv)))) {
+            map_put(target_iv, vs, sym("list"))
+        } else if (al_truthy(&(has_rhs)) &&
+            al_truthy(&(xao_expr_may_be_non_int_ctx_p(head(tail(b)), shadow, eval_iv, tctx)))) {
+            map_put(target_iv, vs, sym("non-int"))
+        } else {
+            map_del(target_iv, vs)
+        }
+    }
+}
+
+/// Infer fix/int/list/non-int type knowledge for a binding without extra effect/alias context.
+pub fn xao_bind_update_intvars_into(b: Val, shadow: Val, eval_iv: Val, target_iv: Val) -> Val {
+    xao_bind_update_intvars_into_ctx(b, shadow, eval_iv, target_iv, None)
+}
+
+/// Update an integer/list type environment in place from one let* binding under `tctx`.
+pub fn xao_bind_update_intvars_ctx(b: Val, shadow: Val, iv: Val, tctx: Val) -> Val {
+    xao_bind_update_intvars_into_ctx(b, shadow, iv, iv, tctx)
+}
+
+/// Update an integer/list type environment in place from one let* binding.
+pub fn xao_bind_update_intvars(b: Val, shadow: Val, iv: Val) -> Val {
+    xao_bind_update_intvars_into_ctx(b, shadow, iv, iv, None)
+}
+
+/// Extend shadow and type environments for a parallel let/par-let body under `tctx`.
+pub fn xao_let_update_envs_ctx(binds: Val, shadow: Val, iv: Val, bsh: Val, biv: Val, tctx: Val) -> Val {
+    if binds.is_none() {
+        (bsh, biv)
+    } else {
+        let b = head(binds);
+        let vs = xao_bind_var_sym(b);
+        if vs.is_none() {
+            xao_let_update_envs_ctx(tail(binds), shadow, iv, bsh, biv, tctx)
+        } else {
+            xao_let_update_envs_ctx(tail(binds), shadow, iv, map_put(bsh, vs, true), xao_bind_update_intvars_into_ctx(b, shadow, iv, biv, tctx), tctx)
+        }
+    }
+}
+
+/// Extend shadow and type environments for a parallel let/par-let body using the outer evaluation scope.
+pub fn xao_let_update_envs(binds: Val, shadow: Val, iv: Val, bsh: Val, biv: Val) -> Val {
+    xao_let_update_envs_ctx(binds, shadow, iv, bsh, biv, None)
+}
+
+/// Advance shadow and type environments through sequential let* bindings up to a target binding.
+pub fn xao_letstar_step_envs(binds: Val, target_b: Val, shadow: Val, iv: Val) -> Val {
+    if binds.is_none() {
+        (shadow, iv)
+    } else {
+        let b = head(binds);
+        let vs = xao_bind_var_sym(b);
+        if (b == target_b) {
+            (shadow, iv)
+        } else {
+            let sh1 = (if vs.is_none() { shadow } else { map_put(shadow, vs, true) });
+            let iv1 = xao_bind_update_intvars(b, shadow, iv);
+            xao_letstar_step_envs(tail(binds), target_b, sh1, iv1)
+        }
+    }
+}
+
+/// Find the single differing expression in two lists while invalidating type facts for preceding setq mutations.
+pub fn xao_find_single_diff_prefix(xs: Val, ys: Val, iv: Val, found: Val) -> Val {
+    if (xs.is_none() && ys.is_none()) {
+        if found.is_none() {
+            None
+        } else {
+            cons(true, found)
+        }
+    } else if ((!pairp(xs)) || (!pairp(ys))) {
+        None
+    } else if (head(xs) == head(ys)) {
+        let iv1 = if found.is_none() {
+            xao_intvars_del_mut_syms(xao_collect_setq_vars(head(xs), None), iv)
+        } else {
+            iv
+        };
+        xao_find_single_diff_prefix(tail(xs), tail(ys), iv1, found)
+    } else if (!found.is_none()) {
+        None
+    } else {
+        xao_find_single_diff_prefix(tail(xs), tail(ys), iv, vec![head(xs), head(ys), iv])
+    }
+}
+
+/// Find the single differing binding RHS while invalidating type facts for earlier binding setqs.
+pub fn xao_find_single_bind_diff_iv(b1: Val, b2: Val, iv: Val, found: Val) -> Val {
+    if (b1.is_none() && b2.is_none()) {
+        if found.is_none() {
+            None
+        } else {
+            cons(true, found)
+        }
+    } else if ((!pairp(b1)) || (!pairp(b2))) {
+        None
+    } else {
+        let p1 = head(b1);
+        let p2 = head(b2);
+        if (!(pairp(p1) &&
+            pairp(p2) &&
+            al_truthy(&(xao_list_len_eq(p1, 2))) &&
+            al_truthy(&(xao_list_len_eq(p2, 2))) &&
+            (head(p1) == head(p2)))) {
+            None
+        } else if (head(tail(p1)) == head(tail(p2))) {
+            let iv1 = if found.is_none() {
+                xao_intvars_del_mut_syms(xao_collect_setq_vars(head(tail(p1)), None), iv)
+            } else {
+                iv
+            };
+            xao_find_single_bind_diff_iv(tail(b1), tail(b2), iv1, found)
+        } else if (!found.is_none()) {
+            None
+        } else {
+            xao_find_single_bind_diff_iv(tail(b1), tail(b2), iv, vec![head(tail(p1)), head(tail(p2)), iv])
+        }
+    }
+}
+
+/// Find the single differing let* binding RHS while tracking sequential shadowing, setq invalidation, and `tctx`.
+pub fn xao_find_letstar_bind_diff_ctx(b1: Val, b2: Val, shadow: Val, iv: Val, muts: Val, found: Val, tctx: Val) -> Val {
+    if (b1.is_none() && b2.is_none()) {
+        if found.is_none() {
+            None
+        } else {
+            cons(true, found)
+        }
+    } else if ((!pairp(b1)) || (!pairp(b2))) {
+        None
+    } else {
+        let p1 = head(b1);
+        let p2 = head(b2);
+        if (!(pairp(p1) &&
+            pairp(p2) &&
+            al_truthy(&(xao_list_len_eq(p1, 2))) &&
+            al_truthy(&(xao_list_len_eq(p2, 2))) &&
+            (head(p1) == head(p2)))) {
+            None
+        } else if (head(tail(p1)) == head(tail(p2))) {
+            let vs = xao_bind_var_sym(p1);
+            let sh1 = (if vs.is_none() { shadow } else { map_put(shadow, vs, true) });
+            let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(head(tail(p1)), None), iv);
+            let iv1 = xao_intvars_del_mut_syms(muts, xao_bind_update_intvars_ctx(p1, shadow, iv0, tctx));
+            xao_find_letstar_bind_diff_ctx(tail(b1), tail(b2), sh1, iv1, muts, found, tctx)
+        } else if (!found.is_none()) {
+            None
+        } else {
+            let rec = vec![head(tail(p1)), head(tail(p2)), shadow, iv];
+            xao_find_letstar_bind_diff_ctx(tail(b1), tail(b2), shadow, iv, muts, rec, tctx)
+        }
+    }
+}
+
+/// Find the single differing let* binding RHS without extra effect/alias context.
+pub fn xao_find_letstar_bind_diff(b1: Val, b2: Val, shadow: Val, iv: Val, muts: Val, found: Val) -> Val {
+    xao_find_letstar_bind_diff_ctx(b1, b2, shadow, iv, muts, found, None)
+}
+
+/// Compute the shadow and type environments active in a let* body after all sequential bindings under `tctx`.
+pub fn xao_letstar_final_envs_ctx(binds: Val, shadow: Val, iv: Val, muts: Val, tctx: Val) -> Val {
+    if binds.is_none() {
+        (shadow, iv)
+    } else {
+        let b = head(binds);
+        let vs = xao_bind_var_sym(b);
+        let sh1 = (if vs.is_none() { shadow } else { map_put(shadow, vs, true) });
+        let iv0 = if (pairp(b) && pairp(tail(b))) {
+            xao_intvars_del_mut_syms(xao_collect_setq_vars(head(tail(b)), None), iv)
+        } else {
+            iv
+        };
+        let iv1 = xao_intvars_del_mut_syms(muts, xao_bind_update_intvars_ctx(b, shadow, iv0, tctx));
+        xao_letstar_final_envs_ctx(tail(binds), sh1, iv1, muts, tctx)
+    }
+}
+
+/// Compute the shadow and type environments active in a let* body after all sequential bindings.
+pub fn xao_letstar_final_envs(binds: Val, shadow: Val, iv: Val, muts: Val) -> Val {
+    xao_letstar_final_envs_ctx(binds, shadow, iv, muts, None)
+}
+
+/// Collect all variables mutated by setq inside the RHS expressions of a binding list.
+pub fn xao_binds_rhs_setq_syms(binds: Val, acc: Val) -> Val {
+    if binds.is_none() {
+        acc
+    } else {
+        let b = head(binds);
+        if (pairp(b) && pairp(tail(b))) {
+            xao_binds_rhs_setq_syms(tail(binds), xao_collect_setq_vars(head(tail(b)), acc))
+        } else {
+            xao_binds_rhs_setq_syms(tail(binds), acc)
+        }
+    }
+}
+
+/// Congruence step under let/par-let: either the bindings are unchanged and one body form differs (verified
+/// under the parallel-binding envs) or the body is unchanged and exactly one binding RHS differs.
+pub fn xao_vstep_let(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    let b1 = head(tail(from));
+    let b2 = head(tail(to));
+    let body1 = tail(tail(from));
+    let body2 = tail(tail(to));
+    if (b1 == b2) {
+        if (!(al_truthy(&(xao_proper_list_p(b1))) &&
+            al_truthy(&(xao_valid_let_binds_with_p(b1, None, tctx))))) {
+            None
+        } else {
+            let muts = xao_collect_setq_vars_list(body1, xao_binds_rhs_setq_syms(b1, None));
+            let iv0 = xao_intvars_del_mut_syms(muts, int_vars);
+            let (bsh, biv0) = xao_let_update_envs_ctx(b1, shadow, iv0, shadow, iv0, tctx);
+            let biv = xao_intvars_del_mut_syms(muts, biv0);
+            let d = xao_find_single_diff_prefix(body1, body2, biv, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, bsh, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    } else if (body1 == body2) {
+        if (!(al_truthy(&(xao_proper_list_p(b1))) &&
+            al_truthy(&(xao_valid_let_binds_with_p(b1, None, tctx))))) {
+            None
+        } else {
+            let muts = xao_collect_setq_vars_list(body1, xao_binds_rhs_setq_syms(b1, None));
+            let iv0 = xao_intvars_del_mut_syms(muts, int_vars);
+            let d = xao_find_single_bind_diff_iv(b1, b2, iv0, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, shadow, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Congruence step under let*: one body form differs under the final sequential envs, or exactly one
+/// binding RHS differs under the envs of the bindings before it.
+pub fn xao_vstep_letstar(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    let b1 = head(tail(from));
+    let b2 = head(tail(to));
+    let body1 = tail(tail(from));
+    let body2 = tail(tail(to));
+    if (b1 == b2) {
+        if (!(al_truthy(&(xao_proper_list_p(b1))) &&
+            al_truthy(&(xao_valid_let_binds_with_p(b1, None, tctx))))) {
+            None
+        } else {
+            let muts = xao_collect_setq_vars_list(body1, xao_binds_rhs_setq_syms(b1, None));
+            let iv0 = xao_intvars_del_mut_syms(muts, int_vars);
+            let (bsh, biv) = xao_letstar_final_envs_ctx(b1, shadow, iv0, muts, tctx);
+            let d = xao_find_single_diff_prefix(body1, body2, biv, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, bsh, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    } else if (body1 == body2) {
+        if (!(al_truthy(&(xao_proper_list_p(b1))) &&
+            al_truthy(&(xao_valid_let_binds_with_p(b1, None, tctx))))) {
+            None
+        } else {
+            let muts = xao_collect_setq_vars_list(body1, xao_binds_rhs_setq_syms(b1, None));
+            let iv0 = xao_intvars_del_mut_syms(muts, int_vars);
+            let d = xao_find_letstar_bind_diff_ctx(b1, b2, shadow, iv0, muts, None, tctx);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, al_at(rec, 2), al_at(rec, 3), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Congruence step under lambda: params and return prefix must match, and one body form differs under the
+/// param-shadowed envs.
+pub fn xao_vstep_lambda(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if (!((xao_proper_list_len(from) >= 3) &&
+        al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to)))))) {
+        None
+    } else {
+        let (ok1, ps1, rpre1, body1) = xao_split_lambda_parts_with(from, tctx);
+        let (ok2, ps2, rpre2, body2) = xao_split_lambda_parts_with(to, tctx);
+        if (!(al_truthy(&(ok1)) && al_truthy(&(ok2)) && (ps1 == ps2) && (rpre1 == rpre2))) {
+            None
+        } else {
+            let psh = xao_shadow_add_params(ps1, shadow);
+            let muts = xao_collect_setq_vars_list(body1, None);
+            let piv = xao_intvars_del_mut_syms(muts, xao_intvars_update_binder_params(ps1, int_vars));
+            let d = xao_find_single_diff_prefix(body1, body2, piv, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, psh, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Congruence step under mv-let/bind: identical valid binders, then either the RHS differs or one body form
+/// differs under the binder-shadowed envs.
+pub fn xao_vstep_mv_bind(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if (!((xao_proper_list_len(from) >= 4) &&
+        al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to)))) &&
+        (head(tail(from)) == head(tail(to))) &&
+        al_truthy(&(xao_proper_list_p(head(tail(from))))) &&
+        al_truthy(&(xao_valid_typed_binders_with_p(head(tail(from)), tctx))))) {
+        None
+    } else {
+        let rhs1 = nth(2, from);
+        let rhs2 = nth(2, to);
+        let body1 = tail(tail(tail(from)));
+        let body2 = tail(tail(tail(to)));
+        if (body1 == body2) {
+            xao_verify_one_step_ctx_eff(rhs1, rhs2, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (rhs1 == rhs2) {
+            let bsh = xao_shadow_add_params(head(tail(from)), shadow);
+            let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(rhs1, None), int_vars);
+            let biv = xao_bind_update_mv_intvars(head(tail(from)), rhs1, shadow, int_vars, iv0, tctx);
+            let d = xao_find_single_diff_prefix(body1, body2, biv, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, bsh, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Congruence step under case: either the scrutinee differs, or one clause with the same keys differs in
+/// exactly one body form.
+pub fn xao_vstep_case(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    let s1 = head(tail(from));
+    let s2 = head(tail(to));
+    let cs1 = tail(tail(from));
+    let cs2 = tail(tail(to));
+    if (cs1 == cs2) {
+        xao_verify_one_step_ctx_eff(s1, s2, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+    } else if (s1 == s2) {
+        let d = xao_find_single_diff_loop(cs1, cs2, None);
+        if d.is_none() {
+            None
+        } else {
+            let c1 = head(tail(d));
+            let c2 = tail(tail(d));
+            if (!(pairp(c1) &&
+                pairp(c2) &&
+                al_truthy(&(xao_proper_list_p(c1))) &&
+                al_truthy(&(xao_proper_list_p(c2))) &&
+                pairp(tail(c1)) &&
+                pairp(tail(c2)) &&
+                (head(c1) == head(c2)))) {
+                None
+            } else {
+                let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(s1, None), int_vars);
+                let db = xao_find_single_diff_prefix(tail(c1), tail(c2), iv0, None);
+                if (!db.is_none()) {
+                    {
+                        let rec = tail(db);
+                        xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, shadow, al_at(rec, 2), tctx)
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Congruence step under match/recv-match: the scrutinee differs, an :after clause differs in its timeout or
+/// body, or one same-pattern clause body differs under its pattern-bound envs (a :when guard never changes).
+pub fn xao_vstep_match(hd: Val, from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    let is_m = al_eq(hd, sym("match"));
+    let s1 = (if al_truthy(&(is_m)) { head(tail(from)) } else { None });
+    let s2 = (if al_truthy(&(is_m)) { head(tail(to)) } else { None });
+    let cs1 = (if al_truthy(&(is_m)) { tail(tail(from)) } else { tail(from) });
+    let cs2 = (if al_truthy(&(is_m)) { tail(tail(to)) } else { tail(to) });
+    if (al_truthy(&(is_m)) && (cs1 == cs2)) {
+        xao_verify_one_step_ctx_eff(s1, s2, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+    } else if ((!al_truthy(&(is_m))) || (s1 == s2)) {
+        let d = xao_find_single_diff_loop(cs1, cs2, None);
+        if d.is_none() {
+            None
+        } else {
+            let c1 = head(tail(d));
+            let c2 = tail(tail(d));
+            if (!(pairp(c1) &&
+                pairp(c2) &&
+                al_truthy(&(xao_proper_list_p(c1))) &&
+                al_truthy(&(xao_proper_list_p(c2))) &&
+                pairp(tail(c1)) &&
+                pairp(tail(c2)))) {
+                None
+            } else if ((!al_truthy(&(is_m))) &&
+                pairp(head(c1)) &&
+                pairp(head(c2)) &&
+                symbolp(head(head(c1))) &&
+                (string_downcase(head(head(c1)).to_string()) == ":after") &&
+                (head(head(c1)) == head(head(c2)))) {
+                let a1 = head(c1);
+                let a2 = head(c2);
+                if ((tail(c1) == tail(c2)) &&
+                    pairp(tail(a1)) &&
+                    pairp(tail(a2)) &&
+                    (tail(tail(a1)) == tail(tail(a2)))) {
+                    xao_verify_one_step_ctx_eff(head(tail(a1)), head(tail(a2)), rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+                } else if (a1 == a2) {
+                    let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars_list(tail(a1), None), int_vars);
+                    let db = xao_find_single_diff_prefix(tail(c1), tail(c2), iv0, None);
+                    if (!db.is_none()) {
+                        {
+                            let rec = tail(db);
+                            xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, shadow, al_at(rec, 2), tctx)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if (!(head(c1) == head(c2))) {
+                None
+            } else {
+                let pvars = xao_collect_match_pat_vars(head(c1), None);
+                let csh = xao_shadow_add_syms(pvars, shadow);
+                let scrut_ni = if (!al_truthy(&(is_m))) {
+                    true
+                } else {
+                    xao_expr_may_be_non_int_ctx_p(s1, shadow, int_vars, tctx)
+                };
+                let iv0 = if al_truthy(&(is_m)) {
+                    xao_intvars_del_mut_syms(xao_collect_setq_vars(s1, None), int_vars)
+                } else {
+                    int_vars
+                };
+                let scrut_k = if al_truthy(&(is_m)) {
+                    xao_scrutinee_pvar_kind(s1, scrut_ni, shadow, int_vars)
+                } else {
+                    sym("non-int")
+                };
+                let civ = xao_intvars_bind_pat_vars(pvars, scrut_k, iv0);
+                let db = xao_find_single_diff_prefix(tail(c1), tail(c2), civ, None);
+                if (!db.is_none()) {
+                    if (!(symbolp(head(al_at(tail(db), 0))) &&
+                            (string_downcase((head(al_at(tail(db), 0))).to_string()) == ":when"))) {
+                        {
+                            let rec = tail(db);
+                            xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, csh, al_at(rec, 2), tctx)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Congruence step under cond: exactly one same-length clause differs in one position, never in an else/t
+/// test.
+pub fn xao_vstep_cond(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    let d = xao_find_single_diff_prefix(tail(from), tail(to), int_vars, None);
+    if d.is_none() {
+        None
+    } else {
+        let drec = tail(d);
+        let c1 = al_at(drec, 0);
+        let c2 = al_at(drec, 1);
+        let iv0 = al_at(drec, 2);
+        if (!(pairp(c1) &&
+            pairp(c2) &&
+            al_truthy(&(xao_proper_list_p(c1))) &&
+            al_truthy(&(xao_proper_list_p(c2))) &&
+            al_truthy(&(xao_list_len_eq(c1, xao_proper_list_len(c2)))))) {
+            None
+        } else {
+            let dc = xao_find_single_diff_prefix(c1, c2, iv0, None);
+            if dc.is_none() {
+                None
+            } else {
+                let crec = tail(dc);
+                if ((al_at(crec, 0) == head(c1)) && (al_eq(head(c1), sym("else")) || al_eq(head(c1), true))) {
+                    None
+                } else {
+                    xao_verify_one_step_ctx_eff(al_at(crec, 0), al_at(crec, 1), rule_name, dir, law_map, impure_fns, shadow, al_at(crec, 2), tctx)
+                }
+            }
+        }
+    }
+}
+
+/// Zero-trust congruence step verifier locating the single rewritten subterm across scoping, control forms, and effect/alias context `tctx`.
+pub fn xao_verify_one_step_ctx_eff(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, tctx: Val) -> Val {
+    if (from == to) {
+        None
+    } else if al_truthy(&(xao_verify_root_step_k_ctx(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, None, tctx))) {
+        true
+    } else if (!(pairp(from) &&
+        pairp(to) &&
+        al_truthy(&(xao_proper_list_p(from))) &&
+        al_truthy(&(xao_proper_list_p(to))) &&
+        symbolp(head(from)) &&
+        al_eq(head(from), head(to)))) {
+        None
+    } else {
+        let hd = head(from);
+        if al_eq(hd, sym("quote")) {
+            None
+        } else if al_eq(hd, sym("defvar")) {
+            None
+        } else if al_eq(hd, sym("->>")) {
+            None
+        } else if (al_eq(hd, sym("future")) &&
+            al_truthy(&(xao_list_len_eq(from, 2))) &&
+            al_truthy(&(xao_list_len_eq(to, 2)))) {
+            xao_verify_one_step_ctx_eff(head(tail(from)), head(tail(to)), rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
+            (xao_proper_list_len(from) >= 3) &&
+            al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
+            xao_vstep_let(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("let*")) &&
+            (xao_proper_list_len(from) >= 3) &&
+            al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
+            xao_vstep_letstar(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if al_eq(hd, sym("lambda")) {
+            xao_vstep_lambda(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) {
+            xao_vstep_mv_bind(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("case")) &&
+            (xao_proper_list_len(from) >= 2) &&
+            al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
+            xao_vstep_case(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if ((al_eq(hd, sym("match")) || al_eq(hd, sym("recv-match"))) &&
+            (xao_proper_list_len(from) >= (if al_eq(hd, sym("match")) { 2 } else { 1 })) &&
+            al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
+            xao_vstep_match(hd, from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("cond")) && al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
+            xao_vstep_cond(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if al_eq(hd, sym("while")) {
+            let iv_w = xao_intvars_del_mut_syms(xao_collect_setq_vars_list(tail(from), None), int_vars);
+            let d = xao_find_single_diff_loop(tail(from), tail(to), None);
+            if (!d.is_none()) {
+                xao_verify_one_step_ctx_eff(head(tail(d)), tail(tail(d)), rule_name, dir, law_map, impure_fns, shadow, iv_w, tctx)
+            } else {
+                None
+            }
+        } else if (al_eq(hd, sym("setq")) &&
+            al_truthy(&(xao_list_len_eq(from, 3))) &&
+            al_truthy(&(xao_list_len_eq(to, 3))) &&
+            (head(tail(from)) == head(tail(to)))) {
+            xao_verify_one_step_ctx_eff(nth(2, from), nth(2, to), rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else {
+            let d = xao_find_single_diff_prefix(tail(from), tail(to), int_vars, None);
+            if (!d.is_none()) {
+                {
+                    let rec = tail(d);
+                    xao_verify_one_step_ctx_eff(al_at(rec, 0), al_at(rec, 1), rule_name, dir, law_map, impure_fns, shadow, al_at(rec, 2), tctx)
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Zero-trust congruence step verifier without extra effect/alias context.
+pub fn xao_verify_one_step_ctx(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_verify_one_step_ctx_eff(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, None)
+}
+
+/// Verify a single equational rewrite step under empty lexical shadow and type environments.
+pub fn xao_verify_one_step(from: Val, to: Val, rule_name: Val, dir: Val, law_map: Val, impure_fns: Val) -> Val {
+    xao_verify_one_step_ctx_eff(from, to, rule_name, dir, law_map, impure_fns, HashMap::new(), HashMap::new(), None)
+}
+
+/// Replay and verify a sequential chain of proof steps from source expression to target expression.
+pub fn xao_verify_chain_loop(cur: Val, target: Val, steps: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val) -> Val {
+    xao_verify_chain_loop_k_ctx(cur, target, steps, law_map, impure_fns, shadow, int_vars, None, None)
+}
+
+/// Chain verifier for a def body root of declared class `k` under effect/alias context `tctx`.
+pub fn xao_verify_chain_loop_k_ctx(cur: Val, target: Val, steps: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, k: Val, tctx: Val) -> Val {
+    if steps.is_none() {
+        (cur == target)
+    } else {
+        let st = head(steps);
+        let sfrom = nth(0, st);
+        let sto = nth(1, st);
+        let srule = nth(2, st);
+        let sdir = nth(3, st);
+        if (!(cur == sfrom)) {
+            None
+        } else if (!(al_truthy(&(xao_verify_one_step_ctx_eff(sfrom, sto, srule, sdir, law_map, impure_fns, shadow, int_vars, tctx))) ||
+            ((!k.is_none()) &&
+                al_truthy(&(xao_verify_root_step_k_ctx(sfrom, sto, srule, sdir, law_map, impure_fns, shadow, int_vars, k, tctx)))))) {
+            None
+        } else {
+            xao_verify_chain_loop_k_ctx(sto, target, tail(steps), law_map, impure_fns, shadow, int_vars, k, tctx)
+        }
+    }
+}
+
+/// Chain verifier for a def body root of declared class k without extra effect/alias context.
+pub fn xao_verify_chain_loop_k(cur: Val, target: Val, steps: Val, law_map: Val, impure_fns: Val, shadow: Val, int_vars: Val, k: Val) -> Val {
+    xao_verify_chain_loop_k_ctx(cur, target, steps, law_map, impure_fns, shadow, int_vars, k, None)
+}
+
+/// Independently verify an entire e-graph proof certificate under a lexical shadow and type context.
+pub fn xao_verify_rewrite_ctx(orig_expr: Val, opt_expr: Val, proof_steps: Val, laws: Val, impure_fns: Val, shadow: Val, int_vars: Val) -> Val {
+    if proof_steps.is_none() {
+        (orig_expr == opt_expr)
+    } else {
+        let law_map = xao_build_law_map(laws);
+        xao_verify_chain_loop(orig_expr, opt_expr, proof_steps, law_map, impure_fns, shadow, int_vars)
+    }
+}
+
+/// Independently verify an equational proof certificate with an interprocedural impure-function map.
+pub fn xao_verify_rewrite_with(orig_expr: Val, opt_expr: Val, proof_steps: Val, laws: Val, impure_fns: Val) -> Val {
+    xao_verify_rewrite_ctx(orig_expr, opt_expr, proof_steps, laws, impure_fns, HashMap::new(), HashMap::new())
+}
+
+/// Independently verify an equational proof certificate under default empty environments.
+pub fn xao_verify_rewrite(orig_expr: Val, opt_expr: Val, proof_steps: Val, laws: Val) -> Val {
+    xao_verify_rewrite_ctx(orig_expr, opt_expr, proof_steps, laws, None, HashMap::new(), HashMap::new())
+}
+
+pub fn al_toplevel() {
+    xao_builtin_law_suite((rx_fix(vec![cons(sym("x"), sym("fix"))]))(
+        rx_tint(vec![cons(sym("x"), sym("total-int"))]),
+        rx_tfix(vec![cons(sym("x"), sym("total-fix"))]),
+        rxy_fix_int(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-int"))]),
+        rxy_tint(vec![cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int"))]),
+        rxy_fix(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-fix"))]),
+        rxy_tfix(vec![cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix"))]),
+        rxyz_tint(
+            vec![
+                cons(sym("x"), sym("total-int")),
+                cons(sym("y"), sym("total-int")),
+                cons(sym("z"), sym("total-int"))
+            ]
+        ),
+        rxyz_tfix(
+            vec![
+                cons(sym("x"), sym("total-fix")),
+                cons(sym("y"), sym("total-fix")),
+                cons(sym("z"), sym("total-fix"))
+            ]
+        ),
+        rc_total(vec![cons(sym("c"), sym("total"))]),
+        rxs_total(vec![cons(sym("xs"), sym("total"))]),
+        rab_total(vec![cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))])
+    ), xao_def_law(add_zero_r, None, x(), (x + 0), x, None, None, rx_fix), xao_def_law(add_zero_l, None, x(), (0 + x), x, None, None, rx_fix), xao_def_law(sub_zero_r, None, x(), (x - 0), x, None, None, rx_fix), xao_def_law(sub_self, None, x(), (x - x), 0, x(), None, rx_tint), xao_def_law(mul_one_r, None, x(), (x * 1), x, None, None, rx_fix), xao_def_law(mul_one_l, None, x(), (1 * x), x, None, None, rx_fix), xao_def_law(mul_zero_r, None, x(), (x * 0), 0, x(), None, rx_tint), xao_def_law(mul_zero_l, None, x(), (0 * x), 0, x(), None, rx_tint), xao_def_law(add_sub_cancel, None, x(y), ((x - y) + y), x, y(), None, rxy_fix_int), xao_def_law(sub_add_cancel, None, x(y), ((x + y) - y), x, y(), None, rxy_fix_int), xao_def_law(fxadd_zero_r, None, x(), al_wrap((x + 0)), x, None, None, rx_fix), xao_def_law(fxadd_zero_l, None, x(), al_wrap((0 + x)), x, None, None, rx_fix), xao_def_law(fxsub_zero_r, None, x(), al_wrap((x - 0)), x, None, None, rx_fix), xao_def_law(fxsub_self, None, x(), al_wrap((x - x)), 0, x(), None, rx_tfix), xao_def_law(fxadd_sub_cancel, None, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), None, rxy_fix), xao_def_law(fxsub_add_cancel, None, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), None, rxy_fix), xao_def_law(fxmul_one_r, None, x(), al_wrap((x * 1)), x, None, None, rx_fix), xao_def_law(fxmul_one_l, None, x(), al_wrap((1 * x)), x, None, None, rx_fix), xao_def_law(fxmul_zero_r, None, x(), al_wrap((x * 0)), 0, x(), None, rx_tfix), xao_def_law(fxmul_zero_l, None, x(), al_wrap((0 * x)), 0, x(), None, rx_tfix), xao_def_law(fxmul_2_r, None, x(), al_wrap((x * 2)), al_wrap((x << 1))), xao_def_law(fxmul_4_r, None, x(), al_wrap((x * 4)), al_wrap((x << 2))), xao_def_law(fxmul_8_r, None, x(), al_wrap((x * 8)), al_wrap((x << 3))), xao_def_law(fxmul_2_l, None, x(), al_wrap((2 * x)), al_wrap((x << 1))), xao_def_law(fxmul_4_l, None, x(), al_wrap((4 * x)), al_wrap((x << 2))), xao_def_law(fxmul_8_l, None, x(), al_wrap((8 * x)), al_wrap((x << 3))), xao_def_law(fxand_zero_r, None, x(), (x & 0), 0, x(), None, rx_tfix), xao_def_law(fxand_zero_l, None, x(), (0 & x), 0, x(), None, rx_tfix), xao_def_law(fxor_zero_r, None, x(), (x | 0), x, None, None, rx_fix), xao_def_law(fxor_zero_l, None, x(), (0 | x), x, None, None, rx_fix), xao_def_law(fxxor_zero_r, None, x(), (x ^ 0), x, None, None, rx_fix), xao_def_law(fxxor_zero_l, None, x(), (0 ^ x), x, None, None, rx_fix), xao_def_law(fxxor_self, None, x(), (x ^ x), 0, x(), None, rx_tfix), xao_def_law(fxshl_zero, None, x(), al_wrap((x << 0)), x, None, None, rx_fix), xao_def_law(fxshr_zero, None, x(), (x >> 0), x, None, None, rx_fix), xao_def_law(add_comm, true, x(y), (x + y), (y + x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(
+        add_assoc,
+        true,
+        x(y, z),
+        ((x + y) + z),
+        (x + (y + z)),
+        x(y, z),
+        x(y, z),
+        rxyz_tint,
+        rxyz_tint
+    ), xao_def_law(mul_comm, true, x(y), (x * y), (y * x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(
+        mul_distrib,
+        true,
+        x(y, z),
+        (x * (y + z)),
+        ((x * y) + (x * z)),
+        x(y, z),
+        x(y, z),
+        rxyz_tint,
+        rxyz_tint
+    ), xao_def_law(
+        fxadd_comm,
+        true,
+        x(y),
+        al_wrap((x + y)),
+        al_wrap((y + x)),
+        x(y),
+        x(y),
+        rxy_tfix,
+        rxy_tfix
+    ), xao_def_law(
+        fxadd_assoc,
+        true,
+        x(y, z),
+        al_wrap((al_wrap((x + y)) + z)),
+        al_wrap((x + al_wrap((y + z)))),
+        x(y, z),
+        x(y, z),
+        rxyz_tfix,
+        rxyz_tfix
+    ), xao_def_law(
+        fxmul_comm,
+        true,
+        x(y),
+        al_wrap((x * y)),
+        al_wrap((y * x)),
+        x(y),
+        x(y),
+        rxy_tfix,
+        rxy_tfix
+    ), xao_def_law(
+        fxmul_distrib,
+        true,
+        x(y, z),
+        al_wrap((x * al_wrap((y + z)))),
+        al_wrap((al_wrap((x * y)) + al_wrap((x * z)))),
+        x(y, z),
+        x(y, z),
+        rxyz_tfix,
+        rxyz_tfix
+    ), xao_def_law(if_true, None, a(b), (if true { a } else { b }), a), xao_def_law(if_false, None, a(b), (if al_truthy(&(None)) { a } else { b }), b), xao_def_law(if_same, None, c(a), (if al_truthy(&(c)) { a } else { a }), a, c(a), None, rc_total), xao_def_law(and_true, None, x(), (if true { x } else { None }), x), xao_def_law(and_false, None, x(), (if al_truthy(&(None)) { x } else { None }), None), xao_def_law(or_false, None, x(), (if al_truthy(&(None)) { None } else { x }), x), xao_def_law(or_true, None, x(), (if true { true } else { x }), true), xao_def_law(append_nil_l, None, xs(), append(None, xs), xs, None, None, rxs_total), xao_def_law(car_cons, None, a(b), head(cons(a, b)), a, b(), None, rab_total), xao_def_law(cdr_cons, None, a(b), tail(cons(a, b)), b, a(), None, rab_total));
+}
+

@@ -98,7 +98,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // TCP port number used for local loopback actor node communication.

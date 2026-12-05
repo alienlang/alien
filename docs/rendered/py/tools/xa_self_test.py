@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 761 fns, 0 structs | 331 effectful]
+# [Alien pure view (python) | 770 fns, 0 structs | 331 effectful]
 # effects: sys-exec=117, spawn=13, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -868,10 +868,18 @@ def xat_compiler_modules():
         "xa_air_rt_x64_tmpl_par",
         "xa_air_rt_x64_tmpl_pal",
         "xa_air_opt",
+        "xa_air_opt_airh",
+        "xa_air_opt_airl_a",
+        "xa_air_opt_airl_b",
+        "xa_air_opt_selftest",
         "xa_air_ra",
+        "xa_air_ra_live",
+        "xa_air_ra_alloc",
+        "xa_air_ra_emit",
         "xa_be_x64",
         "xa_be_a64",
         "xa_be_wasm",
+        "xa_be_wasm_isel",
         "xa_comp_mac",
         "xa_comp_traits",
         "xa_comp_types",
@@ -1121,6 +1129,12 @@ def xat_is_defun_head(hd):
         (al_eq(hd, sym("defun-local")) or (al_eq(hd, sym("def")) or al_eq(hd, sym("def-"))))
     )
 
+# Match the two definition heads a `(trait ...)` body may use for a default method. The private `def-` and
+# `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in `src/xa_comp_traits.aln` is the
+# compiler's own answer), so a trait entry written with one is never audited here as a default method.
+def xat_is_trait_def_head(hd):
+    return (al_eq(hd, sym("defun")) or al_eq(hd, sym("def")))
+
 # Match `struct` / `defstruct` definition heads during arity collection.
 def xat_is_struct_head(hd):
     return (al_eq(hd, sym("defstruct")) or al_eq(hd, sym("struct")))
@@ -1245,68 +1259,77 @@ def xat_is_type_spec(t0, tpset, tdecls):
             (
                 al_equal(s, "int") or
                 (
-                    al_equal(s, "fixnum") or
+                    al_equal(s, "integer") or
                     (
-                        al_equal(s, "f64") or
+                        al_equal(s, "fixnum") or
                         (
-                            al_equal(s, "float") or
+                            al_equal(s, "num") or
                             (
-                                al_equal(s, "str") or
+                                al_equal(s, "number") or
                                 (
-                                    al_equal(s, "string") or
+                                    al_equal(s, "f64") or
                                     (
-                                        al_equal(s, "sym") or
+                                        al_equal(s, "float") or
                                         (
-                                            al_equal(s, "symbol") or
+                                            al_equal(s, "str") or
                                             (
-                                                al_equal(s, "bool") or
+                                                al_equal(s, "string") or
                                                 (
-                                                    al_equal(s, "boolean") or
+                                                    al_equal(s, "sym") or
                                                     (
-                                                        al_equal(s, "any") or
+                                                        al_equal(s, "symbol") or
                                                         (
-                                                            al_equal(s, "list") or
+                                                            al_equal(s, "bool") or
                                                             (
-                                                                al_equal(s, "pair") or
+                                                                al_equal(s, "boolean") or
                                                                 (
-                                                                    al_equal(s, "vec") or
+                                                                    al_equal(s, "any") or
                                                                     (
-                                                                        al_equal(s, "vector") or
+                                                                        al_equal(s, "list") or
                                                                         (
-                                                                            al_equal(s, "pvec") or
+                                                                            al_equal(s, "pair") or
                                                                             (
-                                                                                al_equal(s, "!vec") or
+                                                                                al_equal(s, "vec") or
                                                                                 (
-                                                                                    al_equal(s, "map") or
+                                                                                    al_equal(s, "vector") or
                                                                                     (
-                                                                                        al_equal(s, "!map") or
+                                                                                        al_equal(s, "pvec") or
                                                                                         (
-                                                                                            al_equal(s, "slice") or
+                                                                                            al_equal(s, "!vec") or
                                                                                             (
-                                                                                                al_equal(s, "f64-vec") or
+                                                                                                al_equal(s, "map") or
                                                                                                 (
-                                                                                                    al_equal(s, "i64-vec") or
+                                                                                                    al_equal(s, "!map") or
                                                                                                     (
-                                                                                                        al_equal(s, "f32-vec") or
+                                                                                                        al_equal(s, "slice") or
                                                                                                         (
-                                                                                                            al_equal(s, "i32-vec") or
+                                                                                                            al_equal(s, "f64-vec") or
                                                                                                             (
-                                                                                                                al_equal(s, "u8-vec") or
+                                                                                                                al_equal(s, "i64-vec") or
                                                                                                                 (
-                                                                                                                    al_equal(s, "pid") or
+                                                                                                                    al_equal(s, "f32-vec") or
                                                                                                                     (
-                                                                                                                        al_equal(s, "bytes") or
+                                                                                                                        al_equal(s, "i32-vec") or
                                                                                                                         (
-                                                                                                                            al_equal(s, "fn") or
+                                                                                                                            al_equal(s, "u8-vec") or
                                                                                                                             (
-                                                                                                                                al_equal(s, "function") or
+                                                                                                                                al_equal(s, "pid") or
                                                                                                                                 (
-                                                                                                                                    al_equal(s, "?") or
+                                                                                                                                    al_equal(s, "bytes") or
                                                                                                                                     (
-                                                                                                                                        al_equal(s, "tuple") or
+                                                                                                                                        al_equal(s, "fn") or
                                                                                                                                         (
-                                                                                                                                            al_equal(s, "future") or
-                                                                                                                                            (al_equal(s, "values") or (al_bool((s in tpset)) or al_bool((s in tdecls))))
+                                                                                                                                            al_equal(s, "function") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(s, "?") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(s, "tuple") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(s, "future") or
+                                                                                                                                                        (al_equal(s, "values") or (al_bool((s in tpset)) or al_bool((s in tdecls))))
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -1541,18 +1564,77 @@ def xat_defun_body(f):
     )
     return xat_strip_contracts(xat_strip_cap(body0))
 
+# Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+def xat_super_kw_p(x):
+    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), ":super")))
+
+# Trait body entries with every `:super <spec>` pair dropped, so method collection and shape checks never read
+# a supertrait specification as a method signature.
+def xat_trait_members(ms, acc):
+    if (pairp(ms) is None):
+        return reverse(acc)
+    elif al_truthy(xat_super_kw_p(head(ms))):
+        return xat_trait_members((tail(tail(ms)) if pairp(tail(ms)) else None), acc)
+    else:
+        return xat_trait_members(tail(ms), cons(head(ms), acc))
+
+# The `(Trait Type)` header of an `(impl ...)` form, skipping a Wave-T11 leading constraint list
+# `((a Ord))` whose first entry is itself a pair, or nil when the form carries no header.
+def xat_impl_hdr(f):
+    if ((pairp(f) and (pairp(tail(f)) and pairp(head(tail(f))))) is None):
+        return None
+    elif pairp(head(head(tail(f)))):
+        if pairp(tail(tail(f))):
+            return nth(2, f)
+        else:
+            return None
+    else:
+        return head(tail(f))
+
+# The method clauses of an `(impl ...)` form, skipping its header and any Wave-T11 leading constraint list.
+def xat_impl_clauses_of(f):
+    if ((pairp(f) and (pairp(tail(f)) and pairp(head(tail(f))))) is None):
+        return None
+    elif pairp(head(head(tail(f)))):
+        if pairp(tail(tail(f))):
+            return tail(tail(tail(f)))
+        else:
+            return None
+    else:
+        return tail(tail(f))
+
 # Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
-# calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+# calls that dispatch through the trait are neither unbound nor mis-arity in the static audit. A Wave-T11
+# default method `(def lt ((x a) ...) -> T body)` registers under its own name, never under `def`.
 def xat_add_trait_methods(sigs, arities, names):
+    return xat_add_trait_methods_loop(xat_trait_members(sigs, None), arities, names)
+
+# Fold trait body entries (already `:super`-filtered) into the arity and name tables.
+def xat_add_trait_methods_loop(sigs, arities, names):
     if (pairp(sigs) is None):
         return (arities, names)
     else:
-        sg = head(sigs)
-        if (pairp(sg) and (not (head(sg) is None)) and symbolp(head(sg)) and pairp(tail(sg))):
-            ar, _var = xat_params_fixed_arity(head(tail(sg)), 0)
-            return xat_add_trait_methods(tail(sigs), map_put(arities, str(head(sg)), ar), cons(str(head(sg)), names))
+        sg0 = head(sigs)
+        defp = (
+            (
+                (
+                    (pairp(tail(sg0)) if al_truthy(xat_is_defun_head(head(sg0))) else None)
+                    if (not (head(sg0) is None))
+                    else None
+                )
+                if symbolp(head(sg0))
+                else None
+            )
+            if pairp(sg0)
+            else None
+        )
+        nm = (xat_def_hdr_sym(head(tail(sg0))) if al_truthy(defp) else (head(sg0) if pairp(sg0) else None))
+        ps = ((nth(2, sg0) if pairp(tail(tail(sg0))) else None) if al_truthy(defp) else (head(tail(sg0)) if pairp(tail(sg0)) else None))
+        if ((not (nm is None)) and symbolp(nm) and (not (ps is None))):
+            ar, _var = xat_params_fixed_arity(ps, 0)
+            return xat_add_trait_methods_loop(tail(sigs), map_put(arities, str(nm), ar), cons(str(nm), names))
         else:
-            return xat_add_trait_methods(tail(sigs), arities, names)
+            return xat_add_trait_methods_loop(tail(sigs), arities, names)
 
 # Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 def xat_collect_arities_loop(forms, arities, names, tdecls):
@@ -2077,25 +2159,40 @@ def xat_static_audit_loop(forms, arities, builtins, specials, issues):
                     (not (xat_type_hdr_sym(head(tail(f))) is None)) and
                     pairp(tail(tail(f))) and
                     al_truthy(xat_trait_sigs_ok_p(tail(tail(f))))):
-                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_trait_defaults(xat_trait_members(tail(tail(f)), None), arities, builtins, specials, issues))
                 else:
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("trait:bad_hdr", issues))
             elif al_eq(head(f), sym("impl")):
-                if (pairp(tail(f)) and
-                    pairp(head(tail(f))) and
-                    al_num_eq(xat_list_len(head(tail(f))), 2) and
-                    (not (head(head(tail(f))) is None)) and
-                    symbolp(head(head(tail(f)))) and
-                    (not (head(tail(head(tail(f)))) is None)) and
-                    symbolp(head(tail(head(tail(f))))) and
-                    pairp(tail(tail(f)))):
-                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(tail(tail(f)), arities, builtins, specials, issues))
+                ih = xat_impl_hdr(f)
+                if (pairp(ih) and
+                    al_num_eq(xat_list_len(ih), 2) and
+                    (not (head(ih) is None)) and
+                    symbolp(head(ih)) and
+                    (not (head(tail(ih)) is None)) and
+                    (symbolp(head(tail(ih))) or
+                        (pairp(head(tail(ih))) and
+                            symbolp(head(head(tail(ih)))) and
+                            (not (head(head(tail(ih))) is None)))) and
+                    pairp(xat_impl_clauses_of(f))):
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(xat_impl_clauses_of(f), arities, builtins, specials, issues))
                 else:
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("impl:bad_hdr", issues))
             else:
                 return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
         else:
             return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+
+# Audit the Wave-T11 default method bodies of a trait declaration exactly like impl methods, skipping the bare
+# method signatures beside them (a signature declares no body to audit).
+def xat_audit_trait_defaults(ms, arities, builtins, specials, issues):
+    if (pairp(ms) is None):
+        return issues
+    elif (pairp(head(ms)) and
+        symbolp(head(head(ms))) and
+        al_truthy(xat_is_trait_def_head(head(head(ms))))):
+        return xat_audit_trait_defaults(tail(ms), arities, builtins, specials, xat_audit_impl_clauses([head(ms)], arities, builtins, specials, issues))
+    else:
+        return xat_audit_trait_defaults(tail(ms), arities, builtins, specials, issues)
 
 # Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
 # body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
@@ -2120,8 +2217,13 @@ def xat_audit_impl_clauses(cls, arities, builtins, specials, issues):
         else:
             return xat_audit_impl_clauses(tail(cls), arities, builtins, specials, cons("impl:bad_method", issues))
 
-# Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+# Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature, accepting the Wave-T11
+# `:super <spec>` entries and default `(def m ((x a) ...) -> T body)` methods a trait body may carry.
 def xat_trait_sigs_ok_p(sigs):
+    return xat_trait_sigs_ok_loop(xat_trait_members(sigs, None))
+
+# Check the shape of every `:super`-filtered trait body entry.
+def xat_trait_sigs_ok_loop(sigs):
     if (sigs is None):
         return True
     elif (not pairp(sigs)):
@@ -2134,12 +2236,24 @@ def xat_trait_sigs_ok_p(sigs):
                     (
                         (
                             (
-                                (
-                                    (xat_trait_sigs_ok_p(tail(sigs)) if (xat_list_len(sg) >= 4) else None)
-                                    if pairp(head(tail(sg)))
-                                    else None
-                                )
-                                if al_truthy(xat_proper_list_p(head(tail(sg))))
+                                xat_trait_sigs_ok_loop(tail(sigs))
+                                if al_truthy((
+                                    (
+                                        (
+                                            (al_bool((xat_list_len(sg) >= 4)) if al_truthy(xat_proper_list_p(nth(2, sg))) else None)
+                                            if pairp(tail(tail(sg)))
+                                            else None
+                                        )
+                                        if (not (xat_def_hdr_sym(head(tail(sg))) is None))
+                                        else None
+                                    )
+                                    if al_truthy(xat_is_defun_head(head(sg)))
+                                    else (
+                                        (pairp(head(tail(sg))) and al_bool((xat_list_len(sg) >= 4)))
+                                        if al_truthy(xat_proper_list_p(head(tail(sg))))
+                                        else None
+                                    )
+                                ))
                                 else None
                             )
                             if pairp(tail(sg))
@@ -2314,7 +2428,13 @@ def xat_audit_tail_rec_loop(forms, bad):
             al_eq(head(f), sym("impl")) and
             pairp(tail(f)) and
             pairp(tail(tail(f)))):
-            return xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(tail(tail(f)), bad))
+            return xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(xat_impl_clauses_of(f), bad))
+        elif (pairp(f) and
+            symbolp(head(f)) and
+            al_eq(head(f), sym("trait")) and
+            pairp(tail(f)) and
+            pairp(tail(tail(f)))):
+            return xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(xat_trait_members(tail(tail(f)), None), bad))
         elif (pairp(f) and symbolp(head(f)) and al_truthy(xat_is_defun_head(head(f))) and pairp(tail(f))):
             hsym = xat_def_hdr_sym(head(tail(f)))
             if (hsym is None):
@@ -2768,6 +2888,49 @@ def xat_phase0_t9b_selfcheck():
 # Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
 # trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
 # malformed trait/impl declarations.
+# Verify the Phase 0 auditor handles Wave T11 syntax: `int`/`num` primitive type annotations, a trait header
+# carrying `:super <spec>`, default `(def ...)` methods inside a trait body, and parameterized
+# `(impl ((a Ord)) (Ord (list a)) ...)` blocks, while still catching real bugs inside both of the new shapes.
+def xat_phase0_t11_selfcheck():
+    ok_src = ("(struct xa-t11-pi (v int))\n" + "(struct xa-t11-pn (v num))\n" + "(trait (xa-t11-eq a) (xa-t11-eqp ((x a) (y a)) -> bool))\n" + "(trait (xa-t11-ord a) :super (xa-t11-eq a)\n" + "  (xa-t11-cmp ((x a) (y a)) -> int)\n" + "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n" + "(impl (xa-t11-ord i64)\n" + "  (def xa-t11-cmp ((x int) (y int)) -> int (fx- x y)))\n" + "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n" + "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int 0))\n" + "(def xa-t11-scale ((x num) (k num)) -> num (* x k))\n" + "(def (xa-t11-max (a xa-t11-ord)) ((x a) (y a)) -> a (if (xa-t11-lt x y) y x))\n")
+    bad_iss = xat_sc_audit(xa_std_parse_lisp(("(trait (xa-t11-ord a)\n" + "  (xa-t11-cmp ((x a) (y a)) -> int)\n" + "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n" + "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n" + "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int (fx+ 1 zz)))\n" + "(def xa-t11-call ((x int)) -> bool (xa-t11-lt x))\n")))
+    bad_def_iss = xat_sc_audit(xa_std_parse_lisp(("(trait (xa-t11-bad a) :super (xa-t11-eq a)\n" + "  (def xa-t11-dflt ((x a)) -> int (fx+ 1 ww)))\n")))
+    bad_tr = xat_audit_tail_rec(xa_std_parse_lisp(("(trait (xa-t11-num a)\n" + "  (def xa-t11-dbl ((x a)) -> int (if (fx= x 0) 0 (fx+ 1 (xa-t11-dbl (fx- x 1))))))\n" + "(impl ((a xa-t11-num)) (xa-t11-num (list a))\n" + "  (def xa-t11-tri ((x (list a))) -> int (fx+ 1 (xa-t11-tri x))))\n")))
+    bad_decl_iss = xat_sc_audit(xa_std_parse_lisp(("(trait (xa-t11-bad2 a) :super (xa-t11-eq a) (xa-t11-m))\n" + "(impl ((a xa-t11-bad2)) xa-t11-bad2 (def xa-t11-m ((x int)) -> int 1))\n")))
+    ok_err, ok_ar, ok_names, ok_tnames = xat_sc_positive("t11 positive", ok_src)
+    if al_truthy(ok_err):
+        return ok_err
+    elif (not al_num_eq(al_map_get_or(ok_ar, "make-xa-t11-pi", -1), 1)):
+        return "t11 misread an `int` struct field type as a second field"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "make-xa-t11-pn", -1), 1)):
+        return "t11 misread a `num` struct field type as a second field"
+    elif (member("xa-t11-ord", ok_tnames) is None):
+        return "t11 dropped the type name of a trait declaring a supertrait"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t11-cmp", -1), 2)):
+        return "t11 miscounted the declared arity of a trait method past a :super entry"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t11-lt", -1), 2)):
+        return "t11 miscounted the arity of a trait default method"
+    elif (member("xa-t11-lt", ok_names) is None):
+        return "t11 dropped a trait default method from the namespace audit"
+    elif ("def" in ok_ar):
+        return "t11 registered a trait default method under the `def` keyword"
+    elif (member("xa-t11-cmp:unbound:zz", bad_iss) is None):
+        return "t11 missed an unbound variable in a parameterized impl method body"
+    elif (member("xa-t11-call:arity:xa-t11-lt", bad_iss) is None):
+        return "t11 missed an under-applied call to a trait default method"
+    elif (member("xa-t11-dflt:unbound:ww", bad_def_iss) is None):
+        return "t11 missed an unbound variable in a trait default method body"
+    elif (member("xa-t11-dbl", bad_tr) is None):
+        return "t11 missed non-tail direct self-recursion in a trait default method"
+    elif (member("xa-t11-tri", bad_tr) is None):
+        return "t11 missed non-tail direct self-recursion in a parameterized impl method"
+    elif (member("trait:bad_hdr", bad_decl_iss) is None):
+        return "t11 accepted a trait method signature with no parameter list past a :super entry"
+    elif (member("impl:bad_hdr", bad_decl_iss) is None):
+        return "t11 accepted a parameterized impl with no (Trait Type) header"
+    else:
+        return None
+
 def xat_phase0_t9c_selfcheck():
     ok_src = ("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" + "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n" + "(impl (xa-t9c-ord i64)\n" + "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n" + "(impl (xa-t9c-show sym)\n" + "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n" + "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n" + "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n")
     bad_iss = xat_sc_audit(xa_std_parse_lisp(("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" + "(impl (xa-t9c-ord i64)\n" + "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n" + "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n")))
@@ -4165,6 +4328,7 @@ def xat_run_phase0(cfg):
                     t9a_sc = xat_phase0_t9a_selfcheck()
                     t9b_sc = xat_phase0_t9b_selfcheck()
                     t9c_sc = xat_phase0_t9c_selfcheck()
+                    t11_sc = xat_phase0_t11_selfcheck()
                     sl_sc = xat_phase0_size_lint_selfcheck()
                     obj_err = (
                         None
@@ -4174,6 +4338,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
                             al_truthy(sl_sc))
                         else xat_objdump_selfcheck()
                     )
@@ -4185,6 +4350,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
                             al_truthy(sl_sc) or
                             al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
@@ -4197,6 +4363,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
                             al_truthy(sl_sc) or
                             al_truthy(obj_err) or
                             al_truthy(embed_err))
@@ -4212,6 +4379,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
                             al_truthy(sl_sc) or
                             al_truthy(obj_err) or
                             al_truthy(embed_err) or
@@ -4226,6 +4394,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
                             al_truthy(sl_sc) or
                             al_truthy(obj_err) or
                             al_truthy(embed_err) or
@@ -4247,6 +4416,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave T9B auditor self-check: " + t9b_sc)
                     elif (not (t9c_sc is None)):
                         return ("Phase 0 Wave T9C auditor self-check: " + t9c_sc)
+                    elif (not (t11_sc is None)):
+                        return ("Phase 0 Wave T11 auditor self-check: " + t11_sc)
                     elif (not (sl_sc is None)):
                         return ("Phase 0 size-lint self-check: " + sl_sc)
                     elif al_truthy(obj_err):

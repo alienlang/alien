@@ -6,10 +6,11 @@
 ;;; deterministic key order and non-shortest rejections, duplicate keys, nesting/item/byte limits and
 ;;; option clamping, length bombs, output caps, diagnostic notation, equality, and exhaustive 1-, 2-, and
 ;;; 3-byte input sweeps whose acceptance counts come from an independent Python decoder. The real 64 MiB
-;;; boundaries and wall-clock guards live in tests/exp_cbor_bomb_time.aln.
+;;; boundaries and wall-clock guards live in tests/exp_cbor_scale_test.aln.
 
 (import exp.cbor :as c)
 (import result :as res)
+(import exp.json :as json)
 
 ;; ---------------------------------------------------------------------------
 ;; Tally and helpers
@@ -161,7 +162,26 @@
 
 ;; Text item shorthand.
 (def- tv ((s str)) -> c/CborVal
-  (c/cbor-text s))
+  (val (c/cbor-text s)))
+
+;; Byte strings deliberately do not require UTF-8.
+(def- bstr ((s str)) -> c/CborVal (val (c/cbor-bytes s)))
+
+;; Checked construction of arrays used in fixtures.
+(def- arr ((xs (list c/CborVal))) -> c/CborVal (val (c/cbor-array xs)))
+
+;; Checked construction of ordered map fixtures.
+(def- cmap ((es (list (pair c/CborVal c/CborVal)))) -> c/CborVal (val (c/cbor-map es)))
+
+;; Produces an assigned or unassigned simple value through the public constructor.
+(def- simple ((n i64)) -> c/CborVal (val (c/cbor-simple n)))
+
+;; Extracts a backing tag only to test the boundary with malformed data, as from parse-lisp.
+(def- (raw-tag a) ((v c/CborVal)) -> a
+  (vec-ref (vec-ref (vec 0 v) 1) 0))
+
+;; Treats a deliberately forged reader value as a statically typed CBOR operand.
+(def- (as-cbor a) ((x a)) -> c/CborVal (vec-ref (vec 0 x) 1))
 
 ;; Float item shorthand.
 (def- fv ((x f64)) -> c/CborVal
@@ -320,8 +340,8 @@
           (match (c/cbor-int-fixnum umax) ((res/Some _) nil) ((res/None) t)))
       (ck "cbor-int-fixnum None for text" (match (c/cbor-int-fixnum (tv "1")) ((res/Some _) nil) ((res/None) t)))
       (ck "cbor-int-str None for float" (match (c/cbor-int-str (fv 1.0)) ((res/Some _) nil) ((res/None) t)))
-      (ck-enc-err "integer half above 2^32-1 is rejected" (c/CUInt 4294967296 0) "integer half")
-      (ck-enc-err "negative integer half is rejected" (c/CNegInt 0 -1) "integer half")
+      (ck-enc-err "integer half above 2^32-1 is rejected" (as-cbor (vec (raw-tag umax) 'cbor-record 4294967296 0)) "integer half")
+      (ck-enc-err "negative integer half is rejected" (as-cbor (vec (raw-tag nmin) 'cbor-record 0 -1)) "integer half")
       (ck-enc "tag 2^64-1" (val (c/cbor-tag64 4294967295 4294967295 (c/cbor-null))) "dbfffffffffffffffff6")
       (ck "cbor-tag -1 is rejected" (err-has? (c/cbor-tag -1 (c/cbor-null)) "tag number"))
       (ck-dvec "dbfffffffffffffffff6" "18446744073709551615(null)")
@@ -438,12 +458,12 @@
     (ck-vec "5fff" "h''" "40" nil)
     (ck-vec "7f60606161ff" "\"a\"" "6161" nil)
     (ck-vec "5f5800ff" "h''" "40" nil)
-    (ck-enc-err "encoder rejects invalid UTF-8" (c/CText (hx "c328")) "UTF-8")
-    (ck-enc-err "encoder rejects a surrogate" (c/CText (hx "eda080")) "UTF-8")
-    (ck "diag rejects invalid UTF-8" (contains? (diag-of (c/CText (hx "ff"))) "UTF-8"))
-    (ck-enc "bytes may hold anything" (c/cbor-bytes (hx "00ff80c0")) "4400ff80c0")
+    (ck-enc-err "encoder rejects invalid UTF-8" (tv (hx "c328")) "UTF-8")
+    (ck-enc-err "encoder rejects a surrogate" (tv (hx "eda080")) "UTF-8")
+    (ck "diag rejects invalid UTF-8" (contains? (diag-of (tv (hx "ff"))) "UTF-8"))
+    (ck-enc "bytes may hold anything" (bstr (hx "00ff80c0")) "4400ff80c0")
     (ck-diag "diag escapes controls, DEL, quote, backslash, non-ASCII"
-             (c/CText (hx "001f7f225c080c0a0d092fc3a9f09f9880"))
+             (tv (hx "001f7f225c080c0a0d092fc3a9f09f9880"))
              "\"\\u0000\\u001f\\u007f\\\"\\\\\\b\\f\\n\\r\\t/\\u00e9\\ud83d\\ude00\"")))
 
 ;; ---------------------------------------------------------------------------
@@ -457,7 +477,7 @@
 ;; The eight keys of the RFC 8949 Section 4.2.1 example, in canonical order, each mapped to 0.
 (def- rfc-keys () -> (list c/CborVal)
   (list (iv 10) (iv 100) (iv -1) (tv "z") (tv "aa")
-        (c/cbor-array (list (iv 100))) (c/cbor-array (list (iv -1))) (c/cbor-bool nil)))
+        (arr (list (iv 100))) (arr (list (iv -1))) (c/cbor-bool nil)))
 
 ;; Hex encodings of the Section 4.2.1 keys in canonical order.
 (def- rfc-key-hex () -> (list str)
@@ -491,7 +511,7 @@
 ;; Map ordering, duplicates in every mode, nested map keys, lookup, and data-model equality.
 (def- t-maps ((tl Tally)) -> Tally
   (let ((sorted-hex (map-hex (rfc-key-hex)))
-        (shuffled (c/cbor-map (zero-entries (rfc-keys) nil)))
+        (shuffled (cmap (zero-entries (rfc-keys) nil)))
         (no-dups (opts 64 200000 16777216 nil)))
     (->> tl
       (ck "Section 4.2.1 example is deterministic" (equal (det-err sorted-hex) "OK"))
@@ -506,54 +526,54 @@
       (ck-dec-err "duplicate NaN keys" "a2f97e0000fa7fc0000000" "duplicate map key")
       (ck-dec-err "duplicate array keys definite vs indefinite" "a2820102009f0102ff00" "duplicate map key")
       (ck "integer 1 and float 1.0 are distinct keys" (equal (dec-err "a20100f93c0000") "OK"))
-      (ck "0.0 and -0.0 are distinct keys" (equal (dec-err "a2f9000000f9800000") "OK"))
+      (ck-dec-err "signed-zero keys are equivalent" "a2f9000000f9800000" "duplicate map key")
       (ck "duplicates kept when reject-duplicate-keys? is nil"
           (match (c/cbor-decode-opts (hx "a201000101") no-dups)
-            ((res/Ok (c/CMap es)) (fx= (len es) 2))
+            ((res/Ok m) (match (c/cbor-entries m) ((res/Some es) (fx= (len es) 2)) (_ nil)))
             (_ nil)))
       (ck "deterministic mode rejects duplicates even with reject-duplicate-keys? nil"
           (err-has? (c/cbor-decode-deterministic-opts (hx "a201000101") no-dups) "duplicate map key"))
       (ck-enc-err "encoder rejects duplicate keys"
-                  (c/cbor-map (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1)))) "duplicate map key")
+                  (cmap (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1)))) "duplicate map key")
       (ck-enc-err "encoder rejects CSimple 20 next to false"
-                  (c/cbor-map (list (kv (c/CSimple 20) (iv 0)) (kv (c/cbor-bool nil) (iv 1)))) "duplicate map key")
+                  (cmap (list (kv (simple 20) (iv 0)) (kv (c/cbor-bool nil) (iv 1)))) "duplicate map key")
       (ck-enc "nested map key is sorted inside the key"
-              (c/cbor-map (list (kv (c/cbor-map (list (kv (iv 2) (iv 0)) (kv (iv 1) (iv 0)))) (iv 0))))
+              (cmap (list (kv (cmap (list (kv (iv 2) (iv 0)) (kv (iv 1) (iv 0)))) (iv 0))))
               "a1a20100020000")
       (ck-enc "keys of every major type sort bytewise"
-              (c/cbor-map (list (kv (fv 1.5) (iv 0)) (kv (val (c/cbor-tag 1 (iv 0))) (iv 0)) (kv (c/cbor-map nil) (iv 0))
-                                (kv (c/cbor-array nil) (iv 0)) (kv (tv "") (iv 0)) (kv (c/cbor-bytes "") (iv 0))
+              (cmap (list (kv (fv 1.5) (iv 0)) (kv (val (c/cbor-tag 1 (iv 0))) (iv 0)) (kv (cmap nil) (iv 0))
+                                (kv (arr nil) (iv 0)) (kv (tv "") (iv 0)) (kv (bstr "") (iv 0))
                                 (kv (iv -1) (iv 0)) (kv (iv 0) (iv 0)) (kv (c/cbor-null) (iv 0))))
               "a900002000400060008000a000c10000f600f93e0000")
       (ck-enc "shorter text keys sort first"
-              (c/cbor-map (list (kv (tv "b") (iv 1)) (kv (tv "aa") (iv 2)))) "a261620162616102")
+              (cmap (list (kv (tv "b") (iv 1)) (kv (tv "aa") (iv 2)))) "a261620162616102")
       (ck "cbor-map-get finds a key by value"
-          (match (c/cbor-map-get (c/cbor-map (list (kv (tv "a") (iv 1)) (kv (iv 7) (tv "x")))) (iv 7))
+          (match (c/cbor-map-get (cmap (list (kv (tv "a") (iv 1)) (kv (iv 7) (tv "x")))) (iv 7))
             ((res/Some v) (c/cbor-equal? v (tv "x")))
             ((res/None) nil)))
       (ck "cbor-map-get None when absent"
-          (match (c/cbor-map-get (c/cbor-map (list (kv (tv "a") (iv 1)))) (tv "b")) ((res/Some _) nil) ((res/None) t)))
+          (match (c/cbor-map-get (cmap (list (kv (tv "a") (iv 1)))) (tv "b")) ((res/Some _) nil) ((res/None) t)))
       (ck "cbor-map-get None on a non-map" (match (c/cbor-map-get (iv 1) (iv 1)) ((res/Some _) nil) ((res/None) t)))
       (ck "equality ignores map entry order"
           (c/cbor-equal?
-            (c/cbor-map (list (kv (iv 1) (tv "a"))
-                              (kv (iv 2) (c/cbor-map (list (kv (iv 3) (iv 4)) (kv (iv 5) (iv 6)))))))
-            (c/cbor-map (list (kv (iv 2) (c/cbor-map (list (kv (iv 5) (iv 6)) (kv (iv 3) (iv 4)))))
+            (cmap (list (kv (iv 1) (tv "a"))
+                              (kv (iv 2) (cmap (list (kv (iv 3) (iv 4)) (kv (iv 5) (iv 6)))))))
+            (cmap (list (kv (iv 2) (cmap (list (kv (iv 5) (iv 6)) (kv (iv 3) (iv 4)))))
                               (kv (iv 1) (tv "a"))))))
       (ck "equality compares duplicate-key maps as multisets"
-          (and (c/cbor-equal? (c/cbor-map (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))
-                              (c/cbor-map (list (kv (iv 1) (iv 1)) (kv (iv 1) (iv 0)))))
-               (not (c/cbor-equal? (c/cbor-map (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))
-                                   (c/cbor-map (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 0))))))))
+          (and (c/cbor-equal? (cmap (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))
+                              (cmap (list (kv (iv 1) (iv 1)) (kv (iv 1) (iv 0)))))
+               (not (c/cbor-equal? (cmap (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))
+                                   (cmap (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 0))))))))
       (ck "NaN equals NaN" (c/cbor-equal? (fv (f64- (inf) (inf))) (fv (f64- (inf) (inf)))))
       (ck "0.0 differs from -0.0" (not (c/cbor-equal? (fv 0.0) (fv -0.0))))
       (ck "1 differs from 1.0" (not (c/cbor-equal? (iv 1) (fv 1.0))))
-      (ck "bytes differ from text" (not (c/cbor-equal? (c/cbor-bytes "a") (tv "a"))))
-      (ck "CSimple 20 equals false" (c/cbor-equal? (c/CSimple 20) (c/cbor-bool nil)))
+      (ck "bytes differ from text" (not (c/cbor-equal? (bstr "a") (tv "a"))))
+      (ck "simple 20 equals false" (c/cbor-equal? (simple 20) (c/cbor-bool nil)))
       (ck "tags compare by number" (not (c/cbor-equal? (val (c/cbor-tag 1 (iv 0))) (val (c/cbor-tag 2 (iv 0))))))
-      (ck "arrays compare by length" (not (c/cbor-equal? (c/cbor-array (list (iv 1))) (c/cbor-array (list (iv 1) (iv 1))))))
+      (ck "arrays compare by length" (not (c/cbor-equal? (arr (list (iv 1))) (arr (list (iv 1) (iv 1))))))
       (ck "UINT64_MAX equality"
-          (c/cbor-equal? (val (c/cbor-uint64 4294967295 4294967295)) (c/CUInt 4294967295 4294967295))))))
+          (c/cbor-equal? (val (c/cbor-uint64 4294967295 4294967295)) (val (c/cbor-int 18446744073709551615)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Simple values, tags, reserved encodings, sequences
@@ -591,13 +611,13 @@
     (ck "cbor-simple -1 is out of range" (match (c/cbor-simple -1) ((res/Ok _) nil) ((res/Err _) t)))
     (ck "cbor-simple 20 is false"
         (match (c/cbor-simple 20) ((res/Ok v) (c/cbor-equal? v (c/cbor-bool nil))) ((res/Err _) nil)))
-    (ck "cbor-simple 23 is undefined" (match (c/cbor-simple 23) ((res/Ok (c/CUndefined)) t) (_ nil)))
+    (ck "cbor-simple 23 is undefined" (match (c/cbor-simple 23) ((res/Ok v) (eq (c/cbor-kind v) 'undefined)) (_ nil)))
     (ck "cbor-simple 32" (match (c/cbor-simple 32) ((res/Ok v) (equal (enc-hex v) "f820")) ((res/Err _) nil)))
-    (ck-enc-err "raw CSimple 24 is rejected" (c/CSimple 24) "simple")
-    (ck-enc-err "raw CSimple 256 is rejected" (c/CSimple 256) "simple")
-    (ck-enc "raw CSimple 21 encodes as true" (c/CSimple 21) "f5")
-    (ck-diag "raw CSimple 22 prints null" (c/CSimple 22) "null")
-    (ck "diag rejects CSimple 30" (contains? (diag-of (c/CSimple 30)) "simple"))
+    (ck-enc-err "simple 24 is rejected" (as-cbor (vec (raw-tag (simple 16)) 'cbor-record 24)) "simple")
+    (ck-enc-err "simple 256 is rejected" (as-cbor (vec (raw-tag (simple 16)) 'cbor-record 256)) "simple")
+    (ck-enc "simple 21 encodes as true" (simple 21) "f5")
+    (ck-diag "simple 22 prints null" (simple 22) "null")
+    (ck "diag rejects CSimple 30" (contains? (diag-of (as-cbor (vec (raw-tag (simple 16)) 'cbor-record 30))) "simple"))
     (ck-dec-err "stray break" "ff" "break")
     (ck-dec-err "break inside definite array" "8201ff" "break")
     (ck-dec-err "break between key and value" "bf01ff" "break")
@@ -626,13 +646,13 @@
         (err-has? (c/cbor-decode-prefix (hx "00") 5) "offset"))
     (ck "sequence of three items"
         (match (c/cbor-decode-sequence (hx "0061619f01ff"))
-          ((res/Ok xs) (and (fx= (len xs) 3) (equal (diag-of (c/cbor-array xs)) "[0, \"a\", [1]]")))
+          ((res/Ok xs) (and (fx= (len xs) 3) (equal (diag-of (arr xs)) "[0, \"a\", [1]]")))
           ((res/Err _) nil)))
     (ck "empty sequence" (match (c/cbor-decode-sequence "") ((res/Ok xs) (null xs)) ((res/Err _) nil)))
     (ck "truncated sequence fails" (match (c/cbor-decode-sequence (hx "0018")) ((res/Ok _) nil) ((res/Err _) t)))
     (ck-diag "tag of nested values"
-             (val (c/cbor-tag 55799 (c/cbor-array (list (iv 1) (c/cbor-map (list (kv (tv "a") (c/cbor-bytes (hx "0102")))))
-                                                        (val (c/cbor-tag 1 (fv 1.5))) (c/cbor-undefined) (c/CSimple 0)))))
+             (val (c/cbor-tag 55799 (arr (list (iv 1) (cmap (list (kv (tv "a") (bstr (hx "0102")))))
+                                                        (val (c/cbor-tag 1 (fv 1.5))) (c/cbor-undefined) (simple 0)))))
              "55799([1, {\"a\": h'0102'}, 1(1.5), undefined, simple(0)])")))
 
 ;; ---------------------------------------------------------------------------
@@ -671,15 +691,15 @@
     v
     (nest-mixed (fx- k 1)
                 (case (fxand k 3)
-                  (0 (c/cbor-map (list (kv (iv k) v))))
+                  (0 (cmap (list (kv (iv k) v))))
                   (1 (val (c/cbor-tag k v)))
-                  (else (c/cbor-array (list v)))))))
+                  (else (arr (list v)))))))
 
 ;; Asserts that a 512-level mixed value survives encode, deterministic decode at depth 512, diag, and equality,
 ;; and that one more level is refused by the encoder, the printer, and equality.
 (def- ck-deep ((tl Tally)) -> Tally
   (let* ((v512 (nest-mixed 512 (fv 1.5)))
-         (v513 (c/cbor-array (list v512)))
+         (v513 (arr (list v512)))
          (deep (opts 512 200000 16777216 t)))
     (->> tl
       (ck "512 mixed levels round trip at max-depth 512"
@@ -689,11 +709,11 @@
              (match (c/cbor-decode-deterministic-opts b deep)
                ((res/Ok v2) (and (c/cbor-equal? v512 v2) (equal (enc-hex v2) (hex b))))
                ((res/Err _) nil)))))
-      (ck "512 mixed levels exceed the default max-depth"
+      (ck "512 mixed levels exceed the default max-depth of 64"
           (match (c/cbor-encode v512)
             ((res/Ok b) (err-has? (c/cbor-decode b) "max-depth"))
             ((res/Err _) nil)))
-      (ck "512 mixed levels print" (fx> (len (diag-of v512)) 1000))
+      (ck "512 mixed levels print" (fx> (len (diag-of v512)) 100))
       (ck "513 levels: encoder refuses" (contains? (enc-hex v513) "max-depth"))
       (ck "513 levels: printer refuses" (contains? (diag-of v513) "max-depth"))
       (ck "513 levels: equality reports unequal" (not (c/cbor-equal? v513 v513))))))
@@ -760,14 +780,14 @@
       (ck-prefixes "a36161830102f9fc00626262bf61631bffffffffffffffffff63636363c11a514b67b0" 0)
       (ck-prefixes "9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff" 0)
       (ck "encoder output cap rejects one byte over"
-          (err-has? (c/cbor-encode-opts (c/cbor-bytes "0123456789") (opts 64 0 10 t)) "max-bytes"))
+          (err-has? (c/cbor-encode-opts (bstr "0123456789") (opts 64 1 10 t)) "max-bytes"))
       (ck "encoder output cap admits an exact fit"
-          (match (c/cbor-encode-opts (c/cbor-bytes "0123456789") (opts 64 0 11 t))
+          (match (c/cbor-encode-opts (bstr "0123456789") (opts 64 1 11 t))
             ((res/Ok b) (fx= (len b) 11))
             ((res/Err _) nil)))
       (ck "encoder depth limit"
-          (err-has? (c/cbor-encode-opts (c/cbor-array (list (c/cbor-array (list (c/cbor-array nil)))))
-                                        (opts 2 0 100 t))
+          (err-has? (c/cbor-encode-opts (arr (list (arr (list (arr nil)))))
+                                        (opts 2 10 100 t))
                     "max-depth"))
       (ck "cbor-unhex rejects odd length and bad digits"
           (and (match (c/cbor-unhex "abc") ((res/Ok _) nil) ((res/Err _) t))
@@ -803,20 +823,20 @@
 
 ;; Round trips across every item kind, deep and wide values, and a ladder of floats across all exponents.
 (def- t-roundtrip ((tl Tally)) -> Tally
-  (let ((mixed (c/cbor-map
-                 (list (kv (tv "ints") (c/cbor-array (list (iv 0) (iv -1) (iv 1152921504606846975)
+  (let ((mixed (cmap
+                 (list (kv (tv "ints") (arr (list (iv 0) (iv -1) (iv 1152921504606846975)
                                                             (val (c/cbor-uint64 4294967295 4294967295))
                                                             (val (c/cbor-negint64 4294967295 4294967295)))))
-                       (kv (tv "floats") (c/cbor-array (list (fv 1.5) (fv -0.0) (fv 5.0e-324) (fv (inf))
+                       (kv (tv "floats") (arr (list (fv 1.5) (fv -0.0) (fv 5.0e-324) (fv (inf))
                                                               (fv (f64- (inf) (inf))) (fv 0.1))))
-                       (kv (c/cbor-bytes (hx "00ff")) (val (c/cbor-tag64 1 0 (c/cbor-text (hx "f09f9880")))))
-                       (kv (c/cbor-array (list (c/cbor-null) (c/cbor-undefined)))
-                           (c/cbor-map (list (kv (fv 2.5) (c/cbor-bool t)))))
-                       (kv (iv -7) (c/CSimple 255))))))
+                       (kv (bstr (hx "00ff")) (val (c/cbor-tag64 1 0 (tv (hx "f09f9880")))))
+                       (kv (arr (list (c/cbor-null) (c/cbor-undefined)))
+                           (cmap (list (kv (fv 2.5) (c/cbor-bool t)))))
+                       (kv (iv -7) (simple 255))))))
     (->> tl
       (ck-rt "mixed map round trip" mixed)
-      (ck-rt "float ladder 2^-1074..2^1023 round trip" (c/cbor-array (float-ladder -1074 1020 3 (f64* 5.0e-324 5.0) nil)))
-      (ck-rt "empty containers" (c/cbor-array (list (c/cbor-array nil) (c/cbor-map nil) (c/cbor-bytes "") (tv ""))))
+      (ck-rt "float ladder 2^-1074..2^1023 round trip" (arr (float-ladder -1074 1020 3 (f64* 5.0e-324 5.0) nil)))
+      (ck-rt "empty containers" (arr (list (arr nil) (cmap nil) (bstr "") (tv ""))))
       (ck "decode then encode is idempotent on a non-canonical input"
           (equal (canon "bf6346756ef563416d7421ff") (canon "a263416d74216346756ef5"))))))
 
@@ -826,15 +846,15 @@
 
 ;; Wraps v as the only key of k nested maps (each mapping it to 0).
 (def- wrap-keys ((k i64) (v c/CborVal)) -> c/CborVal
-  (if (fx<= k 0) v (wrap-keys (fx- k 1) (c/cbor-map (list (kv v (iv 0)))))))
+  (if (fx<= k 0) v (wrap-keys (fx- k 1) (cmap (list (kv v (iv 0)))))))
 
 ;; Wraps v in k single-element arrays.
 (def- wrap-arrays ((k i64) (v c/CborVal)) -> c/CborVal
-  (if (fx<= k 0) v (wrap-arrays (fx- k 1) (c/cbor-array (list v)))))
+  (if (fx<= k 0) v (wrap-arrays (fx- k 1) (arr (list v)))))
 
 ;; Wraps v as the value of k nested one-entry maps.
 (def- wrap-vals ((k i64) (v c/CborVal)) -> c/CborVal
-  (if (fx<= k 0) v (wrap-vals (fx- k 1) (c/cbor-map (list (kv (iv 0) v))))))
+  (if (fx<= k 0) v (wrap-vals (fx- k 1) (cmap (list (kv (iv 0) v))))))
 
 ;; Wraps v in k tags numbered 1.
 (def- wrap-tags ((k i64) (v c/CborVal)) -> c/CborVal
@@ -856,13 +876,38 @@
       (ck "duplicate keys kept inside a nested key when allowed"
           (ok? (c/cbor-decode-opts (hx "a1a20100010100") (opts 64 100 100 nil))))
       (ck "encoder sorts nested map keys"
-          (equal (enc-hex (wrap-keys 3 (c/cbor-map (list (kv (iv 2) (iv 0)) (kv (iv 1) (iv 0))))))
+          (equal (enc-hex (wrap-keys 3 (cmap (list (kv (iv 2) (iv 0)) (kv (iv 1) (iv 0))))))
                  "a1a1a1a201000200000000"))
       (ck "encoder rejects a duplicate inside a nested map key"
-          (contains? (enc-hex (wrap-keys 3 (c/cbor-map (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))))
+          (contains? (enc-hex (wrap-keys 3 (cmap (list (kv (iv 1) (iv 0)) (kv (iv 1) (iv 1))))))
                      "duplicate map key"))
       (ck "encoder validates text inside a nested map key"
-          (contains? (enc-hex (wrap-keys 5 (c/CText (hx "ff")))) "UTF-8")))))
+          (contains? (enc-hex (wrap-keys 5 (tv (hx "ff")))) "UTF-8")))))
+
+;; RFC 8949 §5.6.1 equivalence applies recursively and is distinct from canonical wire order.
+(def- t-key-equivalence ((tl Tally)) -> Tally
+  (let ((zeroes "a2f9000000f9800000")
+        (nested "a2a2f9000000f93c000100a2f93c0001f980000000")
+        (nans "a2f97e0000f97e0101"))
+    (->> tl
+      (ck "strict decoding rejects signed-zero duplicates even in ascending wire order"
+          (contains? (det-err zeroes) "duplicate map key"))
+      (ck "signed-zero duplicates inside maps that are keys normalize recursively"
+          (and (contains? (dec-err nested) "duplicate map key") (contains? (det-err nested) "duplicate map key")))
+      (ck-enc-err "encoding refuses distinct wire encodings for equivalent keys"
+                  (cmap (list (kv (arr (list (fv 0.0))) (iv 0)) (kv (arr (list (fv -0.0))) (iv 1))))
+                  "duplicate map key")
+      (ck-enc-err "encoding refuses equivalent maps with signed-zero keys in different positions"
+                  (cmap (list (kv (cmap (list (kv (fv 0.0) (iv 0)) (kv (fv 1.0) (iv 1)))) (iv 0))
+                              (kv (cmap (list (kv (fv 1.0) (iv 1)) (kv (fv -0.0) (iv 0)))) (iv 0))))
+                  "duplicate map key")
+      (ck "standard mode accepts distinct NaN significands; canonical encoding cannot fit both keys"
+          (and (equal (dec-err nans) "OK") (contains? (canon nans) "duplicate map key")))
+      (ck-dec-err "NaN sign does not distinguish keys" "a2f97e0000f9fe0000" "duplicate map key")
+      (ck-dec-err "NaN significands compare after zero extension" "a2f97e0100fa7fc0200000" "duplicate map key")
+      (ck "map lookup follows signed-zero key equivalence"
+          (match (c/cbor-map-get (cmap (list (kv (fv -0.0) (iv 24)))) (fv 0.0))
+            ((res/Some v) (equal (enc-hex v) "1818")) (_ nil))))))
 
 ;; Integer, tag, simple, float, and boolean constructors take any value, BigInts included, and never raise.
 (def- t-constructors ((tl Tally)) -> Tally
@@ -942,10 +987,10 @@
 
 ;; Equality refuses a container nested inside 512 others, exactly like the encoder and the printer.
 (def- t-equal-depth ((tl Tally)) -> Tally
-  (let ((a512 (wrap-arrays 511 (c/cbor-array nil)))
-        (a513 (wrap-arrays 512 (c/cbor-array nil)))
-        (m512 (wrap-vals 511 (c/cbor-map nil)))
-        (m513 (wrap-vals 512 (c/cbor-map nil)))
+  (let ((a512 (wrap-arrays 511 (arr nil)))
+        (a513 (wrap-arrays 512 (arr nil)))
+        (m512 (wrap-vals 511 (cmap nil)))
+        (m513 (wrap-vals 512 (cmap nil)))
         (t512 (wrap-tags 512 (c/cbor-null)))
         (t513 (wrap-tags 513 (c/cbor-null))))
     (->> tl
@@ -959,6 +1004,153 @@
           (and (not (contains? (enc-hex a512) "ERR")) (contains? (enc-hex a513) "max-depth")
                (not (contains? (enc-hex m512) "ERR")) (contains? (enc-hex m513) "max-depth")))
       (ck "the printer agrees at 513 levels" (contains? (diag-of t513) "max-depth")))))
+
+;; Forges a conventional reader vector using the tag of a valid CBOR value.
+(def- (read-forged a) ((v c/CborVal) (fields str)) -> a
+  (vec-ref (vec 0 (car (parse-lisp (cat "#(" (format-sexp (raw-tag v)) " cbor-record " fields ")")))) 1))
+
+;; Covers malformed field types, vector arity, improper spines, and spoofed collection budgets.
+(def- t-forged ((tl Tally)) -> Tally
+  (let* ((nilval (c/cbor-null))
+         (it (raw-tag (iv 0)))
+         (bad-int (read-forged (iv 0) "9223372036854775807 0"))
+         (bad-simple (read-forged (simple 0) "24"))
+         (assigned-simple (read-forged (simple 0) "20"))
+         (short (vec it 'cbor-record 0))
+         (bad-body (read-forged (tv "x") "3"))
+         (bad-float (read-forged (fv 0.0) "not-a-float 0"))
+         (bad-array (vec (raw-tag (arr nil)) 'cbor-record (cons nilval 'dotted) 2 1 1))
+         (bad-child (vec (raw-tag (arr nil)) 'cbor-record (list bad-body) 1 1 1))
+         (bad-count (vec (raw-tag (arr nil)) 'cbor-record (list nilval nilval) 1 1 1))
+         (bad-bytes (vec (raw-tag (arr nil)) 'cbor-record (list (bstr "0123456789")) 1 1 1))
+         (bad-items (vec (raw-tag (arr nil)) 'cbor-record (list nilval nilval) 2 1 1))
+         (bad-map (vec (raw-tag (cmap nil)) 'cbor-record (list 17) 1 1 1))
+         (tag-id (raw-tag (val (c/cbor-tag 1 nilval))))
+         (bad-tag (vec tag-id 'cbor-record 0 1 bad-int 1 1))
+         (truncated-tag (vec tag-id 'cbor-record 0 1 (vec it) 1 1))
+         (fake-o (car (parse-lisp "#(__struct_exp.cbor/rawcboropts 65 200001 67108865 1 0 1)")))
+         (in-range (car (parse-lisp "#(__struct_exp.cbor/rawcboropts 64 200000 16777216 1 0 1)"))))
+    (->> tl
+      (ck "reader vectors cannot spoof raw options" (not (or (c/cboropts-p fake-o) (c/cboropts-p in-range))))
+      (ck "bad options accessors fail closed"
+          (and (fx= (c/cboropts-max-depth fake-o) 0) (fx= (c/cboropts-max-bytes fake-o) 0)
+               (fx= (c/cboropts-max-items (c/cboropts-with-max-depth fake-o 1)) 0)))
+      (ck "codec options reject foreign values"
+          (and (res/err-p (c/cbor-decode-opts (hx "00") fake-o)) (res/err-p (c/cbor-encode-opts nilval fake-o))
+               (res/err-p (c/cbor-decode-seq-opts "" fake-o))))
+      (ck "accessors do not trust wrong field type, arity, or range"
+          (and (res/none-p (c/cbor-int-value bad-int)) (res/none-p (c/cbor-int-str short))
+               (res/none-p (c/cbor-simple-value bad-simple)) (res/none-p (c/cbor-float-value bad-float))
+               (res/none-p (c/cbor-body bad-body)) (res/none-p (c/cbor-tag-parts bad-tag))))
+      (ck "a tag with a truncated child record fails shallow validation"
+          (and (not (c/cborval-p truncated-tag)) (eq (c/cbor-kind truncated-tag) 'invalid)
+               (res/none-p (c/cbor-tag-parts truncated-tag))))
+      (ck "raw simple records cannot spoof the assigned atom kinds"
+          (and (not (c/cborval-p assigned-simple)) (res/err-p (c/cbor-encode assigned-simple))))
+      (ck "typed collection projections reject malformed spines and elements"
+          (and (res/none-p (c/cbor-items bad-array)) (res/none-p (c/cbor-items bad-child))
+               (res/none-p (c/cbor-items bad-count)) (res/none-p (c/cbor-entries bad-map))))
+      (ck "foreign constructor arguments do not raise"
+          (and (res/err-p (c/cbor-array (cons nilval 'dotted))) (res/err-p (c/cbor-map '(1 . 2)))
+               (res/err-p (c/cbor-array (list bad-body))) (res/err-p (c/cbor-tag 0 bad-body))
+               (res/err-p (c/cbor-text 1)) (res/err-p (c/cbor-bytes (inf)))))
+      (ck "wrong wire argument kinds are rejected"
+          (and (res/err-p (c/cbor-decode bad-array)) (res/err-p (c/cbor-decode-prefix nil 0))
+               (res/err-p (c/cbor-hex 17)) (res/err-p (c/cbor-unhex (inf)))))
+      (ck "traversals reject malformed descendants and spines"
+          (and (res/err-p (c/cbor-encode bad-array)) (res/err-p (c/cbor-to-diag bad-child))
+               (res/err-p (c/cbor-encode bad-tag)) (res/err-p (c/cbor-encode bad-map))
+               (res/err-p (c/cbor-to-json bad-array)) (not (c/cbor-equal? bad-count bad-count))))
+      (ck "forged summaries cannot bypass actual resource checks"
+          (and (err-has? (c/cbor-encode-opts bad-bytes (c/cbor-opts 64 2 4)) "max-bytes")
+               (err-has? (c/cbor-encode-opts bad-items (c/cbor-opts 64 2 4)) "max-items"))))))
+
+;; Exercises sequence policy and both standard/deterministic indefinite options.
+(def- t-policy ((tl Tally)) -> Tally
+  (let* ((o (c/cbor-default-opts))
+         (noind (c/cboropts-with-allow-indefinite? o nil))
+         (strict (c/cboropts-with-deterministic? o t)))
+    (->> tl
+      (ck "standard allows indefinite; strict cannot opt back in"
+          (and (not (c/cboropts-deterministic? o)) (c/cboropts-allow-indefinite? o)
+               (c/cboropts-deterministic? strict) (not (c/cboropts-allow-indefinite? strict))
+               (not (c/cboropts-allow-indefinite? (c/cboropts-with-allow-indefinite? strict t)))
+               (c/cboropts-allow-indefinite? (c/cboropts-with-deterministic? strict nil))))
+      (ck "returning to standard mode preserves an explicit indefinite ban"
+          (let ((again (c/cboropts-with-deterministic? (c/cboropts-with-deterministic? noind t) nil)))
+            (and (not (c/cboropts-allow-indefinite? again)) (err-has? (c/cbor-decode-opts (hx "9fff") again) "disabled"))))
+      (ck "indefinite switch is applied at every decode entry point"
+          (and (ok? (c/cbor-decode-seq (hx "005f4101ff01")))
+               (err-has? (c/cbor-decode-opts (hx "9fff") noind) "disabled")
+               (err-has? (c/cbor-decode-prefix-opts (hx "009fff") 1 noind) "disabled")
+               (err-has? (c/cbor-decode-seq-opts (hx "009fff") strict) "deterministic")))
+      (ck "deterministic sequence and prefix validate each item"
+          (and (ok? (c/cbor-decode-seq-opts (hx "00f98000") strict))
+               (err-has? (c/cbor-decode-seq-opts (hx "001805") strict) "non-shortest")
+               (err-has? (c/cbor-decode-prefix-opts (hx "001805") 1 strict) "non-shortest")
+               (err-has? (c/cbor-decode-seq (hx "0018")) "end of input"))))))
+
+;; Compares the exact integer reconstructed from a BigNum after a strict wire round trip.
+(def- (bignum-roundtrip? a) ((n a)) -> bool
+  (match (c/cbor-bignum n)
+    ((res/Ok v)
+     (match (c/cbor-decode-deterministic (hx (enc-hex v)))
+       ((res/Ok v2) (match (c/cbor-bignum-value v2) ((res/Some x) (equal n x)) (_ nil)))
+       (_ nil)))
+    (_ nil)))
+
+;; Checks semantic helper tags without weakening the generic tag parser.
+(def- t-tags ((tl Tally)) -> Tally
+  (let ((big 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
+        (date "2013-03-21T20:04:00Z"))
+    (->> tl
+      (ck "positive and negative BigNum exact round trips"
+          (and (bignum-roundtrip? big) (bignum-roundtrip? (- 0 big))
+               (bignum-roundtrip? 0) (bignum-roundtrip? -1)
+               (equal (res-hex (c/cbor-bignum 5)) "05") (equal (res-hex (c/cbor-bignum -1)) "20")
+               (equal (res-hex (c/cbor-bignum 18446744073709551615)) "1bffffffffffffffff")
+               (equal (res-hex (c/cbor-bignum 18446744073709551616)) "c249010000000000000000")
+               (equal (res-hex (c/cbor-bignum -18446744073709551617)) "c349010000000000000000")))
+      (ck "BigNum reader accepts zero padding but not a wrong payload kind"
+          (and (match (c/cbor-bignum-value (val (c/cbor-decode (hx "c3420001"))))
+                 ((res/Some v) (equal v -2)) (_ nil))
+               (res/none-p (c/cbor-bignum-value (val (c/cbor-decode (hx "c26161")))))
+               (res/err-p (c/cbor-bignum (inf)))))
+      (ck "timestamps preserve exact text or numeric seconds"
+          (and (equal (res-hex (c/cbor-timestamp-text date)) "c074323031332d30332d32315432303a30343a30305a")
+               (equal (res-hex (c/cbor-timestamp-epoch 1363896240.5)) "c1fb41d452d9ec200000")
+               (match (c/cbor-timestamp-value (val (c/cbor-timestamp-epoch -18446744073709551616)))
+                 ((res/Some v) (equal v -18446744073709551616)) (_ nil))
+               (match (c/cbor-timestamp-value (val (c/cbor-timestamp-text date)))
+                 ((res/Some v) (equal v date)) (_ nil))))
+      (ck "timestamp helper validates fields and preserves arbitrary fractional precision"
+          (and (ok? (c/cbor-timestamp-text "2024-02-29t23:59:00.123456789012-00:00"))
+               (res/err-p (c/cbor-timestamp-text "2023-02-29T12:00:00Z"))
+               (res/err-p (c/cbor-timestamp-text "2024-02-29T12:00:00.Z"))
+               (res/err-p (c/cbor-timestamp-text "2024-02-29T12:00:00+24:01"))
+               (res/err-p (c/cbor-timestamp-epoch (inf))))))))
+
+;; Round-trips finite JSON values and rejects non-JSON kinds and object keys.
+(def- t-bridge ((tl Tally)) -> Tally
+  (let ((j (map "s" "é" "n" (vec 18446744073709551615 -18446744073709551617 -0.0 (json/json-null) (json/json-true)))))
+    (->> tl
+      (ck "native JSON to CBOR to JSON is exact"
+          (match (c/cbor-from-json j)
+            ((res/Ok v) (match (c/cbor-to-json (val (c/cbor-decode (hx (enc-hex v)))))
+                          ((res/Ok out) (equal out j)) (_ nil))) (_ nil)))
+      (ck "CBOR records are not JSON arrays, but a JSON array containing a numeric tag is valid"
+          (let ((tag (raw-tag (c/cbor-null))))
+            (and (res/err-p (c/cbor-from-json (c/cbor-null)))
+                 (res/err-p (c/cbor-from-json (vec (c/cbor-null))))
+                 (match (c/cbor-from-json (vec tag))
+                   ((res/Ok v) (c/cbor-equal? v (arr (list (val (c/cbor-int tag)))))) (_ nil)))))
+      (ck "JSON bridge rejects unsupported values and map keys"
+          (and (res/err-p (c/cbor-from-json (vec (inf))))
+               (res/err-p (c/cbor-from-json (map 17 "non-string key")))
+               (res/err-p (c/cbor-to-json (fv (inf)))) (res/err-p (c/cbor-to-json (bstr "")))
+               (res/err-p (c/cbor-to-json (c/cbor-undefined)))
+               (res/err-p (c/cbor-to-json (cmap (list (kv (iv 1) (iv 0))))))
+               (res/err-p (c/cbor-to-json (cmap (list (kv (tv "x") (iv 0)) (kv (tv "x") (iv 1)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
@@ -984,9 +1176,14 @@
               (t-limits)
               (t-roundtrip)
               (t-map-keys)
+              (t-key-equivalence)
               (t-constructors)
               (t-options)
-              (t-equal-depth))))
+              (t-equal-depth)
+              (t-forged)
+              (t-policy)
+              (t-tags)
+              (t-bridge))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "exp_cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

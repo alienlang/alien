@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: a parameterized impl may leave its type parameter unconstrained; it is still a
+;; template monomorphized once per concrete target type.
+(trait (Tag a) (tag ((x a)) -> i64))
+(impl (Tag i64) (def tag ((x i64)) -> i64 1))
+
+(impl (a) (Tag (list a))
+  (def tag ((x (list a))) -> i64 (+ 10 (len x))))
+
+(def strs () -> (list str) (list "a" "b"))
+
+(def main () -> (list i64) (list (tag 5) (tag (list 1 2 3)) (tag (strs))))

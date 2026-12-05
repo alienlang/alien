@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: mixing an exact `int` with an `f64` yields `num`, which is neither `f64` nor `int`.
+(def bad ((a int) (b f64)) -> f64 (+ a b))
+
+(def main () -> i64 0)

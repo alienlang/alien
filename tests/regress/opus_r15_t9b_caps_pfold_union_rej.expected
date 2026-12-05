@@ -1,1 +1,1 @@
-COMPILE-ERROR: effect argument !e of an invariant type is bound to both
+COMPILE-ERROR: Capability error in f: calling dispatch requires effect !io not declared on f

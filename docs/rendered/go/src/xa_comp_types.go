@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 657 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 684 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -174,7 +174,43 @@ func xaTypJoin2(acc any, val any) any {
 	}
 }
 
-// Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
+// Tests whether a mono-pass descriptor is one of the four numeric scalars (`1` is `i64`).
+func xaTypNumBaseMonoP(d any) any {
+	return (alEqual(d, 1) || alEqual(d, "int") || alEqual(d, "num") || alEqual(d, "f64"))
+}
+
+// Mono-pass result type of a 2-argument `+`/`-`/`*`/`/`: keeps the legacy `f64 x f64 -> f64` and
+// `otherwise gradual` rules untouched, and adds the exact lattice once an `int` or `num` operand appears
+// (`i64 x int -> int`, `int x f64 -> num`, `num x anything-numeric -> num`), so an inexact result never
+// reaches an `i64`, `int` or `f64` slot unchecked.
+func xaTypNumResMono(a any, b any) any {
+	if (alEqual(a, "f64") && alEqual(b, "f64")) {
+		return "f64"
+	} else if (alAnd(xaTypNumBaseMonoP(a), func() any { return xaTypNumBaseMonoP(b) }) == nil) {
+		return 0
+	} else if ((xaStrIn(a, "int", "num") == nil) && (xaStrIn(b, "int", "num") == nil)) {
+		return 0
+	} else if ((alEqual(a, 1) || alEqual(a, "int")) && (alEqual(b, 1) || alEqual(b, "int"))) {
+		return "int"
+	} else {
+		return "num"
+	}
+}
+
+// Mono descriptor of an integer literal in Pass A, matching the generic checker's `xa-gtyp-int-lit-type`: a
+// 61-bit fixnum is `i64` (`1`); a BigInt still inside the signed 64-bit range stays gradual (`0`), because raw
+// `i64` struct fields, `i64-vec` slots and the 64-bit builtins legitimately take one (the `allowbig` codegen
+// path); anything wider is the exact `int`, whose `"int"` runtime guards AIR lowering now emits.
+func xaTypIntLitType(x any) any {
+	if alTruthy(xaFixnumFits(x)) {
+		return 1
+	} else if ((x >= -9223372036854775808) && (x <= 9223372036854775807)) {
+		return 0
+	} else {
+		return "int"
+	}
+}
+
 func xaTypQuoteType(qv any) any {
 	if (qv == nil) {
 		return 0
@@ -183,11 +219,7 @@ func xaTypQuoteType(qv any) any {
 	} else if f64p(qv) {
 		return "f64"
 	} else if numberp(qv) {
-		if alTruthy(xaFixnumFits(qv)) {
-			return 1
-		} else {
-			return 0
-		}
+		return xaTypIntLitType(qv)
 	} else if stringp(qv) {
 		return "str"
 	} else if symbolp(qv) {
@@ -214,7 +246,21 @@ func xaTypF64PushTests(tests any, truth any, stk any) any {
 	}
 }
 
-// Collects immutable local types proved by unshadowed `f64p` calls along a test path.
+// Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
+// builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
+func xaTypScalarPredTarget(name any) any {
+	if alEqual(name, "f64p") {
+		return "f64"
+	} else if alEqual(name, "integerp") {
+		return "int"
+	} else if alEqual(name, "fixnump") {
+		return "i64"
+	} else {
+		return nil
+	}
+}
+
+// Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test path.
 func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -230,8 +276,8 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 			} else if (pairp(args) && (alTail(args) == nil)) {
 				name := xaBiName(hn)
 				isnot := alEqual(name, "not")
-				isf64 := alAnd(truth, func() any { return (alEqual(name, "f64p") && symbolp(alHead(args))) })
-				if (!(alTruthy(isnot) || alTruthy(isf64))) {
+				tgt := func() any { if (alTruthy(truth) && symbolp(alHead(args))) { return xaTypScalarPredTarget(name) }; return nil }()
+				if (!(alTruthy(isnot) || alTruthy(tgt))) {
 					return xaTypF64TestVars(rem, env, funs, mset, acc)
 				} else if ((!alTruthy(xaBiAliasP(hn))) && (alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, funs)))) {
 					return xaTypF64TestVars(rem, env, funs, mset, acc)
@@ -244,7 +290,7 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 						env,
 						funs,
 						mset,
-						func() any { if (alTruthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) == nil)) { return alCons(vn, acc) }; return acc }(),
+						func() any { if (alTruthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) == nil)) { return alCons(alCons(vn, tgt), acc) }; return acc }(),
 					)
 				}
 			} else {
@@ -256,17 +302,60 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 	}
 }
 
-// Refines immutable locals and returns nil when a checked type makes the path unreachable.
+// Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
+// or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
+// `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+// A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
+// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+func xaTypPredRefineOne(tp any, tgt any) any {
+	if alEqual(tgt, "f64") {
+		if (alEqual(tp, 1) ||
+			(stringp(tp) &&
+				(!(alTruthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num")))))) {
+			return alSym("dead")
+		} else {
+			return "f64"
+		}
+	} else if alEqual(tgt, "int") {
+		if alEqual(tp, 1) {
+			return 1
+		} else if ((tp == nil) || alEqual(tp, 0)) {
+			return "int"
+		} else if (stringp(tp) == nil) {
+			return "int"
+		} else if alTruthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) {
+			return "int"
+		} else {
+			return alSym("dead")
+		}
+	} else {
+		if alEqual(tp, 1) {
+			return 1
+		} else if ((tp == nil) || alEqual(tp, 0)) {
+			return 1
+		} else if (stringp(tp) == nil) {
+			return 1
+		} else if alTruthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) {
+			return 1
+		} else {
+			return alSym("dead")
+		}
+	}
+}
+
+// Refines immutable locals through `(local . proved-type)` facts and returns nil when one of them makes the
+// path unreachable.
 func xaTypF64Refine(vars any, env any) any {
 	if (vars == nil) {
 		return alCons(true, env)
 	} else {
-		tp := xaSbGetVal(alHead(vars), env)
-		if (alEqual(tp, 1) ||
-			(stringp(tp) && (!(alTruthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__")))))) {
+		vn := alHead(alHead(vars))
+		tgt := alTail(alHead(vars))
+		nt := xaTypPredRefineOne(xaSbGetVal(vn, env), tgt)
+		if alEq(nt, alSym("dead")) {
 			return nil
 		} else {
-			return xaTypF64Refine(alTail(vars), xaAvlPut(alHead(vars), "f64", env))
+			return xaTypF64Refine(alTail(vars), xaAvlPut(vn, nt, env))
 		}
 	}
 }
@@ -393,9 +482,12 @@ func xaGtypF64Refine(vars any, env any, subst any) any {
 	if (vars == nil) {
 		return alCons(true, env)
 	} else {
-		vn := alHead(vars)
+		vn := alHead(alHead(vars))
+		tgt := alTail(alHead(vars))
 		tp := xaGtypDeref(xaSbGetVal(vn, alHead(env)), subst)
-		if (pairp(tp) && alEqual(alHead(tp), "?")) {
+		if (!(alEqual(tgt, "f64"))) {
+			return xaGtypF64Refine(alTail(vars), env, subst)
+		} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 			in := xaGtypDeref(nth(1, tp), subst)
 			if (pairp(in) && alEqual(alHead(in), "tp")) {
 				return xaGtypF64Refine(alTail(vars), env, subst)
@@ -416,7 +508,9 @@ func xaGtypF64Refine(vars any, env any, subst any) any {
 			} else {
 				return xaGtypF64Refine(alTail(vars), env, subst)
 			}
-		} else if ((tp == nil) || alEqual(tp, 0) || alTruthy(xaStrIn(tp, "f64", "float", "any", "__err__"))) {
+		} else if ((tp == nil) ||
+			alEqual(tp, 0) ||
+			alTruthy(xaStrIn(tp, "f64", "float", "any", "__err__", "num"))) {
 			return xaGtypF64Refine(alTail(vars), xaGtypEnvPut(vn, "f64", env), subst)
 		} else {
 			return nil
@@ -1093,6 +1187,53 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 	}
 }
 
+// Lowercase numeric-tower name the `(quote <T>)` tag of a typed `let`/`let*` binder declares, or nil for every
+// other tag. Only `int` and `num` are read here, and only when the module declares no struct or ADT shadowing
+// that name: they are the two annotations the generic pass reads back wider than a literal initializer's own
+// `i64` or `f64`, so Pass A must honour them or the two passes disagree about the binding's type.
+func xaTypAnnNumName(tag any, state any) any {
+	if (pairp(tag) &&
+		symbolp(alHead(tag)) &&
+		alEqual(alStr(alHead(tag)), "quote") &&
+		pairp(alTail(tag)) &&
+		(alTail(alTail(tag)) == nil) &&
+		symbolp(nth(1, tag)) &&
+		(!(nth(1, tag) == nil))) {
+		s := stringDowncase(alStr(nth(1, tag)))
+		if (!(xaTypStypesRec(s, nth(2, state)) == nil)) {
+			return nil
+		} else if alEqual(s, "int") {
+			return "int"
+		} else if (alEqual(s, "num") || alEqual(s, "number")) {
+			return "num"
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Widens a typed binder's initializer type to the `int` or `num` the binder declares, leaving every other
+// inferred type exactly as it was: `(let (((x int) 5)) x)` infers `int`, not the literal's `i64`.
+func xaTypAnnWiden(d any, val any) any {
+	if alEqual(d, "int") {
+		if (alEqual(val, 1) || alEqual(val, "int")) {
+			return "int"
+		} else {
+			return val
+		}
+	} else if alEqual(d, "num") {
+		if (alEqual(val, 1) || (stringp(val) && alTruthy(xaStrIn(val, "int", "num", "f64", "float")))) {
+			return "num"
+		} else {
+			return val
+		}
+	} else {
+		return val
+	}
+}
+
 // Type-inference step for `let`/`let*`, threading inferred initializer types into the body environment.
 func xaTypEvalLet(isstar any, args any, env any, kstk any, state any) any {
 	bnds := alHead(args)
@@ -1119,7 +1260,7 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 	} else if f64p(expr) {
 		return xaTypCont("f64", kstk, state)
 	} else if numberp(expr) {
-		return xaTypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return 1 }; return 0 }(), kstk, state)
+		return xaTypCont(xaTypIntLitType(expr), kstk, state)
 	} else if stringp(expr) {
 		return xaTypCont("str", kstk, state)
 	} else if symbolp(expr) {
@@ -1159,7 +1300,13 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 				if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
 					return xaTypEval(nth(1, nth(2, args)), env, kstk, state)
 				} else if pairp(alTail(args)) {
-					return xaTypEval(nth(1, args), env, kstk, state)
+					d := func() any { if pairp(alTail(alTail(args))) { return xaTypAnnNumName(nth(2, args), state) }; return nil }()
+					return xaTypEval(
+						nth(1, args),
+						env,
+						func() any { if (d == nil) { return kstk }; return alCons([]any{14, d}, kstk) }(),
+						state,
+					)
 				} else {
 					return xaTypCont(0, kstk, state)
 				}
@@ -1366,15 +1513,27 @@ func xaTypCont(val any, kstk any, state any) any {
 				return xaTypCont(0, rem, state)
 			}
 		} else if alEqual(kind, 8) {
-			return xaTypCont(func() any { if alEqual(val, 1) { return 1 }; return 0 }(), rem, state)
+			return xaTypCont(
+				func() any {
+					if alEqual(val, 1) {
+						return 1
+					} else if (alEqual(val, "int") || alEqual(val, "num")) {
+						return "int"
+					} else {
+						return 0
+					}
+				}(),
+				rem,
+				state,
+			)
 		} else if alEqual(kind, 9) {
-			if alEqual(val, "f64") {
-				return xaTypEval(nth(1, fr), nth(2, fr), alCons([]any{10}, rem), state)
+			if alTruthy(xaTypNumBaseMonoP(val)) {
+				return xaTypEval(nth(1, fr), nth(2, fr), alCons([]any{10, val}, rem), state)
 			} else {
 				return xaTypCont(0, rem, state)
 			}
 		} else if alEqual(kind, 10) {
-			return xaTypCont(func() any { if alEqual(val, "f64") { return "f64" }; return 0 }(), rem, state)
+			return xaTypCont(xaTypNumResMono(nth(1, fr), val), rem, state)
 		} else if alEqual(kind, 12) {
 			if alEqual(val, nth(6, fr)) {
 				return xaTypVecChkStep(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, state)
@@ -1391,6 +1550,8 @@ func xaTypCont(val any, kstk any, state any) any {
 					state,
 				)
 			}
+		} else if alEqual(kind, 14) {
+			return xaTypCont(xaTypAnnWiden(nth(1, fr), val), rem, state)
 		} else {
 			return xaTypCont(0, rem, state)
 		}
@@ -1756,7 +1917,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			} else if (alEqual(argc, 1) && alEqual(hn, "symbol-to-string")) {
 				return "sym"
 			} else if (alEqual(argc, 1) && alEqual(hn, "number-to-string")) {
-				return 1
+				return "num"
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "send")) {
 				return "pid"
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "has")) {
@@ -1768,7 +1929,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			if (alEqual(argc, 1) && alEqual(hn, "monitor")) {
 				return "pid"
 			} else if (alEqual(argc, 2) && alEqual(hn, "mod")) {
-				return 1
+				return "int"
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "map-len", "map-keys"))) ||
 				(alEqual(argc, 2) &&
 					(alEqual(hn, "map-merge") ||
@@ -2023,6 +2184,8 @@ func xaTypNonNumP(ta0 any) any {
 	} else {
 		return ((!(alEqual(ta, 0))) &&
 			(!(alEqual(ta, 1))) &&
+			(!(alEqual(ta, "int"))) &&
+			(!(alEqual(ta, "num"))) &&
 			(!(alEqual(ta, "f64"))) &&
 			(!(alEqual(ta, "__err__"))))
 	}
@@ -2443,8 +2606,12 @@ func xaGtypNormBase(t0 any) any {
 	} else if stringp(t0) {
 		if alEqual(t0, "any") {
 			return nil
-		} else if (alEqual(t0, "i64") || alEqual(t0, "int") || alEqual(t0, "fixnum")) {
+		} else if (alEqual(t0, "i64") || alEqual(t0, "fixnum")) {
 			return "i64"
+		} else if alEqual(t0, "int") {
+			return "int"
+		} else if (alEqual(t0, "num") || alEqual(t0, "number")) {
+			return "num"
 		} else if alEqual(t0, "float") {
 			return "f64"
 		} else if alEqual(t0, "boolean") {
@@ -2480,6 +2647,51 @@ func xaGtypNormBase(t0 any) any {
 		return xaGtypMkOpt(xaGtypMkOr(xaGtypNormList(alTail(alTail(t0)), nil)))
 	} else {
 		return nil
+	}
+}
+
+// Static type of an integer literal in the generic checker: a 61-bit fixnum is `i64`; a BigInt still inside
+// the signed 64-bit range stays gradual, because raw `i64` struct fields, `i64-vec` slots and the 64-bit
+// builtins legitimately take one (the `allowbig` codegen path); anything wider is the exact `int`.
+func xaGtypIntLitType(x any) any {
+	if alTruthy(xaFixnumFits(x)) {
+		return "i64"
+	} else if ((x >= -9223372036854775808) && (x <= 9223372036854775807)) {
+		return nil
+	} else {
+		return "int"
+	}
+}
+
+// Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+// joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+// `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+func xaGtypNumWidenOkP(t1 any, t2 any) any {
+	if alEqual(t2, "num") {
+		return xaStrIn(t1, "i64", "int", "f64", "num")
+	} else if alEqual(t2, "int") {
+		return xaStrIn(t1, "i64", "int")
+	} else {
+		return nil
+	}
+}
+
+// Tests whether a normalized base name is one of the four numeric scalars.
+func xaGtypNumBaseP(s any) any {
+	return xaStrIn(s, "i64", "int", "f64", "num")
+}
+
+// Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+// legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+func xaGtypNumJoinBase(s1 any, s2 any) any {
+	if (alAnd(xaGtypNumBaseP(s1), func() any { return xaGtypNumBaseP(s2) }) == nil) {
+		return nil
+	} else if ((xaStrIn(s1, "int", "num") == nil) && (xaStrIn(s2, "int", "num") == nil)) {
+		return nil
+	} else if (alTruthy(xaStrIn(s1, "i64", "int")) && alTruthy(xaStrIn(s2, "i64", "int"))) {
+		return "int"
+	} else {
+		return "num"
 	}
 }
 
@@ -2945,6 +3157,16 @@ func xaGtypChkTargKinds(hs any, params any, args any) any {
 	}
 }
 
+// Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
+// declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
+func xaGtypSymType(low any, st0 any) any {
+	if (alTruthy(xaNumPrimNameP(low)) && alTruthy(xaTdeclAnyP(low, st0))) {
+		return alCat("struct:", low)
+	} else {
+		return xaNormSymType(low)
+	}
+}
+
 // Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 // `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
 func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
@@ -2986,7 +3208,7 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 			if alTruthy(xaSbHasP(low, alltp)) {
 				return xaGtypRawCont([]any{"tp", low}, tmap, st0, kstk)
 			} else {
-				return xaGtypRawCont(xaGtypNormBase(xaNormSymType(low)), tmap, st0, kstk)
+				return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk)
 			}
 		}
 	} else if (pairp(rawt) && symbolp(alHead(rawt))) {
@@ -5599,6 +5821,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			return alCons(nil, subst)
 		} else if alTruthy(xaGtypBotRebindP(alHead(pr), t2, t1, subst)) {
 			return xaGtypUnifyLoopN(alCons(alCons(t1, t2), xaGtypBotRebindPush(pr, t1, t2, subst, rem)), subst, n)
+		} else if alEq(t1, alSym("xa-gtyp-eff-cov")) {
+			return xaGtypUnifyEffCov(t2, rem, subst, n)
 		} else if ((t1 == nil) &&
 			(!(t2 == nil)) &&
 			(!(pairp(t2) && alEqual(alHead(t2), "eff"))) &&
@@ -5716,6 +5940,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			return alCons(nil, subst)
 		} else if (stringp(t1) && stringp(t2)) {
 			if alEqual(t1, t2) {
+				return xaGtypUnifyLoopN(rem, subst, n)
+			} else if alTruthy(xaGtypNumWidenOkP(t1, t2)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if (alEqual(t1, "vec") && alTruthy(xaTypIsStructP(t2)) && alTruthy(xaGtypNomClaimP(t2, subst))) {
 				return alCons(nil, subst)
@@ -5906,6 +6132,22 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else {
 			return alCons(nil, subst)
 		}
+	}
+}
+
+// Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
+// subset of the expected one, and anything else falls back to the invariant unify path.
+func xaGtypUnifyEffCov(t2 any, rem any, subst any, n any) any {
+	ea := xaGtypDeref(alHead(t2), subst)
+	eb := xaGtypDeref(alTail(t2), subst)
+	if (pairp(ea) && alEqual(alHead(ea), "eff") && pairp(eb) && alEqual(alHead(eb), "eff")) {
+		if alTruthy(xaGtypEffSubP(ea, eb)) {
+			return xaGtypUnifyLoopN(rem, subst, n)
+		} else {
+			return alCons(nil, subst)
+		}
+	} else {
+		return xaGtypUnifyLoopN(alCons(alCons(ea, eb), rem), subst, n)
 	}
 }
 
@@ -6134,10 +6376,12 @@ func xaGtypInitDyn(st0 any, wlim any, w any) any {
 		cl := xaSbGetVal(" ?eclaims", st0)
 		tv := xaSbGetVal(" ?tvar", st0)
 		mk := xaSbGetVal(" ?efftp", st0)
+		ec := xaSbGetVal(" ?effcov", st0)
 		s1 := xaAvlPut(" ?st0", st0, nil)
 		s2 := func() any { if (cl == nil) { return s1 }; return xaAvlPut(" ?eclaims", cl, s1) }()
 		s3 := func() any { if (tv == nil) { return s2 }; return xaAvlPut(" ?tvar", tv, s2) }()
-		return alCons(func() any { if (mk == nil) { return s3 }; return xaAvlPut(" ?efftp", mk, s3) }(), gid)
+		s4 := func() any { if (ec == nil) { return s3 }; return xaAvlPut(" ?effcov", ec, s3) }()
+		return alCons(func() any { if (mk == nil) { return s4 }; return xaAvlPut(" ?efftp", mk, s4) }(), gid)
 	}
 }
 
@@ -6452,6 +6696,261 @@ func xaGtypInvEqLoop(stk any, subst any) any {
 	}
 }
 
+// True when `tps` declares at least one effect parameter (a `"!e"` entry).
+func xaGtypHasEffparamP(tps any) any {
+	if (pairp(tps) == nil) {
+		return nil
+	} else if (stringp(alHead(tps)) && (alLen(alHead(tps)) > 1) && (alAt(alHead(tps), 0) == 33)) {
+		return true
+	} else {
+		return xaGtypHasEffparamP(alTail(tps))
+	}
+}
+
+// `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
+// variant field types flattened, forming the input of the variance fixpoint.
+func xaGtypEffvarDecls(keys any, st0 any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alHead(keys)
+		if (stringp(k) && (alLen(k) > 10) && alTruthy(stringEqAt(k, 0, " ?typmeta:"))) {
+			tm := alGet(st0, k)
+			return xaGtypEffvarDecls(
+				alTail(keys),
+				st0,
+				func() any {
+					if alTruthy(xaGtypHasEffparamP(nth(1, tm))) {
+						return alCons([]any{
+							alSub(k, 10, alLen(k)),
+							nth(1, tm),
+							func() any { if alTruthy(xaNthSafe(3, tm)) { return xaDataVarsRawTypes(nth(2, tm), nil) }; return nth(2, tm) }(),
+						}, acc)
+					} else {
+						return acc
+					}
+				}(),
+			)
+		} else {
+			return xaGtypEffvarDecls(alTail(keys), st0, acc)
+		}
+	}
+}
+
+// Flips the polarity of a stored function's parameter position; an invariant position stays invariant.
+func xaGtypEvFlip(pol any) any {
+	if alEq(pol, alSym("pos")) {
+		return alSym("neg")
+	} else if alEq(pol, alSym("neg")) {
+		return alSym("pos")
+	} else {
+		return alSym("inv")
+	}
+}
+
+// Pushes every member of `xs` onto the variance walk stack at polarity `pol`.
+func xaGtypEvPush(xs any, pol any, rem any) any {
+	if (pairp(xs) == nil) {
+		return rem
+	} else {
+		return xaGtypEvPush(alTail(xs), pol, alCons(alCons(alHead(xs), pol), rem))
+	}
+}
+
+// Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
+// effect slot keeps `pol`, every other slot is invariant.
+func xaGtypEvPushNom(args any, flags any, pol any, rem any) any {
+	if (pairp(args) == nil) {
+		return rem
+	} else {
+		return xaGtypEvPushNom(
+			alTail(args),
+			func() any { if pairp(flags) { return alTail(flags) }; return nil }(),
+			pol,
+			alCons(alCons(alHead(args), func() any { if (pairp(flags) && alTruthy(alHead(flags))) { return pol }; return alSym("inv") }()), rem),
+		)
+	}
+}
+
+// Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
+// parameter occurring at a non-covariant position.
+func xaGtypEvScan(stk any, tbl any, bad any, n any) any {
+	if (stk == nil) {
+		return bad
+	} else {
+		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		it := alHead(stk)
+		x := alHead(it)
+		pol := alTail(it)
+		rem := alTail(stk)
+		n1 := (n + 1)
+		if symbolp(x) {
+			sy := func() any { if (x == nil) { return "" }; return stringDowncase(alStr(x)) }()
+			return xaGtypEvScan(
+				rem,
+				tbl,
+				func() any { if ((alLen(sy) > 1) && (alAt(sy, 0) == 33) && (alEq(pol, alSym("pos")) == nil)) { return xaSbPut(sy, true, bad) }; return bad }(),
+				n1,
+			)
+		} else if ((pairp(x) == nil) || (xaProperListP(x) == nil)) {
+			return xaGtypEvScan(rem, tbl, bad, n1)
+		} else if (symbolp(alHead(x)) == nil) {
+			return xaGtypEvScan(xaGtypEvPush(x, alSym("inv"), rem), tbl, bad, n1)
+		} else {
+			hs := stringDowncase(alStr(alHead(x)))
+			hit := xaAvlGet(stringDowncase(alStr(alHead(x))), tbl)
+			if alEqual(hs, "fn") {
+				ps := xaNthSafe(1, x)
+				return xaGtypEvScan(
+					xaGtypEvPush(
+						alTail(alTail(x)),
+						pol,
+						func() any { if alTruthy(xaProperListP(ps)) { return xaGtypEvPush(ps, xaGtypEvFlip(pol), rem) }; return rem }(),
+					),
+					tbl,
+					bad,
+					n1,
+				)
+			} else if alTruthy(xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")) {
+				return xaGtypEvScan(xaGtypEvPush(alTail(x), pol, rem), tbl, bad, n1)
+			} else if alEqual(hs, "map") {
+				return xaGtypEvScan(
+					xaGtypEvPush(alTail(alTail(x)), pol, xaGtypEvPush([]any{xaNthSafe(1, x)}, alSym("inv"), rem)),
+					tbl,
+					bad,
+					n1,
+				)
+			} else if (!(hit == nil)) {
+				return xaGtypEvScan(xaGtypEvPushNom(alTail(x), alTail(hit), pol, rem), tbl, bad, n1)
+			} else {
+				return xaGtypEvScan(xaGtypEvPush(alTail(x), alSym("inv"), rem), tbl, bad, n1)
+			}
+		}
+	}
+}
+
+// Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
+// and every value type parameter stays invariant (`nil`).
+func xaGtypEvFlags(tps any, bad any, acc any) any {
+	if (pairp(tps) == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypEvFlags(
+			alTail(tps),
+			bad,
+			alCons((stringp(alHead(tps)) &&
+				(alLen(alHead(tps)) > 1) &&
+				(alAt(alHead(tps), 0) == 33) &&
+				(xaSbHasP(stringDowncase(alHead(tps)), bad) == nil)), acc),
+		)
+	}
+}
+
+// One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`.
+func xaGtypEvPass(decls any, tbl any, changed any) any {
+	if (decls == nil) {
+		return alCons(changed, tbl)
+	} else {
+		d := alHead(decls)
+		nm := nth(0, d)
+		nf := xaGtypEvFlags(
+			nth(1, d),
+			xaGtypEvScan(xaGtypEvPush(nth(2, d), alSym("pos"), nil), tbl, nil, 0),
+			nil,
+		)
+		old := xaAvlGet(nm, tbl)
+		if alEqual(alTail(old), nf) {
+			return xaGtypEvPass(alTail(decls), tbl, changed)
+		} else {
+			return xaGtypEvPass(alTail(decls), xaAvlPut(nm, nf, tbl), true)
+		}
+	}
+}
+
+// Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
+// reaches a stable table.
+func xaGtypEvFix(decls any, tbl any, rounds any) any {
+	if (rounds <= 0) {
+		return tbl
+	} else {
+		r := xaGtypEvPass(decls, tbl, nil)
+		if alTruthy(alHead(r)) {
+			return xaGtypEvFix(decls, alTail(r), alWrap((rounds - 1)))
+		} else {
+			return alTail(r)
+		}
+	}
+}
+
+// Seeds every declaration's effect parameters as covariant before the fixpoint demotes them.
+func xaGtypEvSeed(decls any, tbl any) any {
+	if (decls == nil) {
+		return tbl
+	} else {
+		return xaGtypEvSeed(
+			alTail(decls),
+			xaAvlPut(nth(0, alHead(decls)), xaGtypEvFlags(nth(1, alHead(decls)), nil, nil), tbl),
+		)
+	}
+}
+
+// Effect-parameter variance table for every user nominal in `st0`, keyed by the lowercase declaration name
+// and holding one flag per declared type parameter (`t` marks a covariant effect parameter).
+func xaGtypEffvarTbl(keys any, st0 any) any {
+	if (st0 == nil) {
+		return nil
+	} else {
+		decls := xaGtypEffvarDecls(keys, st0, nil)
+		if (decls == nil) {
+			return nil
+		} else {
+			return xaGtypEvFix(decls, xaGtypEvSeed(decls, nil), (xaListLen(decls) + 1))
+		}
+	}
+}
+
+// True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
+// narrower effect set may flow into it and two branches may union there.
+func xaGtypEffCovAtP(nm any, idx any, subst any) any {
+	tbl := xaSbGetVal(" ?effcov", subst)
+	if (tbl == nil) {
+		return nil
+	} else {
+		hit := xaAvlGet(nm, tbl)
+		return ((!(hit == nil)) && (!(xaNthSafe(idx, alTail(hit)) == nil)))
+	}
+}
+
+// Replaces each covariant effect argument of nominal `name` with the union of both branches' effects, so the
+// element-wise branch join widens `(Route !pure)` and `(Route !io)` to `(Route !io)`; every other position
+// keeps the value from `xs`.
+func xaGtypJoinEvArgs(name any, xs any, ys any, idx any, subst any, acc any) any {
+	if ((xs == nil) || (ys == nil)) {
+		return reverse(acc)
+	} else {
+		da := xaGtypDeref(alHead(xs), subst)
+		db := xaGtypDeref(alHead(ys), subst)
+		return xaGtypJoinEvArgs(
+			name,
+			alTail(xs),
+			alTail(ys),
+			(idx + 1),
+			subst,
+			alCons(func() any {
+				if (alTruthy(xaGtypEffCovAtP(name, idx, subst)) &&
+					pairp(da) &&
+					alEqual(alHead(da), "eff") &&
+					pairp(db) &&
+					alEqual(alHead(db), "eff")) {
+					return xaGtypJoinEff(da, db)
+				} else {
+					return alHead(xs)
+				}
+			}(), acc),
+		)
+	}
+}
+
 // Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 // `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 func xaGtypInvMode(name any) any {
@@ -6548,7 +7047,11 @@ func xaGtypPushGArgs(name any, mode any, as any, bs any, subst any, idx any, rem
 		effp := ((pairp(ad) && alEqual(alHead(ad), "eff")) || (pairp(bd) && alEqual(alHead(bd), "eff")))
 		rem1 := func() any {
 			if alTruthy(effp) {
-				return alCons(alCons(a, b), rem)
+				if alTruthy(xaGtypEffCovAtP(name, idx, subst)) {
+					return alCons(alCons(alSym("xa-gtyp-eff-cov"), alCons(a, b)), rem)
+				} else {
+					return alCons(alCons(a, b), rem)
+				}
 			} else if alEq(m, alSym("strict")) {
 				return alCons(alCons(a, b), alCons(alCons(b, a), rem))
 			} else if alEq(m, alSym("contra")) {
@@ -7609,6 +8112,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 			func() any {
 				if alEqual(s1, s2) {
 					return s1
+				} else if (!(xaGtypNumJoinBase(s1, s2) == nil)) {
+					return xaGtypNumJoinBase(s1, s2)
 				} else if ((alEqual(s1, "pair") && alEqual(s2, "list")) || (alEqual(s2, "pair") && alEqual(s1, "list"))) {
 					return "list"
 				} else if ((alEqual(s1, "vec") && alTruthy(xaTypIsStructP(s2))) ||
@@ -7651,8 +8156,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		alEqual(nth(1, d1), nth(1, d2)) &&
 		alEqual(xaListLen(nth(2, d1)), xaListLen(nth(2, d2))) &&
 		pairp(nth(2, d1))) {
-		a1 := nth(2, d1)
-		a2 := nth(2, d2)
+		a1 := xaGtypJoinEvArgs(nth(1, d1), nth(2, d1), nth(2, d2), 0, subst, nil)
+		a2 := xaGtypJoinEvArgs(nth(1, d1), nth(2, d2), nth(2, d1), 0, subst, nil)
 		return xaGtypJoinEval(
 			alHead(a1),
 			alHead(a2),
@@ -8175,6 +8680,10 @@ func xaGtypPredKindMustP(bn any, k any) any {
 	} else if alEqual(bn, "f64p") {
 		return alEqual(k, "f64")
 	} else if alEqual(bn, "numberp") {
+		return (alEqual(k, "i64") || alEqual(k, "int"))
+	} else if alEqual(bn, "integerp") {
+		return (alEqual(k, "i64") || alEqual(k, "int"))
+	} else if alEqual(bn, "fixnump") {
 		return alEqual(k, "i64")
 	} else if alEqual(bn, "symbolp") {
 		return alEqual(k, "sym")
@@ -8210,7 +8719,13 @@ func xaGtypPredKindMayP(bn any, k any) any {
 	if (k == nil) {
 		return true
 	} else if alEqual(bn, "numberp") {
-		return (alEqual(k, "i64") || alEqual(k, "f64"))
+		return xaStrIn(k, "i64", "int", "num", "f64")
+	} else if alEqual(bn, "integerp") {
+		return xaStrIn(k, "i64", "int", "num")
+	} else if alEqual(bn, "fixnump") {
+		return xaStrIn(k, "i64", "int", "num")
+	} else if alEqual(bn, "f64p") {
+		return (alEqual(k, "f64") || alEqual(k, "num"))
 	} else if alEqual(bn, "symbolp") {
 		return (alEqual(k, "sym") || alEqual(k, "bool"))
 	} else if alEqual(bn, "pairp") {
@@ -8420,7 +8935,7 @@ func xaGtypNarrowPredBnP(bn any) any {
 		alEqual(bn, "strbufp"),
 		func() any {
 			return alOr(
-				xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+				xaStrIn(bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp"),
 				func() any {
 					return alOr(
 						xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
@@ -8459,7 +8974,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 		if (alTruthy(isopt) &&
 			((alEqual(bn, "stringp") && alEqual(inner, "str")) ||
 				(alEqual(bn, "f64p") && alEqual(inner, "f64")) ||
-				(alEqual(bn, "numberp") && alEqual(inner, "i64")) ||
+				(alEqual(bn, "numberp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
+				(alEqual(bn, "integerp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
+				(alEqual(bn, "fixnump") && alEqual(inner, "i64")) ||
 				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
 				(alEqual(bn, "strbufp") && alEqual(inner, "strbuf")) ||
@@ -8512,16 +9029,32 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "f64p") {
-		if alTruthy(xaGtypNarrowScalarOkP(inner, "f64")) {
+		if (alEqual(inner, "num") || alTruthy(xaGtypNarrowScalarOkP(inner, "f64"))) {
 			return alCons(true, "f64")
 		} else {
 			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "numberp") {
-		if alEqual(inner, "i64") {
-			return alCons(true, "i64")
+		if alTruthy(xaStrIn(inner, "i64", "int", "num", "f64")) {
+			return alCons(true, inner)
 		} else {
 			return nil
+		}
+	} else if alEqual(bn, "integerp") {
+		if alEqual(inner, "i64") {
+			return alCons(true, "i64")
+		} else if (alEqual(inner, "int") || alEqual(inner, "num")) {
+			return alCons(true, "int")
+		} else if alTruthy(xaGtypNarrowScalarOkP(inner, "int")) {
+			return alCons(true, "int")
+		} else {
+			return alCons(true, "__err__")
+		}
+	} else if alEqual(bn, "fixnump") {
+		if (alTruthy(xaStrIn(inner, "i64", "int", "num")) || alTruthy(xaGtypNarrowScalarOkP(inner, "i64"))) {
+			return alCons(true, "i64")
+		} else {
+			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "symbolp") {
 		if (alEqual(inner, "bool") || alEqual(inner, "nil")) {
@@ -10490,11 +11023,7 @@ func xaGtypQuoteAtomType(x any) any {
 	} else if f64p(x) {
 		return "f64"
 	} else if numberp(x) {
-		if alTruthy(xaFixnumFits(x)) {
-			return "i64"
-		} else {
-			return nil
-		}
+		return xaGtypIntLitType(x)
 	} else if stringp(x) {
 		return "str"
 	} else if symbolp(x) {
@@ -10644,11 +11173,7 @@ func xaGtypQuoteEval(qv any, kstk any, dyn any) any {
 	} else if f64p(qv) {
 		return xaGtypQuoteCont("f64", kstk, dyn)
 	} else if numberp(qv) {
-		return xaGtypQuoteCont(
-			func() any { if alTruthy(xaFixnumFits(qv)) { return "i64" }; return nil }(),
-			kstk,
-			dyn,
-		)
+		return xaGtypQuoteCont(xaGtypIntLitType(qv), kstk, dyn)
 	} else if stringp(qv) {
 		return xaGtypQuoteCont("str", kstk, dyn)
 	} else if symbolp(qv) {
@@ -11004,7 +11529,12 @@ func xaGtypNonNumLoop(stk any) any {
 	} else {
 		t0 := alHead(stk)
 		rem := alTail(stk)
-		if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "i64") || alEqual(t0, "f64")) {
+		if ((t0 == nil) ||
+			alEqual(t0, "__err__") ||
+			alEqual(t0, "i64") ||
+			alEqual(t0, "f64") ||
+			alEqual(t0, "int") ||
+			alEqual(t0, "num")) {
 			return xaGtypNonNumLoop(rem)
 		} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
 			return xaGtypNonNumLoop(rem)
@@ -11053,20 +11583,31 @@ func xaGtypChkNumArgs(hn any, args any, state any, dyn any) any {
 	}
 }
 
-// Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`).
-func xaGtypNumResType(args any, subst any, hasf any) any {
+// Least upper bound of two numeric scalar result types; `i64` and `f64` keep their legacy `f64` join (f64
+// wins on `+`/`-`/`*`/`/`), while any `int`/`num` operand mixed with `f64` widens to the exact-or-float `num`.
+func xaGtypNumResJoin(a any, b any) any {
+	if alEqual(a, b) {
+		return a
+	} else if alTruthy(xaGtypNumWidenOkP(a, b)) {
+		return b
+	} else if alTruthy(xaGtypNumWidenOkP(b, a)) {
+		return a
+	} else if ((alEqual(a, "i64") && alEqual(b, "f64")) || (alEqual(a, "f64") && alEqual(b, "i64"))) {
+		return "f64"
+	} else {
+		return "num"
+	}
+}
+
+// Infers the numeric result type by folding `xa-gtyp-num-res-join` over the argument types, starting from the
+// carried accumulator (`"i64"` for an empty argument list); any non-numeric argument makes the result gradual.
+func xaGtypNumResType(args any, subst any, acc any) any {
 	if (args == nil) {
-		if alTruthy(hasf) {
-			return "f64"
-		} else {
-			return "i64"
-		}
+		return acc
 	} else {
 		t0 := xaGtypDeref(alHead(args), subst)
-		if alEqual(t0, "i64") {
-			return xaGtypNumResType(alTail(args), subst, hasf)
-		} else if alEqual(t0, "f64") {
-			return xaGtypNumResType(alTail(args), subst, true)
+		if alTruthy(xaGtypNumBaseP(t0)) {
+			return xaGtypNumResType(alTail(args), subst, xaGtypNumResJoin(acc, t0))
 		} else {
 			return nil
 		}
@@ -13030,7 +13571,15 @@ func xaGtypPushEffGPairs(name any, mode any, pts any, ats any, invp any, idx any
 		return acc
 	} else {
 		m := xaGtypInvModeAt(name, mode, idx, subst)
-		ninv := alOr(invp, func() any { return (alEq(m, alSym("strict")) || alEq(m, alSym("contra"))) })
+		ninv := func() any {
+			if ((invp == nil) && alTruthy(xaGtypEffCovAtP(name, idx, subst))) {
+				return alSym("cov")
+			} else if (alTruthy(invp) || alEq(m, alSym("strict")) || alEq(m, alSym("contra"))) {
+				return true
+			} else {
+				return nil
+			}
+		}()
 		return xaGtypPushEffGPairs(
 			name,
 			mode,
@@ -13423,6 +13972,24 @@ func xaGtypBindEffWork(stk any, fneff any, subst any, emap any, imap any) any {
 					subst,
 					emap,
 					imap,
+				)
+			} else if (alEqual(tg, "eff") && alEq(invp, alSym("cov"))) {
+				defp := (pairp(at) && alEqual(alHead(at), "eff") && (xaGtypEvarsHasEuvP(nth(2, at)) == nil))
+				inp := xaGtypEvarsAnyInP(nth(2, pt), fneff)
+				return xaGtypBindEffWork(
+					rem,
+					fneff,
+					subst,
+					func() any { if (alTruthy(defp) && alTruthy(inp)) { return xaGtypBindEffEvars(nth(2, pt), at, fneff, emap) }; return emap }(),
+					func() any {
+						if ((at == nil) || (inp == nil)) {
+							return imap
+						} else if alTruthy(defp) {
+							return imap
+						} else {
+							return xaGtypBindEffInvUnk(nth(2, pt), fneff, imap)
+						}
+					}(),
 				)
 			} else if alEqual(tg, "eff") {
 				return xaGtypBindEffWork(
@@ -16481,10 +17048,18 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 							dyn1 := xaGtypChkBiArgs(hn_2, argc, arg_vals, 0, state, dyn)
 							if (alEqual(hn_2, "int") && alEqual(argc, 1)) {
 								t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn1))
-								return alCons(func() any { if (alEqual(t0, "f64") || alEqual(t0, "i64")) { return "i64" }; return nil }(), dyn1)
+								return alCons(func() any {
+									if (alEqual(t0, "f64") || alEqual(t0, "i64")) {
+										return "i64"
+									} else if (alEqual(t0, "int") || alEqual(t0, "num")) {
+										return "int"
+									} else {
+										return nil
+									}
+								}(), dyn1)
 							} else if alTruthy(xaStrIn(hn_2, "+", "-", "*", "/")) {
 								dyn2 := xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1)
-								return alCons(func() any { if (argc > 0) { return xaGtypNumResType(arg_vals, alHead(dyn2), nil) }; return "i64" }(), dyn2)
+								return alCons(func() any { if (argc > 0) { return xaGtypNumResType(arg_vals, alHead(dyn2), "i64") }; return "i64" }(), dyn2)
 							} else if alTruthy(xaStrIn(hn_2, "<", "<=", ">", ">=")) {
 								dyn2 := xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1)
 								return alCons("bool", dyn2)
@@ -16857,7 +17432,7 @@ func xaGtypTryAtomVal(e any, lex any) any {
 	} else if f64p(e) {
 		return alCons(alSym("ok"), "f64")
 	} else if numberp(e) {
-		return alCons(alSym("ok"), func() any { if alTruthy(xaFixnumFits(e)) { return "i64" }; return nil }())
+		return alCons(alSym("ok"), xaGtypIntLitType(e))
 	} else if stringp(e) {
 		return alCons(alSym("ok"), "str")
 	} else if symbolp(e) {
@@ -16890,13 +17465,7 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 	} else if f64p(expr) {
 		return xaGtypCont("f64", env, kstk, state, dyn)
 	} else if numberp(expr) {
-		return xaGtypCont(
-			func() any { if alTruthy(xaFixnumFits(expr)) { return "i64" }; return nil }(),
-			env,
-			kstk,
-			state,
-			dyn,
-		)
+		return xaGtypCont(xaGtypIntLitType(expr), env, kstk, state, dyn)
 	} else if stringp(expr) {
 		return xaGtypCont("str", env, kstk, state, dyn)
 	} else if symbolp(expr) {
@@ -18867,7 +19436,9 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 	midx := func() any { if (gidx == nil) { return nil }; return xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, map[any]any{}) }()
 	fnidx := func() any { if (ft2 == nil) { return nil }; return xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, map[any]any{}) }()
 	st0a := alPut(alPut(alPut(alPut(alPut(alPut(alPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd)
-	st0_2 := func() any { if alTruthy(hasGen) { return xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, alPut(st0a, " ?gtyp-msets", msets))) }; return st0a }()
+	st0b := func() any { if alTruthy(hasGen) { return xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, alPut(st0a, " ?gtyp-msets", msets))) }; return st0a }()
+	evtbl := func() any { if alTruthy(hasGen) { return xaGtypEffvarTbl(keys, st0b) }; return nil }()
+	st0_2 := func() any { if (evtbl == nil) { return st0b }; return alPut(st0b, " ?effcov", evtbl) }()
 	eligible := xaGtypInferNames(names, funs, st0_2, hasGen, nil)
 	c1 := func() any { if alTruthy(hasGen) { return xaGtypFlagCands(names, funs, st0_2, nil, true, nil) }; return nil }()
 	f1 := func() any { if (c1 == nil) { return alCons(nil, 1) }; return xaGtypFlagsFix(c1, funs, ft2, st0_2, msets, xaGtypFlagsSeed(c1, nil), 0, wlim, 1) }()
@@ -19123,6 +19694,14 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		}
 	} else if alEqual(pt, "f64") {
 		return []any{alSym("__xa_b_f64p"), vsym}
+	} else if alEqual(pt, "int") {
+		return []any{
+			alSym("and"),
+			[]any{alSym("__xa_b_numberp"), vsym},
+			[]any{alSym("__xa_b_not"), []any{alSym("__xa_b_f64p"), vsym}},
+		}
+	} else if alEqual(pt, "num") {
+		return []any{alSym("or"), []any{alSym("__xa_b_numberp"), vsym}, []any{alSym("__xa_b_f64p"), vsym}}
 	} else if alEqual(pt, "str") {
 		return []any{alSym("__xa_b_stringp"), vsym}
 	} else if alEqual(pt, "sym") {
