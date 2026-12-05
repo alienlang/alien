@@ -4058,8 +4058,9 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
             return None
 
 # Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-# `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
-# callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
+# `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
+# with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
+# per-callee cap and the `<= 6`-block window.
 def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)):
         return None
@@ -4069,7 +4070,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = (190 if al_truthy(pure_p) else 35)
+        max_insts = (320 if al_truthy(pure_p) else 35)
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -4095,7 +4096,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
                 else None
             )
-        elif ((nb >= 2) and (nrets <= 1) and ((al_truthy(pure_p) and (nb <= 32)) or (nb <= 6))):
+        elif ((nb >= 2) and (nrets <= 1) and ((al_truthy(pure_p) and (nb <= 48)) or (nb <= 6))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
             return (
@@ -4480,6 +4481,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                     al_bool(al_num_eq(xa_list_len(dsts), xa_list_len(xa_air_fn_rets(callee))))
                 )
             )
+            caller_budget = (360 if al_num_eq(callee_caps, 0) else 200)
             can_inline = (
                 (
                     (
@@ -4487,7 +4489,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                         if al_truthy(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))
                         else None
                     )
-                    if (al_wrap((added + est_max)) <= 200)
+                    if (al_wrap((added + est_max)) <= caller_budget)
                     else None
                 )
                 if al_truthy(xa_air_cap_allowed_p(callee_caps, caller_caps))
@@ -4649,15 +4651,22 @@ def xa_air_opt_h_inline_fn(fn, cand_map):
             )
             return xa_air_opt_rebuild_fn(fn, blks2)
 
-# Applies AIR-H inlining to every function in a module's function list.
-def xa_air_opt_h_inline_fns_loop(fns, cand_map, acc):
+# Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
+def xa_air_opt_h_inline_fns_loop(fns, orig, cand_map, acc, chg):
     if (fns is None):
-        return reverse(acc)
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return orig
     else:
-        return xa_air_opt_h_inline_fns_loop(tail(fns), cand_map, cons(xa_air_opt_h_inline_fn(head(fns), cand_map), acc))
+        fn = head(fns)
+        nfn = xa_air_opt_h_inline_fn(fn, cand_map)
+        return xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
-# True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
-# into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+# True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
+# a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
+# DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
+# (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
 def xa_air_opt_h_tc_devirt_ok_p(callee):
     return (
         al_bool((not (callee is None))) and
@@ -4665,10 +4674,7 @@ def xa_air_opt_h_tc_devirt_ok_p(callee):
             al_bool((not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee)))) and
             (
                 al_equal(xa_air_fn_caps(callee), 0) and
-                (
-                    al_bool(al_num_eq(al_len(xa_air_fn_blocks(callee)), 1)) and
-                    al_bool(al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1))
-                )
+                al_bool(al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1))
             )
         )
     )
@@ -4755,29 +4761,48 @@ def xa_air_opt_h_tc_devirt_fn(fn, cand_map):
     else:
         return xa_air_opt_rebuild_fn(fn, nth(0, dr))
 
-# Devirt every function in the module list before the main inliner runs.
-def xa_air_opt_h_tc_devirt_fns_loop(fns, cand_map, acc):
+# Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged.
+def xa_air_opt_h_tc_devirt_fns_loop(fns, orig, cand_map, acc, chg):
     if (fns is None):
-        return reverse(acc)
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return orig
     else:
-        return xa_air_opt_h_tc_devirt_fns_loop(tail(fns), cand_map, cons(xa_air_opt_h_tc_devirt_fn(head(fns), cand_map), acc))
+        fn = head(fns)
+        nfn = xa_air_opt_h_tc_devirt_fn(fn, cand_map)
+        return xa_air_opt_h_tc_devirt_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
 # Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-# tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
-# nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
-# devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
+# tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
+# become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
+# actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
     cand_map = xa_air_opt_h_inline_build_cands(funcs, data_kinds, {})
     if al_num_eq(al_len(cand_map), 0):
         return funcs
     else:
-        devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, cand_map, None)
+        devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, funcs, cand_map, None, None)
         cand_map2 = (
             cand_map
             if al_eq(devirt_fns, funcs)
             else xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, {})
         )
-        return xa_air_opt_h_inline_fns_loop(devirt_fns, cand_map2, None)
+        pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, None, None)
+        if al_eq(pass1, devirt_fns):
+            return pass1
+        else:
+            cand_p1 = xa_air_opt_h_inline_build_cands(pass1, data_kinds, {})
+            devirt2 = (
+                pass1
+                if al_num_eq(al_len(cand_p1), 0)
+                else xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
+            )
+            cand_map3 = (cand_p1 if al_eq(devirt2, pass1) else xa_air_opt_h_inline_build_cands(devirt2, data_kinds, {}))
+            if al_num_eq(al_len(cand_map3), 0):
+                return devirt2
+            else:
+                return xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, None, None)
 
 # Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 def xa_air_opt_h_known_clo_origin(opnd, caller):
