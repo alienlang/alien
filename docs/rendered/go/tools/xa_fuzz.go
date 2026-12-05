@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 47 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 47 effectful]
 // effects: sys-exec=13, spawn=1
 package alien
 
@@ -1144,8 +1144,9 @@ func xafGenWave2Prog(seed int64) (int64, string) {
 	return s11, src
 }
 
-// Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-func xafCuratedCases() XafzCuratedList {
+// Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
+// local
+func xafCuratedCasesCore() XafzCuratedList {
 	return []any{
 		[]any{
 			0,
@@ -1237,6 +1238,13 @@ func xafCuratedCases() XafzCuratedList {
 				"\n",
 			),
 		},
+	}
+}
+
+// Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO.
+// local
+func xafCuratedCasesJit() XafzCuratedList {
+	return []any{
 		[]any{
 			4,
 			"curated-jit-shadow-hamt-mv",
@@ -1296,6 +1304,13 @@ func xafCuratedCases() XafzCuratedList {
 				"\n",
 			),
 		},
+	}
+}
+
+// Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors.
+// local
+func xafCuratedCasesWave2() XafzCuratedList {
+	return []any{
 		[]any{
 			5,
 			"curated-wave2",
@@ -1362,6 +1377,11 @@ func xafCuratedCases() XafzCuratedList {
 			),
 		},
 	}
+}
+
+// Return the 6 deterministic curated regression programs run under --self-test across all generator families.
+func xafCuratedCases() XafzCuratedList {
+	return append(xafCuratedCasesCore(), append(xafCuratedCasesJit(), xafCuratedCasesWave2()))
 }
 
 // Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
