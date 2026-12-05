@@ -794,6 +794,7 @@ typedef struct {
     /* CR1-W2 begin */
     void *tbe_scratch;
     /* CR1-W2 end */
+    void *qgemm_scratch;
     void *hstu_scratch;
     int hstu_scratch_cap;
     /* CR1-W3 begin */
