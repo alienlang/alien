@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 83 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_stream/0, xa_obj_elf_close_block/2, xa_obj_elf_push/2, xa_obj_elf_finish/1, xa_obj_elf_push_u8/2, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_zeros/1, xa_obj_elf_push_cstr/2, xa_obj_elf_pack4/4, xa_obj_elf_list_stream/2, xa_obj_elf_vec_stream/4, xa_obj_elf_payload_len/1, xa_obj_elf_payload_str/1, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -240,65 +240,111 @@ xa_obj_map_num_drelocs(Rels, TextM, DataM, Seen, Defs, Acc) ->
             end
     end.
 
-%% Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
+%% Start a stream of packed strings as (pending byte count, reversed chunks, reversed flat blocks).
+xa_obj_elf_stream() ->
+    [0, nil, nil].
+
+%% Close the pending block so only flat strings survive beyond the 4 KiB window.
+xa_obj_elf_close_block(Chunks, Blocks) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> Blocks;
+        false -> al_cons(bytes_concat(lists:reverse(Chunks)), Blocks)
+    end.
+
+%% Append a packed field, keeping strings of at least 4 KiB as standalone blocks without copying.
+xa_obj_elf_push(S, Acc) ->
+    N = al_len(S),
+    Used = al_car(Acc),
+    Chunks = al_car(al_cdr(Acc)),
+    Blocks = al_nth(2, Acc),
+    case (N >= 4096) of
+        true -> [0, nil, al_cons(S, xa_obj_elf_close_block(Chunks, Blocks))];
+        false -> case (al_wrap((Used + N)) > 4096) of
+            true -> [N, [S], xa_obj_elf_close_block(Chunks, Blocks)];
+            false -> [al_wrap((Used + N)), al_cons(S, Chunks), Blocks]
+        end
+    end.
+
+%% Flatten a completed stream in file order, including the partial last block.
+xa_obj_elf_finish(Acc) ->
+    bytes_concat(lists:reverse(xa_obj_elf_close_block(al_car(al_cdr(Acc)), al_nth(2, Acc)))).
+
+%% Append an unsigned 8-bit field to the stream.
+xa_obj_elf_push_u8(V, Acc) ->
+    xa_obj_elf_push(bytes_byte((V band 255)), Acc).
+
+%% Append a little-endian 16-bit field to the stream.
 xa_obj_elf_push_u16(V, Acc) ->
-    [((V bsr 8) band 255) | al_cons((V band 255), Acc)].
+    xa_obj_elf_push(al_sub(bytes_u32((V band 65535)), 0, 2), Acc).
 
-%% Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
+%% Append a little-endian 32-bit field to the stream.
 xa_obj_elf_push_u32(V, Acc) ->
-    _Th1 = Acc,
-    _Th2 = al_cons((V band 255), _Th1),
-    _Th3 = al_cons(((V bsr 8) band 255), _Th2),
-    _Th4 = al_cons(((V bsr 16) band 255), _Th3),
-    al_cons(((V bsr 24) band 255), _Th4).
+    xa_obj_elf_push(bytes_u32((V band 4294967295)), Acc).
 
-%% Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
+%% Append a little-endian 64-bit field, including two's-complement relocation addends.
 xa_obj_elf_push_u64(V, Acc) ->
-    case ((V >= 0) andalso (V =< 1152921504606846975)) of
-        true ->
-            Lo = (V band 4294967295),
-            Hi = (V bsr 32),
-            xa_obj_elf_push_u32(Hi, xa_obj_elf_push_u32(Lo, Acc));
-        false ->
-            U = case (V < 0) of
-                true -> (V + 18446744073709551616);
-                false -> V
-            end,
-            Lo_1 = al_mod(U, 4294967296),
-            Hi_1 = al_mod(al_div((U - Lo_1), 4294967296), 4294967296),
-            xa_obj_elf_push_u32(Hi_1, xa_obj_elf_push_u32(Lo_1, Acc))
-    end.
+    U = case ((V >= -1152921504606846976) andalso (V =< 1152921504606846975)) of
+        true -> V;
+        false -> al_mod(V, 18446744073709551616)
+    end,
+    xa_obj_elf_push(bytes_u64(U), Acc).
 
-%% Emit n zero bytes onto reversed byte accumulator.
-xa_obj_elf_push_zeros(N, Acc) ->
-    case (N =< 0) of
-        true -> Acc;
-        false -> xa_obj_elf_push_zeros(al_wrap((N - 1)), al_cons(0, Acc))
-    end.
+%% Return zero padding for an ELF alignment of at most 16 bytes.
+xa_obj_elf_zeros(N) ->
+    al_sub(bytes_concat([bytes_u64(0), bytes_u64(0)]), 0, N).
 
-%% Push ASCII/raw bytes of string s onto reversed byte accumulator, optionally followed by a NUL terminator.
-xa_obj_elf_push_str_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false -> xa_obj_elf_push_str_loop(S, al_wrap((I + 1)), N, al_cons(al_at(S, I), Acc))
-    end.
-
-%% Push string bytes with a trailing NUL byte onto reversed byte accumulator.
+%% Append string bytes with their ELF string-table terminator.
 xa_obj_elf_push_cstr(S, Acc) ->
-    al_cons(0, xa_obj_elf_push_str_loop(S, 0, al_len(S), Acc)).
+    xa_obj_elf_push_u8(0, xa_obj_elf_push(S, Acc)).
 
-%% Push a byte list in forward order onto reversed byte accumulator.
-xa_obj_elf_push_bytes_list(Xs, Acc) ->
+%% Pack four payload byte integers per chunk, matching the Mach-O block emitter.
+xa_obj_elf_pack4(A, B, C, D) ->
+    bytes_u32(((A band 255) bor (al_wrap(((B band 255) bsl 8)) bor (al_wrap(((C band 255) bsl 16)) bor al_wrap(((D band 255) bsl 24)))))).
+
+%% Pack a list directly into flat blocks without copying the source list.
+xa_obj_elf_list_stream(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> xa_obj_elf_push_bytes_list(al_cdr(Xs), al_cons((al_car(Xs) band 255), Acc))
+        true -> xa_obj_elf_finish(Acc);
+        false -> case ((not al_null(al_cdr(Xs))) andalso
+            (not al_null(al_cdr(al_cdr(Xs)))) andalso
+            (not al_null(al_cdr(al_cdr(al_cdr(Xs)))))) of
+            true -> xa_obj_elf_list_stream(
+                al_cdr(al_cdr(al_cdr(al_cdr(Xs)))),
+                xa_obj_elf_push(
+                    xa_obj_elf_pack4(
+                        al_car(Xs),
+                        al_car(al_cdr(Xs)),
+                        al_car(al_cdr(al_cdr(Xs))),
+                        al_car(al_cdr(al_cdr(al_cdr(Xs))))
+                    ),
+                    Acc
+                )
+            );
+            false -> xa_obj_elf_list_stream(al_cdr(Xs), xa_obj_elf_push_u8(al_car(Xs), Acc))
+        end
     end.
 
-%% Normalize raw section payload (list of byte ints, binary string, or vec) into a reversed byte accumulator.
-xa_obj_elf_push_vec_loop(V, I, N, Acc) ->
+%% Pack vector bytes directly, without first building a byte list.
+xa_obj_elf_vec_stream(V, I, N, Acc) ->
     case (I >= N) of
-        true -> Acc;
-        false -> xa_obj_elf_push_vec_loop(V, al_wrap((I + 1)), N, al_cons((al_at(V, I) band 255), Acc))
+        true -> xa_obj_elf_finish(Acc);
+        false -> case (al_wrap((I + 4)) =< N) of
+            true -> xa_obj_elf_vec_stream(
+                V,
+                al_wrap((I + 4)),
+                N,
+                xa_obj_elf_push(
+                    xa_obj_elf_pack4(
+                        al_at(V, I),
+                        al_at(V, al_wrap((I + 1))),
+                        al_at(V, al_wrap((I + 2))),
+                        al_at(V, al_wrap((I + 3)))
+                    ),
+                    Acc
+                )
+            );
+            false -> xa_obj_elf_vec_stream(V, al_wrap((I + 1)), N, xa_obj_elf_push_u8(al_at(V, I), Acc))
+        end
     end.
 
 %% Return the byte length of a section payload (list, string, or vec).
@@ -317,16 +363,16 @@ xa_obj_elf_payload_len(P) ->
         end
     end.
 
-%% Append a section payload (list, string, or vec) onto reversed byte accumulator.
-xa_obj_elf_push_payload(P, Acc) ->
+%% Reuse binary strings and flatten list or vector payloads in bounded blocks.
+xa_obj_elf_payload_str(P) ->
     case (P =:= nil orelse P =:= []) of
-        true -> Acc;
-        false -> case (is_list(P) andalso P =/= []) of
-            true -> xa_obj_elf_push_bytes_list(P, Acc);
-            false -> case is_list(P) of
-                true -> xa_obj_elf_push_str_loop(P, 0, al_len(P), Acc);
+        true -> "";
+        false -> case is_list(P) of
+            true -> P;
+            false -> case (is_list(P) andalso P =/= []) of
+                true -> xa_obj_elf_list_stream(P, xa_obj_elf_stream());
                 false -> case (is_tuple(P) andalso element(1, P) =:= al_vec) of
-                    true -> xa_obj_elf_push_vec_loop(P, 0, al_len(P), Acc);
+                    true -> xa_obj_elf_vec_stream(P, 0, al_len(P), xa_obj_elf_stream());
                     false -> error("xa-obj-elf-emit: unsupported section payload")
                 end
             end
@@ -441,32 +487,30 @@ xa_obj_elf_check_exts(Exts, Gseen) ->
         end
     end.
 
-%% Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)).
+%% Intern a symbol name into the .strtab builder state (off-map next-off stream).
 xa_obj_elf_strtab_add(S, St) ->
     Om = al_car(St),
     Hit = maps:get(S, Om, nil),
     case (not (Hit =:= nil orelse Hit =:= [])) of
         true -> al_cons(Hit, St);
         false ->
-            Rest = al_cdr(St),
-            Off = al_car(Rest),
-            Rbytes = al_cdr(Rest),
-            Nbytes = xa_obj_elf_push_cstr(S, Rbytes),
+            Off = al_car(al_cdr(St)),
+            Stream = xa_obj_elf_push_cstr(S, al_nth(2, St)),
             Noff = al_wrap((Off + al_wrap((al_len(S) + 1)))),
-            [Off | [al_put(Om, S, Off) | al_cons(Noff, Nbytes)]]
+            [Off | [al_put(Om, S, Off), Noff, Stream]]
     end.
 
-%% Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator.
+%% Encode one 24-byte Elf64_Sym entry into the symbol stream.
 xa_obj_elf_push_sym(StName, StInfo, StOther, StShndx, StValue, StSize, Acc) ->
     _Th1 = Acc,
     _Th2 = xa_obj_elf_push_u32(StName, _Th1),
-    _Th3 = al_cons((StInfo band 255), _Th2),
-    _Th4 = al_cons((StOther band 255), _Th3),
+    _Th3 = xa_obj_elf_push_u8(StInfo, _Th2),
+    _Th4 = xa_obj_elf_push_u8(StOther, _Th3),
     _Th5 = xa_obj_elf_push_u16(StShndx, _Th4),
     _Th6 = xa_obj_elf_push_u64(StValue, _Th5),
     xa_obj_elf_push_u64(StSize, _Th6).
 
-%% Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st).
+%% Append defined symbols to .symtab and .strtab, returning the symbol stream followed by the string-table state.
 xa_obj_elf_emit_def_syms(Defs, Bind, SymAcc, StrSt) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(SymAcc, StrSt);
@@ -503,7 +547,7 @@ xa_obj_elf_emit_ext_syms(Exts, Idx, ExtIdxM, SymAcc, StrSt) ->
             )
     end.
 
-%% Encode one 24-byte Elf64_Rela entry onto reversed byte accumulator.
+%% Encode one 24-byte Elf64_Rela entry into the relocation stream.
 xa_obj_elf_push_rela(ROff, SymIdx, RType, RAddend, Acc) ->
     RInfo = ((SymIdx * 4294967296) + RType),
     _Th1 = Acc,
@@ -539,7 +583,7 @@ xa_obj_elf_resolve_ext(Sname, ExtIdxM) ->
         false -> Idx
     end.
 
-%% Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
+%% Validate and append one x86-64 .text relocation to the .rela.text stream.
 xa_obj_elf_emit_x64_treloc(R, TextSz, LocalM, ExtIdxM, Acc) ->
     Off = xa_obj_tr_off(R),
     Kind = xa_obj_tr_kind(R),
@@ -584,7 +628,7 @@ xa_obj_elf_emit_x64_treloc(R, TextSz, LocalM, ExtIdxM, Acc) ->
         end
     end.
 
-%% Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
+%% Validate and append one AArch64 .text relocation to the .rela.text stream.
 xa_obj_elf_emit_a64_treloc(R, TextSz, LocalM, ExtIdxM, Acc) ->
     Off = xa_obj_tr_off(R),
     Kind = xa_obj_tr_kind(R),
@@ -658,7 +702,7 @@ xa_obj_elf_emit_a64_treloc(R, TextSz, LocalM, ExtIdxM, Acc) ->
         end
     end.
 
-%% Encode all .text relocations into reversed .rela.text byte list.
+%% Stream all .text relocations in input order.
 xa_obj_elf_emit_trelocs(Trelocs, IsX64, TextSz, LocalM, ExtIdxM, Acc) ->
     case (Trelocs =:= nil orelse Trelocs =:= []) of
         true -> Acc;
@@ -670,7 +714,7 @@ xa_obj_elf_emit_trelocs(Trelocs, IsX64, TextSz, LocalM, ExtIdxM, Acc) ->
             xa_obj_elf_emit_trelocs(al_cdr(Trelocs), IsX64, TextSz, LocalM, ExtIdxM, Nacc)
     end.
 
-%% Encode all .data 64-bit pointer relocations into reversed .rela.data byte list.
+%% Stream all .data pointer relocations in input order.
 xa_obj_elf_emit_drelocs(Drelocs, Rtype, DataSz, LocalM, ExtIdxM, Acc) ->
     case (Drelocs =:= nil orelse Drelocs =:= []) of
         true -> Acc;
@@ -693,33 +737,27 @@ xa_obj_elf_emit_drelocs(Drelocs, Rtype, DataSz, LocalM, ExtIdxM, Acc) ->
             end
     end.
 
-%% Encode the 64-byte Elf64_Ehdr for ET_REL onto reversed byte accumulator.
+%% Encode the 64-byte ET_REL header, including the ELF64 little-endian identification.
 xa_obj_elf_push_ehdr(EMachine, Shoff, Shnum, Shstrndx, Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons(127, _Th1),
-    _Th3 = al_cons(69, _Th2),
-    _Th4 = al_cons(76, _Th3),
-    _Th5 = al_cons(70, _Th4),
-    _Th6 = al_cons(2, _Th5),
-    _Th7 = al_cons(1, _Th6),
-    _Th8 = al_cons(1, _Th7),
-    _Th9 = al_cons(0, _Th8),
-    _Th10 = xa_obj_elf_push_zeros(8, _Th9),
-    _Th11 = xa_obj_elf_push_u16(1, _Th10),
-    _Th12 = xa_obj_elf_push_u16(EMachine, _Th11),
-    _Th13 = xa_obj_elf_push_u32(1, _Th12),
-    _Th14 = xa_obj_elf_push_u64(0, _Th13),
-    _Th15 = xa_obj_elf_push_u64(0, _Th14),
-    _Th16 = xa_obj_elf_push_u64(Shoff, _Th15),
-    _Th17 = xa_obj_elf_push_u32(0, _Th16),
-    _Th18 = xa_obj_elf_push_u16(64, _Th17),
-    _Th19 = xa_obj_elf_push_u16(0, _Th18),
-    _Th20 = xa_obj_elf_push_u16(0, _Th19),
-    _Th21 = xa_obj_elf_push_u16(64, _Th20),
-    _Th22 = xa_obj_elf_push_u16(Shnum, _Th21),
-    xa_obj_elf_push_u16(Shstrndx, _Th22).
+    _Th2 = xa_obj_elf_push_u32(1179403647, _Th1),
+    _Th3 = xa_obj_elf_push_u32(65794, _Th2),
+    _Th4 = xa_obj_elf_push(xa_obj_elf_zeros(8), _Th3),
+    _Th5 = xa_obj_elf_push_u16(1, _Th4),
+    _Th6 = xa_obj_elf_push_u16(EMachine, _Th5),
+    _Th7 = xa_obj_elf_push_u32(1, _Th6),
+    _Th8 = xa_obj_elf_push_u64(0, _Th7),
+    _Th9 = xa_obj_elf_push_u64(0, _Th8),
+    _Th10 = xa_obj_elf_push_u64(Shoff, _Th9),
+    _Th11 = xa_obj_elf_push_u32(0, _Th10),
+    _Th12 = xa_obj_elf_push_u16(64, _Th11),
+    _Th13 = xa_obj_elf_push_u16(0, _Th12),
+    _Th14 = xa_obj_elf_push_u16(0, _Th13),
+    _Th15 = xa_obj_elf_push_u16(64, _Th14),
+    _Th16 = xa_obj_elf_push_u16(Shnum, _Th15),
+    xa_obj_elf_push_u16(Shstrndx, _Th16).
 
-%% Encode one 64-byte Elf64_Shdr entry onto reversed byte accumulator.
+%% Encode one 64-byte Elf64_Shdr entry into the section header stream.
 xa_obj_elf_push_shdr(ShName, ShType, ShFlags, ShAddr, ShOff, ShSize, ShLink, ShInfo, ShAlign, ShEntsz, Acc) ->
     _Th1 = Acc,
     _Th2 = xa_obj_elf_push_u32(ShName, _Th1),
@@ -759,7 +797,7 @@ xa_obj_elf_filter_locals(Defs, Gseen, Acc) ->
             )
     end.
 
-%% Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
+%% Emit a flat ELF64 relocatable object string from an x86-64 or AArch64 ObjBundle.
 xa_obj_elf_emit(Bundle) ->
     Arch = xa_obj_b_arch(Bundle),
     IsX64 = (Arch =:= "x86-64"),
@@ -790,9 +828,9 @@ xa_obj_elf_emit(Bundle) ->
     Gseen = xa_obj_elf_check_globals(GlobalDefs, TextSz, DataSz, BssSz, #{}),
     _ = xa_obj_elf_check_exts(ExtSyms, Gseen),
     EmitLocals = xa_obj_elf_filter_locals(LocalDefs, Gseen, nil),
-    StrSt0 = [#{} | [1 | [0]]],
+    StrSt0 = [#{}, 1, xa_obj_elf_push_u8(0, xa_obj_elf_stream())],
     Sym0 = begin
-        _Th1 = nil,
+        _Th1 = xa_obj_elf_stream(),
         _Th2 = xa_obj_elf_push_sym(0, 0, 0, 0, 0, 0, _Th1),
         _Th3 = xa_obj_elf_push_sym(0, 3, 0, 1, 0, 0, _Th2),
         _Th4 = xa_obj_elf_push_sym(0, 3, 0, 2, 0, 0, _Th3),
@@ -804,39 +842,51 @@ xa_obj_elf_emit(Bundle) ->
     ExtStart = al_wrap((FirstGlobal + xa_list_len(GlobalDefs))),
     ExtR = xa_obj_elf_emit_ext_syms(ExtSyms, ExtStart, #{}, al_car(GlobR), al_cdr(GlobR)),
     ExtIdxM = al_nth(0, ExtR),
-    SymBytes = lists:reverse(al_nth(1, ExtR)),
+    SymBytes = xa_obj_elf_finish(al_nth(1, ExtR)),
     StrStFinal = al_nth(2, ExtR),
-    StrSz = al_car(al_cdr(StrStFinal)),
-    StrBytes = lists:reverse(al_cdr(al_cdr(StrStFinal))),
-    SymSz = xa_list_len(SymBytes),
-    RtBytes = lists:reverse(xa_obj_elf_emit_trelocs(xa_obj_b_trelocs(Bundle), IsX64, TextSz, LocalM, ExtIdxM, nil)),
-    RdBytes = lists:reverse(xa_obj_elf_emit_drelocs(
-    xa_obj_b_drelocs(Bundle),
-    case al_truthy(IsX64) of
-        true -> 1;
-        false -> 257
+    StrBytes = xa_obj_elf_finish(al_nth(2, StrStFinal)),
+    StrSz = al_len(StrBytes),
+    SymSz = al_len(SymBytes),
+    RtBytes = xa_obj_elf_finish(
+        xa_obj_elf_emit_trelocs(
+            xa_obj_b_trelocs(Bundle),
+            IsX64,
+            TextSz,
+            LocalM,
+            ExtIdxM,
+            xa_obj_elf_stream()
+        )
+    ),
+    RdBytes = xa_obj_elf_finish(
+        xa_obj_elf_emit_drelocs(
+            xa_obj_b_drelocs(Bundle),
+            case al_truthy(IsX64) of
+                true -> 1;
+                false -> 257
+            end,
+            DataSz,
+            LocalM,
+            ExtIdxM,
+            xa_obj_elf_stream()
+        )
+    ),
+    RtSz = al_len(RtBytes),
+    RdSz = al_len(RdBytes),
+    ShstrBytes = begin
+        _Th1_1 = xa_obj_elf_stream(),
+        _Th2_1 = xa_obj_elf_push_u8(0, _Th1_1),
+        _Th3_1 = xa_obj_elf_push_cstr(".text", _Th2_1),
+        _Th4_1 = xa_obj_elf_push_cstr(".data", _Th3_1),
+        _Th5 = xa_obj_elf_push_cstr(".bss", _Th4_1),
+        _Th6 = xa_obj_elf_push_cstr(".rela.text", _Th5),
+        _Th7 = xa_obj_elf_push_cstr(".rela.data", _Th6),
+        _Th8 = xa_obj_elf_push_cstr(".symtab", _Th7),
+        _Th9 = xa_obj_elf_push_cstr(".strtab", _Th8),
+        _Th10 = xa_obj_elf_push_cstr(".shstrtab", _Th9),
+        _Th11 = xa_obj_elf_push_cstr(".note.GNU-stack", _Th10),
+        xa_obj_elf_finish(_Th11)
     end,
-    DataSz,
-    LocalM,
-    ExtIdxM,
-    nil
-)),
-    RtSz = xa_list_len(RtBytes),
-    RdSz = xa_list_len(RdBytes),
-    ShstrRev = begin
-        _Th1_1 = [0],
-        _Th2_1 = xa_obj_elf_push_cstr(".text", _Th1_1),
-        _Th3_1 = xa_obj_elf_push_cstr(".data", _Th2_1),
-        _Th4_1 = xa_obj_elf_push_cstr(".bss", _Th3_1),
-        _Th5 = xa_obj_elf_push_cstr(".rela.text", _Th4_1),
-        _Th6 = xa_obj_elf_push_cstr(".rela.data", _Th5),
-        _Th7 = xa_obj_elf_push_cstr(".symtab", _Th6),
-        _Th8 = xa_obj_elf_push_cstr(".strtab", _Th7),
-        _Th9 = xa_obj_elf_push_cstr(".shstrtab", _Th8),
-        xa_obj_elf_push_cstr(".note.GNU-stack", _Th9)
-    end,
-    ShstrBytes = lists:reverse(ShstrRev),
-    ShstrSz = xa_list_len(ShstrBytes),
+    ShstrSz = al_len(ShstrBytes),
     TextOff = 64,
     DataOff = xa_obj_elf_align(al_wrap((TextOff + TextSz)), 16),
     PadText = al_wrap((DataOff - al_wrap((TextOff + TextSz)))),
@@ -851,31 +901,36 @@ xa_obj_elf_emit(Bundle) ->
     GnustackOff = al_wrap((ShstrOff + ShstrSz)),
     ShdrOff = xa_obj_elf_align(GnustackOff, 8),
     PadShdr = al_wrap((ShdrOff - GnustackOff)),
-    OutRev = begin
-        _Th1_2 = nil,
-        _Th2_2 = xa_obj_elf_push_ehdr(EMachine, ShdrOff, 10, 8, _Th1_2),
-        _Th3_2 = xa_obj_elf_push_payload(TextP, _Th2_2),
-        _Th4_2 = xa_obj_elf_push_zeros(PadText, _Th3_2),
-        _Th5_1 = xa_obj_elf_push_payload(DataP, _Th4_2),
-        _Th6_1 = xa_obj_elf_push_zeros(PadRt, _Th5_1),
-        _Th7_1 = xa_obj_elf_push_bytes_list(RtBytes, _Th6_1),
-        _Th8_1 = xa_obj_elf_push_bytes_list(RdBytes, _Th7_1),
-        _Th9_1 = xa_obj_elf_push_bytes_list(SymBytes, _Th8_1),
-        _Th10 = xa_obj_elf_push_bytes_list(StrBytes, _Th9_1),
-        _Th11 = xa_obj_elf_push_bytes_list(ShstrBytes, _Th10),
-        _Th12 = xa_obj_elf_push_zeros(PadShdr, _Th11),
-        _Th13 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th12),
-        _Th14 = xa_obj_elf_push_shdr(1, 1, 6, 0, TextOff, TextSz, 0, 0, 16, 0, _Th13),
-        _Th15 = xa_obj_elf_push_shdr(7, 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th14),
-        _Th16 = xa_obj_elf_push_shdr(13, 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th15),
-        _Th17 = xa_obj_elf_push_shdr(18, 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th16),
-        _Th18 = xa_obj_elf_push_shdr(29, 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th17),
-        _Th19 = xa_obj_elf_push_shdr(40, 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th18),
-        _Th20 = xa_obj_elf_push_shdr(48, 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th19),
-        _Th21 = xa_obj_elf_push_shdr(56, 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th20),
-        xa_obj_elf_push_shdr(66, 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th21)
+    Ehdr = xa_obj_elf_finish(xa_obj_elf_push_ehdr(EMachine, ShdrOff, 10, 8, xa_obj_elf_stream())),
+    Shdr = begin
+        _Th1_2 = xa_obj_elf_stream(),
+        _Th2_2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1_2),
+        _Th3_2 = xa_obj_elf_push_shdr(1, 1, 6, 0, TextOff, TextSz, 0, 0, 16, 0, _Th2_2),
+        _Th4_2 = xa_obj_elf_push_shdr(7, 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3_2),
+        _Th5_1 = xa_obj_elf_push_shdr(13, 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4_2),
+        _Th6_1 = xa_obj_elf_push_shdr(18, 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th5_1),
+        _Th7_1 = xa_obj_elf_push_shdr(29, 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th6_1),
+        _Th8_1 = xa_obj_elf_push_shdr(40, 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th7_1),
+        _Th9_1 = xa_obj_elf_push_shdr(48, 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th8_1),
+        _Th10_1 = xa_obj_elf_push_shdr(56, 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th9_1),
+        xa_obj_elf_push_shdr(66, 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th10_1)
     end,
-    lists:reverse(OutRev).
+    bytes_concat(
+        [
+            Ehdr,
+            xa_obj_elf_payload_str(TextP),
+            xa_obj_elf_zeros(PadText),
+            xa_obj_elf_payload_str(DataP),
+            xa_obj_elf_zeros(PadRt),
+            RtBytes,
+            RdBytes,
+            SymBytes,
+            StrBytes,
+            ShstrBytes,
+            xa_obj_elf_zeros(PadShdr),
+            xa_obj_elf_finish(Shdr)
+        ]
+    ).
 
 %% Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat.
 xa_obj_bytes_to_strs(Xs, Acc) ->
@@ -898,15 +953,6 @@ xa_obj_write_file(Path, ByteList) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
-
-al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    Q = A div B,
-    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
-        true -> Q - 1;
-        false -> Q
-    end;
-al_div(A, B) when is_float(A), is_float(B) ->
-    A / B.
 
 al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     M = A rem B,
@@ -965,4 +1011,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

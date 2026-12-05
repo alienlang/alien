@@ -748,6 +748,43 @@
            (chk st2 (s/contains (at r1 1) "[SKIP] xcodebuild not found") "build-xcframework reports [SKIP] xcodebuild not found")))))))
 
 ;; ------------------------------------------------------------------------------------------------
+;; Group 8b: Linux-portable SwiftPM package generation for the ExactMarkdown C export.
+;; ------------------------------------------------------------------------------------------------
+
+;; Check that dry-run writes a prefixed ExactMarkdown package with separate Swift and Clang module names.
+(def- run-swift-package-group (st (bin-dir str) (tdir str)) (!io !fs !exec !try)
+  (let* ((out (pj tdir "xcf_exact"))
+         (pkg (pj tdir "swift_exact"))
+         (r (run (list (pj bin-dir "alien-run") "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
+                       "--alien" (pj bin-dir "alien") "--file" "tests/multi_target/exact_markdown_poc/exact_md.aln"
+                       "--name" "ExactMarkdown" "--swift-module" "ExactMarkdownKit" "--lib-prefix" "exact_"
+                       "--out" out "--dry-run" "--emit-swift-package" pkg)))
+         (manifest (slurp (pj pkg "Package.swift")))
+         (runtime (slurp (pj pkg "Sources/ExactMarkdownKitSwift/ExactMarkdownKitRuntime.swift")))
+         (suite (slurp (pj pkg "Tests/ExactMarkdownKitSwiftTests/ExactMarkdownKitSwiftTests.swift")))
+         (headers (pj out "slices/macos-arm64/Headers"))
+         (header (slurp (pj headers "ExactMarkdown.h")))
+         (modulemap (slurp (pj headers "module.modulemap")))
+         (plist (slurp (pj out "xcframework-preview/Info.plist")))
+         (st1 (chk st (and (ok-p r) (s/contains (at r 1) "--dry-run requested")
+                            (not (sh/dir-p (pj pkg "ExactMarkdown.xcframework"))))
+                   (cat "ExactMarkdown SwiftPM dry-run never calls xcodebuild"
+                        (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
+         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(.v14), .iOS(.v17)"
+                                               ".binaryTarget(name: \"ExactMarkdown\", path: \"ExactMarkdown.xcframework\")"
+                                               ".target(name: \"ExactMarkdownKitSwift\", dependencies: [\"ExactMarkdown\"])"
+                                               ".testTarget(name: \"ExactMarkdownKitSwiftTests\", dependencies: [\"ExactMarkdownKitSwift\"])"))
+                   "SwiftPM manifest declares the binary, wrapper and test targets"))
+         (st3 (chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
+                                                    "exact_alien_lib_shutdown()" "exact_alien_lib_thread_detach()" "exact_alien_last_error()"))
+                             (all-subs suite (list "import ExactMarkdownKitSwift" "XCTAssertNil" "ExactMarkdownKitRuntime.abiVersion"))
+                             (all-subs header (list "exact_alien_lib_init(void)" "exact_md_style_wire(")))
+                   "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export")))
+    (chk st3 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
+                  (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
+         "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview")))
+
+;; ------------------------------------------------------------------------------------------------
 ;; Group 9: standalone export-c / ffi-callback TC anchor (R4 #1, #4): C callers that keep their own values in every
 ;; callee-saved register (x19..x28 on AArch64, rbx/r12..r15 on x86-64) across the callback and the export-c re-entry.
 ;; ------------------------------------------------------------------------------------------------
@@ -1130,7 +1167,8 @@
              (s7 (run-cli-forwarding-group s6 alien tdir))
              (s8a (run-ndk-shim-group s7 tools alien tdir))
              (s8b (run-xcframework-group s8a bin-dir tdir))
-             (s8c (run-sa-tc-group s8b tools alien tdir))
+             (s8swift (run-swift-package-group s8b bin-dir tdir))
+             (s8c (run-sa-tc-group s8swift tools alien tdir))
              (s8d (run-rest-o2-group s8c tools alien tdir))
              (s8e (run-apple-staticlib-group s8d tools alien tdir))
              (s8 (run-bool-ret-group s8e tools alien tdir))
