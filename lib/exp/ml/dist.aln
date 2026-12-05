@@ -77,11 +77,29 @@
       (cons val (cdr xs))
       (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
 
-  ;; Computes integer power b^n for non-negative n using f64 multiplication.
-  (def- f64-pow-int ((b f64) (n i64) (acc f64)) -> f64
-    (if (fx<= n 0)
-      acc
-      (f64-pow-int b (fx- n 1) (f64* acc b))))
+  ;; Keeps the original multiplication order for bias correction; once 1 - acc rounds to 1,
+  ;; later products of nonnegative betas below 1 cannot affect the result.
+  (def- shard-bias-correction ((b f64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx<= n 0) (f64- 1.0 acc))
+      ((f64< acc 5.551115123125783e-17) 1.0)
+      (t (shard-bias-correction b (fx- n 1) (f64* acc b)))))
+
+  ;; Computes the shared bias corrections once, skipping ranks with only empty shards.
+  (def- shard-adam-bias ((bias (? (pair f64 f64))) (shard ten/Tensor) (b1 f64) (b2 f64) (step i64)) -> (? (pair f64 f64))
+    (if (and (null bias) (fx> (ten/tensor-numel shard) 0))
+      (cons (shard-bias-correction b1 step 1.0) (shard-bias-correction b2 step 1.0))
+      bias))
+
+  ;; Returns the exact step from a (moment-map moment-map step) state, or nil for malformed state.
+  (def- sharded-opt-step ((state any)) -> (? i64)
+    (if (and (pairp state) (pairp (cdr state)) (pairp (cddr state))
+             (null (cdr (cddr state))) (mapp (car state)) (mapp (cadr state)))
+      (let ((step (car (cddr state))))
+        (if (and (numberp step) (not (f64p step))
+                 (>= step -1152921504606846976) (<= step 1152921504606846975))
+          step nil))
+      nil))
 
   ;; Counts elements in xs not equal to ignore-index.
   (def- count-valid-loop ((xs (list any)) (ignore-index i64) (acc i64)) -> i64
@@ -631,8 +649,8 @@
                (new-v (zip-to-map ks (skip-output-group ks moments) (map))))
           (cons 'ok (cons new-p (opt/make-adamstate (opt/adamstate-step st) new-m new-v)))))))
 
-  ;; Runs one DDP Mini-GPT step with exact global valid-token weighting and AdamW update.
-  (def ddp-minigpt-step! ((pg DistGroup) (seq i64) (cfg nn/MiniGptCfg)
+  ;; Runs communication and the AdamW update after local DDP inputs have passed validation.
+  (def- ddp-minigpt-update! ((pg DistGroup) (seq i64) (cfg nn/MiniGptCfg)
                           (params any) (opt-state opt/AdamState)
                           (input-ids ten/Tensor) (target-ids ten/Tensor)
                           (ignore-index i64) (lr f64) (beta1 f64) (beta2 f64)
@@ -691,9 +709,36 @@
                                 ur
                                 (cons 'ok (list global-loss (car (cdr ur)) (cdr (cdr ur)) seq2)))))))))))))))))
 
+  ;; Runs one DDP Mini-GPT step, rejecting invalid optimizer inputs before any collective starts.
+  (def ddp-minigpt-step! ((pg DistGroup) (seq i64) (cfg nn/MiniGptCfg)
+                          (params any) (opt-state opt/AdamState)
+                          (input-ids ten/Tensor) (target-ids ten/Tensor)
+                          (ignore-index i64) (lr f64) (beta1 f64) (beta2 f64)
+                          (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((why (opt/adamw-step-error (opt/adamstate-step opt-state) lr beta1 beta2 eps wd)))
+      (if (null why)
+        (ddp-minigpt-update! pg seq cfg params opt-state input-ids target-ids ignore-index lr beta1 beta2 eps wd)
+        (cons 'err (cat "ddp-minigpt-step!: " why)))))
+
   ;; ---------------------------------------------------------------------------
   ;; ZeRO-1 (sharded optimizer states)
   ;; ---------------------------------------------------------------------------
+
+  ;; Allocates distinct zero-filled shards on the daemon in one transactional batch.
+  (def- zero-shards! ((sess rt/RtSession) (dt sym) (n i64) (param-too bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((fill (cat "FILL " (str dt) " " (str n) " 0"))
+           (r (if param-too
+                (rt/rt-batch-run sess nil '(0 1 2) (list fill fill fill))
+                (rt/rt-batch-run sess nil '(0 1) (list fill fill)))))
+      (if (eq (car r) 'err)
+        r
+        (let* ((hs (cdr r))
+               (shape (list n))
+               (a (ten/tensor-from-rt-handle (car hs) dt shape))
+               (b (ten/tensor-from-rt-handle (cadr hs) dt shape)))
+          (cons 'ok (if param-too
+                      (list a b (ten/tensor-from-rt-handle (car (cddr hs)) dt shape))
+                      (list a b)))))))
 
   ;; Initializes 1/W sharded AdamW moment maps for keys ks.
   (def- zero1-init-loop! ((pg DistGroup) (params any) (ks (list str))
@@ -707,51 +752,29 @@
              (dt (ten/tensor-dtype p))
              (bounds (dist-chunk-bounds n (distgroup-rank pg) (distgroup-world-size pg)))
              (slen (fx- (cdr bounds) (car bounds)))
-             (zm-r (ex/ml-upload-tensor! sess (ten/tensor-zeros (list slen) dt)))
-             (zv-r (ex/ml-upload-tensor! sess (ten/tensor-zeros (list slen) dt))))
-        (cond
-          ((eq (car zm-r) 'err)
-           (let ((_d15a (free-tensor-map! sess acc-m))
-                 (_d15b (free-tensor-map! sess acc-v)))
-             zm-r))
-          ((eq (car zv-r) 'err)
-           (let ((_d15 (free-tensor! sess (cdr zm-r)))
-                 (_d15c (free-tensor-map! sess acc-m))
-                 (_d15d (free-tensor-map! sess acc-v)))
-             zv-r))
-          (t (zero1-init-loop! pg params (cdr ks)
-                               (put acc-m k (cdr zm-r))
-                               (put acc-v k (cdr zv-r))))))))
+             (zr (zero-shards! sess dt slen nil)))
+        (if (eq (car zr) 'err)
+          (let ((_d15a (free-tensor-map! sess acc-m))
+                (_d15b (free-tensor-map! sess acc-v)))
+            zr)
+          (zero1-init-loop! pg params (cdr ks)
+                            (put acc-m k (car (cdr zr)))
+                            (put acc-v k (cadr (cdr zr))))))))
 
   ;; Initializes ZeRO-1 sharded optimizer state (shard-m shard-v step) for sorted ks.
   (def zero1-init! ((pg DistGroup) (params any) (ks (list str))) -> (pair sym any) (!io !fs !net !try)
     (zero1-init-loop! pg params (s/sort-strings ks) (map) (map)))
 
-  ;; Performs a single local AdamW update on 1D parameter/grad/moment shards.
+  ;; Performs a single local AdamW update, with bias corrections shared across shards.
   (def- local-shard-adamw! ((sess rt/RtSession) (p-sh ten/Tensor) (g-sh ten/Tensor)
-                            (m-sh ten/Tensor) (v-sh ten/Tensor) (step1 i64)
+                            (m-sh ten/Tensor) (v-sh ten/Tensor) (bias (? (pair f64 f64)))
                             (lr f64) (beta1 f64) (beta2 f64)
                             (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
     (if (fx= (ten/tensor-numel p-sh) 0)
+      (zero-shards! sess (ten/tensor-dtype p-sh) 0 t)
       (let* ((dt (ten/tensor-dtype p-sh))
-             (hp (rt/rt-fill sess dt 0 0.0)))
-        (if (eq (car hp) 'err)
-          hp
-          (let ((hm (rt/rt-fill sess dt 0 0.0)))
-            (if (eq (car hm) 'err)
-              (let ((_f0 (rt/rt-free sess (cdr hp))))
-                hm)
-              (let ((hv (rt/rt-fill sess dt 0 0.0)))
-                (if (eq (car hv) 'err)
-                  (let ((_f1 (rt/rt-free sess (cdr hp)))
-                        (_f2 (rt/rt-free sess (cdr hm))))
-                    hv)
-                  (cons 'ok (list (ten/tensor-from-rt-handle (cdr hp) dt '(0))
-                                  (ten/tensor-from-rt-handle (cdr hm) dt '(0))
-                                  (ten/tensor-from-rt-handle (cdr hv) dt '(0))))))))))
-      (let* ((dt (ten/tensor-dtype p-sh))
-             (bc1 (f64- 1.0 (f64-pow-int beta1 step1 1.0)))
-             (bc2 (f64- 1.0 (f64-pow-int beta2 step1 1.0)))
+             (bc1 (car bias))
+             (bc2 (cdr bias))
              (one-m-b1 (f64- 1.0 beta1))
              (one-m-b2 (f64- 1.0 beta2))
              (decay (f64- 1.0 (f64* lr wd)))
@@ -774,7 +797,7 @@
 
   ;; Steps each parameter in sorted ks via reduce-scatter -> local AdamW -> all-gather.
   (def- zero1-step-loop! ((pg DistGroup) (seq i64) (params any) (grads any)
-                           (sm any) (sv any) (step1 i64) (ks (list str))
+                           (sm any) (sv any) (step1 i64) (ks (list str)) (bias (? (pair f64 f64)))
                            (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                            (acc-p any) (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
@@ -809,7 +832,8 @@
               (let* ((p-sh (cdr p-sh-r))
                      (m-sh (map-get-or sm k nil))
                      (v-sh (map-get-or sv k nil))
-                     (upd-r (local-shard-adamw! sess p-sh g-sh m-sh v-sh step1 lr beta1 beta2 eps wd))
+                     (bias1 (shard-adam-bias bias p-sh beta1 beta2 step1))
+                     (upd-r (local-shard-adamw! sess p-sh g-sh m-sh v-sh bias1 lr beta1 beta2 eps wd))
                      (_d17 (free-tensor! sess g-sh))
                      (_d18 (if (and (ten/tensor-is-rt-p p) (ten/tensor-is-rt-p p-sh)
                                     (fx= (ten/tensor-rt-handle p-sh) (ten/tensor-rt-handle p)))
@@ -835,7 +859,7 @@
                         ag-r)
                       (let* ((np-full (car (cdr ag-r)))
                              (seq2 (cdr (cdr ag-r))))
-                        (zero1-step-loop! pg seq2 params grads sm sv step1 (cdr ks)
+                        (zero1-step-loop! pg seq2 params grads sm sv step1 (cdr ks) bias1
                                           lr beta1 beta2 eps wd
                                           (put acc-p k np-full)
                                           (put acc-m k nm-sh)
@@ -845,12 +869,14 @@
   (def zero1-step! ((pg DistGroup) (seq i64) (params any) (grads any)
                     (zero1-state any) (ks (list str)) (lr f64) (beta1 f64)
                     (beta2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((sm (car zero1-state))
-           (sv (car (cdr zero1-state)))
-           (step (car (cdr (cdr zero1-state))))
-           (step1 (fx+ step 1)))
-      (zero1-step-loop! pg seq params grads sm sv step1 (s/sort-strings ks)
-                        lr beta1 beta2 eps wd (map) (map) (map))))
+    (let ((step (sharded-opt-step zero1-state)))
+      (if (null step)
+        (cons 'err "zero1-step!: invalid optimizer state; expected (moment-map moment-map integer-step)")
+        (let ((why (opt/adamw-step-error step lr beta1 beta2 eps wd)))
+          (if (null why)
+            (zero1-step-loop! pg seq params grads (car zero1-state) (cadr zero1-state)
+                              (fx+ step 1) (s/sort-strings ks) nil lr beta1 beta2 eps wd (map) (map) (map))
+            (cons 'err (cat "zero1-step!: " why)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; FSDP (ZeRO-3) with layer-level gather/release
@@ -943,7 +969,7 @@
   ;; Runs FSDP MLP backward layer-by-layer, freeing full weights and grads immediately.
   (def- fsdp-bwd-loop! ((pg DistGroup) (seq i64) (shard-params any) (shapes any)
                         (sm any) (sv any) (step1 i64) (rev-ks (list str))
-                        (acts (list ten/Tensor)) (dy ten/Tensor) (is-last bool)
+                        (acts (list ten/Tensor)) (dy ten/Tensor) (is-last bool) (bias (? (pair f64 f64)))
                         (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                         (acc-p any) (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
     (if (null rev-ks)
@@ -993,7 +1019,8 @@
                          (seq2 (cdr (cdr rs-r)))
                          (m-sh (map-get-or sm k nil))
                          (v-sh (map-get-or sv k nil))
-                         (upd-r (local-shard-adamw! sess w-sh dw-sh m-sh v-sh step1
+                         (bias1 (shard-adam-bias bias w-sh beta1 beta2 step1))
+                         (upd-r (local-shard-adamw! sess w-sh dw-sh m-sh v-sh bias1
                                                     lr beta1 beta2 eps wd))
                          (_d26 (free-tensor! sess dw-sh)))
                     (if (eq (car upd-r) 'err)
@@ -1007,7 +1034,7 @@
                              (nm-sh (car (cdr upd-xs)))
                              (nv-sh (car (cdr (cdr upd-xs)))))
                         (fsdp-bwd-loop! pg seq2 shard-params shapes sm sv step1
-                                        (cdr rev-ks) (cdr acts) dx-i nil
+                                        (cdr rev-ks) (cdr acts) dx-i nil bias1
                                         lr beta1 beta2 eps wd
                                         (put acc-p k nw-sh)
                                         (put acc-m k nm-sh)
@@ -1020,8 +1047,8 @@
       (let ((_d28 (free-tensor! sess (car acts))))
         (free-intermediate-acts! sess (cdr acts)))))
 
-  ;; Runs one FSDP (ZeRO-3) MLP training step with layer-by-layer gather/release.
-  (def fsdp-mlp-step! ((pg DistGroup) (seq i64) (shard-params any) (shard-opt any)
+  ;; Runs the checked FSDP update with layer-by-layer gather/release.
+  (def- fsdp-mlp-update! ((pg DistGroup) (seq i64) (shard-params any) (shard-opt any)
                        (x ten/Tensor) (targets ten/Tensor)
                        (lr f64) (beta1 f64) (beta2 f64)
                        (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
@@ -1066,7 +1093,7 @@
                           lv-r)
                         (let* ((loss-val (cdr lv-r))
                                (bwd-r (fsdp-bwd-loop! pg seq1 shard-params shapes sm sv step1
-                                                      (reverse ks) acts dy-out t
+                                                      (reverse ks) acts dy-out t nil
                                                       lr beta1 beta2 eps wd
                                                       (put (put (map) "__shapes__" shapes) "__keys__" ks)
                                                       (map) (map)))
@@ -1080,6 +1107,19 @@
                                    (seq2 (car (cdr (cdr (cdr bwd-xs)))))
                                    (_d35 (free-tensor! sess dx0)))
                               (cons 'ok (list loss-val new-sp new-opt seq2))))))))))))))))
+
+  ;; Runs an FSDP MLP step only after checking the optimizer inputs, without taking ownership of caller shards.
+  (def fsdp-mlp-step! ((pg DistGroup) (seq i64) (shard-params any) (shard-opt any)
+                       (x ten/Tensor) (targets ten/Tensor)
+                       (lr f64) (beta1 f64) (beta2 f64)
+                       (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((step (if (null shard-opt) 0 (sharded-opt-step shard-opt))))
+      (if (null step)
+        (cons 'err "fsdp-mlp-step!: invalid optimizer state; expected (moment-map moment-map integer-step)")
+        (let ((why (opt/adamw-step-error step lr beta1 beta2 eps wd)))
+          (if (null why)
+            (fsdp-mlp-update! pg seq shard-params shard-opt x targets lr beta1 beta2 eps wd)
+            (cons 'err (cat "fsdp-mlp-step!: " why)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1D Tensor Parallel (ColParallelLinear -> SiLU -> RowParallelLinear)

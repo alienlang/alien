@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 34 fns, 13 structs | 24 effectful]
+// [Alien pure view (rust) | 36 fns, 13 structs | 26 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -467,7 +467,7 @@ pub mod acr_session {
         BoundedPending(i64),
     }
 
-    /// Single-shot acknowledgement from the coordinator to the producer.
+    /// Single-shot acknowledgement from the coordinator to the producer, also used once as its start-up notice.
     #[derive(Debug, Clone, PartialEq)]
     pub enum ChanReply {
         ChanAck(Pid<Symbol>, AlienVal<(bool, SessionClosed)>),
@@ -483,7 +483,6 @@ pub mod acr_session {
     /// Messages delivered to the per-channel credit and atomic handoff coordinator.
     #[derive(Debug, Clone, PartialEq)]
     pub enum ChanCtrlMsg<A> {
-        ChanBind(Pid<BoundedFrame<A>>),
         ChanSendReq(Pid<ChanReply>, A),
         ChanCloseReq(Pid<ChanReply>),
         ChanCredit(Pid<Symbol>, i64),
@@ -553,24 +552,24 @@ pub mod acr_session {
         }
     }
 
-    /// After the consumer dies or close completes, keep answering further sends and closes
-    /// immediately with SessionClosed and exit once the producer terminates.
+    /// After the consumer dies before close, answer further sends immediately with SessionClosed;
+    /// answer the producer's close the same way and exit, or exit once the producer terminates.
     // local
     // !caps: !actors
-    fn chan_ctrl_closed(owner: Pid<ChanReply>, reason: Symbol) -> bool {
+    fn chan_ctrl_dead(owner: Pid<ChanReply>, reason: Symbol) -> bool {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanSendReq(..)) {
             let reply = __xar_msg.reply;
             send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-            chan_ctrl_closed(owner, reason)
+            chan_ctrl_dead(owner, reason)
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCloseReq(..)) {
             let reply = __xar_msg.reply;
             send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-            chan_ctrl_closed(owner, reason)
+            true
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) {
-            chan_ctrl_closed(owner, reason)
+            chan_ctrl_dead(owner, reason)
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanDrained(..)) {
-            chan_ctrl_closed(owner, reason)
+            chan_ctrl_dead(owner, reason)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from| (from == owner))(head(tail(__xar_msg)))) {
             let from = head(tail(__xar_msg));
@@ -580,8 +579,8 @@ pub mod acr_session {
         }
     }
 
-    /// Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
-    /// If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
+    /// Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator, then
+    /// answer the close and exit. If the producer dies first, the consumer already has BoundedEnd and exits cleanly.
     // local
     // !caps: !actors
     fn chan_ctrl_joining<A>(owner: Pid<ChanReply>, worker: Pid<BoundedFrame<A>>, drained: bool) -> bool {
@@ -600,11 +599,10 @@ pub mod acr_session {
             let reason = head(tail(tail(__xar_msg)));
             if (al_truthy(drained) && al_eq(reason, sym("normal"))) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), true));
-                chan_ctrl_closed(owner, sym("closed"))
             } else {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-                chan_ctrl_closed(owner, reason)
             }
+            true
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from| (from == owner))(head(tail(__xar_msg)))) {
             let from = head(tail(__xar_msg));
@@ -646,10 +644,15 @@ pub mod acr_session {
             (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(waiting_close) || al_truthy(pending_send_p(pending_send))) {
+            if al_truthy(waiting_close) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+                true
+            } else if al_truthy(pending_send_p(pending_send)) {
+                send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+                chan_ctrl_dead(owner, reason)
+            } else {
+                chan_ctrl_dead(owner, reason)
             }
-            chan_ctrl_closed(owner, reason)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from, reason| (from == owner))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
@@ -691,9 +694,11 @@ pub mod acr_session {
         }
     }
 
-    /// Start a private consumer and credit coordinator. Consumer credit returns are
-    /// batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
-    /// preserving mailbox headroom for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+    /// Start a credit coordinator that spawns and monitors the private consumer itself and then reports ready, so
+    /// neither actor can be orphaned: a producer that dies at any point leaves the coordinator to abort the consumer,
+    /// and a failed consumer spawn ends the coordinator, which this call raises as an error. Consumer credit returns
+    /// are batched at ceil(capacity/2) so at most 2 credit messages can be in flight, preserving mailbox headroom
+    /// for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
     // !caps: (!actors !e)
     pub fn bounded_chan_new<A, Ignored>(capacity: i64, consume: impl Fn(BoundedReceiver<A>) -> Ignored) -> BoundedChan<A> {
         if (capacity <= 0) {
@@ -704,43 +709,84 @@ pub mod acr_session {
             let ctrl: Pid<ChanCtrlMsg<A>> = spawn(
                 (|| {
                     monitor(owner);
-                    let __xar_msg = recv(); // recv-match
-                    if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanBind(..)) {
-                        let worker = __xar_msg.worker;
-                        monitor(worker);
-                        chan_ctrl_loop(owner, worker, capacity, acr_session::PendingSend::NoPendingSend, None)
-                    } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                        (|from| (from == owner))(head(tail(__xar_msg)))) {
-                        let from = head(tail(__xar_msg));
-                        true
-                    } else {
+                    let me: Pid<ChanCtrlMsg<A>> = self_();
+                    let raw_worker = spawn(
+                        (|| {
+                            let reader: Pid<BoundedFrame<A>> = self_();
+                            consume(make_boundedreceiver(reader, me, batch))
+                        }),
                         None
-                    }
+                    );
+                    let worker: Pid<BoundedFrame<A>> = raw_worker;
+                    monitor(worker);
+                    send(owner, acr_session::ChanReply::ChanAck(self_(), true));
+                    chan_ctrl_loop(owner, worker, capacity, acr_session::PendingSend::NoPendingSend, None)
                 }),
                 None
             );
-            let worker = spawn(
-                (|| {
-                    let reader: Pid<BoundedFrame<A>> = self_();
-                    consume(make_boundedreceiver(reader, ctrl, batch))
-                }),
-                None
-            );
-            let peer: Pid<BoundedFrame<A>> = worker;
             monitor(ctrl);
-            send(ctrl, acr_session::ChanCtrlMsg::ChanBind(peer));
-            make_boundedchan(owner, ctrl, capacity)
+            let __xar_msg = recv(); // recv-match
+            if (matches!(__xar_msg, acr_session::ChanReply::ChanAck(..)) &&
+                (|from| (from == ctrl))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                make_boundedchan(owner, ctrl, capacity)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == ctrl))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                panic!("{}", concat("bounded-chan-new: coordinator exited before start: ", reason.to_string()));
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p).
+    /// Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
+    /// Answer an operation on a coordinator that has exited. A finished close already consumed its DOWN; the DOWN
+    /// of a coordinator that crashed or was killed is consumed here once it has arrived, reporting its reason.
+    // local
+    // !caps: !actors
+    fn chan_exited_result<M>(ctrl: Pid<M>) -> SessionClosed {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                make_sessionclosed(sym("closed"))
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|from, reason| (from == ctrl))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    let from = head(tail(__xar_m));
+                    let reason = head(tail(tail(__xar_m)));
+                    make_sessionclosed(reason)
+                } else {
+                    None
+                }
+            }
         }
     }
 
     /// Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-    /// Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
+    /// Sends after SessionClosed or after close return SessionClosed immediately without blocking.
     // !caps: !actors
     pub fn bounded_chan_send<A>(ch: BoundedChan<A>, value: A) -> AlienVal<(bool, SessionClosed)> {
         let owner = boundedchan_owner(ch);
         let ctrl = boundedchan_ctrl(ch);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
+        } else if (!al_truthy(__acr_rt_pid_alive(ctrl))) {
+            chan_exited_result(ctrl)
         } else {
             send(ctrl, acr_session::ChanCtrlMsg::ChanSendReq(owner, value));
             let __xar_msg = recv(); // recv-match
@@ -817,15 +863,17 @@ pub mod acr_session {
         }
     }
 
-    /// Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
-    /// or sends after close or SessionClosed return SessionClosed immediately without blocking;
-    /// the coordinator exits automatically once the owner terminates.
+    /// Atomically send credited EOF through the coordinator, join the consumer, and consume the coordinator's
+    /// DOWN, so a finished close leaves no actor behind even in a long-lived producer. Closes or sends after
+    /// close or SessionClosed return SessionClosed immediately without blocking.
     // !caps: !actors
     pub fn bounded_chan_close<A>(ch: BoundedChan<A>) -> AlienVal<(bool, SessionClosed)> {
         let owner = boundedchan_owner(ch);
         let ctrl = boundedchan_ctrl(ch);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
+        } else if (!al_truthy(__acr_rt_pid_alive(ctrl))) {
+            chan_exited_result(ctrl)
         } else {
             send(ctrl, acr_session::ChanCtrlMsg::ChanCloseReq(owner));
             let __xar_msg = recv(); // recv-match
@@ -833,6 +881,7 @@ pub mod acr_session {
                 (|from, res| (from == ctrl))(__xar_msg.from, __xar_msg.result)) {
                 let from = __xar_msg.from;
                 let res = __xar_msg.result;
+                await_down(ctrl);
                 res
             } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
                 (|from, reason| (from == ctrl))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {

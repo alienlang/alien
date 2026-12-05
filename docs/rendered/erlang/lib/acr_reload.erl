@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 22 structs | 82 effectful]
+% [Alien pure view (erlang) | 129 fns, 22 structs | 79 effectful]
 % effects: spawn=5
 -module(acr_reload).
 -export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, versionspec_version/1, versionspec_metadata/1, versionspec_xao_info/1, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
@@ -1136,19 +1136,20 @@ versionspece_with_metadata(Rec, Val) -> Rec#versionspece{metadata = Val}.
 versionspece_xao_info(#versionspece{xao_info = Val}) -> Val.
 versionspece_with_xao_info(Rec, Val) -> Rec#versionspece{xao_info = Val}.
 
-%% Stable accessor name for the version symbol at any effect instantiation.
+%% Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+%% callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
 % !caps: !e
 % -spec versionspec_version(versionspece(S, Q, R, K, X)) -> atom().
 versionspec_version(Spec) ->
     versionspece_version(Spec).
 
-%% Stable accessor name for the release metadata at any effect instantiation.
+%% Stable, pure accessor name for the release metadata at any effect instantiation.
 % !caps: !e
 % -spec versionspec_metadata(versionspece(S, Q, R, K, X)) -> #{atom() => string()}.
 versionspec_metadata(Spec) ->
     versionspece_metadata(Spec).
 
-%% Stable accessor name for the attached artifact record at any effect instantiation.
+%% Stable, pure accessor name for the attached artifact record at any effect instantiation.
 % !caps: !e
 % -spec versionspec_xao_info(versionspece(S, Q, R, K, X)) -> xaoinfo() | nil.
 versionspec_xao_info(Spec) ->
