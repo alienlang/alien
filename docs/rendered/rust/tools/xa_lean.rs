@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1146 fns, 0 structs | 79 effectful]
+// [Alien pure view (rust) | 1150 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21258,6 +21258,11 @@ fn xal_t9c_parse_params(ps: Val, what: String, seen: HashMap<String, bool>, acc:
             let low = string_downcase(head(p).to_string());
             if seen.contains_key(low) {
                 cons(None, concat("Trait error: duplicate parameter ", low, " in ", what))
+            } else if (low == "result") {
+                cons(
+                    None,
+                    concat("Trait error: ", what, " may not name a parameter result (result names the return value in contracts)")
+                )
             } else {
                 xal_t9c_parse_params(tail(ps), what, map_put(seen, low, true), cons(p, acc))
             }
@@ -21955,6 +21960,37 @@ fn xal_t9c_subst_contract(e: Val, psub: HashMap<String, Val>, tsub: HashMap<Stri
     }
 }
 
+/// Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+// local
+fn xal_t9c_hex(v: i64) -> String {
+    (&"0123456789abcdef"[v..al_wrap((v + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+/// doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+// local
+fn xal_t9c_zenc_loop(s: String, i: i64, n: i64, acc: String) -> String {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        xal_t9c_zenc_loop(s, al_wrap((i + 1)), n, concat(acc, (if (c == 122) { "zz" } else { (if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) { (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { concat("z", xal_t9c_hex(al_div(c, 16)), xal_t9c_hex(al_mod(c, 16))) }) })))
+    }
+}
+
+/// Z-encoded component of a generated name.
+// local
+fn xal_t9c_zenc(s: String) -> String {
+    xal_t9c_zenc_loop(s, 0, s.len(), "")
+}
+
+/// The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
+/// function the compiled binary calls.
+// local
+fn xal_t9c_impl_name(tlow: String, ty: String, mlow: String) -> Symbol {
+    string_to_symbol(concat("__xat_impl_", xal_t9c_zenc(tlow), "_", xal_t9c_zenc(ty), "_", xal_t9c_zenc(mlow)))
+}
+
 /// Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 /// trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 // local
@@ -21984,7 +22020,7 @@ fn xal_t9c_lower_member(mem: Val, trec: Vec<Val>, tlow: String, ctys: String, wh
                 let psub = xal_t9c_contract_sub(al_at(tm, 1), al_at(mr, 1), HashMap::new());
                 let targets = xal_t9c_contract_targets(al_at(mr, 1), HashMap::new());
                 let tcs = head(xal_t9c_sc_list(al_at(tm, 3), psub, tsub, targets, 0, None));
-                let nm = string_to_symbol(concat("__xat_impl_", tlow, "_", ctys, "_", mlow));
+                let nm = xal_t9c_impl_name(tlow, ctys, mlow);
                 cons(
                     true,
                     cons(
@@ -22203,7 +22239,7 @@ fn xal_t9c_inst_name(fname: Symbol, tys: Vec<String>, acc: String) -> String {
     if tys.is_none() {
         concat(fname.to_string(), "__xat", acc)
     } else {
-        xal_t9c_inst_name(fname, tail(tys), concat(acc, "_", head(tys)))
+        xal_t9c_inst_name(fname, tail(tys), concat(acc, "_", xal_t9c_zenc(head(tys))))
     }
 }
 
@@ -22889,10 +22925,7 @@ fn xal_t9c_rw_trait_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec
             } else if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rty))) {
                 cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rty))
             } else {
-                cons(
-                    true,
-                    vec![cons(string_to_symbol(concat("__xat_impl_", tlow, "_", rty, "_", hn)), al_at(ar, 0)), rt]
-                )
+                cons(true, vec![cons(xal_t9c_impl_name(tlow, rty, hn), al_at(ar, 0)), rt])
             }
         })
     }
@@ -22952,7 +22985,7 @@ fn xal_t9c_inst_suffix(cs: Vec<Val>, sol: HashMap<String, String>, impls: HashMa
         } else if (!(al_truthy(xal_t9c_has_all_impls_p(tr_list, ty, impls)))) {
             cons(None, concat("Trait error: missing impl: ", ty, " does not implement trait ", head(tr_list)))
         } else {
-            xal_t9c_inst_suffix(tail(cs), sol, impls, concat(acc, "_", ty))
+            xal_t9c_inst_suffix(tail(cs), sol, impls, concat(acc, "_", xal_t9c_zenc(ty)))
         }
     }
 }

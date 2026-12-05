@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit C1: `(trait A, type b, method c_d)` and `(trait A, type b_c, method d)` both mangled to
+;; `__xat_impl_a_b_c_d` under the old scheme, so one impl silently replaced the other. Z-encoded components never
+;; contain `_`, so the `_` separators split every helper name back into one (trait, type, method) triple.
+(struct b (v i64))
+(struct b_c (v i64))
+
+(trait (A q)
+  (c_d ((x q)) -> i64)
+  (d ((x q)) -> i64))
+
+(impl (A b)
+  (def c_d ((x b)) -> i64 (+ 100 (b-v x)))
+  (def d ((x b)) -> i64 (+ 200 (b-v x))))
+
+(impl (A b_c)
+  (def c_d ((x b_c)) -> i64 (+ 300 (b_c-v x)))
+  (def d ((x b_c)) -> i64 (+ 400 (b_c-v x))))
+
+(def (both (q A)) ((x q)) -> (list i64) (list (c_d x) (d x)))
+
+(def main () -> (list i64)
+  (append (both (make-b 1)) (both (make-b_c 2))))

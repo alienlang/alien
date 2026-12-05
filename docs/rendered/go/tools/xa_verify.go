@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1005 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1009 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -21552,9 +21552,44 @@ func xanT9cModeledTypeP(ty any) any {
 	)
 }
 
-// Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified.
+// Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+func xanT9cHex(v any) any {
+	return alSub("0123456789abcdef", v, alWrap((v + 1)))
+}
+
+// Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+// doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+func xanT9cZencLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		return xanT9cZencLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alCat(acc, func() any {
+				if (c == 122) {
+					return "zz"
+				} else if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) {
+					return alSub(s, i, alWrap((i + 1)))
+				} else {
+					return alCat("z", xanT9cHex(alDiv(c, 16)), xanT9cHex(alMod(c, 16)))
+				}
+			}()),
+		)
+	}
+}
+
+// Z-encoded component of a generated name.
+func xanT9cZenc(s any) any {
+	return xanT9cZencLoop(s, 0, alLen(s), "")
+}
+
+// Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
+// the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 func xanT9cImplName(trlc any, tylc any, mlc any) any {
-	return alSym(alCat("__xat_impl_", trlc, "_", tylc, "_", mlc))
+	return alSym(alCat("__xat_impl_", xanT9cZenc(trlc), "_", xanT9cZenc(tylc), "_", xanT9cZenc(mlc)))
 }
 
 // Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
@@ -21562,7 +21597,7 @@ func xanT9cInstSfx(tys any, acc any) any {
 	if (tys == nil) {
 		return acc
 	} else {
-		return xanT9cInstSfx(alTail(tys), alCat(acc, "_", xanT9cLc(alHead(tys))))
+		return xanT9cInstSfx(alTail(tys), alCat(acc, "_", xanT9cZenc(xanT9cLc(alHead(tys)))))
 	}
 }
 
@@ -21867,6 +21902,11 @@ func xanT9cParseMparams(ps any, tvlc any, seen any, acc any, ctx any) any {
 			return xanErrCat("Every parameter must be a typed (name type) pair in ", ctx)
 		} else if alHas(seen, xanT9cLc(alHead(p))) {
 			return xanErrCat("Duplicate parameter in ", ctx)
+		} else if alEqual(xanT9cLc(alHead(p)), "result") {
+			return xanErrCat(
+				"A trait method may not name a parameter result (result names the return value in contracts) in ",
+				ctx,
+			)
 		} else if (!(alTruthy(xanT9cMtypeOkP(nth(1, p), tvlc)))) {
 			return xanErrCat("Unmodelled trait method parameter type in ", ctx)
 		} else {
@@ -22061,6 +22101,22 @@ func xanT9cSplitImplTail(tail any, acc any, ctx any) any {
 	}
 }
 
+// Tests whether a parameter list binds the name `result`, which a contract reads as the return value.
+func xanT9cBindsResultP(ps any) any {
+	if (!pairp(ps)) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		symbolp(alHead(alHead(ps))) &&
+		(!(alHead(alHead(ps)) == nil)) &&
+		alEqual(xanT9cLc(alHead(alHead(ps))), "result")) {
+		return true
+	} else if (symbolp(alHead(ps)) && (!(alHead(ps) == nil)) && alEqual(xanT9cLc(alHead(ps)), "result")) {
+		return true
+	} else {
+		return xanT9cBindsResultP(alTail(ps))
+	}
+}
+
 // Validate one impl member against its trait method spec and return its lowered record.
 func xanT9cParseImplDef(d any, trec any, trlc any, tylc any, tname any) any {
 	ctx := alCat("impl (", alCat(alStr(tname), alCat(" ", alCat(tylc, ")"))))
@@ -22083,6 +22139,11 @@ func xanT9cParseImplDef(d any, trec any, trlc any, tylc any, tname any) any {
 		tvlc := xanT9cLc(alAt(trec, 1))
 		if (!alTruthy(xanProperListP(ps))) {
 			return xanErrCat("Malformed parameter list in ", mctx)
+		} else if alTruthy(xanT9cBindsResultP(ps)) {
+			return xanErrCat(
+				"An impl method may not name a parameter result (result names the return value in contracts) in ",
+				mctx,
+			)
 		} else if (!(alTruthy(xanT9cParamsMatchP(ps, alAt(mrec, 1), tvlc, tylc)))) {
 			return xanErrCat("Impl method signature does not match its trait method in ", mctx)
 		} else if (!(alTruthy(xanArrowSymP(nth(3, d))))) {
