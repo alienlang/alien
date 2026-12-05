@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -487,7 +488,7 @@ export namespace acr_reload {
         } else if ((!(al_truthy(xao7TablesOk(raw, pos, [...[lTb, lGb, lMb, lCb]], isA64))))) {
           return res.err("xao7: malformed definition, relocation, symbol, export or table section");
         } else if (((!(expectedArch === null)) && (!(al_eq(arch, expectedArch))))) {
-          return res.err(("xao7: arch mismatch (got " + String(arch) + ", expected " + String(expectedArch) + ")"));
+          return res.err(("xao7: arch mismatch (got " + al_str(arch) + ", expected " + al_str(expectedArch) + ")"));
         } else {
           return res.ok(
             makeXaoinfo(
@@ -2330,7 +2331,7 @@ export namespace acr_reload {
     } else {
       const ent = regGetBefore(reg, target, limit);
       if ((ent === null)) {
-        return cons(st, res.err(("reload: target version unavailable: " + String(target))));
+        return cons(st, res.err(("reload: target version unavailable: " + al_str(target))));
       } else {
         const __xar_m = srvWork(st, ent, ref, DoChange(oldVsn, app, extra), limit, "code-change", null);
         if (false) {
@@ -2639,7 +2640,7 @@ export namespace acr_reload {
   export function reloadServerStart<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, initVsn: string, app: S): res.Result<ReloadSrvPid<S, Q, R, K, X>, string> {
     const ent = reloadGetVersion(reg, initVsn);
     if ((ent === null)) {
-      return res.err(("reload-server-start: unknown version " + String(initVsn)));
+      return res.err(("reload-server-start: unknown version " + al_str(initVsn)));
     } else {
       const qu: ReloadQueue<Q, R, K> = makeReloadqueue(null, null, 0n);
       const st = makeSrvstate(reg, ent, app, null, qu, null, 0n, 0n, 0n, "", 0n);
@@ -3238,7 +3239,7 @@ export namespace acr_reload {
       if ((al_truthy(committed) && al_truthy(clean))) {
         otp.genCast(reg, RegForgetFleet(owner));
       }
-      regRecordAudit(reg, (al_truthy(committed) ? sym("fleet-upgrade") : sym("fleet-abort")), old, target, (al_truthy(committed) ? sym("ok") : sym("aborted")), (err + "; restored=" + String(back)));
+      regRecordAudit(reg, (al_truthy(committed) ? sym("fleet-upgrade") : sym("fleet-abort")), old, target, (al_truthy(committed) ? sym("ok") : sym("aborted")), (err + "; restored=" + al_str(back)));
       return res.ok(
         makeFleetupgradereport(
           strategy,

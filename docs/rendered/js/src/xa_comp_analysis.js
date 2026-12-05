@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -613,7 +614,7 @@ function xaUpdParseKvs(kvs, fields, seen) {
   } else if ((symbolp(head(kvs)) === null)) {
     throw new Error("xa-upd: expected keyword symbol");
   } else {
-    const kn = stringDowncase(String(head(kvs)));
+    const kn = stringDowncase(al_str(head(kvs)));
     if ((xaUpdAssocGet(kn, fields) === null)) {
       throw new Error(("xa-upd: unknown field " + kn));
     } else if ((!(xaUpdAssocGet(kn, seen) === null))) {
@@ -737,7 +738,7 @@ function xaStrCaseClauses(v, cls, acc) {
     } else {
       const pat = head(cl);
       const body = tail(cl);
-      if ((symbolp(pat) && (al_eq(pat, true) || al_equal(stringDowncase(String(pat)), "else")))) {
+      if ((symbolp(pat) && (al_eq(pat, true) || al_equal(stringDowncase(al_str(pat)), "else")))) {
         if ((!(tail(cls) === null))) {
           throw new Error("xa-str-case: else/t clause must be last");
         } else {
@@ -1870,7 +1871,7 @@ function xaBuiltinArityRange(name, arity) {
 
 /** Formats and raises a compile-time arity mismatch error from an `(min . max)` range and actual count. */
 function xaArityError(name, rng, argc) {
-  throw new Error(("Arity mismatch: " + (name + (" expects " + ((al_equal(head(rng), tail(rng)) ? (String(head(rng)) + (al_equal(head(rng), 1n) ? " argument" : " arguments")) : ((tail(rng) < 0n) ? ("at least " + (String(head(rng)) + (al_equal(head(rng), 1n) ? " argument" : " arguments"))) : (String(head(rng)) + (" to " + (String(tail(rng)) + " arguments"))))) + (", got " + String(argc)))))));
+  throw new Error(("Arity mismatch: " + (name + (" expects " + ((al_equal(head(rng), tail(rng)) ? (al_str(head(rng)) + (al_equal(head(rng), 1n) ? " argument" : " arguments")) : ((tail(rng) < 0n) ? ("at least " + (al_str(head(rng)) + (al_equal(head(rng), 1n) ? " argument" : " arguments"))) : (al_str(head(rng)) + (" to " + (al_str(tail(rng)) + " arguments"))))) + (", got " + al_str(argc)))))));
 }
 
 /** Verifies an argument count satisfies an `(min . max)` range (negative max = unbounded), failing on mismatch. */
@@ -1963,7 +1964,7 @@ function xaVecnDescPfx(kind) {
 
 /** Builds the runtime descriptor string of a length-indexed vector type. */
 function xaVecnDesc(kind, n) {
-  return (xaVecnDescPfx(kind) + String(n));
+  return (xaVecnDescPfx(kind) + al_str(n));
 }
 
 /** Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code. */
@@ -2032,10 +2033,10 @@ function xaGtypVnInferredP(tp) {
 /** Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix. */
 function xaTypeIsUniqueP(typ) {
   if ((symbolp(typ) || stringp(typ))) {
-    const s = (stringp(typ) ? typ : String(typ));
+    const s = (stringp(typ) ? typ : al_str(typ));
     return (al_bool((al_len(s) > 0n)) && al_equal(al_at(s, 0n), 33n));
   } else if ((pairp(typ) && symbolp(head(typ)))) {
-    const s = String(head(typ));
+    const s = al_str(head(typ));
     return (al_bool((al_len(s) > 0n)) && al_equal(al_at(s, 0n), 33n));
   } else {
     return null;
@@ -2050,7 +2051,7 @@ function xaVecnParse(typ) {
   if (((pairp(typ) === null) || (symbolp(head(typ)) === null) || (xaProperListP(typ) === null))) {
     return null;
   } else {
-    const raw = stringDowncase(String(head(typ)));
+    const raw = stringDowncase(al_str(head(typ)));
     const kind = (((al_len(raw) > 1n) && al_equal(al_at(raw, 0n), 33n)) ? al_sub(raw, 1n, al_len(raw)) : raw);
     const args = tail(typ);
     const argc = xaListLen(args);
@@ -2083,14 +2084,14 @@ function xaVecnCheckLen(pr, typ) {
   if (al_truthy(xaVecnLenOkP(n))) {
     return n;
   } else {
-    throw new Error(("Type error: " + (nth(0n, pr) + (" length must be a non-negative integer literal <= 1048576, got " + String(nth(2n, pr))))));
+    throw new Error(("Type error: " + (nth(0n, pr) + (" length must be a non-negative integer literal <= 1048576, got " + al_str(nth(2n, pr))))));
   }
 }
 
 /** Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations. */
 function xaTypeUniqueBase(typ) {
   if ((symbolp(typ) || stringp(typ))) {
-    const s = (stringp(typ) ? typ : String(typ));
+    const s = (stringp(typ) ? typ : al_str(typ));
     const base = ((al_len(s) > 1n) ? stringDowncase(al_sub(s, 1n, al_len(s))) : "");
     if (al_truthy(xaTypeFbipBaseP(base))) {
       return base;
@@ -2099,9 +2100,9 @@ function xaTypeUniqueBase(typ) {
     }
   } else if ((pairp(typ) && symbolp(head(typ)))) {
     if ((xaProperListP(typ) === null)) {
-      throw new Error(("Type error: invalid unique parameterized type " + String(typ)));
+      throw new Error(("Type error: invalid unique parameterized type " + al_str(typ)));
     } else {
-      const s = String(head(typ));
+      const s = al_str(head(typ));
       const base = ((al_len(s) > 1n) ? stringDowncase(al_sub(s, 1n, al_len(s))) : "");
       const argc = xaListLen(tail(typ));
       if (al_equal(base, "vec")) {
@@ -2110,13 +2111,13 @@ function xaTypeUniqueBase(typ) {
         } else if ((al_equal(argc, 2n) && (!(xaVecnParse(typ) === null)))) {
           return "vec";
         } else {
-          throw new Error(("Type error: Type !vec expects 1 type argument, got " + String(argc)));
+          throw new Error(("Type error: Type !vec expects 1 type argument, got " + al_str(argc)));
         }
       } else if (al_equal(base, "map")) {
         if (al_equal(argc, 2n)) {
           return "map";
         } else {
-          throw new Error(("Type error: Type !map expects 2 type arguments, got " + String(argc)));
+          throw new Error(("Type error: Type !map expects 2 type arguments, got " + al_str(argc)));
         }
       } else if ((al_truthy(xaVecnPackedKindP(base)) && al_equal(argc, 1n) && (!(xaVecnParse(typ) === null)))) {
         return base;
@@ -2213,9 +2214,9 @@ function xaParseTparamsLoop(ps, nstr, seen, acc) {
   } else {
     const p = head(ps);
     if ((symbolp(p) === null)) {
-      throw new Error(("Type error: invalid type parameter " + (String(p) + (" in " + nstr))));
+      throw new Error(("Type error: invalid type parameter " + (al_str(p) + (" in " + nstr))));
     } else {
-      const raw = String(p);
+      const raw = al_str(p);
       const low = stringDowncase(raw);
       if ((al_equal(al_len(raw), 0n) ||
         al_equal(al_at(raw, 0n), 33n) ||
@@ -2242,9 +2243,9 @@ function xaParseTparamsOrdLoop(ps, nstr, seen_tp, seen_eff, acc) {
   } else {
     const p = head(ps);
     if ((symbolp(p) === null)) {
-      throw new Error(("Type error: invalid type parameter " + (String(p) + (" in " + nstr))));
+      throw new Error(("Type error: invalid type parameter " + (al_str(p) + (" in " + nstr))));
     } else {
-      const raw = String(p);
+      const raw = al_str(p);
       const low = stringDowncase(raw);
       if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
@@ -2300,9 +2301,9 @@ function xaHdrEffparamsOnly(ps, acc) {
  */
 function xaParseTypeHdr(hdr, errpfx) {
   if (symbolp(hdr)) {
-    return [stringDowncase(String(hdr)), 0n, null, null];
+    return [stringDowncase(al_str(hdr)), 0n, null, null];
   } else if ((pairp(hdr) && al_truthy(xaProperListP(hdr)) && symbolp(head(hdr)))) {
-    const nstr = stringDowncase(String(head(hdr)));
+    const nstr = stringDowncase(al_str(head(hdr)));
     if ((pairp(tail(hdr)) === null)) {
       throw new Error(("Type error: generic " + (nstr + " expects at least 1 type parameter")));
     } else {
@@ -2355,9 +2356,9 @@ function xaParseFnTparamsLoop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc) {
   } else {
     const p = xaTrHdrParamSym(head(ps), nstr);
     if ((symbolp(p) === null)) {
-      throw new Error(("Type error: invalid type parameter " + (String(p) + (" in " + nstr))));
+      throw new Error(("Type error: invalid type parameter " + (al_str(p) + (" in " + nstr))));
     } else {
-      const raw = String(p);
+      const raw = al_str(p);
       const low = stringDowncase(raw);
       if ((al_equal(al_len(raw), 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
@@ -2387,9 +2388,9 @@ function xaParseFnTparamsLoop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc) {
 /** Parses a plain or generic `(Name T1 ... !e ...)` function header into `(name ntparams tparams effparams)`. */
 function xaParseFnHdr(hdr, errpfx) {
   if (symbolp(hdr)) {
-    return [stringDowncase(String(hdr)), 0n, null, null];
+    return [stringDowncase(al_str(hdr)), 0n, null, null];
   } else if ((pairp(hdr) && al_truthy(xaProperListP(hdr)) && symbolp(head(hdr)))) {
-    const nstr = stringDowncase(String(head(hdr)));
+    const nstr = stringDowncase(al_str(head(hdr)));
     if ((pairp(tail(hdr)) === null)) {
       throw new Error(("Type error: generic " + (nstr + " expects at least 1 type parameter")));
     } else {
@@ -2410,7 +2411,7 @@ function xaFnEffListSyntaxP(xs) {
   } else if ((pairp(xs) === null)) {
     return null;
   } else if (symbolp(head(xs))) {
-    const raw = String(head(xs));
+    const raw = al_str(head(xs));
     const low = ((al_len(raw) > 1n) ? stringDowncase(al_sub(raw, 1n, al_len(raw))) : "");
     if (((al_len(raw) > 1n) &&
       al_equal(al_at(raw, 0n), 33n) &&
@@ -2435,7 +2436,7 @@ function xaEffTokenName(x) {
   if ((symbolp(x) === null)) {
     return null;
   } else {
-    const raw = String(x);
+    const raw = al_str(x);
     if (((al_len(raw) < 2n) ||
       (al_equal(al_at(raw, 0n), 33n) === null) ||
       (stringFind(raw, "/", 0n) >= 0n))) {
@@ -2460,7 +2461,7 @@ function xaFnEffSyntaxP(eff) {
   if ((eff === null)) {
     return true;
   } else if (symbolp(eff)) {
-    const raw = String(eff);
+    const raw = al_str(eff);
     const low = ((al_len(raw) > 1n) ? stringDowncase(al_sub(raw, 1n, al_len(raw))) : "");
     return (
       (al_len(raw) > 1n)
@@ -2493,9 +2494,9 @@ function xaParseFnTypeEffList(xs, effset, checkScope, mask, seen, evs) {
   } else {
     const it = head(xs);
     if ((symbolp(it) === null)) {
-      throw new Error(("Type error: invalid fn effect specifier " + String(it)));
+      throw new Error(("Type error: invalid fn effect specifier " + al_str(it)));
     } else {
-      const raw = String(it);
+      const raw = al_str(it);
       if (((al_len(raw) < 2n) || (!(al_equal(al_at(raw, 0n), 33n))) || (stringFind(raw, "/", 0n) >= 0n))) {
         throw new Error(("Type error: invalid fn effect specifier " + raw));
       } else {
@@ -2523,7 +2524,7 @@ function xaParseFnTypeEff(eff, effset, checkScope) {
   if ((eff === null)) {
     return ["eff", 0n, null];
   } else if (symbolp(eff)) {
-    const raw = String(eff);
+    const raw = al_str(eff);
     if (((al_len(raw) < 2n) || (!(al_equal(al_at(raw, 0n), 33n))) || (stringFind(raw, "/", 0n) >= 0n))) {
       throw new Error(("Type error: invalid fn effect specifier " + raw));
     } else {
@@ -2543,7 +2544,7 @@ function xaParseFnTypeEff(eff, effset, checkScope) {
   } else if ((pairp(eff) && al_truthy(xaProperListP(eff)))) {
     return xaParseFnTypeEffList(eff, effset, checkScope, 0n, null, null);
   } else {
-    throw new Error(("Type error: invalid fn effect specifier " + String(eff)));
+    throw new Error(("Type error: invalid fn effect specifier " + al_str(eff)));
   }
 }
 
@@ -2638,7 +2639,7 @@ function xaRetMentionsResultLoop(stk) {
     const expr = head(stk);
     const rem = tail(stk);
     if (symbolp(expr)) {
-      if (al_equal(stringDowncase(String(expr)), "result")) {
+      if (al_equal(stringDowncase(al_str(expr)), "result")) {
         return true;
       } else {
         return xaRetMentionsResultLoop(rem);
@@ -2646,7 +2647,7 @@ function xaRetMentionsResultLoop(stk) {
     } else if (pairp(expr)) {
       const hd = head(expr);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xaRetMentionsResultLoop(rem);
       } else {
         return xaRetMentionsResultLoop(cons(head(expr), cons(tail(expr), rem)));
@@ -2688,7 +2689,7 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
     const intarg = tail(head(stk));
     const rem = tail(stk);
     if (symbolp(expr)) {
-      const s = stringDowncase(String(expr));
+      const s = stringDowncase(al_str(expr));
       if (((al_len(s) > 1n) && al_equal(al_at(s, 0n), 33n))) {
         if ((!(xaEffTokenName(expr) === null))) {
           return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
@@ -2733,7 +2734,7 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
         }
       }
     } else if ((pairp(expr) && al_truthy(xaProperListP(expr)) && symbolp(head(expr)))) {
-      const s = stringDowncase(String(head(expr)));
+      const s = stringDowncase(al_str(head(expr)));
       const args = tail(expr);
       const argc = xaListLen(args);
       const td = xaLookupTdeclInfo(s, stbl, isstypes);
@@ -2838,7 +2839,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
     const rem = tail(stk);
     if (((expr === null) || al_equal(expr, 0n) || al_equal(expr, 1n))) {
       if (al_truthy(intarg)) {
-        throw new Error(("Type error: invalid type argument " + String(expr)));
+        throw new Error(("Type error: invalid type argument " + al_str(expr)));
       } else {
         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       }
@@ -2849,7 +2850,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       }
     } else if (symbolp(expr)) {
-      const s = stringDowncase(String(expr));
+      const s = stringDowncase(al_str(expr));
       if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
         if ((!(xaEffTokenName(expr) === null))) {
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
@@ -2887,7 +2888,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
         if (((!(td === null)) && (nth(1n, td) > 0n))) {
-          throw new Error(("Type error: Type " + (s + (" expects " + (String(nth(1n, td)) + ((al_equal(nth(1n, td), 1n) ? " type argument" : " type arguments") + ", got 0"))))));
+          throw new Error(("Type error: Type " + (s + (" expects " + (al_str(nth(1n, td)) + ((al_equal(nth(1n, td), 1n) ? " type argument" : " type arguments") + ", got 0"))))));
         } else if (((td === null) && al_truthy(intarg))) {
           if (al_truthy(partial)) {
             return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, true);
@@ -2899,7 +2900,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
         }
       }
     } else if ((pairp(expr) && al_truthy(xaProperListP(expr)) && symbolp(head(expr)))) {
-      const hs = stringDowncase(String(head(expr)));
+      const hs = stringDowncase(al_str(head(expr)));
       const args = tail(expr);
       const td = xaLookupTdeclInfo(hs, stbl, isstypes);
       const got = xaListLen(args);
@@ -2925,7 +2926,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
       } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
         const want = nth(1n, td);
         if ((!(al_equal(want, got)))) {
-          throw new Error(("Type error: Type " + (hs + (" expects " + (String(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + String(got)))))));
+          throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
         } else {
           return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
@@ -2943,14 +2944,14 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
           al_equal(hs, "future") ||
           al_equal(hs, "pid"))) {
           if ((!(al_equal(got, 1n)))) {
-            throw new Error(("Type error: Type " + (hs + (" expects 1 type argument, got " + String(got)))));
+            throw new Error(("Type error: Type " + (hs + (" expects 1 type argument, got " + al_str(got)))));
           } else {
             return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if (al_equal(hs, "or")) {
           const nn = xaOrNonnilArgs(args, null);
           if ((got < 2n)) {
-            throw new Error(("Type error: Type or expects at least 2 type arguments, got " + String(got)));
+            throw new Error(("Type error: Type or expects at least 2 type arguments, got " + al_str(got)));
           } else if ((nn === null)) {
             throw new Error("Type error: union type or cannot contain only nil");
           } else {
@@ -2958,7 +2959,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
           }
         } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
           if ((!(al_equal(got, 2n)))) {
-            throw new Error(("Type error: Type " + (hs + (" expects 2 type arguments, got " + String(got)))));
+            throw new Error(("Type error: Type " + (hs + (" expects 2 type arguments, got " + al_str(got)))));
           } else {
             return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
@@ -2984,11 +2985,11 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
             return xaNormTypeValidateCore(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), sym("fnret")), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else {
-          throw new Error(("Type error: invalid type expression " + String(expr)));
+          throw new Error(("Type error: invalid type expression " + al_str(expr)));
         }
       } else if ((td === null)) {
         if (al_truthy(xaBuiltinTypeNameP(hs))) {
-          throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + String(got)))));
+          throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + al_str(got)))));
         } else if (al_truthy(partial)) {
           return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true);
         } else {
@@ -2997,13 +2998,13 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
       } else {
         const want = nth(1n, td);
         if ((!(al_equal(want, got)))) {
-          throw new Error(("Type error: Type " + (hs + (" expects " + (String(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + String(got)))))));
+          throw new Error(("Type error: Type " + (hs + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
         } else {
           return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       }
     } else {
-      throw new Error(("Type error: invalid type expression " + String(expr)));
+      throw new Error(("Type error: invalid type expression " + al_str(expr)));
     }
   }
 }
@@ -3018,7 +3019,7 @@ function xaNormTypeValIn(typ, stbl, isstypes, tpset, allow_alltp) {
 function xaNormOptTypeIn(inner, stbl, isstypes, tpset, allow_alltp) {
   if ((pairp(inner) &&
     symbolp(head(inner)) &&
-    al_equal(stringDowncase(String(head(inner))), "?") &&
+    al_equal(stringDowncase(al_str(head(inner))), "?") &&
     pairp(tail(inner)))) {
     return xaNormOptTypeIn(nth(1n, inner), stbl, isstypes, tpset, allow_alltp);
   } else {
@@ -3167,7 +3168,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
       return typ;
     }
   } else if (symbolp(typ)) {
-    const s = stringDowncase(String(typ));
+    const s = stringDowncase(al_str(typ));
     if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
       (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
       return 0n;
@@ -3175,7 +3176,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
       return xaNormSymType(s);
     }
   } else if ((pairp(typ) && symbolp(head(typ)))) {
-    const hs = stringDowncase(String(head(typ)));
+    const hs = stringDowncase(al_str(head(typ)));
     const td = xaLookupTdeclInfo(hs, stbl, isstypes);
     if (((!(td === null)) && (nth(1n, td) > 0n))) {
       return ("struct:" + hs);
@@ -3200,11 +3201,11 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     } else if (al_equal(hs, "or")) {
       return xaNormOrTypeIn(tail(typ), stbl, isstypes, tpset, allow_alltp);
     } else if (al_equal(hs, "tuple")) {
-      return ("tup:" + String(xaListLen(tail(typ))));
+      return ("tup:" + al_str(xaListLen(tail(typ))));
     } else if (al_equal(hs, "?")) {
       return xaNormOptTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
     } else if ((al_equal(hs, "struct") && pairp(tail(typ)) && symbolp(nth(1n, typ)))) {
-      return ("struct:" + stringDowncase(String(nth(1n, typ))));
+      return ("struct:" + stringDowncase(al_str(nth(1n, typ))));
     } else {
       return ("struct:" + hs);
     }
@@ -3761,7 +3762,7 @@ function xaStrHasUpperP(s, i, n) {
  * macro gensyms never collide with user identifiers.
  */
 function xaMacUsedSym(item, names) {
-  const raw = String(item);
+  const raw = al_str(item);
   const n = al_len(raw);
   if (((n >= 5n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n) && (al_at(raw, 4n) === 95n))) {
     const name = stringDowncase(raw);
@@ -3814,7 +3815,7 @@ function xaMacUsedNames(stk, names) {
 
 /** Generates a hygienic macro symbol with the requested prefix, skipping any name present in the used-name set. */
 function xaMacGensymPfx(pfx, gid) {
-  const name = (pfx + String(head(gid)));
+  const name = (pfx + al_str(head(gid)));
   const next = cons((head(gid) + 1n), tail(gid));
   if (al_truthy(xaAvlGet(name, tail(gid)))) {
     return xaMacGensymPfx(pfx, next);
@@ -4021,7 +4022,7 @@ function xaMacHasMatchLoop(stk) {
           }
           default:
           {
-            const raw = String(hd);
+            const raw = al_str(hd);
             const n = al_len(raw);
             if (((n < 3n) || (n > 16n))) {
               return xaMacHasMatchLoop(xaRevPrependSafe(args, rem));
@@ -4075,7 +4076,7 @@ function xaDefunHasRetP(rest) {
     pairp(rest) &&
     (
       symbolp(head(rest)) &&
-      (al_equal(String(head(rest)), "->") && (pairp(tail(rest)) && pairp(tail(tail(rest)))))
+      (al_equal(al_str(head(rest)), "->") && (pairp(tail(rest)) && pairp(tail(tail(rest)))))
     )
   );
 }
@@ -4100,7 +4101,7 @@ function xaSymBangP(x) {
   return (
     symbolp(x)
       ? (() => {
-        const s = String(x);
+        const s = al_str(x);
         return (al_bool((al_len(s) > 0n)) && al_equal(al_at(s, 0n), 33n));
       })()
       : null
@@ -4141,7 +4142,7 @@ function xaRetPredHeadSymP(hd) {
     symbolp(hd)
       ? (
         (!(hd === null))
-          ? xaStrIn(stringDowncase(String(hd)), "=", "<", ">", "<=", ">=", "fx=", "fx<", "fx>", "fx<=", "fx>=", "f64=", "f64<", "f64>", "and", "or", "not", "eq", "equal", "null", "pairp", "vecp", "pvecp", "mapp", "numberp", "stringp", "symbolp", "futurep")
+          ? xaStrIn(stringDowncase(al_str(hd)), "=", "<", ">", "<=", ">=", "fx=", "fx<", "fx>", "fx<=", "fx>=", "f64=", "f64<", "f64>", "and", "or", "not", "eq", "equal", "null", "pairp", "vecp", "pvecp", "mapp", "numberp", "stringp", "symbolp", "futurep")
           : null
       )
       : null
@@ -4158,7 +4159,7 @@ function xaRetUserTypeHeadP(hd, ctx) {
   if (((ctx === null) || (hd === null) || (symbolp(hd) === null))) {
     return null;
   } else {
-    const nm = stringDowncase(String(hd));
+    const nm = stringDowncase(al_str(hd));
     const k = head(ctx);
     if (al_eq(k, sym("tbl"))) {
       const td = xaLookupTdeclInfo(nm, nth(1n, ctx), nth(2n, ctx));
@@ -4191,7 +4192,7 @@ function xaRetOrUnionShapeP(p0) {
           ? (
             (!(head(p0) === null))
               ? (
-                al_equal(stringDowncase(String(head(p0))), "or")
+                al_equal(stringDowncase(al_str(head(p0))), "or")
                   ? (al_truthy(xaProperListP(p0)) ? al_bool((xaListLen(tail(p0)) >= 2n)) : null)
                   : null
               )
@@ -4225,7 +4226,7 @@ function xaRetOrTypeArgsLoop(stk, ctx) {
     } else if (al_truthy(xaRetPredHeadSymP(head(a)))) {
       return null;
     } else if ((al_truthy(xaRetUserTypeHeadP(head(a), ctx)) ||
-      al_truthy(xaStrIn(stringDowncase(String(head(a))), "list", "vec", "pvec", "!vec", "map", "!map", "pair", "tuple", "fn", "?", "pid", "future", "slice", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "!i64-vec", "!f64-vec", "!f32-vec", "!i32-vec", "!u8-vec")))) {
+      al_truthy(xaStrIn(stringDowncase(al_str(head(a))), "list", "vec", "pvec", "!vec", "map", "!map", "pair", "tuple", "fn", "?", "pid", "future", "slice", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "!i64-vec", "!f64-vec", "!f32-vec", "!i32-vec", "!u8-vec")))) {
       return xaRetOrTypeArgsLoop(rem, ctx);
     } else {
       return null;
@@ -4272,7 +4273,7 @@ function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
     if ((pairp(p0) === null)) {
       return cons(rawret, null);
     } else if (symbolp(t0)) {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
@@ -4357,16 +4358,16 @@ function xaFmtCapListLoop(xs, acc) {
     return (acc + ")");
   } else {
     const sep = (al_equal(al_len(acc), 1n) ? "" : " ");
-    return xaFmtCapListLoop(tail(xs), (acc + (sep + String(head(xs)))));
+    return xaFmtCapListLoop(tail(xs), (acc + (sep + al_str(head(xs)))));
   }
 }
 
 /** Validates one `!cap` or declared `!e` effect variable annotation against `effset`, returning `('cap . low)` or `('evar . low)`. */
 function xaParseOneCapIn(sym_2, effset) {
   if ((symbolp(sym_2) === null)) {
-    throw new Error(("Unknown capability annotation: " + String(sym_2)));
+    throw new Error(("Unknown capability annotation: " + al_str(sym_2)));
   } else {
-    const raw = String(sym_2);
+    const raw = al_str(sym_2);
     if (((al_len(raw) < 2n) || (!(al_equal(al_at(raw, 0n), 33n))))) {
       throw new Error(("Unknown capability annotation: " + raw));
     } else {
@@ -4405,9 +4406,9 @@ function xaParseFnCapSpecIn(c0, effset) {
   if (symbolp(c0)) {
     const pr = xaParseOneCapIn(c0, effset);
     if (al_eq(head(pr), sym("evar"))) {
-      return [cons(null, String(c0)), [tail(pr)]];
+      return [cons(null, al_str(c0)), [tail(pr)]];
     } else {
-      return [cons([tail(pr)], String(c0)), null];
+      return [cons([tail(pr)], al_str(c0)), null];
     }
   } else if (pairp(c0)) {
     const res = xaParseCapListIn(c0, effset, null, null);
@@ -4428,7 +4429,7 @@ function xaSplitDefunContracts(body, reqs, enss, decs) {
   if ((pairp(body) && pairp(tail(body)))) {
     const form = head(body);
     if ((pairp(form) && symbolp(head(form)))) {
-      const hn = stringDowncase(String(head(form)));
+      const hn = stringDowncase(al_str(head(form)));
       if (al_equal(hn, "requires")) {
         return xaSplitDefunContracts(tail(body), xaAppendFast(reqs, tail(form)), enss, decs);
       } else if (al_equal(hn, "ensures")) {
@@ -4489,7 +4490,7 @@ function xaContractResultNames(n, idx, acc) {
   if ((idx >= n)) {
     return reverse(acc);
   } else {
-    return xaContractResultNames(n, al_wrap((idx + 1n)), cons(((idx === 0n) ? sym("result") : stringToSymbol(("__xa_cr" + String(idx)))), acc));
+    return xaContractResultNames(n, al_wrap((idx + 1n)), cons(((idx === 0n) ? sym("result") : stringToSymbol(("__xa_cr" + al_str(idx)))), acc));
   }
 }
 
@@ -4575,7 +4576,7 @@ function xaCcMutInitEnv(params, pu, env) {
   if ((params === null)) {
     return env;
   } else {
-    const nm = String(head(params));
+    const nm = al_str(head(params));
     const u = (pairp(pu) ? head(pu) : null);
     const rpu = (pairp(pu) ? tail(pu) : null);
     return xaCcMutInitEnv(tail(params), rpu, xaAvlPut(nm, (al_truthy(u) ? [nm] : null), env));
@@ -4587,7 +4588,7 @@ function xaCcMutShadowSyms(syms, env) {
   if ((syms === null)) {
     return env;
   } else {
-    return xaCcMutShadowSyms(tail(syms), xaAvlPut(String(head(syms)), null, env));
+    return xaCcMutShadowSyms(tail(syms), xaAvlPut(al_str(head(syms)), null, env));
   }
 }
 
@@ -4621,7 +4622,7 @@ function xaCcMutEvalLet(bnds, body, oenv, cenv, mut, kstk, state) {
     if (((pairp(b0) === null) || (pairp(tail(b0)) === null))) {
       return xaCcMutEvalLet(tail(bnds), body, oenv, cenv, mut, kstk, state);
     } else {
-      return xaCcMutEval(nth(1n, b0), oenv, mut, cons([sym("let-bnd"), String(xaMacBndVar(b0)), tail(bnds), body, oenv, cenv], kstk), state);
+      return xaCcMutEval(nth(1n, b0), oenv, mut, cons([sym("let-bnd"), al_str(xaMacBndVar(b0)), tail(bnds), body, oenv, cenv], kstk), state);
     }
   }
 }
@@ -4635,7 +4636,7 @@ function xaCcMutEvalLetstar(bnds, body, cenv, mut, kstk, state) {
     if (((pairp(b0) === null) || (pairp(tail(b0)) === null))) {
       return xaCcMutEvalLetstar(tail(bnds), body, cenv, mut, kstk, state);
     } else {
-      return xaCcMutEval(nth(1n, b0), cenv, mut, cons([sym("letstar-bnd"), String(xaMacBndVar(b0)), tail(bnds), body, cenv], kstk), state);
+      return xaCcMutEval(nth(1n, b0), cenv, mut, cons([sym("letstar-bnd"), al_str(xaMacBndVar(b0)), tail(bnds), body, cenv], kstk), state);
     }
   }
 }
@@ -4722,7 +4723,7 @@ function xaCcMutEval(expr, env, mut, kstk, state) {
   if (((expr === null) || numberp(expr) || stringp(expr) || al_eq(expr, true))) {
     return xaCcMutCont(null, mut, kstk, state);
   } else if (symbolp(expr)) {
-    return xaCcMutCont(xaSbGetVal(String(expr), env), mut, kstk, state);
+    return xaCcMutCont(xaSbGetVal(al_str(expr), env), mut, kstk, state);
   } else if ((pairp(expr) === null)) {
     return xaCcMutCont(null, mut, kstk, state);
   } else {
@@ -4731,7 +4732,7 @@ function xaCcMutEval(expr, env, mut, kstk, state) {
     if ((symbolp(hd) === null)) {
       return xaCcMutSeq(expr, env, mut, cons([sym("discard-nil")], kstk), state);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "function"))) {
         return xaCcMutCont(null, mut, kstk, state);
       } else if (al_equal(hn, "__xa_uniq")) {
@@ -4878,7 +4879,7 @@ function xaCcAnyConsumedFreeP(params, pu, dead, free, uid) {
     return null;
   } else if ((al_truthy(head(pu)) &&
     al_truthy(xaUqDeadHasP(uid, dead)) &&
-    al_truthy(xaSbHasP(String(head(params)), free)))) {
+    al_truthy(xaSbHasP(al_str(head(params)), free)))) {
     return true;
   } else {
     return xaCcAnyConsumedFreeP(tail(params), tail(pu), dead, free, al_wrap((uid + 1n)));
@@ -4923,7 +4924,7 @@ function xaCcCopyBindsLoop(params, pu, dead, val, free, mut, uid, acc) {
   } else {
     const p = head(params);
     const base = head(pu);
-    const ps = String(p);
+    const ps = al_str(p);
     const consumed = xaUqDeadHasP(uid, dead);
     const returned = (pairp(val) && (al_eq(head(val), sym("uvar")) && al_equal(uid, nth(2n, val))));
     const copyP = al_bool((!(xaSbHasP(ps, mut) === null)));
@@ -4970,7 +4971,7 @@ function xaCcCopyBinds(fname, params, pu, enss, body, results, state) {
 function xaCcAnyFreeP(params, pu, free) {
   if (((params === null) || (pu === null))) {
     return null;
-  } else if ((al_truthy(head(pu)) && al_truthy(xaSbHasP(String(head(params)), free)))) {
+  } else if ((al_truthy(head(pu)) && al_truthy(xaSbHasP(al_str(head(params)), free)))) {
     return true;
   } else {
     return xaCcAnyFreeP(tail(params), tail(pu), free);
@@ -5050,7 +5051,7 @@ function xaMacTopNeedsP(forms) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "defstruct") ||
         al_equal(hn, "struct") ||
         al_equal(hn, "data") ||
@@ -5110,7 +5111,7 @@ function xaMacFieldTypeIn(spec, stbl, tpset) {
 
 /** Rejects a `(values ...)` annotation on a parameter, binder or field: it is only valid as a function return type. */
 function xaChkNotValuesType(rawt) {
-  if ((pairp(rawt) && symbolp(head(rawt)) && al_equal(stringDowncase(String(head(rawt))), "values"))) {
+  if ((pairp(rawt) && symbolp(head(rawt)) && al_equal(stringDowncase(al_str(head(rawt))), "values"))) {
     throw new Error(("Type error: (values ...) is only allowed as a return type, got " + formatSexp(rawt)));
   } else {
     return true;
@@ -5127,7 +5128,7 @@ function xaMacFieldTexprPIn(texpr, stbl, tpset) {
   } else if ((pairp(texpr) && al_truthy(xaProperListP(texpr)) && symbolp(head(texpr)))) {
     return true;
   } else if (symbolp(texpr)) {
-    const nm = stringDowncase(String(texpr));
+    const nm = stringDowncase(al_str(texpr));
     if ((stringFind(nm, "/", 0n) >= 0n)) {
       return true;
     } else if ((!(stbl === null))) {
@@ -5189,7 +5190,7 @@ function xaDataAllocBaseLoop(h, cnt, stbl) {
     throw new Error("Data error: exhausted ADT tag space");
   } else {
     const base = (1000n + (h * 64n));
-    if ((xaSbHasP(("__data_base:" + String(base)), stbl) === null)) {
+    if ((xaSbHasP(("__data_base:" + al_str(base)), stbl) === null)) {
       return base;
     } else {
       return xaDataAllocBaseLoop(al_mod((h + 1n), 100000n), (cnt + 1n), stbl);
@@ -5208,11 +5209,11 @@ function xaDataAllocBaseTag(tname, stbl) {
   if ((pin === null)) {
     return xaDataAllocBaseLoop(xaDataStrHash(low, 0n, al_len(low), 7n), 0n, stbl);
   } else {
-    const owner = xaAvlGet(("__data_base:" + String(tail(pin))), stbl);
+    const owner = xaAvlGet(("__data_base:" + al_str(tail(pin))), stbl);
     if ((owner === null)) {
       return tail(pin);
     } else {
-      throw new Error(("Data error: pinned ADT tag base " + (String(tail(pin)) + (" of " + (low + (" is taken by " + tail(owner)))))));
+      throw new Error(("Data error: pinned ADT tag base " + (al_str(tail(pin)) + (" of " + (low + (" is taken by " + tail(owner)))))));
     }
   }
 }
@@ -5252,7 +5253,7 @@ function xaMacValidateFields(fields, pfx, ctx, seen) {
       (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && (tail(tail(sp)) === null))))) {
       throw new Error((pfx + (": invalid field specification in " + ctx)));
     } else {
-      const fnm = stringDowncase(String((pairp(sp) ? head(sp) : sp)));
+      const fnm = stringDowncase(al_str((pairp(sp) ? head(sp) : sp)));
       if ((!(xaSbHasP(fnm, seen) === null))) {
         throw new Error((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))));
       } else {
@@ -5275,7 +5276,7 @@ function xaMacDataBuildVmetaIn(tname, vars, base, idx, acc, racc, stbl, tpset) {
     if ((!(symbolp(v) || (pairp(v) && al_truthy(xaProperListP(v)) && symbolp(head(v)))))) {
       throw new Error(("Data error: invalid variant spec in " + tname));
     } else {
-      const vname = (symbolp(v) ? stringDowncase(String(v)) : stringDowncase(String(head(v))));
+      const vname = (symbolp(v) ? stringDowncase(al_str(v)) : stringDowncase(al_str(head(v))));
       if ((al_equal(vname, "nil") || al_equal(vname, "t") || al_equal(vname, "_"))) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
@@ -5343,7 +5344,7 @@ function xaMacMarkFieldShad(owner, fields, isstruct, stbl) {
     return stbl;
   } else {
     const field = xaMacFieldName(head(fields));
-    const name = (symbolp(field) ? stringDowncase(String(field)) : null);
+    const name = (symbolp(field) ? stringDowncase(al_str(field)) : null);
     const s1 = ((name === null) ? stbl : xaMacMarkShadBi((owner + ("-" + name)), stbl));
     const s2 = (
       (al_truthy(isstruct) && al_truthy(name))
@@ -5360,7 +5361,7 @@ function xaMacMarkDataShad(vars, stbl) {
     return stbl;
   } else {
     const v = head(vars);
-    const vs = (symbolp(v) ? stringDowncase(String(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(String(head(v))) : null));
+    const vs = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
     const s1 = xaMacMarkShadBi(vs, stbl);
     const s2 = ((vs === null) ? s1 : xaMacMarkShadBi((vs + "-p"), s1));
     const s3 = ((al_truthy(vs) && pairp(v)) ? xaMacMarkFieldShad(vs, tail(v), null, s2) : s2);
@@ -5387,7 +5388,7 @@ function xaMacCollectHdrs(forms, stbl, alltp) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = String(head(f));
+      const hn = al_str(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
         if ((pairp(tail(f)) === null)) {
           throw new Error("Struct error: expected struct name");
@@ -5416,7 +5417,7 @@ function xaMacCollectHdrs(forms, stbl, alltp) {
             throw new Error(("Data error: type " + (tname + " conflicts with existing struct type")));
           } else {
             const base = xaDataAllocBaseTag(tname, stbl);
-            const st0 = xaAvlPut(("__data_base:" + String(base)), tname, stbl);
+            const st0 = xaAvlPut(("__data_base:" + al_str(base)), tname, stbl);
             const st1 = xaAvlPut(("__data_type:" + tname), [tname, base, null, ntparams, tparams, null], st0);
             const st2 = xaAvlPut(("__typ_decl:" + tname), [true, ntparams, tparams], st1);
             const st3 = xaMacMarkDataShad(tail(tail(f)), st2);
@@ -5428,7 +5429,7 @@ function xaMacCollectHdrs(forms, stbl, alltp) {
         al_equal(hn, "def-") ||
         al_equal(hn, "defun-local"))) {
         const fnm = (pairp(tail(f)) ? xaDefHdrName(nth(1n, f)) : null);
-        const st1 = ((fnm === null) ? stbl : xaMacMarkShadBi(stringDowncase(String(fnm)), stbl));
+        const st1 = ((fnm === null) ? stbl : xaMacMarkShadBi(stringDowncase(al_str(fnm)), stbl));
         return xaMacCollectHdrs(tail(forms), st1, alltp);
       } else if (al_equal(hn, "__xa_struct_meta")) {
         const nstr = nth(1n, f);
@@ -5458,7 +5459,7 @@ function xaMacCollectBodies(forms, stbl) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = String(head(f));
+      const hn = al_str(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
         const _pchk = (
           (al_truthy(xaProperListP(f)) && pairp(tail(f)))
@@ -5604,7 +5605,7 @@ function xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, idx, accop, setop, tag
     return acc;
   } else {
     const sp = head(fields);
-    const fstr = stringDowncase(String(xaMacFieldName(sp)));
+    const fstr = stringDowncase(al_str(xaMacFieldName(sp)));
     const accsym = stringToSymbol((nstr + ("-" + fstr)));
     const updsym = stringToSymbol((nstr + ("-with-" + fstr)));
     const hastyp = (pairp(sp) && pairp(tail(sp)));
@@ -5688,13 +5689,13 @@ function xaMacDataFieldFns(vname, tsym, tpsyms, tagk, nf, fspecs, idx, tpset, st
     return acc;
   } else {
     const sp = head(fspecs);
-    const fstr = stringDowncase(String(xaMacFieldName(sp)));
+    const fstr = stringDowncase(al_str(xaMacFieldName(sp)));
     const accsym = stringToSymbol((vname + ("-" + fstr)));
     const ftyp = xaMacFieldTypeIn(sp, null, tpset);
     const rawt = ((pairp(sp) && pairp(tail(sp))) ? nth(1n, sp) : null);
     const istv = (
       al_bool((!(tpset === null))) &&
-      (symbolp(rawt) && al_bool((!(xaSbHasP(stringDowncase(String(rawt)), tpset) === null))))
+      (symbolp(rawt) && al_bool((!(xaSbHasP(stringDowncase(al_str(rawt)), tpset) === null))))
     );
     const hastyp = (
       pairp(sp)
@@ -5735,7 +5736,7 @@ function xaMacDataExpandVars(vars, tsym, tpsyms, base, idx, tpset, stbl, acc) {
     return acc;
   } else {
     const v = head(vars);
-    const vname = (symbolp(v) ? stringDowncase(String(v)) : stringDowncase(String(head(v))));
+    const vname = (symbolp(v) ? stringDowncase(al_str(v)) : stringDowncase(al_str(head(v))));
     const fspecs = (symbolp(v) ? null : tail(v));
     const tagk = (base + idx);
     const m = xaListLen(fspecs);
@@ -5904,7 +5905,7 @@ function xaMacPatIsVarP(pat) {
   if ((symbolp(pat) === null)) {
     return null;
   } else {
-    const nm = stringDowncase(String(pat));
+    const nm = stringDowncase(al_str(pat));
     return (
       al_bool((!(al_equal(nm, "_")))) &&
       (al_bool((!(al_equal(nm, "nil")))) && al_bool((!(al_equal(nm, "t")))))
@@ -5926,7 +5927,7 @@ function xaMacPatHasVarsLoop(stk) {
     } else {
       const hd = head(p);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xaMacPatHasVarsLoop(rem);
       } else {
         return xaMacPatHasVarsLoop(xaRevPrepend(tail(p), rem));
@@ -5991,7 +5992,7 @@ function xaMacPtEval(pat, vexpr, allowAdt, kstk, stbl, gid) {
   } else if (stringp(pat)) {
     return xaMacPtCont([sym("__xa_b_equal"), vexpr, pat], allowAdt, kstk, stbl, gid);
   } else if (symbolp(pat)) {
-    const nm = stringDowncase(String(pat));
+    const nm = stringDowncase(al_str(pat));
     if (al_equal(nm, "nil")) {
       return xaMacPtCont([sym("__xa_b_null"), vexpr], allowAdt, kstk, stbl, gid);
     } else if (al_equal(nm, "t")) {
@@ -6004,7 +6005,7 @@ function xaMacPtEval(pat, vexpr, allowAdt, kstk, stbl, gid) {
         const vrec = tail(vhit);
         const nf = xaListLen(nth(3n, vrec));
         if ((!(al_equal(nf, 0n)))) {
-          throw new Error(("Match error: variant " + (nm + (" expects " + (String(nf) + " fields, got 0")))));
+          throw new Error(("Match error: variant " + (nm + (" expects " + (al_str(nf) + " fields, got 0")))));
         } else {
           const tagk = nth(2n, vrec);
           if (symbolp(vexpr)) {
@@ -6043,7 +6044,7 @@ function xaMacPtEval(pat, vexpr, allowAdt, kstk, stbl, gid) {
     if ((symbolp(hd) === null)) {
       throw new Error("match: invalid pattern");
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if (al_equal(hn, "quote")) {
         return xaMacPtCont(xaMacPtQuote(pat, head(args), vexpr), allowAdt, kstk, stbl, gid);
       } else if (al_equal(hn, "__xa_vec_lit")) {
@@ -6109,7 +6110,7 @@ function xaMacPtCompoundSym(hn, args, vs, allowAdt, kstk, stbl, gid) {
         const tagk = nth(2n, vrec);
         const nf = xaListLen(nth(3n, vrec));
         if ((!(al_equal(xaListLen(args), nf)))) {
-          throw new Error(("Match error: variant " + (stringDowncase(hn) + (" expects " + (String(nf) + (" fields, got " + String(xaListLen(args))))))));
+          throw new Error(("Match error: variant " + (stringDowncase(hn) + (" expects " + (al_str(nf) + (" fields, got " + al_str(xaListLen(args))))))));
         } else {
           const hdr = [
             sym("and"),
@@ -6222,7 +6223,7 @@ function xaMacPbLoop(stk, allowAdt, bnds, stbl, gid) {
       al_truthy(xaMacPatIsVarP(p))
         ? (
           al_bool((allowAdt === null)) ||
-          al_bool((xaSbHasP(("__data_var:" + stringDowncase(String(p))), stbl) === null))
+          al_bool((xaSbHasP(("__data_var:" + stringDowncase(al_str(p))), stbl) === null))
         )
         : null
     ))) {
@@ -6235,7 +6236,7 @@ function xaMacPbLoop(stk, allowAdt, bnds, stbl, gid) {
       if ((symbolp(hd) === null)) {
         return xaMacPbLoop(rem, allowAdt, bnds, stbl, gid);
       } else {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "or"))) {
           return xaMacPbLoop(rem, allowAdt, bnds, stbl, gid);
         } else if (al_equal(hn, "list")) {
@@ -6314,7 +6315,7 @@ function xaMacBindSimple(pat, vsym, allowAdt, body, stbl, gid) {
  * `recv-match`); an `else` nested inside a pattern stays an ordinary binding variable.
  */
 function xaMacNormTopElse(pat) {
-  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(al_str(pat)), "else"))) {
     return sym("_");
   } else {
     return pat;
@@ -6328,7 +6329,7 @@ function xaMacSplitMatchClause(cl) {
   } else {
     const pat = xaMacNormTopElse(head(cl));
     const crest = tail(cl);
-    if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(String(head(crest))), ":when"))) {
+    if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(al_str(head(crest))), ":when"))) {
       if ((pairp(tail(crest)) === null)) {
         throw new Error("Match error: :when expects guard expression");
       } else if ((pairp(tail(tail(crest))) === null)) {
@@ -6370,7 +6371,7 @@ function xaMacAvlSetEqP(a, b) {
 function xaMacPatVarSymP(p, allowAdt, stbl) {
   if (al_truthy(xaMacPatIsVarP(p))) {
     if (al_truthy(allowAdt)) {
-      return al_bool((xaSbHasP(("__data_var:" + stringDowncase(String(p))), stbl) === null));
+      return al_bool((xaSbHasP(("__data_var:" + stringDowncase(al_str(p))), stbl) === null));
     } else {
       return true;
     }
@@ -6387,7 +6388,7 @@ function xaMacPatFlatVarsLoop(stk, allowAdt, stbl, vset) {
     const p = head(stk);
     const rem = tail(stk);
     if (al_truthy(xaMacPatVarSymP(p, allowAdt, stbl))) {
-      return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, xaAvlPut(stringDowncase(String(p)), String(p), vset));
+      return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, xaAvlPut(stringDowncase(al_str(p)), al_str(p), vset));
     } else if ((pairp(p) === null)) {
       return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, vset);
     } else {
@@ -6395,7 +6396,7 @@ function xaMacPatFlatVarsLoop(stk, allowAdt, stbl, vset) {
       if ((symbolp(hd) === null)) {
         return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, vset);
       } else {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, vset);
         } else if (al_equal(hn, "or")) {
@@ -6446,7 +6447,7 @@ function xaMacCollectOrsLoop(stk, acc) {
     if (((pairp(p) === null) || (symbolp(head(p)) === null))) {
       return xaMacCollectOrsLoop(rem, acc);
     } else {
-      const hn = stringDowncase(String(head(p)));
+      const hn = stringDowncase(al_str(head(p)));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaMacCollectOrsLoop(rem, acc);
       } else {
@@ -6506,7 +6507,7 @@ function xaMacPatHasOrVarsLoop(stk, allowAdt, stbl) {
     if (((pairp(p) === null) || (symbolp(head(p)) === null))) {
       return xaMacPatHasOrVarsLoop(rem, allowAdt, stbl);
     } else {
-      const hn = stringDowncase(String(head(p)));
+      const hn = stringDowncase(al_str(head(p)));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaMacPatHasOrVarsLoop(rem, allowAdt, stbl);
       } else if (al_equal(hn, "or")) {
@@ -6553,9 +6554,9 @@ function xaMacPatFindOr(cur, ctx, stk) {
   if (pairp(cur)) {
     const hd = head(cur);
     if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+      (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
       return xaMacPatFindOrCont(cur, ctx, stk);
-    } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "or"))) {
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "or"))) {
       return xaMacPatPlugOrAlts(tail(cur), ctx, null);
     } else {
       return xaMacPatFindOr(head(cur), cons([null, tail(cur)], ctx), stk);
@@ -6808,7 +6809,7 @@ function xaMacAdtDetectPat(stk, stbl) {
     const pat = head(stk);
     const rem = tail(stk);
     if ((pairp(pat) && symbolp(head(pat)))) {
-      const hn = stringDowncase(String(head(pat)));
+      const hn = stringDowncase(al_str(head(pat)));
       if (al_equal(hn, "or")) {
         return xaMacAdtDetectPat(xaAppendFast((al_truthy(xaMacProperListP(tail(pat))) ? tail(pat) : null), rem), stbl);
       } else {
@@ -6821,7 +6822,7 @@ function xaMacAdtDetectPat(stk, stbl) {
         }
       }
     } else if (symbolp(pat)) {
-      const sn = stringDowncase(String(pat));
+      const sn = stringDowncase(al_str(pat));
       if ((al_equal(sn, "_") || al_equal(sn, "else") || al_equal(sn, "t") || al_equal(sn, "nil"))) {
         return xaMacAdtDetectPat(rem, stbl);
       } else {
@@ -6862,7 +6863,7 @@ function xaMacHasAnyAdtPat(stk, stbl) {
     const pat = head(stk);
     const rem = tail(stk);
     if ((pairp(pat) && symbolp(head(pat)))) {
-      const hn = stringDowncase(String(head(pat)));
+      const hn = stringDowncase(al_str(head(pat)));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaMacHasAnyAdtPat(rem, stbl);
       } else if ((!(xaSbHasP(("__data_var:" + hn), stbl) === null))) {
@@ -6871,7 +6872,7 @@ function xaMacHasAnyAdtPat(stk, stbl) {
         return xaMacHasAnyAdtPat(xaAppendFast((al_truthy(xaMacProperListP(tail(pat))) ? tail(pat) : null), rem), stbl);
       }
     } else if (symbolp(pat)) {
-      const sn = stringDowncase(String(pat));
+      const sn = stringDowncase(al_str(pat));
       if ((al_equal(sn, "_") || al_equal(sn, "else") || al_equal(sn, "t") || al_equal(sn, "nil"))) {
         return xaMacHasAnyAdtPat(rem, stbl);
       } else if ((!(xaSbHasP(("__data_var:" + sn), stbl) === null))) {
@@ -6934,7 +6935,7 @@ function xaMacAdtSimpleFieldsP(pats, stbl) {
   } else {
     const p = head(pats);
     if (symbolp(p)) {
-      const nm = stringDowncase(String(p));
+      const nm = stringDowncase(al_str(p));
       if ((al_equal(nm, "nil") || al_equal(nm, "t"))) {
         return null;
       } else if ((!(xaSbHasP(("__data_var:" + nm), stbl) === null))) {
@@ -6960,7 +6961,7 @@ function xaMacAdtNormScls(scls, acc) {
     const pat = nth(0n, scl);
     const npat = (
       (symbolp(pat) &&
-        (al_equal(stringDowncase(String(pat)), "t") || al_equal(stringDowncase(String(pat)), "else")))
+        (al_equal(stringDowncase(al_str(pat)), "t") || al_equal(stringDowncase(al_str(pat)), "else")))
         ? sym("_")
         : pat
     );
@@ -6974,7 +6975,7 @@ function xaMacAdtBuildBnds(pats, vsym, idx, acc) {
     return reverse(acc);
   } else {
     const p = head(pats);
-    const nacc = (al_equal(String(p), "_") ? acc : cons([p, [sym("__xa_b_vec-ref"), vsym, idx]], acc));
+    const nacc = (al_equal(al_str(p), "_") ? acc : cons([p, [sym("__xa_b_vec-ref"), vsym, idx]], acc));
     return xaMacAdtBuildBnds(tail(pats), vsym, (idx + 1n), nacc);
   }
 }
@@ -6982,7 +6983,7 @@ function xaMacAdtBuildBnds(pats, vsym, idx, acc) {
 /** Tests whether a Maranget pattern-matrix cell is a wildcard/binding variable rather than a literal or nullary variant. */
 function xaMacMatIsWildP(p, stbl) {
   if (symbolp(p)) {
-    const sn = stringDowncase(String(p));
+    const sn = stringDowncase(al_str(p));
     if (al_equal(sn, "_")) {
       return true;
     } else if ((al_equal(sn, "nil") || al_equal(sn, "t"))) {
@@ -7044,7 +7045,7 @@ function xaMacMatFlatOrs(stk, acc) {
   } else {
     const p = head(stk);
     const rem = tail(stk);
-    if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(String(head(p))), "or"))) {
+    if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(al_str(head(p))), "or"))) {
       return xaMacMatFlatOrs(xaAppendFast(tail(p), rem), acc);
     } else {
       return xaMacMatFlatOrs(rem, cons(p, acc));
@@ -7068,7 +7069,7 @@ function xaMacMatExpandColRows(rows, c, acc) {
   } else {
     const row = head(rows);
     const pc = nth(c, row);
-    if ((pairp(pc) && symbolp(head(pc)) && al_equal(stringDowncase(String(head(pc))), "or"))) {
+    if ((pairp(pc) && symbolp(head(pc)) && al_equal(stringDowncase(al_str(head(pc))), "or"))) {
       const alts = xaMacMatFlatOrs(tail(pc), null);
       return xaMacMatExpandColRows(tail(rows), c, xaMacMatExpandColAlts(row, c, reverse(alts), acc));
     } else {
@@ -7120,7 +7121,7 @@ function xaMacMatResolve(rt, stbl) {
   if ((rt === null)) {
     return null;
   } else if (symbolp(rt)) {
-    const s = stringDowncase(String(rt));
+    const s = stringDowncase(al_str(rt));
     if ((al_truthy(xaAllTparamsHasP(s, stbl, null)) || al_truthy(xaMacFnTparamP(s, stbl)))) {
       return null;
     } else {
@@ -7132,7 +7133,7 @@ function xaMacMatResolve(rt, stbl) {
       }
     }
   } else if ((pairp(rt) && symbolp(head(rt)) && (!(head(rt) === null)) && al_truthy(xaProperListP(rt)))) {
-    const d = xaSbGetVal(("__data_type:" + stringDowncase(String(head(rt)))), stbl);
+    const d = xaSbGetVal(("__data_type:" + stringDowncase(al_str(head(rt)))), stbl);
     if ((d === null)) {
       return null;
     } else {
@@ -7174,7 +7175,7 @@ function xaMacMatTargFor(s, rt, tps, targs) {
  */
 function xaMacMatSubstEval(rt, tps, targs, kstk) {
   if ((symbolp(rt) && (!(rt === null)))) {
-    return xaMacMatSubstCont(xaMacMatTargFor(stringDowncase(String(rt)), rt, tps, targs), tps, targs, kstk);
+    return xaMacMatSubstCont(xaMacMatTargFor(stringDowncase(al_str(rt)), rt, tps, targs), tps, targs, kstk);
   } else if ((pairp(rt) && pairp(tail(rt)) && al_truthy(xaProperListP(rt)))) {
     return xaMacMatSubstEval(head(tail(rt)), tps, targs, cons([head(rt), null, tail(tail(rt))], kstk));
   } else {
@@ -7223,13 +7224,13 @@ function xaMacMatSpecRows(rows, c, vname, varity, stbl, acc) {
     } else if ((al_truthy(vname) &&
       pairp(pc) &&
       symbolp(head(pc)) &&
-      al_equal(stringDowncase(String(head(pc))), vname) &&
+      al_equal(stringDowncase(al_str(head(pc))), vname) &&
       al_equal(xaListLen(tail(pc)), varity))) {
       const nr = xaMacMatReplaceCol(row, c, tail(pc), null);
       return xaMacMatSpecRows(tail(rows), c, vname, varity, stbl, cons(nr, acc));
     } else if ((al_truthy(vname) &&
       symbolp(pc) &&
-      al_equal(stringDowncase(String(pc)), vname) &&
+      al_equal(stringDowncase(al_str(pc)), vname) &&
       al_equal(varity, 0n))) {
       const nr = xaMacMatReplaceCol(row, c, null, null);
       return xaMacMatSpecRows(tail(rows), c, vname, varity, stbl, cons(nr, acc));
@@ -7313,11 +7314,11 @@ function xaMacScrutTargs(scrut, tname, stbl) {
   if ((pm === null)) {
     return null;
   } else {
-    const rt = xaSbGetVal(stringDowncase(String(scrut)), pm);
+    const rt = xaSbGetVal(stringDowncase(al_str(scrut)), pm);
     if ((pairp(rt) &&
       symbolp(head(rt)) &&
       (!(head(rt) === null)) &&
-      al_equal(stringDowncase(String(head(rt))), tname))) {
+      al_equal(stringDowncase(al_str(head(rt))), tname))) {
       return tail(rt);
     } else {
       return null;
@@ -7357,10 +7358,10 @@ function xaMacAdtOrCheck2(stk, tname, stbl, hasg, preseen, seen, seenpats, owild
   } else {
     const p = head(stk);
     const rem = tail(stk);
-    if (((p === null) || (symbolp(p) && al_equal(stringDowncase(String(p)), "nil")))) {
+    if (((p === null) || (symbolp(p) && al_equal(stringDowncase(al_str(p)), "nil")))) {
       throw new Error("Match error: invalid nil pattern in data match");
     } else if ((pairp(p) && symbolp(head(p)))) {
-      const hn = stringDowncase(String(head(p)));
+      const hn = stringDowncase(al_str(head(p)));
       const fargs = tail(p);
       if ((xaMacProperListP(fargs) === null)) {
         throw new Error("Match error: invalid pattern list in data match");
@@ -7383,7 +7384,7 @@ function xaMacAdtOrCheck2(stk, tname, stbl, hasg, preseen, seen, seenpats, owild
             const exp = xaListLen(nth(3n, vrec));
             const got = xaListLen(fargs);
             if ((!(al_equal(got, exp)))) {
-              throw new Error(("Match error: variant " + (hn + (" expects " + (String(exp) + (" fields, got " + String(got)))))));
+              throw new Error(("Match error: variant " + (hn + (" expects " + (al_str(exp) + (" fields, got " + al_str(got)))))));
             } else if ((!(xaSbHasP(hn, preseen) === null))) {
               throw new Error(("Match error: duplicate pattern for variant " + hn));
             } else if (((hasg === null) && al_truthy(xaMacAdtPatInListP(p, seenpats)))) {
@@ -7401,7 +7402,7 @@ function xaMacAdtOrCheck2(stk, tname, stbl, hasg, preseen, seen, seenpats, owild
         }
       }
     } else if (symbolp(p)) {
-      const sn = stringDowncase(String(p));
+      const sn = stringDowncase(al_str(p));
       if (al_equal(sn, "t")) {
         return xaMacAdtOrCheck2(rem, tname, stbl, hasg, preseen, seen, seenpats, owild, ohasvar);
       } else {
@@ -7416,7 +7417,7 @@ function xaMacAdtOrCheck2(stk, tname, stbl, hasg, preseen, seen, seenpats, owild
           } else {
             const exp = xaListLen(nth(3n, vrec));
             if ((!(al_equal(exp, 0n)))) {
-              throw new Error(("Match error: variant " + (sn + (" expects " + (String(exp) + " fields, got 0")))));
+              throw new Error(("Match error: variant " + (sn + (" expects " + (al_str(exp) + " fields, got 0")))));
             } else if ((!(xaSbHasP(sn, preseen) === null))) {
               throw new Error(("Match error: duplicate pattern for variant " + sn));
             } else if (((hasg === null) && al_truthy(xaMacAdtPatInListP(p, seenpats)))) {
@@ -7448,10 +7449,10 @@ function xaMacAdtValidateScls(scls, tname, stbl, seen, seenpats, haswild, sawgwi
     const scl = head(scls);
     const pat = nth(0n, scl);
     const hasg = nth(1n, scl);
-    if (((pat === null) || (symbolp(pat) && al_equal(stringDowncase(String(pat)), "nil")))) {
+    if (((pat === null) || (symbolp(pat) && al_equal(stringDowncase(al_str(pat)), "nil")))) {
       throw new Error("Match error: invalid nil pattern in data match");
     } else if ((pairp(pat) && symbolp(head(pat)))) {
-      const hn = stringDowncase(String(head(pat)));
+      const hn = stringDowncase(al_str(head(pat)));
       const fargs = tail(pat);
       if ((xaMacProperListP(fargs) === null)) {
         throw new Error("Match error: invalid pattern list in data match");
@@ -7482,7 +7483,7 @@ function xaMacAdtValidateScls(scls, tname, stbl, seen, seenpats, haswild, sawgwi
             const exp = xaListLen(nth(3n, vrec));
             const got = xaListLen(fargs);
             if ((!(al_equal(got, exp)))) {
-              throw new Error(("Match error: variant " + (hn + (" expects " + (String(exp) + (" fields, got " + String(got)))))));
+              throw new Error(("Match error: variant " + (hn + (" expects " + (al_str(exp) + (" fields, got " + al_str(got)))))));
             } else if ((!(xaSbHasP(hn, seen) === null))) {
               throw new Error(("Match error: duplicate pattern for variant " + hn));
             } else if (((hasg === null) && al_truthy(xaMacAdtPatInListP(pat, seenpats)))) {
@@ -7501,7 +7502,7 @@ function xaMacAdtValidateScls(scls, tname, stbl, seen, seenpats, haswild, sawgwi
         }
       }
     } else if (symbolp(pat)) {
-      const sn = stringDowncase(String(pat));
+      const sn = stringDowncase(al_str(pat));
       if ((al_equal(sn, "_") || al_equal(sn, "else") || al_equal(sn, "t"))) {
         if (al_truthy(hasg)) {
           return xaMacAdtValidateScls(tail(scls), tname, stbl, seen, seenpats, haswild, true, canjtbl);
@@ -7524,7 +7525,7 @@ function xaMacAdtValidateScls(scls, tname, stbl, seen, seenpats, haswild, sawgwi
           } else {
             const exp = xaListLen(nth(3n, vrec));
             if ((!(al_equal(exp, 0n)))) {
-              throw new Error(("Match error: variant " + (sn + (" expects " + (String(exp) + " fields, got 0")))));
+              throw new Error(("Match error: variant " + (sn + (" expects " + (al_str(exp) + " fields, got 0")))));
             } else if ((!(xaSbHasP(sn, seen) === null))) {
               throw new Error(("Match error: duplicate pattern for variant " + sn));
             } else if (((hasg === null) && al_truthy(xaMacAdtPatInListP(pat, seenpats)))) {
@@ -7552,7 +7553,7 @@ function xaMacAdtPatHasWildLoop(stk, stbl) {
     const p = head(stk);
     const rem = tail(stk);
     if (symbolp(p)) {
-      const sn = stringDowncase(String(p));
+      const sn = stringDowncase(al_str(p));
       if ((al_equal(sn, "_") ||
         al_equal(sn, "else") ||
         al_equal(sn, "t") ||
@@ -7561,7 +7562,7 @@ function xaMacAdtPatHasWildLoop(stk, stbl) {
       } else {
         return xaMacAdtPatHasWildLoop(rem, stbl);
       }
-    } else if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(String(head(p))), "or"))) {
+    } else if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(al_str(head(p))), "or"))) {
       return xaMacAdtPatHasWildLoop(xaAppendFast(tail(p), rem), stbl);
     } else {
       return xaMacAdtPatHasWildLoop(rem, stbl);
@@ -7589,11 +7590,11 @@ function xaMacAdtCollectSubOr(alts, vname, hasg, guard, body, acc) {
     return acc;
   } else {
     const p = head(alts);
-    if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(String(head(p))), "or"))) {
+    if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(al_str(head(p))), "or"))) {
       return xaMacAdtCollectSubOr(xaAppendFast(tail(p), tail(alts)), vname, hasg, guard, body, acc);
-    } else if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(String(head(p))), vname))) {
+    } else if ((pairp(p) && symbolp(head(p)) && al_equal(stringDowncase(al_str(head(p))), vname))) {
       return xaMacAdtCollectSubOr(tail(alts), vname, hasg, guard, body, cons([tail(p), hasg, guard, body], acc));
-    } else if ((symbolp(p) && al_equal(stringDowncase(String(p)), vname))) {
+    } else if ((symbolp(p) && al_equal(stringDowncase(al_str(p)), vname))) {
       return xaMacAdtCollectSubOr(tail(alts), vname, hasg, guard, body, cons([null, hasg, guard, body], acc));
     } else {
       return xaMacAdtCollectSubOr(tail(alts), vname, hasg, guard, body, acc);
@@ -7612,7 +7613,7 @@ function xaMacAdtCollectSubs(vcls, vname, acc) {
     const guard = nth(2n, scl);
     const body = nth(3n, scl);
     if ((pairp(pat) && symbolp(head(pat)))) {
-      const hn = stringDowncase(String(head(pat)));
+      const hn = stringDowncase(al_str(head(pat)));
       if (al_equal(hn, "or")) {
         return xaMacAdtCollectSubs(tail(vcls), vname, xaMacAdtCollectSubOr(tail(pat), vname, hasg, guard, body, acc));
       } else if (al_equal(hn, vname)) {
@@ -7620,7 +7621,7 @@ function xaMacAdtCollectSubs(vcls, vname, acc) {
       } else {
         return xaMacAdtCollectSubs(tail(vcls), vname, acc);
       }
-    } else if ((symbolp(pat) && al_equal(stringDowncase(String(pat)), vname))) {
+    } else if ((symbolp(pat) && al_equal(stringDowncase(al_str(pat)), vname))) {
       return xaMacAdtCollectSubs(tail(vcls), vname, cons([null, hasg, guard, body], acc));
     } else {
       return xaMacAdtCollectSubs(tail(vcls), vname, acc);
@@ -7868,12 +7869,12 @@ function xaMacPatDupLoop(stk, seen, alts, allowAdt, stbl, brcnt, orsteps, steps)
         al_truthy(xaMacPatIsVarP(p))
           ? (
             al_truthy(allowAdt)
-              ? al_bool((xaSbHasP(("__data_var:" + stringDowncase(String(p))), stbl) === null))
+              ? al_bool((xaSbHasP(("__data_var:" + stringDowncase(al_str(p))), stbl) === null))
               : true
           )
           : null
       ))) {
-        const nm = String(p);
+        const nm = al_str(p);
         const low = stringDowncase(nm);
         if ((!(xaSbHasP(low, seen) === null))) {
           throw new Error(("Match error: duplicate pattern variable " + nm));
@@ -7887,7 +7888,7 @@ function xaMacPatDupLoop(stk, seen, alts, allowAdt, stbl, brcnt, orsteps, steps)
         if ((symbolp(hd) === null)) {
           return xaMacPatDupLoop(rem, seen, alts, allowAdt, stbl, brcnt, orsteps, nsteps);
         } else {
-          const hn = stringDowncase(String(hd));
+          const hn = stringDowncase(al_str(hd));
           if ((xaProperListP(tail(p)) === null)) {
             throw new Error((al_equal(hn, "or") ? "match: invalid or pattern" : "match: invalid pattern list"));
           } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
@@ -7930,7 +7931,7 @@ function xaMacAdtOrMultiP(alts, seen) {
   } else {
     const p = head(alts);
     if ((pairp(p) && symbolp(head(p)))) {
-      const hn = stringDowncase(String(head(p)));
+      const hn = stringDowncase(al_str(head(p)));
       if (al_equal(hn, "or")) {
         return xaMacAdtOrMultiP(xaAppendFast(tail(p), tail(alts)), seen);
       } else if ((seen === null)) {
@@ -7941,7 +7942,7 @@ function xaMacAdtOrMultiP(alts, seen) {
         return true;
       }
     } else if (symbolp(p)) {
-      const sn = stringDowncase(String(p));
+      const sn = stringDowncase(al_str(p));
       if ((seen === null)) {
         return xaMacAdtOrMultiP(tail(alts), sn);
       } else if (al_equal(sn, seen)) {
@@ -7961,7 +7962,7 @@ function xaMacAdtNeedsSequentialOrP(vcls, stbl) {
     return null;
   } else {
     const pat = nth(0n, head(vcls));
-    if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(String(head(pat))), "or"))) {
+    if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(al_str(head(pat))), "or"))) {
       if ((al_truthy(nth(1n, head(vcls))) || al_truthy(xaMacAdtOrMultiP(tail(pat), null)))) {
         return true;
       } else {
@@ -7985,7 +7986,7 @@ function xaMacCountSymLoop(stk, target, cnt) {
     } else if (pairp(e)) {
       const hd = head(e);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xaMacCountSymLoop(rem, target, cnt);
       } else {
         return xaMacCountSymLoop(cons(head(e), cons(tail(e), rem)), target, cnt);
@@ -8003,7 +8004,7 @@ function xaMacSubstSymEval(expr, target, rep, kstk) {
   } else if (pairp(expr)) {
     const hd = head(expr);
     if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+      (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
       return xaMacSubstSymCont(expr, target, rep, kstk);
     } else {
       return xaMacSubstSymEval(hd, target, rep, cons([0n, tail(expr)], kstk));
@@ -8199,9 +8200,9 @@ function xaMacParseRecvRaw(clauses, seenAfter, pcls, afterSpec) {
       throw new Error("recv-match: :after clause must be last");
     } else {
       const c0 = head(cl);
-      if ((symbolp(c0) && al_equal(stringDowncase(String(c0)), ":after"))) {
+      if ((symbolp(c0) && al_equal(stringDowncase(al_str(c0)), ":after"))) {
         throw new Error("recv-match: :after clause must be ((:after timeout-ms) body...)");
-      } else if ((pairp(c0) && symbolp(head(c0)) && al_equal(stringDowncase(String(head(c0))), ":after"))) {
+      } else if ((pairp(c0) && symbolp(head(c0)) && al_equal(stringDowncase(al_str(head(c0))), ":after"))) {
         if (((pairp(tail(c0)) === null) || (!(tail(tail(c0)) === null)))) {
           throw new Error("recv-match: :after expects 1 timeout expression");
         } else {
@@ -8209,7 +8210,7 @@ function xaMacParseRecvRaw(clauses, seenAfter, pcls, afterSpec) {
         }
       } else {
         const crest = tail(cl);
-        if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(String(head(crest))), ":when"))) {
+        if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(al_str(head(crest))), ":when"))) {
           if ((pairp(tail(crest)) === null)) {
             throw new Error("recv-match: :when expects guard expression");
           } else {
@@ -8847,14 +8848,14 @@ function xaChkShapeThreadSteps(steps) {
   } else {
     const st = head(steps);
     if (symbolp(st)) {
-      if (((st === null) || al_truthy(xaMacThreadBadHeadP(stringDowncase(String(st)))))) {
+      if (((st === null) || al_truthy(xaMacThreadBadHeadP(stringDowncase(al_str(st)))))) {
         throw new Error(("Invalid ->> step: " + formatSexp(st)));
       } else {
         return xaChkShapeThreadSteps(tail(steps));
       }
     } else if ((pairp(st) && (xaChkPlen(st, 0n) > 0n))) {
       const shd = head(st);
-      if ((pairp(shd) || (symbolp(shd) && (xaMacThreadBadHeadP(stringDowncase(String(shd))) === null)))) {
+      if ((pairp(shd) || (symbolp(shd) && (xaMacThreadBadHeadP(stringDowncase(al_str(shd))) === null)))) {
         return xaChkShapeThreadSteps(tail(steps));
       } else {
         throw new Error(("Invalid ->> step: " + formatSexp(st)));
@@ -8996,7 +8997,7 @@ function xaQqVecEval(elems, depth, kstk) {
     if ((al_equal(depth, 0n) &&
       pairp(el) &&
       symbolp(head(el)) &&
-      al_equal(stringDowncase(String(head(el))), "unquote-splicing"))) {
+      al_equal(stringDowncase(al_str(head(el))), "unquote-splicing"))) {
       if ((xaQqOneArgP(tail(el)) === null)) {
         throw new Error("Malformed unquote-splicing: expects 1 argument");
       } else {
@@ -9022,13 +9023,13 @@ function xaQqEval(form, depth, kstk) {
   } else {
     const hd = head(form);
     const tl = tail(form);
-    if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+    if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
       if ((xaProperListP(tl) === null)) {
         throw new Error("Malformed vector literal");
       } else {
         return xaQqVecEval(tl, depth, cons([4n, null], kstk));
       }
-    } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "unquote"))) {
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote"))) {
       if ((xaQqOneArgP(tl) === null)) {
         throw new Error("Malformed unquote: expects 1 argument");
       } else if (al_equal(depth, 0n)) {
@@ -9036,7 +9037,7 @@ function xaQqEval(form, depth, kstk) {
       } else {
         return xaQqEval(head(tl), (depth - 1n), cons([3n, sym("unquote")], kstk));
       }
-    } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "unquote-splicing"))) {
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote-splicing"))) {
       if ((xaQqOneArgP(tl) === null)) {
         throw new Error("Malformed unquote-splicing: expects 1 argument");
       } else if (al_equal(depth, 0n)) {
@@ -9044,7 +9045,7 @@ function xaQqEval(form, depth, kstk) {
       } else {
         return xaQqEval(head(tl), (depth - 1n), cons([3n, sym("unquote-splicing")], kstk));
       }
-    } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "quasiquote"))) {
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "quasiquote"))) {
       if ((xaQqOneArgP(tl) === null)) {
         throw new Error("Malformed quasiquote: expects 1 argument");
       } else {
@@ -9053,7 +9054,7 @@ function xaQqEval(form, depth, kstk) {
     } else if ((al_equal(depth, 0n) &&
       pairp(hd) &&
       symbolp(head(hd)) &&
-      al_equal(stringDowncase(String(head(hd))), "unquote-splicing"))) {
+      al_equal(stringDowncase(al_str(head(hd))), "unquote-splicing"))) {
       if ((xaQqOneArgP(tail(hd)) === null)) {
         throw new Error("Malformed unquote-splicing: expects 1 argument");
       } else {
@@ -9141,7 +9142,7 @@ function xaMacRwEval(expr, kstk, stbl, gid) {
     if ((symbolp(hd) === null)) {
       return xaMacRwList(expr, kstk, stbl, gid);
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaMacRwCont(expr, kstk, stbl, gid);
       } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
@@ -9343,13 +9344,13 @@ function xaMacRwRetPred(hasret, rawret, stbl, gid) {
 function xaMacParamNamesAvl(ps, acc) {
   if ((pairp(ps) === null)) {
     if ((symbolp(ps) && (!(ps === null)))) {
-      return xaAvlPut(stringDowncase(String(ps)), true, acc);
+      return xaAvlPut(stringDowncase(al_str(ps)), true, acc);
     } else {
       return acc;
     }
   } else {
     const p = head(ps);
-    return xaMacParamNamesAvl(tail(ps), ((symbolp(p) && (!(p === null))) ? xaAvlPut(stringDowncase(String(p)), true, acc) : ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? xaAvlPut(stringDowncase(String(head(p))), true, acc) : acc)));
+    return xaMacParamNamesAvl(tail(ps), ((symbolp(p) && (!(p === null))) ? xaAvlPut(stringDowncase(al_str(p)), true, acc) : ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? xaAvlPut(stringDowncase(al_str(head(p))), true, acc) : acc)));
   }
 }
 
@@ -9360,7 +9361,7 @@ function xaMacBndNamesAvl(bnds, acc) {
   } else {
     const b = head(bnds);
     const v = (symbolp(b) ? b : (pairp(b) ? xaMacBndVar(b) : null));
-    return xaMacBndNamesAvl(tail(bnds), ((symbolp(v) && (!(v === null))) ? xaAvlPut(stringDowncase(String(v)), true, acc) : acc));
+    return xaMacBndNamesAvl(tail(bnds), ((symbolp(v) && (!(v === null))) ? xaAvlPut(stringDowncase(al_str(v)), true, acc) : acc));
   }
 }
 
@@ -9373,7 +9374,7 @@ function xaMacPatSymsAvl(stk, acc) {
     if (pairp(p)) {
       return xaMacPatSymsAvl(cons(head(p), cons(tail(p), tail(stk))), acc);
     } else if ((symbolp(p) && (!(p === null)))) {
-      return xaMacPatSymsAvl(tail(stk), xaAvlPut(stringDowncase(String(p)), true, acc));
+      return xaMacPatSymsAvl(tail(stk), xaAvlPut(stringDowncase(al_str(p)), true, acc));
     } else {
       return xaMacPatSymsAvl(tail(stk), acc);
     }
@@ -9406,7 +9407,7 @@ function xaMacBodyBinders(stk, acc) {
     } else {
       const hd = head(e);
       const args = tail(e);
-      const hn = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(String(hd)) : "");
+      const hn = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(al_str(hd)) : "");
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaMacBodyBinders(rem, acc);
       } else {
@@ -9432,8 +9433,8 @@ function xaMacTypedParams(params, rebound, acc) {
         symbolp(head(p)) &&
         (!(head(p) === null)) &&
         pairp(tail(p)) &&
-        (xaSbHasP(stringDowncase(String(head(p))), rebound) === null))
-        ? xaAvlPut(stringDowncase(String(head(p))), nth(1n, p), acc)
+        (xaSbHasP(stringDowncase(al_str(head(p))), rebound) === null))
+        ? xaAvlPut(stringDowncase(al_str(head(p))), nth(1n, p), acc)
         : acc
     );
     return xaMacTypedParams(tail(params), rebound, nacc);
@@ -9486,7 +9487,7 @@ function xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt) {
     const f = head(forms);
     const rem = tail(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = String(head(f));
+      const hn = al_str(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
         return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt);
       } else if (al_equal(hn, "data")) {
@@ -9732,7 +9733,7 @@ function xaChkDeclLoop(dstk) {
     const d = head(dstk);
     const rem = tail(dstk);
     if (symbolp(d)) {
-      const dn = String(d);
+      const dn = al_str(d);
       if (al_truthy(xaChkBadBindP(dn, null))) {
         throw new Error(("Forbidden internal compiler op in user code: " + dn));
       } else {
@@ -9760,15 +9761,15 @@ function xaChkLetBnds(bnds, acc) {
     if (pairp(b)) {
       const v = head(b);
       const _ok = (symbolp(v) ? (
-        al_truthy(xaChkBadBindP(String(v), true))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(v))); })()
+        al_truthy(xaChkBadBindP(al_str(v), true))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(v))); })()
           : true
       ) : (pairp(v) ? (() => {
         const vn = head(v);
         if (symbolp(vn)) {
           const _vok = (
-            al_truthy(xaChkBadBindP(String(vn), true))
-              ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(vn))); })()
+            al_truthy(xaChkBadBindP(al_str(vn), true))
+              ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(vn))); })()
               : true
           );
           return xaChkDeclLoop(xaChkPushList(tail(v), null));
@@ -9779,8 +9780,8 @@ function xaChkLetBnds(bnds, acc) {
       return xaChkLetBnds(tail(bnds), xaChkPushExprs(tail(b), null, acc));
     } else {
       const _ok = (
-        (symbolp(b) && al_truthy(xaChkBadBindP(String(b), true)))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(b))); })()
+        (symbolp(b) && al_truthy(xaChkBadBindP(al_str(b), true)))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(b))); })()
           : true
       );
       return xaChkLetBnds(tail(bnds), acc);
@@ -9828,7 +9829,7 @@ function xaChkPatLoop(pstk) {
     const p = head(pstk);
     const rem = tail(pstk);
     if (symbolp(p)) {
-      const pn = String(p);
+      const pn = al_str(p);
       if (al_truthy(xaChkBadBindP(pn, null))) {
         throw new Error(("Forbidden internal compiler op in user code: " + pn));
       } else {
@@ -9839,11 +9840,11 @@ function xaChkPatLoop(pstk) {
     } else {
       const hd = head(p);
       if (symbolp(hd)) {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaChkPatLoop(rem);
         } else if (al_truthy(xaChkBadBindP(hn, null))) {
-          throw new Error(("Forbidden internal compiler op in user code: " + String(hd)));
+          throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
         } else {
           return xaChkPatLoop(xaChkPushList(tail(p), rem));
         }
@@ -9883,13 +9884,13 @@ function xaChkRecvCls(cls, acc) {
       return xaChkRecvCls(tail(cls), cons(cons(cl, null), acc));
     } else {
       const pat = head(cl);
-      if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(String(head(pat))), ":after"))) {
+      if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(al_str(head(pat))), ":after"))) {
         return xaChkRecvCls(tail(cls), xaChkPushExprs(tail(cl), null, xaChkPushExprs(tail(pat), null, acc)));
       } else {
         const _pok = xaChkPatLoop([pat]);
         const rest = tail(cl);
         const exprs = (
-          (pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), ":when"))
+          (pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(al_str(head(rest))), ":when"))
             ? tail(rest)
             : rest
         );
@@ -9905,8 +9906,8 @@ function xaChkSymsOrExprs(xs, allowLicm, rem) {
     return rem;
   } else if ((pairp(xs) === null)) {
     if (symbolp(xs)) {
-      if (al_truthy(xaChkBadBindP(String(xs), allowLicm))) {
-        throw new Error(("Forbidden internal compiler op in user code: " + String(xs)));
+      if (al_truthy(xaChkBadBindP(al_str(xs), allowLicm))) {
+        throw new Error(("Forbidden internal compiler op in user code: " + al_str(xs)));
       } else {
         return rem;
       }
@@ -9916,8 +9917,8 @@ function xaChkSymsOrExprs(xs, allowLicm, rem) {
   } else {
     const x = head(xs);
     if (symbolp(x)) {
-      if (al_truthy(xaChkBadBindP(String(x), allowLicm))) {
-        throw new Error(("Forbidden internal compiler op in user code: " + String(x)));
+      if (al_truthy(xaChkBadBindP(al_str(x), allowLicm))) {
+        throw new Error(("Forbidden internal compiler op in user code: " + al_str(x)));
       } else {
         return xaChkSymsOrExprs(tail(xs), allowLicm, rem);
       }
@@ -9977,9 +9978,9 @@ function xaRestListTypeP(rawt) {
   if ((rawt === null)) {
     return true;
   } else if (symbolp(rawt)) {
-    return al_equal(stringDowncase(String(rawt)), "list");
+    return al_equal(stringDowncase(al_str(rawt)), "list");
   } else if ((pairp(rawt) && symbolp(head(rawt)))) {
-    return al_equal(stringDowncase(String(head(rawt))), "list");
+    return al_equal(stringDowncase(al_str(head(rawt))), "list");
   } else {
     return null;
   }
@@ -10018,8 +10019,8 @@ function xaChkRestTail(rest) {
   } else if ((!(tail(rest) === null))) {
     throw new Error("Type error: no parameters may follow &rest");
   } else if (symbolp(head(rest))) {
-    if (al_truthy(xaChkBadBindP(String(head(rest)), null))) {
-      throw new Error(("Forbidden internal compiler op in user code: " + String(head(rest))));
+    if (al_truthy(xaChkBadBindP(al_str(head(rest)), null))) {
+      throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(rest))));
     } else {
       return true;
     }
@@ -10028,8 +10029,8 @@ function xaChkRestTail(rest) {
     symbolp(head(head(rest))) &&
     pairp(tail(head(rest))) &&
     (tail(tail(head(rest))) === null))) {
-    if (al_truthy(xaChkBadBindP(String(head(head(rest))), null))) {
-      throw new Error(("Forbidden internal compiler op in user code: " + String(head(head(rest)))));
+    if (al_truthy(xaChkBadBindP(al_str(head(head(rest))), null))) {
+      throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(head(rest)))));
     } else if (al_truthy(xaTypeIsUniqueP(nth(1n, head(rest))))) {
       throw new Error("Type error: &rest parameter cannot be unique");
     } else {
@@ -10045,8 +10046,8 @@ function xaChkTypedParams(ps) {
   if ((ps === null)) {
     return true;
   } else if ((pairp(ps) === null)) {
-    if ((symbolp(ps) && al_truthy(xaChkBadBindP(String(ps), null)))) {
-      throw new Error(("Forbidden internal compiler op in user code: " + String(ps)));
+    if ((symbolp(ps) && al_truthy(xaChkBadBindP(al_str(ps), null)))) {
+      throw new Error(("Forbidden internal compiler op in user code: " + al_str(ps)));
     } else {
       return true;
     }
@@ -10055,8 +10056,8 @@ function xaChkTypedParams(ps) {
     if (al_truthy(xaRestMarkerP(p))) {
       return xaChkRestTail(tail(ps));
     } else if (symbolp(p)) {
-      if (al_truthy(xaChkBadBindP(String(p), null))) {
-        throw new Error(("Forbidden internal compiler op in user code: " + String(p)));
+      if (al_truthy(xaChkBadBindP(al_str(p), null))) {
+        throw new Error(("Forbidden internal compiler op in user code: " + al_str(p)));
       } else {
         return xaChkTypedParams(tail(ps));
       }
@@ -10092,9 +10093,9 @@ function xaChkDupBinders(xs, seen, what, ctx) {
     if ((nm === null)) {
       return xaChkDupBinders(tail(xs), seen, what, ctx);
     } else {
-      const key = stringDowncase(String(nm));
+      const key = stringDowncase(al_str(nm));
       if ((al_bool((xaSbHasP(key, seen) === null)) === null)) {
-        throw new Error(("Duplicate " + (what + (" " + (String(nm) + (" in " + ctx))))));
+        throw new Error(("Duplicate " + (what + (" " + (al_str(nm) + (" in " + ctx))))));
       } else {
         return xaChkDupBinders(tail(xs), xaAvlPut(key, true, seen), what, ctx);
       }
@@ -10112,9 +10113,9 @@ function xaChkDupLetBnds(bnds, seen, hn) {
     if ((nm === null)) {
       return xaChkDupLetBnds(tail(bnds), seen, hn);
     } else {
-      const key = stringDowncase(String(nm));
+      const key = stringDowncase(al_str(nm));
       if ((al_bool((xaSbHasP(key, seen) === null)) === null)) {
-        throw new Error(("Duplicate binding " + (String(nm) + (" in " + hn))));
+        throw new Error(("Duplicate binding " + (al_str(nm) + (" in " + hn))));
       } else {
         return xaChkDupLetBnds(tail(bnds), xaAvlPut(key, true, seen), hn);
       }
@@ -10127,13 +10128,13 @@ function xaChkCaseKeyTag(k) {
   if ((k === null)) {
     return "o:nil";
   } else if (symbolp(k)) {
-    return ("y:" + stringDowncase(String(k)));
+    return ("y:" + stringDowncase(al_str(k)));
   } else if (numberp(k)) {
-    return ("n:" + String(k));
+    return ("n:" + al_str(k));
   } else if (stringp(k)) {
     return ("s:" + k);
   } else {
-    return ("o:" + String(k));
+    return ("o:" + al_str(k));
   }
 }
 
@@ -10144,7 +10145,7 @@ function xaChkCaseKeys(ks, seen) {
   } else {
     const tag = xaChkCaseKeyTag(head(ks));
     if ((al_bool((xaSbHasP(tag, seen) === null)) === null)) {
-      throw new Error(("Duplicate case key " + ((head(ks) === null) ? "nil" : String(head(ks)))));
+      throw new Error(("Duplicate case key " + ((head(ks) === null) ? "nil" : al_str(head(ks)))));
     } else {
       return xaChkCaseKeys(tail(ks), xaAvlPut(tag, true, seen));
     }
@@ -10174,7 +10175,7 @@ function xaChkDupForm(hn, args) {
     al_equal(hn, "defun-local"))) {
     const fn0 = (pairp(args) ? xaDefHdrName(head(args)) : null);
     if (((!(fn0 === null)) && pairp(tail(args)))) {
-      return xaChkDupBinders(nth(1n, args), null, "parameter", String(fn0));
+      return xaChkDupBinders(nth(1n, args), null, "parameter", al_str(fn0));
     } else {
       return true;
     }
@@ -10425,7 +10426,7 @@ function xaLamRetHasUniqP(rt) {
     return true;
   } else if ((pairp(rt) &&
     symbolp(head(rt)) &&
-    al_equal(stringDowncase(String(head(rt))), "values") &&
+    al_equal(stringDowncase(al_str(head(rt))), "values") &&
     pairp(tail(rt)))) {
     return xaLamRetHasUniqListP(tail(rt));
   } else {
@@ -10493,12 +10494,12 @@ function xaChkShapeFormA(hn, args, n) {
       throw new Error("lambda requires params and body");
     } else if ((pairp(tail(args)) &&
       symbolp(nth(1n, args)) &&
-      al_equal(String(nth(1n, args)), "->") &&
+      al_equal(al_str(nth(1n, args)), "->") &&
       (n < 4n))) {
       throw new Error("Malformed lambda: -> return type requires a body");
     } else if ((pairp(tail(args)) &&
       symbolp(nth(1n, args)) &&
-      al_equal(String(nth(1n, args)), "->") &&
+      al_equal(al_str(nth(1n, args)), "->") &&
       al_truthy(xaLamRetHasUniqP(nth(2n, args))))) {
       throw new Error("Type error: uniqueness annotation ! is not supported in lambda return type");
     } else {
@@ -10574,11 +10575,11 @@ function xaChkPushQqUnq(stk, out) {
     } else {
       const hd = head(e);
       const tl = tail(e);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
         return xaChkPushQqUnq(xaChkPushQqList(tl, d, rem), out);
       } else if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "unquote") ||
-          al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+        (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+          al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
         pairp(tl) &&
         (tail(tl) === null))) {
         if (al_equal(d, 0n)) {
@@ -10587,7 +10588,7 @@ function xaChkPushQqUnq(stk, out) {
           return xaChkPushQqUnq(cons(cons(head(tl), (d - 1n)), rem), out);
         }
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quasiquote") &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
         pairp(tl) &&
         (tail(tl) === null))) {
         return xaChkPushQqUnq(cons(cons(head(tl), (d + 1n)), rem), out);
@@ -10612,11 +10613,11 @@ function xaChkPushQqUnqRaw(stk, out) {
     } else {
       const hd = head(e);
       const tl = tail(e);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
         return xaChkPushQqUnqRaw(xaChkPushQqList(tl, d, rem), out);
       } else if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "unquote") ||
-          al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+        (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+          al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
         pairp(tl) &&
         (tail(tl) === null))) {
         if (al_equal(d, 0n)) {
@@ -10625,7 +10626,7 @@ function xaChkPushQqUnqRaw(stk, out) {
           return xaChkPushQqUnqRaw(cons(cons(head(tl), (d - 1n)), rem), out);
         }
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quasiquote") &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
         pairp(tl) &&
         (tail(tl) === null))) {
         return xaChkPushQqUnqRaw(cons(cons(head(tl), (d + 1n)), rem), out);
@@ -10641,16 +10642,16 @@ function xaChkDefmacroParamsBad(ps) {
   if ((ps === null)) {
     return true;
   } else if (symbolp(ps)) {
-    if (al_truthy(xaChkBadBindP(String(ps), null))) {
-      throw new Error(("Forbidden internal compiler op in user code: " + String(ps)));
+    if (al_truthy(xaChkBadBindP(al_str(ps), null))) {
+      throw new Error(("Forbidden internal compiler op in user code: " + al_str(ps)));
     } else {
       return true;
     }
   } else if (pairp(ps)) {
     const p = head(ps);
     const _ok = (
-      (symbolp(p) && al_truthy(xaChkBadBindP(String(p), null)))
-        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(p))); })()
+      (symbolp(p) && al_truthy(xaChkBadBindP(al_str(p), null)))
+        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(p))); })()
         : true
     );
     return xaChkDefmacroParamsBad(tail(ps));
@@ -10675,8 +10676,8 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
   } else if ((al_truthy(istop) && al_equal(hn, "defmacro"))) {
     if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
       const _mok = (
-        (symbolp(head(args)) && al_truthy(xaChkBadBindP(String(head(args)), null)))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(head(args)))); })()
+        (symbolp(head(args)) && al_truthy(xaChkBadBindP(al_str(head(args)), null)))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(args)))); })()
           : true
       );
       const _pok = xaChkDefmacroParamsBad(nth(1n, args));
@@ -10685,7 +10686,7 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
       return xaCheckInternalLoop(rem, allowStash);
     }
   } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
-    throw new Error(("Forbidden internal compiler op in user code: " + String(hd)));
+    throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
   } else if ((al_truthy(istop) && al_equal(hn, "trait"))) {
     const _dok = xaChkDeclLoop(xaChkPushList(args, null));
     return xaCheckInternalLoop(rem, allowStash);
@@ -10738,8 +10739,8 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
     if (pairp(args)) {
       const vn = head(args);
       if (symbolp(vn)) {
-        if (al_truthy(xaChkBadBindP(String(vn), al_equal(hn, "setq")))) {
-          throw new Error(("Forbidden internal compiler op in user code: " + String(vn)));
+        if (al_truthy(xaChkBadBindP(al_str(vn), al_equal(hn, "setq")))) {
+          throw new Error(("Forbidden internal compiler op in user code: " + al_str(vn)));
         } else {
           return xaCheckInternalLoop(xaChkPushExprs(tail(args), null, rem), allowStash);
         }
@@ -10757,8 +10758,8 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
     const fn = (pairp(args) ? xaDefHdrName(head(args)) : null);
     if (((!(fn === null)) && pairp(tail(args)) && al_truthy(xaChkParamListP(nth(1n, args))))) {
       const _fnok = (
-        al_truthy(xaChkBadBindP(String(fn), null))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(fn))); })()
+        al_truthy(xaChkBadBindP(al_str(fn), null))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(fn))); })()
           : true
       );
       const _hdok = (pairp(head(args)) ? xaChkDeclLoop([head(args)]) : true);
@@ -10805,7 +10806,7 @@ function xaCheckInternalLoop(stk, allowStash) {
     const expr = head(top);
     const istop = tail(top);
     if (symbolp(expr)) {
-      const sn = String(expr);
+      const sn = al_str(expr);
       if (al_truthy(xaChkBadValSymP(sn))) {
         throw new Error(("Forbidden internal compiler op in user code: " + sn));
       } else {
@@ -10816,7 +10817,7 @@ function xaCheckInternalLoop(stk, allowStash) {
     } else {
       const hd = head(expr);
       if (symbolp(hd)) {
-        return xaChkInternalForm(hd, stringDowncase(String(hd)), tail(expr), istop, rem, allowStash);
+        return xaChkInternalForm(hd, stringDowncase(al_str(hd)), tail(expr), istop, rem, allowStash);
       } else {
         return xaCheckInternalLoop(xaChkPushProperExprs(expr, null, rem), allowStash);
       }
@@ -10851,7 +10852,7 @@ function xaChkIntSymsLoop(stk, allowStash) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      const sn = String(e);
+      const sn = al_str(e);
       if (al_truthy(xaChkBadValSymP(sn))) {
         throw new Error(("Forbidden internal compiler op in user code: " + sn));
       } else {
@@ -10863,7 +10864,7 @@ function xaChkIntSymsLoop(stk, allowStash) {
       const hd = head(e);
       const tl = tail(e);
       if (symbolp(hd)) {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaChkIntSymsLoop(rem, allowStash);
         } else if (al_equal(hn, "quasiquote")) {
@@ -10873,7 +10874,7 @@ function xaChkIntSymsLoop(stk, allowStash) {
             return xaChkIntSymsLoop(rem, allowStash);
           }
         } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
-          throw new Error(("Forbidden internal compiler op in user code: " + String(hd)));
+          throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
         } else {
           return xaChkIntSymsLoop(xaChkPushList(tl, rem), allowStash);
         }
@@ -10921,14 +10922,14 @@ function xaSbCheckNoStdRedef(forms) {
         : f0
     );
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "defun") ||
         al_equal(hn, "defun-local") ||
         al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defvar"))) {
         const nm = (pairp(tail(f)) ? xaDefHdrName(nth(1n, f)) : null);
-        if (((!(nm === null)) && al_truthy(xaSbStdOrIntNameP(String(nm))))) {
+        if (((!(nm === null)) && al_truthy(xaSbStdOrIntNameP(al_str(nm))))) {
           throw new Error("Sandbox forbids redefining stdlib/internal functions");
         } else {
           return xaSbCheckNoStdRedef(tail(forms));
@@ -11007,7 +11008,7 @@ function xaSbCheckQqVec(xs, d, qqd, qstk, astk, nodes, qcnt) {
     if ((al_equal(qqd, 0n) &&
       pairp(el) &&
       symbolp(head(el)) &&
-      al_equal(stringDowncase(String(head(el))), "unquote-splicing"))) {
+      al_equal(stringDowncase(al_str(head(el))), "unquote-splicing"))) {
       if ((xaQqOneArgP(tail(el)) === null)) {
         throw new Error("Sandbox improper list in code position");
       } else {
@@ -11040,9 +11041,9 @@ function xaSbCheckQqLoop(qstk, astk, nodes, qcnt) {
     } else {
       const hd = head(val);
       const tl = tail(val);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
         return xaSbCheckQqVec(tl, d, qqd, rem, astk, (nodes + 1n), (qcnt + 1n));
-      } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "unquote"))) {
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote"))) {
         if ((xaQqOneArgP(tl) === null)) {
           throw new Error("Sandbox improper list in code position");
         } else if (al_equal(qqd, 0n)) {
@@ -11050,7 +11051,7 @@ function xaSbCheckQqLoop(qstk, astk, nodes, qcnt) {
         } else {
           return xaSbCheckQqLoop(cons([head(tl), (d + 1n), (qqd - 1n)], rem), astk, (nodes + 1n), (qcnt + 1n));
         }
-      } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "unquote-splicing"))) {
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote-splicing"))) {
         if ((xaQqOneArgP(tl) === null)) {
           throw new Error("Sandbox improper list in code position");
         } else if (al_equal(qqd, 0n)) {
@@ -11058,7 +11059,7 @@ function xaSbCheckQqLoop(qstk, astk, nodes, qcnt) {
         } else {
           return xaSbCheckQqLoop(cons([head(tl), (d + 1n), (qqd - 1n)], rem), astk, (nodes + 1n), (qcnt + 1n));
         }
-      } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "quasiquote"))) {
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "quasiquote"))) {
         if ((xaQqOneArgP(tl) === null)) {
           throw new Error("Sandbox improper list in code position");
         } else {
@@ -11067,7 +11068,7 @@ function xaSbCheckQqLoop(qstk, astk, nodes, qcnt) {
       } else if ((al_equal(qqd, 0n) &&
         pairp(hd) &&
         symbolp(head(hd)) &&
-        al_equal(stringDowncase(String(head(hd))), "unquote-splicing"))) {
+        al_equal(stringDowncase(al_str(head(hd))), "unquote-splicing"))) {
         if ((xaQqOneArgP(tail(hd)) === null)) {
           throw new Error("Sandbox improper list in code position");
         } else {
@@ -11217,7 +11218,7 @@ function xaSbCheckPatLoop(pstk, nodes, orprod) {
     } else {
       const hd = head(pat);
       if (symbolp(hd)) {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if (al_equal(hn, "quote")) {
           if (((pairp(tail(pat)) === null) || (!(tail(tail(pat)) === null)))) {
             throw new Error("Sandbox improper list in code position");
@@ -11292,7 +11293,7 @@ function xaSbCheckRecvCls(cls, depth, stk, nodes, ormult) {
       throw new Error("Sandbox improper list in code position");
     } else {
       const pat = head(cl);
-      if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(String(head(pat))), ":after"))) {
+      if ((pairp(pat) && symbolp(head(pat)) && al_equal(stringDowncase(al_str(head(pat))), ":after"))) {
         const pr1 = xaSbPushListChecked(tail(pat), (depth + 2n), stk, (nodes + 1n));
         const pr2 = xaSbPushListChecked(tail(cl), (depth + 2n), head(pr1), tail(pr1));
         return xaSbCheckRecvCls(tail(cls), depth, head(pr2), tail(pr2), ormult);
@@ -11305,7 +11306,7 @@ function xaSbCheckRecvCls(cls, depth, stk, nodes, ormult) {
         } else {
           const rest = tail(cl);
           const exprs = (
-            (pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), ":when"))
+            (pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(al_str(head(rest))), ":when"))
               ? tail(rest)
               : rest
           );
@@ -11378,7 +11379,7 @@ function xaSbCheckDataVars(vs) {
     throw new Error("Sandbox improper list in code position");
   } else {
     const v = head(vs);
-    const vn = (symbolp(v) ? String(v) : ((pairp(v) && symbolp(head(v))) ? String(head(v)) : ""));
+    const vn = (symbolp(v) ? al_str(v) : ((pairp(v) && symbolp(head(v))) ? al_str(head(v)) : ""));
     if (((al_len(vn) > 0n) && al_truthy(xaSbStdOrIntNameP(vn)))) {
       throw new Error("Sandbox forbids redefining stdlib/internal functions");
     } else {
@@ -11460,7 +11461,7 @@ function xaSbAstForm(hd, hn, args, depth, rem, nodes, ormult) {
     const fn0 = (pairp(args) ? xaDefHdrName(head(args)) : null);
     if (((pairp(args) === null) || (fn0 === null) || (pairp(tail(args)) === null))) {
       throw new Error("Sandbox improper list in code position");
-    } else if (al_truthy(xaSbStdOrIntNameP(String(fn0)))) {
+    } else if (al_truthy(xaSbStdOrIntNameP(al_str(fn0)))) {
       throw new Error("Sandbox forbids redefining stdlib/internal functions");
     } else {
       const hn0 = (
@@ -11482,7 +11483,7 @@ function xaSbAstForm(hd, hn, args, depth, rem, nodes, ormult) {
   } else if (al_equal(hn, "defvar")) {
     if (((pairp(args) === null) || (symbolp(head(args)) === null))) {
       throw new Error("Sandbox improper list in code position");
-    } else if (al_truthy(xaSbStdOrIntNameP(String(head(args))))) {
+    } else if (al_truthy(xaSbStdOrIntNameP(al_str(head(args))))) {
       throw new Error("Sandbox forbids redefining stdlib/internal functions");
     } else {
       const pr = xaSbPushListChecked(tail(args), (depth + 1n), rem, (nodes + 1n));
@@ -11497,7 +11498,7 @@ function xaSbAstForm(hd, hn, args, depth, rem, nodes, ormult) {
       throw new Error("Sandbox improper list in code position");
     } else {
       const tn0 = (symbolp(head(args)) ? head(args) : head(head(args)));
-      if (al_truthy(xaSbStdOrIntNameP(String(tn0)))) {
+      if (al_truthy(xaSbStdOrIntNameP(al_str(tn0)))) {
         throw new Error("Sandbox forbids redefining stdlib/internal functions");
       } else {
         const _dok = (al_equal(hn, "data") ? xaSbCheckDataVars(tail(args)) : true);
@@ -11530,7 +11531,7 @@ function xaSbAstLoop(stk, nodes, ormult) {
     } else {
       const hd = head(node);
       if (symbolp(hd)) {
-        return xaSbAstForm(hd, stringDowncase(String(hd)), tail(node), depth, rem, nodes, ormult);
+        return xaSbAstForm(hd, stringDowncase(al_str(hd)), tail(node), depth, rem, nodes, ormult);
       } else {
         const pr = xaSbPushListChecked(node, (depth + 1n), rem, nodes);
         return xaSbAstLoop(head(pr), tail(pr), ormult);
@@ -11605,7 +11606,7 @@ function xaPurePushLetstar(bnds, bnd, body, stk) {
     const b = head(bnds);
     if ((pairp(b) && pairp(tail(b)))) {
       const bv = xaMacBndVar(b);
-      const nbnd = (symbolp(bv) ? xaAvlPut(String(bv), true, bnd) : bnd);
+      const nbnd = (symbolp(bv) ? xaAvlPut(al_str(bv), true, bnd) : bnd);
       return xaPurePushLetstar(tail(bnds), nbnd, body, cons([nth(1n, b), bnd, null], stk));
     } else {
       return xaPurePushLetstar(tail(bnds), bnd, body, stk);
@@ -11649,14 +11650,14 @@ function xaPurePushMatch(cls, bnd, isrecv, stk) {
       if ((al_truthy(isrecv) &&
         pairp(pat) &&
         symbolp(head(pat)) &&
-        al_equal(stringDowncase(String(head(pat))), ":after"))) {
+        al_equal(stringDowncase(al_str(head(pat))), ":after"))) {
         const s1 = (pairp(tail(pat)) ? cons([nth(1n, pat), bnd, null], stk) : stk);
         return xaPurePushMatch(tail(cls), bnd, isrecv, xaPurePushItems(crest, bnd, null, s1));
       } else {
         const pvs = xaMacAvlValsStk([xaMacPatFlatVarsLoop([pat], null, null, null)], null);
         const pbnd = xaSymSetAddList(pvs, bnd);
         const exprs = (
-          (pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(String(head(crest))), ":when"))
+          (pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(al_str(head(crest))), ":when"))
             ? tail(crest)
             : crest
         );
@@ -11725,7 +11726,7 @@ function xaPureSyntaxLoop(stk) {
       if ((symbolp(hd) === null)) {
         return xaPureSyntaxLoop(xaPurePushItems(expr, bnd, null, rem));
       } else {
-        const raw = String(hd);
+        const raw = al_str(hd);
         const hn = stringDowncase(raw);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaPureSyntaxLoop(rem);
@@ -12035,7 +12036,7 @@ function xaModHasFormsP(forms) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "module") || al_equal(hn, "import"))) {
         return true;
       } else {
@@ -12052,7 +12053,7 @@ function xaModCheckNoSlashSym(sym_2, what) {
   if ((symbolp(sym_2) === null)) {
     throw new Error(("Module error: expected identifier for " + what));
   } else {
-    const s = String(sym_2);
+    const s = al_str(sym_2);
     if ((stringFind(s, "/", 0n) >= 0n)) {
       throw new Error(("Module error: identifier cannot contain '/': " + s));
     } else {
@@ -12069,7 +12070,7 @@ function xaModAddStructDefs(nstr, fields, defmap) {
   if ((!pairp(fields))) {
     return defmap;
   } else {
-    const fnm = stringDowncase(String(xaMacFieldName(head(fields))));
+    const fnm = stringDowncase(al_str(xaMacFieldName(head(fields))));
     const __th_1 = defmap;
     const __th_2 = xaAvlPut((nstr + ("-" + fnm)), true, __th_1);
     const __th_3 = xaAvlPut((nstr + ("-with-" + fnm)), true, __th_2);
@@ -12085,7 +12086,7 @@ function xaModAddDataVarDefs(vname, fspecs, defmap) {
   if ((!pairp(fspecs))) {
     return defmap;
   } else {
-    const fnm = stringDowncase(String(xaMacFieldName(head(fspecs))));
+    const fnm = stringDowncase(al_str(xaMacFieldName(head(fspecs))));
     return xaModAddDataVarDefs(vname, tail(fspecs), xaAvlPut((vname + ("-" + fnm)), true, defmap));
   }
 }
@@ -12126,7 +12127,7 @@ function xaModPrescanTypes(body, acc) {
   } else {
     const f = head(body);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "struct") ||
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
@@ -12171,11 +12172,11 @@ function xaModSymListLen(xs, acc) {
 /** Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil. */
 function xaModTryTypeHdr(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
-    return cons(stringDowncase(String(hdr)), 0n);
+    return cons(stringDowncase(al_str(hdr)), 0n);
   } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)) && (!(al_eq(head(hdr), true))))) {
     const n = xaModSymListLen(tail(hdr), 0n);
     if ((n >= 0n)) {
-      return cons(stringDowncase(String(head(hdr))), n);
+      return cons(stringDowncase(al_str(head(hdr))), n);
     } else {
       return null;
     }
@@ -12191,7 +12192,7 @@ function xaModPrescanTypesSafe(body, acc) {
   } else {
     const f = head(body);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "struct") ||
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
@@ -12216,7 +12217,7 @@ function xaModPrescanExpSyms(syms, acc) {
   if ((syms === null)) {
     return acc;
   } else if ((pairp(syms) && symbolp(head(syms)))) {
-    return xaModPrescanExpSyms(tail(syms), xaAvlPut(stringDowncase(String(head(syms))), true, acc));
+    return xaModPrescanExpSyms(tail(syms), xaAvlPut(stringDowncase(al_str(head(syms))), true, acc));
   } else if (pairp(syms)) {
     return xaModPrescanExpSyms(tail(syms), acc);
   } else {
@@ -12230,7 +12231,7 @@ function xaModPrescanModExports(body, acc) {
     return acc;
   } else {
     const f = head(body);
-    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "export"))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "export"))) {
       return xaModPrescanModExports(tail(body), xaModPrescanExpSyms(tail(f), acc));
     } else {
       return xaModPrescanModExports(tail(body), acc);
@@ -12260,11 +12261,11 @@ function xaModPrescanModExptyps(forms, acc) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)) &&
       al_truthy(xaProperListP(f)))) {
-      const mname = stringDowncase(String(nth(1n, f)));
+      const mname = stringDowncase(al_str(nth(1n, f)));
       if ((al_truthy(xaModValidNameP(mname)) && (xaAvlGet(mname, acc) === null))) {
         const body = tail(tail(f));
         const typs = xaModPrescanTypesSafe(body, null);
@@ -12289,7 +12290,7 @@ function xaModScanImpOpts(opts, hasas, hasonly, onlyset) {
     if ((!symbolp(kw))) {
       return [true, null, null];
     } else {
-      const ks = stringDowncase(String(kw));
+      const ks = stringDowncase(al_str(kw));
       if (al_equal(ks, ":as")) {
         if (pairp(tail(opts))) {
           return xaModScanImpOpts(tail(tail(opts)), true, hasonly, onlyset);
@@ -12327,7 +12328,7 @@ function xaModPutImpTdecls(ks, typmap, hasonly, onlyset, stbl) {
 /** Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope. */
 function xaModScanImpDecls(impform, modExptyps, decls) {
   if ((al_truthy(xaProperListP(impform)) && pairp(tail(impform)) && symbolp(nth(1n, impform)))) {
-    const tname = stringDowncase(String(nth(1n, impform)));
+    const tname = stringDowncase(al_str(nth(1n, impform)));
     const mhit = xaAvlGet(tname, modExptyps);
     if ((mhit === null)) {
       return decls;
@@ -12358,7 +12359,7 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset, fieldDecls, mo
   } else {
     const f = head(body);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
         throw new Error("Module error: nested modules are not allowed");
       } else if (al_equal(hn, "import")) {
@@ -12472,10 +12473,10 @@ function xaModMacroNames(body, acc) {
     const f = head(body);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "defmacro") &&
+      al_equal(stringDowncase(al_str(head(f))), "defmacro") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)))) {
-      return xaModMacroNames(tail(body), xaAvlPut(stringDowncase(String(nth(1n, f))), true, acc));
+      return xaModMacroNames(tail(body), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
     } else {
       return xaModMacroNames(tail(body), acc);
     }
@@ -12489,14 +12490,14 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt, globalDecls,
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
         if (((xaProperListP(f) === null) || (pairp(tail(f)) === null) || (symbolp(nth(1n, f)) === null))) {
           throw new Error("Module error: expected (module name ...)");
         } else {
-          const mname = stringDowncase(String(nth(1n, f)));
+          const mname = stringDowncase(al_str(nth(1n, f)));
           if ((xaModValidNameP(mname) === null)) {
-            throw new Error(("Module error: invalid module name " + String(nth(1n, f))));
+            throw new Error(("Module error: invalid module name " + al_str(nth(1n, f))));
           } else if ((!(xaSbHasP(mname, modmap) === null))) {
             throw new Error(("Module error: duplicate module " + mname));
           } else {
@@ -12595,16 +12596,16 @@ function xaModParseImpOpts(opts, tname, expmap, alias, onlyset, hasonly) {
     if ((symbolp(kw) === null)) {
       throw new Error(("Module error: invalid import option in import of " + tname));
     } else {
-      const ks = stringDowncase(String(kw));
+      const ks = stringDowncase(al_str(kw));
       if (al_equal(ks, ":as")) {
         if ((!(alias === null))) {
           throw new Error(("Module error: duplicate :as option in import of " + tname));
         } else if (((pairp(tail(opts)) === null) || (symbolp(nth(1n, opts)) === null))) {
           throw new Error(("Module error: invalid :as option in import of " + tname));
         } else {
-          const al = stringDowncase(String(nth(1n, opts)));
+          const al = stringDowncase(al_str(nth(1n, opts)));
           if ((xaModValidSegP(al) === null)) {
-            throw new Error(("Module error: invalid import alias " + String(nth(1n, opts))));
+            throw new Error(("Module error: invalid import alias " + al_str(nth(1n, opts))));
           } else {
             return xaModParseImpOpts(tail(tail(opts)), tname, expmap, al, onlyset, hasonly);
           }
@@ -12666,16 +12667,16 @@ function xaModParseDeferredImpOpts(opts, tname, alias, hasonly) {
     if ((symbolp(kw) === null)) {
       throw new Error(("Module error: invalid import option in import of " + tname));
     } else {
-      const ks = stringDowncase(String(kw));
+      const ks = stringDowncase(al_str(kw));
       if (al_equal(ks, ":as")) {
         if ((!(alias === null))) {
           throw new Error(("Module error: duplicate :as option in import of " + tname));
         } else if (((pairp(tail(opts)) === null) || (symbolp(nth(1n, opts)) === null))) {
           throw new Error(("Module error: invalid :as option in import of " + tname));
         } else {
-          const al = stringDowncase(String(nth(1n, opts)));
+          const al = stringDowncase(al_str(nth(1n, opts)));
           if ((xaModValidSegP(al) === null)) {
-            throw new Error(("Module error: invalid import alias " + String(nth(1n, opts))));
+            throw new Error(("Module error: invalid import alias " + al_str(nth(1n, opts))));
           } else {
             return xaModParseDeferredImpOpts(tail(tail(opts)), tname, al, hasonly);
           }
@@ -12703,9 +12704,9 @@ function xaModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap,
     (symbolp(nth(1n, impform)) === null))) {
     throw new Error("Module error: invalid import declaration");
   } else {
-    const tname = stringDowncase(String(nth(1n, impform)));
+    const tname = stringDowncase(al_str(nth(1n, impform)));
     if ((xaModValidNameP(tname) === null)) {
-      throw new Error(("Module error: invalid module name " + String(nth(1n, impform))));
+      throw new Error(("Module error: invalid module name " + al_str(nth(1n, impform))));
     } else if (((!(curmod === null)) && al_equal(tname, curmod))) {
       throw new Error(("Module error: module cannot import itself: " + curmod));
     } else {
@@ -12828,7 +12829,7 @@ function xaModRwSym(s, lex, istype, env) {
   if ((symbolp(s) === null)) {
     return s;
   } else {
-    const nm = stringDowncase(String(s));
+    const nm = stringDowncase(al_str(s));
     if ((al_equal(nm, "/") || al_equal(nm, "fx/") || al_equal(nm, "f64/"))) {
       return s;
     } else if (((istype === null) && (!(xaSbHasP(nm, lex) === null)))) {
@@ -12913,7 +12914,7 @@ function xaModRwTypeList(xs, tpset, env, kstk) {
  */
 function xaModRwTypeEval(texpr, tpset, env, kstk) {
   if (symbolp(texpr)) {
-    const s = String(texpr);
+    const s = al_str(texpr);
     if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
       return xaModRwTypeCont(texpr, tpset, env, kstk);
     } else {
@@ -12956,7 +12957,7 @@ function xaModPatEval(pat, headp, env, pvars, kstk) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return xaModPatCont(pat, pvars, env, kstk);
   } else if (symbolp(pat)) {
-    const sn = stringDowncase(String(pat));
+    const sn = stringDowncase(al_str(pat));
     if ((al_equal(sn, "_") ||
       al_equal(sn, "nil") ||
       al_equal(sn, "t") ||
@@ -12980,7 +12981,7 @@ function xaModPatEval(pat, headp, env, pvars, kstk) {
     if ((symbolp(hd) === null)) {
       return xaModPatCont(pat, pvars, env, kstk);
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaModPatCont(pat, pvars, env, kstk);
       } else if ((xaProperListP(tail(pat)) === null)) {
@@ -13060,7 +13061,7 @@ function xaModLexAddBnds(bnds, set_2) {
     return set_2;
   } else {
     const b = head(bnds);
-    const nm = (pairp(b) ? stringDowncase(String(xaMacBndVar(b))) : stringDowncase(String(b)));
+    const nm = (pairp(b) ? stringDowncase(al_str(xaMacBndVar(b))) : stringDowncase(al_str(b)));
     return xaModLexAddBnds(tail(bnds), xaAvlPut(nm, true, set_2));
   }
 }
@@ -13263,7 +13264,7 @@ function xaMflMemq(x, xs) {
 function xaMflNameInP(v, fv) {
   return (
     symbolp(v) &&
-    (al_bool((!(v === null))) && al_bool((!(xaSbHasP(stringDowncase(String(v)), fv) === null))))
+    (al_bool((!(v === null))) && al_bool((!(xaSbHasP(stringDowncase(al_str(v)), fv) === null))))
   );
 }
 
@@ -13282,7 +13283,7 @@ function xaMflNamesInP(vs, fv) {
 function xaMflQuoteFormP(x) {
   return (
     pairp(x) &&
-    (symbolp(head(x)) && (al_equal(stringDowncase(String(head(x))), "quote") && pairp(tail(x))))
+    (symbolp(head(x)) && (al_equal(stringDowncase(al_str(head(x))), "quote") && pairp(tail(x))))
   );
 }
 
@@ -13293,7 +13294,7 @@ function xaMflDefinerQuoteP(x) {
       ? (
         symbolp(nth(1n, x))
           ? (() => {
-            const s = stringDowncase(String(nth(1n, x)));
+            const s = stringDowncase(al_str(nth(1n, x)));
             return (
               al_equal(s, "def") ||
               (
@@ -13393,11 +13394,11 @@ function xaMflQqLoop(stk, fl, fv, acc) {
     } else {
       const hd = head(q);
       const tl = tail(q);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
         return xaMflQqLoop(xaChkPushQqList(tl, depth, rem), fl, fv, acc);
       } else if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "unquote") ||
-          al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+        (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+          al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
         pairp(tl) &&
         (tail(tl) === null))) {
         if (al_equal(depth, 0n)) {
@@ -13406,12 +13407,12 @@ function xaMflQqLoop(stk, fl, fv, acc) {
           return xaMflQqLoop(cons(cons(head(tl), (depth - 1n)), rem), fl, fv, acc);
         }
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quasiquote") &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
         pairp(tl) &&
         (tail(tl) === null))) {
         return xaMflQqLoop(cons(cons(head(tl), (depth + 1n)), rem), fl, fv, acc);
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quote") &&
+        al_equal(stringDowncase(al_str(hd)), "quote") &&
         al_equal(depth, 0n) &&
         pairp(tl) &&
         (tail(tl) === null) &&
@@ -13491,7 +13492,7 @@ function xaMflCall(e, hd, hn, tl, fl, fv, acc) {
 function xaMflExpr(e, fl, fv, acc) {
   if (symbolp(e)) {
     if ((al_truthy(fl) && (!(e === null)))) {
-      return cons(stringDowncase(String(e)), acc);
+      return cons(stringDowncase(al_str(e)), acc);
     } else {
       return acc;
     }
@@ -13503,7 +13504,7 @@ function xaMflExpr(e, fl, fv, acc) {
     if ((symbolp(hd) === null)) {
       return xaMflList(e, true, fv, acc);
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if (al_equal(hn, "__xa_vec_lit")) {
         return acc;
       } else if (al_equal(hn, "quote")) {
@@ -13598,7 +13599,7 @@ function xaMflSpecs(forms, acc) {
     return xaMflSpecs(tail(forms), (
       (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && pairp(tail(tail(f))))
         ? (() => {
-          const hn = stringDowncase(String(head(f)));
+          const hn = stringDowncase(al_str(head(f)));
           if ((al_equal(hn, "defmacro") && symbolp(nth(1n, f)))) {
             return cons([true, "", tail(tail(tail(f)))], acc);
           } else if (((al_equal(hn, "def") ||
@@ -13609,7 +13610,7 @@ function xaMflSpecs(forms, acc) {
             return cons(
               [
                 null,
-                stringDowncase(String(xaDefHdrName(nth(1n, f)))),
+                stringDowncase(al_str(xaDefHdrName(nth(1n, f)))),
                 nth(4n, xaSplitDefunSig(tail(tail(tail(f)))))
               ],
               acc
@@ -13705,7 +13706,7 @@ function xaMtpHoleP(x) {
               ? (
                 (tail(tail(x)) === null)
                   ? (() => {
-                    const hn = stringDowncase(String(head(x)));
+                    const hn = stringDowncase(al_str(head(x)));
                     return (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"));
                   })()
                   : null
@@ -13733,7 +13734,7 @@ function xaMtpOpaque(f, mlex, env) {
  * symbols untouched.
  */
 function xaMtpSym(s, sc, env) {
-  const nm = stringDowncase(String(s));
+  const nm = stringDowncase(al_str(s));
   const sl = xaModLastSlash(nm, 0n, -1n);
   if (((sl >= 0n) && ((sl <= 0n) || (xaSbHasP(al_sub(nm, 0n, sl), nth(5n, env)) === null)))) {
     return s;
@@ -13745,8 +13746,8 @@ function xaMtpSym(s, sc, env) {
 /** Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set. */
 function xaMtpBind(x, sc) {
   const s = ((pairp(x) && (xaMtpHoleP(x) === null)) ? head(x) : x);
-  if ((symbolp(s) && (!(s === null)) && (!(al_equal(stringDowncase(String(s)), "&rest"))))) {
-    return xaAvlPut(stringDowncase(String(s)), true, sc);
+  if ((symbolp(s) && (!(s === null)) && (!(al_equal(stringDowncase(al_str(s)), "&rest"))))) {
+    return xaAvlPut(stringDowncase(al_str(s)), true, sc);
   } else {
     return sc;
   }
@@ -13816,7 +13817,7 @@ function xaMtpParamsOk(ps) {
  * parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
  */
 function xaMtpTypeSym(s, tpset, env) {
-  const raw = String(s);
+  const raw = al_str(s);
   if (((al_len(raw) > 0n) && al_equal(al_at(raw, 0n), 33n))) {
     return s;
   } else {
@@ -13987,7 +13988,7 @@ function xaMtpMentionsResultP(stk) {
     if (al_truthy(xaMtpHoleP(expr))) {
       return xaMtpMentionsResultP(rem);
     } else if (symbolp(expr)) {
-      if (al_equal(stringDowncase(String(expr)), "result")) {
+      if (al_equal(stringDowncase(al_str(expr)), "result")) {
         return true;
       } else {
         return xaMtpMentionsResultP(rem);
@@ -13995,7 +13996,7 @@ function xaMtpMentionsResultP(stk) {
     } else if (pairp(expr)) {
       const hd = head(expr);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xaMtpMentionsResultP(rem);
       } else {
         return xaMtpMentionsResultP(cons(head(expr), cons(tail(expr), rem)));
@@ -14020,7 +14021,7 @@ function xaMtpRetRefinedP(rawret, env, tpset) {
   } else if (al_truthy(xaMtpHoleP(t0))) {
     return (al_truthy(mentRes) ? mentRes : xaRetPredHeadCtxP(p0, [sym("env"), env]));
   } else if (symbolp(t0)) {
-    const ts = stringDowncase(String(t0));
+    const ts = stringDowncase(al_str(t0));
     if ((al_equal(ts, "values") ||
       al_equal(ts, "fn") ||
       al_equal(ts, "struct") ||
@@ -14083,7 +14084,7 @@ function xaMtpContractsBody(xs, sc, mlex, env, tpset, acc) {
     if (al_truthy(xaMtpHoleP(f))) {
       return xaMtpContractsBody(tail(xs), sc, mlex, env, tpset, cons(xaMtpHole(f, mlex, env), acc));
     } else if (((!(tail(xs) === null)) && pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "ensures")) {
         return xaMtpContractsBody(tail(xs), sc, mlex, env, tpset, cons(cons(head(f), xaMtpList(tail(f), xaAvlPut("result", true, sc), mlex, env, tpset)), acc));
       } else if ((al_equal(hn, "requires") || al_equal(hn, "decreases"))) {
@@ -14116,7 +14117,7 @@ function xaMtpDef(f, sc, mlex, env, tpset) {
                     ? true
                     : al_or(
                       xaMtpHoleP(hdr),
-                      () => al_bool((al_equal(stringDowncase(String(head(f))), "defmacro") === null))
+                      () => al_bool((al_equal(stringDowncase(al_str(head(f))), "defmacro") === null))
                     )
                 ))
                   ? xaMtpParamsOk(nth(2n, f))
@@ -14128,7 +14129,7 @@ function xaMtpDef(f, sc, mlex, env, tpset) {
       )
       : null
   );
-  const isdm = al_equal(stringDowncase(String(head(f))), "defmacro");
+  const isdm = al_equal(stringDowncase(al_str(head(f))), "defmacro");
   const sig = ((shapeOk === null) ? null : (al_truthy(isdm) ? [null, null, null, null, tail(tail(tail(f)))] : xaSplitDefunSig(tail(tail(tail(f))))));
   if (al_truthy(shapeOk)) {
     const genp = (pairp(hdr) && al_bool((xaMtpHoleP(hdr) === null)));
@@ -14160,7 +14161,7 @@ function xaMtpTparamNames(tps, acc) {
   if ((tps === null)) {
     return reverse(acc);
   } else {
-    return xaMtpTparamNames(tail(tps), cons(stringDowncase(String(head(tps))), acc));
+    return xaMtpTparamNames(tail(tps), cons(stringDowncase(al_str(head(tps))), acc));
   }
 }
 
@@ -14227,7 +14228,7 @@ function xaMtpLet(f, sc, mlex, env, tpset) {
   } else if (al_truthy(xaMtpHoleP(bnds))) {
     return cons(head(f), cons(xaMtpHole(bnds, mlex, env), xaMtpList(tail(tail(f)), sc, mlex, env, tpset)));
   } else if (al_truthy(xaMtpBndsOk(bnds))) {
-    const isstar = al_equal(stringDowncase(String(head(f))), "let*");
+    const isstar = al_equal(stringDowncase(al_str(head(f))), "let*");
     const br = xaMtpBndsLoop(bnds, sc, isstar, sc, mlex, env, tpset, null);
     return cons(head(f), cons(head(br), xaMtpList(tail(tail(f)), tail(br), mlex, env, tpset)));
   } else {
@@ -14306,7 +14307,7 @@ function xaMtpPatSyms(stk, sc) {
   if ((stk === null)) {
     return sc;
   } else if (symbolp(head(stk))) {
-    const s = stringDowncase(String(head(stk)));
+    const s = stringDowncase(al_str(head(stk)));
     if (((head(stk) === null) || al_equal(s, "_") || al_equal(s, "t"))) {
       return xaMtpPatSyms(tail(stk), sc);
     } else {
@@ -14315,8 +14316,8 @@ function xaMtpPatSyms(stk, sc) {
   } else if (pairp(head(stk))) {
     const p = head(stk);
     if ((symbolp(head(p)) &&
-      (al_equal(stringDowncase(String(head(p))), "quote") ||
-        al_equal(stringDowncase(String(head(p))), "__xa_vec_lit")))) {
+      (al_equal(stringDowncase(al_str(head(p))), "quote") ||
+        al_equal(stringDowncase(al_str(head(p))), "__xa_vec_lit")))) {
       return xaMtpPatSyms(tail(stk), sc);
     } else {
       return xaMtpPatSyms(cons((symbolp(head(p)) ? tail(p) : head(p)), cons((symbolp(head(p)) ? null : tail(p)), tail(stk))), sc);
@@ -14340,7 +14341,7 @@ function xaMtpMatchCls(cls, isrecv, sc, mlex, env, tpset, acc) {
       (al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : ((pairp(cl) === null) ? cl : ((al_truthy(isrecv) &&
         pairp(head(cl)) &&
         symbolp(head(head(cl))) &&
-        al_equal(stringDowncase(String(head(head(cl)))), ":after") &&
+        al_equal(stringDowncase(al_str(head(head(cl)))), ":after") &&
         pairp(tail(head(cl)))) ? cons(
         [head(head(cl)), xaMtpSub(nth(1n, head(cl)), sc, mlex, env, tpset)],
         xaMtpList(tail(cl), sc, mlex, env, tpset)
@@ -14360,7 +14361,7 @@ function xaMtpMatchCls(cls, isrecv, sc, mlex, env, tpset, acc) {
 function xaMtpCallHead(s, sc, env) {
   const r = xaMtpSym(s, sc, env);
   if ((symbolp(r) && al_eq(r, s) && (!(s === null)))) {
-    const nm = stringDowncase(String(s));
+    const nm = stringDowncase(al_str(s));
     if (((xaSbHasP(nm, sc) === null) && al_truthy(xaMtpShieldedBiP(nm)))) {
       return stringToSymbol(("__xa_b_" + nm));
     } else {
@@ -14389,7 +14390,7 @@ function xaMtpExprTp(f, sc, mlex, env, tpset) {
   } else if ((symbolp(head(f)) === null)) {
     return xaMtpList(f, sc, mlex, env, tpset);
   } else {
-    const hn = stringDowncase(String(head(f)));
+    const hn = stringDowncase(al_str(head(f)));
     if ((al_equal(hn, "quote") ||
       al_equal(hn, "__xa_vec_lit") ||
       al_equal(hn, "quasiquote") ||
@@ -14475,7 +14476,7 @@ function xaMtpDefNames(stk, sc) {
   } else {
     const x = head(stk);
     const hd = head(x);
-    const hn = (symbolp(hd) ? stringDowncase(String(hd)) : "");
+    const hn = (symbolp(hd) ? stringDowncase(al_str(hd)) : "");
     const sc2 = (
       ((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
@@ -14484,7 +14485,7 @@ function xaMtpDefNames(stk, sc) {
           al_equal(hn, "defmacro")) &&
         pairp(tail(x)) &&
         (!(xaDefHdrName(nth(1n, x)) === null)))
-        ? xaAvlPut(stringDowncase(String(xaDefHdrName(nth(1n, x)))), true, sc)
+        ? xaAvlPut(stringDowncase(al_str(xaDefHdrName(nth(1n, x)))), true, sc)
         : sc
     );
     return xaMtpDefNames(cons(head(x), cons(tail(x), tail(stk))), sc2);
@@ -14521,11 +14522,11 @@ function xaModRwQqEval(form, depth, lex, env, kstk) {
   } else {
     const hd = head(form);
     const tl = tail(form);
-    if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+    if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
       return xaModRwQqVec(tl, depth, lex, env, cons([1n, hd], kstk));
     } else if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "unquote") ||
-        al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+      (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+        al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
       pairp(tl) &&
       (tail(tl) === null))) {
       if (al_equal(depth, 0n)) {
@@ -14534,7 +14535,7 @@ function xaModRwQqEval(form, depth, lex, env, kstk) {
         return xaModRwQqEval(head(tl), (depth - 1n), lex, env, cons([2n, hd], kstk));
       }
     } else if ((symbolp(hd) &&
-      al_equal(stringDowncase(String(hd)), "quasiquote") &&
+      al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
       pairp(tl) &&
       (tail(tl) === null))) {
       return xaModRwQqEval(head(tl), (depth + 1n), lex, env, cons([2n, hd], kstk));
@@ -14576,10 +14577,10 @@ function xaModRwCsym(s, lex, env, callp) {
     symbolp(s) &&
     (!(s === null)) &&
     (!(nth(10n, env) === null)))) {
-    const nm = stringDowncase(String(s));
+    const nm = stringDowncase(al_str(s));
     if (((xaSbHasP(nm, lex) === null) &&
       (!(xaSbHasP(nm, nth(10n, env)) === null)) &&
-      al_equal(stringDowncase(String(r)), (nth(0n, env) + ("/" + nm))))) {
+      al_equal(stringDowncase(al_str(r)), (nth(0n, env) + ("/" + nm))))) {
       return stringToSymbol((nth(0n, env) + ("/__xa_mh_" + nm)));
     } else {
       return r;
@@ -14608,7 +14609,7 @@ function xaModRwExprEval(expr, lex, env, kstk) {
     if ((symbolp(hd) === null)) {
       return xaModRwExprList(expr, lex, env, kstk);
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaModRwExprCont((
           (al_equal(hn, "quote") &&
@@ -14731,7 +14732,7 @@ function xaModRwExprMatchcls(cls, isrecv, lex, env, kstk) {
     if ((al_truthy(isrecv) &&
       pairp(head(cl0)) &&
       symbolp(head(head(cl0))) &&
-      al_equal(stringDowncase(String(head(head(cl0)))), ":after"))) {
+      al_equal(stringDowncase(al_str(head(head(cl0)))), ":after"))) {
       const a0 = head(cl0);
       return xaModRwExprEval(nth(1n, a0), lex, env, cons([9n, null, tail(cls), tail(cl0), isrecv, lex], kstk));
     } else {
@@ -14772,7 +14773,7 @@ function xaModRwExprCont(val, lex, env, kstk) {
       const curlex = nth(6n, fr);
       const isstar = nth(7n, fr);
       const baselex = nth(8n, fr);
-      const vn = stringDowncase(String(xaMacBndVar([nth(5n, fr), null])));
+      const vn = stringDowncase(al_str(xaMacBndVar([nth(5n, fr), null])));
       const nextlex = (al_truthy(isstar) ? xaAvlPut(vn, true, curlex) : curlex);
       if ((btodo === null)) {
         const rbnds = reverse(ndone);
@@ -14818,7 +14819,7 @@ function xaModRwExprCont(val, lex, env, kstk) {
         if ((al_truthy(nth(4n, fr)) &&
           pairp(head(nxt)) &&
           symbolp(head(head(nxt))) &&
-          al_equal(stringDowncase(String(head(head(nxt)))), ":after"))) {
+          al_equal(stringDowncase(al_str(head(head(nxt)))), ":after"))) {
           return xaModRwExprEval(nth(1n, head(nxt)), nth(5n, fr), env, cons([9n, ndone, tail(todo), tail(nxt), true, nth(5n, fr)], rem));
         } else {
           const pr = xaModPatEval(head(nxt), null, env, nth(5n, fr), null);
@@ -14873,7 +14874,7 @@ function xaModParamLexLoop(ps, lex) {
     return lex;
   } else {
     const p = head(ps);
-    const nm = stringDowncase((pairp(p) ? String(head(p)) : String(p)));
+    const nm = stringDowncase((pairp(p) ? al_str(head(p)) : al_str(p)));
     return xaModParamLexLoop(tail(ps), xaAvlPut(nm, true, lex));
   }
 }
@@ -14929,7 +14930,7 @@ function xaModRwContractsBody(xs, lex, env, acc) {
   } else {
     const f = head(xs);
     if (((!(tail(xs) === null)) && pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "ensures")) {
         const elex = xaAvlPut("result", true, lex);
         return xaModRwContractsBody(tail(xs), lex, env, cons(cons(head(f), xaModRwExprs(tail(f), elex, env)), acc));
@@ -14985,7 +14986,7 @@ function xaModTypeArity(t0, env) {
   if ((symbolp(t0) === null)) {
     return null;
   } else {
-    const nm = stringDowncase(String(t0));
+    const nm = stringDowncase(al_str(t0));
     const sl = xaModLastSlash(nm, 0n, -1n);
     if ((sl < 0n)) {
       const typmap = xaModAllTypesEnv(env);
@@ -15034,7 +15035,7 @@ function xaModRwRetSig(rawret, lex, env) {
     if ((pairp(p0) === null)) {
       return xaModRwType(rawret, fntps, env);
     } else if (symbolp(t0)) {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
@@ -15096,11 +15097,11 @@ function xaModRwDataVars(vars, curmod, tpset, env, acc) {
   } else {
     const v = head(vars);
     if (symbolp(v)) {
-      const vn = stringDowncase(String(v));
+      const vn = stringDowncase(al_str(v));
       const nv = ((curmod === null) ? v : stringToSymbol((curmod + ("/" + vn))));
       return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(nv, acc));
     } else if (pairp(v)) {
-      const vn = stringDowncase(String(head(v)));
+      const vn = stringDowncase(al_str(head(v)));
       const nv = ((curmod === null) ? head(v) : stringToSymbol((curmod + ("/" + vn))));
       const rfs = xaModRwStructFields(tail(v), tpset, env, null);
       return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc));
@@ -15115,9 +15116,9 @@ function xaModRwTopHdr(hdr, curmod) {
   if ((curmod === null)) {
     return hdr;
   } else if (symbolp(hdr)) {
-    return stringToSymbol((curmod + ("/" + stringDowncase(String(hdr)))));
+    return stringToSymbol((curmod + ("/" + stringDowncase(al_str(hdr)))));
   } else {
-    return cons(stringToSymbol((curmod + ("/" + stringDowncase(String(head(hdr)))))), tail(hdr));
+    return cons(stringToSymbol((curmod + ("/" + stringDowncase(al_str(head(hdr)))))), tail(hdr));
   }
 }
 
@@ -15147,11 +15148,11 @@ function xaModEnvWithTpset(env, tpset) {
  */
 function xaModRwDefForm(f, env) {
   const curmod = nth(0n, env);
-  const hn = stringDowncase(String(head(f)));
+  const hn = stringDowncase(al_str(head(f)));
   const hdr = nth(1n, f);
   const isgen = pairp(hdr);
   const hinfo = (al_truthy(isgen) ? xaParseFnHdr(hdr, "Function error") : null);
-  const lowfn = (al_truthy(isgen) ? nth(0n, hinfo) : stringDowncase(String(hdr)));
+  const lowfn = (al_truthy(isgen) ? nth(0n, hinfo) : stringDowncase(al_str(hdr)));
   const nhdr = xaModRwTopHdr(hdr, curmod);
   const env1 = (al_truthy(isgen) ? xaModEnvWithTpset(env, xaStrListToAvl(nth(2n, hinfo), null)) : env);
   const expmap = ((curmod === null) ? null : nth(0n, tail(xaAvlGet(curmod, nth(6n, env)))));
@@ -15194,11 +15195,11 @@ function xaModMacParamLex(ps, lex) {
   if ((ps === null)) {
     return lex;
   } else if (symbolp(ps)) {
-    return xaAvlPut(stringDowncase(String(ps)), true, lex);
+    return xaAvlPut(stringDowncase(al_str(ps)), true, lex);
   } else if (pairp(ps)) {
     const p = head(ps);
-    if ((symbolp(p) && (al_equal(stringDowncase(String(p)), "&rest") === null))) {
-      return xaModMacParamLex(tail(ps), xaAvlPut(stringDowncase(String(p)), true, lex));
+    if ((symbolp(p) && (al_equal(stringDowncase(al_str(p)), "&rest") === null))) {
+      return xaModMacParamLex(tail(ps), xaAvlPut(stringDowncase(al_str(p)), true, lex));
     } else {
       return xaModMacParamLex(tail(ps), lex);
     }
@@ -15240,14 +15241,14 @@ function xaMflCopyset(forms, fv, acc) {
         (!(fn0 === null)) &&
         pairp(tail(tail(f))) &&
         al_truthy((() => {
-          const hn = stringDowncase(String(head(f)));
+          const hn = stringDowncase(al_str(head(f)));
           return (
             al_equal(hn, "def") ||
             (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
           );
         })()) &&
-        (!(xaSbHasP(stringDowncase(String(fn0)), fv) === null)))
-        ? xaAvlPut(stringDowncase(String(fn0)), true, acc)
+        (!(xaSbHasP(stringDowncase(al_str(fn0)), fv) === null)))
+        ? xaAvlPut(stringDowncase(al_str(fn0)), true, acc)
         : acc
     ));
   }
@@ -15258,7 +15259,7 @@ function xaModRwDefCopy(f, env) {
   const curmod = nth(0n, env);
   const hdr = nth(1n, f);
   const fn0 = xaDefHdrName(hdr);
-  const lowfn = ((fn0 === null) ? "" : stringDowncase(String(fn0)));
+  const lowfn = ((fn0 === null) ? "" : stringDowncase(al_str(fn0)));
   if (((!(curmod === null)) && (!(fn0 === null)) && (!(xaSbHasP(lowfn, nth(10n, env)) === null)))) {
     const mhsym = stringToSymbol(("__xa_mh_" + lowfn));
     const mhhdr = (pairp(hdr) ? cons(mhsym, tail(hdr)) : mhsym);
@@ -15276,7 +15277,7 @@ function xaModRwDefmacroForm(f, env) {
   } else {
     const curmod = nth(0n, env);
     const fnm = nth(1n, f);
-    const lowfn = stringDowncase(String(fnm));
+    const lowfn = stringDowncase(al_str(fnm));
     const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + ("/" + lowfn))));
     const ps = nth(2n, f);
     const lex0 = xaModMacParamLex(ps, null);
@@ -15306,9 +15307,9 @@ function xaModRwTopList(globalDecls, partial, forms, env, stk, acc) {
     const f = head(forms);
     const curmod = nth(0n, env);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
-        const mname = stringDowncase(String(nth(1n, f)));
+        const mname = stringDowncase(al_str(nth(1n, f)));
         const mrec = tail(xaAvlGet(mname, nth(6n, env)));
         const mfl = xaMflModule(tail(tail(f)));
         const menv = [
@@ -15477,7 +15478,7 @@ function xaModStructFieldKeys(sname, fields, acc) {
   if ((!pairp(fields))) {
     return acc;
   } else {
-    const fnm = stringDowncase(String(xaMacFieldName(head(fields))));
+    const fnm = stringDowncase(al_str(xaMacFieldName(head(fields))));
     return xaModStructFieldKeys(sname, tail(fields), cons(("fn:" + (sname + ("-" + fnm))), cons(("fn:" + (sname + ("-with-" + fnm))), acc)));
   }
 }
@@ -15498,7 +15499,7 @@ function xaModDataFieldKeys(vname, fspecs, acc) {
   if ((!pairp(fspecs))) {
     return acc;
   } else {
-    const fnm = stringDowncase(String(xaMacFieldName(head(fspecs))));
+    const fnm = stringDowncase(al_str(xaMacFieldName(head(fspecs))));
     return xaModDataFieldKeys(vname, tail(fspecs), cons(("fn:" + (vname + ("-" + fnm))), acc));
   }
 }
@@ -15512,7 +15513,7 @@ function xaModDataVarKeys(vars, acc) {
     return acc;
   } else {
     const v = head(vars);
-    const vname = stringDowncase(String((pairp(v) ? head(v) : v)));
+    const vname = stringDowncase(al_str((pairp(v) ? head(v) : v)));
     const fspecs = (symbolp(v) ? null : tail(v));
     const a1 = cons(("fn:" + vname), cons(("fn:" + (vname + "-p")), acc));
     return xaModDataVarKeys(tail(vars), xaModDataFieldKeys(vname, fspecs, a1));
@@ -15541,20 +15542,20 @@ function xaModBuildAuthcounts(stbl, forms, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (((al_equal(hn, "defun") ||
           al_equal(hn, "defun-local") ||
           al_equal(hn, "def") ||
           al_equal(hn, "def-")) &&
         (!(xaDefHdrName(nth(1n, f)) === null)))) {
-        const low = stringDowncase(String(xaDefHdrName(nth(1n, f))));
+        const low = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
         if ((stringFind(low, "/", 0n) >= 0n)) {
           return xaModBuildAuthcounts(stbl, tail(forms), xaModAcInc(("fn:" + low), acc));
         } else {
           return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else if ((al_equal(hn, "defmacro") && symbolp(nth(1n, f)))) {
-        const low = stringDowncase(String(nth(1n, f)));
+        const low = stringDowncase(al_str(nth(1n, f)));
         if ((stringFind(low, "/", 0n) >= 0n)) {
           return xaModBuildAuthcounts(stbl, tail(forms), xaModAcInc(("mac:" + low), acc));
         } else {
@@ -15608,7 +15609,7 @@ function xaModImpOnlySet(syms, acc) {
   if ((syms === null)) {
     return cons(true, acc);
   } else if ((pairp(syms) && symbolp(head(syms)) && (!(head(syms) === null)))) {
-    return xaModImpOnlySet(tail(syms), xaAvlPut(stringDowncase(String(head(syms))), true, acc));
+    return xaModImpOnlySet(tail(syms), xaAvlPut(stringDowncase(al_str(head(syms))), true, acc));
   } else {
     return null;
   }
@@ -15621,7 +15622,7 @@ function xaModImpUnqualOpts(opts, hasonly, onlyset) {
   } else if ((symbolp(head(opts)) === null)) {
     return null;
   } else {
-    const ks = stringDowncase(String(head(opts)));
+    const ks = stringDowncase(al_str(head(opts)));
     if (al_equal(ks, ":as")) {
       return null;
     } else if (al_equal(ks, ":only")) {
@@ -15665,7 +15666,7 @@ function xaModImpTypesStep(impform, modmap, stbl) {
     (symbolp(nth(1n, impform)) === null))) {
     return stbl;
   } else {
-    const mhit = xaAvlGet(stringDowncase(String(nth(1n, impform))), modmap);
+    const mhit = xaAvlGet(stringDowncase(al_str(nth(1n, impform))), modmap);
     if ((mhit === null)) {
       return stbl;
     } else {
@@ -15692,7 +15693,7 @@ function xaModTopDeclDefs(forms, modmap, stbl, defs) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "import")) {
         return xaModTopDeclDefs(tail(forms), modmap, xaModImpTypesStep(f, modmap, stbl), defs);
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
@@ -15772,7 +15773,7 @@ function xaModValidMetaP(m) {
               ? (
                 symbolp(head(m))
                   ? (
-                    al_equal(stringDowncase(String(head(m))), "__xa_mod_meta")
+                    al_equal(stringDowncase(al_str(head(m))), "__xa_mod_meta")
                       ? (
                         stringp(nth(1n, m))
                           ? (
@@ -15827,7 +15828,7 @@ function xaModIfmMods(ifm, acc) {
     return acc;
   } else {
     const m = head(ifm);
-    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_mod_meta"))) {
+    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "__xa_mod_meta"))) {
       if ((xaModValidMetaP(m) === null)) {
         throw new Error("Module error: malformed __xa_mod_meta record");
       } else {
@@ -15922,10 +15923,10 @@ function xaModExtractMetasLoop(forms, modmap, macc, nacc) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)))) {
-      const mname = stringDowncase(String(nth(1n, f)));
+      const mname = stringDowncase(al_str(nth(1n, f)));
       const mhit = xaAvlGet(mname, modmap);
       if ((mhit === null)) {
         return xaModExtractMetasLoop(tail(forms), modmap, macc, nacc);
@@ -15965,12 +15966,12 @@ function xaModLocalizePrivDefs(forms, privmap, acc) {
         symbolp(head(f)) &&
         pairp(tail(f)) &&
         al_truthy((() => {
-          const hn = stringDowncase(String(head(f)));
+          const hn = stringDowncase(al_str(head(f)));
           return (al_equal(hn, "defun") || al_equal(hn, "def"));
         })()))
         ? (() => {
           const fn0 = xaDefHdrName(nth(1n, f));
-          if (((!(fn0 === null)) && (!(xaSbHasP(stringDowncase(String(fn0)), privmap) === null)))) {
+          if (((!(fn0 === null)) && (!(xaSbHasP(stringDowncase(al_str(fn0)), privmap) === null)))) {
             return cons(sym("defun-local"), tail(f));
           } else {
             return f;
@@ -15989,7 +15990,7 @@ function xaModFilterPubDefs(defs, privmap, dacc, nset) {
   } else {
     const f = head(defs);
     const fn0 = ((pairp(f) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
-    const low = ((fn0 === null) ? "" : stringDowncase(String(fn0)));
+    const low = ((fn0 === null) ? "" : stringDowncase(al_str(fn0)));
     if (((!(privmap === null)) && (!(fn0 === null)) && (!(xaSbHasP(low, privmap) === null)))) {
       return xaModFilterPubDefs(tail(defs), privmap, dacc, nset);
     } else {
@@ -16037,7 +16038,7 @@ function xaModFilterPubMetas(metas, privmap, pubSet, pubKeys, sigTypes, acc) {
     return reverse(acc);
   } else {
     const m = head(metas);
-    const mh = ((pairp(m) && symbolp(head(m))) ? stringDowncase(String(head(m))) : "");
+    const mh = ((pairp(m) && symbolp(head(m))) ? stringDowncase(al_str(head(m))) : "");
     const nm = ((pairp(m) && pairp(tail(m)) && stringp(nth(1n, m))) ? stringDowncase(nth(1n, m)) : "");
     const inSig = (al_bool((!(sigTypes === null))) && al_bool((!(xaSbHasP(nm, sigTypes) === null))));
     const keep = (al_equal(mh, "__xa_type_meta") ? ((xaSbHasP(nm, privmap) === null) ? true : inSig) : (al_equal(mh, "__xa_struct_meta") ? (
@@ -16211,7 +16212,7 @@ function xaModChkExprLoop(stk) {
       if ((symbolp(hd) === null)) {
         return xaModChkExprLoop(xaModPushAny(e, rem));
       } else {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaModChkExprLoop(rem);
         } else if (al_equal(hn, "quasiquote")) {
@@ -16285,7 +16286,7 @@ function xaModChkModbody(body, stk) {
   } else {
     const f = head(body);
     const ns = (
-      (pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "import"))
+      (pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "import"))
         ? stk
         : cons(f, stk)
     );
@@ -16300,7 +16301,7 @@ function xaModChkTopPush(forms, stk) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
         return xaModChkTopPush(tail(forms), xaModChkModbody(tail(tail(f)), stk));
       } else if (al_equal(hn, "import")) {
@@ -16356,7 +16357,7 @@ function xaModChkPrivQuote(stk, privmap, ownmod) {
     const q = head(stk0);
     const rem = tail(stk0);
     if (symbolp(q)) {
-      const _ok = xaModPrivFail(stringDowncase(String(q)), privmap, ownmod);
+      const _ok = xaModPrivFail(stringDowncase(al_str(q)), privmap, ownmod);
       return xaModChkPrivQuote(rem, privmap, ownmod);
     } else if (pairp(q)) {
       return xaModChkPrivQuote(cons(head(q), cons(tail(q), rem)), privmap, ownmod);
@@ -16399,7 +16400,7 @@ function xaModChkPrivLoopEx(stk, privmap, ownmod, chkTypesP) {
     const e = head(stk0);
     const rem = tail(stk0);
     if (symbolp(e)) {
-      const _ok = xaModPrivFail(stringDowncase(String(e)), privmap, ownmod);
+      const _ok = xaModPrivFail(stringDowncase(al_str(e)), privmap, ownmod);
       return xaModChkPrivLoopEx(rem, privmap, ownmod, chkTypesP);
     } else if ((pairp(e) === null)) {
       return xaModChkPrivLoopEx(rem, privmap, ownmod, chkTypesP);
@@ -16407,7 +16408,7 @@ function xaModChkPrivLoopEx(stk, privmap, ownmod, chkTypesP) {
       const hd = head(e);
       const args = tail(e);
       if (symbolp(hd)) {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "__xa_vec_lit") || al_equal(hn, "quote") || al_equal(hn, "quasiquote"))) {
           const _qok = xaModChkPrivQuote(args, privmap, ownmod);
           return xaModChkPrivLoopEx(rem, privmap, ownmod, chkTypesP);
@@ -16465,9 +16466,9 @@ function xaModChkExportPriv(syms, privmap) {
     const _ok = (
       symbolp(s)
         ? (() => {
-          const low = stringDowncase(String(s));
+          const low = stringDowncase(al_str(s));
           if ((!(xaSbHasP(low, privmap) === null))) {
-            throw new Error(("Module error: cannot export private module symbol " + String(s)));
+            throw new Error(("Module error: cannot export private module symbol " + al_str(s)));
           } else {
             return true;
           }
@@ -16518,7 +16519,7 @@ function xaModFindPrivmeta(forms, hasmeta, privmap, hasauth, authcounts) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "__xa_mod_priv_meta")) {
         const npm = ((privmap === null) ? nth(1n, f) : privmap);
         const nha = (al_truthy(hasauth) ? hasauth : pairp(tail(tail(f))));
@@ -16538,7 +16539,7 @@ function xaModFindPrivmeta(forms, hasmeta, privmap, hasauth, authcounts) {
 /** Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions). */
 function xaModChkMtopInnerDef(inner) {
   if ((pairp(inner) && symbolp(head(inner)) && pairp(tail(inner)))) {
-    const hn = stringDowncase(String(head(inner)));
+    const hn = stringDowncase(al_str(head(inner)));
     if ((al_equal(hn, "defun") ||
       al_equal(hn, "defun-local") ||
       al_equal(hn, "def") ||
@@ -16598,7 +16599,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "__xa_mod_priv_meta")) {
         return xaModEnforceLoop(tail(forms), privmap, hasauth, authcounts, chkTypesP, acc);
       } else if (al_equal(hn, "__xa_type_meta")) {
@@ -16615,7 +16616,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
         al_equal(hn, "def-"))) {
         const fn0 = (pairp(tail(f)) ? xaDefHdrName(nth(1n, f)) : null);
         if (((!(fn0 === null)) && pairp(tail(tail(f))))) {
-          const lowfn = stringDowncase(String(fn0));
+          const lowfn = stringDowncase(al_str(fn0));
           const isXamp = xaModXamMangledP(lowfn);
           const hassl = (al_bool((!al_truthy(isXamp))) && al_bool((stringFind(lowfn, "/", 0n) >= 0n)));
           const cr = (
@@ -16625,7 +16626,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
           );
           const _auth = (
             (head(cr) === null)
-              ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + String(fn0))); })()
+              ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(fn0))); })()
               : true
           );
           const ownmod = (al_truthy(hassl) ? xaModPrivOfFn(lowfn) : null);
@@ -16642,7 +16643,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
         }
       } else if (al_equal(hn, "defmacro")) {
         if ((pairp(tail(f)) && symbolp(nth(1n, f)))) {
-          const lowfn = stringDowncase(String(nth(1n, f)));
+          const lowfn = stringDowncase(al_str(nth(1n, f)));
           const isXamp = xaModXamMangledP(lowfn);
           const hassl = (al_bool((!al_truthy(isXamp))) && al_bool((stringFind(lowfn, "/", 0n) >= 0n)));
           const cr = (
@@ -16652,7 +16653,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
           );
           const _auth = (
             (head(cr) === null)
-              ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + String(nth(1n, f)))); })()
+              ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(nth(1n, f)))); })()
               : true
           );
           const ownmod = (al_truthy(hassl) ? xaModPrivOfFn(lowfn) : null);
@@ -16764,7 +16765,7 @@ function xaTaHasAliasP(forms, ifm) {
     if ((pairp(f) &&
       symbolp(head(f)) &&
       al_truthy((() => {
-        const hn = stringDowncase(String(head(f)));
+        const hn = stringDowncase(al_str(head(f)));
         return (al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"));
       })()))) {
       return true;
@@ -16773,7 +16774,7 @@ function xaTaHasAliasP(forms, ifm) {
     }
   } else if (pairp(ifm)) {
     const m = head(ifm);
-    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_type_meta"))) {
+    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "__xa_type_meta"))) {
       return true;
     } else {
       return xaTaHasAliasP(null, tail(ifm));
@@ -16790,7 +16791,7 @@ function xaTaCollectSdLoop(forms, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), (al_equal(hn, "data") ? "Data error" : "Struct error"));
         return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(0n, hinfo), nth(1n, hinfo), acc));
@@ -16857,7 +16858,7 @@ function xaTaValidMetaP(m) {
               ? (
                 symbolp(head(m))
                   ? (
-                    al_equal(stringDowncase(String(head(m))), "__xa_type_meta")
+                    al_equal(stringDowncase(al_str(head(m))), "__xa_type_meta")
                       ? (() => {
                         const nm = nth(1n, m);
                         const ar = nth(2n, m);
@@ -16913,7 +16914,7 @@ function xaTaSeedMetas(ifm, sdmap, tamap) {
     return tamap;
   } else {
     const m = head(ifm);
-    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_type_meta"))) {
+    if ((pairp(m) && symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "__xa_type_meta"))) {
       if ((xaTaValidMetaP(m) === null)) {
         throw new Error("Type error: malformed __xa_type_meta record");
       } else {
@@ -16940,7 +16941,7 @@ function xaTaCollectAliases(forms, sdmap, tamap, order) {
     return cons(tamap, reverse(order));
   } else {
     const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "type"))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "type"))) {
       if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
         throw new Error("Type error: expected (type Name Target)");
       } else {
@@ -16994,7 +16995,7 @@ function xaTaSubEffTok(x, submap) {
   if ((symbolp(x) === null)) {
     return x;
   } else {
-    const hit = xaAvlGet(stringDowncase(String(x)), submap);
+    const hit = xaAvlGet(stringDowncase(al_str(x)), submap);
     if ((hit === null)) {
       return x;
     } else {
@@ -17014,7 +17015,7 @@ function xaTaSubEffList(xs, submap, acc) {
     const v = xaTaSubEffTok(head(xs), submap);
     if ((v === null)) {
       return xaTaSubEffList(tail(xs), submap, acc);
-    } else if ((symbolp(v) && al_equal(stringDowncase(String(v)), "!pure"))) {
+    } else if ((symbolp(v) && al_equal(stringDowncase(al_str(v)), "!pure"))) {
       return xaTaSubEffList(tail(xs), submap, acc);
     } else if ((pairp(v) && al_truthy(xaProperListP(v)))) {
       return xaTaSubEffList(tail(xs), submap, xaRevPrepend(v, acc));
@@ -17065,7 +17066,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
   if ((steps > 0n)) {
     throw new Error("Type error: type alias expansion limit exceeded");
   } else if (symbolp(texpr)) {
-    const low = stringDowncase(String(texpr));
+    const low = stringDowncase(al_str(texpr));
     const shit = xaAvlGet(low, submap);
     if ((!(shit === null))) {
       return xaTaExpCont(tail(shit), sdmap, tamap, kstk, steps);
@@ -17082,7 +17083,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
         const ar = head(ent);
         const tgt = nth(2n, ent);
         if ((ar > 0n)) {
-          throw new Error(("Type error: Type alias " + (low + (" expects " + (String(ar) + (al_equal(ar, 1n) ? " type argument, got 0" : " type arguments, got 0"))))));
+          throw new Error(("Type error: Type alias " + (low + (" expects " + (al_str(ar) + (al_equal(ar, 1n) ? " type argument, got 0" : " type arguments, got 0"))))));
         } else if ((!(xaSbHasP(low, vis) === null))) {
           throw new Error(("Type error: cyclic type alias " + low));
         } else {
@@ -17092,7 +17093,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
     }
   } else if ((pairp(texpr) && al_truthy(xaProperListP(texpr)) && symbolp(head(texpr)))) {
     const hd = head(texpr);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const args = tail(texpr);
     if (al_equal(hs, "struct")) {
       return xaTaExpCont(texpr, sdmap, tamap, kstk, steps);
@@ -17119,7 +17120,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
         const tgt = nth(2n, ent);
         const got = xaListLen(args);
         if ((!(al_equal(ar, got)))) {
-          throw new Error(("Type error: Type alias " + (hs + (" expects " + (String(ar) + ((al_equal(ar, 1n) ? " type argument, got " : " type arguments, got ") + String(got)))))));
+          throw new Error(("Type error: Type alias " + (hs + (" expects " + (al_str(ar) + ((al_equal(ar, 1n) ? " type argument, got " : " type arguments, got ") + al_str(got)))))));
         } else if ((!(xaSbHasP(hs, vis) === null))) {
           throw new Error(("Type error: cyclic type alias " + hs));
         } else if ((args === null)) {
@@ -17244,7 +17245,7 @@ function xaTaRwType(texpr, submap, sdmap, tamap, tlim) {
 function xaTaCheckTarget(etgt, declstbl, tpset) {
   const _v = xaNormTypeValidateLoop([cons(etgt, null)], declstbl, null, tpset, null);
   if (symbolp(etgt)) {
-    const s = stringDowncase(String(etgt));
+    const s = stringDowncase(al_str(etgt));
     if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
       return true;
     } else if (al_truthy(xaBuiltinTypeNameP(s))) {
@@ -17273,7 +17274,7 @@ function xaTaCheckTarget(etgt, declstbl, tpset) {
   } else if (pairp(etgt)) {
     return true;
   } else {
-    throw new Error(("Type error: invalid type alias target " + String(etgt)));
+    throw new Error(("Type error: invalid type alias target " + al_str(etgt)));
   }
 }
 
@@ -17325,7 +17326,7 @@ function xaTaRwExprClauses(cls, isrecv, submap, sdmap, tamap, tlim, kstk) {
     } else if ((al_truthy(isrecv) &&
       pairp(head(cl0)) &&
       symbolp(head(head(cl0))) &&
-      al_equal(stringDowncase(String(head(head(cl0)))), ":after") &&
+      al_equal(stringDowncase(al_str(head(head(cl0)))), ":after") &&
       pairp(tail(head(cl0))))) {
       return xaTaRwExprEval(nth(1n, head(cl0)), submap, sdmap, tamap, tlim, cons([5n, null, tail(cls), tail(cl0), isrecv], kstk));
     } else {
@@ -17436,7 +17437,7 @@ function xaTaRwNeedExpr(x, kind, rest, stk) {
       }
       default:
       {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if (al_equal(hn, "__xa_vec_lit")) {
           return xaRwNeedLoop(kind, rest, stk, 1n);
         } else if (al_equal(hn, "__xa_setq")) {
@@ -17475,7 +17476,7 @@ function xaTaRwExprEval(expr, submap, sdmap, tamap, tlim, kstk) {
     if ((symbolp(hd) === null)) {
       return xaTaRwExprList(expr, submap, sdmap, tamap, tlim, kstk);
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "quasiquote"))) {
         return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk);
       } else if ((al_equal(hn, "let") ||
@@ -17586,7 +17587,7 @@ function xaTaRwExprCont(val, submap, sdmap, tamap, tlim, kstk) {
         if ((al_truthy(isrecv) &&
           pairp(head(nxt)) &&
           symbolp(head(head(nxt))) &&
-          al_equal(stringDowncase(String(head(head(nxt)))), ":after") &&
+          al_equal(stringDowncase(al_str(head(head(nxt)))), ":after") &&
           pairp(tail(head(nxt))))) {
           return xaTaRwExprEval(nth(1n, head(nxt)), submap, sdmap, tamap, tlim, cons([5n, ndone, tail(todo), tail(nxt), isrecv], rem));
         } else {
@@ -17641,7 +17642,7 @@ function xaTaRwRet(rawret, submap, sdmap, tamap, tlim) {
     const resIsTp = (al_bool((!(submap === null))) && al_bool((!(xaSbHasP("result", submap) === null))));
     const mentRes = ((resIsTp === null) ? xaRetMentionsResultP(p0) : null);
     if (symbolp(t0)) {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
@@ -17738,7 +17739,7 @@ function xaTaRwTopLoop(forms, sdmap, declstbl, tamap, tlim, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"))) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, acc);
       } else if ((al_equal(hn, "export") ||
@@ -17944,7 +17945,7 @@ function xaTrTyname(ty) {
   if ((ty === null)) {
     return null;
   } else if (symbolp(ty)) {
-    return stringDowncase(String(ty));
+    return stringDowncase(al_str(ty));
   } else {
     return null;
   }
@@ -17955,7 +17956,7 @@ function xaTrTyShow(ty) {
   if ((ty === null)) {
     return "?";
   } else if (symbolp(ty)) {
-    return String(ty);
+    return al_str(ty);
   } else if (stringp(ty)) {
     return ty;
   } else {
@@ -18001,7 +18002,7 @@ function xaTrSubstTp(ty, tp, tysym) {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
-    if (al_equal(stringDowncase(String(ty)), tp)) {
+    if (al_equal(stringDowncase(al_str(ty)), tp)) {
       return tysym;
     } else {
       return ty;
@@ -18023,7 +18024,7 @@ function xaTrSubstEnv(ty, tyenv) {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
-    const hit = xaAvlGet(stringDowncase(String(ty)), tyenv);
+    const hit = xaAvlGet(stringDowncase(al_str(ty)), tyenv);
     if ((hit === null)) {
       return ty;
     } else {
@@ -18046,7 +18047,7 @@ function xaTrNormEffsLoop(xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else if (pairp(xs)) {
-    return xaTrNormEffsLoop(tail(xs), cons(stringDowncase(String(head(xs))), acc));
+    return xaTrNormEffsLoop(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
   } else {
     return reverse(acc);
   }
@@ -18057,7 +18058,7 @@ function xaTrNormEffs(has, raw) {
   if ((has === null)) {
     return null;
   } else if (symbolp(raw)) {
-    return [stringDowncase(String(raw))];
+    return [stringDowncase(al_str(raw))];
   } else {
     return xaTrNormEffsLoop(raw, null);
   }
@@ -18097,7 +18098,7 @@ function xaTrParseParam(p, mdisp, tdisp) {
     symbolp(head(p)) &&
     pairp(tail(p)) &&
     (tail(tail(p)) === null))) {
-    return cons(stringDowncase(String(head(p))), nth(1n, p));
+    return cons(stringDowncase(al_str(head(p))), nth(1n, p));
   } else {
     throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " requires typed parameters ((x a) ...)")))));
   }
@@ -18138,12 +18139,12 @@ function xaTrParseMethod(m, tdisp, tp) {
       ? true
       : (() => { throw new Error(("Trait error: malformed method in trait " + tdisp)); })()
   );
-  const mdisp = String(head(m));
+  const mdisp = al_str(head(m));
   const mlow = stringDowncase(mdisp);
   const ps = nth(1n, m);
   const rest = tail(tail(m));
   const _ret = (
-    (pairp(rest) && symbolp(head(rest)) && al_equal(String(head(rest)), "->") && pairp(tail(rest)))
+    (pairp(rest) && symbolp(head(rest)) && al_equal(al_str(head(rest)), "->") && pairp(tail(rest)))
       ? true
       : (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " must declare a return type"))))); })()
   );
@@ -18215,7 +18216,7 @@ function xaTrAddTrait(f, ctx) {
       ? true
       : (() => { throw new Error("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)"); })()
   );
-  const disp = String(head(hdr));
+  const disp = al_str(head(hdr));
   const low = stringDowncase(disp);
   const tps = tail(hdr);
   const _np = (
@@ -18228,7 +18229,7 @@ function xaTrAddTrait(f, ctx) {
       ? (() => { throw new Error(("Trait error: effect parameters are not supported in the header of trait " + disp)); })()
       : true
   );
-  const tpraw = String(head(tps));
+  const tpraw = al_str(head(tps));
   const tp = stringDowncase(tpraw);
   const _tpok = (
     (al_truthy(xaBuiltinTypeNameP(tp)) || (stringFind(tpraw, "/", 0n) >= 0n))
@@ -18262,7 +18263,7 @@ function xaTrAddFields(owner, fields, ctx) {
     return ctx;
   } else {
     const fl = head(fields);
-    const fname = (symbolp(fl) ? stringDowncase(String(fl)) : ((pairp(fl) && symbolp(head(fl))) ? stringDowncase(String(head(fl))) : null));
+    const fname = (symbolp(fl) ? stringDowncase(al_str(fl)) : ((pairp(fl) && symbolp(head(fl))) ? stringDowncase(al_str(head(fl))) : null));
     const fty = ((pairp(fl) && pairp(tail(fl))) ? nth(1n, fl) : null);
     const ctx1 = ((fname === null) ? ctx : xaAvlPut(("acc:" + (owner + ("-" + fname))), fty, ctx));
     return xaTrAddFields(owner, tail(fields), ctx1);
@@ -18275,7 +18276,7 @@ function xaTrAddVariants(tlow, vars, ctx) {
     return ctx;
   } else {
     const v = head(vars);
-    const vlow = (symbolp(v) ? stringDowncase(String(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(String(head(v))) : null));
+    const vlow = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
     const ctx1 = ((vlow === null) ? ctx : xaAvlPut(("var:" + vlow), tlow, ctx));
     const ctx2 = ((al_truthy(vlow) && pairp(v)) ? xaTrAddFields(vlow, tail(v), ctx1) : ctx1);
     return xaTrAddVariants(tlow, tail(vars), ctx2);
@@ -18287,9 +18288,9 @@ function xaTrHdrDisp(hdr) {
   if ((hdr === null)) {
     return null;
   } else if (symbolp(hdr)) {
-    return String(hdr);
+    return al_str(hdr);
   } else if ((pairp(hdr) && symbolp(head(hdr)))) {
-    return String(head(hdr));
+    return al_str(head(hdr));
   } else {
     return null;
   }
@@ -18302,7 +18303,7 @@ function xaTrCollectTypes(forms, ctx) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       const disp = xaTrHdrDisp(nth(1n, f));
       if ((al_truthy(disp) && (al_equal(hn, "struct") || al_equal(hn, "defstruct")))) {
         const low = stringDowncase(disp);
@@ -18334,7 +18335,7 @@ function xaTrCollectTraits(forms, ctx) {
     return ctx;
   } else {
     const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "trait"))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "trait"))) {
       return xaTrCollectTraits(tail(forms), xaTrAddTrait(f, ctx));
     } else {
       return xaTrCollectTraits(tail(forms), ctx);
@@ -18384,7 +18385,7 @@ function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i) {
     const _ty = (
       al_equal(xaTrTyKey(nth(1n, ip)), xaTrTyKey(want))
         ? true
-        : (() => { throw new Error(("Impl error: parameter " + (String(head(ip)) + (" of method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must have type " + xaTrTyShow(want))))))))))); })()
+        : (() => { throw new Error(("Impl error: parameter " + (al_str(head(ip)) + (" of method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must have type " + xaTrTyShow(want))))))))))); })()
     );
     return xaTrChkParams(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1n));
   }
@@ -18396,14 +18397,14 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen) {
     (pairp(d) &&
       symbolp(head(d)) &&
       al_truthy(xaProperListP(d)) &&
-      al_truthy(xaStrIn(stringDowncase(String(head(d))), "def", "defun")) &&
+      al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun")) &&
       pairp(tail(d)) &&
       symbolp(nth(1n, d)) &&
       pairp(tail(tail(d))))
       ? true
       : (() => { throw new Error(("Impl error: expected (def method ((x T) ...) -> R body) in impl of trait " + (tdisp + (" for " + tydisp)))); })()
   );
-  const mdisp = String(nth(1n, d));
+  const mdisp = al_str(nth(1n, d));
   const mlow = stringDowncase(mdisp);
   const tp = nth(1n, trec);
   const mrec = xaTrFindMethod(nth(2n, trec), mlow);
@@ -18516,7 +18517,7 @@ function xaTrLowerImpl(f, ctx) {
       ? true
       : (() => { throw new Error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)"); })()
   );
-  const tdisp = String(head(hdr));
+  const tdisp = al_str(head(hdr));
   const tlow = stringDowncase(tdisp);
   const trhit = xaAvlGet(("t:" + tlow), ctx);
   const _tk = (
@@ -18583,7 +18584,7 @@ function xaTrDefName(f) {
   if (((nm === null) || (symbolp(nm) === null))) {
     return null;
   } else {
-    return stringDowncase(String(nm));
+    return stringDowncase(al_str(nm));
   }
 }
 
@@ -18608,7 +18609,7 @@ function xaTrReservedDefP(f) {
           ? (
             pairp(tail(f))
               ? (
-                al_truthy(xaStrIn(stringDowncase(String(head(f))), "def", "def-", "defun", "defun-local"))
+                al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "def", "def-", "defun", "defun-local"))
                   ? xaTrReservedNameP(xaTrDefName(f))
                   : null
               )
@@ -18645,7 +18646,7 @@ function xaTrNeedsP(forms) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
         return true;
       } else if ((al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
@@ -18671,7 +18672,7 @@ function xaTrIfmNeedsP(ifm) {
     const f = head(ifm);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_truthy(xaStrIn(stringDowncase(String(head(f))), "__xa_trait_meta", "__xa_impl_meta")))) {
+      al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "__xa_trait_meta", "__xa_impl_meta")))) {
       return true;
     } else {
       return xaTrIfmNeedsP(tail(ifm));
@@ -18686,7 +18687,7 @@ function xaTrLowerLoop(forms, ctx, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "trait")) {
         return xaTrLowerLoop(tail(forms), ctx, acc);
       } else if (al_equal(hn, "impl")) {
@@ -18775,8 +18776,8 @@ function xaTrImplMetaMethods(ds, tlow, tylow, acc) {
         symbolp(head(d)) &&
         pairp(tail(d)) &&
         symbolp(nth(1n, d)) &&
-        al_truthy(xaStrIn(stringDowncase(String(head(d))), "def", "defun")))
-        ? stringDowncase(String(nth(1n, d)))
+        al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun")))
+        ? stringDowncase(al_str(nth(1n, d)))
         : null
     );
     return xaTrImplMetaMethods(tail(ds), tlow, tylow, ((nm === null) ? acc : cons([nm, xaTrImplName(tlow, tylow, nm)], acc)));
@@ -18794,10 +18795,10 @@ function xaTrMetasLoop(forms, ctx, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       const hdr = nth(1n, f);
       const hok = (pairp(hdr) && symbolp(head(hdr)));
-      const tlow = (al_truthy(hok) ? stringDowncase(String(head(hdr))) : null);
+      const tlow = (al_truthy(hok) ? stringDowncase(al_str(head(hdr))) : null);
       if ((al_equal(hn, "trait") && al_truthy(hok))) {
         return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(tlow, ctx), acc));
       } else if ((al_equal(hn, "impl") && al_truthy(hok) && pairp(tail(hdr)))) {
@@ -18842,7 +18843,7 @@ function xaTrDeclP(forms) {
   } else if ((pairp(head(forms)) &&
     symbolp(head(head(forms))) &&
     pairp(tail(head(forms))) &&
-    al_truthy(xaStrIn(stringDowncase(String(head(head(forms)))), "trait", "impl")))) {
+    al_truthy(xaStrIn(stringDowncase(al_str(head(head(forms)))), "trait", "impl")))) {
     return true;
   } else {
     return xaTrDeclP(tail(forms));
@@ -18960,7 +18961,7 @@ function xaTrValidImplMethodsP(ms) {
  * `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
  */
 function xaTrValidMetaP(m) {
-  const h = stringDowncase(String(head(m)));
+  const h = stringDowncase(al_str(head(m)));
   if (al_equal(h, "__xa_trait_meta")) {
     return (
       al_truthy(xaProperListP(m))
@@ -19021,7 +19022,7 @@ function xaTrSeedCtx(forms, ctx) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "__xa_trait_meta")) {
         return xaTrSeedCtx(tail(forms), xaTrSeedTrait(f, ctx));
       } else if (al_equal(hn, "__xa_impl_meta")) {
@@ -19059,7 +19060,7 @@ function xaTrParamsEnv(ps, env) {
     return env;
   } else {
     const p = head(ps);
-    const nm = (symbolp(p) ? stringDowncase(String(p)) : ((pairp(p) && symbolp(head(p))) ? stringDowncase(String(head(p))) : null));
+    const nm = (symbolp(p) ? stringDowncase(al_str(p)) : ((pairp(p) && symbolp(head(p))) ? stringDowncase(al_str(head(p))) : null));
     const ty = ((pairp(p) && pairp(tail(p))) ? nth(1n, p) : null);
     return xaTrParamsEnv(tail(ps), ((nm === null) ? env : xaAvlPut(nm, ty, env)));
   }
@@ -19075,7 +19076,7 @@ function xaTrPatEnv(stk, env) {
     if ((x === null)) {
       return xaTrPatEnv(rem, env);
     } else if (symbolp(x)) {
-      return xaTrPatEnv(rem, xaAvlPut(stringDowncase(String(x)), null, env));
+      return xaTrPatEnv(rem, xaAvlPut(stringDowncase(al_str(x)), null, env));
     } else if (pairp(x)) {
       return xaTrPatEnv(cons(head(x), cons(tail(x), rem)), env);
     } else {
@@ -19092,7 +19093,7 @@ function xaTrTyArgs(ty, owner) {
   if ((pairp(ty) &&
     al_truthy(xaProperListP(ty)) &&
     symbolp(head(ty)) &&
-    al_equal(stringDowncase(String(head(ty))), owner))) {
+    al_equal(stringDowncase(al_str(head(ty))), owner))) {
     return tail(ty);
   } else {
     return null;
@@ -19118,14 +19119,14 @@ function xaTrVecrefVar(e) {
   if ((pairp(e) &&
     symbolp(head(e)) &&
     al_truthy(xaProperListP(e)) &&
-    al_truthy(xaTrVecrefHeadP(stringDowncase(String(head(e))))) &&
+    al_truthy(xaTrVecrefHeadP(stringDowncase(al_str(head(e))))) &&
     pairp(tail(e)) &&
     symbolp(nth(1n, e)) &&
     (!(nth(1n, e) === null)) &&
     pairp(tail(tail(e))) &&
     numberp(nth(2n, e)) &&
     (f64p(nth(2n, e)) === null))) {
-    return stringDowncase(String(nth(1n, e)));
+    return stringDowncase(al_str(nth(1n, e)));
   } else {
     return null;
   }
@@ -19138,7 +19139,7 @@ function xaTrVecrefVar(e) {
 function xaTrCaseTagVar(e) {
   if ((pairp(e) &&
     symbolp(head(e)) &&
-    al_equal(stringDowncase(String(head(e))), "if") &&
+    al_equal(stringDowncase(al_str(head(e))), "if") &&
     pairp(tail(e)) &&
     pairp(tail(tail(e))))) {
     const v = xaTrVecrefVar(nth(2n, e));
@@ -19173,7 +19174,7 @@ function xaTrNameLow(x) {
   } else if (stringp(x)) {
     return stringDowncase(x);
   } else if (symbolp(x)) {
-    return stringDowncase(String(x));
+    return stringDowncase(al_str(x));
   } else {
     return null;
   }
@@ -19214,7 +19215,7 @@ function xaTrAddVtags(vm, rvs, owner, tps, ctx) {
     return xaTrAddVtags(tail(vm), rvs, owner, tps, (
       ((vname === null) || (tag === null))
         ? ctx
-        : xaAvlPut(("vtag:" + String(tag)), [owner, tps, xaTrRawvarTys(vname, rvs)], ctx)
+        : xaAvlPut(("vtag:" + al_str(tag)), [owner, tps, xaTrRawvarTys(vname, rvs)], ctx)
     ));
   }
 }
@@ -19254,7 +19255,7 @@ function xaTrCollectDmetas(forms, ctx) {
       symbolp(head(f)) &&
       pairp(tail(f)) &&
       stringp(nth(1n, f)) &&
-      al_equal(stringDowncase(String(head(f))), "__xa_data_meta") &&
+      al_equal(stringDowncase(al_str(head(f))), "__xa_data_meta") &&
       pairp(tail(tail(tail(f)))))) {
       return xaTrCollectDmetas(tail(forms), xaTrCollectDmeta(f, ctx));
     } else {
@@ -19268,9 +19269,9 @@ function xaTrTyHead(ty) {
   if ((ty === null)) {
     return null;
   } else if (symbolp(ty)) {
-    return stringDowncase(String(ty));
+    return stringDowncase(al_str(ty));
   } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
-    return stringDowncase(String(head(ty)));
+    return stringDowncase(al_str(head(ty)));
   } else {
     return null;
   }
@@ -19334,7 +19335,7 @@ function xaTrAdtFieldTy(e, env, ctx) {
   } else {
     const vty = xaTrEnvTy(v, env);
     const th = xaAvlGet((" ?tag:" + v), env);
-    const vt = ((th === null) ? null : xaAvlGet(("vtag:" + String(tail(th))), ctx));
+    const vt = ((th === null) ? null : xaAvlGet(("vtag:" + al_str(tail(th))), ctx));
     const fr = ((vt === null) ? xaTrDvField(xaTrTyHead(vty), i, ctx) : xaTrVtagField(tail(vt), i));
     if ((fr === null)) {
       return null;
@@ -19394,7 +19395,7 @@ function xaTrElemTy(ty) {
   if ((pairp(ty) &&
     al_truthy(xaProperListP(ty)) &&
     symbolp(head(ty)) &&
-    al_truthy(xaStrIn(stringDowncase(String(head(ty))), "list", "vec", "pvec")) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(ty))), "list", "vec", "pvec")) &&
     al_equal(xaListLen(ty), 2n))) {
     return nth(1n, ty);
   } else {
@@ -19404,7 +19405,7 @@ function xaTrElemTy(ty) {
 
 /** Tests whether a type expression is a `(list T)` spine that `cdr` preserves. */
 function xaTrListTyP(ty) {
-  return (pairp(ty) && (symbolp(head(ty)) && al_equal(stringDowncase(String(head(ty))), "list")));
+  return (pairp(ty) && (symbolp(head(ty)) && al_equal(stringDowncase(al_str(head(ty))), "list")));
 }
 
 /** Tests whether every type of a list equals `want`, used by the numeric builtin rules. */
@@ -19503,7 +19504,7 @@ function xaTrUnify(pat, ty, tpset, tyenv) {
   } else if ((ty === null)) {
     return tyenv;
   } else if (symbolp(pat)) {
-    const s = stringDowncase(String(pat));
+    const s = stringDowncase(al_str(pat));
     if ((al_truthy(xaSbHasP(s, tpset)) && (xaAvlGet(s, tyenv) === null))) {
       return xaAvlPut(s, ty, tyenv);
     } else {
@@ -19713,7 +19714,7 @@ function xaTrRwBnds(bnds, ienv, benv, seq, tps, ctx, st, acc) {
     const b = head(bnds);
     const v = (pairp(b) ? head(b) : b);
     const init = ((pairp(b) && pairp(tail(b))) ? nth(1n, b) : null);
-    const nm = (symbolp(v) ? stringDowncase(String(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(String(head(v))) : null));
+    const nm = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
     const dty = ((pairp(v) === null) ? null : (pairp(tail(v)) ? nth(1n, v) : ((tail(v) === null) ? null : tail(v))));
     const r = xaTrRwExpr(init, ienv, tps, ctx, st);
     const ity = ((nth(1n, r) === null) ? xaTrAdtFieldTy(init, ienv, ctx) : nth(1n, r));
@@ -19774,7 +19775,7 @@ function xaTrChkArgs(ps, tys, tp, dty, mdisp, i) {
       al_equal(xaTrTyKey(got), xaTrTyKey(want)))) {
       return xaTrChkArgs(tail(ps), (pairp(tys) ? tail(tys) : null), tp, dty, mdisp, (i + 1n));
     } else {
-      throw new Error(("Type error: argument " + (String((i + 1n)) + (" of trait method " + (mdisp + (" expects " + (xaTrTyShow(want) + (" but got " + xaTrTyShow(got)))))))));
+      throw new Error(("Type error: argument " + (al_str((i + 1n)) + (" of trait method " + (mdisp + (" expects " + (xaTrTyShow(want) + (" but got " + xaTrTyShow(got)))))))));
     }
   }
 }
@@ -19791,7 +19792,7 @@ function xaTrRwMethod(hn, args, tys, tps, ctx, st) {
   const _ar = (
     al_equal(xaListLen(args), xaListLen(ps))
       ? true
-      : (() => { throw new Error(("Type error: trait method " + (mdisp + (" expects " + (String(xaListLen(ps)) + " arguments"))))); })()
+      : (() => { throw new Error(("Type error: trait method " + (mdisp + (" expects " + (al_str(xaListLen(ps)) + " arguments"))))); })()
   );
   const dty = nth(nth(5n, mrec), tys);
   const dname = xaTrTyname(dty);
@@ -19824,7 +19825,7 @@ function xaTrRwGeneric(hn, args, tys, ctx, st) {
   const _ar = (
     al_equal(xaListLen(args), xaListLen(ps))
       ? true
-      : (() => { throw new Error(("Type error: constrained generic " + (hn + (" expects " + (String(xaListLen(ps)) + " arguments"))))); })()
+      : (() => { throw new Error(("Type error: constrained generic " + (hn + (" expects " + (al_str(xaListLen(ps)) + " arguments"))))); })()
   );
   const tyenv = xaTrUnifyParams(ps, tys, tpset, null);
   const tyargs = xaTrCpTypes(cps, tyenv, hn, null);
@@ -19851,7 +19852,7 @@ function xaTrTyOpenLoop(stk, tpset) {
     if ((x === null)) {
       return xaTrTyOpenLoop(rem, tpset);
     } else if (symbolp(x)) {
-      if (al_truthy(xaSbHasP(stringDowncase(String(x)), tpset))) {
+      if (al_truthy(xaSbHasP(stringDowncase(al_str(x)), tpset))) {
         return true;
       } else {
         return xaTrTyOpenLoop(rem, tpset);
@@ -19932,7 +19933,7 @@ function xaTrRwForm(hd, hn, args, e, env, tps, ctx, st) {
     return [
       cons(hd, nth(0n, r)),
       (
-        (pairp(q) && symbolp(head(q)) && al_equal(String(head(q)), "quote") && pairp(tail(q)))
+        (pairp(q) && symbolp(head(q)) && al_equal(al_str(head(q)), "quote") && pairp(tail(q)))
           ? nth(1n, q)
           : xaNthSafe(1n, nth(1n, r))
       ),
@@ -19954,7 +19955,7 @@ function xaTrRwExpr(e, env, tps, ctx, st) {
   } else if (numberp(e)) {
     return [e, (al_truthy(xaFixnumFits(e)) ? sym("i64") : null), st];
   } else if (symbolp(e)) {
-    const s = stringDowncase(String(e));
+    const s = stringDowncase(al_str(e));
     return [e, (al_equal(s, "t") ? sym("bool") : xaTrEnvTy(s, env)), st];
   } else if ((pairp(e) === null)) {
     return [e, null, st];
@@ -19962,7 +19963,7 @@ function xaTrRwExpr(e, env, tps, ctx, st) {
     const r = xaTrRwArgs(e, env, tps, ctx, st, null, null);
     return [nth(0n, r), null, nth(2n, r)];
   } else {
-    return xaTrRwForm(head(e), stringDowncase(String(head(e))), tail(e), e, env, tps, ctx, st);
+    return xaTrRwForm(head(e), stringDowncase(al_str(head(e))), tail(e), e, env, tps, ctx, st);
   }
 }
 
@@ -19971,7 +19972,7 @@ function xaTrCnames(xs, fname, nm, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else if ((pairp(xs) && symbolp(head(xs)) && (al_bool((head(xs) === null)) === null))) {
-    return xaTrCnames(tail(xs), fname, nm, cons(String(head(xs)), acc));
+    return xaTrCnames(tail(xs), fname, nm, cons(al_str(head(xs)), acc));
   } else {
     throw new Error(("Type error: invalid trait constraint on type parameter " + (nm + (" of " + fname))));
   }
@@ -19984,8 +19985,8 @@ function xaTrHdrCparams(ps, fname, acc) {
   } else if (pairp(head(ps))) {
     return xaTrHdrCparams(tail(ps), fname, cons(
       cons(
-        stringDowncase(String(head(head(ps)))),
-        xaTrCnames(tail(head(ps)), fname, String(head(head(ps))), null)
+        stringDowncase(al_str(head(head(ps)))),
+        xaTrCnames(tail(head(ps)), fname, al_str(head(head(ps))), null)
       ),
       acc
     ));
@@ -20069,7 +20070,7 @@ function xaTrCollectSigs(forms, ctx) {
       symbolp(head(f)) &&
       pairp(tail(f)) &&
       pairp(tail(tail(f))) &&
-      al_truthy(xaStrIn(stringDowncase(String(head(f))), "defun", "defun-local", "def", "def-")))) {
+      al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "defun", "defun-local", "def", "def-")))) {
       return xaTrCollectSigs(tail(forms), xaTrAddSig(f, ctx));
     } else {
       return xaTrCollectSigs(tail(forms), ctx);
@@ -20130,7 +20131,7 @@ function xaTrRwTop(forms, ctx, st, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_truthy(xaStrIn(hn, "defun", "defun-local", "def", "def-")) && pairp(tail(tail(f))))) {
         const hi = xaParseFnHdr(nth(1n, f), "Function error");
         if (al_truthy(xaSbHasP(("g:" + nth(0n, hi)), ctx))) {
@@ -20184,18 +20185,18 @@ function xaMacSeedStructMeta(f, stbl) {
 function xaMacSeedDataMeta(f, stbl) {
   const tname = nth(1n, f);
   const base = nth(2n, f);
-  const owner = xaAvlGet(("__data_base:" + String(base)), stbl);
+  const owner = xaAvlGet(("__data_base:" + al_str(base)), stbl);
   const _bchk = (
     ((owner === null) || al_equal(tail(owner), tname))
       ? true
-      : (() => { throw new Error(("Data error: ADT tag base " + (String(base) + (" is shared by " + (tail(owner) + (" and " + tname)))))); })()
+      : (() => { throw new Error(("Data error: ADT tag base " + (al_str(base) + (" is shared by " + (tail(owner) + (" and " + tname)))))); })()
   );
   const vmeta = nth(3n, f);
   const ntparams = ((pairp(tail(tail(tail(tail(f))))) && numberp(nth(4n, f))) ? nth(4n, f) : 0n);
   const tparams = (pairp(tail(tail(tail(tail(tail(f)))))) ? nth(5n, f) : null);
   const rawvars = (pairp(tail(tail(tail(tail(tail(tail(f))))))) ? nth(6n, f) : null);
   const __th_1 = stbl;
-  const __th_2 = xaAvlPut(("__data_base:" + String(base)), tname, __th_1);
+  const __th_2 = xaAvlPut(("__data_base:" + al_str(base)), tname, __th_1);
   const __th_3 = xaAvlPut(("__data_type:" + tname), [tname, base, vmeta, ntparams, tparams, rawvars], __th_2);
   const __th_4 = xaAvlPut(("__typ_decl:" + tname), [true, ntparams, tparams], __th_3);
   return xaMacDataPutVars(vmeta, tname, base, vmeta, __th_4);
@@ -20253,11 +20254,11 @@ function xaMacSeedPubVmeta(vmeta, seedMods, acc) {
 function xaMacSeedDataMetaVis(f, seedMods, stbl) {
   const tname = stringDowncase(nth(1n, f));
   const base = nth(2n, f);
-  const owner = xaAvlGet(("__data_base:" + String(base)), stbl);
+  const owner = xaAvlGet(("__data_base:" + al_str(base)), stbl);
   const _bchk = (
     ((owner === null) || al_equal(tail(owner), tname))
       ? true
-      : (() => { throw new Error(("Data error: ADT tag base " + (String(base) + (" is shared by " + (tail(owner) + (" and " + tname)))))); })()
+      : (() => { throw new Error(("Data error: ADT tag base " + (al_str(base) + (" is shared by " + (tail(owner) + (" and " + tname)))))); })()
   );
   const vmeta = nth(3n, f);
   const ntparams = ((pairp(tail(tail(tail(tail(f))))) && numberp(nth(4n, f))) ? nth(4n, f) : 0n);
@@ -20265,7 +20266,7 @@ function xaMacSeedDataMetaVis(f, seedMods, stbl) {
   const rawvars = (pairp(tail(tail(tail(tail(tail(tail(f))))))) ? nth(6n, f) : null);
   const pubVmeta = ((seedMods === null) ? vmeta : xaMacSeedPubVmeta(vmeta, seedMods, null));
   const s0 = xaAvlPut(
-    ("__data_base:" + String(base)),
+    ("__data_base:" + al_str(base)),
     tname,
     xaAvlPut(
       ("__data_type:" + tname),
@@ -20386,8 +20387,8 @@ function xaPrepStdPrivateNames(std, acc) {
       symbolp(head(f)) &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)) &&
-      al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))))) {
-      const nm = stringDowncase(String(nth(1n, f)));
+      al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))))) {
+      const nm = stringDowncase(al_str(nth(1n, f)));
       return xaPrepStdPrivateNames(tail(std), (
         (al_truthy(xaPubStdNameP(nm)) || al_truthy(xaPrepStdNameP(nm)))
           ? acc
@@ -20415,9 +20416,9 @@ function xaPrepFirstPrivateDef(forms, priv) {
     );
     const nm = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
     if (((!(nm === null)) &&
-      al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) &&
-      (!(xaSbHasP(stringDowncase(String(nm)), priv) === null)))) {
-      return String(nm);
+      al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))) &&
+      (!(xaSbHasP(stringDowncase(al_str(nm)), priv) === null)))) {
+      return al_str(nm);
     } else {
       return xaPrepFirstPrivateDef(tail(forms), priv);
     }
@@ -20447,11 +20448,11 @@ function xaPrepUserStdDefs(forms, acc) {
         : f0
     );
     if ((pairp(f) && symbolp(head(f)))) {
-      if ((al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) &&
+      if ((al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))) &&
         pairp(tail(f)) &&
         (!(xaDefHdrName(nth(1n, f)) === null)) &&
-        al_truthy(xaPrepStdNameP(String(xaDefHdrName(nth(1n, f))))))) {
-        return xaPrepUserStdDefs(tail(forms), xaAvlPut(stringDowncase(String(xaDefHdrName(nth(1n, f)))), true, acc));
+        al_truthy(xaPrepStdNameP(al_str(xaDefHdrName(nth(1n, f))))))) {
+        return xaPrepUserStdDefs(tail(forms), xaAvlPut(stringDowncase(al_str(xaDefHdrName(nth(1n, f)))), true, acc));
       } else {
         return xaPrepUserStdDefs(tail(forms), acc);
       }
@@ -20467,9 +20468,9 @@ function xaPrepStdMissing(std, defs) {
     return null;
   } else {
     const f = head(std);
-    if ((pairp(f) && symbolp(nth(1n, f)) && al_truthy(xaPrepStdNameP(String(nth(1n, f)))))) {
-      if ((xaSbHasP(stringDowncase(String(nth(1n, f))), defs) === null)) {
-        return String(nth(1n, f));
+    if ((pairp(f) && symbolp(nth(1n, f)) && al_truthy(xaPrepStdNameP(al_str(nth(1n, f)))))) {
+      if ((xaSbHasP(stringDowncase(al_str(nth(1n, f))), defs) === null)) {
+        return al_str(nth(1n, f));
       } else {
         return xaPrepStdMissing(tail(std), defs);
       }
@@ -20492,9 +20493,9 @@ function xaPrepFirstStdDef(forms) {
     );
     const nm = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
     if (((!(nm === null)) &&
-      al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) &&
-      al_truthy(xaPrepStdNameP(String(nm))))) {
-      return String(nm);
+      al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))) &&
+      al_truthy(xaPrepStdNameP(al_str(nm))))) {
+      return al_str(nm);
     } else {
       return xaPrepFirstStdDef(tail(forms));
     }
@@ -20519,9 +20520,9 @@ function xaPrepShadowNames(forms, acc) {
     );
     const nm = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
     if (((!(nm === null)) &&
-      al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) &&
-      (al_bool((xaBuiltinInfo(stringDowncase(String(nm))) === null)) === null))) {
-      return xaPrepShadowNames(tail(forms), cons(stringDowncase(String(nm)), acc));
+      al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))) &&
+      (al_bool((xaBuiltinInfo(stringDowncase(al_str(nm))) === null)) === null))) {
+      return xaPrepShadowNames(tail(forms), cons(stringDowncase(al_str(nm)), acc));
     } else {
       return xaPrepShadowNames(tail(forms), acc);
     }
@@ -20640,11 +20641,11 @@ function xaPrepHasXaDefP(forms) {
       (pairp(f) &&
         symbolp(head(f)) &&
         pairp(tail(f)) &&
-        al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))))
+        al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))))
         ? xaDefHdrName(nth(1n, f))
         : null
     );
-    const ns = ((nm === null) ? "" : stringDowncase(String(nm)));
+    const ns = ((nm === null) ? "" : stringDowncase(al_str(nm)));
     if (((al_len(ns) >= 3n) && al_equal(al_sub(ns, 0n, 3n), "xa-"))) {
       return true;
     } else {
@@ -20860,7 +20861,7 @@ function xaNvlModes(kind, hn) {
 function xaNvlVisitQqPair(kind, x, stk, vals) {
   const hd = head(x);
   const tl = tail(x);
-  const hn = (symbolp(hd) ? stringDowncase(String(hd)) : "");
+  const hn = (symbolp(hd) ? stringDowncase(al_str(hd)) : "");
   if (al_equal(hn, "__xa_vec_lit")) {
     const n = xaNvlListLen(x, 0n);
     const dtl = xaNvlListTail(x);
@@ -20889,7 +20890,7 @@ function xaNvlVisitPair(kind, x, stk, vals) {
   } else {
     const n = xaNvlListLen(x, 0n);
     const tl = xaNvlListTail(x);
-    const hn = (symbolp(head(x)) ? stringDowncase(String(head(x))) : "");
+    const hn = (symbolp(head(x)) ? stringDowncase(al_str(head(x))) : "");
     const md = xaNvlModes(kind, hn);
     const stk1 = (
       ((!(tl === null)) && (al_equal(kind, 4n) || (al_equal(kind, 6n) && f64p(tl))))
@@ -21005,11 +21006,11 @@ function xaFormsUseStdP(stk) {
       return xaFormsUseStdP(cons(head(x), cons(tail(x), tail(stk))));
     } else if (vecp(x)) {
       return xaFormsUseStdP(cons(xaQqVecToList(x, (al_len(x) - 1n), null), tail(stk)));
-    } else if ((symbolp(x) && al_truthy(xaPubStdNameP(stringDowncase(String(x)))))) {
+    } else if ((symbolp(x) && al_truthy(xaPubStdNameP(stringDowncase(al_str(x)))))) {
       return true;
-    } else if ((symbolp(x) && al_truthy(xaStdTwinNameP(stringDowncase(String(x)))))) {
+    } else if ((symbolp(x) && al_truthy(xaStdTwinNameP(stringDowncase(al_str(x)))))) {
       return true;
-    } else if ((symbolp(x) && al_equal(stringDowncase(String(x)), "unquote-splicing"))) {
+    } else if ((symbolp(x) && al_equal(stringDowncase(al_str(x)), "unquote-splicing"))) {
       return true;
     } else {
       return xaFormsUseStdP(tail(stk));
@@ -21075,15 +21076,15 @@ function xaChkLetBndsRaw(bnds, acc) {
     if (pairp(b)) {
       const v = head(b);
       const _ok = (symbolp(v) ? (
-        al_truthy(xaChkBadBindP(String(v), true))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(v))); })()
+        al_truthy(xaChkBadBindP(al_str(v), true))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(v))); })()
           : true
       ) : (pairp(v) ? (() => {
         const vn = head(v);
         if (symbolp(vn)) {
           const _vok = (
-            al_truthy(xaChkBadBindP(String(vn), true))
-              ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(vn))); })()
+            al_truthy(xaChkBadBindP(al_str(vn), true))
+              ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(vn))); })()
               : true
           );
           return xaChkDeclLoop(xaChkPushList(tail(v), null));
@@ -21094,8 +21095,8 @@ function xaChkLetBndsRaw(bnds, acc) {
       return xaChkLetBndsRaw(tail(bnds), xaChkPushList(tail(b), acc));
     } else {
       const _ok = (
-        (symbolp(b) && al_truthy(xaChkBadBindP(String(b), true)))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(b))); })()
+        (symbolp(b) && al_truthy(xaChkBadBindP(al_str(b), true)))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(b))); })()
           : true
       );
       return xaChkLetBndsRaw(tail(bnds), acc);
@@ -21146,7 +21147,7 @@ function xaFeScanExpr(stk, flags) {
     const expr = head(stk);
     const rem = tail(stk);
     if (symbolp(expr)) {
-      const sn = String(expr);
+      const sn = al_str(expr);
       if (al_truthy(xaChkBadValSymP(sn))) {
         throw new Error(("Forbidden internal compiler op in user code: " + sn));
       } else {
@@ -21245,7 +21246,7 @@ function xaFeScanExpr(stk, flags) {
           case sym("catch-return"):
           {
             if ((xaChkPlen(args, 0n) < 0n)) {
-              throw new Error(("Malformed " + (String(hd) + ": improper argument list")));
+              throw new Error(("Malformed " + (al_str(hd) + ": improper argument list")));
             } else {
               return xaFeScanExpr(xaChkPushList(args, rem), flags);
             }
@@ -21291,11 +21292,11 @@ function xaFeScanExpr(stk, flags) {
           case sym("with-arena"):
           case sym("return-val"):
           {
-            return xaFeScanExpr(rem, xaFeScanForm(hd, String(hd), args, null, null, flags));
+            return xaFeScanExpr(rem, xaFeScanForm(hd, al_str(hd), args, null, null, flags));
           }
           default:
           {
-            const raw = String(hd);
+            const raw = al_str(hd);
             const n = al_len(raw);
             if ((n === 0n)) {
               return xaFeScanExpr(xaChkPushProperList(args, rem), flags);
@@ -21371,8 +21372,8 @@ function xaFeScanDefun(hn, args, rem, flags) {
   const f0 = xaFeFlagSet(flags, 4n, (al_truthy(isgen) ? isgen : (al_equal(hn, "def") || al_equal(hn, "def-"))));
   if (((!(fn === null)) && pairp(tail(args)) && al_truthy(xaChkParamListP(nth(1n, args))))) {
     const _fnok = (
-      al_truthy(xaChkBadBindP(String(fn), null))
-        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(fn))); })()
+      al_truthy(xaChkBadBindP(al_str(fn), null))
+        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(fn))); })()
         : true
     );
     const _hdok = (al_truthy(isgen) ? xaChkDeclLoop([head(args)]) : true);
@@ -21428,8 +21429,8 @@ function xaFeScanFormB(hd, hn, args, istop, rem, flags) {
   } else if ((al_truthy(istop) && al_equal(hn, "defmacro"))) {
     if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
       const _mok = (
-        (symbolp(head(args)) && al_truthy(xaChkBadBindP(String(head(args)), null)))
-          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(head(args)))); })()
+        (symbolp(head(args)) && al_truthy(xaChkBadBindP(al_str(head(args)), null)))
+          ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(args)))); })()
           : true
       );
       const _pok = xaChkDefmacroParamsBad(nth(1n, args));
@@ -21439,18 +21440,18 @@ function xaFeScanFormB(hd, hn, args, istop, rem, flags) {
       return xaFeScanLoop(rem, flags);
     }
   } else if (al_truthy(xaChkBadOpHeadOpts(hn, al_bool((!(al_equal((flags & 8n), 0n))))))) {
-    throw new Error(("Forbidden internal compiler op in user code: " + String(hd)));
+    throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
   } else if (al_equal(hn, "defvar")) {
     const _ok = (
-      (pairp(args) && symbolp(head(args)) && al_truthy(xaChkBadBindP(String(head(args)), null)))
-        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(head(args)))); })()
+      (pairp(args) && symbolp(head(args)) && al_truthy(xaChkBadBindP(al_str(head(args)), null)))
+        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(args)))); })()
         : true
     );
     throw new Error("Pure error: Alien is strictly pure; defvar is not supported");
   } else if (al_equal(hn, "setq")) {
     const _ok = (
-      (pairp(args) && symbolp(head(args)) && al_truthy(xaChkBadBindP(String(head(args)), true)))
-        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + String(head(args)))); })()
+      (pairp(args) && symbolp(head(args)) && al_truthy(xaChkBadBindP(al_str(head(args)), true)))
+        ? (() => { throw new Error(("Forbidden internal compiler op in user code: " + al_str(head(args)))); })()
         : true
     );
     throw new Error("Pure error: Alien is strictly pure; setq is not supported");
@@ -21631,7 +21632,7 @@ function xaFeScanLoop(stk, flags) {
     const expr = head(top);
     const istop = tail(top);
     if (symbolp(expr)) {
-      const sn = String(expr);
+      const sn = al_str(expr);
       if (al_truthy(xaChkBadValSymP(sn))) {
         throw new Error(("Forbidden internal compiler op in user code: " + sn));
       } else {
@@ -21665,7 +21666,7 @@ function xaFeScanLoop(stk, flags) {
           case sym("catch-return"):
           {
             if ((xaChkPlen(args, 0n) < 0n)) {
-              throw new Error(("Malformed " + (String(hd) + ": improper argument list")));
+              throw new Error(("Malformed " + (al_str(hd) + ": improper argument list")));
             } else {
               return xaFeScanLoop(xaChkPushExprs(args, null, rem), flags);
             }
@@ -21707,11 +21708,11 @@ function xaFeScanLoop(stk, flags) {
           case sym("with-arena"):
           case sym("return-val"):
           {
-            return xaFeScanForm(hd, String(hd), args, istop, rem, flags);
+            return xaFeScanForm(hd, al_str(hd), args, istop, rem, flags);
           }
           default:
           {
-            const raw = String(hd);
+            const raw = al_str(hd);
             const n = al_len(raw);
             if (((n > 0n) && (!(al_at(raw, 0n) === 95n)) && (xaStrHasUpperP(raw, 0n, n) === null))) {
               return xaFeScanLoop(xaChkPushProperExprs(args, null, rem), flags);
@@ -21777,7 +21778,7 @@ function xaRawTypeHasParamLoop(stk) {
     const x = head(stk);
     const rem = tail(stk);
     if ((pairp(x) && symbolp(head(x)))) {
-      const hs = stringDowncase(String(head(x)));
+      const hs = stringDowncase(al_str(head(x)));
       if ((al_equal(hs, "vec") ||
         al_equal(hs, "list") ||
         al_equal(hs, "pvec") ||
@@ -21976,7 +21977,7 @@ function xaScanPreHasTypedP(stk) {
       if ((symbolp(hd) === null)) {
         return xaScanPreHasTypedP(xaRevPrepend(e, rem));
       } else {
-        const hn = xaBiName(String(hd));
+        const hn = xaBiName(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaScanPreHasTypedP(rem);
         } else if ((al_equal(hn, "lambda") && pairp(args))) {
@@ -22018,10 +22019,10 @@ function xaScanPreHoLoop(stk, best) {
       const hd = head(e);
       const args = tail(e);
       if ((symbolp(hd) === null)) {
-        const nb = ((pairp(hd) && symbolp(head(hd)) && al_equal(String(head(hd)), "lambda")) ? ((best < 2n) ? 2n : best) : ((best < 1n) ? 1n : best));
+        const nb = ((pairp(hd) && symbolp(head(hd)) && al_equal(al_str(head(hd)), "lambda")) ? ((best < 2n) ? 2n : best) : ((best < 1n) ? 1n : best));
         return xaScanPreHoLoop(cons(cons(hd, lex), xaScanPrePushLex(args, lex, rem)), nb);
       } else {
-        const hn = xaBiName(String(hd));
+        const hn = xaBiName(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaScanPreHoLoop(rem, best);
         } else if (al_equal(hn, "xa-try")) {
@@ -22035,7 +22036,7 @@ function xaScanPreHoLoop(stk, best) {
           al_equal(hn, "pmap") ||
           al_equal(hn, "pmap-vec"))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));
-        } else if ((!(xaSbHasP(String(hd), lex) === null))) {
+        } else if ((!(xaSbHasP(al_str(hd), lex) === null))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));
         } else if (al_equal(hn, "lambda")) {
           if (pairp(args)) {
@@ -22101,7 +22102,7 @@ function xaScanPreAddSyms(ps, lex) {
   } else {
     const p = head(ps);
     const s = (pairp(p) ? head(p) : p);
-    return xaScanPreAddSyms(tail(ps), (symbolp(s) ? xaAvlPut(String(s), true, lex) : lex));
+    return xaScanPreAddSyms(tail(ps), (symbolp(s) ? xaAvlPut(al_str(s), true, lex) : lex));
   }
 }
 
@@ -22141,7 +22142,7 @@ function xaScanPreHoLet(bnds, isstar, olex, clex, body, stk, best) {
   } else {
     const b = head(bnds);
     const vn = (pairp(b) ? xaMacBndVar(b) : null);
-    const nlex = (symbolp(vn) ? xaAvlPut(String(vn), true, clex) : clex);
+    const nlex = (symbolp(vn) ? xaAvlPut(al_str(vn), true, clex) : clex);
     const evallex = (al_truthy(isstar) ? clex : olex);
     const nstk = ((pairp(b) && pairp(tail(b))) ? cons(cons(nth(1n, b), evallex), stk) : stk);
     return xaScanPreHoLet(tail(bnds), isstar, olex, nlex, body, nstk, best);
@@ -22264,12 +22265,12 @@ function xaScanPreMetasLoop(forms, mod, instd, genleft, strictP) {
       return xaScanPreMetasLoop(tail(forms), m2, instd, (al_truthy(strictP) ? (1n + xaDataGenfnCount(vm, 0n)) : 0n), strictP);
     } else if ((pairp(f) && (al_equal(head(f), sym("defun")) || al_equal(head(f), sym("defun-local"))))) {
       const fn0 = (pairp(tail(f)) ? xaDefHdrName(nth(1n, f)) : null);
-      const mod0a = ((al_truthy(strictP) && al_truthy(instd) && (!(fn0 === null))) ? xaScanPreStPut((" ?std_fn:" + String(fn0)), true, mod) : ((al_truthy(strictP) && (instd === null) && al_equal(genleft, 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?std_fn:" + String(fn0)), null, mod) : mod));
-      const mod0b = ((al_truthy(strictP) && (genleft > 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?genfn:" + String(fn0)), true, mod0a) : ((al_truthy(strictP) && (instd === null) && al_equal(genleft, 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?genfn:" + String(fn0)), null, mod0a) : mod0a));
+      const mod0a = ((al_truthy(strictP) && al_truthy(instd) && (!(fn0 === null))) ? xaScanPreStPut((" ?std_fn:" + al_str(fn0)), true, mod) : ((al_truthy(strictP) && (instd === null) && al_equal(genleft, 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?std_fn:" + al_str(fn0)), null, mod) : mod));
+      const mod0b = ((al_truthy(strictP) && (genleft > 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?genfn:" + al_str(fn0)), true, mod0a) : ((al_truthy(strictP) && (instd === null) && al_equal(genleft, 0n) && (!(fn0 === null))) ? xaScanPreStPut((" ?genfn:" + al_str(fn0)), null, mod0a) : mod0a));
       const ngl = ((genleft > 0n) ? (genleft - 1n) : 0n);
       const mod1 = (
-        ((instd === null) && (!(fn0 === null)) && al_truthy(xaPubStdNameP(String(fn0))))
-          ? xaScanPreMarkUserStd(String(fn0), mod0b)
+        ((instd === null) && (!(fn0 === null)) && al_truthy(xaPubStdNameP(al_str(fn0))))
+          ? xaScanPreMarkUserStd(al_str(fn0), mod0b)
           : mod0b
       );
       const tt = xaCmodTyptbl(mod1);
@@ -22526,7 +22527,7 @@ function xaScanDataPutTags(vmeta, tkey, st) {
     return st;
   } else {
     const tagk = nth(1n, head(vmeta));
-    return xaScanDataPutTags(tail(vmeta), tkey, xaSbPut(("datatag:" + String(tagk)), tkey, st));
+    return xaScanDataPutTags(tail(vmeta), tkey, xaSbPut(("datatag:" + al_str(tagk)), tkey, st));
   }
 }
 
@@ -22535,7 +22536,7 @@ function xaScanExport(syms, rem, mod) {
   if ((syms === null)) {
     return xaScanTopRaw(rem, mod);
   } else {
-    const sname = String(head(syms));
+    const sname = al_str(head(syms));
     const v = tail(tail(tail(mod)));
     const mod2 = xaCmodWithV(mod, mapPut(v, 16n, cons(sname, al_at(v, 16n))));
     return xaScanExport(tail(syms), rem, mod2);
@@ -22709,7 +22710,7 @@ function xaValidateFnTypeEffs(stk, effset) {
     const x = head(stk);
     const rem = tail(stk);
     if ((pairp(x) && al_truthy(xaProperListP(x)) && symbolp(head(x)))) {
-      const hs = stringDowncase(String(head(x)));
+      const hs = stringDowncase(al_str(head(x)));
       const args = tail(x);
       if ((al_equal(hs, "fn") && al_equal(xaListLen(args), 3n) && al_truthy(xaProperListP(head(args))))) {
         const _eok = xaParseFnTypeEff(nth(2n, args), effset, true);
@@ -22989,7 +22990,7 @@ function xaScanDefun(f, isloc, rem, mod) {
   const hdr = nth(1n, f);
   const isgenfn = pairp(hdr);
   const hinfo = (al_truthy(isgenfn) ? xaParseFnHdr(hdr, "Function error") : null);
-  const fname = (al_truthy(isgenfn) ? String(head(hdr)) : String(hdr));
+  const fname = (al_truthy(isgenfn) ? al_str(head(hdr)) : al_str(hdr));
   const _fok = (
     al_equal(stringDowncase(fname), "ffi-callback")
       ? (() => { throw new Error("Cannot define ffi-callback: it is a reserved form"); })()
@@ -23123,7 +23124,7 @@ function xaSymSetAddList(syms, set_2) {
   if ((syms === null)) {
     return set_2;
   } else {
-    const nm = String(head(syms));
+    const nm = al_str(head(syms));
     return xaSymSetAddList(tail(syms), xaAvlPut(nm, true, set_2));
   }
 }
@@ -23166,7 +23167,7 @@ function xaPushLetstar(bnds, bnd, stk) {
   } else {
     const b = head(bnds);
     const item = cons(nth(1n, b), bnd);
-    const nbnd = xaAvlPut(String(head(b)), true, bnd);
+    const nbnd = xaAvlPut(al_str(head(b)), true, bnd);
     return xaPushLetstar(tail(bnds), nbnd, cons(item, stk));
   }
 }
@@ -23193,14 +23194,14 @@ function xaFreeVarsLoop(stk, outer, fset, forder) {
     const expr = head(top);
     const bnd = tail(top);
     if (symbolp(expr)) {
-      return xaFreeVarSym(String(expr), bnd, rem, outer, fset, forder);
+      return xaFreeVarSym(al_str(expr), bnd, rem, outer, fset, forder);
     } else if ((pairp(expr) === null)) {
       return xaFreeVarsLoop(rem, outer, fset, forder);
     } else {
       const hd = head(expr);
       const args = tail(expr);
       if (symbolp(hd)) {
-        return xaFreeVarForm(String(hd), args, bnd, rem, outer, fset, forder);
+        return xaFreeVarForm(al_str(hd), args, bnd, rem, outer, fset, forder);
       } else {
         const s1 = xaPushExprsWith(bnd, rem, expr);
         return xaFreeVarsLoop(s1, outer, fset, forder);
@@ -23389,7 +23390,7 @@ function xaScanMutcapLoop(stk, mset, cset) {
           }
           default:
           {
-            const hname = String(hd);
+            const hname = al_str(hd);
             if (((al_len(hname) > 0n) && (al_at(hname, 0n) === 95n))) {
               if (al_equal(hname, "__xa_vec_lit")) {
                 return xaScanMutcapLoop(rem, mset, cset);
@@ -23427,7 +23428,7 @@ function xaScanMcCaseCls(cls, outer, rem, mset, cset) {
 
 /** Records an `__xa_setq` target variable in the mutated-variables set and queues its RHS. */
 function xaScanMcSetq(args, outer, rem, mset, cset) {
-  const vname = String(head(args));
+  const vname = al_str(head(args));
   const nmset = xaAvlPut(vname, true, mset);
   return xaScanMutcapLoop(cons(cons(nth(1n, args), outer), rem), nmset, cset);
 }
@@ -23559,7 +23560,7 @@ function xaParamNamesList(params, acc) {
   if ((params === null)) {
     return reverse(acc);
   } else {
-    return xaParamNamesList(tail(params), cons(String(head(params)), acc));
+    return xaParamNamesList(tail(params), cons(al_str(head(params)), acc));
   }
 }
 
@@ -23843,7 +23844,7 @@ function xaCapsToStrs(xs, acc) {
     return reverse(acc);
   } else {
     const x = head(xs);
-    const s = (stringp(x) ? x : String(x));
+    const s = (stringp(x) ? x : al_str(x));
     return xaCapsToStrs(tail(xs), cons(s, acc));
   }
 }
@@ -23853,7 +23854,7 @@ function xaParseCapsSpec(caps) {
   if ((caps === null)) {
     return cons(true, null);
   } else if ((stringp(caps) || symbolp(caps))) {
-    const s = (stringp(caps) ? caps : String(caps));
+    const s = (stringp(caps) ? caps : al_str(caps));
     if ((al_equal(s, "all") || al_equal(s, "*"))) {
       return null;
     } else if ((al_equal(s, "") || al_equal(s, "none"))) {
@@ -23933,7 +23934,7 @@ function xaCapPushLetstar(bnds, bnd, stk) {
   } else {
     const b = head(bnds);
     const item = cons(nth(1n, b), bnd);
-    const nbnd = xaAvlPut(String(xaMacBndVar(b)), true, bnd);
+    const nbnd = xaAvlPut(al_str(xaMacBndVar(b)), true, bnd);
     return xaCapPushLetstar(tail(bnds), nbnd, cons(item, stk));
   }
 }
@@ -24056,7 +24057,7 @@ function xaCapCheckLoop(stk, allowed, exts, fnname) {
     const expr = head(top);
     const bnd = tail(top);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if (((xaSbHasP(nm, bnd) === null) && (xaExternCP(nm, exts) === null))) {
         const rc = xaOpRequiredCap(nm);
         if (((!(rc === null)) && (xaCapAllowedP(rc, allowed) === null))) {
@@ -24073,7 +24074,7 @@ function xaCapCheckLoop(stk, allowed, exts, fnname) {
       const hd = head(expr);
       const args = tail(expr);
       if (symbolp(hd)) {
-        return xaCapCheckForm(hd, String(hd), args, bnd, rem, allowed, exts, fnname);
+        return xaCapCheckForm(hd, al_str(hd), args, bnd, rem, allowed, exts, fnname);
       } else {
         return xaCapCheckLoop(xaPushExprsWith(bnd, rem, expr), allowed, exts, fnname);
       }
@@ -24197,7 +24198,7 @@ function xaRefScanLoop(stk, funs, vis, work) {
     const expr = head(stk);
     const rem = tail(stk);
     if (symbolp(expr)) {
-      return xaRefScanSym(String(expr), rem, funs, vis, work);
+      return xaRefScanSym(al_str(expr), rem, funs, vis, work);
     } else if ((pairp(expr) === null)) {
       return xaRefScanLoop(rem, funs, vis, work);
     } else {
@@ -24206,7 +24207,7 @@ function xaRefScanLoop(stk, funs, vis, work) {
       if ((symbolp(hd) === null)) {
         return xaRefScanLoop(xaRevPrepend(expr, rem), funs, vis, work);
       } else {
-        const hname = String(hd);
+        const hname = al_str(hd);
         if ((al_equal(hname, "quote") || al_equal(hname, "__xa_vec_lit"))) {
           return xaRefScanLoop(rem, funs, vis, work);
         } else if ((al_equal(hname, "__xa_ffi_cb") && pairp(args) && stringp(head(args)))) {
@@ -24388,7 +24389,7 @@ function xaStaticFixExprP(expr, pfix, funs) {
     if ((symbolp(hd) === null)) {
       return null;
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if (((!(xaSbHasP(hn, pfix) === null)) || al_truthy(xaSbHasP(hn, funs)))) {
         return null;
       } else {
@@ -24477,7 +24478,7 @@ function xaFpInitFlags(params, mset, acc) {
   if ((params === null)) {
     return reverse(acc);
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     if ((xaSbHasP(pn, mset) === null)) {
       return xaFpInitFlags(tail(params), mset, cons(1n, acc));
     } else {
@@ -24497,7 +24498,7 @@ function xaFpArgFixP(expr, pfix, funs) {
   if (al_truthy(xaStaticFixExprP(expr, pfix, funs))) {
     return true;
   } else if (symbolp(expr)) {
-    return xaFpPfixHasP(String(expr), pfix);
+    return xaFpPfixHasP(al_str(expr), pfix);
   } else {
     return null;
   }
@@ -24517,7 +24518,7 @@ function xaFpMergeArgs(args, pnames, flags, isself, pfix, funs, acc) {
     } else {
       const a0 = head(args);
       const pn = head(pnames);
-      if ((al_truthy(isself) && symbolp(a0) && al_equal(String(a0), pn))) {
+      if ((al_truthy(isself) && symbolp(a0) && al_equal(al_str(a0), pn))) {
         return xaFpMergeArgs(tail(args), tail(pnames), tail(flags), isself, pfix, funs, cons(1n, acc));
       } else if (al_truthy(xaFpArgFixP(a0, pfix, funs))) {
         return xaFpMergeArgs(tail(args), tail(pnames), tail(flags), isself, pfix, funs, cons(1n, acc));
@@ -24572,7 +24573,7 @@ function xaFpShadowSyms(syms, pfix) {
   if ((syms === null)) {
     return pfix;
   } else {
-    return xaFpShadowSyms(tail(syms), xaAvlPut(String(head(syms)), null, pfix));
+    return xaFpShadowSyms(tail(syms), xaAvlPut(al_str(head(syms)), null, pfix));
   }
 }
 
@@ -24581,7 +24582,7 @@ function xaFpSeedPfix(params, flags, acc) {
   if ((params === null)) {
     return acc;
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const is1 = (pairp(flags) && al_equal(head(flags), 1n));
     const rflags = (pairp(flags) ? tail(flags) : null);
     return xaFpSeedPfix(tail(params), rflags, xaAvlPut(pn, is1, acc));
@@ -24594,7 +24595,7 @@ function xaFpLetBodyPfix(bnds, outerpfix, mset, funs, npfix) {
     return npfix;
   } else {
     const b = head(bnds);
-    const vn = String(head(b));
+    const vn = al_str(head(b));
     const rhs = nth(1n, b);
     if (((xaSbHasP(vn, mset) === null) && al_truthy(xaFpArgFixP(rhs, outerpfix, funs)))) {
       return xaFpLetBodyPfix(tail(bnds), outerpfix, mset, funs, xaAvlPut(vn, true, npfix));
@@ -24610,7 +24611,7 @@ function xaFpPushLetstar(bnds, curpfix, mset, funs, stk) {
     return cons(curpfix, stk);
   } else {
     const b = head(bnds);
-    const vn = String(head(b));
+    const vn = al_str(head(b));
     const rhs = nth(1n, b);
     const s1 = cons(cons(rhs, curpfix), stk);
     const npfix = (
@@ -24632,7 +24633,7 @@ function xaFpScanLoop(stk, curfn, mset, mod, tbl) {
     const expr = head(top);
     const pfix = tail(top);
     if (symbolp(expr)) {
-      return xaFpScanLoop(rem, curfn, mset, mod, xaFpMarkEscape(String(expr), tbl));
+      return xaFpScanLoop(rem, curfn, mset, mod, xaFpMarkEscape(al_str(expr), tbl));
     } else if ((pairp(expr) === null)) {
       return xaFpScanLoop(rem, curfn, mset, mod, tbl);
     } else {
@@ -24672,7 +24673,7 @@ function xaFpScanLoop(stk, curfn, mset, mod, tbl) {
           }
           default:
           {
-            const hname = String(hd);
+            const hname = al_str(hd);
             if (((al_len(hname) > 0n) && (al_at(hname, 0n) === 95n))) {
               if (al_equal(hname, "__xa_vec_lit")) {
                 return xaFpScanLoop(rem, curfn, mset, mod, tbl);
@@ -24874,7 +24875,7 @@ function xaTypQuoteType(qv) {
   } else if (symbolp(qv)) {
     return "sym";
   } else if (pairp(qv)) {
-    if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+    if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
       return "vec";
     } else {
       return "pair";
@@ -24904,7 +24905,7 @@ function xaTypF64TestVars(stk, env, funs, mset, acc) {
     const truth = tail(head(stk));
     const rem = tail(stk);
     if ((pairp(test) && symbolp(head(test)))) {
-      const hn = String(head(test));
+      const hn = al_str(head(test));
       const args = tail(test);
       if (((al_truthy(truth) && al_equal(hn, "and")) || ((truth === null) && al_equal(hn, "or")))) {
         return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc);
@@ -24920,7 +24921,7 @@ function xaTypF64TestVars(stk, env, funs, mset, acc) {
         } else if (al_truthy(isnot)) {
           return xaTypF64TestVars(cons(cons(head(args), al_bool((truth === null))), rem), env, funs, mset, acc);
         } else {
-          const vn = String(head(args));
+          const vn = al_str(head(args));
           return xaTypF64TestVars(rem, env, funs, mset, ((al_truthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) === null)) ? cons(vn, acc) : acc));
         }
       } else {
@@ -24951,8 +24952,8 @@ function xaTypF64Refine(vars, env) {
 function xaStructMatchTestPair(test) {
   if ((pairp(test) &&
     symbolp(head(test)) &&
-    (al_equal(String(head(test)), "__xa_raw_f64_struct_p") ||
-      al_equal(String(head(test)), "__xa_raw_i64_struct_p")) &&
+    (al_equal(al_str(head(test)), "__xa_raw_f64_struct_p") ||
+      al_equal(al_str(head(test)), "__xa_raw_i64_struct_p")) &&
     al_equal(xaListLen(tail(test)), 3n) &&
     symbolp(nth(1n, test)))) {
     const qtag = nth(3n, test);
@@ -24960,9 +24961,9 @@ function xaStructMatchTestPair(test) {
       al_equal(head(qtag), sym("quote")) &&
       pairp(tail(qtag)) &&
       symbolp(nth(1n, qtag)))) {
-      const qs = String(nth(1n, qtag));
+      const qs = al_str(nth(1n, qtag));
       if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
-        return cons(String(nth(1n, test)), al_sub(qs, 9n, al_len(qs)));
+        return cons(al_str(nth(1n, test)), al_sub(qs, 9n, al_len(qs)));
       } else {
         return null;
       }
@@ -24971,32 +24972,32 @@ function xaStructMatchTestPair(test) {
     }
   } else if ((pairp(test) &&
     symbolp(head(test)) &&
-    al_equal(String(head(test)), "and") &&
+    al_equal(al_str(head(test)), "and") &&
     al_equal(xaListLen(tail(test)), 2n))) {
     const p1 = nth(1n, test);
     const p2 = nth(2n, test);
     if ((pairp(p1) &&
       symbolp(head(p1)) &&
-      (al_equal(String(head(p1)), "__xa_plain_vec_p") || al_equal(String(head(p1)), "__xa_b_vecp")) &&
+      (al_equal(al_str(head(p1)), "__xa_plain_vec_p") || al_equal(al_str(head(p1)), "__xa_b_vecp")) &&
       al_equal(xaListLen(tail(p1)), 1n) &&
       symbolp(nth(1n, p1)) &&
       pairp(p2) &&
       symbolp(head(p2)) &&
-      al_equal(String(head(p2)), "and") &&
+      al_equal(al_str(head(p2)), "and") &&
       al_equal(xaListLen(tail(p2)), 2n))) {
       const p2b = nth(2n, p2);
       if ((pairp(p2b) &&
         symbolp(head(p2b)) &&
-        al_equal(String(head(p2b)), "__xa_b_eq") &&
+        al_equal(al_str(head(p2b)), "__xa_b_eq") &&
         al_equal(xaListLen(tail(p2b)), 2n))) {
         const qtag = nth(2n, p2b);
         if ((pairp(qtag) &&
           al_equal(head(qtag), sym("quote")) &&
           pairp(tail(qtag)) &&
           symbolp(nth(1n, qtag)))) {
-          const qs = String(nth(1n, qtag));
+          const qs = al_str(nth(1n, qtag));
           if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
-            return cons(String(nth(1n, p1)), al_sub(qs, 9n, al_len(qs)));
+            return cons(al_str(nth(1n, p1)), al_sub(qs, 9n, al_len(qs)));
           } else {
             return null;
           }
@@ -25053,7 +25054,7 @@ function xaTypEnvBindParams(params, ptypes, env) {
   } else if ((ptypes === null)) {
     return xaTypEnvShadow(params, env);
   } else {
-    return xaTypEnvBindParams(tail(params), tail(ptypes), xaAvlPut(String(head(params)), head(ptypes), env));
+    return xaTypEnvBindParams(tail(params), tail(ptypes), xaAvlPut(al_str(head(params)), head(ptypes), env));
   }
 }
 
@@ -25128,7 +25129,7 @@ function xaTypEnvShadow(syms, env) {
     return env;
   } else {
     const nm = xaChkBinderName(head(syms));
-    return xaTypEnvShadow(tail(syms), ((nm === null) ? env : xaAvlPut(String(nm), 0n, env)));
+    return xaTypEnvShadow(tail(syms), ((nm === null) ? env : xaAvlPut(al_str(nm), 0n, env)));
   }
 }
 
@@ -25147,11 +25148,11 @@ function xaTypScanMsetLoop(stk, mset) {
       if ((symbolp(hd) === null)) {
         return xaTypScanMsetLoop(xaRevPrepend(expr, rem), mset);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaTypScanMsetLoop(rem, mset);
         } else if (al_equal(hn, "__xa_setq")) {
-          const nmset = ((pairp(args) && symbolp(head(args))) ? xaAvlPut(String(head(args)), true, mset) : mset);
+          const nmset = ((pairp(args) && symbolp(head(args))) ? xaAvlPut(al_str(head(args)), true, mset) : mset);
           return xaTypScanMsetLoop((pairp(tail(args)) ? cons(nth(1n, args), rem) : rem), nmset);
         } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
           return xaTypScanMsetLoop(xaRevPrepend(tail(args), xaPushMcRhss(head(args), rem)), mset);
@@ -25181,7 +25182,7 @@ function xaTypCondCatchAllP(test, lex, funs) {
   } else if (al_equal(test, true)) {
     return al_bool((xaAvlGet("t", lex) === null));
   } else {
-    const nm = String(test);
+    const nm = al_str(test);
     return (
       (al_equal(nm, "else") || al_equal(nm, "otherwise")) &&
       (al_bool((xaAvlGet(nm, lex) === null)) && al_bool((xaSbHasP(nm, funs) === null)))
@@ -25227,7 +25228,7 @@ function xaTypCondLocalNeverNilP(test, env, state, defer) {
   if (((test === null) || (symbolp(test) === null))) {
     return null;
   } else {
-    const nm = String(test);
+    const nm = al_str(test);
     const hit = xaAvlGet(nm, env);
     const stypes = nth(2n, state);
     return (
@@ -25325,11 +25326,11 @@ function xaTypVecStructSpec(hn, args, stypes) {
   if ((pairp(args) &&
     pairp(head(args)) &&
     symbolp(head(head(args))) &&
-    al_equal(String(head(head(args))), "quote") &&
+    al_equal(al_str(head(head(args))), "quote") &&
     pairp(tail(head(args))) &&
     (tail(tail(head(args))) === null) &&
     symbolp(nth(1n, head(args))))) {
-    const qs = stringDowncase(String(nth(1n, head(args))));
+    const qs = stringDowncase(al_str(nth(1n, head(args))));
     if (al_equal(qs, "__pvec")) {
       if ((al_equal(hn, "vec") && al_equal(xaListLen(args), 5n))) {
         return ["pvec", [0n, 0n, 0n, 0n]];
@@ -25365,7 +25366,7 @@ function xaTypVecStructSpec(hn, args, stypes) {
 function xaTypVecAdtSpec(hn, args, stypes) {
   if ((al_equal(hn, "vec") && pairp(args) && numberp(head(args)))) {
     const tagk = head(args);
-    const dstr = xaSbGetVal(("datatag:" + String(tagk)), stypes);
+    const dstr = xaSbGetVal(("datatag:" + al_str(tagk)), stypes);
     if ((dstr === null)) {
       return null;
     } else {
@@ -25491,7 +25492,7 @@ function xaTypVecsetStruct(val, args, env, rem, state) {
 function xaTypBodyIsRawI64RefP(body) {
   if ((pairp(body) && (tail(body) === null))) {
     const e = head(body);
-    return (pairp(e) && (symbolp(head(e)) && al_equal(String(head(e)), "__xa_raw_i64_ref")));
+    return (pairp(e) && (symbolp(head(e)) && al_equal(al_str(head(e)), "__xa_raw_i64_ref")));
   } else {
     return null;
   }
@@ -25502,7 +25503,7 @@ function xaTypBodyIsRawI64CtorP(body) {
   if ((pairp(body) && (tail(body) === null))) {
     const e = head(body);
     if ((pairp(e) && symbolp(head(e)))) {
-      const hn = String(head(e));
+      const hn = al_str(head(e));
       if (al_equal(hn, "__xa_raw_i64_struct")) {
         return true;
       } else if (al_equal(hn, "vec-set")) {
@@ -25694,7 +25695,7 @@ function xaTypEvalLet(isstar, args, env, kstk, state) {
       return xaTypEval(lastb, env, kstk, state);
     } else {
       const b0 = head(bnds);
-      const v0 = String(xaMacBndVar(b0));
+      const v0 = al_str(xaMacBndVar(b0));
       const fr = (al_truthy(isstar) ? [2n, v0, tail(bnds), lastb, env] : [1n, v0, tail(bnds), lastb, env, env]);
       return xaTypEval(nth(1n, b0), env, cons(fr, kstk), state);
     }
@@ -25712,7 +25713,7 @@ function xaTypEval(expr, env, kstk, state) {
   } else if (stringp(expr)) {
     return xaTypCont("str", kstk, state);
   } else if (symbolp(expr)) {
-    const nm = String(expr);
+    const nm = al_str(expr);
     const hit = xaAvlGet(nm, env);
     if ((al_bool((hit === null)) === null)) {
       return xaTypCont(tail(hit), kstk, state);
@@ -25729,7 +25730,7 @@ function xaTypEval(expr, env, kstk, state) {
     if ((symbolp(hd) === null)) {
       return xaTypCont(0n, kstk, state);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if (al_equal(hn, "quote")) {
         return xaTypCont(xaTypQuoteType(head(args)), kstk, state);
       } else if (al_equal(hn, "__xa_vec_lit")) {
@@ -25871,7 +25872,7 @@ function xaTypCont(val, kstk, state) {
         return xaTypEval(lastb, nenv, rem, state);
       } else {
         const bn = head(btodo);
-        const nvn = String(xaMacBndVar(bn));
+        const nvn = al_str(xaMacBndVar(bn));
         return xaTypEval(nth(1n, bn), oenv, cons([1n, nvn, tail(btodo), lastb, oenv, nenv], rem), state);
       }
     } else if (al_equal(kind, 2n)) {
@@ -25885,7 +25886,7 @@ function xaTypCont(val, kstk, state) {
         return xaTypEval(lastb, nenv, rem, state);
       } else {
         const bn = head(btodo);
-        const nvn = String(xaMacBndVar(bn));
+        const nvn = al_str(xaMacBndVar(bn));
         return xaTypEval(nth(1n, bn), nenv, cons([2n, nvn, tail(btodo), lastb, nenv], rem), state);
       }
     } else if (al_equal(kind, 3n)) {
@@ -26398,7 +26399,7 @@ function xaTypChkLetBnds(bnds, oenv, cenv, state, stk) {
     return cons(cenv, stk);
   } else {
     const b = head(bnds);
-    const vn = String(xaMacBndVar(b));
+    const vn = al_str(xaMacBndVar(b));
     const rhs = nth(1n, b);
     const tb = xaTypInferVal(rhs, oenv, state);
     const tbind = ((xaSbHasP(vn, nth(3n, state)) === null) ? tb : 0n);
@@ -26415,7 +26416,7 @@ function xaTypChkLetstarBnds(bnds, cenv, state, stk) {
     return cons(cenv, stk);
   } else {
     const b = head(bnds);
-    const vn = String(xaMacBndVar(b));
+    const vn = al_str(xaMacBndVar(b));
     const rhs = nth(1n, b);
     const tb = xaTypInferVal(rhs, cenv, state);
     const tbind = ((xaSbHasP(vn, nth(3n, state)) === null) ? tb : 0n);
@@ -26660,14 +26661,14 @@ function xaTypNullElseEnv(test, env, state) {
     pairp(tail(test)) &&
     (tail(tail(test)) === null) &&
     symbolp(nth(1n, test)))) {
-    const rhn = String(head(test));
+    const rhn = al_str(head(test));
     const bn = xaBiName(rhn);
     const unshad = al_or(
       xaBiAliasP(rhn),
       () => (al_bool((xaSbHasP(rhn, env) === null)) && al_bool((xaSbHasP(rhn, nth(5n, state)) === null)))
     );
     if ((al_equal(bn, "null") && al_truthy(unshad))) {
-      const vn = String(nth(1n, test));
+      const vn = al_str(nth(1n, test));
       const mset = nth(4n, state);
       const cur = (al_truthy(xaSbHasP(vn, mset)) ? 0n : xaTypEnvGet(vn, env));
       if ((stringp(cur) && (al_len(cur) >= 5n) && al_equal(al_sub(cur, 0n, 4n), "opt:"))) {
@@ -26690,20 +26691,20 @@ function xaTypPairpEnvLoop(stk, env, state) {
   } else {
     const c = head(stk);
     const rem = tail(stk);
-    if ((pairp(c) && symbolp(head(c)) && al_equal(String(head(c)), "and"))) {
+    if ((pairp(c) && symbolp(head(c)) && al_equal(al_str(head(c)), "and"))) {
       return xaTypPairpEnvLoop(xaRevPrepend(tail(c), rem), env, state);
     } else if ((pairp(c) &&
       symbolp(head(c)) &&
-      al_equal(xaBiName(String(head(c))), "pairp") &&
+      al_equal(xaBiName(al_str(head(c))), "pairp") &&
       pairp(tail(c)) &&
       (tail(tail(c)) === null) &&
       symbolp(nth(1n, c)))) {
-      const rhn = String(head(c));
+      const rhn = al_str(head(c));
       const unshad = al_or(
         xaBiAliasP(rhn),
         () => (al_bool((xaSbHasP(rhn, env) === null)) && al_bool((xaSbHasP(rhn, nth(5n, state)) === null)))
       );
-      const vn = String(nth(1n, c));
+      const vn = al_str(nth(1n, c));
       const mset = nth(4n, state);
       const cur = xaTypEnvGet(vn, env);
       return xaTypPairpEnvLoop(rem, (
@@ -26822,7 +26823,7 @@ function xaTypChkCall(hn, args, expr, env, exp, rem, state) {
 function xaTypChkSetq(args, env, exp, rem, state) {
   const rhs = (pairp(tail(args)) ? nth(1n, args) : null);
   const trhs = xaTypInferVal(rhs, env, state);
-  const tv = ((pairp(args) && symbolp(head(args))) ? xaTypEnvGet(String(head(args)), env) : 0n);
+  const tv = ((pairp(args) && symbolp(head(args))) ? xaTypEnvGet(al_str(head(args)), env) : 0n);
   if (((!(al_equal(tv, 0n))) && (!(al_truthy(xaTypCompatP(trhs, tv)))))) {
     throw new Error(("Type error in " + (head(state) + (": setq expected " + (xaTypName(tv) + (", got " + xaTypName(trhs)))))));
   } else if (((!(al_equal(exp, 0n))) && (!(al_truthy(xaTypCompatP(trhs, exp)))))) {
@@ -26951,7 +26952,7 @@ function xaTypChkLoop(stk, state) {
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
               if (al_equal(hn, "__xa_vec_lit")) {
                 if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
@@ -27403,7 +27404,7 @@ function xaGtypChkEffVarName(nm) {
  * demands a type, because the two live in different kinds and are substituted by different machinery.
  */
 function xaGtypKindErr(hs, param, arg, wantEff) {
-  throw new Error(("Type error: Type " + (hs + ((al_truthy(wantEff) ? " expects an effect argument for " : " expects a type argument for ") + (param + (", got " + String(arg)))))));
+  throw new Error(("Type error: Type " + (hs + ((al_truthy(wantEff) ? " expects an effect argument for " : " expects a type argument for ") + (param + (", got " + al_str(arg)))))));
 }
 
 /**
@@ -27463,7 +27464,7 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
   } else if (stringp(rawt)) {
     return xaGtypRawCont(xaGtypNormBase(rawt), tmap, st0, kstk);
   } else if (symbolp(rawt)) {
-    const low = stringDowncase(String(rawt));
+    const low = stringDowncase(al_str(rawt));
     const thit = xaAvlGet(low, tmap);
     if ((!(thit === null))) {
       return xaGtypRawCont(tail(thit), tmap, st0, kstk);
@@ -27476,7 +27477,7 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
       }
     }
   } else if ((pairp(rawt) && symbolp(head(rawt)))) {
-    const hs = stringDowncase(String(head(rawt)));
+    const hs = stringDowncase(al_str(head(rawt)));
     const tm = xaSbGetVal((" ?typmeta:" + hs), st0);
     if (((!(tm === null)) && (nth(0n, tm) > 0n))) {
       const args = tail(rawt);
@@ -27541,7 +27542,7 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
         return xaGtypRawEval(head(args), tmap, st0, cons([3n, null, tail(args)], kstk));
       }
     } else if ((al_equal(hs, "struct") && pairp(tail(rawt)) && symbolp(nth(1n, rawt)))) {
-      return xaGtypRawCont(("struct:" + stringDowncase(String(nth(1n, rawt)))), tmap, st0, kstk);
+      return xaGtypRawCont(("struct:" + stringDowncase(al_str(nth(1n, rawt)))), tmap, st0, kstk);
     } else {
       const args = tail(rawt);
       if ((args === null)) {
@@ -27640,7 +27641,7 @@ function xaGtypFreshTmapLoop(stk, alltp, tmap, gid) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const low = stringDowncase(String(x));
+      const low = stringDowncase(al_str(x));
       if (((!(xaSbHasP(low, alltp) === null)) && (xaSbHasP(low, tmap) === null))) {
         return xaGtypFreshTmapLoop(rem, alltp, xaAvlPut(low, ["uv", gid], tmap), (gid + 1n));
       } else {
@@ -27700,7 +27701,7 @@ function xaGtypUvKey(id) {
   if ((numberp(id) && (!f64p(id)))) {
     return id;
   } else {
-    return String(id);
+    return al_str(id);
   }
 }
 
@@ -28019,9 +28020,9 @@ function xaGtypFmtEvalN(tp, subst, kstk, n) {
       return xaGtypFmtContN(xaGtypFmtEff(d), subst, kstk, n1);
     } else if (al_truthy(xaGtypVnP(d))) {
       if (al_equal(nth(1n, d), "vec")) {
-        return xaGtypFmtEvalN(nth(2n, d), subst, cons([6n, "vec", String(nth(3n, d))], kstk), n1);
+        return xaGtypFmtEvalN(nth(2n, d), subst, cons([6n, "vec", al_str(nth(3n, d))], kstk), n1);
       } else {
-        return xaGtypFmtContN(("(" + (nth(1n, d) + (" " + (String(nth(3n, d)) + ")")))), subst, kstk, n1);
+        return xaGtypFmtContN(("(" + (nth(1n, d) + (" " + (al_str(nth(3n, d)) + ")")))), subst, kstk, n1);
       }
     } else {
       return xaGtypFmtContN("any", subst, kstk, n1);
@@ -29878,7 +29879,7 @@ function xaGtypEnvPutAlias(vn, tp, rhs, evalenv, mset, cenv) {
   const alias = (
     (symbolp(rhs) && (!(rhs === null)) && (xaSbHasP(vn, mset) === null))
       ? (() => {
-        const rnm = String(rhs);
+        const rnm = al_str(rhs);
         if (((!(al_equal(rnm, vn))) &&
           (xaSbHasP(rnm, mset) === null) &&
           al_truthy(xaSbHasP(rnm, head(evalenv))))) {
@@ -29920,7 +29921,7 @@ function xaGtypEnvBindParams(params, ptypes, env) {
   } else {
     const tp = ((ptypes === null) ? null : head(ptypes));
     const rp = ((ptypes === null) ? null : tail(ptypes));
-    return xaGtypEnvBindParams(tail(params), rp, xaGtypEnvPut(String(head(params)), tp, env));
+    return xaGtypEnvBindParams(tail(params), rp, xaGtypEnvPut(al_str(head(params)), tp, env));
   }
 }
 
@@ -29972,7 +29973,7 @@ function xaGtypAdtTagMemberLoop(ms, dstr, subst, hit) {
  * is neither or the tag cannot single one member out soundly.
  */
 function xaGtypAdtTagMember(vt, tagk, st0, subst) {
-  const dstr = xaSbGetVal(("datatag:" + String(tagk)), st0);
+  const dstr = xaSbGetVal(("datatag:" + al_str(tagk)), st0);
   const isopt = (pairp(vt) && al_equal(head(vt), "?"));
   const inner = (al_truthy(isopt) ? xaGtypDeref(nth(1n, vt), subst) : vt);
   if ((!stringp(dstr))) {
@@ -30004,7 +30005,7 @@ function xaGtypRefineAdtVar(vnm, tagk, env0, state, dyn) {
       const tname = (al_truthy(isgen) ? nth(1n, vt) : al_sub(vt, 7n, al_len(vt)));
       const targs = (al_truthy(isgen) ? nth(2n, vt) : null);
       const st0 = al_vec_ref(state, 3n);
-      const dthit = xaSbGetVal(("datatag:" + String(tagk)), st0);
+      const dthit = xaSbGetVal(("datatag:" + al_str(tagk)), st0);
       if (((!(dthit === null)) && al_equal(dthit, ("struct:" + tname)))) {
         const dhit = xaSbGetVal(("data:" + tname), st0);
         const tm = xaSbGetVal((" ?typmeta:" + tname), st0);
@@ -30059,7 +30060,7 @@ function xaGtypUnshadowedBiP(rawHn, env, state) {
 /** Extracts `(var-name . tag-int)` from an unshadowed ADT discriminant equality test `(eq|fx=|= (vec-ref v 0) k)`. */
 function xaGtypTagEqPair(condexpr, env, state) {
   if ((pairp(condexpr) && symbolp(head(condexpr)) && al_equal(xaListLen(tail(condexpr)), 2n))) {
-    const rhn = String(head(condexpr));
+    const rhn = al_str(head(condexpr));
     const hn = xaBiName(rhn);
     if (((al_equal(hn, "eq") || al_equal(hn, "fx=") || al_equal(hn, "=")) &&
       al_truthy(xaGtypUnshadowedBiP(rhn, env, state)))) {
@@ -30067,22 +30068,22 @@ function xaGtypTagEqPair(condexpr, env, state) {
       const b = nth(2n, condexpr);
       if ((pairp(a) &&
         symbolp(head(a)) &&
-        al_equal(xaBiName(String(head(a))), "vec-ref") &&
-        al_truthy(xaGtypUnshadowedBiP(String(head(a)), env, state)) &&
+        al_equal(xaBiName(al_str(head(a))), "vec-ref") &&
+        al_truthy(xaGtypUnshadowedBiP(al_str(head(a)), env, state)) &&
         al_equal(xaListLen(tail(a)), 2n) &&
         symbolp(nth(1n, a)) &&
         al_equal(nth(2n, a), 0n) &&
         numberp(b))) {
-        return cons(String(nth(1n, a)), b);
+        return cons(al_str(nth(1n, a)), b);
       } else if ((pairp(b) &&
         symbolp(head(b)) &&
-        al_equal(xaBiName(String(head(b))), "vec-ref") &&
-        al_truthy(xaGtypUnshadowedBiP(String(head(b)), env, state)) &&
+        al_equal(xaBiName(al_str(head(b))), "vec-ref") &&
+        al_truthy(xaGtypUnshadowedBiP(al_str(head(b)), env, state)) &&
         al_equal(xaListLen(tail(b)), 2n) &&
         symbolp(nth(1n, b)) &&
         al_equal(nth(2n, b), 0n) &&
         numberp(a))) {
-        return cons(String(nth(1n, b)), a);
+        return cons(al_str(nth(1n, b)), a);
       } else {
         return null;
       }
@@ -30648,7 +30649,7 @@ function xaGtypGenPredP(rhn, base, funs, st0) {
                                   ? (
                                     al_equal(nth(1n, p1), sym("v"))
                                       ? (
-                                        (al_equal(String(head(p1)), "__xa_plain_vec_p") || al_equal(xaBiName(String(head(p1))), "vecp"))
+                                        (al_equal(al_str(head(p1)), "__xa_plain_vec_p") || al_equal(xaBiName(al_str(head(p1))), "vecp"))
                                           ? (
                                             pairp(p2)
                                               ? (
@@ -30663,7 +30664,7 @@ function xaGtypGenPredP(rhn, base, funs, st0) {
                                                           (
                                                             symbolp(head(p2a)) &&
                                                             (
-                                                              al_equal(xaBiName(String(head(p2a))), "fx=") &&
+                                                              al_equal(xaBiName(al_str(head(p2a))), "fx=") &&
                                                               (
                                                                 al_equal(xaListLen(tail(p2a)), 2n) &&
                                                                 (
@@ -30673,7 +30674,7 @@ function xaGtypGenPredP(rhn, base, funs, st0) {
                                                                     (
                                                                       symbolp(head(nth(1n, p2a))) &&
                                                                       (
-                                                                        al_equal(xaBiName(String(head(nth(1n, p2a)))), "vec-len") &&
+                                                                        al_equal(xaBiName(al_str(head(nth(1n, p2a)))), "vec-len") &&
                                                                         (
                                                                           al_equal(xaListLen(tail(nth(1n, p2a))), 1n) &&
                                                                           (
@@ -30683,7 +30684,7 @@ function xaGtypGenPredP(rhn, base, funs, st0) {
                                                                               (
                                                                                 symbolp(head(p2b)) &&
                                                                                 (
-                                                                                  al_equal(xaBiName(String(head(p2b))), "eq") &&
+                                                                                  al_equal(xaBiName(al_str(head(p2b))), "eq") &&
                                                                                   (
                                                                                     al_equal(xaListLen(tail(p2b)), 2n) &&
                                                                                     (
@@ -30693,7 +30694,7 @@ function xaGtypGenPredP(rhn, base, funs, st0) {
                                                                                         (
                                                                                           symbolp(head(nth(1n, p2b))) &&
                                                                                           (
-                                                                                            al_equal(xaBiName(String(head(nth(1n, p2b)))), "vec-ref") &&
+                                                                                            al_equal(xaBiName(al_str(head(nth(1n, p2b)))), "vec-ref") &&
                                                                                             (
                                                                                               al_equal(xaListLen(tail(nth(1n, p2b))), 2n) &&
                                                                                               (al_equal(nth(1n, nth(1n, p2b)), sym("v")) && al_equal(nth(2n, nth(1n, p2b)), 0n))
@@ -30794,7 +30795,7 @@ function xaGtypNarrowEnvLoop(stk, env, state, dyn) {
     const rem = tail(stk);
     const mset = al_vec_ref(state, 4n);
     if ((symbolp(c) && (!(c === null)))) {
-      const vnm = String(c);
+      const vnm = al_str(c);
       const hit = (al_truthy(xaSbHasP(vnm, mset)) ? null : xaAvlGet(vnm, head(env)));
       if ((hit === null)) {
         return xaGtypNarrowEnvLoop(rem, env, state, dyn);
@@ -30809,7 +30810,7 @@ function xaGtypNarrowEnvLoop(stk, env, state, dyn) {
     } else if ((!(pairp(c) && symbolp(head(c))))) {
       return xaGtypNarrowEnvLoop(rem, env, state, dyn);
     } else {
-      const rhn = String(head(c));
+      const rhn = al_str(head(c));
       const bn = xaBiName(rhn);
       const args = tail(c);
       if ((al_equal(bn, "not") &&
@@ -30837,7 +30838,7 @@ function xaGtypNarrowEnvLoop(stk, env, state, dyn) {
         (tail(args) === null) &&
         symbolp(head(args)) &&
         (!(head(args) === null)))) {
-        const vnm = String(head(args));
+        const vnm = al_str(head(args));
         const hit = (al_truthy(xaSbHasP(vnm, mset)) ? null : xaAvlGet(vnm, head(env)));
         if ((hit === null)) {
           return xaGtypNarrowEnvLoop(rem, env, state, dyn);
@@ -30858,7 +30859,7 @@ function xaGtypNarrowEnvLoop(stk, env, state, dyn) {
           }
         }
       } else if ((pairp(args) && (tail(args) === null) && symbolp(head(args)) && (!(head(args) === null)))) {
-        const vnm = String(head(args));
+        const vnm = al_str(head(args));
         const hit = (al_truthy(xaSbHasP(vnm, mset)) ? null : xaAvlGet(vnm, head(env)));
         if ((hit === null)) {
           return xaGtypNarrowEnvLoop(rem, env, state, dyn);
@@ -30956,7 +30957,7 @@ function xaGtypCaseArmEnv(scrut, cl, env, state, dyn) {
       pairp(scrut) &&
       (
         symbolp(head(scrut)) &&
-        (al_equal(String(head(scrut)), "if") && al_equal(xaListLen(tail(scrut)), 3n))
+        (al_equal(al_str(head(scrut)), "if") && al_equal(xaListLen(tail(scrut)), 3n))
       )
     );
     const s0 = (
@@ -30964,14 +30965,14 @@ function xaGtypCaseArmEnv(scrut, cl, env, state, dyn) {
         ? (((tagk >= 0n) && al_equal(nth(3n, scrut), -1n)) ? nth(2n, scrut) : null)
         : scrut
     );
-    const rhn = ((pairp(s0) && symbolp(head(s0))) ? String(head(s0)) : "");
+    const rhn = ((pairp(s0) && symbolp(head(s0))) ? al_str(head(s0)) : "");
     const shn = xaBiName(rhn);
     if ((al_equal(shn, "vec-ref") &&
       al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
       al_equal(xaListLen(tail(s0)), 2n) &&
       symbolp(nth(1n, s0)) &&
       al_equal(nth(2n, s0), 0n))) {
-      return xaGtypRefineAdtVar(String(nth(1n, s0)), tagk, env, state, dyn);
+      return xaGtypRefineAdtVar(al_str(nth(1n, s0)), tagk, env, state, dyn);
     } else {
       return env;
     }
@@ -31035,7 +31036,7 @@ function xaGtypLitCtorExprP(e, env, state) {
               ? (
                 (!(head(e) === null))
                   ? (() => {
-                    const hs = stringDowncase(String(head(e)));
+                    const hs = stringDowncase(al_str(head(e)));
                     if ((al_equal(hs, "list") || al_equal(hs, "vec"))) {
                       return xaGtypBuiltinHeadP(hs, env, state);
                     } else if (al_equal(hs, "quote")) {
@@ -31356,11 +31357,11 @@ function xaGtypEvalVec(hn, args_orig, arg_vals, state, dyn) {
   if ((pairp(args_orig) &&
     pairp(head(args_orig)) &&
     symbolp(head(head(args_orig))) &&
-    al_equal(String(head(head(args_orig))), "quote") &&
+    al_equal(al_str(head(head(args_orig))), "quote") &&
     pairp(tail(head(args_orig))) &&
     (tail(tail(head(args_orig))) === null) &&
     symbolp(nth(1n, head(args_orig))))) {
-    const qs = stringDowncase(String(nth(1n, head(args_orig))));
+    const qs = stringDowncase(al_str(nth(1n, head(args_orig))));
     if ((al_equal(qs, "__pvec") && al_equal(hn, "vec") && al_equal(xaListLen(args_orig), 5n))) {
       return cons("pvec", dyn);
     } else if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
@@ -31424,7 +31425,7 @@ function xaGtypEvalVec(hn, args_orig, arg_vals, state, dyn) {
     }
   } else if ((al_equal(hn, "vec") && pairp(args_orig) && numberp(head(args_orig)))) {
     const tagk = head(args_orig);
-    const dstr = xaSbGetVal(("datatag:" + String(tagk)), st0);
+    const dstr = xaSbGetVal(("datatag:" + al_str(tagk)), st0);
     if ((dstr === null)) {
       return xaGtypEvalVecElems(arg_vals, dyn);
     } else {
@@ -31586,7 +31587,7 @@ function xaGtypVecnDeclIdx(t0, args_orig) {
  */
 function xaGtypChkVecnIdx(hn, idx, n, state) {
   if ((numberp(idx) && (f64p(idx) === null) && ((idx < (0n - n)) || (idx >= n)))) {
-    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": index " + (String(idx) + (" out of bounds for " + (hn + (" on a length-" + String(n) + " vector"))))))));
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": index " + (al_str(idx) + (" out of bounds for " + (hn + (" on a length-" + al_str(n) + " vector"))))))));
   } else {
     return true;
   }
@@ -31675,7 +31676,7 @@ function xaGtypLitListLen(x, env, state) {
     return 0n;
   } else if ((pairp(x) === null)) {
     return null;
-  } else if ((symbolp(head(x)) && al_equal(String(head(x)), "quote") && al_equal(xaListLen(tail(x)), 1n))) {
+  } else if ((symbolp(head(x)) && al_equal(al_str(head(x)), "quote") && al_equal(xaListLen(tail(x)), 1n))) {
     const q = nth(1n, x);
     if ((pairp(q) && al_truthy(xaProperListP(q)))) {
       return xaListLen(q);
@@ -31684,8 +31685,8 @@ function xaGtypLitListLen(x, env, state) {
     }
   } else if ((symbolp(head(x)) &&
     al_truthy(xaProperListP(x)) &&
-    al_equal(xaBiName(String(head(x))), "list") &&
-    al_truthy(xaGtypUnshadowedBiP(String(head(x)), env, state)))) {
+    al_equal(xaBiName(al_str(head(x))), "list") &&
+    al_truthy(xaGtypUnshadowedBiP(al_str(head(x)), env, state)))) {
     return xaListLen(tail(x));
   } else {
     return null;
@@ -31926,7 +31927,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
     if ((numberp(idx) && (!f64p(idx)))) {
       const ridx = ((idx < 0n) ? (n + idx) : idx);
       if (((ridx < 0n) || (ridx >= n))) {
-        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": tuple index " + (String(idx) + (" out of bounds for " + (String(n) + "-tuple")))))));
+        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": tuple index " + (al_str(idx) + (" out of bounds for " + (al_str(n) + "-tuple")))))));
       } else {
         return cons(xaGtypResolveEval(nth(ridx, ts), head(dyn1), null), dyn1);
       }
@@ -31985,7 +31986,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
     throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to vec-ref expected vec, got " + xaGtypFmtEval(t0, head(dyn), null)))));
   } else if ((numberp(idx) && (idx >= 1n))) {
     const dyn1 = xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], ["i64"], state, dyn);
-    const vhit = ((symbolp(arg0) && (!(tail(env) === null))) ? xaAvlGet(String(arg0), tail(env)) : null);
+    const vhit = ((symbolp(arg0) && (!(tail(env) === null))) ? xaAvlGet(al_str(arg0), tail(env)) : null);
     if (((!(vhit === null)) && (idx <= xaListLen(tail(vhit))))) {
       return cons(nth((idx - 1n), tail(vhit)), dyn1);
     } else if ((pairp(t0) && al_equal(head(t0), "g"))) {
@@ -32197,7 +32198,7 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
     if ((numberp(idx) && (!f64p(idx)))) {
       const ridx = ((idx < 0n) ? (n + idx) : idx);
       if (((ridx < 0n) || (ridx >= n))) {
-        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": tuple index " + (String(idx) + (" out of bounds for " + (String(n) + "-tuple")))))));
+        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": tuple index " + (al_str(idx) + (" out of bounds for " + (al_str(n) + "-tuple")))))));
       } else {
         const dyn2 = xaGtypChkArgPairs(hn, [tval], [nth(ridx, ts)], state, dyn1);
         return cons(xaGtypResolveEval(t0, head(dyn2), null), dyn2);
@@ -32292,7 +32293,7 @@ function xaGtypQuoteEval(qv, kstk, dyn) {
   } else if (symbolp(qv)) {
     return xaGtypQuoteCont("sym", kstk, dyn);
   } else if (pairp(qv)) {
-    if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+    if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
       const elems = tail(qv);
       if ((elems === null)) {
         const gid = tail(dyn);
@@ -33476,7 +33477,7 @@ function xaGtypFreshUvsEval(tp, tmap, uvmap, kstk, gid) {
     const th = xaAvlGet(nth(1n, tp), tmap);
     return xaGtypFreshUvsCont(((th === null) ? tp : tail(th)), tmap, uvmap, kstk, gid);
   } else if ((pairp(tp) && al_equal(head(tp), "uv"))) {
-    const uk = String(nth(1n, tp));
+    const uk = al_str(nth(1n, tp));
     const uh = xaAvlGet(uk, uvmap);
     if ((!(uh === null))) {
       return xaGtypFreshUvsCont(tail(uh), tmap, uvmap, kstk, gid);
@@ -33571,7 +33572,7 @@ function xaGtypInstPolyCont(val, min_gid, uvmap, kstk, gid) {
 /** Instantiates only lambda-local unification variables (`uid >= min_gid`) of a let-bound polymorphic function type. */
 function xaGtypInstPolyEval(tp, min_gid, uvmap, kstk, gid) {
   if ((pairp(tp) && al_equal(head(tp), "uv") && (nth(1n, tp) >= min_gid))) {
-    const uk = String(nth(1n, tp));
+    const uk = al_str(nth(1n, tp));
     const uh = xaAvlGet(uk, uvmap);
     if ((!(uh === null))) {
       return xaGtypInstPolyCont(tail(uh), min_gid, uvmap, kstk, gid);
@@ -34462,7 +34463,7 @@ function xaGtypLamEffHoArg(targ, shad, env, state, subst, rem, mask, evs) {
     const nshad = xaSymSetAddList(nth(1n, lh), shad);
     return [xaPushExprsWith(nshad, rem, nth(4n, lh)), mask, evs];
   } else if (symbolp(targ)) {
-    const tn = String(targ);
+    const tn = al_str(targ);
     if (al_truthy(xaSbHasP(tn, shad))) {
       return null;
     } else if ((!(xaAvlGet(tn, head(env)) === null))) {
@@ -34518,7 +34519,7 @@ function xaGtypRawtHasEvarP(stk, efdecl) {
     const t0 = head(stk);
     const rem = tail(stk);
     if ((pairp(t0) && al_truthy(xaProperListP(t0)) && symbolp(head(t0)))) {
-      const hs = stringDowncase(String(head(t0)));
+      const hs = stringDowncase(al_str(head(t0)));
       const as = tail(t0);
       if ((al_equal(hs, "fn") && al_equal(xaListLen(as), 3n) && al_truthy(xaProperListP(nth(0n, as))))) {
         const pe = xaParseFnTypeEff(nth(2n, as), null, null);
@@ -34597,7 +34598,7 @@ function xaGtypLamEffTyFold(stk, efdecl, subst, mask, evs) {
     } else if ((!(pairp(rawp) && al_truthy(xaProperListP(rawp)) && symbolp(head(rawp))))) {
       return null;
     } else {
-      const hs0 = stringDowncase(String(head(rawp)));
+      const hs0 = stringDowncase(al_str(head(rawp)));
       const hs = (((al_len(hs0) > 1n) && al_equal(al_at(hs0, 0n), 33n)) ? al_sub(hs0, 1n, al_len(hs0)) : hs0);
       const as = tail(rawp);
       if ((al_equal(hs, "fn") && al_equal(xaListLen(as), 3n) && al_truthy(xaProperListP(nth(0n, as))))) {
@@ -34701,25 +34702,25 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
     } else if ((pairp(arg) &&
       al_truthy(xaProperListP(arg)) &&
       symbolp(head(arg)) &&
-      al_equal(String(head(arg)), "if") &&
+      al_equal(al_str(head(arg)), "if") &&
       al_equal(xaListLen(tail(arg)), 3n))) {
       return xaGtypLamEffPolyWork(cons(cons(rawp, nth(2n, arg)), cons(cons(rawp, nth(3n, arg)), srem)), efdecl, shad, env, state, subst, cons(cons(nth(1n, arg), shad), rem), mask, evs);
     } else if ((pairp(arg) &&
       al_truthy(xaProperListP(arg)) &&
       symbolp(head(arg)) &&
-      al_equal(String(head(arg)), "progn") &&
+      al_equal(al_str(head(arg)), "progn") &&
       pairp(tail(arg)))) {
       const pgr = xaGtypLamEffPushProgn(tail(arg), shad, rem);
       return xaGtypLamEffPolyWork(cons(cons(rawp, head(pgr)), srem), efdecl, shad, env, state, subst, tail(pgr), mask, evs);
     } else if ((!(pairp(rawp) && al_truthy(xaProperListP(rawp)) && symbolp(head(rawp))))) {
       return null;
     } else {
-      const hs0 = stringDowncase(String(head(rawp)));
+      const hs0 = stringDowncase(al_str(head(rawp)));
       const hs = (((al_len(hs0) > 1n) && al_equal(al_at(hs0, 0n), 33n)) ? al_sub(hs0, 1n, al_len(hs0)) : hs0);
       const as = tail(rawp);
       const lhit = (
-        (symbolp(arg) && (!(arg === null)) && (xaSbHasP(String(arg), shad) === null))
-          ? xaAvlGet(String(arg), head(env))
+        (symbolp(arg) && (!(arg === null)) && (xaSbHasP(al_str(arg), shad) === null))
+          ? xaAvlGet(al_str(arg), head(env))
           : null
       );
       if ((al_equal(hs, "fn") && al_equal(xaListLen(as), 3n) && al_truthy(xaProperListP(nth(0n, as))))) {
@@ -34766,7 +34767,7 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
             return xaGtypLamEffPolyWork(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr));
           }
         } else if ((pairp(arg) && al_truthy(xaProperListP(arg)) && symbolp(head(arg)))) {
-          const ahn = String(head(arg));
+          const ahn = al_str(head(arg));
           const abn = xaBiName(ahn);
           if ((al_truthy(xaSbHasP(ahn, shad)) ||
             al_truthy(xaSbHasP(ahn, al_vec_ref(state, 1n))) ||
@@ -34792,7 +34793,7 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
             return xaGtypLamEffPolyWork(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr));
           }
         } else if ((pairp(arg) && al_truthy(xaProperListP(arg)) && symbolp(head(arg)))) {
-          const ahn = String(head(arg));
+          const ahn = al_str(head(arg));
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
@@ -34818,7 +34819,7 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
           al_truthy(xaProperListP(arg)) &&
           symbolp(head(arg)) &&
           al_equal(xaListLen(tail(arg)), 2n))) {
-          const ahn = String(head(arg));
+          const ahn = al_str(head(arg));
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
@@ -34844,7 +34845,7 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
           al_truthy(xaProperListP(arg)) &&
           symbolp(head(arg)) &&
           al_equal(xaListLen(tail(arg)), xaListLen(as)))) {
-          const ahn = String(head(arg));
+          const ahn = al_str(head(arg));
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
@@ -34913,7 +34914,7 @@ function xaGtypLamEffLoop(stk, env, state, subst, mask, evs) {
       if ((symbolp(hd) === null)) {
         return null;
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaGtypLamEffLoop(rem, env, state, subst, mask, evs);
         } else if (al_equal(hn, "let")) {
@@ -35026,7 +35027,7 @@ function xaGtypLamEffLoop(stk, env, state, subst, mask, evs) {
                 (tail(args) === null) &&
                 pairp(head(args)) &&
                 symbolp(head(head(args))) &&
-                al_equal(String(head(head(args))), "__xa_par_vec"))) {
+                al_equal(al_str(head(head(args))), "__xa_par_vec"))) {
                 const pr = xaGtypLamEffParVec(tail(head(args)), shad, env, state, subst, rem, m0, evs);
                 if ((pr === null)) {
                   return null;
@@ -35124,16 +35125,16 @@ function xaGtypAllocLamParams(rawps, env, gid, acc, state, checkStrict) {
         return xaGtypAllocLamParams(tail(rawps), env, gid, acc, state, checkStrict);
       } else {
         const lt = ["g", "list", [null]];
-        return xaGtypAllocLamParams(tail(tail(rawps)), xaGtypEnvPut(String(rp), lt, env), gid, cons(lt, acc), state, checkStrict);
+        return xaGtypAllocLamParams(tail(tail(rawps)), xaGtypEnvPut(al_str(rp), lt, env), gid, cons(lt, acc), state, checkStrict);
       }
     } else if (pairp(p)) {
-      const nm = String(head(p));
+      const nm = al_str(head(p));
       const rawt = nth(1n, p);
       const _v = xaGtypValidateBinderType(rawt, state);
       const pt = xaGtypRawEval(rawt, al_vec_ref(state, 7n), st0, null);
       return xaGtypAllocLamParams(tail(rawps), xaGtypEnvPut(nm, pt, env), gid, cons(pt, acc), state, checkStrict);
     } else {
-      const nm = String(p);
+      const nm = al_str(p);
       if (al_truthy(strictP)) {
         throw new Error(("Strict type error in " + (al_vec_ref(state, 0n) + (": untyped lambda parameter " + nm))));
       } else {
@@ -35159,7 +35160,7 @@ function xaGtypBindLamExpected(rawps, fps, env, state, dyn) {
     if (al_truthy(xaRestMarkerP(p))) {
       return xaGtypBindLamExpected(tail(rawps), fps, env, state, dyn);
     } else if (pairp(p)) {
-      const nm = String(head(p));
+      const nm = al_str(head(p));
       const rawt = nth(1n, p);
       const _v = xaGtypValidateBinderType(rawt, state);
       const pt = xaGtypRawEval(rawt, al_vec_ref(state, 7n), st0, null);
@@ -35170,7 +35171,7 @@ function xaGtypBindLamExpected(rawps, fps, env, state, dyn) {
         throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": lambda parameter " + (nm + (" declared " + (xaGtypFmtEval(pt, head(dyn), null) + (" incompatible with expected " + xaGtypFmtEval(fp, head(dyn), null)))))))));
       }
     } else {
-      const nm = String(p);
+      const nm = al_str(p);
       const dfp = xaGtypDeref(fp, head(dyn));
       if ((al_truthy(strictP) && (dfp === null))) {
         throw new Error(("Strict type error in " + (al_vec_ref(state, 0n) + (": untyped lambda parameter " + nm))));
@@ -35190,7 +35191,7 @@ function xaGtypBindMvletSlots(vars, ts, env, state, dyn) {
     return cons(env, dyn);
   } else {
     const v = head(vars);
-    const nm = String(xaChkBinderName(v));
+    const nm = al_str(xaChkBinderName(v));
     const st = (pairp(ts) ? head(ts) : "nil");
     const rts = (pairp(ts) ? tail(ts) : null);
     const st0 = al_vec_ref(state, 3n);
@@ -35225,7 +35226,7 @@ function xaGtypBindMvletAny(vars, prod, env, state, dyn) {
     return cons(env, dyn);
   } else {
     const v = head(vars);
-    const nm = String(xaChkBinderName(v));
+    const nm = al_str(xaChkBinderName(v));
     const st0 = al_vec_ref(state, 3n);
     if (pairp(v)) {
       const rawt = nth(1n, v);
@@ -35258,7 +35259,7 @@ function xaGtypBindMvlet(vars, pt, env, state, dyn) {
     const nts = xaListLen(ts);
     const expl = al_bool((!(xaNthSafe(2n, dpt) === null)));
     if (((!(al_equal(nvars, nts))) && (al_truthy(hasAnn) || al_truthy(strictP) || al_truthy(expl)))) {
-      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let expected " + (String(nvars) + (" values, got " + String(nts)))))));
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let expected " + (al_str(nvars) + (" values, got " + al_str(nts)))))));
     } else {
       return xaGtypBindMvletSlots(vars, ts, env, state, dyn);
     }
@@ -35271,7 +35272,7 @@ function xaGtypBindMvlet(vars, pt, env, state, dyn) {
   } else if (al_equal(nvars, 1n)) {
     return xaGtypBindMvletSlots(vars, [dpt], env, state, dyn);
   } else if ((al_truthy(hasAnn) || al_truthy(strictP))) {
-    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let expected " + (String(nvars) + (" values, got single value " + xaGtypFmtEval(dpt, head(dyn), null)))))));
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let expected " + (al_str(nvars) + (" values, got single value " + xaGtypFmtEval(dpt, head(dyn), null)))))));
   } else {
     return xaGtypBindMvletSlots(vars, [dpt], env, state, dyn);
   }
@@ -35431,7 +35432,7 @@ function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
     const want = xaListLen(fps);
     const got = xaListLen(arg_vals);
     if ((!(al_equal(want, got)))) {
-      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": call to " + (callee + (" expects " + (String(want) + ((al_equal(want, 1n) ? " argument, got " : " arguments, got ") + String(got)))))))));
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": call to " + (callee + (" expects " + (al_str(want) + ((al_equal(want, 1n) ? " argument, got " : " arguments, got ") + al_str(got)))))))));
     } else {
       const evs = xaGtypEvarsMinus(((feff === null) ? null : nth(2n, feff)), xaGtypScopeEvars(state), null);
       const hasEv = pairp(evs);
@@ -35528,7 +35529,7 @@ function xaGtypFirstUntypedParam(rawps) {
   } else if (al_truthy(xaRestMarkerP(head(rawps)))) {
     return xaGtypFirstUntypedParam(tail(rawps));
   } else if (symbolp(head(rawps))) {
-    return String(head(rawps));
+    return al_str(head(rawps));
   } else {
     return xaGtypFirstUntypedParam(tail(rawps));
   }
@@ -35541,7 +35542,7 @@ function xaGtypFirstUnconcreteParam(rawps, fps, subst) {
   } else if (symbolp(head(rawps))) {
     const ft = (pairp(fps) ? xaGtypDeref(head(fps), subst) : null);
     if (((ft === null) || (pairp(ft) && al_equal(head(ft), "uv")))) {
-      return String(head(rawps));
+      return al_str(head(rawps));
     } else {
       return xaGtypFirstUnconcreteParam(tail(rawps), (pairp(fps) ? tail(fps) : null), subst);
     }
@@ -35571,7 +35572,7 @@ function xaGtypChkStrictLamArgs(args_orig, exps, state, dyn) {
     const ao = head(args_orig);
     const et = (pairp(exps) ? xaGtypUnwrapOpt(head(exps), head(dyn)) : null);
     const rexp = (pairp(exps) ? tail(exps) : null);
-    if ((pairp(ao) && symbolp(head(ao)) && al_equal(String(head(ao)), "lambda") && pairp(tail(ao)))) {
+    if ((pairp(ao) && symbolp(head(ao)) && al_equal(al_str(head(ao)), "lambda") && pairp(tail(ao)))) {
       const rawps = nth(1n, ao);
       const bad = (
         (pairp(et) && al_equal(head(et), "fn") && al_equal(xaListLen(rawps), xaListLen(nth(1n, et))))
@@ -35603,7 +35604,7 @@ function xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn) 
       al_equal(head(et), "fn") &&
       pairp(ao) &&
       symbolp(head(ao)) &&
-      al_equal(String(head(ao)), "lambda") &&
+      al_equal(al_str(head(ao)), "lambda") &&
       pairp(tail(ao)) &&
       pairp(tail(tail(ao))) &&
       al_equal(xaListLen(nth(1n, ao)), xaListLen(nth(1n, et))))) {
@@ -35702,8 +35703,8 @@ function xaGtypChkWorkersPure(hn, wts, state, dyn) {
 function xaGtypApplyVecElem(args_orig, arg_vals, env, state, subst) {
   if ((pairp(args_orig) &&
     symbolp(head(args_orig)) &&
-    al_equal(xaBiName(String(head(args_orig))), "vec") &&
-    al_truthy(xaGtypBuiltinHeadP(String(head(args_orig)), env, state)))) {
+    al_equal(xaBiName(al_str(head(args_orig))), "vec") &&
+    al_truthy(xaGtypBuiltinHeadP(al_str(head(args_orig)), env, state)))) {
     const lt = xaGtypDeref(nth(1n, arg_vals), subst);
     if ((pairp(lt) &&
       al_equal(head(lt), "g") &&
@@ -35801,7 +35802,7 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
           const cexp2 = ["fn", [tret, xaGtypResolveEval(ub, head(dyn3), null)], uret2];
           const c0 = nth(1n, args_orig);
           const dyn4a = cons(head(dyn3), (gid4 + 1n));
-          if ((pairp(c0) && symbolp(head(c0)) && al_equal(String(head(c0)), "lambda"))) {
+          if ((pairp(c0) && symbolp(head(c0)) && al_equal(al_str(head(c0)), "lambda"))) {
             return xaGtypRefineLambdaArgs(hn, [c0], [nth(1n, arg_vals)], [cexp2], env, state, dyn4a);
           } else {
             return xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], [cexp2], state, dyn4a);
@@ -35853,7 +35854,7 @@ function xaGtypCollectUvsLoop(stk, acc) {
     if ((!pairp(x))) {
       return xaGtypCollectUvsLoop(rem, acc);
     } else if (al_equal(head(x), "uv")) {
-      return xaGtypCollectUvsLoop(rem, xaAvlPut(String(nth(1n, x)), true, acc));
+      return xaGtypCollectUvsLoop(rem, xaAvlPut(al_str(nth(1n, x)), true, acc));
     } else {
       return xaGtypCollectUvsLoop(cons(head(x), cons(tail(x), rem)), acc);
     }
@@ -35865,7 +35866,7 @@ function xaGtypEraseUvsetEval(t0, uvset, kstk) {
   if ((!pairp(t0))) {
     return xaGtypEraseUvsetCont(t0, uvset, kstk);
   } else if (al_equal(head(t0), "uv")) {
-    return xaGtypEraseUvsetCont((al_truthy(xaSbHasP(String(nth(1n, t0)), uvset)) ? null : t0), uvset, kstk);
+    return xaGtypEraseUvsetCont((al_truthy(xaSbHasP(al_str(nth(1n, t0)), uvset)) ? null : t0), uvset, kstk);
   } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
     const as = nth(2n, t0);
     if ((as === null)) {
@@ -36307,7 +36308,7 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
     (tail(arg_vals) === null) &&
     al_truthy(xaGtypBuiltinHeadP(hn, env, state)) &&
     al_truthy(xaGtypFnArityPosP(head(arg_vals), dyn)))) {
-    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (String(xaListLen(nth(1n, xaGtypDeref(head(arg_vals), head(dyn))))) + "-arg function")))));
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (al_str(xaListLen(nth(1n, xaGtypDeref(head(arg_vals), head(dyn))))) + "-arg function")))));
   } else if (al_equal(hn, "__xa_par_vec")) {
     const _wp = xaGtypChkWorkersPure("par-let", arg_vals, state, dyn);
     return cons(xaGtypParVecSlots(arg_vals, head(dyn), null), dyn);
@@ -36592,7 +36593,7 @@ function xaGtypCondLocalNeverNilP(test, env, state, subst) {
   if (((test === null) || (symbolp(test) === null))) {
     return null;
   } else {
-    const nm = String(test);
+    const nm = al_str(test);
     const hit = xaAvlGet(nm, head(env));
     return (
       (!(hit === null))
@@ -36681,7 +36682,7 @@ function xaGtypTailLambdaP(stk) {
     const e = head(stk);
     const rem = tail(stk);
     if ((pairp(e) && symbolp(head(e)) && al_truthy(xaProperListP(e)))) {
-      const hn = String(head(e));
+      const hn = al_str(head(e));
       const args = tail(e);
       if (al_equal(hn, "lambda")) {
         return true;
@@ -36753,7 +36754,7 @@ function xaGtypEvalUniq(args, env, kstk, state, dyn) {
       al_equal(head(declt), "fn") &&
       pairp(rhs) &&
       symbolp(head(rhs)) &&
-      al_equal(String(head(rhs)), "lambda") &&
+      al_equal(al_str(head(rhs)), "lambda") &&
       pairp(tail(rhs)))) {
       const lh = xaParseLambdaHdr(tail(rhs));
       const rawps = nth(0n, lh);
@@ -36764,7 +36765,7 @@ function xaGtypEvalUniq(args, env, kstk, state, dyn) {
       const fret = nth(2n, declt);
       const deff = xaGtypFnEff(declt);
       if ((!(al_equal(xaListLen(rawps), xaListLen(fps))))) {
-        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": let binding expected " + (xaGtypFmtEval(declt, head(dyn), null) + (", got " + (String(xaListLen(rawps)) + "-arg lambda")))))));
+        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": let binding expected " + (xaGtypFmtEval(declt, head(dyn), null) + (", got " + (al_str(xaListLen(rawps)) + "-arg lambda")))))));
       } else {
         const br = xaGtypBindLamExpected(rawps, fps, env, state, dyn);
         const nenv = head(br);
@@ -36798,18 +36799,18 @@ function xaGtypEvalUniq(args, env, kstk, state, dyn) {
     } else if (((!(declt === null)) &&
       pairp(rhs) &&
       symbolp(head(rhs)) &&
-      (al_truthy(xaStrIn(String(head(rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) ||
-        (al_equal(String(head(rhs)), "lambda") &&
+      (al_truthy(xaStrIn(al_str(head(rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) ||
+        (al_equal(al_str(head(rhs)), "lambda") &&
           al_truthy((() => {
             const u = xaGtypUnwrapOpt(declt, head(dyn));
             return (pairp(u) && al_equal(head(u), "fn"));
           })())) ||
-        (al_equal(String(head(rhs)), "vec") &&
+        (al_equal(al_str(head(rhs)), "vec") &&
           al_truthy((() => {
             const u = xaGtypUnwrapOpt(declt, head(dyn));
             return (pairp(u) && (al_equal(head(u), "g") && al_equal(nth(1n, u), "tuple")));
           })())) ||
-        (al_equal(String(head(rhs)), "values") && pairp(declt) && al_equal(head(declt), "values"))))) {
+        (al_equal(al_str(head(rhs)), "values") && pairp(declt) && al_equal(head(declt), "values"))))) {
       const dyn1 = xaGtypChkLoop([[rhs, env, declt]], state, dyn);
       return xaGtypCont(xaGtypResolveEval(declt, head(dyn1), null), env, kstk, state, dyn1);
     } else {
@@ -36836,7 +36837,7 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
   } else if (stringp(expr)) {
     return xaGtypCont("str", env, kstk, state, dyn);
   } else if (symbolp(expr)) {
-    const nm = String(expr);
+    const nm = al_str(expr);
     const lex = head(env);
     const typ = xaSbGetVal(nm, lex);
     if (al_truthy(typ)) {
@@ -36888,7 +36889,7 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
               return xaGtypEval(bprog, env, kstk, state, dyn);
             } else {
               const b0 = head(bnds);
-              const v0 = String(xaMacBndVar(b0));
+              const v0 = al_str(xaMacBndVar(b0));
               const r0 = nth(1n, b0);
               const bgid = tail(dyn);
               const fr = (
@@ -37016,7 +37017,7 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
         }
         default:
         {
-          const hn = String(hd);
+          const hn = al_str(hd);
           if (al_equal(hn, "__xa_vec_lit")) {
             const qr = xaGtypQuoteEval(expr, null, dyn);
             return xaGtypCont(head(qr), env, kstk, state, tail(qr));
@@ -37037,10 +37038,10 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
             (tail(args) === null) &&
             pairp(head(args)) &&
             symbolp(head(head(args))) &&
-            al_equal(String(head(head(args))), "lambda"))) {
+            al_equal(al_str(head(head(args))), "lambda"))) {
             const lps = (pairp(tail(head(args))) ? nth(1n, head(args)) : null);
             if (pairp(lps)) {
-              throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (String(xaListLen(lps)) + "-arg lambda")))));
+              throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (al_str(xaListLen(lps)) + "-arg lambda")))));
             } else {
               return xaGtypEval(head(args), env, cons([12n, "vec", env], kstk), state, dyn);
             }
@@ -37136,7 +37137,7 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
           return xaGtypEval(bprog, nenv, rem, state, dyn);
         } else {
           const bn = head(btodo);
-          const nvn = String(xaMacBndVar(bn));
+          const nvn = al_str(xaMacBndVar(bn));
           const nrhs = nth(1n, bn);
           return xaGtypEval(nrhs, oenv, cons([2n, nvn, tail(btodo), bprog, oenv, nenv, tail(dyn), nrhs], rem), state, dyn);
         }
@@ -37157,7 +37158,7 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
           return xaGtypEval(bprog, nenv, rem, state, dyn);
         } else {
           const bn = head(btodo);
-          const nvn = String(xaMacBndVar(bn));
+          const nvn = al_str(xaMacBndVar(bn));
           const nrhs = nth(1n, bn);
           return xaGtypEval(nrhs, nenv, cons([3n, nvn, tail(btodo), bprog, nenv, tail(dyn), nrhs], rem), state, dyn);
         }
@@ -37422,7 +37423,7 @@ function xaGtypChkLetBnds(bnds, isstar, oenv, cenv, state, dyn) {
     return cons(cenv, dyn);
   } else {
     const b = head(bnds);
-    const vn = String(xaMacBndVar(b));
+    const vn = al_str(xaMacBndVar(b));
     const evalenv = (al_truthy(isstar) ? cenv : oenv);
     const bgid = tail(dyn);
     const er = xaGtypEval(nth(1n, b), evalenv, null, state, dyn);
@@ -37550,7 +37551,7 @@ function xaGtypChkLoop(stk, state, dyn) {
       if ((symbolp(hd) === null)) {
         return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn));
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn));
         } else if (al_equal(hn, "lambda")) {
@@ -37565,7 +37566,7 @@ function xaGtypChkLoop(stk, state, dyn) {
             const fret = nth(2n, dexp);
             const deff = xaGtypFnEff(dexp);
             if ((!(al_equal(xaListLen(rawps), xaListLen(fps))))) {
-              throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": return expected " + (xaGtypFmtEval(dexp, head(dyn), null) + (", got " + (String(xaListLen(rawps)) + "-arg lambda")))))));
+              throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": return expected " + (xaGtypFmtEval(dexp, head(dyn), null) + (", got " + (al_str(xaListLen(rawps)) + "-arg lambda")))))));
             } else {
               const br = xaGtypBindLamExpected(rawps, fps, env, state, dyn);
               const nenv = head(br);
@@ -37604,7 +37605,7 @@ function xaGtypChkLoop(stk, state, dyn) {
           if (al_equal(xaListLen(args), xaListLen(es))) {
             return xaGtypChkLoop(xaGtypChkPushTupleElems(args, es, env, rem), state, dyn);
           } else {
-            throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": return expected " + (xaGtypFmtEval(dexp, head(dyn), null) + (", got " + (String(xaListLen(args)) + "-element vec")))))));
+            throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": return expected " + (xaGtypFmtEval(dexp, head(dyn), null) + (", got " + (al_str(xaListLen(args)) + "-element vec")))))));
           }
         } else if ((al_equal(hn, "values") &&
           al_truthy((() => {
@@ -37718,8 +37719,8 @@ function xaGtypAlphaEqLoop(stk, m1, m2) {
       al_equal(head(b), "uv") &&
       pairp(tail(a)) &&
       pairp(tail(b)))) {
-      const ka = String(nth(1n, a));
-      const kb = String(nth(1n, b));
+      const ka = al_str(nth(1n, a));
+      const kb = al_str(nth(1n, b));
       const ha = xaAvlGet(ka, m1);
       const hb = xaAvlGet(kb, m2);
       if (((ha === null) && (hb === null))) {
@@ -37858,7 +37859,7 @@ function xaGtypBodyCallees(x, stk, nset, self, seen, acc, selfr) {
   if ((al_truthy(hasTail) && pairp(hd))) {
     return xaGtypBodyCallees(hd, ((tl === null) ? stk : cons(tl, stk)), nset, self, seen, acc, selfr);
   } else {
-    const k = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(String(hd)) : null);
+    const k = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(al_str(hd)) : null);
     const isSelf = (al_truthy(k) ? al_equal(k, self) : null);
     const r = (al_truthy(k) ? ((!al_truthy(isSelf)) ? nset.get(k) : null) : null);
     const add = (al_truthy(r) ? al_bool((!(al_truthy(xaSbHasP(k, seen))))) : null);
@@ -37879,7 +37880,7 @@ function xaGtypNameSet(names, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    return xaGtypNameSet(tail(names), mapPut(acc, stringDowncase(String(head(names))), head(names)));
+    return xaGtypNameSet(tail(names), mapPut(acc, stringDowncase(al_str(head(names))), head(names)));
   }
 }
 
@@ -38447,7 +38448,7 @@ function xaWrapLamParamGuards(rawps, st0, tpset, acc) {
     if ((pairp(p) && pairp(tail(p)))) {
       const psym = head(p);
       const rawt = nth(1n, p);
-      const g = xaInlineTypeGuardStmt(psym, rawt, ("Type error: lambda parameter " + (String(psym) + " failed runtime type check")), st0, tpset);
+      const g = xaInlineTypeGuardStmt(psym, rawt, ("Type error: lambda parameter " + (al_str(psym) + " failed runtime type check")), st0, tpset);
       return xaWrapLamParamGuards(tail(rawps), st0, tpset, ((g === null) ? acc : cons(g, acc)));
     } else {
       return xaWrapLamParamGuards(tail(rawps), st0, tpset, acc);
@@ -38460,8 +38461,8 @@ function xaWrapLamMvRetLoop(ts, idx, st0, tpset, syms, guards) {
   if ((ts === null)) {
     return cons(reverse(syms), reverse(guards));
   } else {
-    const vs = stringToSymbol(("__xa_lr" + String(idx)));
-    const g = xaInlineTypeGuardStmt(vs, head(ts), ("Type error: lambda return slot " + (String(idx) + " failed runtime type check")), st0, tpset);
+    const vs = stringToSymbol(("__xa_lr" + al_str(idx)));
+    const g = xaInlineTypeGuardStmt(vs, head(ts), ("Type error: lambda return slot " + (al_str(idx) + " failed runtime type check")), st0, tpset);
     return xaWrapLamMvRetLoop(tail(ts), (idx + 1n), st0, tpset, cons(vs, syms), ((g === null) ? guards : cons(g, guards)));
   }
 }
@@ -38527,7 +38528,7 @@ function xaWrapLamRetGuard(body, hasret, rawret, st0, tpset) {
     return cons(null, body);
   } else if ((pairp(rawret) &&
     symbolp(head(rawret)) &&
-    al_equal(stringDowncase(String(head(rawret))), "values") &&
+    al_equal(stringDowncase(al_str(head(rawret))), "values") &&
     pairp(tail(rawret)))) {
     const slots = tail(rawret);
     if ((tail(slots) === null)) {
@@ -38587,7 +38588,7 @@ function xaStripLaEval(expr, kstk, st0, tpset) {
     if ((symbolp(hd) === null)) {
       return xaStripLaList(expr, kstk, st0, tpset);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaStripLaCont(expr, kstk, st0, tpset);
       } else if (al_equal(hn, "__xa_uniq")) {
@@ -38843,7 +38844,7 @@ function xaStripLaNeedExpr(x, kind, rest, stk) {
       }
       default:
       {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if (al_equal(hn, "__xa_vec_lit")) {
           return xaRwNeedLoop(kind, rest, stk, 0n);
         } else if ((al_equal(hn, "__xa_uniq") || al_equal(hn, "__xa_setq"))) {
@@ -38924,7 +38925,7 @@ function xaStrictCheckRawTypeLoop(stk, st0, ctx, what) {
     } else if ((!(xaEffTokenName(t0) === null))) {
       return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
     } else if (symbolp(t0)) {
-      const raws = stringDowncase(String(t0));
+      const raws = stringDowncase(al_str(t0));
       const low = (al_truthy(xaTypeIsUniqueP(t0)) ? xaTypeUniqueBase(t0) : raws);
       if ((al_equal(low, "any") || al_equal(low, "t"))) {
         throw new Error(("Strict type error in " + (ctx + (": explicit '" + (low + ("' is forbidden in " + what))))));
@@ -38941,7 +38942,7 @@ function xaStrictCheckRawTypeLoop(stk, st0, ctx, what) {
         return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
       }
     } else if ((pairp(t0) && symbolp(head(t0)))) {
-      const hs = stringDowncase(String(head(t0)));
+      const hs = stringDowncase(al_str(head(t0)));
       if (al_equal(hs, "fn")) {
         const args = tail(t0);
         const fps = (pairp(args) ? head(args) : null);
@@ -39007,7 +39008,7 @@ function xaStrictCheckBodyLoop(stk, st0, fn) {
       if ((symbolp(hd) === null)) {
         return xaStrictCheckBodyLoop(xaRevPrepend(e, rem), st0, fn);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaStrictCheckBodyLoop(rem, st0, fn);
         } else if ((al_equal(hn, "__xa_uniq") &&
@@ -39051,7 +39052,7 @@ function xaStrictCheckTypedBinders(bs, st0, fn, what) {
   } else {
     const b = head(bs);
     if ((pairp(b) && pairp(tail(b)))) {
-      const _ok = xaStrictCheckRawTypeLoop([nth(1n, b)], st0, fn, (what + (" " + String(head(b)))));
+      const _ok = xaStrictCheckRawTypeLoop([nth(1n, b)], st0, fn, (what + (" " + al_str(head(b)))));
       return xaStrictCheckTypedBinders(tail(bs), st0, fn, what);
     } else {
       return xaStrictCheckTypedBinders(tail(bs), st0, fn, what);
@@ -39069,9 +39070,9 @@ function xaStrictCheckFnParams(fn, params, rawps, st0) {
     if (al_truthy(xaRestMarkerP(p))) {
       return xaStrictCheckFnParams(fn, tail(params), (pairp(rawps) ? tail(rawps) : null), st0);
     } else if ((rt === null)) {
-      throw new Error(("Strict type error in " + (fn + (": missing type annotation for parameter " + String(p)))));
+      throw new Error(("Strict type error in " + (fn + (": missing type annotation for parameter " + al_str(p)))));
     } else {
-      const _ok = xaStrictCheckRawTypeLoop([rt], st0, fn, ("parameter " + String(p)));
+      const _ok = xaStrictCheckRawTypeLoop([rt], st0, fn, ("parameter " + al_str(p)));
       return xaStrictCheckFnParams(fn, tail(params), (pairp(rawps) ? tail(rawps) : null), st0);
     }
   }
@@ -39406,7 +39407,7 @@ function xaEuvPushCase(cls, stk) {
 function xaEuvSymInListP(syms, vname) {
   if ((syms === null)) {
     return null;
-  } else if (al_equal(String(head(syms)), vname)) {
+  } else if (al_equal(al_str(head(syms)), vname)) {
     return true;
   } else {
     return xaEuvSymInListP(tail(syms), vname);
@@ -39419,7 +39420,7 @@ function xaEuvBndsHasP(bnds, vname) {
     return null;
   } else {
     const b = head(bnds);
-    if ((pairp(b) && al_equal(String(xaMacBndVar(b)), vname))) {
+    if ((pairp(b) && al_equal(al_str(xaMacBndVar(b)), vname))) {
       return true;
     } else {
       return xaEuvBndsHasP(tail(bnds), vname);
@@ -39434,7 +39435,7 @@ function xaEuvPushLetstar(bnds, body, stk, vname) {
   } else {
     const b = head(bnds);
     const s1 = cons(nth(1n, b), stk);
-    if ((pairp(b) && al_equal(String(xaMacBndVar(b)), vname))) {
+    if ((pairp(b) && al_equal(al_str(xaMacBndVar(b)), vname))) {
       return s1;
     } else {
       return xaEuvPushLetstar(tail(bnds), body, s1, vname);
@@ -39450,7 +39451,7 @@ function xaEuvLoop(stk, vname) {
     const expr = head(stk);
     const rem = tail(stk);
     if (symbolp(expr)) {
-      if (al_equal(String(expr), vname)) {
+      if (al_equal(al_str(expr), vname)) {
         return true;
       } else {
         return xaEuvLoop(rem, vname);
@@ -39463,7 +39464,7 @@ function xaEuvLoop(stk, vname) {
       if ((symbolp(hd) === null)) {
         return xaEuvLoop(xaRevPrepend(expr, rem), vname);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaEuvLoop(rem, vname);
         } else if (al_equal(hn, "let")) {
@@ -39494,7 +39495,7 @@ function xaEuvLoop(stk, vname) {
         } else if (al_equal(hn, "cond")) {
           return xaEuvLoop(xaLeafCondPush(args, rem), vname);
         } else if (al_equal(hn, "__xa_setq")) {
-          if (al_equal(String(head(args)), vname)) {
+          if (al_equal(al_str(head(args)), vname)) {
             return true;
           } else {
             return xaEuvLoop(cons(nth(1n, args), rem), vname);
@@ -39533,7 +39534,7 @@ function xaO2OrdPushLetstar(bnds, shad, stk) {
   } else {
     const b = head(bnds);
     const s1 = cons(cons(nth(1n, b), shad), stk);
-    const nshad = (pairp(b) ? xaAvlPut(String(xaMacBndVar(b)), true, shad) : shad);
+    const nshad = (pairp(b) ? xaAvlPut(al_str(xaMacBndVar(b)), true, shad) : shad);
     return xaO2OrdPushLetstar(tail(bnds), nshad, s1);
   }
 }
@@ -39578,7 +39579,7 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
     if ((nn > 95n)) {
       return null;
     } else if (symbolp(expr)) {
-      if (al_equal(String(expr), fname)) {
+      if (al_equal(al_str(expr), fname)) {
         return null;
       } else {
         return xaO2InlineAstLoop(rem, fname, funs, nn, selfcnt, ucnt);
@@ -39591,7 +39592,7 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
       if ((symbolp(hd) === null)) {
         return xaO2InlineAstLoop(xaRevPrepend(expr, rem), fname, funs, nn, selfcnt, ucnt);
       } else {
-        const hname = String(hd);
+        const hname = al_str(hd);
         if (al_equal(hname, fname)) {
           return xaO2InlineAstLoop(xaRevPrepend(args, rem), fname, funs, nn, (selfcnt + 1n), ucnt);
         } else if (al_equal(hname, "__xa_vec_lit")) {
@@ -39653,7 +39654,7 @@ function xaO2CcScan(stk, curfn, funs, cnts) {
       if ((symbolp(hd) === null)) {
         return xaO2CcScan(xaRevPrepend(expr, rem), curfn, funs, cnts);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2CcScan(rem, curfn, funs, cnts);
         } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
@@ -39690,7 +39691,7 @@ function xaO2CcDefuns(names, funs, cnts) {
 
 /** Predicate checking whether an AST node is a symbol matching `vname`. */
 function xaO2IsVarP(expr, vname) {
-  return (symbolp(expr) && al_equal(String(expr), vname));
+  return (symbolp(expr) && al_equal(al_str(expr), vname));
 }
 
 /** Recognizes a 3-argument `(slice s i j)` call and returns its argument list for slice deforestation analysis. */
@@ -39699,7 +39700,7 @@ function xaO2SliceCallP(expr) {
     return null;
   } else {
     const hd = head(expr);
-    if ((symbolp(hd) && al_equal(String(hd), "slice") && al_equal(xaListLen(tail(expr)), 3n))) {
+    if ((symbolp(hd) && al_equal(al_str(hd), "slice") && al_equal(xaListLen(tail(expr)), 3n))) {
       return tail(expr);
     } else {
       return null;
@@ -39712,7 +39713,7 @@ function xaO2SimpleImmP(x, slname, mset, globs, lex) {
   if (numberp(x)) {
     return true;
   } else if (symbolp(x)) {
-    const nm = String(x);
+    const nm = al_str(x);
     if ((al_equal(nm, slname) || al_equal(nm, "t") || al_equal(nm, "nil"))) {
       return null;
     } else {
@@ -39732,7 +39733,7 @@ function xaO2SimpleImmP(x, slname, mset, globs, lex) {
 /** Extracts the string name of a symbol operand (or nil for numeric immediates) for shadowing checks. */
 function xaO2ImmName(x) {
   if (symbolp(x)) {
-    return String(x);
+    return al_str(x);
   } else {
     return null;
   }
@@ -39872,7 +39873,7 @@ function xaO2ScLetstar(acc, bnds, body, shads, inLam, kstk, slname, sn, in_, jn)
     if (((pairp(b0) === null) || (pairp(tail(b0)) === null) || (symbolp(xaMacBndVar(b0)) === null))) {
       return null;
     } else {
-      const nshads = xaO2ScAddOne(String(xaMacBndVar(b0)), shads);
+      const nshads = xaO2ScAddOne(al_str(xaMacBndVar(b0)), shads);
       return xaO2ScEval(nth(1n, b0), shads, inLam, cons([11n, acc, tail(bnds), body, nshads, inLam], kstk), slname, sn, in_, jn);
     }
   }
@@ -39933,7 +39934,7 @@ function xaO2ScEval(expr, shads, inLam, kstk, slname, sn, in_, jn) {
   const immShad = head(shads);
   const opShad = tail(shads);
   if (symbolp(expr)) {
-    if ((al_equal(String(expr), slname) && (xaSbHasP(slname, immShad) === null))) {
+    if ((al_equal(al_str(expr), slname) && (xaSbHasP(slname, immShad) === null))) {
       if ((al_truthy(inLam) ||
         al_truthy(xaO2AnyShadP(immShad, sn, in_, jn)) ||
         (!(xaO2ShadowedP("slice", opShad) === null)))) {
@@ -39952,7 +39953,7 @@ function xaO2ScEval(expr, shads, inLam, kstk, slname, sn, in_, jn) {
     if ((symbolp(hd) === null)) {
       return xaO2ScSeq(expr, cons(0n, 1n), shads, inLam, true, null, kstk, slname, sn, in_, jn);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2ScCont(cons(0n, 1n), kstk, slname, sn, in_, jn);
       } else if ((al_equal(hn, slname) && (xaSbHasP(slname, immShad) === null))) {
@@ -40047,7 +40048,7 @@ function xaO2ScForm(hn, args, shads, inLam, kstk, slname, sn, in_, jn) {
   } else if (al_equal(hn, "__xa_setq")) {
     if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
       return null;
-    } else if ((al_equal(String(head(args)), slname) && (xaSbHasP(slname, immShad) === null))) {
+    } else if ((al_equal(al_str(head(args)), slname) && (xaSbHasP(slname, immShad) === null))) {
       return null;
     } else {
       return xaO2ScSeq(tail(args), cons(0n, 1n), shads, inLam, true, null, kstk, slname, sn, in_, jn);
@@ -40179,7 +40180,7 @@ function xaO2SrwEval(expr, shads, kstk, slname, s, i, j) {
   const immShad = head(shads);
   const opShad = tail(shads);
   if (symbolp(expr)) {
-    if ((al_equal(String(expr), slname) && (xaSbHasP(slname, immShad) === null))) {
+    if ((al_equal(al_str(expr), slname) && (xaSbHasP(slname, immShad) === null))) {
       return xaO2SrwCont([sym("slice"), s, i, j], kstk, slname, s, i, j);
     } else {
       return xaO2SrwCont(expr, kstk, slname, s, i, j);
@@ -40192,7 +40193,7 @@ function xaO2SrwEval(expr, shads, kstk, slname, s, i, j) {
     if ((symbolp(hd) === null)) {
       return xaO2SrwList(expr, shads, kstk, slname, s, i, j);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2SrwCont(expr, kstk, slname, s, i, j);
       } else if (al_truthy(xaO2ScConsumerP(hn, args, slname, immShad, opShad))) {
@@ -40288,7 +40289,7 @@ function xaO2SrwCont(val, kstk, slname, s, i, j) {
       const body = nth(4n, fr);
       const cshads = nth(6n, fr);
       const isstar = nth(7n, fr);
-      const bname = String(xaMacBndVar([vsym, null]));
+      const bname = al_str(xaMacBndVar([vsym, null]));
       const nshads = (al_truthy(isstar) ? xaO2ScAddOne(bname, cshads) : cshads);
       if ((btodo === null)) {
         const rbnds = reverse(ndone);
@@ -40335,7 +40336,7 @@ function xaO2IsFalseLitP(x) {
   } else {
     return (
       pairp(x) &&
-      (symbolp(head(x)) && (al_equal(String(head(x)), "quote") && al_bool((nth(1n, x) === null))))
+      (symbolp(head(x)) && (al_equal(al_str(head(x)), "quote") && al_bool((nth(1n, x) === null))))
     );
   }
 }
@@ -40354,7 +40355,7 @@ function xaO2PureAtomP(e) {
             pairp(e) &&
             (
               symbolp(head(e)) &&
-              (al_equal(String(head(e)), "quote") || al_equal(String(head(e)), "__xa_vec_lit"))
+              (al_equal(al_str(head(e)), "quote") || al_equal(al_str(head(e)), "__xa_vec_lit"))
             )
           )
         )
@@ -40366,7 +40367,7 @@ function xaO2PureAtomP(e) {
 /** Verifies an atomic expression is pure and (if a symbol) lexically bound or `t`, avoiding unbound-variable traps. */
 function xaO2PureAtomLexP(e, lex) {
   if (symbolp(e)) {
-    const nm = String(e);
+    const nm = al_str(e);
     return (al_equal(nm, "t") || al_bool((!(xaSbHasP(nm, lex) === null))));
   } else {
     return xaO2PureAtomP(e);
@@ -40392,7 +40393,7 @@ function xaO2FixnumLitP(x) {
 /** Extracts the inner operand of an unshadowed 1-arg `(not x)` or `(null x)` call for `if` branch inversion. */
 function xaO2NotCallArg(c, shad) {
   if ((pairp(c) && symbolp(head(c)) && pairp(tail(c)) && (tail(tail(c)) === null))) {
-    const hn = String(head(c));
+    const hn = al_str(head(c));
     if (((al_equal(hn, "not") || al_equal(hn, "null")) && (xaO2ShadowedP(hn, shad) === null))) {
       return tail(c);
     } else {
@@ -40413,8 +40414,8 @@ function xaO2IsTrueLitP(x, shad) {
       (
         symbolp(head(x)) &&
         (
-          al_equal(String(head(x)), "__xa_vec_lit") ||
-          (al_equal(String(head(x)), "quote") && al_bool((!(nth(1n, x) === null))))
+          al_equal(al_str(head(x)), "__xa_vec_lit") ||
+          (al_equal(al_str(head(x)), "quote") && al_bool((!(nth(1n, x) === null))))
         )
       )
     );
@@ -40572,8 +40573,8 @@ function xaO2SimplifySra(hd, hn, args, argc, shad) {
     const inner = head(args);
     if ((pairp(inner) &&
       symbolp(head(inner)) &&
-      (xaO2ShadowedP(String(head(inner)), shad) === null) &&
-      al_equal(String(head(inner)), "cons") &&
+      (xaO2ShadowedP(al_str(head(inner)), shad) === null) &&
+      al_equal(al_str(head(inner)), "cons") &&
       al_equal(xaListLen(tail(inner)), 2n))) {
       const a = nth(1n, inner);
       const b = nth(2n, inner);
@@ -40600,8 +40601,8 @@ function xaO2SimplifySra(hd, hn, args, argc, shad) {
     const idx = nth(1n, args);
     if ((pairp(varg) &&
       symbolp(head(varg)) &&
-      (xaO2ShadowedP(String(head(varg)), shad) === null) &&
-      al_truthy((al_equal(hn, "__xa_raw_f64_ref") ? al_equal(String(head(varg)), "__xa_raw_f64_struct") : (al_equal(hn, "__xa_raw_i64_ref") ? al_equal(String(head(varg)), "__xa_raw_i64_struct") : al_equal(String(head(varg)), "vec")))))) {
+      (xaO2ShadowedP(al_str(head(varg)), shad) === null) &&
+      al_truthy((al_equal(hn, "__xa_raw_f64_ref") ? al_equal(al_str(head(varg)), "__xa_raw_f64_struct") : (al_equal(hn, "__xa_raw_i64_ref") ? al_equal(al_str(head(varg)), "__xa_raw_i64_struct") : al_equal(al_str(head(varg)), "vec")))))) {
       const vargs = tail(varg);
       const minidx = ((al_equal(hn, "__xa_raw_f64_ref") || al_equal(hn, "__xa_raw_i64_ref")) ? 1n : 0n);
       if ((numberp(idx) &&
@@ -40619,10 +40620,10 @@ function xaO2SimplifySra(hd, hn, args, argc, shad) {
     const varg = head(args);
     if ((pairp(varg) &&
       symbolp(head(varg)) &&
-      (xaO2ShadowedP(String(head(varg)), shad) === null) &&
-      (al_equal(String(head(varg)), "vec") ||
-        al_equal(String(head(varg)), "__xa_raw_f64_struct") ||
-        al_equal(String(head(varg)), "__xa_raw_i64_struct")))) {
+      (xaO2ShadowedP(al_str(head(varg)), shad) === null) &&
+      (al_equal(al_str(head(varg)), "vec") ||
+        al_equal(al_str(head(varg)), "__xa_raw_f64_struct") ||
+        al_equal(al_str(head(varg)), "__xa_raw_i64_struct")))) {
       const vargs = tail(varg);
       if (al_truthy(xaO2AllPureLexP(vargs, shad))) {
         return xaListLen(vargs);
@@ -40649,7 +40650,7 @@ function xaO2ConstAtomP(e) {
           pairp(e) &&
           (
             symbolp(head(e)) &&
-            (al_equal(String(head(e)), "quote") || al_equal(String(head(e)), "__xa_vec_lit"))
+            (al_equal(al_str(head(e)), "quote") || al_equal(al_str(head(e)), "__xa_vec_lit"))
           )
         )
       )
@@ -40686,7 +40687,7 @@ function xaO2BshadNames(nms, acc) {
     return acc;
   } else {
     const p = head(nms);
-    return xaO2BshadNames(tail(nms), xaO2BshadPut(String((pairp(p) ? head(p) : p)), acc));
+    return xaO2BshadNames(tail(nms), xaO2BshadPut(al_str((pairp(p) ? head(p) : p)), acc));
   }
 }
 
@@ -40695,7 +40696,7 @@ function xaO2BshadBnds(bnds, acc) {
   if ((bnds === null)) {
     return acc;
   } else {
-    return xaO2BshadBnds(tail(bnds), xaO2BshadPut(String(xaMacBndVar(head(bnds))), acc));
+    return xaO2BshadBnds(tail(bnds), xaO2BshadPut(al_str(xaMacBndVar(head(bnds))), acc));
   }
 }
 
@@ -40704,7 +40705,7 @@ function xaO2BshadFns(fnames, acc) {
   if ((fnames === null)) {
     return acc;
   } else {
-    return xaO2BshadFns(tail(fnames), xaO2BshadPut(String(head(fnames)), acc));
+    return xaO2BshadFns(tail(fnames), xaO2BshadPut(al_str(head(fnames)), acc));
   }
 }
 
@@ -40723,7 +40724,7 @@ function xaO2BshadLoop(stk, acc) {
       if ((symbolp(hd) === null)) {
         return xaO2BshadLoop(xaRevPrepend(expr, rem), acc);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2BshadLoop(rem, acc);
         } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
@@ -40800,7 +40801,7 @@ function xaO2SimplifySliceCall(hd, hn, args, argc, shad) {
 function xaO2EqSymQ(e) {
   if ((pairp(e) &&
     symbolp(head(e)) &&
-    al_equal(String(head(e)), "quote") &&
+    al_equal(al_str(head(e)), "quote") &&
     pairp(tail(e)) &&
     (tail(tail(e)) === null) &&
     symbolp(nth(1n, e)))) {
@@ -40823,14 +40824,14 @@ function xaO2ConstEqKey(e, shad) {
     return cons(sym("fix"), e);
   } else if ((pairp(e) &&
     symbolp(head(e)) &&
-    al_equal(String(head(e)), "quote") &&
+    al_equal(al_str(head(e)), "quote") &&
     pairp(tail(e)) &&
     (tail(tail(e)) === null))) {
     const qv = nth(1n, e);
     if ((qv === null)) {
       return cons(null, 0n);
     } else if (symbolp(qv)) {
-      return cons(sym("sym"), stringDowncase(String(qv)));
+      return cons(sym("sym"), stringDowncase(al_str(qv)));
     } else if ((numberp(qv) && al_truthy(xaFixnumFits(qv)))) {
       return cons(sym("fix"), qv);
     } else {
@@ -40931,7 +40932,7 @@ function xaO2CaseDatumKey(d) {
   } else if ((numberp(d) && al_truthy(xaFixnumFits(d)))) {
     return cons(sym("fix"), d);
   } else if (symbolp(d)) {
-    return cons(sym("sym"), stringDowncase(String(d)));
+    return cons(sym("sym"), stringDowncase(al_str(d)));
   } else {
     return null;
   }
@@ -40964,7 +40965,7 @@ function xaO2CaseFindLoop(k, cls) {
     } else {
       const hd = head(cl);
       const body = tail(cl);
-      if ((symbolp(hd) && (al_equal(String(hd), "else") || al_equal(String(hd), "t")))) {
+      if ((symbolp(hd) && (al_equal(al_str(hd), "else") || al_equal(al_str(hd), "t")))) {
         return cons(true, body);
       } else {
         const ds = ((hd === null) ? null : (pairp(hd) ? hd : [hd]));
@@ -41005,7 +41006,7 @@ function xaO2SimplifyCase(hd, keye, cls, shad) {
 
 /** Entry point for `-O2` bottom-up call simplification, bypassing non-special calls when the head is shadowed. */
 function xaO2SimplifyCall(hd, args, shad) {
-  const hn = String(hd);
+  const hn = al_str(hd);
   if (((al_equal(hn, "if") === null) &&
     (al_equal(hn, "and") === null) &&
     (al_equal(hn, "or") === null) &&
@@ -41018,7 +41019,7 @@ function xaO2SimplifyCall(hd, args, shad) {
 
 /** Dispatches bottom-up `-O2` simplifications across `if`, `and`, `or`, `eq`, `fx*` folding, SRA, and slice fusion. */
 function xaO2SimplifyCallCore(hd, args, shad) {
-  const hn = String(hd);
+  const hn = al_str(hd);
   const argc = xaListLen(args);
   if (al_equal(hn, "if")) {
     return xaO2SimplifyIf(hd, args, argc, shad);
@@ -41070,7 +41071,7 @@ function xaO2ZipBnds(vars, exprs, acc) {
 
 /** Lowers `(mv-let (v1 ... vn) (values e1 ... en) body...)` with matching arity directly into a plain `let`. */
 function xaO2SimplifyMvlet(vars, prod, body) {
-  if ((pairp(prod) && symbolp(head(prod)) && al_equal(String(head(prod)), "values"))) {
+  if ((pairp(prod) && symbolp(head(prod)) && al_equal(al_str(head(prod)), "values"))) {
     if (al_equal(xaListLen(vars), xaListLen(tail(prod)))) {
       return cons(sym("let"), cons(xaO2ZipBnds(vars, tail(prod), null), body));
     } else {
@@ -41103,7 +41104,7 @@ function xaO2LetOtherBindsP(bnds, idx, cur, nm) {
     return null;
   } else if (al_equal(cur, idx)) {
     return xaO2LetOtherBindsP(tail(bnds), idx, (cur + 1n), nm);
-  } else if (al_equal(String(xaMacBndVar(head(bnds))), nm)) {
+  } else if (al_equal(al_str(xaMacBndVar(head(bnds))), nm)) {
     return true;
   } else {
     return xaO2LetOtherBindsP(tail(bnds), idx, (cur + 1n), nm);
@@ -41131,7 +41132,7 @@ function xaO2TrapfreePureP(expr, lex) {
   if (al_truthy(xaO2PureAtomLexP(expr, lex))) {
     return true;
   } else if ((pairp(expr) && symbolp(head(expr)))) {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     const args = tail(expr);
     return (
       (xaO2ShadowedP(hn, lex) === null)
@@ -41234,7 +41235,7 @@ function xaO2SfenvInitParams(params, ptypes, allowbig, mset, acc) {
   if ((params === null)) {
     return acc;
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const pt = ((ptypes === null) ? 0n : head(ptypes));
     const rpt = ((ptypes === null) ? null : tail(ptypes));
     const ok = (al_bool((allowbig === null)) && (al_bool((xaSbHasP(pn, mset) === null)) && al_equal(pt, 1n)));
@@ -41248,7 +41249,7 @@ function xaO2SfenvShadow(syms, sfenv) {
     return sfenv;
   } else {
     const s = head(syms);
-    const nsf = (symbolp(s) ? xaAvlPut(String(s), null, sfenv) : (stringp(s) ? xaAvlPut(s, null, sfenv) : sfenv));
+    const nsf = (symbolp(s) ? xaAvlPut(al_str(s), null, sfenv) : (stringp(s) ? xaAvlPut(s, null, sfenv) : sfenv));
     return xaO2SfenvShadow(tail(syms), nsf);
   }
 }
@@ -41314,13 +41315,13 @@ function xaO2SfEval(expr, sfenv, lex, tenv, kstk, sfctx) {
   } else if (((expr === null) || stringp(expr) || al_eq(expr, true))) {
     return xaO2SfCont(null, kstk, sfctx);
   } else if (symbolp(expr)) {
-    const nm = String(expr);
+    const nm = al_str(expr);
     const mset = nth(3n, nth(1n, sfctx));
     return xaO2SfCont(((xaSbHasP(nm, mset) === null) ? xaO2BceAvlTrue(nm, sfenv) : null), kstk, sfctx);
   } else if (((pairp(expr) === null) || (xaProperListP(expr) === null) || (symbolp(head(expr)) === null))) {
     return xaO2SfCont(null, kstk, sfctx);
   } else {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     const args = tail(expr);
     const argc = xaListLen(args);
     if (al_equal(hn, "quote")) {
@@ -41374,7 +41375,7 @@ function xaO2SfEval(expr, sfenv, lex, tenv, kstk, sfctx) {
           return xaO2SfEval(lastb, sfenv, lex, tenv, kstk, sfctx);
         } else {
           const b0 = head(bnds);
-          const v0 = String(xaMacBndVar(b0));
+          const v0 = al_str(xaMacBndVar(b0));
           const rhs0 = nth(1n, b0);
           return xaO2SfEval(rhs0, sfenv, lex, tenv, cons([1n, v0, rhs0, tail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx);
         }
@@ -41391,7 +41392,7 @@ function xaO2SfEval(expr, sfenv, lex, tenv, kstk, sfctx) {
           return xaO2SfEval(lastb, sfenv, lex, tenv, kstk, sfctx);
         } else {
           const b0 = head(bnds);
-          const v0 = String(xaMacBndVar(b0));
+          const v0 = al_str(xaMacBndVar(b0));
           const rhs0 = nth(1n, b0);
           return xaO2SfEval(rhs0, sfenv, lex, tenv, cons([2n, v0, rhs0, tail(bnds), lastb, sfenv, lex, tenv], kstk), sfctx);
         }
@@ -41494,7 +41495,7 @@ function xaO2SfCont(val, kstk, sfctx) {
           return xaO2SfEval(lastb, nsf, nlex, ntenv, rem, sfctx);
         } else {
           const bn = head(btodo);
-          const nvn = String(xaMacBndVar(bn));
+          const nvn = al_str(xaMacBndVar(bn));
           const nrhs = nth(1n, bn);
           return xaO2SfEval(nrhs, osf, olex, otenv, cons([1n, nvn, nrhs, tail(btodo), allb, lastb, osf, olex, otenv, nsf, nlex, ntenv], rem), sfctx);
         }
@@ -41511,7 +41512,7 @@ function xaO2SfCont(val, kstk, sfctx) {
           return xaO2SfEval(lastb, nsf, nlex, ntenv, rem, sfctx);
         } else {
           const bn = head(btodo);
-          const nvn = String(xaMacBndVar(bn));
+          const nvn = al_str(xaMacBndVar(bn));
           const nrhs = nth(1n, bn);
           return xaO2SfEval(nrhs, nsf, nlex, ntenv, cons([2n, nvn, nrhs, tail(btodo), lastb, nsf, nlex, ntenv], rem), sfctx);
         }
@@ -41602,7 +41603,7 @@ function xaO2TfCondKwP(tst, lex, funs, globs) {
   return (
     symbolp(tst)
       ? (() => {
-        const nm = String(tst);
+        const nm = al_str(tst);
         return (
           (al_equal(nm, "else") || al_equal(nm, "otherwise")) &&
           (
@@ -41673,7 +41674,7 @@ function xaO2TfBindLet(bnds, allb, olex, otenv, osf, nlex, ntenv, nsf, tstate, m
       (symbolp(xaMacBndVar(b0)) === null))) {
       return null;
     } else {
-      const vn = String(xaMacBndVar(b0));
+      const vn = al_str(xaMacBndVar(b0));
       const rhs = nth(1n, b0);
       const ismut = al_bool((!(xaSbHasP(vn, mset) === null)));
       const isdup = al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n));
@@ -41704,7 +41705,7 @@ function xaO2TfPushLetstar(bnds, body, lex, tenv, sfenv, tstate, mset, totalset,
       (symbolp(xaMacBndVar(b0)) === null))) {
       return null;
     } else {
-      const vn = String(xaMacBndVar(b0));
+      const vn = al_str(xaMacBndVar(b0));
       const rhs = nth(1n, b0);
       const ismut = al_bool((!(xaSbHasP(vn, mset) === null)));
       const vt = (al_truthy(ismut) ? 0n : xaTypInferVal(rhs, tenv, tstate));
@@ -41728,7 +41729,7 @@ function xaO2TfLoop(stk, totalset, tstate, funs, ftypes, stypes, globs, mset) {
     if (((expr === null) || numberp(expr) || stringp(expr) || al_eq(expr, true))) {
       return xaO2TfLoop(rem, totalset, tstate, funs, ftypes, stypes, globs, mset);
     } else if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((al_equal(nm, "t") || al_equal(nm, "nil") || (!(xaSbHasP(nm, lex) === null)))) {
         return xaO2TfLoop(rem, totalset, tstate, funs, ftypes, stypes, globs, mset);
       } else {
@@ -41737,7 +41738,7 @@ function xaO2TfLoop(stk, totalset, tstate, funs, ftypes, stypes, globs, mset) {
     } else if (((pairp(expr) === null) || (xaProperListP(expr) === null) || (symbolp(head(expr)) === null))) {
       return null;
     } else {
-      const hn = String(head(expr));
+      const hn = al_str(head(expr));
       const args = tail(expr);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         if ((al_equal(hn, "quote") && ((pairp(args) === null) || (!(tail(args) === null))))) {
@@ -42019,7 +42020,7 @@ function xaO2CseArgsInfo(args, vname, rtenv, oshad, mset, globs, watched) {
         return xaO2CseArgsInfo(tail(args), vname, rtenv, oshad, mset, globs, nw);
       }
     } else if (symbolp(a)) {
-      const nm = String(a);
+      const nm = al_str(a);
       if (al_equal(nm, "t")) {
         if ((!(xaSbHasP("t", oshad) === null))) {
           return null;
@@ -42044,7 +42045,7 @@ function xaO2CseArgsInfo(args, vname, rtenv, oshad, mset, globs, watched) {
       }
     } else if ((pairp(a) &&
       symbolp(head(a)) &&
-      al_equal(String(head(a)), "quote") &&
+      al_equal(al_str(head(a)), "quote") &&
       pairp(tail(a)) &&
       (tail(tail(a)) === null))) {
       const qv = nth(1n, a);
@@ -42088,7 +42089,7 @@ function xaO2CsePushLetstar(bnds, body, shad, stk, watched) {
   } else {
     const b0 = head(bnds);
     const s1 = cons(cons(nth(1n, b0), shad), stk);
-    const nshad = xaAvlPut(String(xaMacBndVar(b0)), true, shad);
+    const nshad = xaAvlPut(al_str(xaMacBndVar(b0)), true, shad);
     if (al_truthy(xaO2CseAnyShadP(watched, nshad))) {
       return s1;
     } else {
@@ -42116,7 +42117,7 @@ function xaO2CseOccursLoop(stk, rhs, watched) {
       if ((symbolp(hd) === null)) {
         return xaO2CseOccursLoop(xaPushExprsWith(shad, rem, expr), rhs, watched);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2CseOccursLoop(rem, rhs, watched);
         } else if (al_equal(hn, "let")) {
@@ -42198,7 +42199,7 @@ function xaO2CseRwEval(expr, shad, kstk, rhs, repl, watched) {
     if ((symbolp(hd) === null)) {
       return xaO2CseRwList(expr, shad, kstk, rhs, repl, watched);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2CseRwCont(expr, kstk, rhs, repl, watched);
       } else {
@@ -42275,7 +42276,7 @@ function xaO2CseRwCont(val, kstk, rhs, repl, watched) {
       const body = nth(4n, fr);
       const cshad = nth(6n, fr);
       const isstar = nth(7n, fr);
-      const nshad = (al_truthy(isstar) ? xaAvlPut(String(xaMacBndVar([vsym, null])), true, cshad) : cshad);
+      const nshad = (al_truthy(isstar) ? xaAvlPut(al_str(xaMacBndVar([vsym, null])), true, cshad) : cshad);
       if ((btodo === null)) {
         const rbnds = reverse(ndone);
         const fshad = (al_truthy(isstar) ? nshad : xaSymSetAddList(xaO2LetBndNames(rbnds, null), cshad));
@@ -42334,7 +42335,7 @@ function xaO2TryCseIn(vname, rhs, scope, allb, idx, isstar, oshad, rtenv, mset, 
   } else if (((pairp(rhs) === null) || (symbolp(head(rhs)) === null))) {
     return null;
   } else {
-    const opname = String(head(rhs));
+    const opname = al_str(head(rhs));
     const args = tail(rhs);
     const argc = xaListLen(args);
     if ((al_equal(opname, vname) ||
@@ -42369,13 +42370,13 @@ function xaO2CopyPropRhsP(rhs, vname, mset, globs, tshad, lex) {
     return true;
   } else if ((pairp(rhs) &&
     symbolp(head(rhs)) &&
-    al_equal(String(head(rhs)), "quote") &&
+    al_equal(al_str(head(rhs)), "quote") &&
     pairp(tail(rhs)) &&
     (tail(tail(rhs)) === null) &&
     symbolp(nth(1n, rhs)))) {
     return true;
   } else if (symbolp(rhs)) {
-    const yn = String(rhs);
+    const yn = al_str(rhs);
     if ((al_equal(yn, "nil") || (al_equal(yn, "t") && (tshad === null)))) {
       return true;
     } else if ((al_equal(yn, vname) || al_truthy(xaO2SpecialHeadP(yn)))) {
@@ -42402,7 +42403,7 @@ function xaO2SpecialHeadP(hn) {
 /** Extracts the variable name of a symbol copy-prop RHS (returning nil for `nil` or non-symbols) for capture checking. */
 function xaO2CopyPropSymName(rhs) {
   if (symbolp(rhs)) {
-    const yn = String(rhs);
+    const yn = al_str(rhs);
     if (al_equal(yn, "nil")) {
       return null;
     } else {
@@ -42428,7 +42429,7 @@ function xaO2UniqParamNames(params, pu, acc) {
   if (((params === null) || (pu === null))) {
     return acc;
   } else {
-    return xaO2UniqParamNames(tail(params), tail(pu), ((head(pu) === null) ? acc : xaAvlPut(String(head(params)), true, acc)));
+    return xaO2UniqParamNames(tail(params), tail(pu), ((head(pu) === null) ? acc : xaAvlPut(al_str(head(params)), true, acc)));
   }
 }
 
@@ -42438,7 +42439,7 @@ function xaUqWrapP(expr) {
     pairp(expr) &&
     (
       symbolp(head(expr)) &&
-      (al_equal(String(head(expr)), "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))
+      (al_equal(al_str(head(expr)), "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))
     )
   );
 }
@@ -42454,7 +42455,7 @@ function xaO2UniqBndsAdd(bnds, acc) {
         pairp(tail(b)) &&
         al_truthy(xaUqWrapP(nth(1n, b))) &&
         (!(nth(1n, nth(1n, b)) === null)))
-        ? xaAvlPut(String(xaMacBndVar(b)), true, acc)
+        ? xaAvlPut(al_str(xaMacBndVar(b)), true, acc)
         : acc
     ));
   }
@@ -42470,10 +42471,10 @@ function xaO2UniqBindersLoop(stk, acc) {
     if ((pairp(x) === null)) {
       return xaO2UniqBindersLoop(rem, acc);
     } else if ((symbolp(head(x)) &&
-      (al_equal(String(head(x)), "quote") || al_equal(String(head(x)), "__xa_vec_lit")))) {
+      (al_equal(al_str(head(x)), "quote") || al_equal(al_str(head(x)), "__xa_vec_lit")))) {
       return xaO2UniqBindersLoop(rem, acc);
     } else if ((symbolp(head(x)) &&
-      (al_equal(String(head(x)), "let") || al_equal(String(head(x)), "let*")) &&
+      (al_equal(al_str(head(x)), "let") || al_equal(al_str(head(x)), "let*")) &&
       pairp(tail(x)))) {
       return xaO2UniqBindersLoop(cons(head(tail(x)), cons(tail(tail(x)), rem)), xaO2UniqBndsAdd(head(tail(x)), acc));
     } else {
@@ -42491,7 +42492,7 @@ function xaO2UniqSymP(rhs, ctxinfo) {
     symbolp(rhs)
       ? (() => {
         const uset = xaNthSafe(10n, ctxinfo);
-        return (al_bool((!(uset === null))) && al_bool((!(xaSbHasP(String(rhs), uset) === null))));
+        return (al_bool((!(uset === null))) && al_bool((!(xaSbHasP(al_str(rhs), uset) === null))));
       })()
       : null
   );
@@ -42512,7 +42513,7 @@ function xaO2VarNotBoundLoop(stk, yn) {
       if ((symbolp(hd) === null)) {
         return xaO2VarNotBoundLoop(xaRevPrepend(expr, rem), yn);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2VarNotBoundLoop(rem, yn);
         } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
@@ -42538,7 +42539,7 @@ function xaO2VarNotBoundLoop(stk, yn) {
         } else if (al_equal(hn, "case")) {
           return xaO2VarNotBoundLoop(cons(head(args), xaRefScanPushCase(tail(args), rem)), yn);
         } else if (al_equal(hn, "__xa_setq")) {
-          if ((pairp(args) && symbolp(head(args)) && al_equal(String(head(args)), yn))) {
+          if ((pairp(args) && symbolp(head(args)) && al_equal(al_str(head(args)), yn))) {
             return null;
           } else {
             return xaO2VarNotBoundLoop((pairp(tail(args)) ? cons(nth(1n, args), rem) : rem), yn);
@@ -42588,7 +42589,7 @@ function xaO2SubstLetstar(bnds, body, shad, kstk, vname, repl) {
 /** Explicit-stack capture-avoiding variable substitution engine replacing unshadowed `vname` with `repl`. */
 function xaO2SubstEval(expr, shad, kstk, vname, repl) {
   if (symbolp(expr)) {
-    if ((al_equal(String(expr), vname) && (xaSbHasP(vname, shad) === null))) {
+    if ((al_equal(al_str(expr), vname) && (xaSbHasP(vname, shad) === null))) {
       return xaO2SubstCont(repl, kstk, vname, repl);
     } else {
       return xaO2SubstCont(expr, kstk, vname, repl);
@@ -42601,7 +42602,7 @@ function xaO2SubstEval(expr, shad, kstk, vname, repl) {
     if ((symbolp(hd) === null)) {
       return xaO2SubstList(expr, shad, kstk, vname, repl);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2SubstCont(expr, kstk, vname, repl);
       } else {
@@ -42693,7 +42694,7 @@ function xaO2SubstCont(val, kstk, vname, repl) {
       const body = nth(4n, fr);
       const cshad = nth(6n, fr);
       const isstar = nth(7n, fr);
-      const nshad = (al_truthy(isstar) ? xaAvlPut(String(vsym), true, cshad) : cshad);
+      const nshad = (al_truthy(isstar) ? xaAvlPut(al_str(vsym), true, cshad) : cshad);
       if ((btodo === null)) {
         const rbnds = reverse(ndone);
         const fshad = (al_truthy(isstar) ? nshad : xaSymSetAddList(xaLetBindNames(rbnds, null), cshad));
@@ -42737,7 +42738,7 @@ function xaO2SubstExprs(exprs, vname, repl) {
 function xaO2BndNamesHasP(bnds, nm) {
   if ((bnds === null)) {
     return null;
-  } else if (al_equal(String(xaMacBndVar(head(bnds))), nm)) {
+  } else if (al_equal(al_str(xaMacBndVar(head(bnds))), nm)) {
     return true;
   } else {
     return xaO2BndNamesHasP(tail(bnds), nm);
@@ -42848,7 +42849,7 @@ function xaO2SraUsedLoop(stk, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      return xaO2SraUsedLoop(rem, xaAvlPut(String(x), true, acc));
+      return xaO2SraUsedLoop(rem, xaAvlPut(al_str(x), true, acc));
     } else if (pairp(x)) {
       return xaO2SraUsedLoop(cons(head(x), cons(tail(x), rem)), acc);
     } else {
@@ -42864,7 +42865,7 @@ function xaO2SraUsedInit(exprs, bnds, kept) {
 
 /** Allocates a fresh `__sra_<n>` temporary symbol disjoint from local names, functions, and globals. */
 function xaO2SraFreshSym(ctr, used, eshad, funs, globs) {
-  const nm = ("__sra_" + String(ctr));
+  const nm = ("__sra_" + al_str(ctr));
   if (((!(xaSbHasP(nm, used) === null)) ||
     (!(xaSbHasP(nm, eshad) === null)) ||
     (!(xaSbGet(nm, funs) === null)) ||
@@ -42924,7 +42925,7 @@ function xaO2SraRhsSpec(rhs, shad, rhsTenv, mset, ctxinfo) {
   if (((pairp(rhs) === null) || (symbolp(head(rhs)) === null))) {
     return null;
   } else {
-    const hn = String(head(rhs));
+    const hn = al_str(head(rhs));
     const args = tail(rhs);
     if ((!(xaO2ShadowedP(hn, shad) === null))) {
       return null;
@@ -43041,7 +43042,7 @@ function xaO2SraLetstarChk(bnds, body, imm, op, inLam, stk) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
       return null;
     } else {
-      const bnm = String(head(b0));
+      const bnm = al_str(head(b0));
       const nimm = xaAvlPut(bnm, true, imm);
       const nop = xaAvlPut(bnm, true, op);
       return xaO2SraLetstarChk(tail(bnds), body, nimm, nop, inLam, cons([nth(1n, b0), imm, op, inLam], stk));
@@ -43064,7 +43065,7 @@ function xaO2SraCheckLoop(stk, vname, kind, minidx, nlen) {
     const op = nth(2n, it);
     const inLam = nth(3n, it);
     if (symbolp(expr)) {
-      if ((al_equal(String(expr), vname) && (xaSbHasP(vname, imm) === null))) {
+      if ((al_equal(al_str(expr), vname) && (xaSbHasP(vname, imm) === null))) {
         return null;
       } else {
         return xaO2SraCheckLoop(rem, vname, kind, minidx, nlen);
@@ -43077,7 +43078,7 @@ function xaO2SraCheckLoop(stk, vname, kind, minidx, nlen) {
       if ((symbolp(hd) === null)) {
         return xaO2SraCheckLoop(xaO2SraPushCheck(expr, imm, op, inLam, rem), vname, kind, minidx, nlen);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2SraCheckLoop(rem, vname, kind, minidx, nlen);
         } else if ((al_equal(hn, vname) && (xaSbHasP(vname, imm) === null))) {
@@ -43137,7 +43138,7 @@ function xaO2SraCheckLoop(stk, vname, kind, minidx, nlen) {
         } else if (al_equal(hn, "__xa_setq")) {
           if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
             return null;
-          } else if ((al_equal(String(head(args)), vname) && (xaSbHasP(vname, imm) === null))) {
+          } else if ((al_equal(al_str(head(args)), vname) && (xaSbHasP(vname, imm) === null))) {
             return null;
           } else {
             return xaO2SraCheckLoop(xaO2SraPushCheck(tail(args), imm, op, inLam, rem), vname, kind, minidx, nlen);
@@ -43231,7 +43232,7 @@ function xaO2SraRwEval(expr, imm, op, kstk, vname, kind, minidx, nlen, syms) {
     if ((symbolp(hd) === null)) {
       return xaO2SraRwList(expr, imm, op, kstk, vname, kind, minidx, nlen, syms);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2SraRwCont(expr, kstk, vname, kind, minidx, nlen, syms);
       } else {
@@ -43311,7 +43312,7 @@ function xaO2SraRwCont(val, kstk, vname, kind, minidx, nlen, syms) {
       const cimm = nth(6n, fr);
       const cop = nth(7n, fr);
       const isstar = nth(8n, fr);
-      const bnm = String(xaMacBndVar([vsym, null]));
+      const bnm = al_str(xaMacBndVar([vsym, null]));
       const nimm = (al_truthy(isstar) ? xaAvlPut(bnm, true, cimm) : cimm);
       const nop = (al_truthy(isstar) ? xaAvlPut(bnm, true, cop) : cop);
       if ((btodo === null)) {
@@ -43407,7 +43408,7 @@ function xaO2RwElemTypesLoop(xs, tenv, mset, ctxinfo, acc) {
 function xaO2RwVecElemTypes(rhs, shad, tenv, mset, ctxinfo) {
   if ((pairp(rhs) &&
     symbolp(head(rhs)) &&
-    al_equal(String(head(rhs)), "vec") &&
+    al_equal(al_str(head(rhs)), "vec") &&
     (xaO2ShadowedP("vec", shad) === null) &&
     pairp(tail(rhs)))) {
     return xaO2RwElemTypesLoop(tail(rhs), tenv, mset, ctxinfo, null);
@@ -43422,7 +43423,7 @@ function xaO2RwBindLetCvenv(rbnds, allb, oshad, otenv, ocv, mset, ctxinfo, acc) 
     return acc;
   } else {
     const b = head(rbnds);
-    const bnm = String(xaMacBndVar(b));
+    const bnm = al_str(xaMacBndVar(b));
     const cv = (
       ((!(xaSbHasP(bnm, mset) === null)) || (xaO2BceCountBnd(allb, bnm, 0n) > 1n))
         ? null
@@ -43438,7 +43439,7 @@ function xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, acc) {
     return acc;
   } else {
     const b = head(rbnds);
-    const bnm = String(xaMacBndVar(b));
+    const bnm = al_str(xaMacBndVar(b));
     const bt = ((!(xaSbHasP(bnm, mset) === null)) ? 0n : xaO2RwInferTyp(nth(1n, b), otenv, mset, ctxinfo));
     return xaO2RwBindLetTenv(tail(rbnds), otenv, mset, ctxinfo, xaAvlPut(bnm, bt, acc));
   }
@@ -43450,7 +43451,7 @@ function xaO2RwBindLetSfenv(rbnds, allb, oshad, otenv, osf, mset, ctxinfo, acc) 
     return acc;
   } else {
     const b = head(rbnds);
-    const bnm = String(xaMacBndVar(b));
+    const bnm = al_str(xaMacBndVar(b));
     const ok = (
       ((!(xaSbHasP(bnm, mset) === null)) || (xaO2BceCountBnd(allb, bnm, 0n) > 1n))
         ? null
@@ -43474,7 +43475,7 @@ function xaO2SimplifyLetLoop(bnds, allb, idx, body, mset, globs, shad, bshad, ot
     }
   } else {
     const b = head(bnds);
-    const vname = String(xaMacBndVar(b));
+    const vname = al_str(xaMacBndVar(b));
     const rhs = nth(1n, b);
     const keep = (pairp(head(b)) ? true : xaO2LetOtherBindsP(allb, idx, 0n, vname));
     const sra = (
@@ -43542,7 +43543,7 @@ function xaO2SimplifyLetstarLoop(rbnds, renvs, curbody, kept, mset, globs, ctxin
   } else {
     const b = head(rbnds);
     const env = head(renvs);
-    const vname = String(xaMacBndVar(b));
+    const vname = al_str(xaMacBndVar(b));
     const rhs = nth(1n, b);
     const scope = ((kept === null) ? curbody : [cons(sym("let*"), cons(kept, curbody))]);
     const shad = nth(0n, env);
@@ -43595,7 +43596,7 @@ function xaO2SimplifyLetstarLoop(rbnds, renvs, curbody, kept, mset, globs, ctxin
 
 /** Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots. */
 function xaO2SimplifyLetWith(hd, bnds, rbnds, renvs, body, mset, globs, shad, otenv, osf, ctxinfo) {
-  if (al_equal(String(hd), "let*")) {
+  if (al_equal(al_str(hd), "let*")) {
     return xaO2SimplifyLetstarLoop(rbnds, renvs, body, null, mset, globs, ctxinfo);
   } else {
     const bshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad);
@@ -43630,7 +43631,7 @@ function xaO2RwLet(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinf
     return xaO2RwList(body, shad, tenv, sfenv, cvenv, cons([9n, hd, null, shad, tenv, sfenv, null, null], kstk), mset, globs, ctxinfo);
   } else {
     const b0 = head(bnds);
-    const isstar = al_equal(String(hd), "let*");
+    const isstar = al_equal(al_str(hd), "let*");
     return xaO2RwEval(nth(1n, b0), shad, tenv, sfenv, cvenv, cons(
       [
         2n,
@@ -43674,7 +43675,7 @@ function xaO2RwEval(expr, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo) 
     if ((symbolp(hd) === null)) {
       return xaO2RwList(expr, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaO2RwCont(expr, kstk, mset, globs, ctxinfo);
       } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
@@ -43746,7 +43747,7 @@ function xaO2RwCont(val, kstk, mset, globs, ctxinfo) {
       const ocv = nth(14n, fr);
       const renvs = nth(15n, fr);
       const nrenvs = (al_truthy(isstar) ? cons([cshad, ctenv, csf], renvs) : renvs);
-      const bnm = String(xaMacBndVar([vsym, null]));
+      const bnm = al_str(xaMacBndVar([vsym, null]));
       const nshad = (al_truthy(isstar) ? xaAvlPut(bnm, true, cshad) : cshad);
       const ntenv = (
         al_truthy(isstar)
@@ -43847,7 +43848,7 @@ function xaO2RwCont(val, kstk, mset, globs, ctxinfo) {
       const c1 = xaO2SimplifyCall(nth(1n, fr), val, nth(2n, fr));
       const exp = (
         (pairp(c1) && al_eq(head(c1), nth(1n, fr)))
-          ? xaO2TryExpandCtorCall(String(nth(1n, fr)), val, nth(2n, fr), ctxinfo, nth(3n, fr), nth(4n, fr), mset)
+          ? xaO2TryExpandCtorCall(al_str(nth(1n, fr)), val, nth(2n, fr), ctxinfo, nth(3n, fr), nth(4n, fr), mset)
           : null
       );
       return xaO2RwCont(((exp === null) ? c1 : tail(exp)), rem, mset, globs, ctxinfo);
@@ -43863,7 +43864,7 @@ function xaO2RwCont(val, kstk, mset, globs, ctxinfo) {
 function xaO2CtorParamIdx(s, params, idx) {
   if ((params === null)) {
     return null;
-  } else if (al_equal(String(s), String(head(params)))) {
+  } else if (al_equal(al_str(s), al_str(head(params)))) {
     return idx;
   } else {
     return xaO2CtorParamIdx(s, tail(params), (idx + 1n));
@@ -43882,7 +43883,7 @@ function xaO2CtorSubstEval(expr, params, args, kstk) {
     return xaO2CtorSubstCont(expr, kstk, params, args);
   } else {
     const hd = head(expr);
-    if ((symbolp(hd) && (al_equal(String(hd), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+    if ((symbolp(hd) && (al_equal(al_str(hd), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
       return xaO2CtorSubstCont(expr, kstk, params, args);
     } else {
       return xaO2CtorSubstList(expr, kstk, params, args);
@@ -43923,7 +43924,7 @@ function xaO2QuotedSymP(e) {
     (
       symbolp(head(e)) &&
       (
-        al_equal(String(head(e)), "quote") &&
+        al_equal(al_str(head(e)), "quote") &&
         (pairp(tail(e)) && (al_bool((tail(tail(e)) === null)) && symbolp(nth(1n, e))))
       )
     )
@@ -43937,7 +43938,7 @@ function xaO2VarCall1P(e, fnm, pname) {
       ? (
         symbolp(head(e))
           ? (
-            al_equal(String(head(e)), fnm)
+            al_equal(al_str(head(e)), fnm)
               ? (pairp(tail(e)) ? ((tail(tail(e)) === null) ? xaO2IsVarP(nth(1n, e), pname) : null) : null)
               : null
           )
@@ -43954,7 +43955,7 @@ function xaO2VecRef0P(e, pname) {
       ? (
         symbolp(head(e))
           ? (
-            al_equal(String(head(e)), "vec-ref")
+            al_equal(al_str(head(e)), "vec-ref")
               ? (
                 al_equal(xaListLen(tail(e)), 2n)
                   ? (al_truthy(xaO2IsVarP(nth(1n, e), pname)) ? al_equal(nth(2n, e), 0n) : null)
@@ -43976,7 +43977,7 @@ function xaO2CtorDirectElemsP(xs, params, idx) {
     const x = head(xs);
     if ((al_equal(idx, 0n) && (numberp(x) || al_truthy(xaO2QuotedSymP(x))))) {
       return xaO2CtorDirectElemsP(tail(xs), params, (idx + 1n));
-    } else if ((pairp(params) && symbolp(x) && al_equal(String(x), String(head(params))))) {
+    } else if ((pairp(params) && symbolp(x) && al_equal(al_str(x), al_str(head(params))))) {
       return xaO2CtorDirectElemsP(tail(xs), tail(params), (idx + 1n));
     } else {
       return null;
@@ -44062,7 +44063,7 @@ function xaO2CtorBodyHygienicP(b0, params, ops, shad, tenv) {
 
 /** Recognizes the `(and (fx= (vec-len x) k) (eq (vec-ref x 0) tag))` shape generated for struct/ADT predicates. */
 function xaO2PredTailMatchP(e, pname, numonly) {
-  if (((pairp(e) === null) || (symbolp(head(e)) === null) || (!(al_equal(String(head(e)), "and"))))) {
+  if (((pairp(e) === null) || (symbolp(head(e)) === null) || (!(al_equal(al_str(head(e)), "and"))))) {
     return null;
   } else {
     const ea = tail(e);
@@ -44076,7 +44077,7 @@ function xaO2PredTailMatchP(e, pname, numonly) {
               ? (
                 symbolp(head(c1))
                   ? (
-                    al_equal(String(head(c1)), "fx=")
+                    al_equal(al_str(head(c1)), "fx=")
                       ? (
                         al_equal(xaListLen(tail(c1)), 2n)
                           ? (
@@ -44090,7 +44091,7 @@ function xaO2PredTailMatchP(e, pname, numonly) {
                                           ? (
                                             symbolp(head(c2))
                                               ? (
-                                                al_equal(String(head(c2)), "eq")
+                                                al_equal(al_str(head(c2)), "eq")
                                                   ? (
                                                     al_equal(xaListLen(tail(c2)), 2n)
                                                       ? (
@@ -44128,7 +44129,7 @@ function xaO2PredTailMatchP(e, pname, numonly) {
 
 /** Recognizes the tag-and-length-checked `if` shape generated for ADT variant field accessors. */
 function xaO2AdtAccBodyP(b0, pname, shad) {
-  if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (!(al_equal(String(head(b0)), "if"))))) {
+  if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (!(al_equal(al_str(head(b0)), "if"))))) {
     return null;
   } else {
     const args = tail(b0);
@@ -44139,13 +44140,13 @@ function xaO2AdtAccBodyP(b0, pname, shad) {
       const tst = nth(0n, args);
       const thn = nth(1n, args);
       const els = nth(2n, args);
-      const eh = ((pairp(els) && symbolp(head(els))) ? String(head(els)) : "");
+      const eh = ((pairp(els) && symbolp(head(els))) ? al_str(head(els)) : "");
       return (
         pairp(tst)
           ? (
             symbolp(head(tst))
               ? (
-                al_equal(String(head(tst)), "and")
+                al_equal(al_str(head(tst)), "and")
                   ? (
                     al_equal(xaListLen(tail(tst)), 2n)
                       ? (
@@ -44157,7 +44158,7 @@ function xaO2AdtAccBodyP(b0, pname, shad) {
                                   ? (
                                     symbolp(head(thn))
                                       ? (
-                                        al_equal(String(head(thn)), "vec-ref")
+                                        al_equal(al_str(head(thn)), "vec-ref")
                                           ? (
                                             al_equal(xaListLen(tail(thn)), 2n)
                                               ? (
@@ -44215,7 +44216,7 @@ function xaO2PredBodyP(b0, pname, shad) {
   if (((pairp(b0) === null) || (symbolp(head(b0)) === null))) {
     return null;
   } else {
-    const hn = String(head(b0));
+    const hn = al_str(head(b0));
     if ((al_equal(hn, "__xa_raw_f64_struct_p") || al_equal(hn, "__xa_raw_i64_struct_p"))) {
       return (
         al_equal(xaListLen(tail(b0)), 3n)
@@ -44255,7 +44256,7 @@ function xaO2PredBodyP(b0, pname, shad) {
                         ? (
                           symbolp(head(sub))
                             ? (
-                              al_equal(String(head(sub)), "if")
+                              al_equal(al_str(head(sub)), "if")
                                 ? (
                                   al_equal(xaListLen(tail(sub)), 3n)
                                     ? (
@@ -44268,7 +44269,7 @@ function xaO2PredBodyP(b0, pname, shad) {
                                               ? (
                                                 symbolp(head(c1))
                                                   ? (
-                                                    al_equal(String(head(c1)), "fx=")
+                                                    al_equal(al_str(head(c1)), "fx=")
                                                       ? (
                                                         al_equal(xaListLen(tail(c1)), 2n)
                                                           ? (
@@ -44282,7 +44283,7 @@ function xaO2PredBodyP(b0, pname, shad) {
                                                                           ? (
                                                                             symbolp(head(c2))
                                                                               ? (
-                                                                                al_equal(String(head(c2)), "eq")
+                                                                                al_equal(al_str(head(c2)), "eq")
                                                                                   ? (
                                                                                     al_equal(xaListLen(tail(c2)), 2n)
                                                                                       ? (al_truthy(xaO2VecRef0P(nth(1n, c2), pname)) ? numberp(nth(2n, c2)) : null)
@@ -44340,8 +44341,8 @@ function xaO2CtorLocalImmutSymP(a, tenv, mset) {
   return (
     symbolp(a) &&
     (
-      al_bool((!(xaSbHasP(String(a), tenv) === null))) &&
-      al_bool((xaSbHasP(String(a), mset) === null))
+      al_bool((!(xaSbHasP(al_str(a), tenv) === null))) &&
+      al_bool((xaSbHasP(al_str(a), mset) === null))
     )
   );
 }
@@ -44371,10 +44372,10 @@ function xaO2CtorFieldProvenP(arg, idx, rtype, shad, tenv, cvenv, mset, curfn, f
   if (((rtype === null) || al_equal(rtype, 0n) || al_equal(rtype, "bool"))) {
     return true;
   } else if (symbolp(arg)) {
-    if ((!(xaSbHasP(String(arg), mset) === null))) {
+    if ((!(xaSbHasP(al_str(arg), mset) === null))) {
       return null;
     } else {
-      const ets = xaSbGetVal(String(arg), cvenv);
+      const ets = xaSbGetVal(al_str(arg), cvenv);
       return (
         al_bool((!(ets === null))) &&
         (al_bool((idx >= 0n)) && (al_bool((idx < xaListLen(ets))) && al_equal(nth(idx, ets), rtype)))
@@ -44382,7 +44383,7 @@ function xaO2CtorFieldProvenP(arg, idx, rtype, shad, tenv, cvenv, mset, curfn, f
     }
   } else if ((pairp(arg) &&
     symbolp(head(arg)) &&
-    al_equal(String(head(arg)), "vec") &&
+    al_equal(al_str(head(arg)), "vec") &&
     (xaO2ShadowedP("vec", shad) === null))) {
     const elems = tail(arg);
     return (
@@ -44427,7 +44428,7 @@ function xaO2TryExpandCtorCall(hn, args, shad, ctxinfo, tenv, cvenv, mset) {
         if (((pairp(b0) === null) || (symbolp(head(b0)) === null))) {
           return null;
         } else {
-          const bh = String(head(b0));
+          const bh = al_str(head(b0));
           const ftypes = head(typtbl);
           const stypes = head(tail(typtbl));
           const fthit = xaSbGetVal(hn, ftypes);
@@ -44447,9 +44448,9 @@ function xaO2TryExpandCtorCall(hn, args, shad, ctxinfo, tenv, cvenv, mset) {
             (!(fthit === null)) &&
             al_equal(xaListLen(ptypes), 1n) &&
             al_truthy(xaO2CtorLocalImmutSymP(head(args), tenv, mset)) &&
-            al_truthy(xaO2AdtAccBodyP(b0, String(head(params)), shad)) &&
+            al_truthy(xaO2AdtAccBodyP(b0, al_str(head(params)), shad)) &&
             al_truthy(xaO2CtorBodyHygienicP(b0, params, (
-              al_equal(String(head(nth(3n, b0))), "__xa_b_error")
+              al_equal(al_str(head(nth(3n, b0))), "__xa_b_error")
                 ? ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref"]
                 : ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"]
             ), shad, tenv)) &&
@@ -44463,7 +44464,7 @@ function xaO2TryExpandCtorCall(hn, args, shad, ctxinfo, tenv, cvenv, mset) {
             (al_equal(bh, "vec-ref") ||
               al_equal(bh, "__xa_raw_f64_ref") ||
               al_equal(bh, "__xa_raw_i64_ref")) &&
-            al_truthy(xaO2IsVarP(nth(1n, b0), String(head(params)))) &&
+            al_truthy(xaO2IsVarP(nth(1n, b0), al_str(head(params)))) &&
             numberp(nth(2n, b0)) &&
             (nth(2n, b0) >= 1n) &&
             al_truthy(xaO2CtorBodyHygienicP(b0, params, [bh], shad, tenv)) &&
@@ -44475,7 +44476,7 @@ function xaO2TryExpandCtorCall(hn, args, shad, ctxinfo, tenv, cvenv, mset) {
           } else if ((al_equal(arity, 1n) &&
             ((fthit === null) || al_equal(xaListLen(ptypes), 1n)) &&
             al_truthy(xaO2CtorLocalImmutSymP(head(args), tenv, mset)) &&
-            al_truthy(xaO2PredBodyP(b0, String(head(params)), shad)) &&
+            al_truthy(xaO2PredBodyP(b0, al_str(head(params)), shad)) &&
             al_truthy(xaO2CtorBodyHygienicP(b0, params, [
               "and",
               "if",
@@ -44560,7 +44561,7 @@ function xaO2IsCdrOfP(expr, vname) {
       ? (
         symbolp(head(expr))
           ? (
-            al_equal(String(head(expr)), "cdr")
+            al_equal(al_str(head(expr)), "cdr")
               ? (al_equal(xaListLen(tail(expr)), 1n) ? xaO2IsVarP(nth(1n, expr), vname) : null)
               : null
           )
@@ -44627,7 +44628,7 @@ function xaO2LinFindCdrAlias(bnds, active, shad, idx) {
   } else {
     const b = head(bnds);
     if (al_truthy(xaO2IsCdrOfP(nth(1n, b), active))) {
-      return cons(idx, String(xaMacBndVar(b)));
+      return cons(idx, al_str(xaMacBndVar(b)));
     } else {
       return xaO2LinFindCdrAlias(tail(bnds), active, shad, (idx + 1n));
     }
@@ -44691,7 +44692,7 @@ function xaO2LinLetstar(args, tail_2, active, shad, rem) {
       if (((pairp(b0) === null) || (pairp(tail(b0)) === null) || (symbolp(xaMacBndVar(b0)) === null))) {
         return null;
       } else {
-        const v0 = String(xaMacBndVar(b0));
+        const v0 = al_str(xaMacBndVar(b0));
         const rhs0 = nth(1n, b0);
         const rest = tail(bnds);
         const rscope = ((rest === null) ? lbody : [cons(sym("let*"), cons(rest, lbody))]);
@@ -44723,7 +44724,7 @@ function xaO2LinSelfArgK(ak, active, shad) {
     return cons(0n, null);
   } else if ((pairp(ak) &&
     symbolp(head(ak)) &&
-    al_equal(String(head(ak)), "cons") &&
+    al_equal(al_str(head(ak)), "cons") &&
     (xaSbHasP("cons", shad) === null) &&
     al_equal(xaListLen(tail(ak)), 2n))) {
     const e = nth(1n, ak);
@@ -44766,7 +44767,7 @@ function xaO2LinLoop(stk, fname, arity, k, hasReuse) {
     const active = nth(2n, it);
     const shad = nth(3n, it);
     if (symbolp(expr)) {
-      if ((al_truthy(active) && al_equal(String(expr), active))) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
         return null;
       } else {
         return xaO2LinLoop(rem, fname, arity, k, hasReuse);
@@ -44779,7 +44780,7 @@ function xaO2LinLoop(stk, fname, arity, k, hasReuse) {
       if ((symbolp(hd) === null)) {
         return xaO2LinLoop(xaO2LinPushAllNontail(expr, active, shad, rem), fname, arity, k, hasReuse);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_truthy(active) && al_equal(hn, active))) {
           return null;
         } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
@@ -44855,7 +44856,7 @@ function xaO2LinLoop(stk, fname, arity, k, hasReuse) {
         } else if (al_equal(hn, "__xa_setq")) {
           if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
             return null;
-          } else if ((al_truthy(active) && al_equal(String(head(args)), active))) {
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
             return null;
           } else {
             return xaO2LinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, hasReuse);
@@ -44948,7 +44949,7 @@ function xaO2LinInitFlags(fname, arity, params, idx, allparams, body, mset, cset
       return null;
     }
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const ok = (
       (xaSbHasP(pn, mset) === null)
         ? (
@@ -44982,7 +44983,7 @@ function xaO2BodyMentionsTblLoop(stk, tbl) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_truthy(xaSbHasP(String(e), tbl))) {
+      if (al_truthy(xaSbHasP(al_str(e), tbl))) {
         return true;
       } else {
         return xaO2BodyMentionsTblLoop(rem, tbl);
@@ -44992,7 +44993,7 @@ function xaO2BodyMentionsTblLoop(stk, tbl) {
     } else {
       const hd = head(e);
       if (symbolp(hd)) {
-        if (al_truthy(xaSbHasP(String(hd), tbl))) {
+        if (al_truthy(xaSbHasP(al_str(hd), tbl))) {
           return true;
         } else {
           return xaO2BodyMentionsTblLoop(cons(tail(e), rem), tbl);
@@ -45021,7 +45022,7 @@ function xaO2FbipBodyMaskLoop(stk, fname, mask) {
     } else {
       const hd = head(e);
       if (symbolp(hd)) {
-        const hn = String(hd);
+        const hn = al_str(hd);
         const m1 = (al_equal(hn, fname) ? (mask | 1n) : mask);
         const m2 = (al_equal(hn, "cons") ? (m1 | 2n) : (al_equal(hn, "put") ? (m1 | 12n) : (al_equal(hn, "map-put") ? (m1 | 8n) : (al_equal(hn, "reverse") ? (m1 | 16n) : ((al_equal(hn, "i64-vec-set") ||
           al_equal(hn, "vec-set") ||
@@ -45046,7 +45047,7 @@ function xaO2FreshSpineP(expr, shad, mod) {
   if ((expr === null)) {
     return true;
   } else if (symbolp(expr)) {
-    return (al_equal(String(expr), "nil") && al_bool((xaSbHasP("nil", shad) === null)));
+    return (al_equal(al_str(expr), "nil") && al_bool((xaSbHasP("nil", shad) === null)));
   } else if ((pairp(expr) === null)) {
     return null;
   } else {
@@ -45054,7 +45055,7 @@ function xaO2FreshSpineP(expr, shad, mod) {
     if ((symbolp(hd) === null)) {
       return null;
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if (al_equal(hn, "list")) {
         return (
           al_bool((xaSbHasP("list", shad) === null)) &&
@@ -45137,7 +45138,7 @@ function xaO2LinScanLoop(stk, curfn, mod, tbl) {
     const expr = head(top);
     const shad = tail(top);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, shad) === null)) {
         return xaO2LinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
       } else {
@@ -45151,7 +45152,7 @@ function xaO2LinScanLoop(stk, curfn, mod, tbl) {
       if ((symbolp(hd) === null)) {
         return xaO2LinScanLoop(xaPushExprsWith(shad, rem, expr), curfn, mod, tbl);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2LinScanLoop(rem, curfn, mod, tbl);
         } else if (al_equal(hn, "case")) {
@@ -45225,7 +45226,7 @@ function xaO2LinCollectNames(params, flags, acc) {
   if ((params === null)) {
     return reverse(acc);
   } else if (al_equal(head(flags), 1n)) {
-    return xaO2LinCollectNames(tail(params), tail(flags), cons(String(head(params)), acc));
+    return xaO2LinCollectNames(tail(params), tail(flags), cons(al_str(head(params)), acc));
   } else {
     return xaO2LinCollectNames(tail(params), tail(flags), acc);
   }
@@ -45265,7 +45266,7 @@ function xaO2FreshVecP(expr, shad, mod) {
   const uexpr = (
     (pairp(expr) &&
       symbolp(head(expr)) &&
-      al_equal(String(head(expr)), "__xa_uniq") &&
+      al_equal(al_str(head(expr)), "__xa_uniq") &&
       pairp(tail(tail(expr))))
       ? nth(2n, expr)
       : expr
@@ -45273,7 +45274,7 @@ function xaO2FreshVecP(expr, shad, mod) {
   if (((pairp(uexpr) === null) || (symbolp(head(uexpr)) === null))) {
     return null;
   } else {
-    const hn = String(head(uexpr));
+    const hn = al_str(head(uexpr));
     const funs = xaCmodXcmfuns(mod);
     if (((!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
       return null;
@@ -45377,7 +45378,7 @@ function xaO2VlinLetstarStep(bnds, lbody, tail_2, active, shad, rem) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
       return null;
     } else {
-      const v0 = String(head(b0));
+      const v0 = al_str(head(b0));
       const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
       const nshad = xaAvlPut(v0, true, shad);
       return xaO2VlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, cons([nth(1n, b0), null, active, shad], rem));
@@ -45446,7 +45447,7 @@ function xaO2VlinSelfArgK(ak, active, shad, funs) {
   } else if (((pairp(ak) === null) || (symbolp(head(ak)) === null))) {
     return null;
   } else {
-    const op = String(head(ak));
+    const op = al_str(head(ak));
     const args = tail(ak);
     if (((!(xaSbHasP(op, shad) === null)) || (!(xaSbGet(op, funs) === null)))) {
       return null;
@@ -45487,7 +45488,7 @@ function xaO2VlinLoop(stk, fname, arity, k, funs, hasReuse) {
     const active = nth(2n, it);
     const shad = nth(3n, it);
     if (symbolp(expr)) {
-      if ((al_truthy(active) && al_equal(String(expr), active))) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
         if (al_truthy(tail_2)) {
           return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse);
         } else {
@@ -45504,7 +45505,7 @@ function xaO2VlinLoop(stk, fname, arity, k, funs, hasReuse) {
       if ((symbolp(hd) === null)) {
         return xaO2VlinLoop(xaO2VlinPushNontail(expr, active, shad, rem), fname, arity, k, funs, hasReuse);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_truthy(active) && al_equal(hn, active))) {
           return null;
         } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
@@ -45594,7 +45595,7 @@ function xaO2VlinLoop(stk, fname, arity, k, funs, hasReuse) {
         } else if (al_equal(hn, "__xa_setq")) {
           if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
             return null;
-          } else if ((al_truthy(active) && al_equal(String(head(args)), active))) {
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
             return null;
           } else {
             return xaO2VlinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, funs, hasReuse);
@@ -45642,7 +45643,7 @@ function xaO2VlinInitFlags(fname, arity, params, idx, allparams, body, mset, cse
       return null;
     }
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const ok = (
       (xaSbHasP(pn, mset) === null)
         ? (
@@ -45684,7 +45685,7 @@ function xaO2VlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
   } else {
     const flg = head(flags);
     const a0 = head(args);
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     if (al_equal(flg, 0n)) {
       return xaO2VlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
     } else if ((al_truthy(xaO2FreshVecP(a0, shad, mod)) ||
@@ -45738,7 +45739,7 @@ function xaO2VlinScanLoop(stk, curfn, mod, tbl) {
     const shad = nth(1n, top);
     const lshad = nth(2n, top);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, shad) === null)) {
         return xaO2VlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
       } else {
@@ -45794,7 +45795,7 @@ function xaO2VlinScanLoop(stk, curfn, mod, tbl) {
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
               if (al_equal(hn, "__xa_vec_lit")) {
                 return xaO2VlinScanLoop(rem, curfn, mod, tbl);
@@ -45935,7 +45936,7 @@ function xaO2FreshMapP(expr, shad, mod) {
   const uexpr = (
     (pairp(expr) &&
       symbolp(head(expr)) &&
-      al_equal(String(head(expr)), "__xa_uniq") &&
+      al_equal(al_str(head(expr)), "__xa_uniq") &&
       pairp(tail(tail(expr))))
       ? nth(2n, expr)
       : expr
@@ -45943,7 +45944,7 @@ function xaO2FreshMapP(expr, shad, mod) {
   if (((pairp(uexpr) === null) || (symbolp(head(uexpr)) === null) || (!(tail(uexpr) === null)))) {
     return null;
   } else {
-    const hn = String(head(uexpr));
+    const hn = al_str(head(uexpr));
     const funs = xaCmodXcmfuns(mod);
     if (((!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
       return null;
@@ -46036,7 +46037,7 @@ function xaO2MlinLetstarStep(bnds, lbody, tail_2, active, shad, canread, rem) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
       return null;
     } else {
-      const v0 = String(head(b0));
+      const v0 = al_str(head(b0));
       const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
       const nshad = xaAvlPut(v0, true, shad);
       return xaO2MlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, canread, cons([nth(1n, b0), null, active, shad, canread], rem));
@@ -46079,7 +46080,7 @@ function xaO2MlinSelfArgK(ak, active, shad, funs) {
   } else if (((pairp(ak) === null) || (symbolp(head(ak)) === null))) {
     return null;
   } else {
-    const op = String(head(ak));
+    const op = al_str(head(ak));
     const args = tail(ak);
     if (((!(xaSbHasP(op, shad) === null)) || (!(xaSbGet(op, funs) === null)))) {
       return null;
@@ -46109,7 +46110,7 @@ function xaO2MlinLoop(stk, fname, arity, k, funs, hasReuse) {
     const shad = nth(3n, it);
     const canread = nth(4n, it);
     if (symbolp(expr)) {
-      if ((al_truthy(active) && al_equal(String(expr), active))) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
         if ((al_truthy(tail_2) && al_truthy(canread))) {
           return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse);
         } else {
@@ -46126,7 +46127,7 @@ function xaO2MlinLoop(stk, fname, arity, k, funs, hasReuse) {
       if ((symbolp(hd) === null)) {
         return xaO2MlinLoop(xaO2MlinPushNontail(expr, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_truthy(active) && al_equal(hn, active))) {
           return null;
         } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
@@ -46222,7 +46223,7 @@ function xaO2MlinLoop(stk, fname, arity, k, funs, hasReuse) {
         } else if (al_equal(hn, "__xa_setq")) {
           if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
             return null;
-          } else if ((al_truthy(active) && al_equal(String(head(args)), active))) {
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
             return null;
           } else {
             return xaO2MlinLoop(cons([nth(1n, args), null, active, shad, canread], rem), fname, arity, k, funs, hasReuse);
@@ -46273,7 +46274,7 @@ function xaO2MlinInitFlags(fname, arity, params, idx, allparams, body, mset, cse
       return null;
     }
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const ok = (
       (xaSbHasP(pn, mset) === null)
         ? (
@@ -46315,7 +46316,7 @@ function xaO2MlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
   } else {
     const flg = head(flags);
     const a0 = head(args);
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     if (al_equal(flg, 0n)) {
       return xaO2MlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
     } else if ((al_truthy(xaO2FreshMapP(a0, shad, mod)) ||
@@ -46366,7 +46367,7 @@ function xaO2MlinScanLoop(stk, curfn, mod, tbl) {
     const shad = nth(1n, top);
     const lshad = nth(2n, top);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, shad) === null)) {
         return xaO2MlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
       } else {
@@ -46380,7 +46381,7 @@ function xaO2MlinScanLoop(stk, curfn, mod, tbl) {
       if ((symbolp(hd) === null)) {
         return xaO2MlinScanLoop(xaO2RlinPush3(expr, shad, lshad, rem), curfn, mod, tbl);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2MlinScanLoop(rem, curfn, mod, tbl);
         } else if (al_equal(hn, "case")) {
@@ -46555,7 +46556,7 @@ function xaO2RlinLetstarStep(bnds, lbody, tail_2, active, shad, rem) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
       return null;
     } else {
-      const v0 = String(head(b0));
+      const v0 = al_str(head(b0));
       const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
       const nshad = xaAvlPut(v0, true, shad);
       return xaO2RlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, cons([nth(1n, b0), null, active, shad], rem));
@@ -46570,7 +46571,7 @@ function xaO2RlinConsOfP(expr, active, shad) {
       ? (
         symbolp(head(expr))
           ? (
-            al_equal(String(head(expr)), "cons")
+            al_equal(al_str(head(expr)), "cons")
               ? (
                 (xaSbHasP("cons", shad) === null)
                   ? (al_equal(xaListLen(tail(expr)), 2n) ? xaO2IsVarP(nth(2n, expr), active) : null)
@@ -46591,7 +46592,7 @@ function xaO2RlinRevOfP(expr, active, shad) {
       ? (
         symbolp(head(expr))
           ? (
-            al_equal(String(head(expr)), "reverse")
+            al_equal(al_str(head(expr)), "reverse")
               ? (
                 (xaSbHasP("reverse", shad) === null)
                   ? (al_equal(xaListLen(tail(expr)), 1n) ? xaO2IsVarP(nth(1n, expr), active) : null)
@@ -46652,7 +46653,7 @@ function xaO2RlinLoop(stk, fname, arity, k, hasRev) {
     if ((active === null)) {
       return xaO2RlinLoop(rem, fname, arity, k, hasRev);
     } else if (symbolp(expr)) {
-      if (al_equal(String(expr), active)) {
+      if (al_equal(al_str(expr), active)) {
         return null;
       } else {
         return xaO2RlinLoop(rem, fname, arity, k, hasRev);
@@ -46665,7 +46666,7 @@ function xaO2RlinLoop(stk, fname, arity, k, hasRev) {
       if ((symbolp(hd) === null)) {
         return xaO2RlinLoop(xaO2RlinPushNontail(expr, active, shad, rem), fname, arity, k, hasRev);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if (al_equal(hn, active)) {
           return null;
         } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
@@ -46759,7 +46760,7 @@ function xaO2RlinLoop(stk, fname, arity, k, hasRev) {
         } else if (al_equal(hn, "__xa_setq")) {
           if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
             return null;
-          } else if (al_equal(String(head(args)), active)) {
+          } else if (al_equal(al_str(head(args)), active)) {
             return null;
           } else {
             return xaO2RlinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, hasRev);
@@ -46830,7 +46831,7 @@ function xaO2CheckRlinBody(fname, arity, k, pname, params, body) {
 function xaO2RlinCountSym(pn, params, cnt) {
   if ((params === null)) {
     return cnt;
-  } else if (al_equal(String(head(params)), pn)) {
+  } else if (al_equal(al_str(head(params)), pn)) {
     return xaO2RlinCountSym(pn, tail(params), (cnt + 1n));
   } else {
     return xaO2RlinCountSym(pn, tail(params), cnt);
@@ -46846,7 +46847,7 @@ function xaO2RlinInitFlags(fname, arity, params, idx, allparams, body, mset, cse
       return null;
     }
   } else {
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     const ok = (
       (!(al_equal(pn, "nil")))
         ? (
@@ -46935,7 +46936,7 @@ function xaO2RlinScanLetstar(bnds, shad, lshad, stk) {
       return xaO2RlinScanLetstar(tail(bnds), shad, lshad, stk);
     } else {
       const s1 = cons([nth(1n, b), shad, lshad], stk);
-      const vn = String(xaMacBndVar(b));
+      const vn = al_str(xaMacBndVar(b));
       return xaO2RlinScanLetstar(tail(bnds), xaAvlPut(vn, true, shad), xaAvlPut(vn, true, lshad), s1);
     }
   }
@@ -46956,7 +46957,7 @@ function xaO2RlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
   } else {
     const flg = head(flags);
     const a0 = head(args);
-    const pn = String(head(params));
+    const pn = al_str(head(params));
     if (al_equal(flg, 0n)) {
       return xaO2RlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
     } else if ((al_truthy(xaO2FreshSpineP(a0, shad, mod)) ||
@@ -47006,7 +47007,7 @@ function xaO2RlinScanLoop(stk, curfn, mod, tbl) {
     const shad = nth(1n, top);
     const lshad = nth(2n, top);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, shad) === null)) {
         return xaO2RlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
       } else {
@@ -47020,7 +47021,7 @@ function xaO2RlinScanLoop(stk, curfn, mod, tbl) {
       if ((symbolp(hd) === null)) {
         return xaO2RlinScanLoop(xaO2RlinPush3(expr, shad, lshad, rem), curfn, mod, tbl);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2RlinScanLoop(rem, curfn, mod, tbl);
         } else if (al_equal(hn, "case")) {
@@ -47088,7 +47089,7 @@ function xaO2HasRawStructLoop(stk) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      const nm = String(e);
+      const nm = al_str(e);
       if ((al_equal(nm, "__xa_raw_f64_struct") || al_equal(nm, "__xa_raw_i64_struct"))) {
         return true;
       } else {
@@ -47096,7 +47097,7 @@ function xaO2HasRawStructLoop(stk) {
       }
     } else if (pairp(e)) {
       if ((symbolp(head(e)) &&
-        (al_equal(String(head(e)), "quote") || al_equal(String(head(e)), "__xa_vec_lit")))) {
+        (al_equal(al_str(head(e)), "quote") || al_equal(al_str(head(e)), "__xa_vec_lit")))) {
         return xaO2HasRawStructLoop(rem);
       } else {
         return xaO2HasRawStructLoop(cons(head(e), cons(tail(e), rem)));
@@ -47206,7 +47207,7 @@ function xaO2NoallocLetstarStep(bnds, lbody, shad, rem) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
       return null;
     } else {
-      const nshad = xaAvlPut(String(head(b0)), true, shad);
+      const nshad = xaAvlPut(al_str(head(b0)), true, shad);
       return xaO2NoallocLetstarStep(tail(bnds), lbody, nshad, cons(cons(nth(1n, b0), shad), rem));
     }
   }
@@ -47229,7 +47230,7 @@ function xaO2NoallocBodyLoop(stk, funs, curset, hasraw) {
       if ((symbolp(hd) === null)) {
         return null;
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaO2NoallocBodyLoop(rem, funs, curset, hasraw);
         } else if ((al_equal(hn, "if") ||
@@ -47836,16 +47837,16 @@ function xaO2BceKnownFixP(nm, benv) {
 /** Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`. */
 function xaO2BceLenCallVar(expr, shad, funs, mset) {
   if ((pairp(expr) && symbolp(head(expr)) && pairp(tail(expr)) && (tail(tail(expr)) === null))) {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     const a0 = nth(1n, expr);
     const ltp = xaO2BceLenOpTyp(hn);
     if (((!(ltp === null)) &&
       al_truthy(xaO2BceUnshadBiP(hn, shad, funs)) &&
       symbolp(a0) &&
-      (!(al_equal(String(a0), "t"))) &&
-      (!(al_equal(String(a0), "nil"))) &&
-      (xaSbHasP(String(a0), mset) === null))) {
-      return cons(ltp, String(a0));
+      (!(al_equal(al_str(a0), "t"))) &&
+      (!(al_equal(al_str(a0), "nil"))) &&
+      (xaSbHasP(al_str(a0), mset) === null))) {
+      return cons(ltp, al_str(a0));
     } else {
       return null;
     }
@@ -47866,8 +47867,8 @@ function xaO2BceNarrowCmpLt(cop, isfx, e1, e2, benv, funs, mset) {
   const ltbnd = xaO2BceEnvLtbnd(benv);
   const maxk = xaO2BceEnvMaxk(benv);
   if ((numberp(e1) && al_truthy(xaFixnumFits(e1)))) {
-    if ((symbolp(e2) && (xaSbHasP(String(e2), mset) === null))) {
-      const nm2 = String(e2);
+    if ((symbolp(e2) && (xaSbHasP(al_str(e2), mset) === null))) {
+      const nm2 = al_str(e2);
       const ntenv2 = (al_truthy(isfx) ? xaAvlPut(nm2, 1n, tenv) : tenv);
       const nge2 = (
         ((al_truthy(isfx) || al_truthy(xaO2BceKnownFixP(nm2, benv))) &&
@@ -47879,10 +47880,10 @@ function xaO2BceNarrowCmpLt(cop, isfx, e1, e2, benv, funs, mset) {
     } else {
       return benv;
     }
-  } else if (((symbolp(e1) === null) || (!(xaSbHasP(String(e1), mset) === null)))) {
+  } else if (((symbolp(e1) === null) || (!(xaSbHasP(al_str(e1), mset) === null)))) {
     return benv;
   } else {
-    const nm = String(e1);
+    const nm = al_str(e1);
     const ntenv = (al_truthy(isfx) ? xaAvlPut(nm, 1n, tenv) : tenv);
     const isfix = (al_truthy(isfx) ? isfx : xaO2BceKnownFixP(nm, benv));
     if ((numberp(e2) && al_truthy(xaFixnumFits(e2)))) {
@@ -47890,8 +47891,8 @@ function xaO2BceNarrowCmpLt(cop, isfx, e1, e2, benv, funs, mset) {
       return xaO2BceEnvMk(shad, ntenv, ge0, lelen, ltbnd, (al_truthy(isfix) ? xaO2BceAddMaxk(nm, ub, maxk) : maxk));
     } else if (symbolp(e2)) {
       const nltb = (
-        (xaSbHasP(String(e2), mset) === null)
-          ? xaO2BceAddLtbnd(nm, cons(sym("var"), String(e2)), ltbnd)
+        (xaSbHasP(al_str(e2), mset) === null)
+          ? xaO2BceAddLtbnd(nm, cons(sym("var"), al_str(e2)), ltbnd)
           : ltbnd
       );
       return xaO2BceEnvMk(shad, ntenv, ge0, lelen, nltb, maxk);
@@ -47901,7 +47902,7 @@ function xaO2BceNarrowCmpLt(cop, isfx, e1, e2, benv, funs, mset) {
         const nlel = (al_truthy(isfix) ? xaO2BceAddLelen(nm, tail(lc), lelen) : lelen);
         return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, cons(sym("len"), tail(lc)), ltbnd), maxk);
       } else if ((pairp(e2) && symbolp(head(e2)) && al_equal(xaListLen(tail(e2)), 2n))) {
-        const rhn = String(head(e2));
+        const rhn = al_str(head(e2));
         if (((al_equal(rhn, "fx-") || al_equal(rhn, "-")) && al_truthy(xaO2BceUnshadBiP(rhn, shad, funs)))) {
           const ra0 = nth(1n, e2);
           const rk = nth(2n, e2);
@@ -47911,9 +47912,9 @@ function xaO2BceNarrowCmpLt(cop, isfx, e1, e2, benv, funs, mset) {
               const nlel = (al_truthy(isfix) ? xaO2BceAddLelen(nm, tail(rlc), lelen) : lelen);
               return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, cons(sym("len"), tail(rlc)), ltbnd), maxk);
             } else if ((symbolp(ra0) &&
-              (xaSbHasP(String(ra0), mset) === null) &&
-              al_truthy(xaO2BceAvlTrue(String(ra0), ge0)))) {
-              return xaO2BceEnvMk(shad, ntenv, ge0, lelen, xaO2BceAddLtbnd(nm, cons(sym("var"), String(ra0)), ltbnd), maxk);
+              (xaSbHasP(al_str(ra0), mset) === null) &&
+              al_truthy(xaO2BceAvlTrue(al_str(ra0), ge0)))) {
+              return xaO2BceEnvMk(shad, ntenv, ge0, lelen, xaO2BceAddLtbnd(nm, cons(sym("var"), al_str(ra0)), ltbnd), maxk);
             } else {
               return xaO2BceEnvMk(shad, ntenv, ge0, lelen, ltbnd, maxk);
             }
@@ -47938,11 +47939,11 @@ function xaO2BceNarrowCmpEq(isfx, e1, e2, benv, funs, mset) {
   const lelen = xaO2BceEnvLelen(benv);
   const maxk = xaO2BceEnvMaxk(benv);
   if ((symbolp(e1) &&
-    (xaSbHasP(String(e1), mset) === null) &&
+    (xaSbHasP(al_str(e1), mset) === null) &&
     numberp(e2) &&
     (e2 >= 0n) &&
     al_truthy(xaFixnumFits(e2)))) {
-    const nm = String(e1);
+    const nm = al_str(e1);
     const ntenv = (al_truthy(isfx) ? xaAvlPut(nm, 1n, tenv) : tenv);
     if ((al_truthy(isfx) || al_truthy(xaO2BceKnownFixP(nm, benv)))) {
       return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), lelen, xaO2BceEnvLtbnd(benv), xaO2BceAddMaxk(nm, e2, maxk));
@@ -47950,11 +47951,11 @@ function xaO2BceNarrowCmpEq(isfx, e1, e2, benv, funs, mset) {
       return benv;
     }
   } else if ((symbolp(e2) &&
-    (xaSbHasP(String(e2), mset) === null) &&
+    (xaSbHasP(al_str(e2), mset) === null) &&
     numberp(e1) &&
     (e1 >= 0n) &&
     al_truthy(xaFixnumFits(e1)))) {
-    const nm = String(e2);
+    const nm = al_str(e2);
     const ntenv = (al_truthy(isfx) ? xaAvlPut(nm, 1n, tenv) : tenv);
     if ((al_truthy(isfx) || al_truthy(xaO2BceKnownFixP(nm, benv)))) {
       return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), lelen, xaO2BceEnvLtbnd(benv), xaO2BceAddMaxk(nm, e1, maxk));
@@ -47963,12 +47964,12 @@ function xaO2BceNarrowCmpEq(isfx, e1, e2, benv, funs, mset) {
     }
   } else {
     const lc2 = (
-      (symbolp(e1) && (xaSbHasP(String(e1), mset) === null))
+      (symbolp(e1) && (xaSbHasP(al_str(e1), mset) === null))
         ? xaO2BceLenCallVar(e2, shad, funs, mset)
         : null
     );
     if ((!(lc2 === null))) {
-      const nm = String(e1);
+      const nm = al_str(e1);
       const ntenv = (al_truthy(isfx) ? xaAvlPut(nm, 1n, tenv) : tenv);
       if ((al_truthy(isfx) || al_truthy(xaO2BceKnownFixP(nm, benv)))) {
         return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), xaO2BceAddLelen(nm, tail(lc2), lelen), xaO2BceEnvLtbnd(benv), maxk);
@@ -47977,12 +47978,12 @@ function xaO2BceNarrowCmpEq(isfx, e1, e2, benv, funs, mset) {
       }
     } else {
       const lc1 = (
-        (symbolp(e2) && (xaSbHasP(String(e2), mset) === null))
+        (symbolp(e2) && (xaSbHasP(al_str(e2), mset) === null))
           ? xaO2BceLenCallVar(e1, shad, funs, mset)
           : null
       );
       if ((!(lc1 === null))) {
-        const nm = String(e2);
+        const nm = al_str(e2);
         const ntenv = (al_truthy(isfx) ? xaAvlPut(nm, 1n, tenv) : tenv);
         if ((al_truthy(isfx) || al_truthy(xaO2BceKnownFixP(nm, benv)))) {
           return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), xaO2BceAddLelen(nm, tail(lc1), lelen), xaO2BceEnvLtbnd(benv), maxk);
@@ -48017,7 +48018,7 @@ function xaO2BceNarrowLoop(wl, benv, funs, mset) {
     if (((pairp(e) === null) || (symbolp(head(e)) === null))) {
       return xaO2BceNarrowLoop(rem, benv, funs, mset);
     } else {
-      const hn = String(head(e));
+      const hn = al_str(head(e));
       const args = tail(e);
       const shad = xaO2BceEnvShad(benv);
       if ((al_truthy(wt) && al_equal(hn, "and"))) {
@@ -48033,8 +48034,8 @@ function xaO2BceNarrowLoop(wl, benv, funs, mset) {
         return xaO2BceNarrowLoop(rem, benv, funs, mset);
       } else {
         const pt = ((al_truthy(wt) && pairp(args) && (tail(args) === null)) ? xaO2BcePredTyp(hn) : null);
-        if (((!(pt === null)) && symbolp(head(args)) && (xaSbHasP(String(head(args)), mset) === null))) {
-          const nbenv = xaO2BceEnvMk(shad, xaAvlPut(String(head(args)), pt, xaO2BceEnvTenv(benv)), xaO2BceEnvGe0(benv), xaO2BceEnvLelen(benv), xaO2BceEnvLtbnd(benv), xaO2BceEnvMaxk(benv));
+        if (((!(pt === null)) && symbolp(head(args)) && (xaSbHasP(al_str(head(args)), mset) === null))) {
+          const nbenv = xaO2BceEnvMk(shad, xaAvlPut(al_str(head(args)), pt, xaO2BceEnvTenv(benv)), xaO2BceEnvGe0(benv), xaO2BceEnvLelen(benv), xaO2BceEnvLtbnd(benv), xaO2BceEnvMaxk(benv));
           return xaO2BceNarrowLoop(rem, nbenv, funs, mset);
         } else if (al_equal(xaListLen(args), 2n)) {
           const cop = xaO2BceCmpOp(hn, wt);
@@ -48101,9 +48102,9 @@ function xaO2BceExprBoundedP(expr, benv, funs, mset) {
   if (numberp(expr)) {
     return (al_truthy(xaFixnumFits(expr)) ? al_bool((expr <= 1000000000000n)) : null);
   } else if (symbolp(expr)) {
-    return xaO2BceVarBoundedP(String(expr), benv);
+    return xaO2BceVarBoundedP(al_str(expr), benv);
   } else if ((pairp(expr) && symbolp(head(expr)) && pairp(tail(expr)) && (tail(tail(expr)) === null))) {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     return (al_truthy(xaO2BceGe0LenOpP(hn)) ? xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) : null);
   } else {
     return null;
@@ -48132,7 +48133,7 @@ function xaO2BceAddGe0PairP(a, k, benv, funs, mset) {
       (k <= 1024n)
         ? (
           al_truthy(xaO2BceExprBoundedP(a, benv, funs, mset))
-            ? (symbolp(a) ? xaO2BceAvlTrue(String(a), xaO2BceEnvGe0(benv)) : pairp(a))
+            ? (symbolp(a) ? xaO2BceAvlTrue(al_str(a), xaO2BceEnvGe0(benv)) : pairp(a))
             : null
         )
         : null
@@ -48148,11 +48149,11 @@ function xaO2BceArgGe0P(expr, benv, funs, mset) {
   if (numberp(expr)) {
     return ((expr >= 0n) ? xaFixnumFits(expr) : null);
   } else if (symbolp(expr)) {
-    return xaO2BceAvlTrue(String(expr), xaO2BceEnvGe0(benv));
+    return xaO2BceAvlTrue(al_str(expr), xaO2BceEnvGe0(benv));
   } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
     return null;
   } else {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     const args = tail(expr);
     const argc = xaListLen(args);
     if ((xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) === null)) {
@@ -48176,14 +48177,14 @@ function xaO2BceExprLelenPairs(expr, benv, funs, mset) {
   if ((!(lc === null))) {
     return [lc];
   } else if (symbolp(expr)) {
-    const hit = xaAvlGet(String(expr), xaO2BceEnvLelen(benv));
+    const hit = xaAvlGet(al_str(expr), xaO2BceEnvLelen(benv));
     if ((hit === null)) {
       return null;
     } else {
       return xaO2BceWrapAnyVars(tail(hit), null);
     }
   } else if ((pairp(expr) && symbolp(head(expr)) && al_equal(xaListLen(tail(expr)), 2n))) {
-    const hn = String(head(expr));
+    const hn = al_str(head(expr));
     if (((al_equal(hn, "fx-") || al_equal(hn, "-")) &&
       al_truthy(xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs)))) {
       const c = nth(2n, expr);
@@ -48193,8 +48194,8 @@ function xaO2BceExprLelenPairs(expr, benv, funs, mset) {
         if ((!(lc0 === null))) {
           return [lc0];
         } else if (symbolp(a0)) {
-          const hit = xaAvlGet(String(a0), xaO2BceEnvLelen(benv));
-          if (((!(hit === null)) && al_truthy(xaO2BceAvlTrue(String(a0), xaO2BceEnvGe0(benv))))) {
+          const hit = xaAvlGet(al_str(a0), xaO2BceEnvLelen(benv));
+          if (((!(hit === null)) && al_truthy(xaO2BceAvlTrue(al_str(a0), xaO2BceEnvGe0(benv))))) {
             return xaO2BceWrapAnyVars(tail(hit), null);
           } else {
             return null;
@@ -48254,7 +48255,7 @@ function xaO2BceNamesToSet(names, acc) {
     return acc;
   } else {
     const x = head(names);
-    const nacc = (symbolp(x) ? xaAvlPut(String(x), true, acc) : (stringp(x) ? xaAvlPut(x, true, acc) : acc));
+    const nacc = (symbolp(x) ? xaAvlPut(al_str(x), true, acc) : (stringp(x) ? xaAvlPut(x, true, acc) : acc));
     return xaO2BceNamesToSet(tail(names), nacc);
   }
 }
@@ -48328,7 +48329,7 @@ function xaO2BceClearNamesBenv(names, benv) {
     return benv;
   } else {
     const x = head(names);
-    const nm = (symbolp(x) ? String(x) : (stringp(x) ? x : null));
+    const nm = (symbolp(x) ? al_str(x) : (stringp(x) ? x : null));
     if ((nm === null)) {
       return xaO2BceClearNamesBenv(tail(names), benv);
     } else {
@@ -48366,9 +48367,9 @@ function xaO2BceBindOneFact(vn, rhs, outerBenv, curBenv, tstate, funs, mset) {
     const ps = xaO2BceExprLelenPairs(rhs, outerBenv, funs, mset);
     const nlel = xaO2BceAddLelenList(vn, ps, xaO2BceEnvLelen(curBenv));
     const nltb = (
-      (symbolp(rhs) && (xaSbHasP(String(rhs), mset) === null))
+      (symbolp(rhs) && (xaSbHasP(al_str(rhs), mset) === null))
         ? (() => {
-          const rhit = xaAvlGet(String(rhs), xaO2BceEnvLtbnd(outerBenv));
+          const rhit = xaAvlGet(al_str(rhs), xaO2BceEnvLtbnd(outerBenv));
           if (((rhit === null) || (tail(rhit) === null))) {
             return xaO2BceEnvLtbnd(curBenv);
           } else {
@@ -48377,8 +48378,8 @@ function xaO2BceBindOneFact(vn, rhs, outerBenv, curBenv, tstate, funs, mset) {
         })()
         : xaO2BceEnvLtbnd(curBenv)
     );
-    const nmx = ((numberp(rhs) && al_truthy(xaFixnumFits(rhs))) ? xaO2BceAddMaxk(vn, rhs, xaO2BceEnvMaxk(curBenv)) : ((symbolp(rhs) && (xaSbHasP(String(rhs), mset) === null)) ? (() => {
-      const mhit = xaAvlGet(String(rhs), xaO2BceEnvMaxk(outerBenv));
+    const nmx = ((numberp(rhs) && al_truthy(xaFixnumFits(rhs))) ? xaO2BceAddMaxk(vn, rhs, xaO2BceEnvMaxk(curBenv)) : ((symbolp(rhs) && (xaSbHasP(al_str(rhs), mset) === null)) ? (() => {
+      const mhit = xaAvlGet(al_str(rhs), xaO2BceEnvMaxk(outerBenv));
       if (((!(mhit === null)) && numberp(tail(mhit)))) {
         return xaO2BceAddMaxk(vn, tail(mhit), xaO2BceEnvMaxk(curBenv));
       } else {
@@ -48402,7 +48403,7 @@ function xaO2BceAddLelenList(vn, ps, lelen) {
 function xaO2BceCountBnd(bnds, nm, cnt) {
   if ((bnds === null)) {
     return cnt;
-  } else if (al_equal(String(xaMacBndVar(head(bnds))), nm)) {
+  } else if (al_equal(al_str(xaMacBndVar(head(bnds))), nm)) {
     return xaO2BceCountBnd(tail(bnds), nm, (cnt + 1n));
   } else {
     return xaO2BceCountBnd(tail(bnds), nm, cnt);
@@ -48418,7 +48419,7 @@ function xaO2BceBindLetFacts(bnds, allb, outerBenv, curBenv, tstate, funs, mset)
     if (((pairp(b0) === null) || (pairp(tail(b0)) === null))) {
       return xaO2BceBindLetFacts(tail(bnds), allb, outerBenv, curBenv, tstate, funs, mset);
     } else {
-      const vn = String(xaMacBndVar(b0));
+      const vn = al_str(xaMacBndVar(b0));
       const nb = (
         (xaO2BceCountBnd(allb, vn, 0n) > 1n)
           ? curBenv
@@ -48441,10 +48442,10 @@ function xaO2BceSelfPairOkP(args, pnames, j, k, pshad) {
   return (
     symbolp(aj) &&
     (
-      al_equal(String(aj), pnj) &&
+      al_equal(al_str(aj), pnj) &&
       (
         al_bool((xaSbHasP(pnj, pshad) === null)) &&
-        (symbolp(ak) && (al_equal(String(ak), pnk) && al_bool((xaSbHasP(pnk, pshad) === null))))
+        (symbolp(ak) && (al_equal(al_str(ak), pnk) && al_bool((xaSbHasP(pnk, pshad) === null))))
       )
     )
   );
@@ -48476,7 +48477,7 @@ function xaO2BceFilterExtLelen(pairs, args, ptypes, benv, funs, mset, acc) {
     const ok = (
       symbolp(ak)
         ? (() => {
-          const vnm = String(ak);
+          const vnm = al_str(ak);
           return (
             (!(al_equal(vnm, "t")))
               ? (
@@ -48552,7 +48553,7 @@ function xaO2BceSelfStepGe0P(arg, pn, pshad, benv, lepairs, funs, pnames) {
   if (((pairp(arg) === null) || (symbolp(head(arg)) === null))) {
     return null;
   } else {
-    const hn = String(head(arg));
+    const hn = al_str(head(arg));
     const args = tail(arg);
     if (((!(al_equal(xaListLen(args), 2n))) ||
       (xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) === null))) {
@@ -48560,7 +48561,7 @@ function xaO2BceSelfStepGe0P(arg, pn, pshad, benv, lepairs, funs, pnames) {
     } else if ((al_equal(hn, "fx+") || al_equal(hn, "+"))) {
       const a0 = head(args);
       const a1 = nth(1n, args);
-      const k = ((symbolp(a0) && al_equal(String(a0), pn) && (xaSbHasP(pn, pshad) === null)) ? a1 : ((symbolp(a1) && al_equal(String(a1), pn) && (xaSbHasP(pn, pshad) === null)) ? a0 : null));
+      const k = ((symbolp(a0) && al_equal(al_str(a0), pn) && (xaSbHasP(pn, pshad) === null)) ? a1 : ((symbolp(a1) && al_equal(al_str(a1), pn) && (xaSbHasP(pn, pshad) === null)) ? a0 : null));
       if ((numberp(k) && (k >= 1n) && (k <= 1024n))) {
         const lhit = xaAvlGet(pn, xaO2BceEnvLtbnd(benv));
         const ge0 = xaO2BceEnvGe0(benv);
@@ -48597,7 +48598,7 @@ function xaO2BceMergeSelfGe0(flags, args, pnames, pshad, benv, lepairs, funs, ac
       const a0 = head(args);
       const pn = head(pnames);
       const ok = (
-        (symbolp(a0) && al_equal(String(a0), pn) && (xaSbHasP(pn, pshad) === null))
+        (symbolp(a0) && al_equal(al_str(a0), pn) && (xaSbHasP(pn, pshad) === null))
           ? true
           : al_or(
             (numberp(a0) ? ((a0 >= 0n) ? xaFixnumFits(a0) : null) : null),
@@ -48769,7 +48770,7 @@ function xaO2BcePushLetstar(bnds, lbody, benv, pshad, tstate, funs, mset, stk) {
       return xaO2BcePushLetstar(tail(bnds), lbody, benv, pshad, tstate, funs, mset, stk);
     } else {
       const vsym = xaMacBndVar(b0);
-      const vn = String(vsym);
+      const vn = al_str(vsym);
       const rhs = nth(1n, b0);
       const s1 = cons([rhs, benv, pshad], stk);
       const b1 = xaO2BceShadowNamesBenv([vsym], mset, benv);
@@ -48792,7 +48793,7 @@ function xaO2BceScanLoop(stk, curfn, mode, tstate, funs, globs, mset, finfo, tbl
     const pshad = nth(2n, top);
     const shad = xaO2BceEnvShad(benv);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, shad) === null)) {
         return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, xaO2BceMarkEsc(nm, tbl));
       } else {
@@ -48903,7 +48904,7 @@ function xaO2BceScanLoop(stk, curfn, mode, tstate, funs, globs, mset, finfo, tbl
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
               if (al_equal(hn, "__xa_vec_lit")) {
                 return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, tbl);
@@ -49714,7 +49715,7 @@ function xaO2RwKeepFrecP(frec) {
     if (((pairp(b0) === null) || (symbolp(head(b0)) === null))) {
       return null;
     } else {
-      const bh = String(head(b0));
+      const bh = al_str(head(b0));
       const arity = nth(1n, frec);
       const params = nth(2n, frec);
       if ((al_equal(bh, "vec") ||
@@ -49727,8 +49728,8 @@ function xaO2RwKeepFrecP(frec) {
       } else if ((al_equal(arity, 1n) &&
         pairp(params) &&
         symbolp(head(params)) &&
-        (al_truthy(xaO2AdtAccBodyP(b0, String(head(params)), null)) ||
-          al_truthy(xaO2PredBodyP(b0, String(head(params)), null))))) {
+        (al_truthy(xaO2AdtAccBodyP(b0, al_str(head(params)), null)) ||
+          al_truthy(xaO2PredBodyP(b0, al_str(head(params)), null))))) {
         return al_bool((xaAstExceedsDepthP(body, 200n) === null));
       } else {
         return null;
@@ -50105,7 +50106,7 @@ function xaO2PrePushLetstar(bnds, body, lex, stk) {
   } else {
     const b = head(bnds);
     const s1 = cons(cons(nth(1n, b), lex), stk);
-    return xaO2PrePushLetstar(tail(bnds), body, xaAvlPut(String(head(b)), true, lex), s1);
+    return xaO2PrePushLetstar(tail(bnds), body, xaAvlPut(al_str(head(b)), true, lex), s1);
   }
 }
 
@@ -50246,7 +50247,7 @@ function xaO2PreLoop(stk, funs, globs, cspec, intop) {
     if (((expr === null) || numberp(expr) || stringp(expr) || al_eq(expr, true))) {
       return xaO2PreLoop(rem, funs, globs, cspec, intop);
     } else if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((al_truthy(xaSbHasP(nm, lex)) ||
         al_equal(nm, "t") ||
         al_equal(nm, "nil") ||
@@ -50382,7 +50383,7 @@ function xaO2PreLoop(stk, funs, globs, cspec, intop) {
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
               if (al_equal(hn, "__xa_vec_lit")) {
                 return xaO2PreLoop(rem, funs, globs, cspec, intop);
@@ -50425,7 +50426,7 @@ function xaO2PreLoop(stk, funs, globs, cspec, intop) {
                 if (((!(argc === 2n)) || (symbolp(head(args)) === null))) {
                   throw new Error("Malformed __xa_setq form");
                 } else {
-                  const vnm = String(head(args));
+                  const vnm = al_str(head(args));
                   if ((xaSbHasP(vnm, lex) === null)) {
                     throw new Error(("Pure error: __xa_setq requires unboxed local slot: " + vnm));
                   } else {
@@ -50532,7 +50533,7 @@ function xaO2F64abiCountF64(params, ptypes, seen, nf64) {
   if ((params === null)) {
     return (al_bool((nf64 >= 1n)) && al_bool((nf64 <= 4n)));
   } else {
-    const p = String(head(params));
+    const p = al_str(head(params));
     if ((al_equal(p, "nil") || al_equal(p, "t") || (!(xaSbHasP(p, seen) === null)))) {
       return null;
     } else {
@@ -50556,7 +50557,7 @@ function xaO2F64abiBindParams(params, ptypes, kenv, tenv) {
   if ((params === null)) {
     return cons(kenv, tenv);
   } else {
-    const p = String(head(params));
+    const p = al_str(head(params));
     const pt = ((ptypes === null) ? 0n : head(ptypes));
     const rpt = ((ptypes === null) ? null : tail(ptypes));
     return xaO2F64abiBindParams(tail(params), rpt, xaAvlPut(p, (al_equal(pt, "f64") ? sym("f64") : sym("gpr")), kenv), xaAvlPut(p, pt, tenv));
@@ -50596,12 +50597,12 @@ function xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes) {
     if ((pairp(ps) && (tail(ps) === null) && pairp(bd) && (tail(bd) === null))) {
       const b0 = head(bd);
       if ((pairp(b0) && symbolp(head(b0)) && al_equal(xaListLen(tail(b0)), 2n))) {
-        const bh = String(head(b0));
+        const bh = al_str(head(b0));
         const ba0 = nth(1n, b0);
         const ci = nth(2n, b0);
         if ((al_equal(bh, "__xa_raw_f64_ref") &&
           symbolp(ba0) &&
-          al_equal(String(ba0), String(head(ps))) &&
+          al_equal(al_str(ba0), al_str(head(ps))) &&
           numberp(ci) &&
           (ci >= 1n) &&
           (ci <= 6n))) {
@@ -50634,7 +50635,7 @@ function xaO2F64abiFixexprP(expr, kenv, tenv, ftypes, stypes, funs, fn) {
   if ((numberp(expr) && al_truthy(xaFixnumFits(expr)))) {
     return true;
   } else if (symbolp(expr)) {
-    const nm = String(expr);
+    const nm = al_str(expr);
     return (al_equal(tail(xaAvlGet(nm, kenv)), sym("gpr")) && al_equal(tail(xaAvlGet(nm, tenv)), 1n));
   } else {
     return al_equal(xaO2F64abiExprTyp(expr, tenv, ftypes, stypes, funs, fn), 1n);
@@ -50666,7 +50667,7 @@ function xaO2F64abiGprArgOkP(arg, pt, kenv, tenv, ftypes, stypes, funs, fn) {
               pairp(arg) &&
               (
                 symbolp(head(arg)) &&
-                (al_equal(String(head(arg)), "quote") && al_bool((nth(1n, arg) === null)))
+                (al_equal(al_str(head(arg)), "quote") && al_bool((nth(1n, arg) === null)))
               )
             )
           )
@@ -50695,7 +50696,7 @@ function xaO2F64abiAllF64Loop(stk, kenv, tenv, ftypes, stypes, funs, fn, curset)
     const expr = head(stk);
     const rem = tail(stk);
     if (symbolp(expr)) {
-      if (al_eq(tail(xaAvlGet(String(expr), kenv)), sym("f64"))) {
+      if (al_eq(tail(xaAvlGet(al_str(expr), kenv)), sym("f64"))) {
         return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
       } else {
         return null;
@@ -50703,7 +50704,7 @@ function xaO2F64abiAllF64Loop(stk, kenv, tenv, ftypes, stypes, funs, fn, curset)
     } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
       return null;
     } else {
-      const hn = String(head(expr));
+      const hn = al_str(head(expr));
       const args = tail(expr);
       const argc = xaListLen(args);
       if ((!(xaSbHasP(hn, kenv) === null))) {
@@ -50890,7 +50891,7 @@ function xaO2F64abiBindLet(bnds, okv, otenv, ckv, ctenv, stk, ftypes, stypes, fu
       (!(tail(tail(b)) === null)))) {
       return null;
     } else {
-      const vnm = String(head(b));
+      const vnm = al_str(head(b));
       if ((al_equal(vnm, "nil") || al_equal(vnm, "t"))) {
         return null;
       } else {
@@ -50916,7 +50917,7 @@ function xaO2F64abiBindLetstar(bnds, ckv, ctenv, stk, ftypes, stypes, funs, fn, 
       (!(tail(tail(b)) === null)))) {
       return null;
     } else {
-      const vnm = String(head(b));
+      const vnm = al_str(head(b));
       if ((al_equal(vnm, "nil") || al_equal(vnm, "t"))) {
         return null;
       } else {
@@ -50975,7 +50976,7 @@ function xaO2F64abiBodyLoop(stk, fn, arity, ftypes, stypes, funs, curset, hasraw
         return null;
       }
     } else if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       const khit = xaAvlGet(nm, kenv);
       if ((khit === null)) {
         if (((!(al_eq(dem, sym("f64")))) && (al_equal(nm, "t") || al_equal(nm, "nil")))) {
@@ -51000,7 +51001,7 @@ function xaO2F64abiBodyLoop(stk, fn, arity, ftypes, stypes, funs, curset, hasraw
     } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
       return null;
     } else {
-      const hn = String(head(expr));
+      const hn = al_str(head(expr));
       const args = tail(expr);
       const argc = xaListLen(args);
       if (al_equal(hn, "quote")) {
@@ -51329,7 +51330,7 @@ function xaCaseIsDefHeadP(hd) {
   if ((symbolp(hd) === null)) {
     return null;
   } else {
-    const nm = String(hd);
+    const nm = al_str(hd);
     return (al_equal(nm, "else") || al_equal(nm, "t"));
   }
 }
@@ -51458,7 +51459,7 @@ function xaO2SingleRetLoop(stk, seen, tables) {
     } else if ((symbolp(head(expr)) === null)) {
       return null;
     } else {
-      const hn = String(head(expr));
+      const hn = al_str(head(expr));
       const bn = xaBiName(hn);
       const args = tail(expr);
       if ((!(xaSbHasP(hn, shad) === null))) {
@@ -51479,7 +51480,7 @@ function xaO2SingleRetLoop(stk, seen, tables) {
         }
       } else if (((al_equal(bn, "funcall") || al_equal(bn, "apply")) && (xaSbHasP(hn, head(tables)) === null))) {
         if ((pairp(args) && symbolp(head(args)) && (!(head(args) === null)) && (!(al_eq(head(args), true))))) {
-          const tnm = String(head(args));
+          const tnm = al_str(head(args));
           const ta = xaBiAliasP(tnm);
           const tb = (al_truthy(ta) ? xaBiName(tnm) : tnm);
           if ((al_equal(tb, "funcall") || al_equal(tb, "apply"))) {
@@ -51561,7 +51562,7 @@ function xaO2SingleRetLoop(stk, seen, tables) {
         } else {
           const ls = xaO2MvLastExpr(tail(args));
           if (symbolp(ls)) {
-            const lhn = String(ls);
+            const lhn = al_str(ls);
             if (((!(xaSbHasP(lhn, shad) === null)) ||
               (al_truthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, head(tables)) === null)))) {
               return null;
@@ -51569,7 +51570,7 @@ function xaO2SingleRetLoop(stk, seen, tables) {
               return xaO2SingleRetCallTarget(lhn, null, 0n, rem, seen, tables);
             }
           } else if ((pairp(ls) && symbolp(head(ls)))) {
-            const lhn = String(head(ls));
+            const lhn = al_str(head(ls));
             if (((!(xaSbHasP(lhn, shad) === null)) ||
               (al_truthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, head(tables)) === null)))) {
               return null;
@@ -51750,7 +51751,7 @@ function xaFncapPushLetstar(bnds, bnd, stk) {
       return xaFncapPushLetstar(tail(bnds), bnd, stk);
     } else {
       const s1 = cons(cons(nth(1n, b), bnd), stk);
-      const nm = String(xaMacBndVar(b));
+      const nm = al_str(xaMacBndVar(b));
       return xaFncapPushLetstar(tail(bnds), xaAvlPut(nm, true, bnd), s1);
     }
   }
@@ -52101,18 +52102,18 @@ function xaFncapRawtFnEff(rawt) {
   if ((pairp(rawt) &&
     al_truthy(xaProperListP(rawt)) &&
     symbolp(head(rawt)) &&
-    al_equal(stringDowncase(String(head(rawt))), "?") &&
+    al_equal(stringDowncase(al_str(head(rawt))), "?") &&
     al_equal(xaListLen(tail(rawt)), 1n))) {
     return xaFncapRawtFnEff(nth(1n, rawt));
   } else if ((pairp(rawt) &&
     al_truthy(xaProperListP(rawt)) &&
     symbolp(head(rawt)) &&
-    al_equal(stringDowncase(String(head(rawt))), "or"))) {
+    al_equal(stringDowncase(al_str(head(rawt))), "or"))) {
     return xaFncapRawtOrFnEff(tail(rawt));
   } else if ((pairp(rawt) &&
     al_truthy(xaProperListP(rawt)) &&
     symbolp(head(rawt)) &&
-    al_equal(stringDowncase(String(head(rawt))), "fn") &&
+    al_equal(stringDowncase(al_str(head(rawt))), "fn") &&
     al_equal(xaListLen(tail(rawt)), 3n))) {
     return xaParseFnTypeEff(nth(3n, rawt), null, null);
   } else {
@@ -52147,7 +52148,7 @@ function xaFncapInitBnd(params, rawps, acc) {
   if ((params === null)) {
     return acc;
   } else {
-    const nm = String(head(params));
+    const nm = al_str(head(params));
     const rt = (pairp(rawps) ? head(rawps) : null);
     const pe = xaFncapRawtFnEff(rt);
     const ce = ((pe === null) ? xaFncapRawtContEff(rt) : null);
@@ -52180,9 +52181,9 @@ function xaFncapBindLamParams(rawps, bnd) {
   } else {
     const p = head(rawps);
     if ((pairp(p) && symbolp(head(p)) && pairp(tail(p)))) {
-      return xaFncapBindLamParams(tail(rawps), xaAvlPut(String(head(p)), true, bnd));
+      return xaFncapBindLamParams(tail(rawps), xaAvlPut(al_str(head(p)), true, bnd));
     } else if (symbolp(p)) {
-      return xaFncapBindLamParams(tail(rawps), xaAvlPut(String(p), true, bnd));
+      return xaFncapBindLamParams(tail(rawps), xaAvlPut(al_str(p), true, bnd));
     } else {
       return xaFncapBindLamParams(tail(rawps), bnd);
     }
@@ -52200,7 +52201,7 @@ function xaFncapLetBndPeff(b, notc) {
     const rhs = nth(1n, b);
     if ((pairp(rhs) &&
       symbolp(head(rhs)) &&
-      al_equal(String(head(rhs)), "__xa_uniq") &&
+      al_equal(al_str(head(rhs)), "__xa_uniq") &&
       pairp(tail(rhs)) &&
       pairp(tail(tail(rhs))) &&
       pairp(tail(tail(tail(rhs)))) &&
@@ -52209,7 +52210,7 @@ function xaFncapLetBndPeff(b, notc) {
       pairp(tail(nth(3n, rhs))))) {
       const pe = xaFncapRawtFnEff(nth(1n, nth(3n, rhs)));
       const val = nth(2n, rhs);
-      if ((pairp(val) && symbolp(head(val)) && al_equal(stringDowncase(String(head(val))), "lambda"))) {
+      if ((pairp(val) && symbolp(head(val)) && al_equal(stringDowncase(al_str(head(val))), "lambda"))) {
         return pe;
       } else {
         return null;
@@ -52227,7 +52228,7 @@ function xaFncapBindLetBnds(bnds, bnd, notc) {
   } else {
     const b = head(bnds);
     if ((pairp(b) && pairp(tail(b)))) {
-      const nm = String(xaMacBndVar(b));
+      const nm = al_str(xaMacBndVar(b));
       const pe = xaFncapLetBndPeff(b, notc);
       return xaFncapBindLetBnds(tail(bnds), xaAvlPut(nm, ((pe === null) ? true : pe), bnd), notc);
     } else {
@@ -52246,7 +52247,7 @@ function xaFncapPushLetstarEff(bnds, bnd, stk, notc) {
       return xaFncapPushLetstarEff(tail(bnds), bnd, stk, notc);
     } else {
       const s1 = cons(cons(nth(1n, b), bnd), stk);
-      const nm = String(xaMacBndVar(b));
+      const nm = al_str(xaMacBndVar(b));
       const pe = xaFncapLetBndPeff(b, notc);
       return xaFncapPushLetstarEff(tail(bnds), xaAvlPut(nm, ((pe === null) ? true : pe), bnd), s1, notc);
     }
@@ -52268,7 +52269,7 @@ function xaFncapRawtArgEff(rawt) {
   } else if (((pairp(rawt) === null) || (xaProperListP(rawt) === null) || (symbolp(head(rawt)) === null))) {
     return null;
   } else {
-    const hs = stringDowncase(String(head(rawt)));
+    const hs = stringDowncase(al_str(head(rawt)));
     if (al_equal(hs, "fn")) {
       return null;
     } else {
@@ -52443,7 +52444,7 @@ function xaFncapRawtCallsEffP(stk) {
     if (numberp(x)) {
       return xaFncapRawtCallsEffP(rem);
     } else if (symbolp(x)) {
-      if (al_truthy(xaFncapRawtScalarP(stringDowncase(String(x))))) {
+      if (al_truthy(xaFncapRawtScalarP(stringDowncase(al_str(x))))) {
         return xaFncapRawtCallsEffP(rem);
       } else {
         return null;
@@ -52451,7 +52452,7 @@ function xaFncapRawtCallsEffP(stk) {
     } else if (((pairp(x) === null) || (xaProperListP(x) === null) || (symbolp(head(x)) === null))) {
       return null;
     } else {
-      const hs = stringDowncase(String(head(x)));
+      const hs = stringDowncase(al_str(head(x)));
       if (al_equal(hs, "fn")) {
         if ((xaFncapRawtFnEff(x) === null)) {
           return null;
@@ -52493,7 +52494,7 @@ function xaFncapRawtNomEvars(stk, acc) {
       return xaFncapRawtNomEvars(rem, (stringp(ev) ? xaFncapAddCap(ev, acc) : acc));
     } else if (((pairp(x) === null) || (xaProperListP(x) === null))) {
       return xaFncapRawtNomEvars(rem, acc);
-    } else if ((symbolp(head(x)) && al_equal(stringDowncase(String(head(x))), "fn"))) {
+    } else if ((symbolp(head(x)) && al_equal(stringDowncase(al_str(head(x))), "fn"))) {
       const ps = xaNthSafe(1n, x);
       const r1 = cons(xaNthSafe(2n, x), rem);
       return xaFncapRawtNomEvars((al_truthy(xaProperListP(ps)) ? xaRevPrepend(ps, r1) : r1), acc);
@@ -52530,12 +52531,12 @@ function xaFncapEffTrackedP(e, bnd, stypes, depth) {
   if ((depth > 8n)) {
     return null;
   } else if (symbolp(e)) {
-    const bh = xaAvlGet(String(e), bnd);
+    const bh = xaAvlGet(al_str(e), bnd);
     return (
       al_bool((!(bh === null))) &&
       (
         al_eq(tail(bh), sym("tracked-val")) ||
-        al_bool((!(xaFncapBndPeffAny(String(e), bnd) === null)))
+        al_bool((!(xaFncapBndPeffAny(al_str(e), bnd) === null)))
       )
     );
   } else if (((pairp(e) === null) ||
@@ -52543,10 +52544,10 @@ function xaFncapEffTrackedP(e, bnd, stypes, depth) {
     (symbolp(head(e)) === null) ||
     (pairp(tail(e)) === null))) {
     return null;
-  } else if ((!(xaSbHasP(String(head(e)), bnd) === null))) {
+  } else if ((!(xaSbHasP(al_str(head(e)), bnd) === null))) {
     return null;
   } else {
-    const hn = stringDowncase(String(head(e)));
+    const hn = stringDowncase(al_str(head(e)));
     if (al_truthy(xaFncapFnRetEvarsP(hn, stypes))) {
       return true;
     } else if (al_equal(xaBiName(hn), "nth")) {
@@ -52734,7 +52735,7 @@ function xaFncapHoReq(kind) {
 
 /** Recognizes an inline `(lambda ...)` argument so higher-order calls can analyze its body directly. */
 function xaFncapIsInlineLamP(x) {
-  return (pairp(x) && (symbolp(head(x)) && (al_equal(String(head(x)), "lambda") && pairp(tail(x)))));
+  return (pairp(x) && (symbolp(head(x)) && (al_equal(al_str(head(x)), "lambda") && pairp(tail(x)))));
 }
 
 /**
@@ -52753,8 +52754,8 @@ function xaFncapPureWorkerKindP(kind) {
  * functions (`stypes`) and recording user fns/lambdas for purity checks.
  */
 function xaFncapScanPureArg(targ, kind, bnd, funs, stypes, st, sr) {
-  if ((symbolp(targ) && (xaSbHasP(String(targ), bnd) === null))) {
-    const tn = String(targ);
+  if ((symbolp(targ) && (xaSbHasP(al_str(targ), bnd) === null))) {
+    const tn = al_str(targ);
     if (al_truthy(xaSbHasP(tn, funs))) {
       return cons(xaFncapStPmapfn(st, tn), sr);
     } else {
@@ -52777,8 +52778,8 @@ function xaFncapScanPureArg(targ, kind, bnd, funs, stypes, st, sr) {
         return cons(st, sr);
       }
     }
-  } else if ((symbolp(targ) && (!(xaFncapBndPeff(String(targ), bnd) === null)))) {
-    const pe = xaFncapBndPeff(String(targ), bnd);
+  } else if ((symbolp(targ) && (!(xaFncapBndPeff(al_str(targ), bnd) === null)))) {
+    const pe = xaFncapBndPeff(al_str(targ), bnd);
     if ((al_equal(nth(1n, pe), 0n) && (nth(2n, pe) === null))) {
       return cons(st, sr);
     } else {
@@ -52833,7 +52834,7 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
     if (((tail(args) === null) &&
       pairp(a0) &&
       symbolp(head(a0)) &&
-      al_equal(String(head(a0)), "__xa_par_vec"))) {
+      al_equal(al_str(head(a0)), "__xa_par_vec"))) {
       const pr = xaFncapScanParVec(tail(a0), kind, bnd, funs, nth(0n, effctx), st0, rem);
       return xaFncapScanLoop(tail(pr), funs, head(pr), effctx);
     } else {
@@ -52857,12 +52858,12 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
   } else {
     const targ = head(args);
     const sr = xaPushExprsWith(nbd, rem, tail(args));
-    if ((symbolp(targ) && (!(xaFncapBndPeff(String(targ), bnd) === null)))) {
-      const pe = xaFncapBndPeff(String(targ), bnd);
-      const _evok = xaFncapChkEvarsDecl(nth(2n, pe), nth(2n, effctx), nth(1n, effctx), ("calling " + String(targ)));
+    if ((symbolp(targ) && (!(xaFncapBndPeff(al_str(targ), bnd) === null)))) {
+      const pe = xaFncapBndPeff(al_str(targ), bnd);
+      const _evok = xaFncapChkEvarsDecl(nth(2n, pe), nth(2n, effctx), nth(1n, effctx), ("calling " + al_str(targ)));
       return xaFncapScanLoop(sr, funs, xaFncapStEvars(xaFncapStMask(st0, nth(1n, pe)), nth(2n, pe)), effctx);
-    } else if ((symbolp(targ) && (xaSbHasP(String(targ), bnd) === null))) {
-      const tn = String(targ);
+    } else if ((symbolp(targ) && (xaSbHasP(al_str(targ), bnd) === null))) {
+      const tn = al_str(targ);
       if (al_truthy(xaSbHasP(tn, funs))) {
         return xaFncapScanLoop(sr, funs, xaFncapStCallee((al_truthy(xaFncapFnNomEvarsP(tn, nth(0n, effctx))) ? xaFncapStInd(st0) : st0), tn), effctx);
       } else {
@@ -52970,11 +52971,11 @@ function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, notc,
         );
         const st3 = xaFncapStTarg(st2, [callee, emask, eevars, sym("lam"), [nbnd, nth(4n, lh)], ecnt]);
         return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st3, sr);
-      } else if ((symbolp(a) && (!(xaFncapBndPeff(String(a), bnd) === null)))) {
-        const st1 = xaFncapStTarg(st, [callee, emask, eevars, sym("peff"), xaFncapBndPeff(String(a), bnd), ecnt]);
+      } else if ((symbolp(a) && (!(xaFncapBndPeff(al_str(a), bnd) === null)))) {
+        const st1 = xaFncapStTarg(st, [callee, emask, eevars, sym("peff"), xaFncapBndPeff(al_str(a), bnd), ecnt]);
         return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st1, sr);
-      } else if ((symbolp(a) && (xaSbHasP(String(a), bnd) === null))) {
-        const sn = String(a);
+      } else if ((symbolp(a) && (xaSbHasP(al_str(a), bnd) === null))) {
+        const sn = al_str(a);
         if (al_truthy(xaSbHasP(sn, funs))) {
           return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, ((!(xaFncapCalleeEffParams(sn, stypes) === null)) ? xaFncapStTarg(xaFncapStCallee(xaFncapStInd(st), sn), [callee, emask, eevars, sym("dyn"), null, ecnt]) : (((!(stypes === null)) && (!(xaSbGetVal((" ?fneffdecl:" + sn), stypes) === null))) ? xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]) : xaFncapStTarg(st, [callee, emask, eevars, sym("fn"), sn, ecnt]))), sr);
         } else if ((!(xaBuiltinInfo(xaBiName(sn)) === null))) {
@@ -53017,10 +53018,10 @@ function xaFncapContKind(a, bnd) {
     (symbolp(head(a)) === null) ||
     (xaProperListP(a) === null) ||
     (pairp(tail(a)) === null) ||
-    (!(xaSbHasP(String(head(a)), bnd) === null)))) {
+    (!(xaSbHasP(al_str(head(a)), bnd) === null)))) {
     return 0n;
   } else {
-    const bn = xaBiName(String(head(a)));
+    const bn = xaBiName(al_str(head(a)));
     if (al_truthy(xaStrIn(bn, "list", "vec", "__xa_vec_lit"))) {
       return 1n;
     } else if ((al_truthy(xaStrIn(bn, "put", "map-put")) && al_equal(xaListLen(tail(a)), 3n))) {
@@ -53113,8 +53114,8 @@ function xaFncapCbTarget(args, bnd, funs, stypes) {
   if ((pairp(args) &&
     symbolp(head(args)) &&
     (!(head(args) === null)) &&
-    (xaSbHasP(String(head(args)), bnd) === null))) {
-    const tn = String(head(args));
+    (xaSbHasP(al_str(head(args)), bnd) === null))) {
+    const tn = al_str(head(args));
     if (al_truthy(xaSbHasP(tn, funs))) {
       const eps = xaFncapCalleeEffParams(tn, stypes);
       if ((eps === null)) {
@@ -53180,7 +53181,7 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
     (tail(args) === null) &&
     al_truthy(xaFncapIsInlineLamP(head(args))) &&
     pairp(head(tail(head(args)))))) {
-    throw new Error(("Type error: xa-try expects a 0-argument thunk, got " + (String(xaListLen(head(tail(head(args))))) + "-arg lambda")));
+    throw new Error(("Type error: xa-try expects a 0-argument thunk, got " + (al_str(xaListLen(head(tail(head(args))))) + "-arg lambda")));
   } else if ((al_equal(hn, "__xa_par_run") || al_equal(hn, "__xa_future"))) {
     return xaFncapScanHo(xaFncapHoKind(hn), args, bnd, rem, funs, st, effctx);
   } else if ((al_equal(hn, "__xa_par_vec") || al_equal(hn, "__xa_par_ref"))) {
@@ -53231,7 +53232,7 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
             pairp(args) &&
             (tail(args) === null) &&
             symbolp(head(args)) &&
-            (!(xaFncapBndPeff(String(head(args)), bnd) === null)))
+            (!(xaFncapBndPeff(al_str(head(args)), bnd) === null)))
             ? rem
             : s1
         );
@@ -53245,7 +53246,7 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
 function xaFncapSymInListP(nm, syms) {
   if ((syms === null)) {
     return null;
-  } else if ((symbolp(head(syms)) && al_equal(String(head(syms)), nm))) {
+  } else if ((symbolp(head(syms)) && al_equal(al_str(head(syms)), nm))) {
     return true;
   } else {
     return xaFncapSymInListP(nm, tail(syms));
@@ -53258,7 +53259,7 @@ function xaFncapDupBndP(nm, bnds, cnt) {
     return al_bool((cnt > 1n));
   } else if ((pairp(head(bnds)) &&
     symbolp(xaMacBndVar(head(bnds))) &&
-    al_equal(String(xaMacBndVar(head(bnds))), nm))) {
+    al_equal(al_str(xaMacBndVar(head(bnds))), nm))) {
     return xaFncapDupBndP(nm, tail(bnds), (cnt + 1n));
   } else {
     return xaFncapDupBndP(nm, tail(bnds), cnt);
@@ -53302,7 +53303,7 @@ function xaFncapDirectLetShadowsP(bnds, nm) {
     return sym("bad");
   } else if (((pairp(head(bnds)) === null) || (symbolp(xaMacBndVar(head(bnds))) === null))) {
     return sym("bad");
-  } else if (al_equal(String(xaMacBndVar(head(bnds))), nm)) {
+  } else if (al_equal(al_str(xaMacBndVar(head(bnds))), nm)) {
     return true;
   } else {
     return xaFncapDirectLetShadowsP(tail(bnds), nm);
@@ -53321,7 +53322,7 @@ function xaFncapDirectPushLetstar(bnds, body, nm, inLam, stk) {
       return sym("bad");
     } else {
       const s1 = cons(cons(nth(1n, b), inLam), stk);
-      if (al_equal(String(xaMacBndVar(b)), nm)) {
+      if (al_equal(al_str(xaMacBndVar(b)), nm)) {
         return s1;
       } else {
         return xaFncapDirectPushLetstar(tail(bnds), body, nm, inLam, s1);
@@ -53365,7 +53366,7 @@ function xaFncapVarDirectLoop(stk, nm) {
     const expr = head(it);
     const inLam = tail(it);
     if (symbolp(expr)) {
-      if (al_equal(String(expr), nm)) {
+      if (al_equal(al_str(expr), nm)) {
         return null;
       } else {
         return xaFncapVarDirectLoop(rem, nm);
@@ -53477,13 +53478,13 @@ function xaFncapVarDirectLoop(stk, nm) {
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (al_equal(hn, "__xa_vec_lit")) {
               return xaFncapVarDirectLoop(rem, nm);
             } else if (al_equal(hn, "__xa_setq")) {
               if (((pairp(args) === null) || (pairp(tail(args)) === null) || (symbolp(head(args)) === null))) {
                 return null;
-              } else if (al_equal(String(head(args)), nm)) {
+              } else if (al_equal(al_str(head(args)), nm)) {
                 return null;
               } else {
                 return xaFncapVarDirectLoop(cons(cons(nth(1n, args), inLam), rem), nm);
@@ -53527,7 +53528,7 @@ function xaFncapScanLetBnds(bnds, allb, body, obnd, nbnd, st, stk, effctx) {
     } else {
       const v0 = head(b);
       const rhs = nth(1n, b);
-      const nm = String(xaMacBndVar(b));
+      const nm = al_str(xaMacBndVar(b));
       if ((symbolp(v0) &&
         (!(v0 === null)) &&
         (tail(tail(b)) === null) &&
@@ -53572,7 +53573,7 @@ function xaFncapScanLetstarBnds(bnds, body, cbnd, st, stk, effctx) {
     } else {
       const v0 = head(b);
       const rhs = nth(1n, b);
-      const nm = String(xaMacBndVar(b));
+      const nm = al_str(xaMacBndVar(b));
       const tail_2 = tail(bnds);
       if ((symbolp(v0) &&
         (!(v0 === null)) &&
@@ -53611,7 +53612,7 @@ function xaFncapValuesComps(rawret) {
   if ((pairp(rawret) &&
     al_truthy(xaProperListP(rawret)) &&
     symbolp(head(rawret)) &&
-    al_equal(stringDowncase(String(head(rawret))), "values"))) {
+    al_equal(stringDowncase(al_str(head(rawret))), "values"))) {
     return tail(rawret);
   } else {
     return null;
@@ -53656,7 +53657,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
     const expr = head(it);
     const bnd = tail(it);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((xaSbHasP(nm, bnd) === null)) {
         if ((((al_len(nm) > 0n) &&
             (al_at(nm, 0n) === 95n) &&
@@ -53776,7 +53777,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
           case sym("if"):
           {
             const s1 = (
-              (pairp(args) && symbolp(head(args)) && (!(xaFncapBndPeff(String(head(args)), bnd) === null)))
+              (pairp(args) && symbolp(head(args)) && (!(xaFncapBndPeff(al_str(head(args)), bnd) === null)))
                 ? xaPushExprsWith(bnd, rem, tail(args))
                 : xaPushExprsWith(bnd, rem, args)
             );
@@ -53800,7 +53801,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
               if (al_equal(hn, "__xa_vec_lit")) {
                 return xaFncapScanLoop(rem, funs, st, effctx);
@@ -54841,7 +54842,7 @@ function xaFncapParamIdxMap(pnames, idx, acc) {
   if ((pnames === null)) {
     return acc;
   } else {
-    return xaFncapParamIdxMap(tail(pnames), (idx + 1n), xaAvlPut(String(head(pnames)), idx, acc));
+    return xaFncapParamIdxMap(tail(pnames), (idx + 1n), xaAvlPut(al_str(head(pnames)), idx, acc));
   }
 }
 
@@ -54952,7 +54953,7 @@ function xaFncapParamIndLoop(stk, pmap, pset, funs, info, globs, stypes, pidxs) 
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (al_equal(hn, "__xa_vec_lit")) {
               return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, stypes, pidxs);
             } else if ((al_equal(hn, "__xa_setq") || al_equal(hn, "__xa_uniq"))) {
@@ -54986,8 +54987,8 @@ function xaFncapParamIndLoop(stk, pmap, pset, funs, info, globs, stypes, pidxs) 
                 } else {
                   const t0 = head(args);
                   const s1 = xaPushExprsWith(sh, rem, tail(args));
-                  if ((symbolp(t0) && (xaSbHasP(String(t0), sh) === null))) {
-                    const tn = String(t0);
+                  if ((symbolp(t0) && (xaSbHasP(al_str(t0), sh) === null))) {
+                    const tn = al_str(t0);
                     const ph = xaAvlGet(tn, pmap);
                     if ((!(ph === null))) {
                       const pidx = tail(ph);
@@ -55023,10 +55024,10 @@ function xaFncapParamIndLoop(stk, pmap, pset, funs, info, globs, stypes, pidxs) 
                     const nsh = xaSymSetAddList(nth(1n, lh), sh);
                     return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, nth(4n, lh)), pmap, pset, funs, info, globs, stypes, pidxs);
                   } else if ((symbolp(t0) &&
-                    (xaSbHasP(String(t0), sh) === null) &&
-                    al_truthy(xaSbHasP(String(t0), funs)) &&
-                    (xaFncapUnknownExtP(String(t0), funs, info, globs) === null) &&
-                    ((stypes === null) || (xaSbGetVal((" ?fneffdecl:" + String(t0)), stypes) === null)))) {
+                    (xaSbHasP(al_str(t0), sh) === null) &&
+                    al_truthy(xaSbHasP(al_str(t0), funs)) &&
+                    (xaFncapUnknownExtP(al_str(t0), funs, info, globs) === null) &&
+                    ((stypes === null) || (xaSbGetVal((" ?fneffdecl:" + al_str(t0)), stypes) === null)))) {
                     return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs);
                   } else {
                     return sym("bad");
@@ -55145,8 +55146,8 @@ function xaFncapPureHoArgP(arg, sh, allLex, curFn, curPmap, targetFn, targetIdx,
   if (((!(curFn === null)) &&
     al_equal(curFn, targetFn) &&
     symbolp(arg) &&
-    (xaSbHasP(String(arg), sh) === null))) {
-    const ph = xaAvlGet(String(arg), curPmap);
+    (xaSbHasP(al_str(arg), sh) === null))) {
+    const ph = xaAvlGet(al_str(arg), curPmap);
     return (al_bool((!(ph === null))) && al_equal(tail(ph), targetIdx));
   } else if (al_truthy(xaFncapIsInlineLamP(arg))) {
     const lh = xaParseLambdaHdr(tail(arg));
@@ -55159,8 +55160,8 @@ function xaFncapPureHoArgP(arg, sh, allLex, curFn, curPmap, targetFn, targetIdx,
         al_bool((xaFncapHasUnknownExtP(nth(3n, lr), funs, globs) === null))
       )
     );
-  } else if ((symbolp(arg) && (xaSbHasP(String(arg), allLex) === null))) {
-    const anm = String(arg);
+  } else if ((symbolp(arg) && (xaSbHasP(al_str(arg), allLex) === null))) {
+    const anm = al_str(arg);
     if (al_truthy(xaSbHasP(anm, funs))) {
       const arec = xaSbGetVal(anm, info);
       return (
@@ -55215,7 +55216,7 @@ function xaFncapVerifySitesLoop(stk, curFn, curPmap, funs, info, globs, fncaps, 
     const sh = nth(1n, it);
     const allLex = nth(2n, it);
     if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if (((xaSbHasP(nm, allLex) === null) && (!(xaSbGetVal(nm, cands) === null)))) {
         return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, stypes, xaSbPut(nm, null, cands));
       } else {
@@ -55308,7 +55309,7 @@ function xaFncapVerifySitesLoop(stk, curFn, curPmap, funs, info, globs, fncaps, 
           }
           default:
           {
-            const hn = String(hd);
+            const hn = al_str(hd);
             if (al_equal(hn, "__xa_vec_lit")) {
               return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, stypes, cands);
             } else if ((al_equal(hn, "__xa_setq") || al_equal(hn, "__xa_uniq"))) {
@@ -55603,7 +55604,7 @@ function xaUqBindSharedList(syms, vars, ld, ad, uid) {
   if ((syms === null)) {
     return cons(vars, uid);
   } else {
-    const nm = String(head(syms));
+    const nm = al_str(head(syms));
     return xaUqBindSharedList(tail(syms), xaAvlPut(nm, [null, ld, ad, uid], vars), ld, ad, (uid + 1n));
   }
 }
@@ -55613,7 +55614,7 @@ function xaUqBindParams(params, puniques, vars, uid) {
   if ((params === null)) {
     return cons(vars, uid);
   } else {
-    const nm = String(head(params));
+    const nm = al_str(head(params));
     const ub = ((puniques === null) ? null : head(puniques));
     const rpu = ((puniques === null) ? null : tail(puniques));
     const ent = [ub, 0n, 0n, uid];
@@ -55869,7 +55870,7 @@ function xaUqHasUniqParamP(fname, state) {
  * across `funcall`/`apply`).
  */
 function xaUqChkFnVal(sym_2, env, state) {
-  const nm = String(sym_2);
+  const nm = al_str(sym_2);
   if (((xaSbHasP(nm, xaUqEnvVars(env)) === null) && al_truthy(xaUqHasUniqParamP(nm, state)))) {
     throw new Error(("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + nm));
   } else {
@@ -55881,10 +55882,10 @@ function xaUqChkFnVal(sym_2, env, state) {
 function xaUqChkQuoteFn(arg, env, state) {
   if ((pairp(arg) &&
     symbolp(head(arg)) &&
-    al_equal(String(head(arg)), "quote") &&
+    al_equal(al_str(head(arg)), "quote") &&
     pairp(tail(arg)) &&
     symbolp(nth(1n, arg)))) {
-    const qnm = String(nth(1n, arg));
+    const qnm = al_str(nth(1n, arg));
     if (al_truthy(xaUqHasUniqParamP(qnm, state))) {
       throw new Error(("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + qnm));
     } else {
@@ -55915,7 +55916,7 @@ function xaUqEval(expr, borrowP, env, dead, uid, kstk, state) {
     return xaUqCont(sym("shared"), dead, uid, kstk, state);
   } else if (symbolp(expr)) {
     const _fchk = xaUqChkFnVal(expr, env, state);
-    return xaUqCont(xaUqSymReadableEnt(String(expr), borrowP, env, dead), dead, uid, kstk, state);
+    return xaUqCont(xaUqSymReadableEnt(al_str(expr), borrowP, env, dead), dead, uid, kstk, state);
   } else if ((pairp(expr) === null)) {
     return xaUqCont(sym("shared"), dead, uid, kstk, state);
   } else {
@@ -55924,7 +55925,7 @@ function xaUqEval(expr, borrowP, env, dead, uid, kstk, state) {
     if ((symbolp(hd) === null)) {
       return xaUqEvalFnArgs(expr, 0n, null, null, env, dead, uid, kstk, state);
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaUqCont(sym("shared"), dead, uid, kstk, state);
       } else {
@@ -55944,7 +55945,7 @@ function xaUqParRefFormP(rhs) {
     (
       symbolp(head(rhs)) &&
       (
-        al_equal(String(head(rhs)), "__xa_par_ref") &&
+        al_equal(al_str(head(rhs)), "__xa_par_ref") &&
         (
           pairp(tail(rhs)) &&
           (
@@ -56178,7 +56179,7 @@ function xaUqEvalSetq(args, env, dead, uid, kstk, state) {
   } else {
     const v = head(args);
     if (symbolp(v)) {
-      const vn = String(v);
+      const vn = al_str(v);
       const hit = xaAvlGet(vn, xaUqEnvVars(env));
       if (((xaUqEnvAdepth(env) > 0n) && ((hit === null) || (nth(2n, tail(hit)) < xaUqEnvAdepth(env))))) {
         throw new Error("with-arena forbids mutating outer/global state");
@@ -56215,7 +56216,7 @@ function xaUqCollectRoBorrows(args, env, acc) {
   } else {
     const a0 = head(args);
     if (symbolp(a0)) {
-      const nm = String(a0);
+      const nm = al_str(a0);
       const hit = xaAvlGet(nm, xaUqEnvVars(env));
       if (((!(hit === null)) && (!(nth(0n, tail(hit)) === null)))) {
         return xaUqCollectRoBorrows(tail(args), env, cons(cons(nth(3n, tail(hit)), nm), acc));
@@ -56355,7 +56356,7 @@ function xaUqEvalUpd(hn, args, argc, tidx, env, dead, uid, kstk, state) {
   const targ = nth(tidx, args);
   if (symbolp(targ)) {
     const _fchk = xaUqChkFnVal(targ, env, state);
-    const _alive = xaUqSymReadableEnt(String(targ), null, env, dead);
+    const _alive = xaUqSymReadableEnt(al_str(targ), null, env, dead);
     if (al_equal(hn, "f64-vec-axpy")) {
       return xaUqEval(nth(0n, args), null, env, dead, uid, cons([sym("upd-sym-axpy"), targ, nth(1n, args), env], kstk), state);
     } else {
@@ -56394,9 +56395,9 @@ function xaUqCont(val, dead, uid, kstk, state) {
       const body = nth(4n, fr);
       const env = nth(5n, fr);
       const c = xaUqConsumeAny(val, env, dead, nth(3n, state));
-      const vn = String(xaMacBndVar(b0));
+      const vn = al_str(xaMacBndVar(b0));
       const rhs = nth(1n, b0);
-      const isuniq = (pairp(rhs) && (symbolp(head(rhs)) && al_equal(String(head(rhs)), "__xa_uniq")));
+      const isuniq = (pairp(rhs) && (symbolp(head(rhs)) && al_equal(al_str(head(rhs)), "__xa_uniq")));
       const ubase = (al_truthy(isuniq) ? head(tail(rhs)) : null);
       const ndone = cons([vn, ubase], done);
       if ((btodo === null)) {
@@ -56412,10 +56413,10 @@ function xaUqCont(val, dead, uid, kstk, state) {
       const body = nth(3n, fr);
       const env = nth(4n, fr);
       const c = xaUqConsumeAny(val, env, dead, nth(3n, state));
-      const vn = String(xaMacBndVar(b0));
+      const vn = al_str(xaMacBndVar(b0));
       const rhs = nth(1n, b0);
       const ubase = (
-        (pairp(rhs) && symbolp(head(rhs)) && al_equal(String(head(rhs)), "__xa_uniq"))
+        (pairp(rhs) && symbolp(head(rhs)) && al_equal(al_str(head(rhs)), "__xa_uniq"))
           ? head(tail(rhs))
           : null
       );
@@ -56599,7 +56600,7 @@ function xaUqCont4(kind, fr, val, dead, uid, rem, state) {
         ? cons(val, dead)
         : xaUqConsumeAny(val, env, dead, nth(3n, state))
     );
-    const c1 = xaUqSymReadableEnt(String(targ), null, env, tail(cs));
+    const c1 = xaUqSymReadableEnt(al_str(targ), null, env, tail(cs));
     if ((pairp(c1) && al_eq(head(c1), sym("uvar")))) {
       const cu = xaUqConsumeAny(c1, env, tail(cs), nth(3n, state));
       return xaUqCont([sym("ufresh"), xaUqUpdResultBase(hn, nth(1n, c1))], tail(cu), uid, rem, state);
@@ -56804,7 +56805,7 @@ function xaUqScanExprsP(stk) {
       const hd = head(e);
       const args = tail(e);
       if (symbolp(hd)) {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if (al_equal(hn, "with-arena")) {
           return true;
         } else if (al_equal(hn, "__xa_uniq")) {
@@ -56905,7 +56906,7 @@ function xaRstlMaskBinder(b, rmap) {
   if ((nm === null)) {
     return rmap;
   } else {
-    return xaRstlMask(String(nm), rmap);
+    return xaRstlMask(al_str(nm), rmap);
   }
 }
 
@@ -56943,7 +56944,7 @@ function xaRstlLamRidx(e) {
   if ((pairp(e) &&
     al_truthy(xaProperListP(e)) &&
     symbolp(head(e)) &&
-    al_equal(stringDowncase(String(head(e))), "lambda") &&
+    al_equal(stringDowncase(al_str(head(e))), "lambda") &&
     pairp(tail(e)) &&
     al_truthy(xaProperListP(nth(1n, e))))) {
     return xaRestMarkerIdx(nth(1n, e), 0n);
@@ -57016,7 +57017,7 @@ function xaRstlTailProperP(e, rmap) {
   } else if ((symbolp(head(e)) === null)) {
     return null;
   } else {
-    const hn = stringDowncase(String(head(e)));
+    const hn = stringDowncase(al_str(head(e)));
     if (al_equal(hn, "__xa_b_list")) {
       return true;
     } else if (al_equal(hn, "quote")) {
@@ -57064,7 +57065,7 @@ function xaRstlApplyWide(shape, lead, k, tail_2) {
 
 /** Temporary name holding the i-th leading argument of a narrow `apply` rewrite. */
 function xaRstlTmpSym(i) {
-  return stringToSymbol(("__xa_rest_apply_a" + String(i)));
+  return stringToSymbol(("__xa_rest_apply_a" + al_str(i)));
 }
 
 /**
@@ -57101,7 +57102,7 @@ function xaRstlApplyErr(shape, k, nlead) {
       sym("__xa_b_cat"),
       [
         sym("__xa_b_cat"),
-        ("Arity mismatch: " + ((al_equal(head(shape), "d") ? String(tail(shape)) : "function") + (" expects at least " + (String(k) + (al_equal(k, 1n) ? " argument, got " : " arguments, got "))))),
+        ("Arity mismatch: " + ((al_equal(head(shape), "d") ? al_str(tail(shape)) : "function") + (" expects at least " + (al_str(k) + (al_equal(k, 1n) ? " argument, got " : " arguments, got "))))),
         [
           sym("__xa_b_number-to-string"),
           [sym("__xa_b_fx+"), nlead, [sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
@@ -57247,7 +57248,7 @@ function xaRstlUniqInner(e) {
   if ((pairp(e) &&
     al_truthy(xaProperListP(e)) &&
     symbolp(head(e)) &&
-    al_equal(String(head(e)), "__xa_uniq") &&
+    al_equal(al_str(head(e)), "__xa_uniq") &&
     al_equal(xaListLen(e), 4n))) {
     return nth(2n, e);
   } else {
@@ -57292,9 +57293,9 @@ function xaRstlBindVar(bvar, k, rmap) {
   if ((nm === null)) {
     return rmap;
   } else if ((k >= 0n)) {
-    return xaSbPut(String(nm), cons(k, true), rmap);
+    return xaSbPut(al_str(nm), cons(k, true), rmap);
   } else {
-    return xaRstlMask(String(nm), rmap);
+    return xaRstlMask(al_str(nm), rmap);
   }
 }
 
@@ -57329,7 +57330,7 @@ function xaRstlCondCls(pfx, done, todo, rmap, kstk) {
 /** Fixed-parameter count of a `funcall`/`apply` callee expression, or `-1` when it is not variadic. */
 function xaRstlCalleeK(e, rmap) {
   if (symbolp(e)) {
-    return xaRstlK(xaRstlGet(String(e), rmap));
+    return xaRstlK(xaRstlGet(al_str(e), rmap));
   } else if (pairp(e)) {
     return xaRstlLamRidx(e);
   } else {
@@ -57342,7 +57343,7 @@ function xaRstlCalleeK(e, rmap) {
  * symbol, otherwise a shadow-proof `funcall` on the closure value.
  */
 function xaRstlCalleeShape(orig, rewritten, rmap) {
-  const ent = (symbolp(orig) ? xaRstlGet(String(orig), rmap) : null);
+  const ent = (symbolp(orig) ? xaRstlGet(al_str(orig), rmap) : null);
   if ((symbolp(orig) && (!(ent === null)) && (tail(ent) === null))) {
     return cons("d", orig);
   } else {
@@ -57359,7 +57360,7 @@ function xaRstlThreadChk(steps, rmap) {
     return true;
   } else {
     const s = head(steps);
-    const nm = (symbolp(s) ? String(s) : ((pairp(s) && symbolp(head(s))) ? String(head(s)) : null));
+    const nm = (symbolp(s) ? al_str(s) : ((pairp(s) && symbolp(head(s))) ? al_str(head(s)) : null));
     if (((!(nm === null)) && (xaRstlK(xaRstlGet(nm, rmap)) >= 0n))) {
       throw new Error(("Type error: &rest function " + (nm + " cannot be a ->> pipeline step")));
     } else {
@@ -57375,7 +57376,7 @@ function xaRstlThreadChk(steps, rmap) {
  */
 function xaRstlExpr(e, rmap, kstk) {
   if (symbolp(e)) {
-    if ((xaRstlK(xaRstlGet(String(e), rmap)) >= 0n)) {
+    if ((xaRstlK(xaRstlGet(al_str(e), rmap)) >= 0n)) {
       return xaRstlEscapeErr();
     } else {
       return xaRstlCont(e, kstk);
@@ -57389,7 +57390,7 @@ function xaRstlExpr(e, rmap, kstk) {
   } else if ((symbolp(head(e)) === null)) {
     return xaRstlList(e, rmap, kstk);
   } else {
-    return xaRstlForm(head(e), String(head(e)), tail(e), rmap, kstk);
+    return xaRstlForm(head(e), al_str(head(e)), tail(e), rmap, kstk);
   }
 }
 
