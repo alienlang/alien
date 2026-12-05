@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 561 fns, 0 structs | 209 effectful]
-# effects: sys-exec=64, io=3
+# [Alien pure view (python) | 568 fns, 0 structs | 214 effectful]
+# effects: sys-exec=65, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1440,7 +1440,7 @@ def xac_print_help() -> int:
     print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
+    print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1448,7 +1448,8 @@ def xac_print_help() -> int:
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
+    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
+    print("                            default: temp file cleaned up after run)")
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -1637,15 +1638,20 @@ def xac_non_x64_target_p(opts: XacOpts) -> bool:
     tgt = opts.get("target")
     return (al_bool((not (tgt is None))) and al_bool((not al_equal(tgt, "x86-64-linux"))))
 
-# Check whether any object-emission or host-linking output flag is active.
+# Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
+# link `darwin-tmp-link`).
 def xac_obj_mode_p(opts: XacOpts) -> bool:
     return (
-        al_bool((not (opts.get("out-obj") is None))) or
-        (
-            al_bool((not (opts.get("link-exe") is None))) or
-            (
-                al_bool((not (opts.get("link-shared") is None))) or
-                al_bool((not (opts.get("link-staticlib") is None)))
+        True
+        if (not (opts.get("out-obj") is None))
+        else al_or(
+            opts.get("darwin-tmp-link"),
+            lambda: (
+                al_bool((not (opts.get("link-exe") is None))) or
+                (
+                    al_bool((not (opts.get("link-shared") is None))) or
+                    al_bool((not (opts.get("link-staticlib") is None)))
+                )
             )
         )
     )
@@ -3223,6 +3229,58 @@ def xac_host_darwin_p() -> bool:
     s = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
     return al_equal(s, "Darwin")
 
+# Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+# gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+# !caps: (!fs-ro !exec !try)
+def xac_host_macos_arm64_p() -> bool:
+    return (
+        (
+            lambda ex:
+                (al_bool(al_num_eq(nth(0, ex), 0)) and al_equal(xac_trim(nth(1, ex)), "Darwin arm64"))
+        )(sys_exec(["uname", "-sm"], ""))
+        if al_truthy(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist"))
+        else None
+    )
+
+# True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+# --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+# local
+def xac_source_build_p(opts: XacOpts) -> bool:
+    return (
+        (al_bool((not (opts.get("file") is None))) or al_bool((not (opts.get("manifest") is None)))) and
+        (al_bool((opts.get("help") is None)) and al_bool((xac_active_non_compile_flag(opts) is None)))
+    )
+
+# Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+# aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+# without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+# removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+# !caps: (!fs-ro !exec !try)
+def xac_host_darwin_opts(opts: XacOpts) -> XacOpts:
+    tgt = opts.get("target")
+    if ((not al_truthy(xac_source_build_p(opts))) or
+        (not ((tgt is None) or al_equal(tgt, "aarch64-apple-darwin"))) or
+        (not al_truthy(xac_host_macos_arm64_p()))):
+        return opts
+    else:
+        o1 = (map_put(opts, "target", "aarch64-apple-darwin") if (tgt is None) else opts)
+        if al_truthy(o1.get("lib")):
+            return o1
+        elif ((not (o1.get("bin") is None)) and al_num_eq(xac_output_mode_count(o1), 1)):
+            return map_put(map_del(o1, "bin"), "link-exe", o1.get("bin"))
+        elif al_num_eq(xac_output_mode_count(o1), 0):
+            return map_put(o1, "darwin-tmp-link", True)
+        else:
+            return o1
+
+# Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
+# !caps: (!fs-ro !exec !try)
+def xac_host_darwin_result(r: XacResult[Any]) -> XacResult[Any]:
+    if al_truthy(head(r)):
+        return cons(True, xac_host_darwin_opts(tail(r)))
+    else:
+        return r
+
 # Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 # `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 # passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -4490,11 +4548,23 @@ def xac_preflight_link_tool(opts: XacOpts) -> XacResult[Any]:
         else:
             return cons(True, ln)
     else:
-        cc = xac_find_host_bin("cc")
+        cc = (xac_find_apple_cc() if al_truthy(xac_apple_target_p(opts)) else xac_find_host_bin("cc"))
         if (cc is None):
             return cons(None, ("--" + mode + " requires host C compiler 'cc' (not found on PATH)"))
         else:
             return cons(True, cc)
+
+# Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
+# `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_find_apple_cc() -> Any:
+    ev = xac_getenv("CC")
+    hit = (None if ((ev is None) or al_num_eq(al_len(ev), 0) or al_truthy(xac_has_bad_path_ctrl_p(ev))) else ((ev if al_truthy(xac_jit_safe_exec_p(ev)) else None) if al_truthy(xac_abs_path_p(ev)) else (None if (string_find(ev, "/", 0) >= 0) else xac_find_host_bin(ev))))
+    if (hit is None):
+        return xac_find_host_bin("cc")
+    else:
+        return hit
 
 # Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
 def xac_wrap_link_args_loop(items: XacStrList, pfx: str, sfx: str, acc: XacStrList) -> XacStrList:
@@ -4537,7 +4607,7 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
     elif al_truthy(xac_windows_target_p(opts)):
         return xac_build_win_link_argv(opts, tool, obj_path, out_path)
     elif (not (opts.get("link-shared") is None)):
-        head_2 = ([tool, "-dynamiclib", obj_path] if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
+        head_2 = (append([tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
         return append(
             head_2,
             dir_args,
@@ -4545,8 +4615,23 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
             (["-llog", "-o", out_path] if al_truthy(android) else ["-o", out_path])
         )
     else:
-        head_2 = ([tool, obj_path] if (al_truthy(apple) or al_truthy(android)) else [tool, obj_path, "-pthread"])
-        return append(head_2, dir_args, lib_args, ["-o", out_path])
+        head_2 = (append([tool], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, obj_path] if al_truthy(android) else [tool, obj_path, "-pthread"]))
+        return append(
+            head_2,
+            dir_args,
+            lib_args,
+            ["-o", out_path],
+            (["-lpthread", "-lm"] if al_truthy(xac_darwin_target_p(opts)) else None)
+        )
+
+# clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
+# ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
+# local
+def xac_darwin_link_arch_args(opts: XacOpts) -> XacStrList:
+    if al_truthy(xac_darwin_target_p(opts)):
+        return ["-arch", "arm64", ("-mmacosx-version-min=" + al_map_get_or(opts, "minos", "14.0"))]
+    else:
+        return None
 
 # Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
 def xac_staged_obj_name(opts: XacOpts) -> str:
@@ -4568,8 +4653,22 @@ def xac_echo_cross_link_cmd(opts: XacOpts, argv: XacStrList) -> Any:
         return None
 
 # Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+# A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 # !caps: (!io !fs !exec !try)
 def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
+    if al_truthy(opts.get("darwin-tmp-link")):
+        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), dir(xac_mktemp_dir("xa_cli_bin"))(), (
+            lambda rc:
+                (xac_rm_temp_dir(dir), rc)[-1]
+        )(xac_do_compile_obj_at(map_put(opts, "link-exe", xac_path_join(dir, "a.out")), compiler, t0)))
+    else:
+        return xac_do_compile_obj_at(opts, compiler, t0)
+
+# `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
+# Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
+# local
+# !caps: (!io !fs !exec !try)
+def xac_do_compile_obj_at(opts: XacOpts, compiler: str, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), link_tool(xac_preflight_link_tool(opts))(), (
         lambda out_obj:
             (
@@ -4581,69 +4680,80 @@ def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
                                     (
                                         lambda dest:
                                             (
-                                                lambda will_run:
+                                                lambda tmp_link:
                                                     (
-                                                        lambda emit_ok:
-                                                            xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
-                                                                lambda staged_obj:
-                                                                    (
-                                                                        lambda cmd:
+                                                        lambda will_run:
+                                                            (
+                                                                lambda emit_ok:
+                                                                    xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
+                                                                        lambda staged_obj:
                                                                             (
-                                                                                lambda ex:
+                                                                                lambda cmd:
                                                                                     (
-                                                                                        lambda rc:
+                                                                                        lambda ex:
                                                                                             (
-                                                                                                lambda out:
+                                                                                                lambda rc:
                                                                                                     (
-                                                                                                        lambda err:
-                                                                                                            ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
-                                                                                                                if al_truthy(opts.get("json"))
-                                                                                                                else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
-                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
-                                                                                                                lambda pub_ok:
-                                                                                                                    (xac_rm_temp_dir(tmp_dir), (
-                                                                                                                        xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
-                                                                                                                        if (not al_truthy(pub_ok))
-                                                                                                                        else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                    ))[-1]
-                                                                                                            )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
-                                                                                                                lambda staged_link:
-                                                                                                                    (
-                                                                                                                        lambda lcmd:
+                                                                                                        lambda out:
+                                                                                                            (
+                                                                                                                lambda err:
+                                                                                                                    ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
+                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                        else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
+                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
+                                                                                                                        lambda pub_ok:
+                                                                                                                            (xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
+                                                                                                                                if (not al_truthy(pub_ok))
+                                                                                                                                else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                            ))[-1]
+                                                                                                                    )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
+                                                                                                                        lambda staged_link:
                                                                                                                             (
-                                                                                                                                lambda _echo:
+                                                                                                                                lambda lcmd:
                                                                                                                                     (
-                                                                                                                                        lambda lex:
+                                                                                                                                        lambda _echo:
                                                                                                                                             (
-                                                                                                                                                lambda lrc:
+                                                                                                                                                lambda lex:
                                                                                                                                                     (
-                                                                                                                                                        lambda lout:
+                                                                                                                                                        lambda lrc:
                                                                                                                                                             (
-                                                                                                                                                                lambda lerr:
+                                                                                                                                                                lambda lout:
                                                                                                                                                                     (
-                                                                                                                                                                        lambda bname:
-                                                                                                                                                                            (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
-                                                                                                                                                                                if al_truthy(opts.get("json"))
-                                                                                                                                                                                else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
-                                                                                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, None, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
-                                                                                                                                                                    )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
-                                                                                                                                                            )(nth(2, lex))
-                                                                                                                                                    )(nth(1, lex))
-                                                                                                                                            )(nth(0, lex))
-                                                                                                                                    )(sys_exec(lcmd, ""))
-                                                                                                                            )(xac_echo_cross_link_cmd(opts, lcmd))
-                                                                                                                    )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
-                                                                                                            )(xac_path_join(tmp_dir, "out_linked")))))
-                                                                                                    )(nth(2, ex))
-                                                                                            )(nth(1, ex))
-                                                                                    )(nth(0, ex))
-                                                                            )(sys_exec(cmd, ""))
-                                                                    )(xac_obj_compile_argv(opts, compiler, staged_obj))
-                                                            )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
-                                                    )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else True))
-                                            )((al_bool((not (link_exe is None))) and al_bool((not (opts.get("run") is None)))))
+                                                                                                                                                                        lambda lerr:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda bname:
+                                                                                                                                                                                    (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
+                                                                                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                                                                                        else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
+                                                                                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, tmp_link, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
+                                                                                                                                                                            )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
+                                                                                                                                                                    )(nth(2, lex))
+                                                                                                                                                            )(nth(1, lex))
+                                                                                                                                                    )(nth(0, lex))
+                                                                                                                                            )(sys_exec(lcmd, ""))
+                                                                                                                                    )(xac_echo_cross_link_cmd(opts, lcmd))
+                                                                                                                            )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
+                                                                                                                    )(xac_path_join(tmp_dir, "out_linked")))))
+                                                                                                            )(nth(2, ex))
+                                                                                                    )(nth(1, ex))
+                                                                                            )(nth(0, ex))
+                                                                                    )(sys_exec(cmd, ""))
+                                                                            )(xac_obj_compile_argv(opts, compiler, staged_obj))
+                                                                    )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
+                                                            )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if al_truthy(tmp_link) else True)))
+                                                    )((
+                                                            (
+                                                                True
+                                                                if (not (opts.get("run") is None))
+                                                                else (al_bool((not (opts.get("acr") is None))) if al_truthy(tmp_link) else None)
+                                                            )
+                                                            if (not (link_exe is None))
+                                                            else None
+                                                        ))
+                                            )(al_bool((not (opts.get("darwin-tmp-link") is None))))
                                     )((
                                             out_obj
                                             if al_truthy(out_obj)
@@ -10751,7 +10861,7 @@ def xa_cli_main() -> int:
                 if al_truthy(xac_list_contains_p(args, "--json"))
                 else xac_err(e)
             )
-        ), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), (
+        ), (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))), (
             lambda source_output_err:
                 (
                     lambda pre_err:

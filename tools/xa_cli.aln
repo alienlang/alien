@@ -1130,7 +1130,7 @@
     (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    (print "  --target <triple>         Target OS/arch (default: x86-64-linux)")
+    (print "  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
     (print "                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     (print "                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
     (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1138,7 +1138,8 @@
     (print "                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     (print "                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-    (print "  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
+    (print "  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
+    (print "                            default: temp file cleaned up after run)")
     (print "  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
     (print "                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -1319,9 +1320,11 @@
   (let ((tgt (get opts "target")))
     (and (not (null tgt)) (not (equal tgt "x86-64-linux")))))
 
-;; Check whether any object-emission or host-linking output flag is active.
+;; Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
+;; link `darwin-tmp-link`).
 (def xac-obj-mode-p ((opts xac-Opts)) -> bool
   (or (not (null (get opts "out-obj")))
+      (get opts "darwin-tmp-link")
       (not (null (get opts "link-exe")))
       (not (null (get opts "link-shared")))
       (not (null (get opts "link-staticlib")))))
@@ -2573,6 +2576,42 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (s (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
     (equal s "Darwin")))
 
+;; Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+;; gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+(def xac-host-macos-arm64-p () -> bool (!fs-ro !exec !try)
+  (and (xac-regular-file-p "/System/Library/CoreServices/SystemVersion.plist")
+       (let ((ex (sys-exec (list "uname" "-sm") "")))
+         (and (fx= (nth 0 ex) 0) (equal (xac-trim (nth 1 ex)) "Darwin arm64")))))
+
+;; True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+;; --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+(def- xac-source-build-p ((opts xac-Opts)) -> bool
+  (and (or (not (null (get opts "file"))) (not (null (get opts "manifest"))))
+       (null (get opts "help"))
+       (null (xac-active-non-compile-flag opts))))
+
+;; Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+;; aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+;; without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+;; removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+(def xac-host-darwin-opts ((opts xac-Opts)) -> xac-Opts (!fs-ro !exec !try)
+  (let ((tgt (get opts "target")))
+    (if (or (not (xac-source-build-p opts))
+            (not (or (null tgt) (equal tgt "aarch64-apple-darwin")))
+            (not (xac-host-macos-arm64-p)))
+      opts
+      (let ((o1 (if (null tgt) (put opts "target" "aarch64-apple-darwin") opts)))
+        (cond
+          ((get o1 "lib") o1)
+          ((and (not (null (get o1 "bin"))) (fx= (xac-output-mode-count o1) 1))
+           (put (del o1 "bin") "link-exe" (get o1 "bin")))
+          ((fx= (xac-output-mode-count o1) 0) (put o1 "darwin-tmp-link" t))
+          (t o1))))))
+
+;; Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
+(def xac-host-darwin-result ((r (xac-Result any))) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (car r) (cons t (xac-host-darwin-opts (cdr r))) r))
+
 ;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 ;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 ;; passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -3491,10 +3530,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                           " exact command: " (xac-argv-to-cmdline (xac-build-host-link-argv opts "lld-link" "<staged>/out.obj" dest))))
            (cons t ln))))
       (t
-       (let ((cc (xac-find-host-bin "cc")))
+       (let ((cc (if (xac-apple-target-p opts) (xac-find-apple-cc) (xac-find-host-bin "cc"))))
          (if (null cc)
            (cons nil (cat "--" mode " requires host C compiler 'cc' (not found on PATH)"))
            (cons t cc)))))))
+
+;; Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
+;; `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
+(def- xac-find-apple-cc () -> any (!fs-ro !exec !try)
+  (let* ((ev (xac-getenv "CC"))
+         (hit (cond
+                ((or (null ev) (fx= (len ev) 0) (xac-has-bad-path-ctrl-p ev)) nil)
+                ((xac-abs-path-p ev) (if (xac-jit-safe-exec-p ev) ev nil))
+                ((fx>= (string-find ev "/" 0) 0) nil)
+                (t (xac-find-host-bin ev)))))
+    (if (null hit) (xac-find-host-bin "cc") hit)))
 
 ;; Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
 (def xac-wrap-link-args-loop ((items xac-StrList) (pfx str) (sfx str) (acc xac-StrList)) -> xac-StrList
@@ -3529,15 +3579,24 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-build-win-link-argv opts tool obj-path out-path))
       ((not (null (get opts "link-shared")))
        (let ((head (cond
-                     (apple (list tool "-dynamiclib" obj-path))
+                     (apple (append (list tool "-dynamiclib") (xac-darwin-link-arch-args opts) (list obj-path)))
                      (android (list tool "-shared" obj-path))
                      (t (list tool "-shared" obj-path "-pthread")))))
          (append head dir-args lib-args (if android (list "-llog" "-o" out-path) (list "-o" out-path)))))
       (t
-       (let ((head (if (or apple android)
-                     (list tool obj-path)
-                     (list tool obj-path "-pthread"))))
-         (append head dir-args lib-args (list "-o" out-path)))))))
+       (let ((head (cond
+                     (apple (append (list tool) (xac-darwin-link-arch-args opts) (list obj-path)))
+                     (android (list tool obj-path))
+                     (t (list tool obj-path "-pthread")))))
+         (append head dir-args lib-args (list "-o" out-path)
+                 (if (xac-darwin-target-p opts) (list "-lpthread" "-lm") nil)))))))
+
+;; clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
+;; ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
+(def- xac-darwin-link-arch-args ((opts xac-Opts)) -> xac-StrList
+  (if (xac-darwin-target-p opts)
+    (list "-arch" "arm64" (cat "-mmacosx-version-min=" (map-get-or opts "minos" "14.0")))
+    nil))
 
 ;; Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
 (def xac-staged-obj-name ((opts xac-Opts)) -> str
@@ -3555,7 +3614,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     nil))
 
 ;; Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+;; A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 (def xac-do-compile-obj ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (if (get opts "darwin-tmp-link")
+    (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+      ((dir (xac-mktemp-dir "xa_cli_bin")))
+      (let ((rc (xac-do-compile-obj-at (put opts "link-exe" (xac-path-join dir "a.out")) compiler t0)))
+        (xac-rm-temp-dir dir)
+        rc))
+    (xac-do-compile-obj-at opts compiler t0)))
+
+;; `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
+;; Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
+(def- xac-do-compile-obj-at ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
     ((link-tool (xac-preflight-link-tool opts)))
     (let* ((out-obj (get opts "out-obj"))
@@ -3563,8 +3634,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (link-shared (get opts "link-shared"))
            (link-static (get opts "link-staticlib"))
            (dest (or out-obj link-exe link-shared link-static))
-           (will-run (and (not (null link-exe)) (not (null (get opts "run")))))
-           (emit-ok (if (get opts "json") (not will-run) t)))
+           (tmp-link (not (null (get opts "darwin-tmp-link"))))
+           (will-run (and (not (null link-exe))
+                          (or (not (null (get opts "run"))) (and tmp-link (not (null (get opts "acr")))))))
+           (emit-ok (cond
+                      ((get opts "json") (not will-run))
+                      (tmp-link nil)
+                      (t t))))
       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
         ((tmp-dir (xac-build-staging-dir dest)))
         (let* ((staged-obj (xac-path-join tmp-dir (xac-staged-obj-name opts)))
@@ -3623,7 +3699,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (xac-rm-temp-dir tmp-dir)
                   (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
                   (if will-run
-                    (xac-run-built opts dest nil bname t0)
+                    (xac-run-built opts dest tmp-link bname t0)
                     0)))))))))))
 
 ;; Allocate staging for a build: returns (cons t (vec tmp-dir staged-file)) or (cons nil err).
@@ -8087,7 +8163,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-let-ok-with (e (if (xac-list-contains-p args "--json")
                              (xac-emit-json-err "cli" e 1 t0)
                              (xac-err e)))
-         ((opts0 (xac-parse-args-loop args (xac-default-opts)))
+         ((opts0 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
           (_args (xac-validate-args (get opts0 "args"))))
          (let* ((source-output-err (xac-source-output-conflict-err opts0))
                 (pre-err
