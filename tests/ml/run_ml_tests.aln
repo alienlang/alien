@@ -756,6 +756,22 @@
         nil
         "RLVR_LOOP_DEMO_PASSED"))))
 
+;; Run the M10 distributed TBE/quant, fused CPU plans, CPU_* ops, fast lowering, SHM/pool, and inference suites.
+(def run-m10 (repo-dir alien tally) (!io !exec)
+  (->> tally
+    (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
+      nil "M10_ALL_TESTS_PASSED" (ml-modes))
+    (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/m10_fused_cpu_perf_test.aln"
+      nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
+    (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/m10_cpu_fused_ops_test.aln"
+      nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
+    (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
+      nil "M10_FAST_LOWERING_PASSED" (ml-modes))
+    (run-modes-entry repo-dir alien "m10_ipc_rt_perf_test" "tests/ml/m10_ipc_rt_perf_test.aln"
+      nil "xa-cli-main" "[PASS] m10_ipc_rt_perf_test" (list 'o2))
+    (run-modes repo-dir alien "m10_infer_perf_test" "tests/ml/m10_infer_perf_test.aln"
+      nil "M10_INFER_PERF_ALL_PASSED" (list 'o2))))
+
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/exp/ml/shape.aln"
@@ -1280,8 +1296,7 @@
                    (run-m9 repo-dir alien tmp-dir t12)
                    t12))
             (t14 (if (or all-p (equal section "m10"))
-                   (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
-                     nil "M10_ALL_TESTS_PASSED" (ml-modes) t13)
+                   (run-m10 repo-dir alien t13)
                    t13))
             (t15 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_tbe_v2_test" "tests/ml/m11_tbe_v2_test.aln"

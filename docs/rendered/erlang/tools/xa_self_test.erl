@@ -856,12 +856,14 @@ xat_first_err(Errs) ->
         end
     end.
 
-%% Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`.
+%% Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
 xat_compiler_modules() ->
     [
         "xa_ir_asm",
         "xa_obj_elf",
         "xa_obj_macho",
+        "xa_obj_coff",
+        "xa_obj_wasm",
         "xa_stdlib",
         "xa_stdlib_embed",
         "xa_air",
@@ -869,6 +871,7 @@ xat_compiler_modules() ->
         "xa_ffi_abi",
         "xa_air_rt",
         "xa_air_rt_pal",
+        "xa_air_rt_pal_win",
         "xa_air_rt_w1_num",
         "xa_air_rt_w1_data",
         "xa_air_rt_w1_sys",
@@ -886,6 +889,7 @@ xat_compiler_modules() ->
         "xa_air_ra",
         "xa_be_x64",
         "xa_be_a64",
+        "xa_be_wasm",
         "xa_comp_analysis",
         "xa_comp_mod",
         "xa_acr_driver",
@@ -3300,7 +3304,7 @@ xat_run_phase0(Cfg) ->
                                                                                 true -> EmbedErr;
                                                                                 false -> case (Fcnt < 8) of
                                                                                     true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
+                                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
                                                                                     nil
                                                                                 end
                                                                             end

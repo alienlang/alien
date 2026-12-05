@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 895 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 898 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7074,6 +7074,8 @@ function xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st) {
       } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
         const r = xaAirLEmitVecData(xaAirListToVec(args), st);
         return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+      } else if (((c0 === 95n) && al_equal(hn, "__xa_ffi_cb"))) {
+        return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st);
       } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
         if ((argc < 2n)) {
           return xaAirLCont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st);
@@ -9831,8 +9833,49 @@ function xaAirLExtMarshalOne(v, ty, st) {
     return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]], st);
   } else if (al_equal(ty, "c-str")) {
     return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_cstr_buf"], [sym("var"), v]], st);
+  } else if (al_truthy(xaFfiCFnTyP(ty))) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u64"], [sym("var"), v]], st);
   } else {
     return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st);
+  }
+}
+
+/**
+ * Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
+ * (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+ */
+function xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st) {
+  if ((!al_truthy(xaFfiCbCanonP(expr)))) {
+    return xaAirLCont([sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st);
+  } else {
+    const cb = xaFfiCbDecode(expr);
+    const lbl = xaAirLStDatatbl(st).get(("CB:" + xaFfiCbSigKey(nth(1n, cb), nth(2n, cb), nth(3n, cb))));
+    if ((!stringp(lbl))) {
+      return xaAirLCont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1n, cb))], kstk, st);
+    } else {
+      const st0 = xaAirLStAddCap(st, 512n);
+      const ra = xaAirLEmit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0);
+      const rv = xaAirLEmit1("cbv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(ra)]], tail(ra));
+      return xaAirLReturn([sym("ok"), head(rv)], inTail, wantMv, kstk, tail(rv));
+    }
+  }
+}
+
+/** Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map. */
+function xaAirLSeedCbTbl(ks, cbMap, tbl) {
+  if ((ks === null)) {
+    return tbl;
+  } else {
+    return xaAirLSeedCbTbl(tail(ks), cbMap, mapPut(tbl, ("CB:" + head(ks)), cbMap.get(head(ks))));
+  }
+}
+
+/** Build the initial lowering data table holding the module's callback labels (empty map when there are none). */
+function xaAirLCbDataTbl(cbMap) {
+  if (((cbMap === null) || (al_len(cbMap) === 0n))) {
+    return new Map();
+  } else {
+    return xaAirLSeedCbTbl(mapKeys(cbMap), cbMap, new Map());
   }
 }
 
@@ -9870,7 +9913,10 @@ function xaAirLExtEmitCleanups(cnt, st) {
   }
 }
 
-/** Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`. */
+/**
+ * Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+ * ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
+ */
 function xaAirLExtUnmarshalRet(rty, rawV, st) {
   if (al_equal(rty, "void")) {
     return xaAirLEmitNil(st);
@@ -9939,7 +9985,7 @@ function xaAirLCmodAddExterns(exts, fnSigs) {
  * Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
  * pure-closure flag, and external function signatures.
  */
-function xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, extSigs) {
+function xaAirLowerModFormsExt(modName, forms0, topFnName, pureCloVerified, extSigs) {
   const mn = (() => {
     const s = xaAirIdentStr(modName);
     if (stringp(s)) {
@@ -9956,17 +10002,19 @@ function xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, extSi
       return "xa_main";
     }
   })()));
-  if ((!al_truthy(xaAirProperListP(forms)))) {
+  if ((!al_truthy(xaAirProperListP(forms0)))) {
     return xaAirErr("air-lower: forms must be a proper list");
   } else {
+    const forms = head(xaFfiCbRewriteBody(forms0));
+    const cbMap = tail(xaFfiCollectCallbacksForms(forms));
     const sr = xaAirLScanTopLoop(forms, ((extSigs === null) ? new Map() : extSigs), null, null, tfn);
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
       const fnSigs = nth(0n, tail(sr));
       const defs = nth(1n, tail(sr));
-      const hasExt = xaAirLHasExternCSigsP(fnSigs);
-      const st0 = xaAirLMkSt(fnSigs, new Map(), null, 0n);
+      const hasExt = al_or(xaAirLHasExternCSigsP(fnSigs), () => al_bool((al_len(cbMap) > 0n)));
+      const st0 = xaAirLMkSt(fnSigs, xaAirLCbDataTbl(cbMap), null, 0n);
       const st0a = xaAirLStSetOpts(st0, pureCloVerified, null, null, tfn);
       const lr = xaAirLLowerDefsLoop(defs, st0a, null);
       if (al_truthy(xaAirErrP(lr))) {
@@ -13748,8 +13796,10 @@ function xaAirLLowerModCmodOpts(cmod, topFn, opts) {
   } else {
     const fnSigs = nth(0n, tail(sr));
     const defs = nth(1n, tail(sr));
-    const hasExt = xaAirLHasExternCSigsP(fnSigs);
-    const st0 = xaAirLMkSt(fnSigs, new Map(), null, 0n);
+    const cbMap = xaFfiCollectCallbackMap(cmod);
+    const hasCb = (al_bool((!(cbMap === null))) && al_bool((al_len(cbMap) > 0n)));
+    const hasExt = al_or(xaAirLHasExternCSigsP(fnSigs), () => hasCb);
+    const st0 = xaAirLMkSt(fnSigs, xaAirLCbDataTbl(cbMap), null, 0n);
     const st0a = xaAirLStSetOpts(st0, pureCloVerified, null, null, tfn);
     const lr = xaAirLLowerDefsLoop(defs, st0a, null);
     if (al_truthy(xaAirErrP(lr))) {
