@@ -4692,11 +4692,12 @@ func cliDispatch(cs H2CliState) H2CliState {
 	}
 }
 
-// Complete stream sid with res, freeing its slot for queued requests.
+// Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
 // local
 // !caps: !actors
 func cliStreamDone(cs H2CliState, sid int64, res H2Result) H2CliState {
 	st := alGet(h2clistateStreams(cs), sid)
+	send(h2clistateWriter(cs), H2WCancelStream{Sid: sid})
 	send(h2clistreamReplyTo(st), H2StreamDone{From: self(), Sid: sid, Res: res})
 	return cliDispatch(h2clistateWithStreams(cs, alDel(h2clistateStreams(cs), sid)))
 }
@@ -4725,12 +4726,14 @@ func cliClenEnforced(st H2CliStream) bool {
 }
 
 // Finish stream sid with H2Ok after verifying the received body against content-length.
+// Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
 // local
 // !caps: !actors
 func cliComplete(cs H2CliState, sid int64, st H2CliStream, trailers map[string]string) H2CliState {
 	if (alTruthy(cliClenEnforced(st)) && (!(h2clistreamClen(st) == h2clistreamRecvBytes(st)))) {
 		return cliStreamError(cs, sid, 1, "content-length mismatch")
 	} else {
+		send(h2clistateWriter(cs), H2WResetIfOpen{Sid: sid, ErrCode: 8})
 		return cliStreamDone(
 			cs,
 			sid,

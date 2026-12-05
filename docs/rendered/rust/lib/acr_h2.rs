@@ -3817,11 +3817,12 @@ pub mod acr_h2 {
         }
     }
 
-    /// Complete stream sid with res, freeing its slot for queued requests.
+    /// Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
     // local
     // !caps: !actors
     fn cli_stream_done(cs: H2CliState, sid: i64, res: H2Result) -> H2CliState {
         let st = h2clistate_streams(cs).get(sid);
+        send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WCancelStream(sid));
         send(h2clistream_reply_to(st), acr_h2::H2ClientReply::H2StreamDone(self_(), sid, res));
         cli_dispatch(h2clistate_with_streams(cs, map_del(h2clistate_streams(cs), sid)))
     }
@@ -3853,12 +3854,14 @@ pub mod acr_h2 {
     }
 
     /// Finish stream sid with H2Ok after verifying the received body against content-length.
+    /// Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
     // local
     // !caps: !actors
     fn cli_complete(cs: H2CliState, sid: i64, st: H2CliStream, trailers: HashMap<String, String>) -> H2CliState {
         if (al_truthy(cli_clen_enforced(st)) && (!(h2clistream_clen(st) == h2clistream_recv_bytes(st)))) {
             cli_stream_error(cs, sid, 1, "content-length mismatch")
         } else {
+            send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WResetIfOpen(sid, 8));
             cli_stream_done(cs, sid, acr_h2::H2Result::H2Ok(
                 h2clistream_status(st),
                 h2clistream_headers(st),

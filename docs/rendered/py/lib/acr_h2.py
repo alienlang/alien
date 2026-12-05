@@ -3492,11 +3492,12 @@ def acr_h2__cli_dispatch(cs: AcrH2__H2CliState) -> AcrH2__H2CliState:
             sid
         ))
 
-# Complete stream sid with res, freeing its slot for queued requests.
+# Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
 # local
 # !caps: !actors
 def acr_h2__cli_stream_done(cs: AcrH2__H2CliState, sid: int, res: AcrH2__H2Result) -> AcrH2__H2CliState:
     st = acr_h2__h2clistate_streams(cs).get(sid)
+    send(acr_h2__h2clistate_writer(cs), AcrH2__H2WCancelStream(sid))
     send(acr_h2__h2clistream_reply_to(st), AcrH2__H2StreamDone(self(), sid, res))
     return acr_h2__cli_dispatch(acr_h2__h2clistate_with_streams(cs, map_del(acr_h2__h2clistate_streams(cs), sid)))
 
@@ -3527,6 +3528,7 @@ def acr_h2__cli_clen_enforced(st: AcrH2__H2CliStream) -> bool:
     )
 
 # Finish stream sid with H2Ok after verifying the received body against content-length.
+# Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
 # local
 # !caps: !actors
 def acr_h2__cli_complete(cs: AcrH2__H2CliState, sid: int, st: AcrH2__H2CliStream, trailers: dict[str, str]) -> AcrH2__H2CliState:
@@ -3534,6 +3536,7 @@ def acr_h2__cli_complete(cs: AcrH2__H2CliState, sid: int, st: AcrH2__H2CliStream
         (not al_num_eq(acr_h2__h2clistream_clen(st), acr_h2__h2clistream_recv_bytes(st)))):
         return acr_h2__cli_stream_error(cs, sid, 1, "content-length mismatch")
     else:
+        send(acr_h2__h2clistate_writer(cs), AcrH2__H2WResetIfOpen(sid, 8))
         return acr_h2__cli_stream_done(cs, sid, AcrH2__H2Ok(
             acr_h2__h2clistream_status(st),
             acr_h2__h2clistream_headers(st),
