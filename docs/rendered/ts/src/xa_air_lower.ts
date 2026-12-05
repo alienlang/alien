@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 918 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 917 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1776,6 +1776,8 @@ export function xaAirLInferCallRetcnt(hn: unknown, env: unknown, fnRetMap: unkno
   );
   if ((!(rc === null))) {
     return rc;
+  } else if (((!al_truthy(lexicalP)) && al_equal(name, "ffi-f64-dot-norm-ptr"))) {
+    return 2n;
   } else if (((name === null) || al_truthy(lexicalP) || al_equal(name, "funcall") || al_equal(name, "apply"))) {
     return -1n;
   } else {
@@ -1795,6 +1797,8 @@ export function xaAirLInferCallRetcntArgs(hn: unknown, args: unknown, env: unkno
   );
   if ((!(rc === null))) {
     return rc;
+  } else if (((!al_truthy(lexicalP)) && al_equal(name, "ffi-f64-dot-norm-ptr"))) {
+    return 2n;
   } else if (((!al_truthy(lexicalP)) && (al_equal(name, "funcall") || al_equal(name, "apply")))) {
     if ((pairp(args) && symbolp(head(args)) && (!(head(args) === null)) && (!(al_eq(head(args), true))))) {
       const tnm = symbolToString(head(args));
@@ -1806,6 +1810,8 @@ export function xaAirLInferCallRetcntArgs(hn: unknown, args: unknown, env: unkno
         return -1n;
       } else if (((!al_truthy(tAlias)) && al_truthy(xaAirLRetcntHasP(tBase, fnRetMap)))) {
         return xaAirLRetcntGet(tBase, fnRetMap);
+      } else if (al_equal(tBase, "ffi-f64-dot-norm-ptr")) {
+        return 2n;
       } else if (al_truthy(xaAirLBuiltinSymP(tBase))) {
         return 1n;
       } else {
@@ -2955,6 +2961,10 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [2n, 2n, "rt_ffi_read_i64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-write-i64-vec")) {
     return [3n, 3n, "rt_ffi_write_i64_vec", "ffi"];
+  } else if (al_equal(hn, "ffi-f64-dot-ptr")) {
+    return [3n, 3n, "rt_ffi_f64_dot_ptr", "ffi"];
+  } else if (al_equal(hn, "ffi-f64-dot-norm-ptr")) {
+    return [3n, 3n, "rt_ffi_f64_dot_norm_ptr", "ffi"];
   } else if (al_equal(hn, "cli-args")) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
@@ -4610,13 +4620,17 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
     const xattrs = xaAirLNthOrNil(data, 4n);
     const attrs = ((cap === null) ? xattrs : cons(["cap", cap], xattrs));
     const st1 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
-    const mvRtP = (al_equal(rtName, "rt_b_apply") || al_equal(rtName, "rt_b_funcall"));
+    const mvRtP = (
+      al_equal(rtName, "rt_b_apply") ||
+      (al_equal(rtName, "rt_b_funcall") || al_equal(rtName, "rt_ffi_f64_dot_norm_ptr"))
+    );
     const rcnt = xaAirLStRetcnt(st1);
-    const effMv = (
+    const effMv0 = (
       (al_truthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv))
         ? xaAirLRetcntCapacity(rcnt)
         : wantMv
     );
+    const effMv = ((al_equal(rtName, "rt_ffi_f64_dot_norm_ptr") && (effMv0 < 2n)) ? 2n : effMv0);
     const callArgs = cons([sym("imm-sym"), rtName], xaAirLMapVars(vnames, null));
     const tg = xaAirLTailRetguardKind(st1);
     const tgOk = (al_bool((tg === null)) || stringp(tg));
@@ -16755,49 +16769,6 @@ function xaAirH2lEmitPackedSet(rtn: unknown, args: unknown, dst: unknown, st: un
 }
 
 /**
- * Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
- * Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
- */
-// local
-function xaAirH2lEmitStrbufPushByte(args: unknown, kf: unknown, dst: unknown, st: unknown): unknown {
-  const sbOp = nth(1n, args);
-  const bOp = nth(2n, args);
-  const src = xaAirH2lStSrc(st);
-  const slow = xaAirH2lFreshBlk(st);
-  const fail = head(slow);
-  const join = xaAirH2lFreshBlk(tail(slow));
-  const sbm = xaAirH2lEmitFresh("i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], tail(join));
-  const s0 = xaAirH2lGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
-  const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
-  const s2 = (al_truthy(kf) ? s1 : xaAirH2lEmitFixGuard(bOp, fail, src, s1));
-  const vw = xaAirH2lEmitFresh("i64", "l.val.bits", [sbOp], s2);
-  const obj = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(vw)], [sym("imm-i"), 5n]], tail(vw));
-  const owner = xaAirH2lEmitFresh("i64", "call.rt", [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]], tail(obj));
-  const s3 = xaAirH2lGuard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0n]], fail, src, tail(owner));
-  const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
-  const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
-  const s4 = xaAirH2lGuard("l.ult", [[sym("var"), head(nr)], [sym("var"), head(capr)]], fail, src, tail(capr));
-  const bw = xaAirH2lEmitFresh("i64", "l.val.bits", [bOp], s4);
-  const raw = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(bw)], [sym("imm-i"), 3n]], tail(bw));
-  const b8 = xaAirH2lEmitFresh("i8", "l.trunc", [[sym("imm-type"), "i8"], [sym("var"), head(raw)]], tail(raw));
-  const s5 = xaAirH2lEmitFacts(null, "l.storex", [
-    [sym("imm-type"), "i8"],
-    sbOp,
-    [sym("var"), head(nr)],
-    [sym("imm-i"), 1n],
-    [sym("imm-i"), 19n],
-    [sym("var"), head(b8)]
-  ], null, null, tail(b8));
-  const n1 = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), 1n]], s5);
-  const s6 = xaAirH2lEmitFacts(null, "l.store", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n], [sym("var"), head(n1)]], null, null, tail(n1));
-  const s7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(sbOp)], src), s6);
-  const s8 = xaAirH2lOpenBlk(fail, null, ["cold"], s7);
-  const ret = xaAirH2lEmitFresh("val", "call.rt", args, s8);
-  const s9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
-  return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s9);
-}
-
-/**
  * Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
  * `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
  * length, so the fact holds for every later read of the same value.
@@ -18703,19 +18674,6 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
       al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
       al_equal(xaAirVOpType(nth(3n, args), valtbl), "val"))) {
       return xaAirH2lEmitPackedSet(cname, args, dst, st0);
-    } else if ((al_equal(cname, "rt_fbip_strbuf_push_byte") &&
-      (!(dst === null)) &&
-      (xaListLen(args) === 3n) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
-      al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
-      al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))) {
-      const bOp = nth(2n, args);
-      const kf = (
-        al_equal(ak2, "fix")
-          ? true
-          : al_or(xaAirH2lOpIsKindP(bOp, kmap, "fix"), () => xaAirH2lOpKnownFixP(bOp, valtbl, blocks))
-      );
-      return xaAirH2lEmitStrbufPushByte(args, kf, dst, st0);
     } else if ((al_equal(cname, "rt_b_bytes_u32_at") &&
       (xaListLen(args) === 3n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
