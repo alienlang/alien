@@ -1227,31 +1227,79 @@
         ((TRef _g) t)
         ((TLit _s) (tmpl-refs-p (cdr parts))))))
 
-  ;; Expansion of the template parts for slot vector sl over s, prepended (reversed) to acc.
-  (def- tmpl-expand ((parts (list Tp)) (sl i64-vec) (s str) (acc (list str))) -> (list str)
+  ;; Largest string the concatenation primitives build (64 MiB); the buffered builders below keep that limit.
+  (def- max-str-bytes () -> i64
+    67108864)
+
+  ;; Raises the error string-join raised for an oversized result before these builders wrote into one buffer.
+  (def- str-limit-error () -> str
+    (error "String length limit exceeded (limit 67108864 bytes)"))
+
+  ;; Slot k (0 start, 1 end) of group g in slot vector sl, or -1 when sl holds no such group.
+  (def- group-slot ((sl i64-vec) (g i64) (k i64)) -> i64
+    (if (fx< (fx+ (fx* 2 g) 1) (len sl)) (at sl (fx+ (fx* 2 g) k)) -1))
+
+  ;; Bytes the template parts expand to for slot vector sl, added to acc (unset groups add nothing).
+  (def- tmpl-size ((parts (list Tp)) (sl i64-vec) (acc i64)) -> i64
     (if (null parts)
       acc
-      (tmpl-expand (cdr parts) sl s
+      (tmpl-size (cdr parts) sl
         (match (car parts)
-          ((TLit lit) (cons lit acc))
+          ((TLit lit) (fx+ acc (len lit)))
           ((TRef g)
-           (let ((st (if (fx< (fx+ (fx* 2 g) 1) (len sl)) (at sl (fx* 2 g)) -1))
-                 (e (if (fx< (fx+ (fx* 2 g) 1) (len sl)) (at sl (fx+ (fx* 2 g) 1)) -1)))
-             (if (or (fx< st 0) (fx< e 0)) acc (cons (sub s st e) acc))))))))
+           (let ((st (group-slot sl g 0)) (e (group-slot sl g 1)))
+             (if (or (fx< st 0) (fx< e 0)) acc (fx+ acc (fx- e st)))))))))
 
-  ;; Replaces up to limit matches (limit < 0: all) of re in s by the expanded template.
+  ;; Writes the expansion of the template parts for slot vector sl over s into out.
+  (def- tmpl-write ((parts (list Tp)) (sl i64-vec) (s str) (out !strbuf)) -> !strbuf
+    (if (null parts)
+      out
+      (tmpl-write (cdr parts) sl s
+        (match (car parts)
+          ((TLit lit) (strbuf-push-str! out lit))
+          ((TRef g)
+           (let ((st (group-slot sl g 0)) (e (group-slot sl g 1)))
+             (if (or (fx< st 0) (fx< e 0)) out (strbuf-push-slice! out s st e))))))))
+
+  ;; Replaces up to limit matches (limit < 0: all) of re in s by the expanded template; s itself when nothing matches.
   (def- replace-n ((re Regex) (s str) (template str) (limit i64)) -> str
     (let* ((parts (tmpl-parse template 0 0 nil))
-           (x (vm-for re s (if (tmpl-refs-p parts) (slot-count re) 2) nil))
-           (sls (all-slots x (vm-mem x) 0 -1 limit nil)))
-      (if (null sls) s (splice s sls parts 0 nil))))
+           (x (vm-for re s (if (tmpl-refs-p parts) (slot-count re) 2) nil)))
+      (if (fx= limit 0)
+        s
+        (let (((mem !i64-vec) (search x (vm-mem x) 0 -1)))
+          (if (fx= (at mem 2) 0) s (replace-read x mem s parts 0 nil limit 0 (strbuf-new (len s))))))))
 
-  ;; Joins the unmatched pieces of s and the template expansions of slot vectors sls, from offset last.
-  (def- splice ((s str) (sls (list i64-vec)) (parts (list Tp)) (last i64) (acc (list str))) -> str
-    (if (null sls)
-      (string-join (reverse (cons (sub s last (len s)) acc)) "")
-      (let ((sl (car sls)))
-        (splice s (cdr sls) parts (at sl 1) (tmpl-expand parts sl s (cons (sub s last (at sl 0)) acc))))))
+  ;; Searches from pos for the next of up to limit matches (noempty bars an empty match there, as in all-slots), with
+  ;; s[last, pos) not yet copied. Streaming each match into one buffer replaces the list of every match's slot vector
+  ;; and two list cells per match (773 MB live to replace 8M one-byte matches).
+  (def- replace-loop ((x Vm) (mem !i64-vec) (s str) (parts (list Tp)) (pos i64) (noempty i64) (limit i64) (last i64)
+                      (out !strbuf)) -> str
+    (if (or (fx= limit 0) (fx> pos (vm-n x)))
+      (replace-tail s last out)
+      (let (((mem1 !i64-vec) (search x mem pos noempty)))
+        (if (fx= (at mem1 2) 0) (replace-tail s last out) (replace-read x mem1 s parts 0 nil limit last out)))))
+
+  ;; Reads the best match's slots from j on, writes the unmatched piece before it and its expansion (failing like
+  ;; string-join once the result would pass 64 MiB), then continues after the match.
+  (def- replace-read ((x Vm) (mem !i64-vec) (s str) (parts (list Tp)) (j i64) (vals (list i64)) (limit i64) (last i64)
+                      (out !strbuf)) -> str
+    (if (fx< j (vm-k x))
+      (let ((v (at mem (fx+ (vm-best x) j))))
+        (replace-read x mem s parts (fx+ j 1) (cons v vals) limit last out))
+      (let* ((sl (i64-vec-from-list (reverse vals)))
+             (st (at sl 0))
+             (e (at sl 1)))
+        (if (fx> (fx+ (strbuf-len out) (fx+ (fx- st last) (tmpl-size parts sl 0))) (max-str-bytes))
+          (str-limit-error)
+          (replace-loop x mem s parts e (if (fx= st e) e -1) (fx- limit 1) e
+                        (tmpl-write parts sl s (strbuf-push-slice! out s last st)))))))
+
+  ;; Copies the unmatched tail s[last, len) and returns the result, under the same 64 MiB limit.
+  (def- replace-tail ((s str) (last i64) (out !strbuf)) -> str
+    (if (fx> (fx+ (strbuf-len out) (fx- (len s) last)) (max-str-bytes))
+      (str-limit-error)
+      (strbuf-to-str (strbuf-push-slice! out s last (len s)))))
 
   ;; s with its first match of re replaced by template ($0..$9 or ${n} insert groups, $$ is a literal $).
   (def regex-replace ((re Regex) (s str) (template str)) -> str
@@ -1261,32 +1309,52 @@
   (def regex-replace-all ((re Regex) (s str) (template str)) -> str
     (replace-n re s template -1))
 
-  ;; Pieces of s between successive slot vectors sls from offset last.
-  (def- split-pieces ((s str) (sls (list i64-vec)) (last i64) (acc (list str))) -> (list str)
-    (if (null sls)
+  ;; Pieces of s between up to limit successive matches searched from pos (noempty as in all-slots), prepended to acc
+  ;; after offset last. Each piece is taken as its match is found, so no list of slot vectors is kept.
+  (def- split-loop ((x Vm) (mem !i64-vec) (s str) (pos i64) (noempty i64) (limit i64) (last i64) (acc (list str)))
+    -> (list str)
+    (if (or (fx= limit 0) (fx> pos (vm-n x)))
       (reverse (cons (sub s last (len s)) acc))
-      (let ((sl (car sls)))
-        (split-pieces s (cdr sls) (at sl 1) (cons (sub s last (at sl 0)) acc)))))
+      (let (((mem1 !i64-vec) (search x mem pos noempty)))
+        (if (fx= (at mem1 2) 0)
+          (reverse (cons (sub s last (len s)) acc))
+          (let ((st (at mem1 (vm-best x)))
+                (e (at mem1 (fx+ (vm-best x) 1))))
+            (split-loop x mem1 s e (if (fx= st e) e -1) (fx- limit 1) e (cons (sub s last st) acc)))))))
 
   ;; s split around at most n matches of re (n <= 0: every match), like Python re.split without group capture.
   (def regex-split-n ((re Regex) (s str) (n i64)) -> (list str)
     (let ((x (vm-for re s 2 nil)))
-      (split-pieces s (all-slots x (vm-mem x) 0 -1 (if (fx> n 0) n -1) nil) 0 nil)))
+      (split-loop x (vm-mem x) s 0 -1 (if (fx> n 0) n -1) 0 nil)))
 
   ;; s split around every match of re.
   (def regex-split ((re Regex) (s str)) -> (list str)
     (regex-split-n re s 0))
 
-  ;; Pattern matching s literally: every metacharacter is escaped with a backslash.
+  ;; Pattern matching s literally: every metacharacter is escaped with a backslash. The result is written into one
+  ;; buffer of its exact size (a one-byte string and list cell per input byte held 286 MB live for 8 MB).
   (def regex-escape ((s str)) -> str
-    (string-join (escape-loop s (fx- (len s) 1) nil) ""))
+    (let ((size (escape-size s 0 (len s) 0)))
+      (if (fx> size (max-str-bytes))
+        (str-limit-error)
+        (strbuf-to-str (escape-write s 0 (len s) (strbuf-new size))))))
 
-  ;; Escaped bytes of s from i down to 0, prepended to acc.
-  (def- escape-loop ((s str) (i i64) (acc (list str))) -> (list str)
-    (if (fx< i 0)
-      acc
+  ;; True for the metacharacters regex-escape prefixes with a backslash: \ . ^ $ | ? * + ( ) [ ] { } -
+  (def- meta-byte-p ((c i64)) -> bool
+    (case c
+      ((92 46 94 36 124 63 42 43 40 41 91 93 123 125 45) t)
+      (else nil)))
+
+  ;; Escaped size of s[i..n): every byte plus one backslash per metacharacter, added to acc.
+  (def- escape-size ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (escape-size s (fx+ i 1) n (fx+ acc (if (meta-byte-p (byte s i)) 2 1)))))
+
+  ;; Writes s[i..n) into out with a backslash before every metacharacter (each append names out directly, so it stays
+  ;; in place).
+  (def- escape-write ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      out
       (let ((c (byte s i)))
-        (escape-loop s (fx- i 1)
-                     (if (fx>= (string-find "\\.^$|?*+()[]{}-" (bytes-byte c) 0) 0)
-                       (cons "\\" (cons (bytes-byte c) acc))
-                       (cons (bytes-byte c) acc)))))))
+        (if (meta-byte-p c)
+          (escape-write s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! out 92) c))
+          (escape-write s (fx+ i 1) n (strbuf-push-byte! out c)))))))
