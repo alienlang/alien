@@ -7,8 +7,8 @@
 #
 # Two shapes of file are handled differently, so a real edit is never dropped:
 #   - fully generated file: install one whole side (theirs by default), never a mix, never a conflict marker.
-#   - file with a ";; BEGIN GENERATED ... / ;; END GENERATED ..." region (src/xa_air_rt_x64_tmpl.aln keeps
-#     hand-written Stage-0 code around it): merge the hand-written text outside the markers with git merge-file
+#   - file with a ";; BEGIN GENERATED ... / ;; END GENERATED ..." region (each src/xa_air_rt_x64_tmpl_*.aln shard
+#     keeps hand-written Stage-0 code around it): merge the hand-written text outside the markers with git merge-file
 #     and take the generated region from one side. A conflict outside the markers stays a real conflict.
 # A one line stderr notice names the regen target. Run it before building: git writes the merged bytes into the
 # worktree itself, so make may well consider the installed file up to date even though it came from one side.
@@ -25,13 +25,19 @@ theirs=${3-}
 path=${4-${2-unknown}}
 
 tmp=""
-cleanup() { [ -z "$tmp" ] || rm -f -- "$tmp" "$tmp".*; tmp=""; }
+out_tmp=""
+cleanup() {
+	[ -z "$tmp" ] || rm -f -- "$tmp" "$tmp".*
+	[ -z "$out_tmp" ] || rm -f -- "$out_tmp"
+	tmp=""
+	out_tmp=""
+}
 trap 'cleanup' EXIT
 trap 'cleanup; trap - EXIT; exit 1' HUP INT TERM
 
 if [ -z "$ours" ] || [ -L "$ours" ]; then
-	echo "[alien-derived] unusable result path for $path; falling back to a plain 3-way merge" >&2
-	exec git merge-file -L ours -L base -L theirs "$ours" "$base" "$theirs"
+	echo "[alien-derived] refusing unusable or symlinked result path for $path" >&2
+	exit 1
 fi
 
 # Name the regen target for the derived path, and whether the whole file is generated. A path that is only
@@ -40,7 +46,8 @@ fi
 case "$path" in
 src/xa_compiler_all.aln) regen="make assemble"; full=1 ;;
 src/xa_air_rt_x64_tmpl*.aln) regen="make templates"; full=0 ;;
-docs/rendered/*) regen="make render-src"; full=1 ;;
+docs/rendered/README.md) regen="make all"; full=0 ;;
+docs/rendered/*/*) regen="make render-src"; full=1 ;;
 *) regen="make all"; full=0 ;;
 esac
 
@@ -81,11 +88,13 @@ slice() {
 
 install_result() {
 	# Install FILE as the merge result (git copies %A into the worktree after this script exits).
-	_it=$(mktemp "$(dirname -- "$ours")/.alien-derived-out.XXXXXX") || return 1
-	if cp -- "$1" "$_it" && chmod 644 -- "$_it" && mv -f -- "$_it" "$ours"; then
+	out_tmp=$(mktemp "$(dirname -- "$ours")/.alien-derived-out.XXXXXX") || { out_tmp=""; return 1; }
+	if cp -- "$1" "$out_tmp" && chmod 644 -- "$out_tmp" && mv -f -- "$out_tmp" "$ours"; then
+		out_tmp=""
 		return 0
 	fi
-	rm -f -- "$_it"
+	rm -f -- "$out_tmp"
+	out_tmp=""
 	return 1
 }
 
@@ -108,21 +117,29 @@ if region_ok "$base" && region_ok "$ours" && region_ok "$theirs"; then
 			slice "$base" "$part" > "$hb.$part"
 			slice "$theirs" "$part" > "$ht.$part"
 		done
-		rc=0
-		git merge-file -L ours -L base -L theirs "$ho.head" "$hb.head" "$ht.head" >/dev/null 2>&1 || rc=1
-		git merge-file -L ours -L base -L theirs "$ho.tail" "$hb.tail" "$ht.tail" >/dev/null 2>&1 || rc=$((rc + 2))
-		if [ "$rc" = 0 ]; then
+		rc1=0
+		git merge-file -L ours -L base -L theirs "$ho.head" "$hb.head" "$ht.head" >/dev/null 2>&1 || rc1=$?
+		rc2=0
+		git merge-file -L ours -L base -L theirs "$ho.tail" "$hb.tail" "$ht.tail" >/dev/null 2>&1 || rc2=$?
+		if [ "$rc1" -lt 128 ] && [ "$rc2" -lt 128 ]; then
 			cat -- "$ho.head" > "$tmp"
 			slice "$keep" gen >> "$tmp"
 			cat -- "$ho.tail" >> "$tmp"
 			if install_result "$tmp"; then
 				rm -f -- "$ho".* "$hb".* "$ht".*
-				echo "[alien-derived] $path: hand-written text merged, generated region taken from $keep_label; run '$regen' to regenerate it" >&2
-				exit 0
+				if [ "$rc1" = 0 ] && [ "$rc2" = 0 ]; then
+					echo "[alien-derived] $path: hand-written text merged, generated region taken from $keep_label; run '$regen' to regenerate it" >&2
+					exit 0
+				fi
+				echo "[alien-derived] $path: conflicting hand-written edits outside the generated region; resolve them by hand, then run '$regen'" >&2
+				exit 1
 			fi
+			rm -f -- "$ho".* "$hb".* "$ht".*
+			echo "[alien-derived] $path: failed to install the merged result; falling back to a plain 3-way merge" >&2
+			plain_merge
 		fi
 		rm -f -- "$ho".* "$hb".* "$ht".*
-		echo "[alien-derived] $path: conflicting hand-written edits outside the generated region; resolve them by hand, then run '$regen'" >&2
+		echo "[alien-derived] $path: region merge failed (rc=$rc1/$rc2); falling back to a plain 3-way merge" >&2
 		plain_merge
 	fi
 fi

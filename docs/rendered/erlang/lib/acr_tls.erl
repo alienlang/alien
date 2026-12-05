@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 428 fns, 12 structs | 61 effectful]
+% [Alien pure view (erlang) | 430 fns, 12 structs | 63 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 -export_type([field/0, tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
@@ -7131,6 +7131,24 @@ tls_opt_flag(Opts, Key) ->
 % !caps: (!io !fs-ro)
 % -spec acr_tls_accept_opts(integer(), string(), string(), #{atom() => string()}) -> tlsconnection() | nil.
 acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
+    Cfg = acr_tls_server_cfg_opts(CertDer, Key, Opts),
+    Timeout = tls_opt_ms(Opts, 'timeout-ms', 10000),
+    case ((Cfg =:= nil orelse Cfg =:= []) orelse (Timeout < 0)) of
+        true -> nil;
+        false ->
+            Fd = acr_tcp_accept(Lfd, Timeout),
+            case (Fd =:= nil orelse Fd =:= []) of
+                true -> nil;
+                false -> tls_server_hs(Fd, Cfg, tls_deadline(Timeout))
+            end
+    end.
+
+%% Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+%% client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+%% acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+% !caps: (!io !fs-ro)
+% -spec acr_tls_server_cfg_opts(string(), string(), #{atom() => string()}) -> tlsservercfg() | nil.
+acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
     KindS = al_map_get_or(Opts, 'key-kind', "ed25519"),
     Kind = case (KindS =:= "p256") of
         true -> p256;
@@ -7158,18 +7176,16 @@ acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
         ((not (CaArg =:= "")) andalso (Roots =:= nil orelse Roots =:= [])) orelse
         (al_truthy(Required) andalso (Roots =:= nil orelse Roots =:= []))) of
         true -> nil;
-        false ->
-            Fd = acr_tcp_accept(Lfd, Timeout),
-            case (Fd =:= nil orelse Fd =:= []) of
-                true -> nil;
-                false ->
-                    tls_server_hs(
-                        Fd,
-                        make_tlsservercfg([CertDer], Key, Kind, tls_alpn_csv(AlpnS, 0, nil), Roots, Required, Pref),
-                        tls_deadline(Timeout)
-                    )
-            end
+        false -> make_tlsservercfg([CertDer], Key, Kind, tls_alpn_csv(AlpnS, 0, nil), Roots, Required, Pref)
     end.
+
+%% Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+%% accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+%% timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+% !caps: (!io !fs-ro)
+% -spec acr_tls_accept_fd_opts(integer(), tlsservercfg(), integer()) -> tlsconnection() | nil.
+acr_tls_accept_fd_opts(Fd, Cfg, TimeoutMs) ->
+    tls_server_hs(Fd, Cfg, tls_deadline(TimeoutMs)).
 
 %% Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
 %% configured one if offered), provided it offers this key's signature scheme and, when both sides list

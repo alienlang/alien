@@ -21,6 +21,7 @@
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts
     acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close
+    TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
     acr-https-start acr-https-port acr-https-stop
     acr-https-get acr-https-get-pinned acr-https-get-ca
@@ -3487,6 +3488,17 @@
   ;; CertificateRequest and verifies any client chain for clientAuth) and 'require-client-cert (reject
   ;; clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
   (def acr-tls-accept-opts ((lfd i64) (cert-der str) (key str) (opts (map sym str))) -> (? TLSConnection) (!io !fs-ro)
+    (let ((cfg (acr-tls-server-cfg-opts cert-der key opts))
+          (timeout (tls-opt-ms opts 'timeout-ms 10000)))
+      (if (or (null cfg) (fx< timeout 0))
+        nil
+        (let ((fd (acr-tcp-accept lfd timeout)))
+          (if (null fd) nil (tls-server-hs fd cfg (tls-deadline timeout)))))))
+
+  ;; Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+  ;; client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+  ;; acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+  (def acr-tls-server-cfg-opts ((cert-der str) (key str) (opts (map sym str))) -> (? TLSServerCfg) (!io !fs-ro)
     (let* ((kind-s (get-or opts 'key-kind "ed25519"))
            (kind (cond ((equal kind-s "p256") 'p256) ((equal kind-s "ed25519") 'ed25519) (t 'none)))
            (alpn-s (get-or opts 'alpn ""))
@@ -3500,10 +3512,13 @@
               (equal cert-der "") (not (tls-alpn-csv-ok alpn-s 0)) (fx< pref 0) (fx< timeout 0)
               (and (not (equal ca-arg "")) (null roots)) (and required (null roots)))
         nil
-        (let ((fd (acr-tcp-accept lfd timeout)))
-          (if (null fd) nil
-            (tls-server-hs fd (make-tlsservercfg (list cert-der) key kind (tls-alpn-csv alpn-s 0 nil) roots required pref)
-              (tls-deadline timeout)))))))
+        (make-tlsservercfg (list cert-der) key kind (tls-alpn-csv alpn-s 0 nil) roots required pref))))
+
+  ;; Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+  ;; accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+  ;; timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+  (def acr-tls-accept-fd-opts ((fd i64) (cfg TLSServerCfg) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
+    (tls-server-hs fd cfg (tls-deadline timeout-ms)))
 
   ;; Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
   ;; configured one if offered), provided it offers this key's signature scheme and, when both sides list
