@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 29 fns, 12 structs | 20 effectful]
+# [Alien pure view (python) | 34 fns, 13 structs | 24 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -88,11 +88,16 @@ class AcrSession__SessionAck(Generic[A]):
     count: int
 
 @dataclass(frozen=True)
+class AcrSession__SessionPending(Generic[A]):
+    from_: Pid[str]
+    count: int
+
+@dataclass(frozen=True)
 class AcrSession__SessionPeerDown(Generic[A]):
     from_: Pid[str]
     reason: str
 
-AcrSession__SessionWire = AcrSession__SessionData[A] | AcrSession__Select[A] | AcrSession__SessionAck[A] | AcrSession__SessionPeerDown[A]
+AcrSession__SessionWire = AcrSession__SessionData[A] | AcrSession__Select[A] | AcrSession__SessionAck[A] | AcrSession__SessionPending[A] | AcrSession__SessionPeerDown[A]
 
 # The accepted arm of an external choice.
 @dataclass(frozen=True)
@@ -105,6 +110,8 @@ class AcrSession__Offer:
 class AcrSession__SessionPeer(Generic[Incoming, Outgoing]):
     local: Pid[AcrSession__SessionWire[Incoming]]
     remote: Pid[AcrSession__SessionWire[Outgoing]]
+    remote_id: Pid[str]
+    capacity: int
 
 # Start a local typed worker with an explicit per-lane credit window.
 # Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -118,7 +125,7 @@ def acr_session__session_spawn_bounded[Incoming, Outgoing, Ignored](capacity: in
         raw_peer = spawn(
             (lambda : (monitor(owner), (
                 lambda local:
-                    (send(local, AcrSession__SessionAck(owner_id, capacity)), worker(acr_session__make_sessionpeer(local, owner)))[-1]
+                    (send(local, AcrSession__SessionAck(owner_id, capacity)), worker(acr_session__make_sessionpeer(local, owner, owner_id, capacity)))[-1]
             )(self()))[-1]),
             None
         )
@@ -126,7 +133,7 @@ def acr_session__session_spawn_bounded[Incoming, Outgoing, Ignored](capacity: in
         peer: Pid[AcrSession__SessionWire[Outgoing]] = raw_peer
         monitor(peer)
         send(owner, AcrSession__SessionAck(peer_id, capacity))
-        return acr_session__make_sessionpeer(owner, peer)
+        return acr_session__make_sessionpeer(owner, peer, peer_id, capacity)
 
 # Start a local typed worker with a default credit window of 2 per lane
 # (safe under ALIEN_ACR_MAX_MBOX=4).
@@ -177,7 +184,7 @@ def acr_session__session_call[Req, Res](handler: Callable[[Req], AcrSession__Ses
         case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
             return acr_session__make_sessionclosed(reason)
 
-# Drain any queued credit acks from peer without blocking.
+# Drain any queued credit acks and local pending credit counters from peer without blocking.
 # local
 # !caps: !actors
 def acr_session__session_drain_acks[M](peer: Pid[M]) -> bool:
@@ -189,6 +196,38 @@ def acr_session__session_drain_acks[M](peer: Pid[M]) -> bool:
         match __xar_m:
             case AcrSession__SessionAck(from_, _) if al_equal(from_, peer):
                 return acr_session__session_drain_acks(peer)
+            case AcrSession__SessionPending(from_, _) if al_equal(from_, peer):
+                return acr_session__session_drain_acks(peer)
+
+# Pop any local unacknowledged receive count for peer without blocking.
+# local
+# !caps: !actors
+def acr_session__session_pop_pending[M](peer: Pid[M]) -> int:
+    __xar_msg = recv_timeout(0)  # recv-match
+    if __xar_msg is None:
+        return 0
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrSession__SessionPending(from_, count) if al_equal(from_, peer):
+                return count
+
+# Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+# and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+# local
+# !caps: !actors
+def acr_session__session_return_credit[A, B](owner: Pid[AcrSession__SessionWire[A]], peer: Pid[AcrSession__SessionWire[B]], peer_id: Pid[str], cap: int) -> bool:
+    if (cap <= 1):
+        send(peer, AcrSession__SessionAck(self(), 1))
+        return True
+    else:
+        n = al_wrap((acr_session__session_pop_pending(peer) + 1))
+        if (n >= cap):
+            send(peer, AcrSession__SessionAck(self(), n))
+            return True
+        else:
+            send(owner, AcrSession__SessionPending(peer_id, n))
+            return True
 
 # Spend one outgoing credit before sending a frame; record peer DOWN if observed.
 # local
@@ -244,21 +283,24 @@ def acr_session__session_send[A, B](endpoint: AcrSession__SessionPeer[A, B], val
     else:
         return None
 
-# Receive the next frame from a monitored peer, returning one credit. A choice
+# Receive the next frame from a monitored peer, returning batched credit. A choice
 # in a data step is an error, rather than a message to skip past.
 # !caps: !actors
 def acr_session__session_recv[A, B](endpoint: AcrSession__SessionPeer[A, B]) -> AcrSession__SessionResult[A]:
+    owner = acr_session__sessionpeer_local(endpoint)
     peer = acr_session__sessionpeer_remote(endpoint)
-    if (not al_equal(self(), acr_session__sessionpeer_local(endpoint))):
+    peer_id = acr_session__sessionpeer_remote_id(endpoint)
+    cap = acr_session__sessionpeer_capacity(endpoint)
+    if (not al_equal(self(), owner)):
         return acr_session__make_sessionclosed(sym("not-owner"))
     else:
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrSession__SessionData(from_, value) if al_equal(from_, peer):
-                send(peer, AcrSession__SessionAck(self(), 1))
+                acr_session__session_return_credit(owner, peer, peer_id, cap)
                 return acr_session__make_sessionreply(value)
             case AcrSession__Select(from_, _) if al_equal(from_, peer):
-                send(peer, AcrSession__SessionAck(self(), 1))
+                acr_session__session_return_credit(owner, peer, peer_id, cap)
                 return acr_session__make_sessionclosed(sym("protocol"))
             case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
                 acr_session__session_drain_acks(peer)
@@ -276,20 +318,23 @@ def acr_session__session_select[A, B](endpoint: AcrSession__SessionPeer[A, B], r
     else:
         return None
 
-# Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+# Accept the peer's choice, returning batched credit, or report a wrong step or peer exit.
 # !caps: !actors
 def acr_session__session_offer[A, B](endpoint: AcrSession__SessionPeer[A, B]) -> AcrSession__Offer | AcrSession__SessionClosed:
+    owner = acr_session__sessionpeer_local(endpoint)
     peer = acr_session__sessionpeer_remote(endpoint)
-    if (not al_equal(self(), acr_session__sessionpeer_local(endpoint))):
+    peer_id = acr_session__sessionpeer_remote_id(endpoint)
+    cap = acr_session__sessionpeer_capacity(endpoint)
+    if (not al_equal(self(), owner)):
         return acr_session__make_sessionclosed(sym("not-owner"))
     else:
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrSession__Select(from_, right) if al_equal(from_, peer):
-                send(peer, AcrSession__SessionAck(self(), 1))
+                acr_session__session_return_credit(owner, peer, peer_id, cap)
                 return acr_session__make_offer(right)
             case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
-                send(peer, AcrSession__SessionAck(self(), 1))
+                acr_session__session_return_credit(owner, peer, peer_id, cap)
                 return acr_session__make_sessionclosed(sym("protocol"))
             case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
                 acr_session__session_drain_acks(peer)
@@ -318,6 +363,8 @@ def acr_session__session_join_peer[M](peer: Pid[M]) -> bool | AcrSession__Sessio
                 return acr_session__make_sessionclosed(reason)
         case AcrSession__SessionAck(from_, _) if al_equal(from_, peer):
             return acr_session__session_join_peer(peer)
+        case AcrSession__SessionPending(from_, _) if al_equal(from_, peer):
+            return acr_session__session_join_peer(peer)
         case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
             return acr_session__session_join_peer(peer)
         case AcrSession__Select(from_, _) if al_equal(from_, peer):
@@ -333,7 +380,7 @@ def acr_session__session_close[A, B](endpoint: AcrSession__SessionPeer[A, B]) ->
     else:
         return acr_session__session_join_peer(peer)
 
-# The private consumer inbox holds only credited data, EOF, and local batch count.
+# The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
 @dataclass(frozen=True)
 class AcrSession__BoundedItem(Generic[A]):
     value: A
@@ -343,10 +390,14 @@ class AcrSession__BoundedEnd(Generic[A]):
     pass
 
 @dataclass(frozen=True)
+class AcrSession__BoundedAbort(Generic[A]):
+    reason: str
+
+@dataclass(frozen=True)
 class AcrSession__BoundedPending(Generic[A]):
     count: int
 
-AcrSession__BoundedFrame = AcrSession__BoundedItem[A] | AcrSession__BoundedEnd[A] | AcrSession__BoundedPending[A]
+AcrSession__BoundedFrame = AcrSession__BoundedItem[A] | AcrSession__BoundedEnd[A] | AcrSession__BoundedAbort[A] | AcrSession__BoundedPending[A]
 
 # Single-shot acknowledgement from the coordinator to the producer.
 @dataclass(frozen=True)
@@ -356,48 +407,82 @@ class AcrSession__ChanAck:
 
 AcrSession__ChanReply = AcrSession__ChanAck
 
-# Messages delivered to the per-channel credit and lifecycle coordinator.
+# Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads).
 @dataclass(frozen=True)
-class AcrSession__ChanBind:
-    worker: Pid[str]
+class AcrSession__NoPendingSend(Generic[A]):
+    pass
 
 @dataclass(frozen=True)
-class AcrSession__ChanSendReq:
+class AcrSession__HasPendingSend(Generic[A]):
+    value: A
+
+AcrSession__PendingSend = AcrSession__NoPendingSend[A] | AcrSession__HasPendingSend[A]
+
+# Messages delivered to the per-channel credit and atomic handoff coordinator.
+@dataclass(frozen=True)
+class AcrSession__ChanBind(Generic[A]):
+    worker: Pid[AcrSession__BoundedFrame[A]]
+
+@dataclass(frozen=True)
+class AcrSession__ChanSendReq(Generic[A]):
+    reply: Pid[AcrSession__ChanReply]
+    value: A
+
+@dataclass(frozen=True)
+class AcrSession__ChanCloseReq(Generic[A]):
     reply: Pid[AcrSession__ChanReply]
 
 @dataclass(frozen=True)
-class AcrSession__ChanCloseReq:
-    reply: Pid[AcrSession__ChanReply]
-
-@dataclass(frozen=True)
-class AcrSession__ChanJoinReq:
-    reply: Pid[AcrSession__ChanReply]
-
-@dataclass(frozen=True)
-class AcrSession__ChanCredit:
+class AcrSession__ChanCredit(Generic[A]):
     from_: Pid[str]
     count: int
 
 @dataclass(frozen=True)
-class AcrSession__ChanDrained:
+class AcrSession__ChanDrained(Generic[A]):
     from_: Pid[str]
 
-AcrSession__ChanCtrlMsg = AcrSession__ChanBind | AcrSession__ChanSendReq | AcrSession__ChanCloseReq | AcrSession__ChanJoinReq | AcrSession__ChanCredit | AcrSession__ChanDrained
+AcrSession__ChanCtrlMsg = AcrSession__ChanBind[A] | AcrSession__ChanSendReq[A] | AcrSession__ChanCloseReq[A] | AcrSession__ChanCredit[A] | AcrSession__ChanDrained[A]
 
-# An actor-local SPSC writer backed by a monitored credit coordinator.
+# An actor-local SPSC writer backed by a monitored credit and handoff coordinator.
 @dataclass(frozen=True)
 class AcrSession__BoundedChan(Generic[A]):
     owner: Pid[AcrSession__ChanReply]
-    peer: Pid[AcrSession__BoundedFrame[A]]
-    ctrl: Pid[AcrSession__ChanCtrlMsg]
+    ctrl: Pid[AcrSession__ChanCtrlMsg[A]]
     capacity: int
 
 # The read capability belongs to the private consumer worker.
 @dataclass(frozen=True)
 class AcrSession__BoundedReceiver(Generic[A]):
     reader: Pid[AcrSession__BoundedFrame[A]]
-    ctrl: Pid[AcrSession__ChanCtrlMsg]
+    ctrl: Pid[AcrSession__ChanCtrlMsg[A]]
     batch: int
+
+# Return t iff the coordinator holds an unacknowledged producer send waiting for credit.
+# local
+def acr_session__pending_send_p[A](ps: AcrSession__PendingSend[A]) -> bool:
+    match ps:
+        case AcrSession__HasPendingSend(_):
+            return True
+        case AcrSession__NoPendingSend():
+            return None
+
+# After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+# return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+# local
+# !caps: !actors
+def acr_session__chan_ctrl_owner_dead[A](worker: Pid[AcrSession__BoundedFrame[A]], reason: str, sent: bool) -> bool:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrSession__ChanCredit(from_, _) if al_equal(from_, worker):
+            if al_truthy(sent):
+                return acr_session__chan_ctrl_owner_dead(worker, reason, True)
+            else:
+                send(worker, AcrSession__BoundedAbort(reason))
+                return acr_session__chan_ctrl_owner_dead(worker, reason, True)
+        case AcrSession__ChanDrained(from_) if al_equal(from_, worker):
+            return acr_session__chan_ctrl_owner_dead(worker, reason, True)
+        case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
+            return True
 
 # After the consumer dies, immediately answer further sends with SessionClosed
 # and exit once the producer closes or terminates.
@@ -406,7 +491,7 @@ class AcrSession__BoundedReceiver(Generic[A]):
 def acr_session__chan_ctrl_dead(owner: Pid[AcrSession__ChanReply], reason: str) -> bool:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrSession__ChanSendReq(reply):
+        case AcrSession__ChanSendReq(reply, _):
             send(reply, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
             return acr_session__chan_ctrl_dead(owner, reason)
         case AcrSession__ChanCloseReq(reply):
@@ -419,69 +504,82 @@ def acr_session__chan_ctrl_dead(owner: Pid[AcrSession__ChanReply], reason: str) 
         case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
             return True
 
-# Wait for both consumer EOF acknowledgement and exit before answering close.
+# Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
+# If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
 # local
 # !caps: !actors
-def acr_session__chan_ctrl_joining(owner: Pid[AcrSession__ChanReply], worker: Pid[str], drained: bool, down_reason: str | None, join_waiting: bool) -> bool:
-    if (al_truthy(join_waiting) and (not (down_reason is None))):
-        if (al_truthy(drained) and al_eq(down_reason, sym("normal"))):
-            send(owner, AcrSession__ChanAck(self(), True))
-        else:
-            send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(down_reason)))
-        return True
-    else:
-        __xar_msg = recv()  # recv-match
-        match __xar_msg:
-            case AcrSession__ChanJoinReq(_):
-                return acr_session__chan_ctrl_joining(owner, worker, drained, down_reason, True)
-            case AcrSession__ChanCredit(from_, _) if al_equal(from_, worker):
-                return acr_session__chan_ctrl_joining(owner, worker, drained, down_reason, join_waiting)
-            case AcrSession__ChanDrained(from_) if al_equal(from_, worker):
-                return acr_session__chan_ctrl_joining(owner, worker, True, down_reason, join_waiting)
-            case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
-                return acr_session__chan_ctrl_joining(owner, worker, drained, reason, join_waiting)
-            case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
-                return True
+def acr_session__chan_ctrl_joining[A](owner: Pid[AcrSession__ChanReply], worker: Pid[AcrSession__BoundedFrame[A]], drained: bool) -> bool:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrSession__ChanCredit(from_, _) if al_equal(from_, worker):
+            return acr_session__chan_ctrl_joining(owner, worker, drained)
+        case AcrSession__ChanDrained(from_) if al_equal(from_, worker):
+            return acr_session__chan_ctrl_joining(owner, worker, True)
+        case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
+            if (al_truthy(drained) and al_eq(reason, sym("normal"))):
+                send(owner, AcrSession__ChanAck(self(), True))
+            else:
+                send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
+            return True
+        case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
+            return True
 
-# Coordinate bounded channel credits and consumer failure notifications so the
-# producer mailbox never fills with credit messages and never loses DOWN.
+# Receive the next control or lifecycle event for the bounded channel coordinator.
 # local
 # !caps: !actors
-def acr_session__chan_ctrl_loop(owner: Pid[AcrSession__ChanReply], worker: Pid[str], credits: int, waiting_send: bool, waiting_close: bool) -> bool:
-    if (al_truthy(waiting_send) and (credits > 0)):
-        send(owner, AcrSession__ChanAck(self(), True))
-        return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), None, None)
-    elif (al_truthy(waiting_close) and (credits > 0)):
-        send(owner, AcrSession__ChanAck(self(), True))
-        return acr_session__chan_ctrl_joining(owner, worker, None, None, None)
-    else:
-        __xar_msg = recv()  # recv-match
-        match __xar_msg:
-            case AcrSession__ChanSendReq(reply):
-                if (credits > 0):
-                    send(reply, AcrSession__ChanAck(self(), True))
-                    return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), None, None)
-                else:
-                    return acr_session__chan_ctrl_loop(owner, worker, credits, True, None)
-            case AcrSession__ChanCloseReq(reply):
-                if (credits > 0):
-                    send(reply, AcrSession__ChanAck(self(), True))
-                    return acr_session__chan_ctrl_joining(owner, worker, None, None, None)
-                else:
-                    return acr_session__chan_ctrl_loop(owner, worker, credits, None, True)
-            case AcrSession__ChanCredit(from_, count) if al_equal(from_, worker):
-                return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits + count)), waiting_send, waiting_close)
-            case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
-                if al_truthy(waiting_close):
-                    send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-                    return True
-                elif al_truthy(waiting_send):
-                    send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-                    return acr_session__chan_ctrl_dead(owner, reason)
-                else:
-                    return acr_session__chan_ctrl_dead(owner, reason)
-            case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
+def acr_session__chan_ctrl_recv[A](owner: Pid[AcrSession__ChanReply], worker: Pid[AcrSession__BoundedFrame[A]], credits: int, pending_send: AcrSession__PendingSend[A], waiting_close: bool) -> bool:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrSession__ChanSendReq(reply, value):
+            if (credits > 0):
+                send(worker, AcrSession__BoundedItem(value))
+                send(reply, AcrSession__ChanAck(self(), True))
+                return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), AcrSession__NoPendingSend(), None)
+            else:
+                return acr_session__chan_ctrl_loop(owner, worker, credits, AcrSession__HasPendingSend(value), None)
+        case AcrSession__ChanCloseReq(_reply):
+            if (credits > 0):
+                send(worker, AcrSession__BoundedEnd())
+                return acr_session__chan_ctrl_joining(owner, worker, None)
+            else:
+                return acr_session__chan_ctrl_loop(owner, worker, credits, AcrSession__NoPendingSend(), True)
+        case AcrSession__ChanCredit(from_, count) if al_equal(from_, worker):
+            return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits + count)), pending_send, waiting_close)
+        case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
+            if al_truthy(waiting_close):
+                send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
                 return True
+            elif al_truthy(acr_session__pending_send_p(pending_send)):
+                send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
+                return acr_session__chan_ctrl_dead(owner, reason)
+            else:
+                return acr_session__chan_ctrl_dead(owner, reason)
+        case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
+            if (credits > 0):
+                send(worker, AcrSession__BoundedAbort(reason))
+                return acr_session__chan_ctrl_owner_dead(worker, reason, True)
+            else:
+                return acr_session__chan_ctrl_owner_dead(worker, reason, None)
+
+# Coordinate bounded channel credits and atomic frame/EOF handoff so credits never leak when a
+# producer raises or dies, consumer mailboxes never exceed capacity, and neither side is orphaned.
+# local
+# !caps: !actors
+def acr_session__chan_ctrl_loop[A](owner: Pid[AcrSession__ChanReply], worker: Pid[AcrSession__BoundedFrame[A]], credits: int, pending_send: AcrSession__PendingSend[A], waiting_close: bool) -> bool:
+    match pending_send:
+        case AcrSession__HasPendingSend(value):
+            if (credits > 0):
+                send(worker, AcrSession__BoundedItem(value))
+                send(owner, AcrSession__ChanAck(self(), True))
+                return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), AcrSession__NoPendingSend(), None)
+            else:
+                return acr_session__chan_ctrl_recv(owner, worker, credits, pending_send, None)
+        case AcrSession__NoPendingSend():
+            if (al_truthy(waiting_close) and (credits > 0)):
+                send(worker, AcrSession__BoundedEnd())
+                return acr_session__chan_ctrl_joining(owner, worker, None)
+            else:
+                return acr_session__chan_ctrl_recv(owner, worker, credits, pending_send, waiting_close)
 
 # Start a private consumer and credit coordinator. Consumer credit returns are
 # batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
@@ -493,11 +591,11 @@ def acr_session__bounded_chan_new[A, Ignored](capacity: int, consume: Callable[[
     else:
         owner: Pid[AcrSession__ChanReply] = self()
         batch = al_wrap((al_wrap((capacity + 1)) // 2))
-        ctrl: Pid[AcrSession__ChanCtrlMsg] = spawn(
+        ctrl: Pid[AcrSession__ChanCtrlMsg[A]] = spawn(
             (lambda : (monitor(owner), (
                 lambda __xar_m:
                     (
-                        (lambda worker: (monitor(worker), acr_session__chan_ctrl_loop(owner, worker, capacity, None, None))[-1])(__xar_m.worker)
+                        (lambda worker: (monitor(worker), acr_session__chan_ctrl_loop(owner, worker, capacity, AcrSession__NoPendingSend(), None))[-1])(__xar_m.worker)
                         if isinstance(__xar_m, AcrSession__ChanBind)
                         else (
                             (lambda from_: True)(head(tail(__xar_m)))
@@ -514,11 +612,11 @@ def acr_session__bounded_chan_new[A, Ignored](capacity: int, consume: Callable[[
         )
         peer: Pid[AcrSession__BoundedFrame[A]] = worker
         monitor(ctrl)
-        send(ctrl, AcrSession__ChanBind(worker))
-        return acr_session__make_boundedchan(owner, peer, ctrl, capacity)
+        send(ctrl, AcrSession__ChanBind(peer))
+        return acr_session__make_boundedchan(owner, ctrl, capacity)
 
-# Enqueue an item, blocking only when no credit is available. Repeated sends
-# after SessionClosed return SessionClosed immediately without blocking.
+# Atomically enqueue an item through the coordinator, blocking only when no credit is available.
+# Repeated sends after SessionClosed return SessionClosed immediately without blocking.
 # !caps: !actors
 def acr_session__bounded_chan_send[A](ch: AcrSession__BoundedChan[A], value: A) -> bool | AcrSession__SessionClosed:
     owner = acr_session__boundedchan_owner(ch)
@@ -526,24 +624,13 @@ def acr_session__bounded_chan_send[A](ch: AcrSession__BoundedChan[A], value: A) 
     if (not al_equal(self(), owner)):
         return acr_session__make_sessionclosed(sym("not-owner"))
     else:
-        send(ctrl, AcrSession__ChanSendReq(owner))
-        res = (
-            lambda __xar_m:
-                (
-                    (lambda from_, result: result)(__xar_m.from_, __xar_m.result)
-                    if (isinstance(__xar_m, AcrSession__ChanAck) and (lambda from_, result: al_equal(from_, ctrl))(__xar_m.from_, __xar_m.result))
-                    else (
-                        (lambda from_, reason: acr_session__make_sessionclosed(reason))(head(tail(__xar_m)), head(tail(tail(__xar_m))))
-                        if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda from_, reason: al_equal(from_, ctrl))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
-                        else None
-                    )
-                )
-        )(recv())
-        if al_truthy(acr_session__sessionclosed_p(res)):
-            return res
-        else:
-            send(acr_session__boundedchan_peer(ch), AcrSession__BoundedItem(value))
-            return True
+        send(ctrl, AcrSession__ChanSendReq(owner, value))
+        __xar_msg = recv()  # recv-match
+        match __xar_msg:
+            case AcrSession__ChanAck(from_, result) if al_equal(from_, ctrl):
+                return result
+            case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, ctrl)):
+                return acr_session__make_sessionclosed(reason)
 
 # Pop any local batched credit count without blocking.
 # local
@@ -559,7 +646,7 @@ def acr_session__bounded_pop_pending() -> int:
                 return count
 
 # Consume the next item in FIFO order, batching credit returns so at most
-# two credit messages can be in flight at once. EOF is final.
+# two credit messages can be in flight at once. EOF and producer abort are final.
 # !caps: !actors
 def acr_session__bounded_chan_recv[A](receiver: AcrSession__BoundedReceiver[A]) -> AcrSession__SessionResult[A]:
     reader = acr_session__boundedreceiver_reader(receiver)
@@ -584,9 +671,12 @@ def acr_session__bounded_chan_recv[A](receiver: AcrSession__BoundedReceiver[A]) 
                 acr_session__bounded_pop_pending()
                 send(ctrl, AcrSession__ChanDrained(self()))
                 return acr_session__make_sessionclosed(sym("closed"))
+            case AcrSession__BoundedAbort(reason):
+                acr_session__bounded_pop_pending()
+                return acr_session__make_sessionclosed(reason)
 
-# Send credited EOF and join the consumer. Closing after SessionClosed
-# returns SessionClosed immediately without blocking and cleans up the coordinator.
+# Atomically send credited EOF through the coordinator and join the consumer. Closing after
+# SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
 # !caps: !actors
 def acr_session__bounded_chan_close[A](ch: AcrSession__BoundedChan[A]) -> bool | AcrSession__SessionClosed:
     owner = acr_session__boundedchan_owner(ch)
@@ -598,19 +688,8 @@ def acr_session__bounded_chan_close[A](ch: AcrSession__BoundedChan[A]) -> bool |
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrSession__ChanAck(from_, res) if al_equal(from_, ctrl):
-                if al_truthy(acr_session__sessionclosed_p(res)):
-                    acr_session__await_down(ctrl)
-                    return res
-                else:
-                    send(acr_session__boundedchan_peer(ch), AcrSession__BoundedEnd())
-                    send(ctrl, AcrSession__ChanJoinReq(owner))
-                    __xar_msg_2 = recv()  # recv-match
-                    match __xar_msg_2:
-                        case AcrSession__ChanAck(jfrom, done) if al_equal(jfrom, ctrl):
-                            acr_session__await_down(ctrl)
-                            return done
-                        case [_xa_m0, jfrom, reason] if (_xa_m0 == sym("down") and al_equal(jfrom, ctrl)):
-                            return acr_session__make_sessionclosed(reason)
+                acr_session__await_down(ctrl)
+                return res
             case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, ctrl)):
                 return acr_session__make_sessionclosed(reason)
 

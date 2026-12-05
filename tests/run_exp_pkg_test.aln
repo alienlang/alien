@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -24,6 +24,8 @@
 ;;;   wasm  exp.wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers) and the
 ;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2)
+;;;   archive exp.archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
+;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/exp_archive_bomb_time.aln, < 5 ms).
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -628,7 +630,38 @@
     (run-modes repo-dir alien "exp_wasm_scale table and nesting limits" "tests/exp_wasm_scale_test.aln"
       (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))))
 
-;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop, regex, deflate, crypto or wasm),
+;; Builds the exp.archive suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
+(def run-archive-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_archive aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_archive_a64"))
+             (t1 (run-marker-check repo-dir "exp_archive build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                         "tests/exp_archive_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_archive aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section archive: zero-caps compile check of exp.archive, pure tar/tar.gz/zip suite in every mode and on AArch64,
+;; and 100 MiB tar.gz/zip bomb timing check (< 5 ms).
+(def run-archive (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.archive compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/archive.aln"
+            "--bin" (sh/path-join tmp-dir "archive_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_archive --strict-types --caps none" "tests/exp_archive_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-archive-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_archive 100 MiB tar.gz & zip bombs rejected in < 5 ms" "tests/exp_archive_bomb_time.aln"
+      (list "--strict-types" "--caps" "io") "ARCHIVE_BOMB_OK" (list 'o1 'o2))))
+
+;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop, regex, deflate, crypto, wasm or archive),
 ;; returning the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -642,8 +675,9 @@
          (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6))
          (t8 (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7))
          (t9 (if (or all-p (equal section "deflate")) (run-deflate repo-dir alien tmp-dir t8) t8))
-         (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9) t9)))
-    (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10)))
+         (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9) t9))
+         (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10)))
+    (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -651,9 +685,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

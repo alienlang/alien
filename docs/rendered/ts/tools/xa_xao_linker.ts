@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 715 fns, 0 structs | 198 effectful]
+// [Alien pure view (ts) | 731 fns, 0 structs | 199 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4289,6 +4289,8 @@ export function xalDupScanForms(forms: readonly unknown[], path: string, seen: R
     const pubPath = (al_truthy(prev) ? tail(prev) : null);
     if ((nm === null)) {
       return xalDupScanForms(tail(forms), path, seen, strict);
+    } else if ((stringFind(stringDowncase(nm), "__xat_", 0n) >= 0n)) {
+      return ("Link error: forbidden internal compiler name " + stringDowncase(nm) + " in " + path + ": the __xat_ prefix is reserved for trait lowering");
     } else if ((al_truthy(strict) && al_truthy(prev) && (!(al_equal(head(prev), path))))) {
       return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")");
     } else if ((al_truthy(tail(d)) && al_truthy(pubPath) && (!(al_equal(pubPath, path))))) {
@@ -4578,7 +4580,11 @@ export function xalDupPoolLoop(remJobs: unknown, pending: unknown, resMap: unkno
   }
 }
 
-/** Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision. */
+/**
+ * Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision. A source
+ * definition taking the `__xat_` namespace the trait lowering owns is refused outright: it would stand in for an
+ * impl helper or specialization another unit links against.
+ */
 export function xalDupMergeOne(defs: unknown, path: unknown, seen: unknown, strict: unknown): unknown {
   if ((defs === null)) {
     return seen;
@@ -4587,7 +4593,9 @@ export function xalDupMergeOne(defs: unknown, path: unknown, seen: unknown, stri
     const nm = head(d);
     const prev = seen.get(nm);
     const pubPath = (al_truthy(prev) ? tail(prev) : null);
-    if ((al_truthy(strict) && al_truthy(prev) && (!(al_equal(head(prev), path))))) {
+    if ((stringFind(stringDowncase(nm), "__xat_", 0n) >= 0n)) {
+      return ("Link error: forbidden internal compiler name " + stringDowncase(nm) + " in " + path + ": the __xat_ prefix is reserved for trait lowering");
+    } else if ((al_truthy(strict) && al_truthy(prev) && (!(al_equal(head(prev), path))))) {
       return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")");
     } else if ((al_truthy(tail(d)) && al_truthy(pubPath) && (!(al_equal(pubPath, path))))) {
       return ("Duplicate definition of " + nm + " (in " + pubPath + " and " + path + ")");
@@ -8585,8 +8593,36 @@ export function xalXifTraitParamsP(ps: unknown): boolean {
 }
 
 /**
+ * Check the optional contract slot of a trait method: a non-empty proper list of `(requires e ...)` /
+ * `(ensures e ...)` / `(decreases e ...)` clauses, mirroring the compiler's `xa-tr-valid-ctrs-p`.
+ */
+export function xalXifTraitCtrsP(cs: unknown): boolean {
+  if ((cs === null)) {
+    return true;
+  } else if (pairp(cs)) {
+    const c = head(cs);
+    if ((pairp(c) &&
+      al_truthy(xalXifProperListP(c)) &&
+      symbolp(head(c)) &&
+      (!(head(c) === null)) &&
+      pairp(tail(c)) &&
+      al_truthy((() => {
+        const h = stringDowncase(al_str(head(c)));
+        return (al_equal(h, "requires") || (al_equal(h, "ensures") || al_equal(h, "decreases")));
+      })()))) {
+      return xalXifTraitCtrsP(tail(cs));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
  * Check the method list of a __xa_trait_meta record: each entry is
- * `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+ * `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
+ * return type; the fifth slot carries the method's contracts to impls in sibling units.
  */
 export function xalXifTraitMethodsP(ms: unknown): boolean {
   if ((ms === null)) {
@@ -8595,7 +8631,8 @@ export function xalXifTraitMethodsP(ms: unknown): boolean {
     const m = head(ms);
     if ((pairp(m) &&
       al_truthy(xalXifProperListP(m)) &&
-      (xalListLen(m) === 4n) &&
+      ((xalListLen(m) === 4n) ||
+        ((xalListLen(m) === 5n) && pairp(nth(4n, m)) && al_truthy(xalXifTraitCtrsP(nth(4n, m))))) &&
       stringp(nth(0n, m)) &&
       (al_len(nth(0n, m)) > 0n) &&
       al_truthy(xalXifTraitParamsP(nth(1n, m))) &&
@@ -10165,6 +10202,215 @@ export function xalXifDupMetas(ms: XalStrList, idx: bigint, paths: XalStrList, s
         return xalXifDupMetas(tail(ms), idx, paths, mapPut(seen, key, idx));
       }
     }
+  }
+}
+
+/** `((method . trait) ...)` of every method the `__xa_trait_meta` records of one unit declare. */
+export function xalXifTraitMethodsOf(ms: XalStrList, acc: readonly unknown[]): readonly unknown[] {
+  if ((ms === null)) {
+    return acc;
+  } else {
+    const m = head(ms);
+    const r = (al_truthy(stringEqAt(m, 0n, "(__xa_trait_meta")) ? tryParseLisp(m) : null);
+    const f = (
+      ((!(r === null)) && al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))
+        ? head(al_at(r, 1n))
+        : null
+    );
+    return xalXifTraitMethodsOf(tail(ms), (
+      (pairp(f) && (xalListLen(f) === 5n) && stringp(nth(1n, f)))
+        ? xalXifTraitMethNames(nth(4n, f), nth(1n, f), acc)
+        : acc
+    ));
+  }
+}
+
+/** Pairs each method name of one trait record's method list with the trait name. */
+export function xalXifTraitMethNames(ms: unknown, tname: string, acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(ms))) {
+    return acc;
+  } else {
+    return xalXifTraitMethNames(tail(ms), tname, ((pairp(head(ms)) && stringp(head(head(ms)))) ? cons(cons(head(head(ms)), tname), acc) : acc));
+  }
+}
+
+/**
+ * Names of a unit's packed public top-level definitions (an XSG8 summary's u32-length-prefixed name and u32 arity
+ * pairs), untyped functions included.
+ */
+export function xalTopOrdNames(tbin: string, pos: bigint, n: bigint, acc: XalStrList): XalStrList {
+  if ((pos >= n)) {
+    return acc;
+  } else {
+    const [nm, p1] = xalReadStrAt(tbin, pos);
+    return xalTopOrdNames(tbin, al_wrap((p1 + 4n)), n, cons(nm, acc));
+  }
+}
+
+/** Records unit `idx` as an owner of every name in `names`. */
+export function xalXifAddOwners(names: XalStrList, idx: bigint, owners: ReadonlyMap<string, XalIntList>): ReadonlyMap<string, XalIntList> {
+  if ((names === null)) {
+    return owners;
+  } else {
+    return xalXifAddOwners(tail(names), idx, mapPut(owners, head(names), cons(idx, al_map_get_or(owners, head(names), null))));
+  }
+}
+
+/**
+ * Names of the XIF1 `S` signatures of one unit: its typed functions and the generated struct / ADT helpers
+ * (`make-foo`, `foo-p`, `foo-x`, `foo-with-x`, constructors and accessors).
+ */
+export function xalXifSigNames(sigs: XalVecList, acc: XalStrList): XalStrList {
+  if ((sigs === null)) {
+    return acc;
+  } else {
+    return xalXifSigNames(tail(sigs), cons(al_at(head(sigs), 0n), acc));
+  }
+}
+
+/**
+ * Owner map of every name some unit defines for its siblings: XIF1 `S` signatures and, from the XSG8 summaries,
+ * every public top-level definition.
+ */
+export function xalXifOwnerMap(i: bigint, n: bigint, imap: XalIdxVecMap, sums: XalVecList, owners: ReadonlyMap<string, XalIntList>): unknown {
+  if ((i >= n)) {
+    return owners;
+  } else {
+    const o1 = xalXifAddOwners(xalXifSigNames(al_at(imap.get(i), 2n), null), i, owners);
+    const tbin = (pairp(sums) ? al_at(head(sums), 4n) : "");
+    const o2 = (
+      (al_len(tbin) === 0n)
+        ? o1
+        : xalXifAddOwners(xalTopOrdNames(tbin, 0n, al_len(tbin), null), i, o1)
+    );
+    return xalXifOwnerMap(al_wrap((i + 1n)), n, imap, (pairp(sums) ? tail(sums) : null), o2);
+  }
+}
+
+/** First owner of `nm` other than unit `self`, or -1. */
+export function xalXifOtherOwner(ixs: XalIntList, self: bigint): bigint {
+  if ((ixs === null)) {
+    return -1n;
+  } else if ((!(head(ixs) === self))) {
+    return head(ixs);
+  } else {
+    return xalXifOtherOwner(tail(ixs), self);
+  }
+}
+
+/**
+ * Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
+ * expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
+ * the method's calls everywhere).
+ */
+export function xalXifTraitCollideUnit(ms: readonly unknown[], i: bigint, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
+  if ((ms === null)) {
+    return null;
+  } else {
+    const m = head(head(ms));
+    const k = al_map_get_or(mowners, m, -1n);
+    const j = xalXifOtherOwner(al_map_get_or(owners, m, null), i);
+    if ((k >= 0n)) {
+      return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths));
+    } else if ((j >= 0n)) {
+      return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths));
+    } else {
+      return xalXifTraitCollideUnit(tail(ms), i, owners, mowners, paths);
+    }
+  }
+}
+
+/**
+ * Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
+ * unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
+ * capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
+ * each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
+ */
+export function xalXifTraitCollideCheck(imap: XalIdxVecMap, sums: XalVecList, n: bigint, paths: XalStrList, mowners: ReadonlyMap<string, bigint>): unknown {
+  const owners = xalXifOwnerMap(0n, n, imap, sums, new Map());
+  return xalXifTraitCollideLoop(0n, n, imap, owners, mowners, paths);
+}
+
+/** Walks every unit's trait records for `xal-xif-trait-collide-check`. */
+export function xalXifTraitCollideLoop(i: bigint, n: bigint, imap: XalIdxVecMap, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, paths);
+    if (al_truthy(e)) {
+      return e;
+    } else {
+      return xalXifTraitCollideLoop(al_wrap((i + 1n)), n, imap, owners, mowners, paths);
+    }
+  }
+}
+
+/** Tests whether any unit's interface declares a trait. */
+export function xalXifAnyTraitP(i: bigint, n: bigint, imap: XalIdxVecMap): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if ((!(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null) === null))) {
+    return true;
+  } else {
+    return xalXifAnyTraitP(al_wrap((i + 1n)), n, imap);
+  }
+}
+
+/** Lowercase names of the top-level `defmacro` forms of parsed source forms. */
+export function xalMacroNamesLoop(forms: readonly unknown[], acc: XalStrList): XalStrList {
+  if ((!pairp(forms))) {
+    return acc;
+  } else if ((pairp(head(forms)) &&
+    symbolp(head(head(forms))) &&
+    (!(head(head(forms)) === null)) &&
+    al_equal(stringDowncase(al_str(head(head(forms)))), "defmacro") &&
+    pairp(tail(head(forms))) &&
+    symbolp(head(tail(head(forms)))) &&
+    (!(head(tail(head(forms))) === null)))) {
+    return xalMacroNamesLoop(tail(forms), cons(stringDowncase(al_str(head(tail(head(forms))))), acc));
+  } else {
+    return xalMacroNamesLoop(tail(forms), acc);
+  }
+}
+
+/**
+ * Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
+ * that), after any `#!` line.
+ */
+export function xalSrcMacroNames(src: string): XalStrList {
+  if ((stringFind(src, "defmacro", 0n) < 0n)) {
+    return null;
+  } else {
+    const n = al_len(src);
+    const r = tryParseLisp(al_sub(src, xalSkipShebang(src, n), n));
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return xalMacroNamesLoop(al_at(r, 1n), null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Records unit `i` as the owner of every name in `names`. */
+export function xalPutOwner(names: XalStrList, i: bigint, acc: ReadonlyMap<string, bigint>): ReadonlyMap<string, bigint> {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xalPutOwner(tail(names), i, mapPut(acc, head(names), i));
+  }
+}
+
+/**
+ * Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
+ * when some unit declares a trait.
+ */
+/** @caps !fs-ro */
+export function xalMacroOwnerMap(paths: XalStrList, i: bigint, acc: ReadonlyMap<string, bigint>): unknown {
+  if ((paths === null)) {
+    return acc;
+  } else {
+    const src = readFile(head(paths));
+    return xalMacroOwnerMap(tail(paths), al_wrap((i + 1n)), (stringp(src) ? xalPutOwner(xalSrcMacroNames(src), i, acc) : acc));
   }
 }
 
@@ -12683,7 +12929,14 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
           if (al_truthy(lerr)) {
             return [null, null, 0n, 0n, lerr, null];
           } else {
-            const derr = xalXifDupCheck(0n, al_len(xifXps), imap0, userPaths, new Map());
+            const derr = al_or(
+              xalXifDupCheck(0n, al_len(xifXps), imap0, userPaths, new Map()),
+              () => (
+                al_truthy(xalXifAnyTraitP(0n, al_len(xifXps), imap0))
+                  ? xalXifTraitCollideCheck(imap0, sums, al_len(xifXps), userPaths, xalMacroOwnerMap(userPaths, 0n, new Map()))
+                  : null
+              )
+            );
             if (al_truthy(derr)) {
               return [null, null, 0n, 0n, derr, null];
             } else {
@@ -13696,6 +13949,11 @@ export function xalRunSelfTestT9cTypes(): unknown {
   const metaImplOld = "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))";
   const metaTraitNoret = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))";
   const metaImplDotted = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))";
+  const metaTraitCtr = "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil ((ensures (>= result 50))))))";
+  const metaTraitCtrBad = "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil (bogus))))";
+  const metaTraitPtx = "(__xa_trait_meta \"evil\" \"Evil\" \"a\" ((\"pt-x\" ((\"v\" a)) i64 nil)))";
+  const imapHij = mapPut(mapPut(new Map(), 0n, [["evil", "pt-x"], [metaTraitPtx], null]), 1n, [["pt", "pt-x"], null, [["pt-x", 1n, "(def pt-x ((v pt)) -> i64 nil)"]]]);
+  const imapNohij = mapPut(mapPut(new Map(), 0n, [["evil", "pt-x"], [metaTraitPtx], null]), 1n, [["pt"], null, [["pt-y", 1n, "(def pt-y ((v pt)) -> i64 nil)"]]]);
   const srcT9c = ("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n");
   const srcT9c2 = ("(trait (Ord a) (cmp ((x a) (y a)) -> str))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n");
   const sigT9c = xalScanSigs(srcT9c);
@@ -13720,6 +13978,18 @@ export function xalRunSelfTestT9cTypes(): unknown {
     return "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta";
   } else if (al_truthy(xalXifValidStubP("max-of", stubBad))) {
     return "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry";
+  } else if ((!al_truthy(xalXifValidMetaP(metaTraitCtr)))) {
+    return "Self-test failed: XIF1 rejected a T9C trait meta carrying method contracts";
+  } else if (al_truthy(xalXifValidMetaP(metaTraitCtrBad))) {
+    return "Self-test failed: XIF1 accepted a T9C trait meta with a malformed contract slot";
+  } else if ((xalXifTraitCollideCheck(imapHij, null, 2n, paths, new Map()) === null)) {
+    return "Self-test failed: linker accepted a trait method named like a sibling unit's struct accessor";
+  } else if ((!(xalXifTraitCollideCheck(imapNohij, null, 2n, paths, new Map()) === null))) {
+    return "Self-test failed: linker rejected a trait method that collides with nothing";
+  } else if ((xalXifTraitCollideCheck(imapNohij, null, 2n, paths, mapPut(new Map(), "pt-x", 1n)) === null)) {
+    return "Self-test failed: linker accepted a trait method named like a user macro";
+  } else if ((!(al_equal(xalSrcMacroNames("#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n"), ["twice"])))) {
+    return "Self-test failed: linker missed a top-level defmacro name";
   } else if ((!((xalListLen(al_at(rec, 2n)) === 1n) &&
     al_equal(al_at(head(al_at(rec, 2n)), 0n), "max-of") &&
     al_equal(al_at(head(al_at(rec, 2n)), 2n), stubCon)))) {

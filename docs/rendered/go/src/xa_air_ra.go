@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 766 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 771 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1871,6 +1871,73 @@ func xaAirRaRepKind(rep any) any {
 	}
 }
 
+// Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
+// carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
+func xaAirRaVmapGet(vmap any, nm any) any {
+	v := alGet(vmap, nm)
+	if pairp(v) {
+		return alHead(v)
+	} else {
+		return v
+	}
+}
+
+// Representation of vreg `vid` in a rep table: a vector indexed by vreg id, or a vid -> rep map; nil when absent.
+func xaAirRaVrepGet(vrep any, vid any) any {
+	if vecp(vrep) {
+		if (numberp(vid) && (vid >= 0) && (vid < alLen(vrep))) {
+			return alVecRef(vrep, vid)
+		} else {
+			return nil
+		}
+	} else {
+		return alGet(vrep, vid)
+	}
+}
+
+// Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
+// ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
+// when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
+// variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+func xaAirRaBridgeVregsV(vars any, valtbl any) any {
+	r := xaAirRaBridgeVregsScan(vars, valtbl, 0, true, nil, nil)
+	return []any{
+		func() any { if (alTruthy(alVecRef(r, 0)) && (!(valtbl == nil)) && (alLen(valtbl) == alVecRef(r, 1))) { return valtbl }; return xaAirRaBridgeVmapLoop(vars, 0, map[any]any{}) }(),
+		xaAirListToVec(reverse(alVecRef(r, 2))),
+		xaAirListToVec(reverse(alVecRef(r, 3))),
+	}
+}
+
+// One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
+// entry holds its own position as the id.
+func xaAirRaBridgeVregsScan(vars any, valtbl any, vid any, ok any, reps any, acc any) any {
+	if (vars == nil) {
+		return []any{ok, vid, reps, acc}
+	} else {
+		nm := alHead(vars)
+		ent := func() any { if (valtbl == nil) { return nil }; return alGet(valtbl, nm) }()
+		ty := nth(1, ent)
+		rep := xaAirRaNormRep(func() any { if (ty == nil) { return "val" }; return ty }())
+		return xaAirRaBridgeVregsScan(
+			alTail(vars),
+			valtbl,
+			alWrap((vid + 1)),
+			alAnd(ok, func() any { return (pairp(ent) && alEq(alHead(ent), vid)) }),
+			alCons(rep, reps),
+			alCons([]any{vid, nm, rep}, acc),
+		)
+	}
+}
+
+// Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
+func xaAirRaBridgeVmapLoop(vars any, vid any, vmap any) any {
+	if (vars == nil) {
+		return vmap
+	} else {
+		return xaAirRaBridgeVmapLoop(alTail(vars), alWrap((vid + 1)), alPut(vmap, alHead(vars), vid))
+	}
+}
+
 // AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
 // Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
 func xaAirRaBridgeVregsLoop(vars any, valtbl any, vid any, vmap any, vrepM any, acc any) any {
@@ -1908,7 +1975,7 @@ func xaAirRaBridgeParamVids(params any, vmap any, acc any) any {
 		return reverse(acc)
 	} else {
 		nm := xaAirVParamName(alHead(params))
-		vid := alGet(vmap, nm)
+		vid := xaAirRaVmapGet(vmap, nm)
 		return xaAirRaBridgeParamVids(
 			alTail(params),
 			vmap,
@@ -2017,7 +2084,7 @@ func xaAirRaBridgeDstVids(dsts any, vmap any, acc any) any {
 	if (dsts == nil) {
 		return reverse(acc)
 	} else {
-		vid := alGet(vmap, xaAirVDstName(alHead(dsts)))
+		vid := xaAirRaVmapGet(vmap, xaAirVDstName(alHead(dsts)))
 		return xaAirRaBridgeDstVids(
 			alTail(dsts),
 			vmap,
@@ -2049,7 +2116,7 @@ func xaAirRaBridgeBuildUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ops
 				acc,
 			)
 		} else {
-			vid := alGet(vmap, xaAirVOpArg1(a))
+			vid := xaAirRaVmapGet(vmap, xaAirVOpArg1(a))
 			if (vid == nil) {
 				return xaAirRaBridgeBuildUsesRaw(
 					alTail(rawArgs),
@@ -2066,7 +2133,7 @@ func xaAirRaBridgeBuildUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ops
 					acc,
 				)
 			} else {
-				rep0 := alGet(vrepM, vid)
+				rep0 := xaAirRaVrepGet(vrepM, vid)
 				rep := func() any { if (rep0 == nil) { return "val" }; return rep0 }()
 				rk := xaAirRaRepKind(rep)
 				targs := xaAirRaTgtArgs(target)
@@ -2145,7 +2212,7 @@ func xaAirRaBridgeBuildDefs(dvids any, idx any, vrepM any, opstr any, target any
 		return reverse(acc)
 	} else {
 		vid := alHead(dvids)
-		rep0 := alGet(vrepM, vid)
+		rep0 := xaAirRaVrepGet(vrepM, vid)
 		rep := func() any { if (rep0 == nil) { return "val" }; return rep0 }()
 		rk := xaAirRaRepKind(rep)
 		trets := xaAirRaTgtRets(target)
@@ -2347,7 +2414,7 @@ func xaAirRaBridgeEdgePairs(params any, args any, vmap any, acc any) any {
 		pvid := alHead(params)
 		aop := alHead(args)
 		if alEq(xaAirVOpTag(aop), alSym("var")) {
-			vid := alGet(vmap, xaAirVOpArg1(aop))
+			vid := xaAirRaVmapGet(vmap, xaAirVOpArg1(aop))
 			if (vid == nil) {
 				return xaAirRaBridgeEdgePairs(alTail(params), alTail(args), vmap, acc)
 			} else {
@@ -11082,7 +11149,7 @@ func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, i
 // Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 func xaAirRaParcopyTagLoc(vid any, loc any, vrepM any) any {
 	if (alTruthy(xaAirRaRawSlotP(loc)) && (!(vrepM == nil))) {
-		rep := alGet(vrepM, vid)
+		rep := xaAirRaVrepGet(vrepM, vid)
 		if ((!(rep == nil)) && alEqual(rep, "simd")) {
 			return []any{alSym("simd-slot"), nth(1, loc)}
 		} else {

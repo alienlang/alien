@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1005 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 1009 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18996,9 +18996,31 @@ pub fn xan_t9c_modeled_type_p(ty: Val) -> Val {
     }
 }
 
-/// Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified.
+/// Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+pub fn xan_t9c_hex(v: Val) -> Val {
+    (&"0123456789abcdef"[v..al_wrap((v + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+/// doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+pub fn xan_t9c_zenc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        xan_t9c_zenc_loop(s, al_wrap((i + 1)), n, concat(acc, (if (c == 122) { "zz" } else { (if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) { (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { concat("z", xan_t9c_hex(al_div(c, 16)), xan_t9c_hex(al_mod(c, 16))) }) })))
+    }
+}
+
+/// Z-encoded component of a generated name.
+pub fn xan_t9c_zenc(s: Val) -> Val {
+    xan_t9c_zenc_loop(s, 0, s.len(), "")
+}
+
+/// Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
+/// the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 pub fn xan_t9c_impl_name(trlc: Val, tylc: Val, mlc: Val) -> Val {
-    string_to_symbol(concat("__xat_impl_", trlc, "_", tylc, "_", mlc))
+    string_to_symbol(concat("__xat_impl_", xan_t9c_zenc(trlc), "_", xan_t9c_zenc(tylc), "_", xan_t9c_zenc(mlc)))
 }
 
 /// Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
@@ -19006,7 +19028,7 @@ pub fn xan_t9c_inst_sfx(tys: Val, acc: Val) -> Val {
     if tys.is_none() {
         acc
     } else {
-        xan_t9c_inst_sfx(tail(tys), concat(acc, "_", xan_t9c_lc(head(tys))))
+        xan_t9c_inst_sfx(tail(tys), concat(acc, "_", xan_t9c_zenc(xan_t9c_lc(head(tys)))))
     }
 }
 
@@ -19364,6 +19386,8 @@ pub fn xan_t9c_parse_mparams(ps: Val, tvlc: Val, seen: Val, acc: Val, ctx: Val) 
             xan_err_cat("Every parameter must be a typed (name type) pair in ", ctx)
         } else if seen.contains_key(xan_t9c_lc(head(p))) {
             xan_err_cat("Duplicate parameter in ", ctx)
+        } else if (xan_t9c_lc(head(p)) == "result") {
+            xan_err_cat("A trait method may not name a parameter result (result names the return value in contracts) in ", ctx)
         } else if (!(al_truthy(xan_t9c_mtype_ok_p(nth(1, p), tvlc)))) {
             xan_err_cat("Unmodelled trait method parameter type in ", ctx)
         } else {
@@ -19530,6 +19554,22 @@ pub fn xan_t9c_split_impl_tail(tail_2: Val, acc: Val, ctx: Val) -> Val {
     }
 }
 
+/// Tests whether a parameter list binds the name `result`, which a contract reads as the return value.
+pub fn xan_t9c_binds_result_p(ps: Val) -> Val {
+    if (!pairp(ps)) {
+        None
+    } else if (pairp(head(ps)) &&
+        symbolp(head(head(ps))) &&
+        (!head(head(ps)).is_none()) &&
+        (xan_t9c_lc(head(head(ps))) == "result")) {
+        true
+    } else if (symbolp(head(ps)) && (!head(ps).is_none()) && (xan_t9c_lc(head(ps)) == "result")) {
+        true
+    } else {
+        xan_t9c_binds_result_p(tail(ps))
+    }
+}
+
 /// Validate one impl member against its trait method spec and return its lowered record.
 pub fn xan_t9c_parse_impl_def(d: Val, trec: Val, trlc: Val, tylc: Val, tname: Val) -> Val {
     let ctx = concat("impl (", concat(tname.to_string(), concat(" ", concat(tylc, ")"))));
@@ -19550,6 +19590,8 @@ pub fn xan_t9c_parse_impl_def(d: Val, trec: Val, trlc: Val, tylc: Val, tname: Va
         let tvlc = xan_t9c_lc(al_at(trec, 1));
         if (!al_truthy(xan_proper_list_p(ps))) {
             xan_err_cat("Malformed parameter list in ", mctx)
+        } else if al_truthy(xan_t9c_binds_result_p(ps)) {
+            xan_err_cat("An impl method may not name a parameter result (result names the return value in contracts) in ", mctx)
         } else if (!(al_truthy(xan_t9c_params_match_p(ps, al_at(mrec, 1), tvlc, tylc)))) {
             xan_err_cat("Impl method signature does not match its trait method in ", mctx)
         } else if (!(al_truthy(xan_arrow_sym_p(nth(3, d))))) {

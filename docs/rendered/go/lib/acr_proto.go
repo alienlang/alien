@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 4 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 4 structs | 0 effectful]
 package acr_proto
 
 // Alien semantics helpers used below
@@ -712,9 +712,99 @@ func protoFieldBytes(num int64, data string) Result[string, string] {
 	}
 }
 
-// Encode a length-delimited UTF-8 string field with field number num.
+// Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+// local
+func utf8ContP(b int64) bool {
+	return ((b >= 128) && (b <= 191))
+}
+
+// Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+// local
+func validUtf8Loop(s string, pos int64, n int64) bool {
+	if (pos >= n) {
+		return true
+	} else {
+		b0 := alAt(s, pos)
+		if (b0 < 128) {
+			return validUtf8Loop(s, alWrap((pos + 1)), n)
+		} else if ((b0 >= 194) && (b0 <= 223)) {
+			if ((alWrap((pos + 1)) < n) && alTruthy(utf8ContP(alAt(s, alWrap((pos + 1)))))) {
+				return validUtf8Loop(s, alWrap((pos + 2)), n)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if ((b0 >= 224) && (b0 <= 239)) {
+			if (alWrap((pos + 2)) >= n) {
+				return nil
+			} else {
+				b1 := alAt(s, alWrap((pos + 1)))
+				b2 := alAt(s, alWrap((pos + 2)))
+				if (!alTruthy(utf8ContP(b2))) {
+					return nil
+				} else if (b0 == 224) {
+					if ((b1 >= 160) && (b1 <= 191)) {
+						return validUtf8Loop(s, alWrap((pos + 3)), n)
+					} else {
+						panic("non-exhaustive")
+					}
+				} else if (b0 == 237) {
+					if ((b1 >= 128) && (b1 <= 159)) {
+						return validUtf8Loop(s, alWrap((pos + 3)), n)
+					} else {
+						panic("non-exhaustive")
+					}
+				} else if alTruthy(utf8ContP(b1)) {
+					return validUtf8Loop(s, alWrap((pos + 3)), n)
+				} else {
+					return nil
+				}
+			}
+		} else if ((b0 >= 240) && (b0 <= 244)) {
+			if (alWrap((pos + 3)) >= n) {
+				return nil
+			} else {
+				b1 := alAt(s, alWrap((pos + 1)))
+				b2 := alAt(s, alWrap((pos + 2)))
+				b3 := alAt(s, alWrap((pos + 3)))
+				if (!(alTruthy(utf8ContP(b2)) && alTruthy(utf8ContP(b3)))) {
+					return nil
+				} else if (b0 == 240) {
+					if ((b1 >= 144) && (b1 <= 191)) {
+						return validUtf8Loop(s, alWrap((pos + 4)), n)
+					} else {
+						panic("non-exhaustive")
+					}
+				} else if (b0 == 244) {
+					if ((b1 >= 128) && (b1 <= 143)) {
+						return validUtf8Loop(s, alWrap((pos + 4)), n)
+					} else {
+						panic("non-exhaustive")
+					}
+				} else if alTruthy(utf8ContP(b1)) {
+					return validUtf8Loop(s, alWrap((pos + 4)), n)
+				} else {
+					return nil
+				}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return t iff s is valid RFC 3629 UTF-8.
+// local
+func validUtf8P(s string) bool {
+	return validUtf8Loop(s, 0, alLen(s))
+}
+
+// Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
 func protoFieldString(num int64, s string) Result[string, string] {
-	return protoFieldBytes(num, s)
+	if (!alTruthy(validUtf8P(s))) {
+		return err("proto: string field contains invalid UTF-8")
+	} else {
+		return protoFieldBytes(num, s)
+	}
 }
 
 // Encode an embedded length-delimited submessage with field number num.
@@ -722,7 +812,8 @@ func protoFieldSubmsg(num int64, msgBytes string) Result[string, string] {
 	return protoFieldBytes(num, msgBytes)
 }
 
-// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
+// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+// verifying each field number and that wire-type matches the ProtoVal variant.
 // local
 func encodeFieldsLoop(fs []ProtoField, acc []string) Result[string, string] {
 	if (fs == nil) {
@@ -730,6 +821,7 @@ func encodeFieldsLoop(fs []ProtoField, acc []string) Result[string, string] {
 	} else {
 		f := alHead(fs)
 		num := protofieldNum(f)
+		wt := protofieldWireType(f)
 		if ((num < 1) || (num > 536870911)) {
 			return err("tag: field number out of valid range 1..536870911")
 		} else {
@@ -737,21 +829,31 @@ func encodeFieldsLoop(fs []ProtoField, acc []string) Result[string, string] {
 			if __xar_v, ok := __xar_m.(PbVarint); ok {
 				u := __xar_v.Val
 				_ = u
-				return encodeFieldsLoop(alTail(fs), alCons(protoEncodeVarintU64(u), alCons(encodeTagRaw(num, 0), acc)))
+				if (wt == 0) {
+					return encodeFieldsLoop(alTail(fs), alCons(protoEncodeVarintU64(u), alCons(encodeTagRaw(num, 0), acc)))
+				} else {
+					return err("proto: ProtoField wire-type does not match PbVarint")
+				}
 			}
 			if __xar_v, ok := __xar_m.(PbFixed64); ok {
 				u := __xar_v.Val
 				_ = u
-				return encodeFieldsLoop(
-					alTail(fs),
-					alCons(protoEncodeFixed64U64(u), alCons(encodeTagRaw(num, 1), acc)),
-				)
+				if (wt == 1) {
+					return encodeFieldsLoop(
+						alTail(fs),
+						alCons(protoEncodeFixed64U64(u), alCons(encodeTagRaw(num, 1), acc)),
+					)
+				} else {
+					return err("proto: ProtoField wire-type does not match PbFixed64")
+				}
 			}
 			if __xar_v, ok := __xar_m.(PbBytes); ok {
 				bs := __xar_v.Val
 				_ = bs
 				blen := alLen(bs)
-				if (blen > 16777216) {
+				if (!(wt == 2)) {
+					return err("proto: ProtoField wire-type does not match PbBytes")
+				} else if (blen > 16777216) {
 					return err("proto: length-delimited field exceeds 16 MiB bound")
 				} else {
 					return encodeFieldsLoop(
@@ -763,7 +865,11 @@ func encodeFieldsLoop(fs []ProtoField, acc []string) Result[string, string] {
 			if __xar_v, ok := __xar_m.(PbFixed32); ok {
 				v := __xar_v.Val
 				_ = v
-				return encodeFieldsLoop(alTail(fs), alCons(bytesU32(u32(v)), alCons(encodeTagRaw(num, 5), acc)))
+				if (wt == 5) {
+					return encodeFieldsLoop(alTail(fs), alCons(bytesU32(u32(v)), alCons(encodeTagRaw(num, 5), acc)))
+				} else {
+					return err("proto: ProtoField wire-type does not match PbFixed32")
+				}
 			}
 			panic("non-exhaustive")
 		}
@@ -775,23 +881,45 @@ func protoEncodeFields(fields []ProtoField) Result[string, string] {
 	return encodeFieldsLoop(fields, nil)
 }
 
-// Encode a list of varints into packed payload bytes.
+// Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
 // local
-func packVarints(xs []int64, acc []string) string {
+func packVarints(xs []int64, cnt int64, nbytes int64, acc []string) Result[string, string] {
 	if (xs == nil) {
-		return bytesConcat(reverse(acc))
+		return ok(bytesConcat(reverse(acc)))
+	} else if (cnt >= 1048576) {
+		return err("packed: exceeds maximum element count")
 	} else {
-		return packVarints(alTail(xs), alCons(protoEncodeVarint(alHead(xs)), acc))
+		chunk := protoEncodeVarint(alHead(xs))
+		nextBytes := alWrap((nbytes + alLen(chunk)))
+		if (nextBytes > 16777216) {
+			return err("proto: length-delimited field exceeds 16 MiB bound")
+		} else {
+			return packVarints(alTail(xs), alWrap((cnt + 1)), nextBytes, alCons(chunk, acc))
+		}
 	}
 }
 
-// Encode a packed repeated varint field with field number num.
+// Encode a packed repeated varint field with field number num (always validating num).
 func protoEncodePackedVarint(num int64, xs []int64) Result[string, string] {
-	if (xs == nil) {
-		return ok("")
-	} else {
-		return protoFieldBytes(num, packVarints(xs, nil))
+	_ = protoEncodeTag(num, 2)
+	if false {
+		return err(e)
 	}
+	if false {
+		if (xs == nil) {
+			return ok("")
+		} else {
+			_ = packVarints(xs, 0, 0, nil)
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
@@ -836,26 +964,52 @@ func unpackVarints(data string, n int64, pos int64, count int64, acc []int64) Re
 
 // Decode a packed repeated varint payload into a list of i64 values.
 func protoDecodePackedVarint(data string) Result[[]int64, string] {
-	return unpackVarints(data, alLen(data), 0, 0, nil)
+	if (alLen(data) > 16777216) {
+		return err("proto: length-delimited field exceeds 16 MiB bound")
+	} else {
+		return unpackVarints(data, alLen(data), 0, 0, nil)
+	}
 }
 
-// Encode a list of sint64 values into packed ZigZag varint bytes.
+// Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
 // local
-func packSint64s(xs []int64, acc []string) string {
+func packSint64s(xs []int64, cnt int64, nbytes int64, acc []string) Result[string, string] {
 	if (xs == nil) {
-		return bytesConcat(reverse(acc))
+		return ok(bytesConcat(reverse(acc)))
+	} else if (cnt >= 1048576) {
+		return err("packed: exceeds maximum element count")
 	} else {
-		return packSint64s(alTail(xs), alCons(protoEncodeSint64(alHead(xs)), acc))
+		chunk := protoEncodeSint64(alHead(xs))
+		nextBytes := alWrap((nbytes + alLen(chunk)))
+		if (nextBytes > 16777216) {
+			return err("proto: length-delimited field exceeds 16 MiB bound")
+		} else {
+			return packSint64s(alTail(xs), alWrap((cnt + 1)), nextBytes, alCons(chunk, acc))
+		}
 	}
 }
 
-// Encode a packed repeated sint64 field with field number num.
+// Encode a packed repeated sint64 field with field number num (always validating num).
 func protoEncodePackedSint64(num int64, xs []int64) Result[string, string] {
-	if (xs == nil) {
-		return ok("")
-	} else {
-		return protoFieldBytes(num, packSint64s(xs, nil))
+	_ = protoEncodeTag(num, 2)
+	if false {
+		return err(e)
 	}
+	if false {
+		if (xs == nil) {
+			return ok("")
+		} else {
+			_ = packSint64s(xs, 0, 0, nil)
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Decode packed repeated sint64 values from a length-delimited byte slice.
@@ -879,26 +1033,46 @@ func unpackSint64s(data string, n int64, pos int64, count int64, acc []int64) Re
 
 // Decode a packed repeated sint64 payload into a list of i64 values.
 func protoDecodePackedSint64(data string) Result[[]int64, string] {
-	return unpackSint64s(data, alLen(data), 0, 0, nil)
+	if (alLen(data) > 16777216) {
+		return err("proto: length-delimited field exceeds 16 MiB bound")
+	} else {
+		return unpackSint64s(data, alLen(data), 0, 0, nil)
+	}
 }
 
-// Encode a list of fixed32 values into packed 4-byte LE chunks.
+// Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
 // local
-func packFixed32s(xs []int64, acc []string) string {
+func packFixed32s(xs []int64, cnt int64, acc []string) Result[string, string] {
 	if (xs == nil) {
-		return bytesConcat(reverse(acc))
+		return ok(bytesConcat(reverse(acc)))
+	} else if (cnt >= 1048576) {
+		return err("packed: exceeds maximum element count")
 	} else {
-		return packFixed32s(alTail(xs), alCons(protoEncodeFixed32(alHead(xs)), acc))
+		return packFixed32s(alTail(xs), alWrap((cnt + 1)), alCons(protoEncodeFixed32(alHead(xs)), acc))
 	}
 }
 
-// Encode a packed repeated fixed32 field with field number num.
+// Encode a packed repeated fixed32 field with field number num (always validating num).
 func protoEncodePackedFixed32(num int64, xs []int64) Result[string, string] {
-	if (xs == nil) {
-		return ok("")
-	} else {
-		return protoFieldBytes(num, packFixed32s(xs, nil))
+	_ = protoEncodeTag(num, 2)
+	if false {
+		return err(e)
 	}
+	if false {
+		if (xs == nil) {
+			return ok("")
+		} else {
+			_ = packFixed32s(xs, 0, nil)
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Decode packed repeated fixed32 values from a length-delimited byte slice.
@@ -922,30 +1096,48 @@ func unpackFixed32s(data string, n int64, pos int64, count int64, acc []int64) R
 
 // Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
 func protoDecodePackedFixed32(data string) Result[[]int64, string] {
-	if (!(alMod(alLen(data), 4) == 0)) {
+	if (alLen(data) > 16777216) {
+		return err("proto: length-delimited field exceeds 16 MiB bound")
+	} else if (!(alMod(alLen(data), 4) == 0)) {
 		return err("packed fixed32: byte length is not a multiple of 4")
 	} else {
 		return unpackFixed32s(data, alLen(data), 0, 0, nil)
 	}
 }
 
-// Encode a list of fixed64 values into packed 8-byte LE chunks.
+// Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
 // local
-func packFixed64s(xs []int64, acc []string) string {
+func packFixed64s(xs []int64, cnt int64, acc []string) Result[string, string] {
 	if (xs == nil) {
-		return bytesConcat(reverse(acc))
+		return ok(bytesConcat(reverse(acc)))
+	} else if (cnt >= 1048576) {
+		return err("packed: exceeds maximum element count")
 	} else {
-		return packFixed64s(alTail(xs), alCons(protoEncodeFixed64(alHead(xs)), acc))
+		return packFixed64s(alTail(xs), alWrap((cnt + 1)), alCons(protoEncodeFixed64(alHead(xs)), acc))
 	}
 }
 
-// Encode a packed repeated fixed64 field with field number num.
+// Encode a packed repeated fixed64 field with field number num (always validating num).
 func protoEncodePackedFixed64(num int64, xs []int64) Result[string, string] {
-	if (xs == nil) {
-		return ok("")
-	} else {
-		return protoFieldBytes(num, packFixed64s(xs, nil))
+	_ = protoEncodeTag(num, 2)
+	if false {
+		return err(e)
 	}
+	if false {
+		if (xs == nil) {
+			return ok("")
+		} else {
+			_ = packFixed64s(xs, 0, nil)
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Decode packed repeated fixed64 values from a length-delimited byte slice.
@@ -969,7 +1161,9 @@ func unpackFixed64s(data string, n int64, pos int64, count int64, acc []int64) R
 
 // Decode a packed repeated fixed64 payload into a list of i64 values.
 func protoDecodePackedFixed64(data string) Result[[]int64, string] {
-	if (!(alMod(alLen(data), 8) == 0)) {
+	if (alLen(data) > 16777216) {
+		return err("proto: length-delimited field exceeds 16 MiB bound")
+	} else if (!(alMod(alLen(data), 8) == 0)) {
 		return err("packed fixed64: byte length is not a multiple of 8")
 	} else {
 		return unpackFixed64s(data, alLen(data), 0, 0, nil)
