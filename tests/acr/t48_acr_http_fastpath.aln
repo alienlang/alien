@@ -137,5 +137,5 @@
     (check-repeated port)
     (http/acr-http-stop srv)
     (print-throughput (cli-args))
-    (print "t48_acr_http_fastpath PASS")
+    (print "PASS t48_acr_http_fastpath")
     0))
