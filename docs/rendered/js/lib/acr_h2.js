@@ -4120,11 +4120,12 @@ function acr_h2__cliDispatch(cs) {
   }
 }
 
-/** Complete stream sid with res, freeing its slot for queued requests. */
+/** Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot. */
 // local
 /** @param {AcrH2__H2CliState} cs @param {bigint} sid @param {AcrH2__H2Result} res @caps !actors @returns {AcrH2__H2CliState} */
 function acr_h2__cliStreamDone(cs, sid, res) {
   const st = acr_h2__h2clistateStreams(cs).get(sid);
+  send(acr_h2__h2clistateWriter(cs), AcrH2__H2WCancelStream(sid));
   send(acr_h2__h2clistreamReplyTo(st), AcrH2__H2StreamDone(self(), sid, res));
   return acr_h2__cliDispatch(acr_h2__h2clistateWithStreams(cs, mapDel(acr_h2__h2clistateStreams(cs), sid)));
 }
@@ -4160,7 +4161,10 @@ function acr_h2__cliClenEnforced(st) {
   );
 }
 
-/** Finish stream sid with H2Ok after verifying the received body against content-length. */
+/**
+ * Finish stream sid with H2Ok after verifying the received body against content-length.
+ * Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
+ */
 // local
 /** @param {AcrH2__H2CliState} cs @param {bigint} sid @param {AcrH2__H2CliStream} st @param {ReadonlyMap<string, string>} trailers @caps !actors @returns {AcrH2__H2CliState} */
 function acr_h2__cliComplete(cs, sid, st, trailers) {
@@ -4168,6 +4172,7 @@ function acr_h2__cliComplete(cs, sid, st, trailers) {
     (!(acr_h2__h2clistreamClen(st) === acr_h2__h2clistreamRecvBytes(st))))) {
     return acr_h2__cliStreamError(cs, sid, 1n, "content-length mismatch");
   } else {
+    send(acr_h2__h2clistateWriter(cs), AcrH2__H2WResetIfOpen(sid, 8n));
     return acr_h2__cliStreamDone(cs, sid, AcrH2__H2Ok(
       acr_h2__h2clistreamStatus(st),
       acr_h2__h2clistreamHeaders(st),
