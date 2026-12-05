@@ -477,7 +477,7 @@ xa_air_rt_pal_core_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            [impl, [apple, [ret, 0]], [portable, [ret, [sys, madvise, addr, sz, advice]]]]
+            [impl, [apple, [ret, 0]], [windows, [ret, 0]], [portable, [ret, [sys, madvise, addr, sz, advice]]]]
         ],
         [
             routine,

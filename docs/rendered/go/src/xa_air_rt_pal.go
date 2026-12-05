@@ -837,6 +837,7 @@ func xaAirRtPalCoreRoutines() any {
 			[]any{
 				alSym("impl"),
 				[]any{alSym("apple"), []any{alSym("ret"), 0}},
+				[]any{alSym("windows"), []any{alSym("ret"), 0}},
 				[]any{
 					alSym("portable"),
 					[]any{
