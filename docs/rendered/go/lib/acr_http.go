@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 190 fns, 9 structs | 105 effectful]
-// effects: spawn=7
+// [Alien pure view (go) | 189 fns, 9 structs | 105 effectful]
+// effects: spawn=10
 package acr_http
 
 // Alien semantics helpers used below
@@ -227,65 +227,89 @@ type TlsBufErr struct {
 
 func (TlsBufErr) isTlsBufRes() {}
 
-// Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
-// request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
-// ends the epoch. Claim and Close come only from the connection actor; each command gets one keyed reply.
-type TlsGateCmd interface {
-	isTlsGateCmd()
+// Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+type TlsStreamCmd interface {
+	isTlsStreamCmd()
 }
 
-type TlsGateClaim struct {
-	ReplyTo AlPid[TlsGateAns]
-	Epoch int64
-	Nonce int64
-	Conn tls.Tlsconnection
+type TlsStreamWrite struct {
+	ReplyTo AlPid[TlsStreamAns]
 	Wire string
-	Ka bool
 }
 
-func (TlsGateClaim) isTlsGateCmd() {}
+func (TlsStreamWrite) isTlsStreamCmd() {}
 
-type TlsGateWrite struct {
-	ReplyTo AlPid[TlsGateAns]
-	Sid int64
-	Nonce int64
+type TlsStreamFinish struct {
+	ReplyTo AlPid[TlsStreamAns]
 	Wire string
-	Finish bool
 }
 
-func (TlsGateWrite) isTlsGateCmd() {}
+func (TlsStreamFinish) isTlsStreamCmd() {}
 
-type TlsGateClose struct {
-	ReplyTo AlPid[TlsGateAns]
-	Epoch int64
-	Nonce int64
+type TlsStreamFinishAck struct{}
+
+func (TlsStreamFinishAck) isTlsStreamCmd() {}
+
+type TlsStreamCancel struct{}
+
+func (TlsStreamCancel) isTlsStreamCmd() {}
+
+// Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
+// caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
+// From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
+// AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+// TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+// once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+// TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
+type TlsStreamAns interface {
+	isTlsStreamAns()
 }
 
-func (TlsGateClose) isTlsGateCmd() {}
-
-// Gate replies: 'ok or 'fail for Claim and Write; for Close 'free (no stream, the connection's own state is
-// current), 'done (finished: continue with conn) or 'abort (close without another record).
-type TlsGateAns interface {
-	isTlsGateAns()
+type TlsStreamWriteRes struct {
+	From AlPid[TlsStreamCmd]
+	Ok bool
 }
 
-type TlsGateReply struct {
-	From AlPid[TlsGateCmd]
-	Key int64
-	Nonce int64
-	Outcome AlSym
+func (TlsStreamWriteRes) isTlsStreamAns() {}
+
+type TlsStreamFinishRes struct {
+	From AlPid[TlsStreamCmd]
+	Ok bool
 	Conn *tls.Tlsconnection
-	Ka bool
 }
 
-func (TlsGateReply) isTlsGateAns() {}
+func (TlsStreamFinishRes) isTlsStreamAns() {}
 
-// A waited gate reply #(outcome conn ka); outcome is also 'gone (the gate is dead) or 'timeout.
-type GateRes = []any
+type TlsStreamTaken struct {
+	Writer AlPid[TlsStreamCmd]
+}
 
-// Mailbox protocol of a per-connection HTTP/HTTPS actor as the reaper sees it: the reaper only monitors and
-// kills it, so it never sends a module message through this handle. The marker names that empty protocol and
-// closes the reaper alias chain; no value of it is built or sent.
+func (TlsStreamTaken) isTlsStreamAns() {}
+
+type TlsStreamGone struct {
+	Writer AlPid[TlsStreamCmd]
+}
+
+func (TlsStreamGone) isTlsStreamAns() {}
+
+type TlsStreamProxyWrite struct {
+	From AlPid[TlsStreamAns]
+	Ok bool
+}
+
+func (TlsStreamProxyWrite) isTlsStreamAns() {}
+
+type TlsStreamProxyFinish struct {
+	From AlPid[TlsStreamAns]
+	Ok bool
+	Conn *tls.Tlsconnection
+}
+
+func (TlsStreamProxyFinish) isTlsStreamAns() {}
+
+// Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
+// module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
+// alias chain; no value of it is built or sent.
 type HttpConnMsg interface {
 	isHttpConnMsg()
 }
@@ -294,10 +318,15 @@ type HttpConnUnmodelled struct{}
 
 func (HttpConnUnmodelled) isHttpConnMsg() {}
 
-// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'closed conn-pid), (list 'drained
-// acceptor), (list 'drain n reply-to) and (list 'stop reply-to). The accept loop hands over a raw accepted
-// socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
-type HttpsReaperMsg = []any /* AlSym | int64 | AlPid[HttpConnMsg] | AlPid[sup.Supnotice] | sup.Suppid */
+// Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
+// writers registered by 'track-writer, which it likewise only monitors and kills.
+type HttpsTracked = any /* HttpConnMsg | TlsStreamCmd */
+
+// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
+// (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+// The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+// the reaper spawns.
+type HttpsReaperMsg = []any /* AlSym | int64 | AlPid[HttpsTracked] | AlPid[TlsStreamCmd] | AlPid[sup.Supnotice] | sup.Suppid */
 
 // Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
 // list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
@@ -321,9 +350,17 @@ func (HttpPoolCheckout) isHttpPoolCmd() {}
 
 type HttpPoolClaim struct {
 	ReplyTo AlPid[HttpPoolReply]
+	ClaimNonce int64
 }
 
 func (HttpPoolClaim) isHttpPoolCmd() {}
+
+type HttpPoolRelease struct {
+	ReplyTo AlPid[HttpPoolReply]
+	ClaimNonce int64
+}
+
+func (HttpPoolRelease) isHttpPoolCmd() {}
 
 type HttpPoolCheckin struct {
 	ReplyTo AlPid[HttpPoolReply]
@@ -361,6 +398,7 @@ type HttpPoolReply interface {
 type HttpPoolSocket struct {
 	From AlPid[HttpPoolCmd]
 	Nonce int64
+	ClaimNonce int64
 	Fd *int64
 }
 
@@ -667,7 +705,7 @@ func intToHex(n int64) string {
 func startsWithP(s string, prefix string) bool {
 	ns := alLen(s)
 	np := alLen(prefix)
-	return ((np <= ns) && alTruthy(stringEqAt(s, 0, prefix)))
+	return alAnd((np <= ns), func() any { return stringEqAt(s, 0, prefix) })
 }
 
 // Returns the standard HTTP/1.1 reason phrase for status code.
@@ -807,8 +845,12 @@ func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
 // local
 func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
 	n := alLen(target)
-	return ((alWrap((hi - lo)) == n) &&
-		(alTruthy(stringEqAt(raw, lo, target)) || alTruthy(eqCiSliceLoop(raw, lo, target, 0, n))))
+	return alAnd(
+		(alWrap((hi - lo)) == n),
+		func() any {
+			return alOr(stringEqAt(raw, lo, target), func() any { return eqCiSliceLoop(raw, lo, target, 0, n) })
+		},
+	)
 }
 
 // Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
@@ -904,7 +946,7 @@ func tokenLoop(s string, i int64, n int64) bool {
 // Returns t if s[lo..hi) is a non-empty RFC 9110 token.
 // local
 func tokenRangeP(s string, lo int64, hi int64) bool {
-	return ((lo < hi) && alTruthy(tokenLoop(s, lo, hi)))
+	return alAnd((lo < hi), func() any { return tokenLoop(s, lo, hi) })
 }
 
 // Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
@@ -925,7 +967,12 @@ func atomLoop(s string, i int64, n int64) bool {
 // Returns t if s is non-empty and safe to place between spaces of an HTTP request line or in Host.
 // local
 func wireAtomP(s string) bool {
-	return (stringp(s) && (alLen(s) > 0) && alTruthy(atomLoop(s, 0, alLen(s))))
+	return alAnd(
+		stringp(s),
+		func() any {
+			return alAnd((alLen(s) > 0), func() any { return atomLoop(s, 0, alLen(s)) })
+		},
+	)
 }
 
 // Returns t if every LF found in s at or after pos is directly preceded by CR.
@@ -958,9 +1005,12 @@ func crPairedLoop(s string, pos int64, n int64) bool {
 // honors bare LF line ends or NUL truncation sees exactly the same field lines as this parser.
 // local
 func headFramingOkP(blk string) bool {
-	return ((bytesFindByte(blk, 0, 0) < 0) &&
-		alTruthy(crPairedLoop(blk, 0, alLen(blk))) &&
-		alTruthy(lfPairedLoop(blk, 0)))
+	return alAnd(
+		(bytesFindByte(blk, 0, 0) < 0),
+		func() any {
+			return alAnd(crPairedLoop(blk, 0, alLen(blk)), func() any { return lfPairedLoop(blk, 0) })
+		},
+	)
 }
 
 // Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
@@ -1084,12 +1134,20 @@ func internVersion(raw string, lo int64, hi int64) string {
 // Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
 // local
 func http1VersionRangeP(raw string, lo int64, hi int64) bool {
-	return ((alWrap((hi - lo)) == 8) &&
-		alTruthy(stringEqAt(raw, lo, "HTTP/1.")) &&
-		alTruthy(func() any {
-			d := alAt(raw, alWrap((lo + 7)))
-			return ((d >= 48) && (d <= 57))
-		}()))
+	return alAnd(
+		(alWrap((hi - lo)) == 8),
+		func() any {
+			return alAnd(
+				stringEqAt(raw, lo, "HTTP/1."),
+				func() any {
+					return func() any {
+						d := alAt(raw, alWrap((lo + 7)))
+						return ((d >= 48) && (d <= 57))
+					}()
+				},
+			)
+		},
+	)
 }
 
 // Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
@@ -1230,10 +1288,22 @@ func hostNameLoop(s string, i int64, n int64) bool {
 		if alTruthy(hostNameByteP(b)) {
 			return hostNameLoop(s, alWrap((i + 1)), n)
 		} else if (b == 37) {
-			return ((alWrap((i + 2)) < n) &&
-				(hexDigitVal(alAt(s, alWrap((i + 1)))) >= 0) &&
-				(hexDigitVal(alAt(s, alWrap((i + 2)))) >= 0) &&
-				alTruthy(hostNameLoop(s, alWrap((i + 3)), n)))
+			return alAnd(
+				(alWrap((i + 2)) < n),
+				func() any {
+					return alAnd(
+						(hexDigitVal(alAt(s, alWrap((i + 1)))) >= 0),
+						func() any {
+							return alAnd(
+								(hexDigitVal(alAt(s, alWrap((i + 2)))) >= 0),
+								func() any {
+									return hostNameLoop(s, alWrap((i + 3)), n)
+								},
+							)
+						},
+					)
+				},
+			)
 		} else {
 			return nil
 		}
@@ -1243,57 +1313,69 @@ func hostNameLoop(s string, i int64, n int64) bool {
 // Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
 // local
 func hostPortLoop(s string, i int64, n int64) bool {
-	return ((i >= n) ||
-		alTruthy(func() any {
-			b := alAt(s, i)
-			return alAnd(
-				(b >= 48),
-				func() any {
-					return alAnd((b <= 57), func() any { return hostPortLoop(s, alWrap((i + 1)), n) })
-				},
-			)
-		}()))
+	return alOr(
+		(i >= n),
+		func() any {
+			return func() any {
+				b := alAt(s, i)
+				return alAnd(
+					(b >= 48),
+					func() any {
+						return alAnd((b <= 57), func() any { return hostPortLoop(s, alWrap((i + 1)), n) })
+					},
+				)
+			}()
+		},
+	)
 }
 
 // Checks the nonempty address suffix of an IPvFuture literal.
 // local
 func hostFutureAddressLoop(s string, i int64, end int64) bool {
-	return ((i >= end) ||
-		alTruthy(func() any {
-			b := alAt(s, i)
-			return alAnd(
-				alOr(hostNameByteP(b), func() any { return (b == 58) }),
-				func() any {
-					return hostFutureAddressLoop(s, alWrap((i + 1)), end)
-				},
-			)
-		}()))
+	return alOr(
+		(i >= end),
+		func() any {
+			return func() any {
+				b := alAt(s, i)
+				return alAnd(
+					alOr(hostNameByteP(b), func() any { return (b == 58) }),
+					func() any {
+						return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+					},
+				)
+			}()
+		},
+	)
 }
 
 // Checks the hex version before the separating dot in a bracketed IPvFuture literal.
 // local
 func hostFutureVersionLoop(s string, i int64, end int64) bool {
-	return ((i < end) &&
-		alTruthy(func() any {
-			b := alAt(s, i)
-			if (hexDigitVal(b) >= 0) {
-				return hostFutureVersionLoop(s, alWrap((i + 1)), end)
-			} else if (b == 46) {
-				return alAnd(
-					(i > 2),
-					func() any {
-						return alAnd(
-							(alWrap((i + 1)) < end),
-							func() any {
-								return hostFutureAddressLoop(s, alWrap((i + 1)), end)
-							},
-						)
-					},
-				)
-			} else {
-				return nil
-			}
-		}()))
+	return alAnd(
+		(i < end),
+		func() any {
+			return func() any {
+				b := alAt(s, i)
+				if (hexDigitVal(b) >= 0) {
+					return hostFutureVersionLoop(s, alWrap((i + 1)), end)
+				} else if (b == 46) {
+					return alAnd(
+						(i > 2),
+						func() any {
+							return alAnd(
+								(alWrap((i + 1)) < end),
+								func() any {
+									return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+								},
+							)
+						},
+					)
+				} else {
+					return nil
+				}
+			}()
+		},
+	)
 }
 
 // Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
@@ -1304,31 +1386,43 @@ func hostIpLiteralP(s string, end int64) bool {
 		return hostFutureVersionLoop(s, 2, end)
 	} else {
 		literal := alSub(s, 0, alWrap((end + 1)))
-		return ((bytesFindByte(literal, 1, 58) >= 0) &&
-			alTruthy(tls.acrTlsHostnameMatch(literal, []any{literal}, "", true)))
+		return alAnd(
+			(bytesFindByte(literal, 1, 58) >= 0),
+			func() any {
+				return tls.acrTlsHostnameMatch(literal, []any{literal}, "", true)
+			},
+		)
 	}
 }
 
 // Detects an explicit target authority, for which an empty Host field is not valid.
 // local
 func targetAuthorityP(method string, path string) bool {
-	return (alEqual(method, "CONNECT") ||
-		((!(alTruthy(startsWithP(path, "/")))) &&
-			alTruthy(func() any {
-				colon := bytesFindByte(path, 0, 58)
-				first := alWrap((colon + 3))
-				return alAnd(
-					(colon > 0),
-					func() any {
+	return alOr(
+		alEqual(method, "CONNECT"),
+		func() any {
+			return alAnd(
+				(!(alTruthy(startsWithP(path, "/")))),
+				func() any {
+					return func() any {
+						colon := bytesFindByte(path, 0, 58)
+						first := alWrap((colon + 3))
 						return alAnd(
-							stringEqAt(path, colon, "://"),
+							(colon > 0),
 							func() any {
-								return ((first < alLen(path)) && (!(alAt(path, first) == 47)))
+								return alAnd(
+									stringEqAt(path, colon, "://"),
+									func() any {
+										return ((first < alLen(path)) && (!(alAt(path, first) == 47)))
+									},
+								)
 							},
 						)
-					},
-				)
-			}())))
+					}()
+				},
+			)
+		},
+	)
 }
 
 // Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
@@ -1345,16 +1439,41 @@ func requestHostOkP(version string, method string, path string, headers map[stri
 		} else if (alAt(host, 0) == 91) {
 			end := bytesFindByte(host, 1, 93)
 			after := alWrap((end + 1))
-			return ((end > 1) &&
-				alTruthy(hostIpLiteralP(host, end)) &&
-				((after == n) ||
-					((alAt(host, after) == 58) && alTruthy(hostPortLoop(host, alWrap((after + 1)), n)))))
+			return alAnd(
+				(end > 1),
+				func() any {
+					return alAnd(
+						hostIpLiteralP(host, end),
+						func() any {
+							return alOr(
+								(after == n),
+								func() any {
+									return alAnd(
+										(alAt(host, after) == 58),
+										func() any {
+											return hostPortLoop(host, alWrap((after + 1)), n)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		} else {
 			colon := bytesFindByte(host, 0, 58)
 			end := func() any { if (colon < 0) { return n }; return colon }()
-			return ((end > 0) &&
-				alTruthy(hostNameLoop(host, 0, end)) &&
-				((end == n) || alTruthy(hostPortLoop(host, alWrap((end + 1)), n))))
+			return alAnd(
+				(end > 0),
+				func() any {
+					return alAnd(
+						hostNameLoop(host, 0, end),
+						func() any {
+							return alOr((end == n), func() any { return hostPortLoop(host, alWrap((end + 1)), n) })
+						},
+					)
+				},
+			)
 		}
 	}
 }
@@ -2093,10 +2212,22 @@ func headersClosesConnP[K any, U any](hdrs map[K]U) bool {
 func respClosesConnP[V any](resp0 map[AlSym]V) bool {
 	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
 	hdrs := alGet(resp, alSym(":headers"))
-	return (mapp(hdrs) &&
-		(alLen(hdrs) > 0) &&
-		(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))) &&
-		alTruthy(headersClosesConnP(hdrs)))
+	return alAnd(
+		mapp(hdrs),
+		func() any {
+			return alAnd(
+				(alLen(hdrs) > 0),
+				func() any {
+					return alAnd(
+						(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))),
+						func() any {
+							return headersClosesConnP(hdrs)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Returns a complete wire line for either built-in media type without converting or sanitizing it.
@@ -2314,305 +2445,292 @@ func tlsWriteHttpResponse[V any](conn tls.Tlsconnection, resp0 map[AlSym]V, keep
 	return tls.acrTlsWrite(conn, wire)
 }
 
-// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
-// local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
-// never eliminates the direct call site.
+// Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+// local
+// !caps: !io
+func tlsCloseRawFd(conn *tls.Tlsconnection) bool {
+	if (!(conn == nil)) {
+		return net.acrTcpClose(tlsConnFd(conn))
+	} else {
+		return true
+	}
+}
+
+// Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+// Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+// When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+// closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+// local
+// !caps: (!io !actors)
+func tlsStreamWriterLoop(conn *tls.Tlsconnection, owner AlPid[TlsStreamAns], reaperOwned bool) AlSym {
+	wself := self()
+	__xar_msg := alRecv() // recv-match
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(p, owner) {
+			if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
+				tlsCloseRawFd(conn)
+			}
+			return alSym("owner-down")
+		}
+	}
+	if _, ok := __xar_msg.(TlsStreamCancel); ok {
+		tlsCloseRawFd(conn)
+		return alSym("cancelled")
+	}
+	if __xar_v, ok := __xar_msg.(TlsStreamWrite); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		wire := __xar_v.Wire
+		_ = wire
+		if (conn == nil) {
+			send(replyTo, TlsStreamWriteRes{From: wself, Ok: nil})
+			return tlsStreamWriterLoop(nil, owner, reaperOwned)
+		} else {
+			c2 := tls.acrTlsWrite(conn, wire)
+			send(replyTo, TlsStreamWriteRes{From: wself, Ok: (!(c2 == nil))})
+			return tlsStreamWriterLoop(c2, owner, reaperOwned)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(TlsStreamFinish); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		wire := __xar_v.Wire
+		_ = wire
+		c2 := func() any {
+			if (conn == nil) {
+				return nil
+			} else if (alLen(wire) == 0) {
+				return conn
+			} else {
+				return tls.acrTlsWrite(conn, wire)
+			}
+		}()
+		if (c2 == nil) {
+			send(replyTo, TlsStreamFinishRes{From: wself, Ok: nil, Conn: nil})
+			return alSym("done")
+		} else {
+			send(replyTo, TlsStreamFinishRes{From: wself, Ok: true, Conn: c2})
+			__xar_msg_2 := alRecv() // recv-match
+			if _, ok := __xar_msg_2.(TlsStreamFinishAck); ok {
+				return alSym("done")
+			}
+			if _, ok := __xar_msg_2.(TlsStreamCancel); ok {
+				tlsCloseRawFd(c2)
+				return alSym("cancelled")
+			}
+			if (alIsPair(__xar_msg_2) &&
+				(alHead(__xar_msg_2) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg_2)) &&
+					(alIsPair(alTail(alTail(__xar_msg_2))) && (alTail(alTail(alTail(__xar_msg_2))) == nil)))) {
+				p := alHead(alTail(__xar_msg_2))
+				_ = p
+				reason := alHead(alTail(alTail(__xar_msg_2)))
+				_ = reason
+				if alEqual(p, owner) {
+					if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
+						tlsCloseRawFd(c2)
+					}
+					return alSym("owner-down")
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+	return tlsStreamWriterLoop(conn, owner, reaperOwned)
+}
+
+// A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+// wait on this stream fails at once instead of timing out, and fail this one (nil).
 // local
 // !caps: !actors
-func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
-	_s := self()
-	if alEq(p, _s) {
-		return true
-	} else {
-		return pidp(p)
-	}
+func tlsWriterGone(me AlPid[TlsStreamAns], wpid AlPid[TlsStreamCmd]) bool {
+	send(me, TlsStreamGone{Writer: wpid})
+	return nil
 }
 
-// Connection-scoped TLS stream gate. Holding the stream's TLSConnection here, not as a marker in the handler's
-// mailbox, means no drain (recv, recv-timeout, wildcard recv-match) or ALIEN_ACR_MAX_MBOX can hide a hand-off:
-// one Claim per epoch, and Close tells the connection actor whether its own state is still current.
-// st: 'idle, 'open (streaming), 'done (conn kept for Close) or 'dead; used: some stream was ever granted.
+// Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+// so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
 // local
-// !caps: (!io !actors)
-func tlsGateLoop(owner AlPid[TlsGateAns], epoch int64, st AlSym, conn *tls.Tlsconnection, ka bool, used bool) AlSym {
-	var me AlPid[TlsGateCmd] = self()
-	if (!alTruthy(__acr_rt_pid_alive(owner))) {
-		return tlsGateOwnerDown(me, used)
+// !caps: !actors
+func tlsWriterReap(wpid AlPid[TlsStreamCmd]) bool {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
 	} else {
-		__xar_msg := alRecv() // recv-match
-		if __xar_v, ok := __xar_msg.(TlsGateClaim); ok {
-			r := __xar_v.ReplyTo
-			_ = r
-			e := __xar_v.Epoch
-			_ = e
-			n := __xar_v.Nonce
-			_ = n
-			c := __xar_v.Conn
-			_ = c
-			wire := __xar_v.Wire
-			_ = wire
-			k := __xar_v.Ka
-			_ = k
-			if (alEq(st, alSym("idle")) && (e == epoch) && alEqual(r, owner)) {
-				c2 := tls.acrTlsWrite(c, wire)
-				send(
-					r,
-					TlsGateReply{From: me, Key: e, Nonce: n, Outcome: func() any { if (c2 == nil) { return alSym("fail") }; return alSym("ok") }(), Conn: nil, Ka: nil},
-				)
-				return tlsGateLoop(
-					owner,
-					epoch,
-					func() any { if (c2 == nil) { return alSym("dead") }; return alSym("open") }(),
-					c2,
-					k,
-					true,
-				)
-			} else {
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("fail"), Conn: nil, Ka: nil})
-				return tlsGateLoop(owner, epoch, st, conn, ka, used)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(TlsGateWrite); ok {
-			r := __xar_v.ReplyTo
-			_ = r
-			sid := __xar_v.Sid
-			_ = sid
-			n := __xar_v.Nonce
-			_ = n
-			wire := __xar_v.Wire
-			_ = wire
-			fin := __xar_v.Finish
-			_ = fin
-			if (alEq(st, alSym("open")) && (sid == epoch) && (!(conn == nil))) {
-				c2 := func() any { if (alLen(wire) == 0) { return conn }; return tls.acrTlsWrite(conn, wire) }()
-				send(
-					r,
-					TlsGateReply{From: me, Key: sid, Nonce: n, Outcome: func() any { if (c2 == nil) { return alSym("fail") }; return alSym("ok") }(), Conn: nil, Ka: nil},
-				)
-				return tlsGateLoop(
-					owner,
-					epoch,
-					func() any {
-						if (c2 == nil) {
-							return alSym("dead")
-						} else if alTruthy(fin) {
-							return alSym("done")
-						} else {
-							return alSym("open")
-						}
-					}(),
-					c2,
-					ka,
-					used,
-				)
-			} else {
-				send(r, TlsGateReply{From: me, Key: sid, Nonce: n, Outcome: alSym("fail"), Conn: nil, Ka: nil})
-				return tlsGateLoop(owner, epoch, st, conn, ka, used)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(TlsGateClose); ok {
-			r := __xar_v.ReplyTo
-			_ = r
-			e := __xar_v.Epoch
-			_ = e
-			n := __xar_v.Nonce
-			_ = n
-			if (!(alEqual(r, owner) && (e == epoch))) {
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("abort"), Conn: nil, Ka: nil})
-				return tlsGateLoop(owner, epoch, st, conn, ka, used)
-			} else if alEq(st, alSym("idle")) {
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("free"), Conn: nil, Ka: nil})
-				return tlsGateLoop(owner, alWrap((epoch + 1)), alSym("idle"), nil, nil, used)
-			} else if alEq(st, alSym("done")) {
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("done"), Conn: conn, Ka: ka})
-				return tlsGateLoop(owner, alWrap((epoch + 1)), alSym("idle"), nil, nil, used)
-			} else {
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("abort"), Conn: nil, Ka: nil})
-				return tlsGateLoop(owner, epoch, alSym("dead"), nil, nil, used)
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			p := alHead(alTail(__xar_msg))
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
 			_ = p
-			if alEqual(p, owner) {
-				return tlsGateOwnerDown(me, used)
+			if alEqual(p, wpid) {
+				return true
 			}
 		}
-		return tlsGateLoop(owner, epoch, st, conn, ka, used)
+		if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
+			w := __xar_v.Writer
+			_ = w
+			if alEqual(w, wpid) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
-// The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
-// its handles); one that streamed lingers 500 ms first.
+// Consume a one-shot non-starter stream proxy's single down notice once it has replied.
 // local
-// !caps: (!io !actors)
-func tlsGateOwnerDown(me AlPid[TlsGateCmd], used bool) AlSym {
-	if alTruthy(used) {
-		return tlsGateLinger(me, alWrap((sysTimeNs() + 500000000)))
+// !caps: !actors
+func tlsProxyReap(proxy AlPid[TlsStreamAns]) bool {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
 	} else {
-		return alSym("owner-down")
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, proxy) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
-// Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
-// deadline is checked before each receive, so continuous producer traffic cannot extend it. Later callers find
-// the gate dead through the runtime's liveness check.
+// Wait for a linked stream writer's exit signal once it has been finished or cancelled.
 // local
-// !caps: (!io !actors)
-func tlsGateLinger(me AlPid[TlsGateCmd], deadlineNs int64) AlSym {
-	leftMs := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
-	if (leftMs <= 0) {
-		return alSym("owner-down")
+// !caps: !actors
+func tlsProxyAwaitExit(wpid AlPid[TlsStreamCmd]) bool {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
 	} else {
-		__xar_msg := alRecvTimeout(leftMs) // recv-match
-		if __xar_msg == nil {
-			return alSym("owner-down")
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(TlsGateWrite); ok {
-				r := __xar_v.ReplyTo
-				_ = r
-				sid := __xar_v.Sid
-				_ = sid
-				n := __xar_v.Nonce
-				_ = n
-				_w := __xar_v.Wire
-				_ = _w
-				_f := __xar_v.Finish
-				_ = _f
-				send(r, TlsGateReply{From: me, Key: sid, Nonce: n, Outcome: alSym("fail"), Conn: nil, Ka: nil})
-				return tlsGateLinger(me, deadlineNs)
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("exit")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, wpid) {
+				return true
 			}
-			if __xar_v, ok := __xar_m.(TlsGateClaim); ok {
-				r := __xar_v.ReplyTo
-				_ = r
-				e := __xar_v.Epoch
-				_ = e
-				n := __xar_v.Nonce
-				_ = n
-				_c := __xar_v.Conn
-				_ = _c
-				_w := __xar_v.Wire
-				_ = _w
-				_k := __xar_v.Ka
-				_ = _k
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("fail"), Conn: nil, Ka: nil})
-				return tlsGateLinger(me, deadlineNs)
-			}
-			if __xar_v, ok := __xar_m.(TlsGateClose); ok {
-				r := __xar_v.ReplyTo
-				_ = r
-				e := __xar_v.Epoch
-				_ = e
-				n := __xar_v.Nonce
-				_ = n
-				send(r, TlsGateReply{From: me, Key: e, Nonce: n, Outcome: alSym("abort"), Conn: nil, Ka: nil})
-				return tlsGateLinger(me, deadlineNs)
-			}
-			return tlsGateLinger(me, deadlineNs)
 		}
+		panic("non-exhaustive")
 	}
 }
 
-// Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
+// One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+// so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+// nor the caller's mailbox accumulates state across chunks.
 // local
-// !caps: (!io !actors)
-func tlsGateSpawn(owner AlPid[TlsGateAns]) AlPid[TlsGateCmd] {
-	return spawn(
-		func() any {
-			monitor(owner)
-			return tlsGateLoop(owner, 1, alSym("idle"), nil, nil, nil)
-		},
-		nil,
-	)
-}
-
-// Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
-// local
-func gateRes(outcome AlSym, conn *tls.Tlsconnection, ka bool) GateRes {
-	return []any{outcome, conn, ka}
-}
-
-// Wait for the gate's reply to (key, nonce) without monitoring it: after each silent slice (doubling to 1 s) ask
-// the runtime whether the gate still lives. Returns the reply, 'gone (gate dead) or 'timeout at deadline-ns.
-// local
-// !caps: (!io !actors)
-func tlsGateAwait(gate AlPid[TlsGateCmd], key int64, nonce int64, sliceMs int64, deadlineNs int64) GateRes {
-	leftMs := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
-	last := (leftMs <= sliceMs)
-	waitMs := func() any {
-		if (!alTruthy(last)) {
-			return sliceMs
-		} else if (leftMs > 0) {
-			return leftMs
-		} else {
-			return 0
-		}
-	}()
-	var res GateRes = func() any {
+// !caps: !actors
+func tlsStreamProxyWrite(wpid AlPid[TlsStreamCmd], caller AlPid[TlsStreamAns], waitMs int64) AlSym {
+	sup.trapExit(true)
+	sup.link(wpid)
+	var pself AlPid[TlsStreamAns] = self()
+	ok := func() any {
 		__xar_msg := alRecvTimeout(waitMs) // recv-match
 		if __xar_msg == nil {
-			return gateRes(
-				func() any { if alTruthy(last) { return alSym("timeout") }; return alSym("slow") }(),
-				nil,
-				nil,
-			)
+			send(wpid, TlsStreamCancel{})
+			return nil
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(TlsGateReply); ok {
+			if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
 				from := __xar_v.From
 				_ = from
-				k := __xar_v.Key
-				_ = k
-				n := __xar_v.Nonce
-				_ = n
-				outcome := __xar_v.Outcome
-				_ = outcome
-				conn := __xar_v.Conn
-				_ = conn
-				ka := __xar_v.Ka
-				_ = ka
-				if (alEqual(from, gate) && (k == key) && (n == nonce)) {
-					return gateRes(outcome, conn, ka)
+				wok := __xar_v.Ok
+				_ = wok
+				if alEqual(from, wpid) {
+					if alTruthy(wok) {
+						return true
+					} else {
+						send(wpid, TlsStreamCancel{})
+						return nil
+					}
+				}
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("exit")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, wpid) {
+					return nil
 				}
 			}
 			return nil
 		}
 	}()
-	if (!(alEq(alAt(res, 0), alSym("slow")))) {
-		return res
-	} else if alTruthy(__acr_rt_pid_alive(gate)) {
-		return tlsGateAwait(
-			gate,
-			key,
-			nonce,
-			func() any { if (sliceMs < 500) { return alWrap((sliceMs * 2)) }; return 1000 }(),
-			deadlineNs,
-		)
+	sup.unlink(wpid)
+	send(caller, TlsStreamProxyWrite{From: pself, Ok: ok})
+	return alSym("done")
+}
+
+// One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+// waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+// local
+// !caps: !actors
+func tlsStreamProxyFinish(wpid AlPid[TlsStreamCmd], caller AlPid[TlsStreamAns], waitMs int64, cancelOnly bool) AlSym {
+	sup.trapExit(true)
+	sup.link(wpid)
+	var pself AlPid[TlsStreamAns] = self()
+	if alTruthy(cancelOnly) {
+		send(wpid, TlsStreamCancel{})
+		tlsProxyAwaitExit(wpid)
+		sup.unlink(wpid)
+		send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+		return alSym("done")
 	} else {
-		__xar_msg := alRecvTimeout(0) // recv-match
+		__xar_msg := alRecvTimeout(waitMs) // recv-match
 		if __xar_msg == nil {
-			return gateRes(alSym("gone"), nil, nil)
+			send(wpid, TlsStreamCancel{})
+			tlsProxyAwaitExit(wpid)
+			sup.unlink(wpid)
+			send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+			return alSym("done")
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(TlsGateReply); ok {
+			if __xar_v, ok := __xar_m.(TlsStreamFinishRes); ok {
 				from := __xar_v.From
 				_ = from
-				k := __xar_v.Key
-				_ = k
-				n := __xar_v.Nonce
-				_ = n
-				outcome := __xar_v.Outcome
-				_ = outcome
-				conn := __xar_v.Conn
-				_ = conn
-				ka := __xar_v.Ka
-				_ = ka
-				if (alEqual(from, gate) && (k == key) && (n == nonce)) {
-					return gateRes(outcome, conn, ka)
+				ok := __xar_v.Ok
+				_ = ok
+				finalConn := __xar_v.Conn
+				_ = finalConn
+				if alEqual(from, wpid) {
+					if (!(finalConn == nil)) {
+						send(wpid, TlsStreamFinishAck{})
+					}
+					tlsProxyAwaitExit(wpid)
+					sup.unlink(wpid)
+					send(caller, TlsStreamProxyFinish{From: pself, Ok: ok, Conn: finalConn})
+					return alSym("done")
+				}
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("exit")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, wpid) {
+					sup.unlink(wpid)
+					send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+					return alSym("done")
 				}
 			}
 			panic("non-exhaustive")
@@ -2620,60 +2738,11 @@ func tlsGateAwait(gate AlPid[TlsGateCmd], key int64, nonce int64, sliceMs int64,
 	}
 }
 
-// Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
-// already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
-// blocked gate write at once, then collects that late reply.
-// local
-// !caps: (!io !actors)
-func tlsGateRequest(gate AlPid[TlsGateCmd], cmd TlsGateCmd, key int64, nonce int64, waitMs int64, rawFd int64) GateRes {
-	if (!alTruthy(__acr_rt_pid_alive(gate))) {
-		return gateRes(alSym("gone"), nil, nil)
-	} else {
-		ms := func() any {
-			if (waitMs > 86400000) {
-				return 86400000
-			} else if (waitMs < 1) {
-				return 1
-			} else {
-				return waitMs
-			}
-		}()
-		_s := send(gate, cmd)
-		res := tlsGateAwait(gate, key, nonce, 1, alWrap((sysTimeNs() + alWrap((ms * 1000000)))))
-		if alEq(alAt(res, 0), alSym("timeout")) {
-			net.acrTcpClose(rawFd)
-			tlsGateAwait(gate, key, nonce, 1, alWrap((sysTimeNs() + 1000000000)))
-			return res
-		} else {
-			return res
-		}
-	}
-}
-
-// Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
-// connection actor or any other actor, returning whether the gate encrypted and sent it.
-// local
-// !caps: (!io !actors)
-func tlsGateCall[V any](st map[AlSym]V, wire string, finish bool) bool {
-	var me AlPid[TlsGateAns] = self()
-	sid := alGet(st, alSym(":tls-sid"))
-	tmo := alGet(st, alSym(":timeout-ms"))
-	nonce := sysTimeNs()
-	res := tlsGateRequest(
-		alGet(st, alSym(":tls-gate")),
-		TlsGateWrite{ReplyTo: me, Sid: sid, Nonce: nonce, Wire: wire, Finish: finish},
-		sid,
-		nonce,
-		func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-		alGet(st, alSym(":tls-fd")),
-	)
-	return alEq(alAt(res, 0), alSym("ok"))
-}
-
 // Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-// only the connection actor may start, with the unmodified current request map (anything else is refused
-// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+// Handler framing fields are replaced; an informational status never keeps the connection alive.
+// For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+// map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+// the returned stream handle may then be written and ended from another actor.
 // RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
 // connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
 // !caps: (!io !actors)
@@ -2716,12 +2785,8 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
 	if (alTruthy(isReq) && alHas(rq, alSym(":tls-conn"))) {
-		var me AlPid[TlsGateAns] = self()
-		if ((!(alHas(rq, alSym(":tls-owner")))) ||
-			(!(alEqual(me, alGet(rq, alSym(":tls-owner"))))) ||
-			(!(alTruthy(pidp(alGet(rq, alSym(":tls-gate")))))) ||
-			(!(numberp(alGet(rq, alSym(":tls-epoch"))))) ||
-			f64p(alGet(rq, alSym(":tls-epoch")))) {
+		var me AlPid[TlsStreamAns] = self()
+		if ((!(alHas(rq, alSym(":tls-owner")))) || (!(alEqual(me, alGet(rq, alSym(":tls-owner")))))) {
 			return hrec(
 				map[any]any{
 					alSym(":fd"): fd,
@@ -2732,33 +2797,94 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 				},
 			)
 		} else {
-			gate := alGet(rq, alSym(":tls-gate"))
-			epoch := alGet(rq, alSym(":tls-epoch"))
-			tlsConn := alGet(rq, alSym(":tls-conn"))
-			rawFd := tlsConnFd(tlsConn)
-			nonce := sysTimeNs()
-			res := tlsGateRequest(
-				gate,
-				TlsGateClaim{ReplyTo: me, Epoch: epoch, Nonce: nonce, Conn: tlsConn, Wire: wire, Ka: kaEff},
-				epoch,
-				nonce,
-				func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-				rawFd,
-			)
-			return hrec(
-				map[any]any{
-					alSym(":fd"): fd,
-					alSym(":keep-alive"): kaEff,
-					alSym(":timeout-ms"): tmo,
-					alSym(":ok"): alEq(alAt(res, 0), alSym("ok")),
-					alSym(":no-body"): noBody,
-					alSym(":raw"): raw,
-					alSym(":tls-gate"): gate,
-					alSym(":tls-sid"): epoch,
-					alSym(":tls-fd"): rawFd,
-					alSym(":tls-starter"): me,
-				},
-			)
+			prior := func() any {
+				__xar_msg := alRecvTimeout(0) // recv-match
+				if __xar_msg == nil {
+					return nil
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if __xar_v, ok := __xar_m.(TlsStreamTaken); ok {
+						w := __xar_v.Writer
+						_ = w
+						return w
+					}
+					return nil
+				}
+			}()
+			if (!(prior == nil)) {
+				send(me, TlsStreamTaken{Writer: prior})
+				return hrec(
+					map[any]any{
+						alSym(":fd"): fd,
+						alSym(":keep-alive"): nil,
+						alSym(":timeout-ms"): tmo,
+						alSym(":ok"): nil,
+						alSym(":no-body"): noBody,
+					},
+				)
+			} else {
+				tlsConn := alGet(rq, alSym(":tls-conn"))
+				reaperOpt := func() any { if (alHas(rq, alSym(":tls-reaper")) && alTruthy(pidp(alGet(rq, alSym(":tls-reaper"))))) { return alGet(rq, alSym(":tls-reaper")) }; return nil }()
+				reaperOwned := (!(reaperOpt == nil))
+				waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+				wpid := spawn(
+					func() any {
+						monitor(me)
+						return tlsStreamWriterLoop(tlsConn, me, reaperOwned)
+					},
+					nil,
+				)
+				_reg := func() any { if alTruthy(reaperOwned) { return send(reaperOpt, []any{alSym("track-writer"), wpid}) }; return nil }()
+				_m := monitor(wpid)
+				_taken := send(me, TlsStreamTaken{Writer: wpid})
+				_s := send(wpid, TlsStreamWrite{ReplyTo: me, Wire: wire})
+				ok := func() any {
+					__xar_msg := alRecvTimeout(waitMs) // recv-match
+					if __xar_msg == nil {
+						send(wpid, TlsStreamCancel{})
+						return nil
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+							from := __xar_v.From
+							_ = from
+							wok := __xar_v.Ok
+							_ = wok
+							if alEqual(from, wpid) {
+								if alTruthy(wok) {
+									return true
+								} else {
+									send(wpid, TlsStreamCancel{})
+									return nil
+								}
+							}
+						}
+						if (alIsPair(__xar_m) &&
+							(alHead(__xar_m) == alSym("down")) &&
+							(alIsPair(alTail(__xar_m)) &&
+								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+							p := alHead(alTail(__xar_m))
+							_ = p
+							if alEqual(p, wpid) {
+								return tlsWriterGone(me, wpid)
+							}
+						}
+						return nil
+					}
+				}()
+				return hrec(
+					map[any]any{
+						alSym(":fd"): fd,
+						alSym(":keep-alive"): kaEff,
+						alSym(":timeout-ms"): tmo,
+						alSym(":ok"): ok,
+						alSym(":no-body"): noBody,
+						alSym(":raw"): raw,
+						alSym(":tls-writer"): wpid,
+						alSym(":tls-starter"): me,
+					},
+				)
+			}
 		}
 	} else {
 		nw := net.acrTcpWriteOpt(fd, wire, tmo)
@@ -2790,8 +2916,84 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 		} else {
 			tmo := alGet(st, alSym(":timeout-ms"))
 			frame := func() any { if alTruthy(alGet(st, alSym(":raw"))) { return data }; return alCat(intToHex(n), "\r\n", data, "\r\n") }()
-			if alHas(st, alSym(":tls-gate")) {
-				return tlsGateCall(st, frame, nil)
+			if alHas(st, alSym(":tls-writer")) {
+				var me AlPid[TlsStreamAns] = self()
+				wpid := alGet(st, alSym(":tls-writer"))
+				own := (alHas(st, alSym(":tls-starter")) && alEqual(me, alGet(st, alSym(":tls-starter"))))
+				waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+				if alTruthy(own) {
+					send(wpid, TlsStreamWrite{ReplyTo: me, Wire: frame})
+					__xar_msg := alRecvTimeout(waitMs) // recv-match
+					if __xar_msg == nil {
+						send(wpid, TlsStreamCancel{})
+						return nil
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+							from := __xar_v.From
+							_ = from
+							wok := __xar_v.Ok
+							_ = wok
+							if alEqual(from, wpid) {
+								if alTruthy(wok) {
+									return true
+								} else {
+									send(wpid, TlsStreamCancel{})
+									return nil
+								}
+							}
+						}
+						if (alIsPair(__xar_m) &&
+							(alHead(__xar_m) == alSym("down")) &&
+							(alIsPair(alTail(__xar_m)) &&
+								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+							p := alHead(alTail(__xar_m))
+							_ = p
+							if alEqual(p, wpid) {
+								return tlsWriterGone(me, wpid)
+							}
+						}
+						if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
+							w := __xar_v.Writer
+							_ = w
+							if alEqual(w, wpid) {
+								return tlsWriterGone(me, wpid)
+							}
+						}
+						panic("non-exhaustive")
+					}
+				} else {
+					var proxy AlPid[TlsStreamAns] = spawn(
+						func() any {
+							return tlsStreamProxyWrite(wpid, me, waitMs)
+						},
+						nil,
+					)
+					_m := monitor(proxy)
+					send(wpid, TlsStreamWrite{ReplyTo: proxy, Wire: frame})
+					__xar_msg := alRecv() // recv-match
+					if __xar_v, ok := __xar_msg.(TlsStreamProxyWrite); ok {
+						from := __xar_v.From
+						_ = from
+						wok := __xar_v.Ok
+						_ = wok
+						if alEqual(from, proxy) {
+							tlsProxyReap(proxy)
+							return wok
+						}
+					}
+					if (alIsPair(__xar_msg) &&
+						(alHead(__xar_msg) == alSym("down")) &&
+						(alIsPair(alTail(__xar_msg)) &&
+							(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+						p := alHead(alTail(__xar_msg))
+						_ = p
+						if alEqual(p, proxy) {
+							return nil
+						}
+					}
+					panic("non-exhaustive")
+				}
 			} else {
 				fd := alGet(st, alSym(":fd"))
 				nw := net.acrTcpWriteOpt(fd, frame, tmo)
@@ -2801,26 +3003,204 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 	}
 }
 
-// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-// returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+// body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
 // !caps: (!io !actors)
 func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
-	if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+	if alHas(st, alSym(":tls-writer")) {
+		var me AlPid[TlsStreamAns] = self()
+		wpid := alGet(st, alSym(":tls-writer"))
+		own := (alHas(st, alSym(":tls-starter")) && alEqual(me, alGet(st, alSym(":tls-starter"))))
+		tmo := alGet(st, alSym(":timeout-ms"))
+		if (alTruthy(own) && (!(alTruthy(alGet(st, alSym(":ok")))))) {
+			send(wpid, TlsStreamCancel{})
+			tlsWriterReap(wpid)
+			return hrec(
+				map[any]any{
+					alSym(":streamed"): true,
+					alSym(":keep-alive"): nil,
+					alSym(":ok"): nil,
+					alSym(":tls-conn"): nil,
+				},
+			)
+		} else if alTruthy(own) {
+			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+			send(
+				wpid,
+				TlsStreamFinish{ReplyTo: me, Wire: func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }()},
+			)
+			__xar_msg := alRecvTimeout(waitMs) // recv-match
+			if __xar_msg == nil {
+				send(wpid, TlsStreamCancel{})
+				tlsWriterReap(wpid)
+				return hrec(
+					map[any]any{
+						alSym(":streamed"): true,
+						alSym(":keep-alive"): nil,
+						alSym(":ok"): nil,
+						alSym(":tls-conn"): nil,
+					},
+				)
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(TlsStreamFinishRes); ok {
+					from := __xar_v.From
+					_ = from
+					ok := __xar_v.Ok
+					_ = ok
+					finalConn := __xar_v.Conn
+					_ = finalConn
+					if alEqual(from, wpid) {
+						if (!(finalConn == nil)) {
+							send(wpid, TlsStreamFinishAck{})
+						}
+						tlsWriterReap(wpid)
+						return hrec(
+							map[any]any{
+								alSym(":streamed"): true,
+								alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
+								alSym(":ok"): ok,
+								alSym(":tls-conn"): finalConn,
+								alSym(":tls-reaped"): true,
+							},
+						)
+					}
+				}
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, wpid) {
+						return hrec(
+							map[any]any{
+								alSym(":streamed"): true,
+								alSym(":keep-alive"): nil,
+								alSym(":ok"): nil,
+								alSym(":tls-conn"): nil,
+							},
+						)
+					}
+				}
+				if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
+					w := __xar_v.Writer
+					_ = w
+					if alEqual(w, wpid) {
+						return hrec(
+							map[any]any{
+								alSym(":streamed"): true,
+								alSym(":keep-alive"): nil,
+								alSym(":ok"): nil,
+								alSym(":tls-conn"): nil,
+							},
+						)
+					}
+				}
+				panic("non-exhaustive")
+			}
+		} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+			var proxy AlPid[TlsStreamAns] = spawn(
+				func() any {
+					return tlsStreamProxyFinish(wpid, me, 0, true)
+				},
+				nil,
+			)
+			_m := monitor(proxy)
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(TlsStreamProxyFinish); ok {
+				from := __xar_v.From
+				_ = from
+				_ok_2 := __xar_v.Ok
+				_ = _ok_2
+				_fc := __xar_v.Conn
+				_ = _fc
+				if alEqual(from, proxy) {
+					tlsProxyReap(proxy)
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, proxy) {
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			panic("non-exhaustive")
+		} else {
+			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+			var proxy AlPid[TlsStreamAns] = spawn(
+				func() any {
+					return tlsStreamProxyFinish(wpid, me, waitMs, nil)
+				},
+				nil,
+			)
+			_m := monitor(proxy)
+			send(
+				wpid,
+				TlsStreamFinish{ReplyTo: proxy, Wire: func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }()},
+			)
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(TlsStreamProxyFinish); ok {
+				from := __xar_v.From
+				_ = from
+				ok := __xar_v.Ok
+				_ = ok
+				finalConn := __xar_v.Conn
+				_ = finalConn
+				if alEqual(from, proxy) {
+					tlsProxyReap(proxy)
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
+							alSym(":ok"): ok,
+							alSym(":tls-conn"): finalConn,
+							alSym(":tls-reaped"): nil,
+						},
+					)
+				}
+			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, proxy) {
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
 		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})
-	} else if alHas(st, alSym(":tls-gate")) {
-		ok := tlsGateCall(
-			st,
-			func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }(),
-			true,
-		)
-		return hrec(
-			map[any]any{
-				alSym(":streamed"): true,
-				alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
-				alSym(":ok"): ok,
-			},
-		)
 	} else if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) {
 		return hrec(
 			map[any]any{
@@ -3315,7 +3695,7 @@ func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTm
 				alLen(body),
 				nil,
 			)
-			return (alTruthy(writeHttpWire(fd, wire, wrTmo)) && alTruthy(ka))
+			return alAnd(writeHttpWire(fd, wire, wrTmo), func() any { return ka })
 		} else {
 			keep := alAnd(
 				ka,
@@ -3323,7 +3703,7 @@ func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTm
 					return ((!alTruthy(statusInterimP(status))) && (!alTruthy(respClosesConnP(resp))))
 				},
 			)
-			return (alTruthy(writeHttpResponse(fd, resp, keep, wrTmo, headP)) && alTruthy(keep))
+			return alAnd(writeHttpResponse(fd, resp, keep, wrTmo, headP), func() any { return keep })
 		}
 	}
 }
@@ -3488,51 +3868,11 @@ func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func
 	}
 }
 
-// RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
-// response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
-// some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
-// is graceful. Returns nil only when that budget ran out.
-// local
-// !caps: !io
-func lingerDrain(fd int64, firstMs int64) bool {
-	first := net.acrTcpReadOpt(fd, 65536, firstMs)
-	if ((first == nil) || (alLen(first) == 0)) {
-		return true
-	} else {
-		return lingerDrainLoop(fd, alWrap((sysTimeNs() + 1000000000)))
-	}
-}
-
-// Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
-// local
-// !caps: !io
-func lingerDrainLoop(fd int64, deadlineNs int64) bool {
-	leftMs := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
-	if (leftMs <= 0) {
-		return nil
-	} else {
-		chunk := net.acrTcpReadOpt(fd, 65536, func() any { if (leftMs < 100) { return leftMs }; return 100 }())
-		if ((chunk == nil) || (alLen(chunk) == 0)) {
-			return true
-		} else {
-			return lingerDrainLoop(fd, deadlineNs)
-		}
-	}
-}
-
-// Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
-// answer unless the client already closed), and notifies reaper before exiting.
+// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 // local
 // !caps: (!io !actors !e)
 func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpReaperMsg]) AlSym {
-	{
-		tag := connServeLoop(fd, "", 0, handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
-		if (alEq(tag, alSym("eof")) || alEq(tag, alSym("eof-partial"))) {
-			_ = nil
-		} else {
-			lingerDrain(fd, 0)
-		}
-	}
+	connServeLoop(fd, "", 0, handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
 	net.acrTcpClose(fd)
 	send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 	return alSym("ok")
@@ -3612,7 +3952,7 @@ func reaperDrainFinish[H any](held []H) bool {
 // Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
 // 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
 // twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
-// exits are tracked as usual. Other requests are set aside for reaper-drain-finish.
+// exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
 // Returns the updated active map.
 // local
 // !caps: (!io !actors)
@@ -3661,6 +4001,10 @@ func reaperDrain[M any, A any, H any](active map[AlPid[M]]int64, pending int64, 
 				} else {
 					return reaperDrain(active, pending, acked, deadlineNs, held)
 				}
+			} else if (pairp(msg) && alEq(alHead(msg), alSym("track-writer"))) {
+				wpid := nth(1, msg)
+				monitor(wpid)
+				return reaperDrain(alPut(active, wpid, -1), pending, acked, deadlineNs, held)
 			} else {
 				return reaperDrain(active, pending, acked, deadlineNs, alCons(msg, held))
 			}
@@ -4189,12 +4533,38 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 	panic("non-exhaustive")
 }
 
-// Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
-// connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
-// gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
+// Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
+// most recent stream writer that took over the connection's TLS state (nil when none did). The serve
+// loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
+// local
+// !caps: !actors
+func tlsDrainTaken(last *AlPid[TlsStreamCmd]) *AlPid[TlsStreamCmd] {
+	w := func() any {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(TlsStreamTaken); ok {
+				wpid := __xar_v.Writer
+				_ = wpid
+				return wpid
+			}
+			return nil
+		}
+	}()
+	if (w == nil) {
+		return last
+	} else {
+		return tlsDrainTaken(w)
+	}
+}
+
+// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 // local
 // !caps: (!io !actors !e)
-func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, gate0 *AlPid[TlsGateCmd], epoch int64) *tls.Tlsconnection {
+func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, reaper AlPid[HttpsReaperMsg]) *tls.Tlsconnection {
 	if (remReqs <= 0) {
 		return conn
 	} else {
@@ -4213,42 +4583,32 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 				return c1
 			}
 		} else {
-			var me AlPid[TlsGateAns] = self()
-			gate := func() any { if (gate0 == nil) { return tlsGateSpawn(me) }; return gate0 }()
 			req1 := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
 			nextBuf := alAt(rr, 3)
 			ka := alAnd(alGet(req1, alSym(":keep-alive")), func() any { return (remReqs > 1) })
 			req2 := func() any { if alEq(alGet(req1, alSym(":keep-alive")), ka) { return req1 }; return alPut(req1, alSym(":keep-alive"), ka) }()
-			req := alPut(alPut(alPut(req2, alSym(":tls-owner"), me), alSym(":tls-gate"), gate), alSym(":tls-epoch"), epoch)
+			req := alPut(alPut(req2, alSym(":tls-reaper"), reaper), alSym(":tls-owner"), self())
 			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
 			resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
-			tmo := alGet(cfg, alSym(":write-timeout-ms"))
-			nonce := sysTimeNs()
-			closed := tlsGateRequest(
-				gate,
-				TlsGateClose{ReplyTo: me, Epoch: epoch, Nonce: nonce},
-				epoch,
-				nonce,
-				func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-				tlsConnFd(c1),
-			)
-			outcome := alAt(closed, 0)
-			if alEq(outcome, alSym("done")) {
-				cf := alAt(closed, 1)
-				if (cf == nil) {
-					return nil
-				} else if (alTruthy(ka) &&
-					alTruthy(alAt(closed, 2)) &&
-					mapp(resp) &&
-					alTruthy(alGet(resp, alSym(":streamed"))) &&
-					alTruthy(alGet(resp, alSym(":keep-alive")))) {
-					return httpsConnServeLoop(cf, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
+			taken := tlsDrainTaken(nil)
+			if (mapp(resp) && alTruthy(alGet(resp, alSym(":streamed")))) {
+				c2 := func() any { if alHas(resp, alSym(":tls-conn")) { return alGet(resp, alSym(":tls-conn")) }; return nil }()
+				if (alTruthy(ka) && alTruthy(alGet(resp, alSym(":keep-alive"))) && (!(c2 == nil))) {
+					if ((!(taken == nil)) &&
+						(!(alHas(resp, alSym(":tls-reaped")) && alTruthy(alGet(resp, alSym(":tls-reaped")))))) {
+						tlsWriterReap(taken)
+					}
+					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), reaper)
+				} else if (!(c2 == nil)) {
+					return c2
 				} else {
-					return cf
+					if (!(taken == nil)) {
+						send(taken, TlsStreamCancel{})
+					}
+					return nil
 				}
-			} else if (!(alEq(outcome, alSym("free")))) {
-				return nil
-			} else if (mapp(resp) && alTruthy(alGet(resp, alSym(":streamed")))) {
+			} else if (!(taken == nil)) {
+				send(taken, TlsStreamCancel{})
 				return nil
 			} else if mapp(resp) {
 				ka2 := alAnd(
@@ -4262,7 +4622,7 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 				if (c2 == nil) {
 					return nil
 				} else if alTruthy(ka2) {
-					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
+					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), reaper)
 				} else {
 					return c2
 				}
@@ -4275,7 +4635,7 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 
 // Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 // already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-// keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
+// keep-alive requests, sends close_notify, and notifies the reaper.
 // local
 // !caps: (!io !fs-ro !actors !e)
 func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
@@ -4291,14 +4651,13 @@ func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, ha
 			handler,
 			cfg,
 			alGet(cfg, alSym(":max-keep-alive-requests")),
-			nil,
-			1,
+			reaper,
 		)
 		if (!(finalConn == nil)) {
-			tls.acrTlsCloseNotify(finalConn)
-			lingerDrain(cfd, 20)
+			tls.acrTlsClose(finalConn)
+		} else {
+			net.acrTcpClose(cfd)
 		}
-		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 		return alSym("ok")
 	}
@@ -4307,7 +4666,7 @@ func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, ha
 // Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
 // local
 // !caps: (!io !actors)
-func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64) bool {
+func httpsReaperAwaitDowns(active map[AlPid[HttpsTracked]]int64, deadlineNs int64) bool {
 	if (alLen(active) == 0) {
 		return true
 	} else {
@@ -4337,11 +4696,11 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64
 	}
 }
 
-// Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
-// so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
+// Connection spawner & crash-cleanup reaper for HTTPS connections.
+// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpsTracked]]int64) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-fd"))) {
 		cfd := nth(1, msg)
@@ -4353,6 +4712,10 @@ func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func
 		)
 		monitor(cpid)
 		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("track-writer"))) {
+		wpid := nth(1, msg)
+		monitor(wpid)
+		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, alPut(active, wpid, -1))
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
@@ -4361,8 +4724,9 @@ func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
 		if alHas(active, cpid) {
-			if (!(alEq(reason, alSym("normal")))) {
-				net.acrTcpClose(alGet(active, cpid))
+			cfd := alGet(active, cpid)
+			if ((!(alEq(reason, alSym("normal")))) && (cfd >= 0)) {
+				net.acrTcpClose(cfd)
 			}
 			return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, alDel(active, cpid))
 		} else {
@@ -5015,10 +5379,12 @@ func poolExpireEntries(entries []struct{ Head int64; Tail int64 }, now int64, st
 	}
 }
 
-// Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
-type HttpPoolPending = map[AlPid[HttpPoolReply]]struct{ Head int64; Tail int64 }
+// Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+// Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+type HttpPoolPending = map[AlPid[HttpPoolReply]][]any
 
-// Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+// Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+// Checkout reconciliation, explicit release and graceful stop still close immediately.
 // local
 // !caps: !io
 func poolExpirePending(pending HttpPoolPending, keys []AlPid[HttpPoolReply], now int64, stop bool) HttpPoolPending {
@@ -5026,8 +5392,8 @@ func poolExpirePending(pending HttpPoolPending, keys []AlPid[HttpPoolReply], now
 		return pending
 	} else {
 		entry := alGet(pending, alHead(keys))
-		if (alTruthy(stop) || (alTail(entry) <= now)) {
-			net.acrTcpClose(alHead(entry))
+		if (alTruthy(stop) || (alWrap((alAt(entry, 1) + 30000000000)) <= now)) {
+			net.acrTcpClose(alAt(entry, 0))
 			return poolExpirePending(alDel(pending, alHead(keys)), alTail(keys), now, stop)
 		} else {
 			return poolExpirePending(pending, alTail(keys), now, stop)
@@ -5076,14 +5442,32 @@ func poolExchange(fd int64, wire string, method string, timeoutMs int64) []any {
 	}
 }
 
+// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+// local
+// !caps: !io
+func poolPopLive(entries []struct{ Head int64; Tail int64 }, now int64) struct{ Head *int64; Tail []struct{ Head int64; Tail int64 } } {
+	if (entries == nil) {
+		return alCons(nil, nil)
+	} else if (alTail(alHead(entries)) <= now) {
+		net.acrTcpClose(alHead(alHead(entries)))
+		return poolPopLive(alTail(entries), now)
+	} else {
+		return alCons(alHead(alHead(entries)), alTail(entries))
+	}
+}
+
 // Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+// Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+// full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
 // local
 // !caps: (!io !actors)
-func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending HttpPoolPending, hits int64, misses int64) AlSym {
+func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending HttpPoolPending, hits int64, misses int64, sweepCnt int64, seq int64) AlSym {
 	got := recvTimeout(1000)
 	now := net.acrMonotonicNs()
-	idle := poolExpireIdle(oldIdle, mapKeys(oldIdle), now, nil)
-	pending := poolExpirePending(oldPending, mapKeys(oldPending), now, nil)
+	sweepDue := ((got == nil) || (sweepCnt >= 63))
+	nextSweep := func() any { if alTruthy(sweepDue) { return 0 }; return alWrap((sweepCnt + 1)) }()
+	idle := func() any { if (alTruthy(sweepDue) && (alLen(oldIdle) > 0)) { return poolExpireIdle(oldIdle, mapKeys(oldIdle), now, nil) }; return oldIdle }()
+	pending := func() any { if (alTruthy(sweepDue) && (alLen(oldPending) > 0)) { return poolExpirePending(oldPending, mapKeys(oldPending), now, nil) }; return oldPending }()
 	__xar_m := func() any { if (got == nil) { return nil }; return alTail(got) }()
 	if __xar_v, ok := __xar_m.(HttpPoolCheckout); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5095,33 +5479,66 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		deadline := __xar_v.Deadline
 		_ = deadline
 		entries := alMapGetOr(idle, key, nil)
-		cached := func() any { if ((entries == nil) || (now >= deadline)) { return nil }; return alHead(entries) }()
+		popped := func() any { if ((entries == nil) || (now >= deadline)) { return alCons(nil, entries) }; return poolPopLive(entries, now) }()
+		cached := alHead(popped)
+		remEntries := alTail(popped)
 		rest := func() any {
-			if (cached == nil) {
+			if (entries == nil) {
 				return idle
-			} else if (alTail(entries) == nil) {
+			} else if (remEntries == nil) {
 				return alDel(idle, key)
+			} else if ((cached == nil) && (now >= deadline)) {
+				return idle
 			} else {
-				return alPut(idle, key, alTail(entries))
+				return alPut(idle, key, remEntries)
 			}
 		}()
+		prevPend := alMapGetOr(pending, replyTo, nil)
+		pending1 := func() any {
+			if (prevPend == nil) {
+				return pending
+			} else {
+				net.acrTcpClose(alAt(prevPend, 0))
+				return alDel(pending, replyTo)
+			}
+		}()
+		nextSeq := func() any { if (cached == nil) { return seq }; return alWrap((seq + 1)) }()
+		nextPending := func() any { if (cached == nil) { return pending1 }; return alPut(pending1, replyTo, []any{cached, deadline, nextSeq}) }()
 		send(
 			replyTo,
-			HttpPoolSocket{From: self(), Nonce: nonce, Fd: func() any { if (cached == nil) { return nil }; return alHead(cached) }()},
+			HttpPoolSocket{From: self(), Nonce: nonce, ClaimNonce: func() any { if (cached == nil) { return 0 }; return nextSeq }(), Fd: cached},
 		)
-		return poolActorLoop(
-			limit,
-			idleNs,
-			rest,
-			func() any { if (cached == nil) { return pending }; return alPut(pending, replyTo, alCons(alHead(cached), deadline)) }(),
-			hits,
-			misses,
-		)
+		return poolActorLoop(limit, idleNs, rest, nextPending, hits, misses, nextSweep, nextSeq)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolClaim); ok {
 		replyTo := __xar_v.ReplyTo
 		_ = replyTo
-		return poolActorLoop(limit, idleNs, idle, alDel(pending, replyTo), hits, misses)
+		claimNonce := __xar_v.ClaimNonce
+		_ = claimNonce
+		cur := alMapGetOr(pending, replyTo, nil)
+		return poolActorLoop(
+			limit,
+			idleNs,
+			idle,
+			func() any { if ((!(cur == nil)) && (alAt(cur, 2) == claimNonce)) { return alDel(pending, replyTo) }; return pending }(),
+			hits,
+			misses,
+			nextSweep,
+			seq,
+		)
+	}
+	if __xar_v, ok := __xar_m.(HttpPoolRelease); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		claimNonce := __xar_v.ClaimNonce
+		_ = claimNonce
+		cur := alMapGetOr(pending, replyTo, nil)
+		if ((!(cur == nil)) && (alAt(cur, 2) == claimNonce)) {
+			net.acrTcpClose(alAt(cur, 0))
+			return poolActorLoop(limit, idleNs, idle, alDel(pending, replyTo), hits, misses, nextSweep, seq)
+		} else {
+			return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq)
+		}
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolCheckin); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5137,8 +5554,19 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		miss := __xar_v.Miss
 		_ = miss
 		entries := alMapGetOr(idle, key, nil)
-		retain := ((!(fd == nil)) && (idleNs > 0) && (alLen(entries) < limit))
-		nextIdle := func() any { if alTruthy(retain) { return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), entries)) }; return idle }()
+		live := func() any { if ((!(fd == nil)) && (idleNs > 0) && (alLen(entries) >= limit)) { return poolExpireEntries(entries, now, nil) }; return entries }()
+		retain := ((!(fd == nil)) && (idleNs > 0) && (alLen(live) < limit))
+		nextIdle := func() any {
+			if alTruthy(retain) {
+				return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), live))
+			} else if ((!(entries == nil)) && (live == nil)) {
+				return alDel(idle, key)
+			} else if ((!(entries == nil)) && (alLen(live) < alLen(entries))) {
+				return alPut(idle, key, live)
+			} else {
+				return idle
+			}
+		}()
 		if ((!(fd == nil)) && (!alTruthy(retain))) {
 			net.acrTcpClose(fd)
 		}
@@ -5150,6 +5578,8 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 			pending,
 			func() any { if alTruthy(hit) { return alWrap((hits + 1)) }; return hits }(),
 			func() any { if alTruthy(miss) { return alWrap((misses + 1)) }; return misses }(),
+			nextSweep,
+			seq,
 		)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolStats); ok {
@@ -5157,15 +5587,17 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		_ = replyTo
 		nonce := __xar_v.Nonce
 		_ = nonce
+		sIdle := func() any { if ((!alTruthy(sweepDue)) && (alLen(idle) > 0)) { return poolExpireIdle(idle, mapKeys(idle), now, nil) }; return idle }()
+		sPending := func() any { if ((!alTruthy(sweepDue)) && (alLen(pending) > 0)) { return poolExpirePending(pending, mapKeys(pending), now, nil) }; return pending }()
 		send(
 			replyTo,
 			HttpPoolCounts{From: self(), Nonce: nonce, Counts: map[any]any{
 				alSym("hits"): hits,
 				alSym("misses"): misses,
-				alSym("idle"): poolIdleCount(idle, mapKeys(idle)),
+				alSym("idle"): poolIdleCount(sIdle, mapKeys(sIdle)),
 			}},
 		)
-		return poolActorLoop(limit, idleNs, idle, pending, hits, misses)
+		return poolActorLoop(limit, idleNs, sIdle, sPending, hits, misses, 0, seq)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolStop); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5177,7 +5609,7 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		send(replyTo, HttpPoolStopped{From: self(), Nonce: nonce})
 		return alSym("stopped")
 	}
-	return poolActorLoop(limit, idleNs, idle, pending, hits, misses)
+	return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq)
 }
 
 // Rejects caller-controlled framing and connection headers, including case aliases and lists.
@@ -5187,10 +5619,14 @@ func poolHeadersSafeP[K any, U any](headers map[K]U, keys []K) bool {
 		return true
 	} else {
 		name := asciiLower(trimOws(alStr(alHead(keys))))
-		return ((!(alEqual(name, "transfer-encoding") ||
+		return alAnd(
+			(!(alEqual(name, "transfer-encoding") ||
 				alEqual(name, "content-length") ||
-				alEqual(name, "connection"))) &&
-			alTruthy(poolHeadersSafeP(headers, alTail(keys))))
+				alEqual(name, "connection"))),
+			func() any {
+				return poolHeadersSafeP(headers, alTail(keys))
+			},
+		)
 	}
 }
 
@@ -5279,7 +5715,16 @@ func acrHttpPoolStart(maxIdlePerHost int64, idleTimeoutMs int64) AlPid[HttpPoolC
 	}()
 	return spawn(
 		func() any {
-			return poolActorLoop(maxIdlePerHost, alWrap((idleMs * 1000000)), map[any]any{}, map[any]any{}, 0, 0)
+			return poolActorLoop(
+				maxIdlePerHost,
+				alWrap((idleMs * 1000000)),
+				map[any]any{},
+				map[any]any{},
+				0,
+				0,
+				0,
+				0,
+			)
 		},
 		nil,
 	)
@@ -5320,16 +5765,20 @@ func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port in
 				_ = from
 				tag := __xar_v.Nonce
 				_ = tag
+				claimNonce := __xar_v.ClaimNonce
+				_ = claimNonce
 				fd := __xar_v.Fd
 				_ = fd
 				if (alEqual(from, pool) && (tag == nonce)) {
-					if (net.acrMonotonicNs() >= deadline) {
+					if (net.acrMonotonicNs() >= alWrap((deadline - 50000000))) {
 						if (!(fd == nil)) {
-							net.acrTcpClose(fd)
+							send(pool, HttpPoolRelease{ReplyTo: self(), ClaimNonce: claimNonce})
 						}
 						return nil
 					} else {
-						send(pool, HttpPoolClaim{ReplyTo: self()})
+						if (!(fd == nil)) {
+							send(pool, HttpPoolClaim{ReplyTo: self(), ClaimNonce: claimNonce})
+						}
 						return poolCallerExchange(pool, key, fd, host, port, method, wire, ioMs)
 					}
 				}
