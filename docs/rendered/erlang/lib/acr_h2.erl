@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 205 fns, 40 structs | 80 effectful]
+% [Alien pure view (erlang) | 225 fns, 41 structs | 95 effectful]
 % effects: spawn=12
 -module(acr_h2).
--export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
+-export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
 
 %% Decoded RFC 9113 HTTP/2 frame header and payload bytes.
 -record(h2frame, {ftype, flags, stream_id, payload}).
@@ -21,8 +21,10 @@
 %% Outstanding client PING keyed by opaque payload; a nil reply-to marks a timed-out (stale) waiter.
 -record(h2pingwait, {token, reply_to}).
 
-%% Complete client coordinator state threaded through its actor loop.
--record(h2clistate, {writer, authority, scheme, next_sid, last_sent, hpack, streams, queue, pings, ping_seq, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, peer_init_win, peer_max_frame, peer_hdr_tbl, peer_max_streams, got_settings, goaway_recvd, max_body}).
+%% Complete client coordinator state threaded through its actor loop; ctl-pending counts control
+%% replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames received,
+%% and rd-consumed counts frames awaiting a reader credit refill.
+-record(h2clistate, {writer, reader, authority, scheme, next_sid, last_sent, hpack, streams, queue, pings, ping_seq, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, peer_init_win, peer_max_frame, peer_hdr_tbl, peer_max_streams, got_settings, goaway_recvd, max_body, ctl_pending, ctl_recv, rd_consumed}).
 
 %% Handle to a multiplexed HTTP/2 client connection.
 -record(h2client, {coord, authority, scheme}).
@@ -34,8 +36,11 @@
 -record(h2srvstream, {method, path, scheme, authority, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed}).
 
 %% Complete server connection coordinator state; active maps a stream ID to a bit set
-%% (1 = stream open until its response ends or it is reset, 2 = handler still running).
--record(h2srvstate, {writer, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams}).
+%% (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+%% the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+%% control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+%% received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+-record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed}).
 
 %% Running multiplexed HTTP/2 server handle.
 -record(h2server, {lfd, port, mgr}).
@@ -103,7 +108,7 @@
 %% -type h2result() :: {h2ok, integer(), #{string() => string()}, string(), integer(), #{string() => string()}} | {h2streamreset, integer(), integer()} | {h2goawayerr, integer(), integer(), string()} | {h2err, string()}.
 
 %% Commands accepted by a connection's dedicated writer actor.
-%% -type h2writercmd() :: {h2wsendraw, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
+%% -type h2writercmd() :: {h2wsendraw, string()} | {h2wsendctl, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoaway, integer(), integer(), string()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
 
 %% Synchronous completion acknowledgement from the writer actor on shutdown.
 %% -type h2writerack() :: {h2wdone, pid()}.
@@ -112,10 +117,14 @@
 %% -type h2clientreply() :: {h2streamstarted, pid(), integer()} | {h2streamdone, pid(), integer(), h2result()} | {h2pingstarted, pid(), integer()} | {h2pingans, pid(), integer(), string() | nil} | {h2resetans, pid(), boolean()} | {h2closeans, pid(), boolean()}.
 
 %% Commands, writer events, and incoming frame events handled by the client coordinator actor.
-%% -type h2clientcmd() :: {h2clireq, pid(), string(), string(), #{string() => string()}, string()} | {h2cliping, pid(), string()} | {h2clipingcancel, integer()} | {h2clireset, pid(), integer(), integer()} | {h2clicancel, integer()} | {h2cliclose, pid()} | {h2cliwriterev, integer(), integer()} | {h2cliinframe, h2frame()} | {h2cliinerr, integer(), string()} | {h2cliineof}.
+%% -type h2clientcmd() :: {h2clireq, pid(), string(), string(), #{string() => string()}, string()} | {h2cliping, pid(), string()} | {h2clipingcancel, integer()} | {h2clireset, pid(), integer(), integer()} | {h2clicancel, integer()} | {h2cliclose, pid()} | {h2cliwriterev, integer(), integer()} | {h2clictlack} | {h2cliinframe, h2frame()} | {h2cliinerr, integer(), string()} | {h2cliineof}.
 
 %% Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
-%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvhandlerdone, integer()} | {h2srvstopconn}.
+%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvhandlerdone, integer()} | {h2srvstopconn}.
+
+%% Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+%% so a flood cannot grow the coordinator mailbox without limit.
+%% -type h2readermsg() :: {h2rdcredit, integer()} | {h2rdstop}.
 
 %% Signal from a handler actor to its watcher that the response was handed to the writer.
 %% -type h2handlerwatchmsg() :: {h2handlerfin}.
@@ -216,10 +225,12 @@ h2pingwait_with_token(Rec, Val) -> Rec#h2pingwait{token = Val}.
 h2pingwait_reply_to(#h2pingwait{reply_to = Val}) -> Val.
 h2pingwait_with_reply_to(Rec, Val) -> Rec#h2pingwait{reply_to = Val}.
 
-make_h2clistate(Writer, Authority, Scheme, NextSid, LastSent, Hpack, Streams, Queue, Pings, PingSeq, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, PeerInitWin, PeerMaxFrame, PeerHdrTbl, PeerMaxStreams, GotSettings, GoawayRecvd, MaxBody) -> #h2clistate{writer = Writer, authority = Authority, scheme = Scheme, next_sid = NextSid, last_sent = LastSent, hpack = Hpack, streams = Streams, queue = Queue, pings = Pings, ping_seq = PingSeq, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, peer_max_streams = PeerMaxStreams, got_settings = GotSettings, goaway_recvd = GoawayRecvd, max_body = MaxBody}.
+make_h2clistate(Writer, Reader, Authority, Scheme, NextSid, LastSent, Hpack, Streams, Queue, Pings, PingSeq, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, PeerInitWin, PeerMaxFrame, PeerHdrTbl, PeerMaxStreams, GotSettings, GoawayRecvd, MaxBody, CtlPending, CtlRecv, RdConsumed) -> #h2clistate{writer = Writer, reader = Reader, authority = Authority, scheme = Scheme, next_sid = NextSid, last_sent = LastSent, hpack = Hpack, streams = Streams, queue = Queue, pings = Pings, ping_seq = PingSeq, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, peer_max_streams = PeerMaxStreams, got_settings = GotSettings, goaway_recvd = GoawayRecvd, max_body = MaxBody, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed}.
 h2clistate_p(X) -> is_record(X, h2clistate).
 h2clistate_writer(#h2clistate{writer = Val}) -> Val.
 h2clistate_with_writer(Rec, Val) -> Rec#h2clistate{writer = Val}.
+h2clistate_reader(#h2clistate{reader = Val}) -> Val.
+h2clistate_with_reader(Rec, Val) -> Rec#h2clistate{reader = Val}.
 h2clistate_authority(#h2clistate{authority = Val}) -> Val.
 h2clistate_with_authority(Rec, Val) -> Rec#h2clistate{authority = Val}.
 h2clistate_scheme(#h2clistate{scheme = Val}) -> Val.
@@ -262,6 +273,12 @@ h2clistate_goaway_recvd(#h2clistate{goaway_recvd = Val}) -> Val.
 h2clistate_with_goaway_recvd(Rec, Val) -> Rec#h2clistate{goaway_recvd = Val}.
 h2clistate_max_body(#h2clistate{max_body = Val}) -> Val.
 h2clistate_with_max_body(Rec, Val) -> Rec#h2clistate{max_body = Val}.
+h2clistate_ctl_pending(#h2clistate{ctl_pending = Val}) -> Val.
+h2clistate_with_ctl_pending(Rec, Val) -> Rec#h2clistate{ctl_pending = Val}.
+h2clistate_ctl_recv(#h2clistate{ctl_recv = Val}) -> Val.
+h2clistate_with_ctl_recv(Rec, Val) -> Rec#h2clistate{ctl_recv = Val}.
+h2clistate_rd_consumed(#h2clistate{rd_consumed = Val}) -> Val.
+h2clistate_with_rd_consumed(Rec, Val) -> Rec#h2clistate{rd_consumed = Val}.
 
 make_h2client(Coord, Authority, Scheme) -> #h2client{coord = Coord, authority = Authority, scheme = Scheme}.
 h2client_p(X) -> is_record(X, h2client).
@@ -302,10 +319,12 @@ h2srvstream_with_recv_win(Rec, Val) -> Rec#h2srvstream{recv_win = Val}.
 h2srvstream_recv_consumed(#h2srvstream{recv_consumed = Val}) -> Val.
 h2srvstream_with_recv_consumed(Rec, Val) -> Rec#h2srvstream{recv_consumed = Val}.
 
-make_h2srvstate(Writer, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams) -> #h2srvstate{writer = Writer, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams}.
+make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed}.
 h2srvstate_p(X) -> is_record(X, h2srvstate).
 h2srvstate_writer(#h2srvstate{writer = Val}) -> Val.
 h2srvstate_with_writer(Rec, Val) -> Rec#h2srvstate{writer = Val}.
+h2srvstate_reader(#h2srvstate{reader = Val}) -> Val.
+h2srvstate_with_reader(Rec, Val) -> Rec#h2srvstate{reader = Val}.
 h2srvstate_hpack(#h2srvstate{hpack = Val}) -> Val.
 h2srvstate_with_hpack(Rec, Val) -> Rec#h2srvstate{hpack = Val}.
 h2srvstate_streams(#h2srvstate{streams = Val}) -> Val.
@@ -336,6 +355,16 @@ h2srvstate_max_body(#h2srvstate{max_body = Val}) -> Val.
 h2srvstate_with_max_body(Rec, Val) -> Rec#h2srvstate{max_body = Val}.
 h2srvstate_max_streams(#h2srvstate{max_streams = Val}) -> Val.
 h2srvstate_with_max_streams(Rec, Val) -> Rec#h2srvstate{max_streams = Val}.
+h2srvstate_buffered(#h2srvstate{buffered = Val}) -> Val.
+h2srvstate_with_buffered(Rec, Val) -> Rec#h2srvstate{buffered = Val}.
+h2srvstate_buf_max(#h2srvstate{buf_max = Val}) -> Val.
+h2srvstate_with_buf_max(Rec, Val) -> Rec#h2srvstate{buf_max = Val}.
+h2srvstate_ctl_pending(#h2srvstate{ctl_pending = Val}) -> Val.
+h2srvstate_with_ctl_pending(Rec, Val) -> Rec#h2srvstate{ctl_pending = Val}.
+h2srvstate_ctl_recv(#h2srvstate{ctl_recv = Val}) -> Val.
+h2srvstate_with_ctl_recv(Rec, Val) -> Rec#h2srvstate{ctl_recv = Val}.
+h2srvstate_rd_consumed(#h2srvstate{rd_consumed = Val}) -> Val.
+h2srvstate_with_rd_consumed(Rec, Val) -> Rec#h2srvstate{rd_consumed = Val}.
 
 make_h2server(Lfd, Port, Mgr) -> #h2server{lfd = Lfd, port = Port, mgr = Mgr}.
 h2server_p(X) -> is_record(X, h2server).
@@ -2025,7 +2054,8 @@ hpack_decode_emit(Ctx, Block, Pos, Blen, Name, Val, Acc, Used) ->
         false -> hpack_decode_loop(Ctx, Block, Pos, Blen, nil, al_cons(al_cons(Name, Val), Acc), Used1)
     end.
 
-%% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
+%% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
+%% the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 % local
 % -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()}), integer()) -> hpackdecoderes().
 hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc, Used) ->
@@ -2333,6 +2363,37 @@ make_req_map(Method, Path, Scheme, Authority, Headers, Trailers, Body) ->
 acr_h2_default_max_body() ->
     16777216.
 
+%% Aggregate request-body bytes one connection may buffer across all of its streams before the server
+%% withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
+% -spec acr_h2_max_conn_buffer() -> integer().
+acr_h2_max_conn_buffer() ->
+    16777216.
+
+%% Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
+%% has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
+%% ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
+% -spec acr_h2_max_pending_ctl() -> integer().
+acr_h2_max_pending_ctl() ->
+    128.
+
+%% PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
+%% flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
+% -spec acr_h2_max_ctl_frames() -> integer().
+acr_h2_max_ctl_frames() ->
+    1024.
+
+%% Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
+%% coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
+% -spec acr_h2_reader_window() -> integer().
+acr_h2_reader_window() ->
+    64.
+
+%% Frames a coordinator consumes before granting the reader another batch of credit.
+% local
+% -spec reader_refill() -> integer().
+reader_refill() ->
+    32.
+
 %% Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
 % local
 % -spec hdr_name_ok_loop(string(), integer(), integer()) -> boolean().
@@ -2567,7 +2628,8 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
         end
     end.
 
-%% Apply the required pseudo-header rules once all fields of a block were validated.
+%% Apply the required pseudo-header rules once all fields of a block were validated, joining any
+%% repeated field exactly once.
 % local
 % -spec finish_parsed_headers(h2parsedheaders(), integer(), #{string() => boolean()}) -> h2parsedheaders().
 finish_parsed_headers(Ph, Mode, Seen) ->
@@ -2748,6 +2810,23 @@ writer_notify(Ws, Sid, Kind) ->
     end,
     case (not (Co =:= nil orelse Co =:= [])) of
         true -> (Co ! {h2cliwriterev, Sid, Kind});
+        false -> nil
+    end,
+    true.
+
+%% Tell the owning coordinator that one control reply left the writer, returning its credit.
+% local
+% !caps: !actors
+% -spec writer_ctl_ack(h2wstate()) -> boolean().
+writer_ctl_ack(Ws) ->
+    So = h2wstate_srv_owner(Ws),
+    Co = h2wstate_cli_owner(Ws),
+    case (not (So =:= nil orelse So =:= [])) of
+        true -> (So ! {h2srvctlack});
+        false -> nil
+    end,
+    case (not (Co =:= nil orelse Co =:= [])) of
+        true -> (Co ! {h2clictlack});
         false -> nil
     end,
     true.
@@ -2985,6 +3064,9 @@ writer_ack(ReplyTo) ->
 h2_writer_loop(Ws) ->
     receive
         {h2wsendraw, Wire} -> h2_writer_loop(writer_write(Ws, Wire, 15000));
+        {h2wsendctl, Wire_1} -> Ws1 = writer_write(Ws, Wire_1, 15000),
+        writer_ctl_ack(Ws1),
+        h2_writer_loop(Ws1);
         {h2wopenstream, Sid} -> case al_truthy(h2wstate_closed(Ws)) of
             true -> h2_writer_loop(Ws);
             false -> h2_writer_loop(h2wstate_with_swins(Ws, al_put(h2wstate_swins(Ws), Sid, h2wstate_peer_init_win(Ws))))
@@ -3028,8 +3110,9 @@ h2_writer_loop(Ws) ->
             true -> h2_writer_loop(writer_drop_stream(writer_write(Ws, acr_h2_frame_rst_stream(Sid_6, ErrCode_1), 5000), Sid_6));
             false -> h2_writer_loop(Ws)
         end;
-        {h2wgoawayandclose, LastSid, ErrCode_2, Debug, ReplyTo} -> Ws1 = writer_write(Ws, acr_h2_frame_goaway(LastSid, ErrCode_2, Debug), 3000),
-        writer_fail(Ws1),
+        {h2wgoaway, LastSid, ErrCode_2, Debug} -> h2_writer_loop(writer_write(Ws, acr_h2_frame_goaway(LastSid, ErrCode_2, Debug), 3000));
+        {h2wgoawayandclose, LastSid_1, ErrCode_3, Debug_1, ReplyTo} -> Ws1_1 = writer_write(Ws, acr_h2_frame_goaway(LastSid_1, ErrCode_3, Debug_1), 3000),
+        writer_fail(Ws1_1),
         writer_ack(ReplyTo),
         closed;
         {h2wstop, ReplyTo_1} -> writer_fail(Ws),
@@ -3065,42 +3148,72 @@ read_frame_from_transport(Tr, Buf, MaxFrame) ->
         _ -> nil
     end.
 
-%% Reader actor for a client connection: pushes decoded frames to the client coordinator.
+%% Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+%% stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+%% connection; the timeout is only a last resort for a coordinator that died without one.
 % local
-% !caps: (!io !actors)
-% -spec h2_cli_reader_loop(h2transport(), string(), integer(), pid()) -> atom().
-h2_cli_reader_loop(Tr, Buf, MaxFrame, Coord) ->
-    R = read_frame_from_transport(Tr, Buf, MaxFrame),
-    Tag = readframeres_tag(R),
-    Mframe = readframeres_frame(R),
-    case ((Tag =:= ok) andalso (not (Mframe =:= nil orelse Mframe =:= []))) of
-        true -> (Coord ! {h2cliinframe, Mframe}),
-        h2_cli_reader_loop(Tr, readframeres_rest(R), MaxFrame, Coord);
-        false -> case (Tag =:= err) of
-            true -> (Coord ! {h2cliinerr, readframeres_err_code(R), readframeres_err_detail(R)}),
-            err;
-            false -> (Coord ! {h2cliineof}),
-            eof
-        end
+% !caps: !actors
+% -spec reader_await_credit(integer()) -> integer().
+reader_await_credit(Credits) ->
+    case (Credits > 0) of
+        true -> Credits;
+        false ->
+            receive
+                {h2rdcredit, N} -> al_wrap((Credits + N));
+                {h2rdstop} -> -1
+            after 30000 ->
+                1
+            end
     end.
 
-%% Reader actor for a server connection: pushes decoded frames to the server coordinator.
+%% Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
+%% than acr-h2-reader-window ahead of it.
 % local
 % !caps: (!io !actors)
-% -spec h2_srv_reader_loop(h2transport(), string(), integer(), pid()) -> atom().
-h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord) ->
-    R = read_frame_from_transport(Tr, Buf, MaxFrame),
-    Tag = readframeres_tag(R),
-    Mframe = readframeres_frame(R),
-    case ((Tag =:= ok) andalso (not (Mframe =:= nil orelse Mframe =:= []))) of
-        true -> (Coord ! {h2srvinframe, Mframe}),
-        h2_srv_reader_loop(Tr, readframeres_rest(R), MaxFrame, Coord);
-        false -> case (Tag =:= err) of
-            true -> (Coord ! {h2srvinerr, readframeres_err_code(R), readframeres_err_detail(R)}),
-            err;
-            false -> (Coord ! {h2srvineof}),
-            eof
-        end
+% -spec h2_cli_reader_loop(h2transport(), string(), integer(), pid(), integer()) -> atom().
+h2_cli_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
+    Cr = reader_await_credit(Credits),
+    case (Cr < 0) of
+        true -> stopped;
+        false ->
+            R = read_frame_from_transport(Tr, Buf, MaxFrame),
+            Tag = readframeres_tag(R),
+            Mframe = readframeres_frame(R),
+            case ((Tag =:= ok) andalso (not (Mframe =:= nil orelse Mframe =:= []))) of
+                true -> (Coord ! {h2cliinframe, Mframe}),
+                h2_cli_reader_loop(Tr, readframeres_rest(R), MaxFrame, Coord, al_wrap((Cr - 1)));
+                false -> case (Tag =:= err) of
+                    true -> (Coord ! {h2cliinerr, readframeres_err_code(R), readframeres_err_detail(R)}),
+                    err;
+                    false -> (Coord ! {h2cliineof}),
+                    eof
+                end
+            end
+    end.
+
+%% Reader actor for a server connection: pushes decoded frames to the server coordinator, never more
+%% than acr-h2-reader-window ahead of it.
+% local
+% !caps: (!io !actors)
+% -spec h2_srv_reader_loop(h2transport(), string(), integer(), pid(), integer()) -> atom().
+h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
+    Cr = reader_await_credit(Credits),
+    case (Cr < 0) of
+        true -> stopped;
+        false ->
+            R = read_frame_from_transport(Tr, Buf, MaxFrame),
+            Tag = readframeres_tag(R),
+            Mframe = readframeres_frame(R),
+            case ((Tag =:= ok) andalso (not (Mframe =:= nil orelse Mframe =:= []))) of
+                true -> (Coord ! {h2srvinframe, Mframe}),
+                h2_srv_reader_loop(Tr, readframeres_rest(R), MaxFrame, Coord, al_wrap((Cr - 1)));
+                false -> case (Tag =:= err) of
+                    true -> (Coord ! {h2srvinerr, readframeres_err_code(R), readframeres_err_detail(R)}),
+                    err;
+                    false -> (Coord ! {h2srvineof}),
+                    eof
+                end
+            end
     end.
 
 %% Sum the byte lengths of a list of header block fragments.
@@ -3145,13 +3258,125 @@ active_clear(Act, Sid, Bit) ->
 srv_idle_p(Ss, Sid) ->
     (((Sid band 1) =:= 0) orelse (Sid > h2srvstate_last_sid(Ss))).
 
+%% Tell this connection's reader to exit, so a reader parked on credit never outlives its
+%% coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+% local
+% !caps: !actors
+% -spec srv_wake_reader(h2srvstate()) -> boolean().
+srv_wake_reader(Ss) ->
+    (h2srvstate_reader(Ss) ! {h2rdstop}),
+    true.
+
 %% Send a connection error GOAWAY and end the coordinator (nil result).
 % local
 % !caps: !actors
 % -spec srv_goaway(h2srvstate(), integer(), string()) -> h2srvstate() | nil.
 srv_goaway(Ss, Code, Detail) ->
     (h2srvstate_writer(Ss) ! {h2wgoawayandclose, h2srvstate_last_sid(Ss), Code, Detail, nil}),
+    srv_wake_reader(Ss),
     nil.
+
+%% Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+% local
+% -spec srv_drop_stream(h2srvstate(), integer()) -> h2srvstate().
+srv_drop_stream(Ss, Sid) ->
+    Streams = h2srvstate_streams(Ss),
+    case (not maps:is_key(Sid, Streams)) of
+        true -> Ss;
+        false ->
+            h2srvstate_with_streams(
+                h2srvstate_with_buffered(
+                    Ss,
+                    fx_max(0, al_wrap((h2srvstate_buffered(Ss) - h2srvstream_recv_bytes(maps:get(Sid, Streams, nil)))))
+                ),
+                maps:remove(Sid, Streams)
+            )
+    end.
+
+%% Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+%% peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+%% flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+% local
+% !caps: (!io !actors)
+% -spec srv_linger_drain(h2srvstate(), integer()) -> boolean().
+srv_linger_drain(Ss, DeadlineNs) ->
+    Rem = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
+    case (Rem =< 0) of
+        true -> true;
+        false ->
+            receive
+                {h2srvinframe, _F} -> (h2srvstate_reader(Ss) ! {h2rdcredit, 1}),
+                srv_linger_drain(Ss, DeadlineNs);
+                {h2srvineof} -> true;
+                {h2srvinerr, _Code, _Detail} -> true
+            after Rem ->
+                true
+            end
+    end.
+
+%% Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+%% actually receives that frame, then close. Ends the coordinator (nil result).
+% local
+% !caps: (!io !actors)
+% -spec srv_goaway_calm(h2srvstate(), string()) -> h2srvstate() | nil.
+srv_goaway_calm(Ss, Detail) ->
+    (h2srvstate_writer(Ss) ! {h2wgoaway, h2srvstate_last_sid(Ss), 11, Detail}),
+    srv_linger_drain(Ss, al_wrap((sys_time_ns() + 300000000))),
+    (h2srvstate_writer(Ss) ! {h2wstop, nil}),
+    srv_wake_reader(Ss),
+    nil.
+
+%% Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+%% replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+%% the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+%% connection instead of queueing replies without bound.
+% local
+% !caps: (!io !actors)
+% -spec srv_ctl_reserve(h2srvstate()) -> h2srvstate() | nil.
+srv_ctl_reserve(Ss) ->
+    Nrecv = al_wrap((h2srvstate_ctl_recv(Ss) + 1)),
+    case ((h2srvstate_ctl_pending(Ss) >= acr_h2_max_pending_ctl()) orelse
+        (Nrecv > acr_h2_max_ctl_frames())) of
+        true -> srv_goaway_calm(Ss, "control frame flood");
+        false ->
+            h2srvstate_with_ctl_recv(
+                h2srvstate_with_ctl_pending(Ss, al_wrap((h2srvstate_ctl_pending(Ss) + 1))),
+                Nrecv
+            )
+    end.
+
+%% Queue one reserved control reply for the writer.
+% local
+% !caps: !actors
+% -spec srv_ctl_emit(h2srvstate(), string()) -> h2srvstate().
+srv_ctl_emit(Ss, Wire) ->
+    (h2srvstate_writer(Ss) ! {h2wsendctl, Wire}),
+    Ss.
+
+%% Reserve credit for one control reply and queue it.
+% local
+% !caps: (!io !actors)
+% -spec srv_send_ctl(h2srvstate(), string()) -> h2srvstate() | nil.
+srv_send_ctl(Ss, Wire) ->
+    Res = srv_ctl_reserve(Ss),
+    case (Res =:= nil orelse Res =:= []) of
+        true -> nil;
+        false -> srv_ctl_emit(Res, Wire)
+    end.
+
+%% Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+%% reader may run ahead of this coordinator.
+% local
+% !caps: !actors
+% -spec srv_grant_credit(h2srvstate()) -> h2srvstate().
+srv_grant_credit(Ss) ->
+    N = al_wrap((h2srvstate_rd_consumed(Ss) + 1)),
+    case (N < reader_refill()) of
+        true -> h2srvstate_with_rd_consumed(Ss, N);
+        false ->
+            (h2srvstate_reader(Ss) ! {h2rdcredit, N}),
+            h2srvstate_with_rd_consumed(Ss, 0)
+    end.
 
 %% Reset stream sid with err-code and drop its receive state and open bit.
 % local
@@ -3159,10 +3384,7 @@ srv_goaway(Ss, Code, Detail) ->
 % -spec srv_reset_stream(h2srvstate(), integer(), integer()) -> h2srvstate().
 srv_reset_stream(Ss, Sid, ErrCode) ->
     (h2srvstate_writer(Ss) ! {h2wcancelandreset, Sid, ErrCode}),
-    h2srvstate_with_active(
-        h2srvstate_with_streams(Ss, maps:remove(Sid, h2srvstate_streams(Ss))),
-        active_clear(h2srvstate_active(Ss), Sid, 1)
-    ).
+    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)).
 
 %% Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
 %% crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
@@ -3194,18 +3416,16 @@ spawn_srv_handler(Sid, Req, Handler, Writer, Coord) ->
 srv_dispatch(Ss, Sid, Method, Path, Scheme, Authority, Headers, Trailers, Body, Handler) ->
     Req = make_req_map(Method, Path, Scheme, Authority, Headers, Trailers, Body),
     spawn_srv_handler(Sid, Req, Handler, h2srvstate_writer(Ss), self()),
-    h2srvstate_with_active(
-        h2srvstate_with_streams(Ss, maps:remove(Sid, h2srvstate_streams(Ss))),
-        active_set(h2srvstate_active(Ss), Sid, 2)
-    ).
+    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_set(h2srvstate_active(Ss), Sid, 2)).
 
 %% Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
 % local
+% !caps: !actors
 % -spec srv_apply_writer_ev(h2srvstate(), integer(), integer()) -> h2srvstate().
 srv_apply_writer_ev(Ss, Sid, Kind) ->
     Ss1 = h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid, 1)),
     case (Kind =:= 1) of
-        true -> h2srvstate_with_streams(Ss1, maps:remove(Sid, h2srvstate_streams(Ss1)));
+        true -> srv_drop_stream(Ss1, Sid);
         false -> Ss1
     end.
 
@@ -3378,8 +3598,8 @@ srv_on_headers(Ss, Frame, Handler) ->
             end
     end.
 
-%% Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body and
-%% content-length enforcement, and dispatch on END_STREAM.
+%% Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body,
+%% content-length enforcement, the per-connection buffered-body budget, and dispatch on END_STREAM.
 % local
 % !caps: (!io !actors !e)
 % -spec srv_on_data(h2srvstate(), h2frame(), fun((h2reqmap()) -> h2respmap())) -> h2srvstate() | nil.
@@ -3419,10 +3639,12 @@ srv_on_data(Ss, Frame, Handler) ->
                     true -> srv_reset_stream(Ss1, Sid, 5);
                     false -> St = maps:get(Sid, h2srvstate_streams(Ss1), nil),
                     Data = strip_data_padding(Flags, Payload),
-                    Nbytes = al_wrap((h2srvstream_recv_bytes(St) + al_len(Data))),
+                    Dlen = al_len(Data),
+                    Nbytes = al_wrap((h2srvstream_recv_bytes(St) + Dlen)),
+                    Nbuffered = al_wrap((h2srvstate_buffered(Ss1) + Dlen)),
                     Clen = h2srvstream_clen(St),
                     Es = (not ((Flags band 1) =:= 0)),
-                    Chunks1 = case (al_len(Data) =:= 0) of
+                    Chunks1 = case (Dlen =:= 0) of
                         true -> h2srvstream_body_chunks(St);
                         false -> al_cons(Data, h2srvstream_body_chunks(St))
                     end,
@@ -3447,32 +3669,38 @@ srv_on_data(Ss, Frame, Handler) ->
                                             bytes_concat(lists:reverse(Chunks1)),
                                             Handler
                                         );
-                                        false -> Swin1 = al_wrap((h2srvstream_recv_win(St) - Flen)),
-                                        Scons1 = al_wrap((h2srvstream_recv_consumed(St) + Flen)),
-                                        UpdS = (Scons1 >= 16384),
-                                        St1 = make_h2srvstream(
-                                            h2srvstream_method(St),
-                                            h2srvstream_path(St),
-                                            h2srvstream_scheme(St),
-                                            h2srvstream_authority(St),
-                                            h2srvstream_headers(St),
-                                            Chunks1,
-                                            Nbytes,
-                                            Clen,
+                                        false -> case (Nbuffered > h2srvstate_buf_max(Ss1)) of
+                                            true -> srv_reset_stream(Ss1, Sid, 11);
+                                            false -> Swin1 = al_wrap((h2srvstream_recv_win(St) - Flen)),
+                                            Scons1 = al_wrap((h2srvstream_recv_consumed(St) + Flen)),
+                                            UpdS = (Scons1 >= 16384),
+                                            St1 = make_h2srvstream(
+                                                h2srvstream_method(St),
+                                                h2srvstream_path(St),
+                                                h2srvstream_scheme(St),
+                                                h2srvstream_authority(St),
+                                                h2srvstream_headers(St),
+                                                Chunks1,
+                                                Nbytes,
+                                                Clen,
+                                                case al_truthy(UpdS) of
+                                                    true -> al_wrap((Swin1 + Scons1));
+                                                    false -> Swin1
+                                                end,
+                                                case al_truthy(UpdS) of
+                                                    true -> 0;
+                                                    false -> Scons1
+                                                end
+                                            ),
                                             case al_truthy(UpdS) of
-                                                true -> al_wrap((Swin1 + Scons1));
-                                                false -> Swin1
+                                                true -> (Writer ! {h2wsendraw, acr_h2_frame_window_update(Sid, Scons1)});
+                                                false -> nil
                                             end,
-                                            case al_truthy(UpdS) of
-                                                true -> 0;
-                                                false -> Scons1
-                                            end
-                                        ),
-                                        case al_truthy(UpdS) of
-                                            true -> (Writer ! {h2wsendraw, acr_h2_frame_window_update(Sid, Scons1)});
-                                            false -> nil
-                                        end,
-                                        h2srvstate_with_streams(Ss1, al_put(h2srvstate_streams(Ss1), Sid, St1))
+                                            h2srvstate_with_buffered(
+                                                h2srvstate_with_streams(Ss1, al_put(h2srvstate_streams(Ss1), Sid, St1)),
+                                                Nbuffered
+                                            )
+                                        end
                                     end
                                 end
                             end
@@ -3484,7 +3712,7 @@ srv_on_data(Ss, Frame, Handler) ->
 
 %% Handle a non-ACK SETTINGS frame from the client.
 % local
-% !caps: !actors
+% !caps: (!io !actors)
 % -spec srv_on_settings(h2srvstate(), string()) -> h2srvstate() | nil.
 srv_on_settings(Ss, Payload) ->
     Sv = parse_settings_loop(
@@ -3503,19 +3731,24 @@ srv_on_settings(Ss, Payload) ->
     case (not al_truthy(h2settingsvals_ok(Sv))) of
         true -> srv_goaway(Ss, h2settingsvals_err_code(Sv), "invalid SETTINGS");
         false ->
-            Writer = h2srvstate_writer(Ss),
-            (Writer ! {h2wpeersettings, h2settingsvals_max_frame(Sv), h2settingsvals_init_win(Sv), h2settingsvals_hdr_tbl(Sv)}),
-            (Writer ! {h2wsendraw, acr_h2_frame_settings_ack()}),
-            h2srvstate_with_got_settings(
-                h2srvstate_with_peer_hdr_tbl(
-                    h2srvstate_with_peer_init_win(
-                        h2srvstate_with_peer_max_frame(Ss, h2settingsvals_max_frame(Sv)),
-                        h2settingsvals_init_win(Sv)
-                    ),
-                    h2settingsvals_hdr_tbl(Sv)
-                ),
-                true
-            )
+            Acked = srv_ctl_reserve(Ss),
+            case (Acked =:= nil orelse Acked =:= []) of
+                true -> nil;
+                false ->
+                    Writer = h2srvstate_writer(Acked),
+                    (Writer ! {h2wpeersettings, h2settingsvals_max_frame(Sv), h2settingsvals_init_win(Sv), h2settingsvals_hdr_tbl(Sv)}),
+                    srv_ctl_emit(Acked, acr_h2_frame_settings_ack()),
+                    h2srvstate_with_got_settings(
+                        h2srvstate_with_peer_hdr_tbl(
+                            h2srvstate_with_peer_init_win(
+                                h2srvstate_with_peer_max_frame(Acked, h2settingsvals_max_frame(Sv)),
+                                h2settingsvals_init_win(Sv)
+                            ),
+                            h2settingsvals_hdr_tbl(Sv)
+                        ),
+                        true
+                    )
+            end
     end.
 
 %% Dispatch one validated incoming frame on a server connection; nil ends the connection.
@@ -3542,10 +3775,9 @@ srv_on_frame(Ss, Frame, Handler) ->
                     end;
                     false -> case (Ftype =:= 6) of
                         true -> case ((Flags band 1) =:= 0) of
-                            true -> (Writer ! {h2wsendraw, acr_h2_frame_ping(Payload, true)});
-                            false -> nil
-                        end,
-                        Ss;
+                            true -> srv_send_ctl(Ss, acr_h2_frame_ping(Payload, true));
+                            false -> Ss
+                        end;
                         false -> case (Ftype =:= 8) of
                             true -> case (Sid =:= 0) of
                                 true -> (Writer ! {h2wwindowupdate, 0, read_u31_be(Payload, 0)}),
@@ -3563,13 +3795,11 @@ srv_on_frame(Ss, Frame, Handler) ->
                                 true -> case al_truthy(srv_idle_p(Ss, Sid)) of
                                     true -> srv_goaway(Ss, 1, "RST_STREAM on idle stream");
                                     false -> (Writer ! {h2wcancelstream, Sid}),
-                                    h2srvstate_with_active(
-                                        h2srvstate_with_streams(Ss, maps:remove(Sid, h2srvstate_streams(Ss))),
-                                        active_clear(h2srvstate_active(Ss), Sid, 1)
-                                    )
+                                    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1))
                                 end;
                                 false -> case (Ftype =:= 7) of
                                     true -> (Writer ! {h2wstop, nil}),
+                                    srv_wake_reader(Ss),
                                     nil;
                                     false -> case (Ftype =:= 5) of
                                         true -> srv_goaway(Ss, 1, "PUSH_PROMISE from client");
@@ -3597,12 +3827,19 @@ srv_on_frame(Ss, Frame, Handler) ->
 h2_srv_coord_loop(Ss, Handler) ->
     receive
         {h2srvstopconn} -> (h2srvstate_writer(Ss) ! {h2wgoawayandclose, h2srvstate_last_sid(Ss), 0, "server stopping", nil}),
+        srv_wake_reader(Ss),
         stopped;
         {h2srvineof} -> (h2srvstate_writer(Ss) ! {h2wstop, nil}),
+        srv_wake_reader(Ss),
         eof;
         {h2srvinerr, Code, Detail} -> (h2srvstate_writer(Ss) ! {h2wgoawayandclose, h2srvstate_last_sid(Ss), Code, Detail, nil}),
+        srv_wake_reader(Ss),
         'proto-err';
         {h2srvwriterev, Sid, Kind} -> h2_srv_coord_loop(srv_apply_writer_ev(Ss, Sid, Kind), Handler);
+        {h2srvctlack} -> h2_srv_coord_loop(
+            h2srvstate_with_ctl_pending(Ss, fx_max(0, al_wrap((h2srvstate_ctl_pending(Ss) - 1)))),
+            Handler
+        );
         {h2srvhandlerdone, Sid_1} -> h2_srv_coord_loop(
             h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid_1, 2)),
             Handler
@@ -3610,7 +3847,7 @@ h2_srv_coord_loop(Ss, Handler) ->
         {h2srvinframe, Frame} -> R = srv_on_frame(Ss, Frame, Handler),
         case (R =:= nil orelse R =:= []) of
             true -> closed;
-            false -> h2_srv_coord_loop(R, Handler)
+            false -> h2_srv_coord_loop(srv_grant_credit(R), Handler)
         end
     end.
 
@@ -3627,7 +3864,7 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
                 transport_close(Tr),
                 'bad-preface';
             false ->
-                InitSettings = acr_h2_frame_settings([al_cons(3, MaxStreams), al_cons(4, 65535), al_cons(5, 16384)]),
+                InitSettings = acr_h2_frame_settings([al_cons(3, MaxStreams), al_cons(4, 65535), al_cons(5, 16384), al_cons(6, acr_h2_max_header_list())]),
                 OkW = transport_write_all(Tr, InitSettings, 10000),
                 case (not al_truthy(OkW)) of
                     true ->
@@ -3636,11 +3873,12 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
                     false ->
                         Coord = self(),
                         Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(make_h2wstate(Tr, acr_h2_hpack_new(4096), 65535, 65535, 16384, #{}, nil, nil, Coord, nil)) end, nil) end),
-                        _Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
-    h2_srv_reader_loop(Tr, Rest, 16384, Coord) end, nil) end),
+                        Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
+    h2_srv_reader_loop(Tr, Rest, 16384, Coord, acr_h2_reader_window()) end, nil) end),
                         h2_srv_coord_loop(
                             make_h2srvstate(
                                 Writer,
+                                Reader,
                                 acr_h2_hpack_new(4096),
                                 #{},
                                 #{},
@@ -3655,7 +3893,12 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
                                 4096,
                                 nil,
                                 MaxBody,
-                                MaxStreams
+                                MaxStreams,
+                                0,
+                                fx_max(acr_h2_max_conn_buffer(), MaxBody),
+                                0,
+                                0,
+                                0
                             ),
                             Handler
                         )
@@ -3838,14 +4081,74 @@ cli_fail_everything(Cs, Res) ->
     fail_cli_queue(h2clistate_queue(Cs), Cself, Res),
     fail_all_ping_waiters(Pings, maps:keys(Pings), Cself).
 
+%% Tell this connection's reader to exit, so a reader parked on credit never outlives its
+%% coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+% local
+% !caps: !actors
+% -spec cli_wake_reader(h2clistate()) -> boolean().
+cli_wake_reader(Cs) ->
+    (h2clistate_reader(Cs) ! {h2rdstop}),
+    true.
+
 %% Send a connection error GOAWAY, fail everything, and end the coordinator (nil result).
 % local
 % !caps: !actors
 % -spec cli_fatal(h2clistate(), integer(), string()) -> h2clistate() | nil.
 cli_fatal(Cs, Code, Detail) ->
     (h2clistate_writer(Cs) ! {h2wgoawayandclose, 0, Code, Detail, nil}),
+    cli_wake_reader(Cs),
     cli_fail_everything(Cs, {h2err, Detail}),
     nil.
+
+%% Hand one control reply (PING ACK / SETTINGS ACK) to the writer under bounded credit; past
+%% acr-h2-max-pending-ctl unflushed replies or acr-h2-max-ctl-frames control frames from this server,
+%% answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the connection rather than queueing without bound.
+% local
+% !caps: !actors
+% -spec cli_ctl_reserve(h2clistate()) -> h2clistate() | nil.
+cli_ctl_reserve(Cs) ->
+    Nrecv = al_wrap((h2clistate_ctl_recv(Cs) + 1)),
+    case ((h2clistate_ctl_pending(Cs) >= acr_h2_max_pending_ctl()) orelse
+        (Nrecv > acr_h2_max_ctl_frames())) of
+        true -> cli_fatal(Cs, 11, "control frame flood");
+        false ->
+            h2clistate_with_ctl_recv(
+                h2clistate_with_ctl_pending(Cs, al_wrap((h2clistate_ctl_pending(Cs) + 1))),
+                Nrecv
+            )
+    end.
+
+%% Queue one reserved control reply for the writer.
+% local
+% !caps: !actors
+% -spec cli_ctl_emit(h2clistate(), string()) -> h2clistate().
+cli_ctl_emit(Cs, Wire) ->
+    (h2clistate_writer(Cs) ! {h2wsendctl, Wire}),
+    Cs.
+
+%% Reserve credit for one control reply and queue it.
+% local
+% !caps: !actors
+% -spec cli_send_ctl(h2clistate(), string()) -> h2clistate() | nil.
+cli_send_ctl(Cs, Wire) ->
+    Res = cli_ctl_reserve(Cs),
+    case (Res =:= nil orelse Res =:= []) of
+        true -> nil;
+        false -> cli_ctl_emit(Res, Wire)
+    end.
+
+%% Count one consumed frame and refill the reader's credit window in batches.
+% local
+% !caps: !actors
+% -spec cli_grant_credit(h2clistate()) -> h2clistate().
+cli_grant_credit(Cs) ->
+    N = al_wrap((h2clistate_rd_consumed(Cs) + 1)),
+    case (N < reader_refill()) of
+        true -> h2clistate_with_rd_consumed(Cs, N);
+        false ->
+            (h2clistate_reader(Cs) ! {h2rdcredit, N}),
+            h2clistate_with_rd_consumed(Cs, 0)
+    end.
 
 %% Send queued requests while the peer's MAX_CONCURRENT_STREAMS allows more open streams.
 % local
@@ -4144,24 +4447,29 @@ cli_on_settings(Cs, Payload) ->
     case (not al_truthy(h2settingsvals_ok(Sv))) of
         true -> cli_fatal(Cs, h2settingsvals_err_code(Sv), "invalid peer SETTINGS");
         false ->
-            Writer = h2clistate_writer(Cs),
-            (Writer ! {h2wpeersettings, h2settingsvals_max_frame(Sv), h2settingsvals_init_win(Sv), h2settingsvals_hdr_tbl(Sv)}),
-            (Writer ! {h2wsendraw, acr_h2_frame_settings_ack()}),
-            cli_dispatch(
-                h2clistate_with_got_settings(
-                    h2clistate_with_peer_max_streams(
-                        h2clistate_with_peer_hdr_tbl(
-                            h2clistate_with_peer_init_win(
-                                h2clistate_with_peer_max_frame(Cs, h2settingsvals_max_frame(Sv)),
-                                h2settingsvals_init_win(Sv)
+            Acked = cli_ctl_reserve(Cs),
+            case (Acked =:= nil orelse Acked =:= []) of
+                true -> nil;
+                false ->
+                    Writer = h2clistate_writer(Acked),
+                    (Writer ! {h2wpeersettings, h2settingsvals_max_frame(Sv), h2settingsvals_init_win(Sv), h2settingsvals_hdr_tbl(Sv)}),
+                    cli_ctl_emit(Acked, acr_h2_frame_settings_ack()),
+                    cli_dispatch(
+                        h2clistate_with_got_settings(
+                            h2clistate_with_peer_max_streams(
+                                h2clistate_with_peer_hdr_tbl(
+                                    h2clistate_with_peer_init_win(
+                                        h2clistate_with_peer_max_frame(Acked, h2settingsvals_max_frame(Sv)),
+                                        h2settingsvals_init_win(Sv)
+                                    ),
+                                    h2settingsvals_hdr_tbl(Sv)
+                                ),
+                                h2settingsvals_max_streams(Sv)
                             ),
-                            h2settingsvals_hdr_tbl(Sv)
-                        ),
-                        h2settingsvals_max_streams(Sv)
-                    ),
-                    true
-                )
-            )
+                            true
+                        )
+                    )
+            end
     end.
 
 %% Fail streams above last-sid on GOAWAY, cancelling their outbound uploads in the writer.
@@ -4204,15 +4512,15 @@ cli_on_goaway(Cs, Payload) ->
     fail_cli_queue(h2clistate_queue(Cs1), self(), Res),
     h2clistate_with_goaway_recvd(h2clistate_with_queue(Cs1, nil), true).
 
-%% Handle a PING frame: answer pings and resolve the matching waiter of a PING ACK.
+%% Handle a PING frame: answer pings under bounded control credit and resolve the matching waiter of
+%% a PING ACK.
 % local
 % !caps: !actors
-% -spec cli_on_ping(h2clistate(), integer(), string()) -> h2clistate().
+% -spec cli_on_ping(h2clistate(), integer(), string()) -> h2clistate() | nil.
 cli_on_ping(Cs, Flags, Payload) ->
     Pings = h2clistate_pings(Cs),
     case ((Flags band 1) =:= 0) of
-        true -> (h2clistate_writer(Cs) ! {h2wsendraw, acr_h2_frame_ping(Payload, true)}),
-        Cs;
+        true -> cli_send_ctl(Cs, acr_h2_frame_ping(Payload, true));
         false -> case (not maps:is_key(Payload, Pings)) of
             true -> Cs;
             false -> W = maps:get(Payload, Pings, nil),
@@ -4416,6 +4724,7 @@ h2_cli_coord_loop(Cs) ->
             true -> h2_cli_coord_loop(cli_stream_done(Cs, Sid_2, {h2streamreset, Sid_2, 3}));
             false -> h2_cli_coord_loop(Cs)
         end;
+        {h2clictlack} -> h2_cli_coord_loop(h2clistate_with_ctl_pending(Cs, fx_max(0, al_wrap((h2clistate_ctl_pending(Cs) - 1)))));
         {h2cliclose, ReplyTo_3} -> erlang:monitor(process, Writer),
         (Writer ! {h2wgoawayandclose, 0, 0, "client close", nil}),
         receive
@@ -4423,19 +4732,22 @@ h2_cli_coord_loop(Cs) ->
         after 2000 ->
             nil
         end,
+        cli_wake_reader(Cs),
         cli_fail_everything(Cs, {h2err, "client closed"}),
         (ReplyTo_3 ! {h2closeans, Cself, true}),
         closed;
         {h2cliineof} -> (Writer ! {h2wstop, nil}),
+        cli_wake_reader(Cs),
         cli_fail_everything(Cs, {h2err, "connection closed"}),
         eof;
         {h2cliinerr, Code, Detail} -> (Writer ! {h2wgoawayandclose, 0, Code, Detail, nil}),
+        cli_wake_reader(Cs),
         cli_fail_everything(Cs, {h2err, Detail}),
         'proto-err';
         {h2cliinframe, Frame} -> R = cli_on_frame(Cs, Frame),
         case (R =:= nil orelse R =:= []) of
             true -> closed;
-            false -> h2_cli_coord_loop(R)
+            false -> h2_cli_coord_loop(cli_grant_credit(R))
         end
     end.
 
@@ -4444,7 +4756,7 @@ h2_cli_coord_loop(Cs) ->
 % !caps: (!io !actors)
 % -spec acr_h2_connect_transport_opts(h2transport(), string(), string(), integer()) -> h2client() | nil.
 acr_h2_connect_transport_opts(Tr, Authority, Scheme, MaxBody) ->
-    InitWire = (acr_h2_preface() ++ acr_h2_frame_settings([al_cons(2, 0), al_cons(4, 65535), al_cons(5, 16384)])),
+    InitWire = (acr_h2_preface() ++ acr_h2_frame_settings([al_cons(2, 0), al_cons(4, 65535), al_cons(5, 16384), al_cons(6, acr_h2_max_header_list())])),
     Ok = transport_write_all(Tr, InitWire, 10000),
     case (not al_truthy(Ok)) of
         true ->
@@ -4453,11 +4765,12 @@ acr_h2_connect_transport_opts(Tr, Authority, Scheme, MaxBody) ->
         false ->
             Coord = spawn(fun() -> al_apply(fun() -> Cself = self(),
     Writer = spawn(fun() -> al_apply(fun() -> h2_writer_loop(make_h2wstate(Tr, acr_h2_hpack_new(4096), 65535, 65535, 16384, #{}, nil, nil, nil, Cself)) end, nil) end),
-    _Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
-    h2_cli_reader_loop(Tr, "", 16384, Cself) end, nil) end),
+    Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
+    h2_cli_reader_loop(Tr, "", 16384, Cself, acr_h2_reader_window()) end, nil) end),
     h2_cli_coord_loop(
         make_h2clistate(
             Writer,
+            Reader,
             Authority,
             Scheme,
             1,
@@ -4478,7 +4791,10 @@ acr_h2_connect_transport_opts(Tr, Authority, Scheme, MaxBody) ->
             2147483647,
             nil,
             nil,
-            MaxBody
+            MaxBody,
+            0,
+            0,
+            0
         )
     ) end, nil) end),
             make_h2client(Coord, Authority, Scheme)
@@ -4628,6 +4944,15 @@ acr_h2_close(Client) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     M = A rem B,

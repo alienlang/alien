@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 205 fns, 40 structs | 80 effectful]
+// [Alien pure view (ts) | 225 fns, 41 structs | 95 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -54,6 +54,14 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
   if (b === 0n) throw new Error("division by zero");
@@ -65,7 +73,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as net from "./acr_net";
 
 export namespace acr_h2 {
-  // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+  // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
   /** Commands accepted by a pluggable custom transport actor (e.g. TLS 1.3 ALPN h2). */
   export type H2TransportCmd = { tag: "H2TrRead"; replyTo: Pid<H2TransportReply>; maxBytes: bigint; timeoutMs: bigint } | { tag: "H2TrWrite"; replyTo: Pid<H2TransportReply>; data: string; timeoutMs: bigint } | { tag: "H2TrClose"; replyTo: Pid<H2TransportReply> };
@@ -151,8 +159,9 @@ export namespace acr_h2 {
   }
 
   /** Commands accepted by a connection's dedicated writer actor. */
-  export type H2WriterCmd = { tag: "H2WSendRaw"; wire: string } | { tag: "H2WOpenStream"; sid: bigint } | { tag: "H2WSendReq"; sid: bigint; method: string; path: string; scheme: string; authority: string; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2WSendResp"; sid: bigint; status: bigint; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2WWindowUpdate"; sid: bigint; inc: bigint } | { tag: "H2WPeerSettings"; maxFrame: bigint; initWin: bigint; hdrTbl: bigint } | { tag: "H2WCancelStream"; sid: bigint } | { tag: "H2WCancelAndReset"; sid: bigint; errCode: bigint } | { tag: "H2WResetIfOpen"; sid: bigint; errCode: bigint } | { tag: "H2WGoAwayAndClose"; lastSid: bigint; errCode: bigint; debug: string; replyTo: Pid<H2WriterAck> | null } | { tag: "H2WStop"; replyTo: Pid<H2WriterAck> | null };
+  export type H2WriterCmd = { tag: "H2WSendRaw"; wire: string } | { tag: "H2WSendCtl"; wire: string } | { tag: "H2WOpenStream"; sid: bigint } | { tag: "H2WSendReq"; sid: bigint; method: string; path: string; scheme: string; authority: string; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2WSendResp"; sid: bigint; status: bigint; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2WWindowUpdate"; sid: bigint; inc: bigint } | { tag: "H2WPeerSettings"; maxFrame: bigint; initWin: bigint; hdrTbl: bigint } | { tag: "H2WCancelStream"; sid: bigint } | { tag: "H2WCancelAndReset"; sid: bigint; errCode: bigint } | { tag: "H2WResetIfOpen"; sid: bigint; errCode: bigint } | { tag: "H2WGoAway"; lastSid: bigint; errCode: bigint; debug: string } | { tag: "H2WGoAwayAndClose"; lastSid: bigint; errCode: bigint; debug: string; replyTo: Pid<H2WriterAck> | null } | { tag: "H2WStop"; replyTo: Pid<H2WriterAck> | null };
   export function H2WSendRaw(wire: string): H2WriterCmd { return { tag: "H2WSendRaw", wire }; }
+  export function H2WSendCtl(wire: string): H2WriterCmd { return { tag: "H2WSendCtl", wire }; }
   export function H2WOpenStream(sid: bigint): H2WriterCmd { return { tag: "H2WOpenStream", sid }; }
   export function H2WSendReq(sid: bigint, method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, body: string): H2WriterCmd { return { tag: "H2WSendReq", sid, method, path, scheme, authority, headers, body }; }
   export function H2WSendResp(sid: bigint, status: bigint, headers: ReadonlyMap<string, string>, body: string): H2WriterCmd { return { tag: "H2WSendResp", sid, status, headers, body }; }
@@ -161,6 +170,7 @@ export namespace acr_h2 {
   export function H2WCancelStream(sid: bigint): H2WriterCmd { return { tag: "H2WCancelStream", sid }; }
   export function H2WCancelAndReset(sid: bigint, errCode: bigint): H2WriterCmd { return { tag: "H2WCancelAndReset", sid, errCode }; }
   export function H2WResetIfOpen(sid: bigint, errCode: bigint): H2WriterCmd { return { tag: "H2WResetIfOpen", sid, errCode }; }
+  export function H2WGoAway(lastSid: bigint, errCode: bigint, debug: string): H2WriterCmd { return { tag: "H2WGoAway", lastSid, errCode, debug }; }
   export function H2WGoAwayAndClose(lastSid: bigint, errCode: bigint, debug: string, replyTo: Pid<H2WriterAck> | null): H2WriterCmd { return { tag: "H2WGoAwayAndClose", lastSid, errCode, debug, replyTo }; }
   export function H2WStop(replyTo: Pid<H2WriterAck> | null): H2WriterCmd { return { tag: "H2WStop", replyTo }; }
 
@@ -178,7 +188,7 @@ export namespace acr_h2 {
   export function H2CloseAns(from: Pid<H2ClientCmd>, ok: boolean): H2ClientReply { return { tag: "H2CloseAns", from, ok }; }
 
   /** Commands, writer events, and incoming frame events handled by the client coordinator actor. */
-  export type H2ClientCmd = { tag: "H2CliReq"; replyTo: Pid<H2ClientReply>; method: string; path: string; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2CliPing"; replyTo: Pid<H2ClientReply>; opaque8: string } | { tag: "H2CliPingCancel"; token: bigint } | { tag: "H2CliReset"; replyTo: Pid<H2ClientReply>; sid: bigint; errCode: bigint } | { tag: "H2CliCancel"; sid: bigint } | { tag: "H2CliClose"; replyTo: Pid<H2ClientReply> } | { tag: "H2CliWriterEv"; sid: bigint; kind: bigint } | { tag: "H2CliInFrame"; frame: H2Frame } | { tag: "H2CliInErr"; code: bigint; detail: string } | { tag: "H2CliInEof" };
+  export type H2ClientCmd = { tag: "H2CliReq"; replyTo: Pid<H2ClientReply>; method: string; path: string; headers: ReadonlyMap<string, string>; body: string } | { tag: "H2CliPing"; replyTo: Pid<H2ClientReply>; opaque8: string } | { tag: "H2CliPingCancel"; token: bigint } | { tag: "H2CliReset"; replyTo: Pid<H2ClientReply>; sid: bigint; errCode: bigint } | { tag: "H2CliCancel"; sid: bigint } | { tag: "H2CliClose"; replyTo: Pid<H2ClientReply> } | { tag: "H2CliWriterEv"; sid: bigint; kind: bigint } | { tag: "H2CliCtlAck" } | { tag: "H2CliInFrame"; frame: H2Frame } | { tag: "H2CliInErr"; code: bigint; detail: string } | { tag: "H2CliInEof" };
   export function H2CliReq(replyTo: Pid<H2ClientReply>, method: string, path: string, headers: ReadonlyMap<string, string>, body: string): H2ClientCmd { return { tag: "H2CliReq", replyTo, method, path, headers, body }; }
   export function H2CliPing(replyTo: Pid<H2ClientReply>, opaque8: string): H2ClientCmd { return { tag: "H2CliPing", replyTo, opaque8 }; }
   export function H2CliPingCancel(token: bigint): H2ClientCmd { return { tag: "H2CliPingCancel", token }; }
@@ -186,6 +196,7 @@ export namespace acr_h2 {
   export function H2CliCancel(sid: bigint): H2ClientCmd { return { tag: "H2CliCancel", sid }; }
   export function H2CliClose(replyTo: Pid<H2ClientReply>): H2ClientCmd { return { tag: "H2CliClose", replyTo }; }
   export function H2CliWriterEv(sid: bigint, kind: bigint): H2ClientCmd { return { tag: "H2CliWriterEv", sid, kind }; }
+  export function H2CliCtlAck(): H2ClientCmd { return { tag: "H2CliCtlAck" }; }
   export function H2CliInFrame(frame: H2Frame): H2ClientCmd { return { tag: "H2CliInFrame", frame }; }
   export function H2CliInErr(code: bigint, detail: string): H2ClientCmd { return { tag: "H2CliInErr", code, detail }; }
   export function H2CliInEof(): H2ClientCmd { return { tag: "H2CliInEof" }; }
@@ -220,9 +231,14 @@ export namespace acr_h2 {
     readonly replyTo: Pid<H2ClientReply> | null;
   }
 
-  /** Complete client coordinator state threaded through its actor loop. */
+  /**
+   * Complete client coordinator state threaded through its actor loop; ctl-pending counts control
+   * replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames received,
+   * and rd-consumed counts frames awaiting a reader credit refill.
+   */
   export interface H2CliState {
     readonly writer: Pid<H2WriterCmd>;
+    readonly reader: Pid<H2ReaderMsg>;
     readonly authority: string;
     readonly scheme: string;
     readonly nextSid: bigint;
@@ -244,6 +260,9 @@ export namespace acr_h2 {
     readonly gotSettings: boolean;
     readonly goawayRecvd: boolean;
     readonly maxBody: bigint;
+    readonly ctlPending: bigint;
+    readonly ctlRecv: bigint;
+    readonly rdConsumed: bigint;
   }
 
   /** Handle to a multiplexed HTTP/2 client connection. */
@@ -274,20 +293,33 @@ export namespace acr_h2 {
   }
 
   /** Incoming frame events, writer/handler lifecycle events, and control signals for a server connection. */
-  export type H2SrvCoordMsg = { tag: "H2SrvInFrame"; frame: H2Frame } | { tag: "H2SrvInErr"; code: bigint; detail: string } | { tag: "H2SrvInEof" } | { tag: "H2SrvWriterEv"; sid: bigint; kind: bigint } | { tag: "H2SrvHandlerDone"; sid: bigint } | { tag: "H2SrvStopConn" };
+  export type H2SrvCoordMsg = { tag: "H2SrvInFrame"; frame: H2Frame } | { tag: "H2SrvInErr"; code: bigint; detail: string } | { tag: "H2SrvInEof" } | { tag: "H2SrvWriterEv"; sid: bigint; kind: bigint } | { tag: "H2SrvCtlAck" } | { tag: "H2SrvHandlerDone"; sid: bigint } | { tag: "H2SrvStopConn" };
   export function H2SrvInFrame(frame: H2Frame): H2SrvCoordMsg { return { tag: "H2SrvInFrame", frame }; }
   export function H2SrvInErr(code: bigint, detail: string): H2SrvCoordMsg { return { tag: "H2SrvInErr", code, detail }; }
   export function H2SrvInEof(): H2SrvCoordMsg { return { tag: "H2SrvInEof" }; }
   export function H2SrvWriterEv(sid: bigint, kind: bigint): H2SrvCoordMsg { return { tag: "H2SrvWriterEv", sid, kind }; }
+  export function H2SrvCtlAck(): H2SrvCoordMsg { return { tag: "H2SrvCtlAck" }; }
   export function H2SrvHandlerDone(sid: bigint): H2SrvCoordMsg { return { tag: "H2SrvHandlerDone", sid }; }
   export function H2SrvStopConn(): H2SrvCoordMsg { return { tag: "H2SrvStopConn" }; }
 
   /**
+   * Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+   * so a flood cannot grow the coordinator mailbox without limit.
+   */
+  export type H2ReaderMsg = { tag: "H2RdCredit"; n: bigint } | { tag: "H2RdStop" };
+  export function H2RdCredit(n: bigint): H2ReaderMsg { return { tag: "H2RdCredit", n }; }
+  export function H2RdStop(): H2ReaderMsg { return { tag: "H2RdStop" }; }
+
+  /**
    * Complete server connection coordinator state; active maps a stream ID to a bit set
-   * (1 = stream open until its response ends or it is reset, 2 = handler still running).
+   * (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+   * the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+   * control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+   * received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
    */
   export interface H2SrvState {
     readonly writer: Pid<H2WriterCmd>;
+    readonly reader: Pid<H2ReaderMsg>;
     readonly hpack: HpackCtx;
     readonly streams: ReadonlyMap<bigint, H2SrvStream>;
     readonly active: ReadonlyMap<bigint, bigint>;
@@ -303,6 +335,11 @@ export namespace acr_h2 {
     readonly gotSettings: boolean;
     readonly maxBody: bigint;
     readonly maxStreams: bigint;
+    readonly buffered: bigint;
+    readonly bufMax: bigint;
+    readonly ctlPending: bigint;
+    readonly ctlRecv: bigint;
+    readonly rdConsumed: bigint;
   }
 
   /** Signal from a handler actor to its watcher that the response was handed to the writer. */
@@ -1796,7 +1833,10 @@ export namespace acr_h2 {
     }
   }
 
-  /** Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement. */
+  /**
+   * Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
+   * the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+   */
   // local
   function hpackDecodeLoop(ctx: HpackCtx, block: string, pos: bigint, blen: bigint, allowSizeUpd: boolean, acc: readonly [string, string][], used: bigint): HpackDecodeRes {
     if ((pos >= blen)) {
@@ -2208,6 +2248,45 @@ export namespace acr_h2 {
     return 16777216n;
   }
 
+  /**
+   * Aggregate request-body bytes one connection may buffer across all of its streams before the server
+   * withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
+   */
+  export function acrH2MaxConnBuffer(): bigint {
+    return 16777216n;
+  }
+
+  /**
+   * Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
+   * has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
+   * ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
+   */
+  export function acrH2MaxPendingCtl(): bigint {
+    return 128n;
+  }
+
+  /**
+   * PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
+   * flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
+   */
+  export function acrH2MaxCtlFrames(): bigint {
+    return 1024n;
+  }
+
+  /**
+   * Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
+   * coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
+   */
+  export function acrH2ReaderWindow(): bigint {
+    return 64n;
+  }
+
+  /** Frames a coordinator consumes before granting the reader another batch of credit. */
+  // local
+  function readerRefill(): bigint {
+    return 32n;
+  }
+
   /** Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon. */
   // local
   function hdrNameOkLoop(s: string, i: bigint, n: bigint): boolean {
@@ -2415,7 +2494,10 @@ export namespace acr_h2 {
     }
   }
 
-  /** Apply the required pseudo-header rules once all fields of a block were validated. */
+  /**
+   * Apply the required pseudo-header rules once all fields of a block were validated, joining any
+   * repeated field exactly once.
+   */
   // local
   function finishParsedHeaders(ph: H2ParsedHeaders, mode: bigint, seen: ReadonlyMap<string, boolean>): H2ParsedHeaders {
     const method = h2parsedheadersMethod(ph);
@@ -2569,6 +2651,21 @@ export namespace acr_h2 {
     }
     if ((!(co === null))) {
       send(co, H2CliWriterEv(sid, kind));
+    }
+    return true;
+  }
+
+  /** Tell the owning coordinator that one control reply left the writer, returning its credit. */
+  // local
+  /** @caps !actors */
+  function writerCtlAck(ws: H2WState): boolean {
+    const so = h2wstateSrvOwner(ws);
+    const co = h2wstateCliOwner(ws);
+    if ((!(so === null))) {
+      send(so, H2SrvCtlAck());
+    }
+    if ((!(co === null))) {
+      send(co, H2CliCtlAck());
     }
     return true;
   }
@@ -2794,6 +2891,12 @@ export namespace acr_h2 {
       const wire = __xar_msg.wire;
       return h2WriterLoop(writerWrite(ws, wire, 15000n));
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2WSendCtl")) {
+      const wire = __xar_msg.wire;
+      const ws1 = writerWrite(ws, wire, 15000n);
+      writerCtlAck(ws1);
+      return h2WriterLoop(ws1);
+    }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2WOpenStream")) {
       const sid = __xar_msg.sid;
       if (al_truthy(h2wstateClosed(ws))) {
@@ -2866,6 +2969,12 @@ export namespace acr_h2 {
         return h2WriterLoop(ws);
       }
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2WGoAway")) {
+      const lastSid = __xar_msg.lastSid;
+      const errCode = __xar_msg.errCode;
+      const debug = __xar_msg.debug;
+      return h2WriterLoop(writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug), 3000n));
+    }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2WGoAwayAndClose")) {
       const lastSid = __xar_msg.lastSid;
       const errCode = __xar_msg.errCode;
@@ -2924,41 +3033,85 @@ export namespace acr_h2 {
     return null;
   }
 
-  /** Reader actor for a client connection: pushes decoded frames to the client coordinator. */
+  /**
+   * Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+   * stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+   * connection; the timeout is only a last resort for a coordinator that died without one.
+   */
   // local
-  /** @caps (!io !actors) */
-  function h2CliReaderLoop(tr: H2Transport, buf: string, maxFrame: bigint, coord: Pid<H2ClientCmd>): string {
-    const r = readFrameFromTransport(tr, buf, maxFrame);
-    const tag = readframeresTag(r);
-    const mframe = readframeresFrame(r);
-    if ((al_eq(tag, sym("ok")) && (!(mframe === null)))) {
-      send(coord, H2CliInFrame(mframe));
-      return h2CliReaderLoop(tr, readframeresRest(r), maxFrame, coord);
-    } else if (al_eq(tag, sym("err"))) {
-      send(coord, H2CliInErr(readframeresErrCode(r), readframeresErrDetail(r)));
-      return sym("err");
+  /** @caps !actors */
+  function readerAwaitCredit(credits: bigint): bigint {
+    if ((credits > 0n)) {
+      return credits;
     } else {
-      send(coord, H2CliInEof());
-      return sym("eof");
+      const __xar_msg = recvTimeout(30000n); // recv-match
+      if (__xar_msg === null) {
+        return 1n;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2RdCredit")) {
+          const n = __xar_m.n;
+          return al_wrap((credits + n));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2RdStop")) {
+          return -1n;
+        }
+        return null;
+      }
     }
   }
 
-  /** Reader actor for a server connection: pushes decoded frames to the server coordinator. */
+  /**
+   * Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
+   * than acr-h2-reader-window ahead of it.
+   */
   // local
   /** @caps (!io !actors) */
-  function h2SrvReaderLoop(tr: H2Transport, buf: string, maxFrame: bigint, coord: Pid<H2SrvCoordMsg>): string {
-    const r = readFrameFromTransport(tr, buf, maxFrame);
-    const tag = readframeresTag(r);
-    const mframe = readframeresFrame(r);
-    if ((al_eq(tag, sym("ok")) && (!(mframe === null)))) {
-      send(coord, H2SrvInFrame(mframe));
-      return h2SrvReaderLoop(tr, readframeresRest(r), maxFrame, coord);
-    } else if (al_eq(tag, sym("err"))) {
-      send(coord, H2SrvInErr(readframeresErrCode(r), readframeresErrDetail(r)));
-      return sym("err");
+  function h2CliReaderLoop(tr: H2Transport, buf: string, maxFrame: bigint, coord: Pid<H2ClientCmd>, credits: bigint): string {
+    const cr = readerAwaitCredit(credits);
+    if ((cr < 0n)) {
+      return sym("stopped");
     } else {
-      send(coord, H2SrvInEof());
-      return sym("eof");
+      const r = readFrameFromTransport(tr, buf, maxFrame);
+      const tag = readframeresTag(r);
+      const mframe = readframeresFrame(r);
+      if ((al_eq(tag, sym("ok")) && (!(mframe === null)))) {
+        send(coord, H2CliInFrame(mframe));
+        return h2CliReaderLoop(tr, readframeresRest(r), maxFrame, coord, al_wrap((cr - 1n)));
+      } else if (al_eq(tag, sym("err"))) {
+        send(coord, H2CliInErr(readframeresErrCode(r), readframeresErrDetail(r)));
+        return sym("err");
+      } else {
+        send(coord, H2CliInEof());
+        return sym("eof");
+      }
+    }
+  }
+
+  /**
+   * Reader actor for a server connection: pushes decoded frames to the server coordinator, never more
+   * than acr-h2-reader-window ahead of it.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function h2SrvReaderLoop(tr: H2Transport, buf: string, maxFrame: bigint, coord: Pid<H2SrvCoordMsg>, credits: bigint): string {
+    const cr = readerAwaitCredit(credits);
+    if ((cr < 0n)) {
+      return sym("stopped");
+    } else {
+      const r = readFrameFromTransport(tr, buf, maxFrame);
+      const tag = readframeresTag(r);
+      const mframe = readframeresFrame(r);
+      if ((al_eq(tag, sym("ok")) && (!(mframe === null)))) {
+        send(coord, H2SrvInFrame(mframe));
+        return h2SrvReaderLoop(tr, readframeresRest(r), maxFrame, coord, al_wrap((cr - 1n)));
+      } else if (al_eq(tag, sym("err"))) {
+        send(coord, H2SrvInErr(readframeresErrCode(r), readframeresErrDetail(r)));
+        return sym("err");
+      } else {
+        send(coord, H2SrvInEof());
+        return sym("eof");
+      }
     }
   }
 
@@ -3008,12 +3161,143 @@ export namespace acr_h2 {
     return (al_bool(((sid & 1n) === 0n)) || al_bool((sid > h2srvstateLastSid(ss))));
   }
 
+  /**
+   * Tell this connection's reader to exit, so a reader parked on credit never outlives its
+   * coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+   */
+  // local
+  /** @caps !actors */
+  function srvWakeReader(ss: H2SrvState): boolean {
+    send(h2srvstateReader(ss), H2RdStop());
+    return true;
+  }
+
   /** Send a connection error GOAWAY and end the coordinator (nil result). */
   // local
   /** @caps !actors */
   function srvGoaway(ss: H2SrvState, code: bigint, detail: string): H2SrvState | null {
     send(h2srvstateWriter(ss), H2WGoAwayAndClose(h2srvstateLastSid(ss), code, detail, null));
+    srvWakeReader(ss);
     return null;
+  }
+
+  /** Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget. */
+  // local
+  function srvDropStream(ss: H2SrvState, sid: bigint): H2SrvState {
+    const streams = h2srvstateStreams(ss);
+    if ((!streams.has(sid))) {
+      return ss;
+    } else {
+      return h2srvstateWithStreams(
+        h2srvstateWithBuffered(
+          ss,
+          fxMax(0n, al_wrap((h2srvstateBuffered(ss) - h2srvstreamRecvBytes(streams.get(sid)))))
+        ),
+        mapDel(streams, sid)
+      );
+    }
+  }
+
+  /**
+   * Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+   * peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+   * flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function srvLingerDrain(ss: H2SrvState, deadlineNs: bigint): boolean {
+    const rem = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
+    if ((rem <= 0n)) {
+      return true;
+    } else {
+      const __xar_msg = recvTimeout(rem); // recv-match
+      if (__xar_msg === null) {
+        return true;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2SrvInFrame")) {
+          const _f = __xar_m.frame;
+          send(h2srvstateReader(ss), H2RdCredit(1n));
+          return srvLingerDrain(ss, deadlineNs);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2SrvInEof")) {
+          return true;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2SrvInErr")) {
+          const _code = __xar_m.code;
+          const _detail = __xar_m.detail;
+          return true;
+        }
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+   * actually receives that frame, then close. Ends the coordinator (nil result).
+   */
+  // local
+  /** @caps (!io !actors) */
+  function srvGoawayCalm(ss: H2SrvState, detail: string): H2SrvState | null {
+    send(h2srvstateWriter(ss), H2WGoAway(h2srvstateLastSid(ss), 11n, detail));
+    srvLingerDrain(ss, al_wrap((sysTimeNs() + 300000000n)));
+    send(h2srvstateWriter(ss), H2WStop(null));
+    srvWakeReader(ss);
+    return null;
+  }
+
+  /**
+   * Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+   * replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+   * the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+   * connection instead of queueing replies without bound.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function srvCtlReserve(ss: H2SrvState): H2SrvState | null {
+    const nrecv = al_wrap((h2srvstateCtlRecv(ss) + 1n));
+    if (((h2srvstateCtlPending(ss) >= acrH2MaxPendingCtl()) || (nrecv > acrH2MaxCtlFrames()))) {
+      return srvGoawayCalm(ss, "control frame flood");
+    } else {
+      return h2srvstateWithCtlRecv(h2srvstateWithCtlPending(ss, al_wrap((h2srvstateCtlPending(ss) + 1n))), nrecv);
+    }
+  }
+
+  /** Queue one reserved control reply for the writer. */
+  // local
+  /** @caps !actors */
+  function srvCtlEmit(ss: H2SrvState, wire: string): H2SrvState {
+    send(h2srvstateWriter(ss), H2WSendCtl(wire));
+    return ss;
+  }
+
+  /** Reserve credit for one control reply and queue it. */
+  // local
+  /** @caps (!io !actors) */
+  function srvSendCtl(ss: H2SrvState, wire: string): H2SrvState | null {
+    const res = srvCtlReserve(ss);
+    if ((res === null)) {
+      return null;
+    } else {
+      return srvCtlEmit(res, wire);
+    }
+  }
+
+  /**
+   * Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+   * reader may run ahead of this coordinator.
+   */
+  // local
+  /** @caps !actors */
+  function srvGrantCredit(ss: H2SrvState): H2SrvState {
+    const n = al_wrap((h2srvstateRdConsumed(ss) + 1n));
+    if ((n < readerRefill())) {
+      return h2srvstateWithRdConsumed(ss, n);
+    } else {
+      send(h2srvstateReader(ss), H2RdCredit(n));
+      return h2srvstateWithRdConsumed(ss, 0n);
+    }
   }
 
   /** Reset stream sid with err-code and drop its receive state and open bit. */
@@ -3021,10 +3305,7 @@ export namespace acr_h2 {
   /** @caps !actors */
   function srvResetStream(ss: H2SrvState, sid: bigint, errCode: bigint): H2SrvState {
     send(h2srvstateWriter(ss), H2WCancelAndReset(sid, errCode));
-    return h2srvstateWithActive(
-      h2srvstateWithStreams(ss, mapDel(h2srvstateStreams(ss), sid)),
-      activeClear(h2srvstateActive(ss), sid, 1n)
-    );
+    return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n));
   }
 
   /**
@@ -3074,18 +3355,16 @@ export namespace acr_h2 {
   function srvDispatch(ss: H2SrvState, sid: bigint, method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, trailers: ReadonlyMap<string, string>, body: string, handler: ((a0: H2ReqMap) => H2RespMap)): H2SrvState {
     const req = makeReqMap(method, path, scheme, authority, headers, trailers, body);
     spawnSrvHandler(sid, req, handler, h2srvstateWriter(ss), self());
-    return h2srvstateWithActive(
-      h2srvstateWithStreams(ss, mapDel(h2srvstateStreams(ss), sid)),
-      activeSet(h2srvstateActive(ss), sid, 2n)
-    );
+    return h2srvstateWithActive(srvDropStream(ss, sid), activeSet(h2srvstateActive(ss), sid, 2n));
   }
 
   /** Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state). */
   // local
+  /** @caps !actors */
   function srvApplyWriterEv(ss: H2SrvState, sid: bigint, kind: bigint): H2SrvState {
     const ss1 = h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 1n));
     if ((kind === 1n)) {
-      return h2srvstateWithStreams(ss1, mapDel(h2srvstateStreams(ss1), sid));
+      return srvDropStream(ss1, sid);
     } else {
       return ss1;
     }
@@ -3254,8 +3533,8 @@ export namespace acr_h2 {
   }
 
   /**
-   * Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body and
-   * content-length enforcement, and dispatch on END_STREAM.
+   * Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body,
+   * content-length enforcement, the per-connection buffered-body budget, and dispatch on END_STREAM.
    */
   // local
   /** @caps (!io !actors !e) */
@@ -3286,10 +3565,12 @@ export namespace acr_h2 {
       } else {
         const st = h2srvstateStreams(ss1).get(sid);
         const data = stripDataPadding(flags, payload);
-        const nbytes = al_wrap((h2srvstreamRecvBytes(st) + al_len(data)));
+        const dlen = al_len(data);
+        const nbytes = al_wrap((h2srvstreamRecvBytes(st) + dlen));
+        const nbuffered = al_wrap((h2srvstateBuffered(ss1) + dlen));
         const clen = h2srvstreamClen(st);
         const es = al_bool((!((flags & 1n) === 0n)));
-        const chunks1 = ((al_len(data) === 0n) ? h2srvstreamBodyChunks(st) : cons(data, h2srvstreamBodyChunks(st)));
+        const chunks1 = ((dlen === 0n) ? h2srvstreamBodyChunks(st) : cons(data, h2srvstreamBodyChunks(st)));
         if ((flen > h2srvstreamRecvWin(st))) {
           return srvResetStream(ss1, sid, 3n);
         } else if ((nbytes > h2srvstateMaxBody(ss1))) {
@@ -3300,6 +3581,8 @@ export namespace acr_h2 {
           return srvResetStream(ss1, sid, 1n);
         } else if (al_truthy(es)) {
           return srvDispatch(ss1, sid, h2srvstreamMethod(st), h2srvstreamPath(st), h2srvstreamScheme(st), h2srvstreamAuthority(st), h2srvstreamHeaders(st), new Map(), bytesConcat(reverse(chunks1)), handler);
+        } else if ((nbuffered > h2srvstateBufMax(ss1))) {
+          return srvResetStream(ss1, sid, 11n);
         } else {
           const swin1 = al_wrap((h2srvstreamRecvWin(st) - flen));
           const scons1 = al_wrap((h2srvstreamRecvConsumed(st) + flen));
@@ -3319,7 +3602,10 @@ export namespace acr_h2 {
           if (al_truthy(updS)) {
             send(writer, H2WSendRaw(acrH2FrameWindowUpdate(sid, scons1)));
           }
-          return h2srvstateWithStreams(ss1, mapPut(h2srvstateStreams(ss1), sid, st1));
+          return h2srvstateWithBuffered(
+            h2srvstateWithStreams(ss1, mapPut(h2srvstateStreams(ss1), sid, st1)),
+            nbuffered
+          );
         }
       }
     }
@@ -3327,7 +3613,7 @@ export namespace acr_h2 {
 
   /** Handle a non-ACK SETTINGS frame from the client. */
   // local
-  /** @caps !actors */
+  /** @caps (!io !actors) */
   function srvOnSettings(ss: H2SrvState, payload: string): H2SrvState | null {
     const sv = parseSettingsLoop(payload, 0n, al_len(payload), makeH2settingsvals(
       true,
@@ -3340,22 +3626,27 @@ export namespace acr_h2 {
     if ((!al_truthy(h2settingsvalsOk(sv)))) {
       return srvGoaway(ss, h2settingsvalsErrCode(sv), "invalid SETTINGS");
     } else {
-      const writer = h2srvstateWriter(ss);
-      send(
-        writer,
-        H2WPeerSettings(h2settingsvalsMaxFrame(sv), h2settingsvalsInitWin(sv), h2settingsvalsHdrTbl(sv))
-      );
-      send(writer, H2WSendRaw(acrH2FrameSettingsAck()));
-      return h2srvstateWithGotSettings(
-        h2srvstateWithPeerHdrTbl(
-          h2srvstateWithPeerInitWin(
-            h2srvstateWithPeerMaxFrame(ss, h2settingsvalsMaxFrame(sv)),
-            h2settingsvalsInitWin(sv)
+      const acked = srvCtlReserve(ss);
+      if ((acked === null)) {
+        return null;
+      } else {
+        const writer = h2srvstateWriter(acked);
+        send(
+          writer,
+          H2WPeerSettings(h2settingsvalsMaxFrame(sv), h2settingsvalsInitWin(sv), h2settingsvalsHdrTbl(sv))
+        );
+        srvCtlEmit(acked, acrH2FrameSettingsAck());
+        return h2srvstateWithGotSettings(
+          h2srvstateWithPeerHdrTbl(
+            h2srvstateWithPeerInitWin(
+              h2srvstateWithPeerMaxFrame(acked, h2settingsvalsMaxFrame(sv)),
+              h2settingsvalsInitWin(sv)
+            ),
+            h2settingsvalsHdrTbl(sv)
           ),
-          h2settingsvalsHdrTbl(sv)
-        ),
-        true
-      );
+          true
+        );
+      }
     }
   }
 
@@ -3382,9 +3673,10 @@ export namespace acr_h2 {
       }
     } else if ((ftype === 6n)) {
       if (((flags & 1n) === 0n)) {
-        send(writer, H2WSendRaw(acrH2FramePing(payload, true)));
+        return srvSendCtl(ss, acrH2FramePing(payload, true));
+      } else {
+        return ss;
       }
-      return ss;
     } else if ((ftype === 8n)) {
       if ((sid === 0n)) {
         send(writer, H2WWindowUpdate(0n, readU31Be(payload, 0n)));
@@ -3402,13 +3694,11 @@ export namespace acr_h2 {
         return srvGoaway(ss, 1n, "RST_STREAM on idle stream");
       } else {
         send(writer, H2WCancelStream(sid));
-        return h2srvstateWithActive(
-          h2srvstateWithStreams(ss, mapDel(h2srvstateStreams(ss), sid)),
-          activeClear(h2srvstateActive(ss), sid, 1n)
-        );
+        return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n));
       }
     } else if ((ftype === 7n)) {
       send(writer, H2WStop(null));
+      srvWakeReader(ss);
       return null;
     } else if ((ftype === 5n)) {
       return srvGoaway(ss, 1n, "PUSH_PROMISE from client");
@@ -3428,22 +3718,28 @@ export namespace acr_h2 {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvStopConn")) {
       send(h2srvstateWriter(ss), H2WGoAwayAndClose(h2srvstateLastSid(ss), 0n, "server stopping", null));
+      srvWakeReader(ss);
       return sym("stopped");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvInEof")) {
       send(h2srvstateWriter(ss), H2WStop(null));
+      srvWakeReader(ss);
       return sym("eof");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvInErr")) {
       const code = __xar_msg.code;
       const detail = __xar_msg.detail;
       send(h2srvstateWriter(ss), H2WGoAwayAndClose(h2srvstateLastSid(ss), code, detail, null));
+      srvWakeReader(ss);
       return sym("proto-err");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvWriterEv")) {
       const sid = __xar_msg.sid;
       const kind = __xar_msg.kind;
       return h2SrvCoordLoop(srvApplyWriterEv(ss, sid, kind), handler);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvCtlAck")) {
+      return h2SrvCoordLoop(h2srvstateWithCtlPending(ss, fxMax(0n, al_wrap((h2srvstateCtlPending(ss) - 1n)))), handler);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2SrvHandlerDone")) {
       const sid = __xar_msg.sid;
@@ -3455,7 +3751,7 @@ export namespace acr_h2 {
       if ((r === null)) {
         return sym("closed");
       } else {
-        return h2SrvCoordLoop(r, handler);
+        return h2SrvCoordLoop(srvGrantCredit(r), handler);
       }
     }
     return null;
@@ -3479,7 +3775,7 @@ export namespace acr_h2 {
         transportClose(tr);
         return sym("bad-preface");
       } else {
-        const initSettings = acrH2FrameSettings([cons(3n, maxStreams), cons(4n, 65535n), cons(5n, 16384n)]);
+        const initSettings = acrH2FrameSettings([cons(3n, maxStreams), cons(4n, 65535n), cons(5n, 16384n), cons(6n, acrH2MaxHeaderList())]);
         const okW = transportWriteAll(tr, initSettings, 10000n);
         if ((!al_truthy(okW))) {
           transportClose(tr);
@@ -3492,15 +3788,16 @@ export namespace acr_h2 {
             }),
             null
           );
-          const _reader = spawn(
+          const reader: Pid<H2ReaderMsg> = spawn(
             (() => {
               transportWatch(tr);
-              return h2SrvReaderLoop(tr, rest, 16384n, coord);
+              return h2SrvReaderLoop(tr, rest, 16384n, coord, acrH2ReaderWindow());
             }),
             null
           );
           return h2SrvCoordLoop(makeH2srvstate(
             writer,
+            reader,
             acrH2HpackNew(4096n),
             new Map(),
             new Map(),
@@ -3515,7 +3812,12 @@ export namespace acr_h2 {
             4096n,
             null,
             maxBody,
-            maxStreams
+            maxStreams,
+            0n,
+            fxMax(acrH2MaxConnBuffer(), maxBody),
+            0n,
+            0n,
+            0n
           ), handler);
         }
       }
@@ -3748,13 +4050,74 @@ export namespace acr_h2 {
     return failAllPingWaiters(pings, mapKeys(pings), cself);
   }
 
+  /**
+   * Tell this connection's reader to exit, so a reader parked on credit never outlives its
+   * coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+   */
+  // local
+  /** @caps !actors */
+  function cliWakeReader(cs: H2CliState): boolean {
+    send(h2clistateReader(cs), H2RdStop());
+    return true;
+  }
+
   /** Send a connection error GOAWAY, fail everything, and end the coordinator (nil result). */
   // local
   /** @caps !actors */
   function cliFatal(cs: H2CliState, code: bigint, detail: string): H2CliState | null {
     send(h2clistateWriter(cs), H2WGoAwayAndClose(0n, code, detail, null));
+    cliWakeReader(cs);
     cliFailEverything(cs, H2Err(detail));
     return null;
+  }
+
+  /**
+   * Hand one control reply (PING ACK / SETTINGS ACK) to the writer under bounded credit; past
+   * acr-h2-max-pending-ctl unflushed replies or acr-h2-max-ctl-frames control frames from this server,
+   * answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the connection rather than queueing without bound.
+   */
+  // local
+  /** @caps !actors */
+  function cliCtlReserve(cs: H2CliState): H2CliState | null {
+    const nrecv = al_wrap((h2clistateCtlRecv(cs) + 1n));
+    if (((h2clistateCtlPending(cs) >= acrH2MaxPendingCtl()) || (nrecv > acrH2MaxCtlFrames()))) {
+      return cliFatal(cs, 11n, "control frame flood");
+    } else {
+      return h2clistateWithCtlRecv(h2clistateWithCtlPending(cs, al_wrap((h2clistateCtlPending(cs) + 1n))), nrecv);
+    }
+  }
+
+  /** Queue one reserved control reply for the writer. */
+  // local
+  /** @caps !actors */
+  function cliCtlEmit(cs: H2CliState, wire: string): H2CliState {
+    send(h2clistateWriter(cs), H2WSendCtl(wire));
+    return cs;
+  }
+
+  /** Reserve credit for one control reply and queue it. */
+  // local
+  /** @caps !actors */
+  function cliSendCtl(cs: H2CliState, wire: string): H2CliState | null {
+    const res = cliCtlReserve(cs);
+    if ((res === null)) {
+      return null;
+    } else {
+      return cliCtlEmit(res, wire);
+    }
+  }
+
+  /** Count one consumed frame and refill the reader's credit window in batches. */
+  // local
+  /** @caps !actors */
+  function cliGrantCredit(cs: H2CliState): H2CliState {
+    const n = al_wrap((h2clistateRdConsumed(cs) + 1n));
+    if ((n < readerRefill())) {
+      return h2clistateWithRdConsumed(cs, n);
+    } else {
+      send(h2clistateReader(cs), H2RdCredit(n));
+      return h2clistateWithRdConsumed(cs, 0n);
+    }
   }
 
   /** Send queued requests while the peer's MAX_CONCURRENT_STREAMS allows more open streams. */
@@ -4046,25 +4409,30 @@ export namespace acr_h2 {
     if ((!al_truthy(h2settingsvalsOk(sv)))) {
       return cliFatal(cs, h2settingsvalsErrCode(sv), "invalid peer SETTINGS");
     } else {
-      const writer = h2clistateWriter(cs);
-      send(
-        writer,
-        H2WPeerSettings(h2settingsvalsMaxFrame(sv), h2settingsvalsInitWin(sv), h2settingsvalsHdrTbl(sv))
-      );
-      send(writer, H2WSendRaw(acrH2FrameSettingsAck()));
-      return cliDispatch(h2clistateWithGotSettings(
-        h2clistateWithPeerMaxStreams(
-          h2clistateWithPeerHdrTbl(
-            h2clistateWithPeerInitWin(
-              h2clistateWithPeerMaxFrame(cs, h2settingsvalsMaxFrame(sv)),
-              h2settingsvalsInitWin(sv)
+      const acked = cliCtlReserve(cs);
+      if ((acked === null)) {
+        return null;
+      } else {
+        const writer = h2clistateWriter(acked);
+        send(
+          writer,
+          H2WPeerSettings(h2settingsvalsMaxFrame(sv), h2settingsvalsInitWin(sv), h2settingsvalsHdrTbl(sv))
+        );
+        cliCtlEmit(acked, acrH2FrameSettingsAck());
+        return cliDispatch(h2clistateWithGotSettings(
+          h2clistateWithPeerMaxStreams(
+            h2clistateWithPeerHdrTbl(
+              h2clistateWithPeerInitWin(
+                h2clistateWithPeerMaxFrame(acked, h2settingsvalsMaxFrame(sv)),
+                h2settingsvalsInitWin(sv)
+              ),
+              h2settingsvalsHdrTbl(sv)
             ),
-            h2settingsvalsHdrTbl(sv)
+            h2settingsvalsMaxStreams(sv)
           ),
-          h2settingsvalsMaxStreams(sv)
-        ),
-        true
-      ));
+          true
+        ));
+      }
     }
   }
 
@@ -4100,14 +4468,16 @@ export namespace acr_h2 {
     return h2clistateWithGoawayRecvd(h2clistateWithQueue(cs1, null), true);
   }
 
-  /** Handle a PING frame: answer pings and resolve the matching waiter of a PING ACK. */
+  /**
+   * Handle a PING frame: answer pings under bounded control credit and resolve the matching waiter of
+   * a PING ACK.
+   */
   // local
   /** @caps !actors */
-  function cliOnPing(cs: H2CliState, flags: bigint, payload: string): H2CliState {
+  function cliOnPing(cs: H2CliState, flags: bigint, payload: string): H2CliState | null {
     const pings = h2clistatePings(cs);
     if (((flags & 1n) === 0n)) {
-      send(h2clistateWriter(cs), H2WSendRaw(acrH2FramePing(payload, true)));
-      return cs;
+      return cliSendCtl(cs, acrH2FramePing(payload, true));
     } else if ((!pings.has(payload))) {
       return cs;
     } else {
@@ -4326,6 +4696,9 @@ export namespace acr_h2 {
         return h2CliCoordLoop(cs);
       }
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2CliCtlAck")) {
+      return h2CliCoordLoop(h2clistateWithCtlPending(cs, fxMax(0n, al_wrap((h2clistateCtlPending(cs) - 1n)))));
+    }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2CliClose")) {
       const replyTo = __xar_msg.replyTo;
       monitor(writer);
@@ -4343,12 +4716,14 @@ export namespace acr_h2 {
           }
         }
       }
+      cliWakeReader(cs);
       cliFailEverything(cs, H2Err("client closed"));
       send(replyTo, H2CloseAns(cself, true));
       return sym("closed");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2CliInEof")) {
       send(writer, H2WStop(null));
+      cliWakeReader(cs);
       cliFailEverything(cs, H2Err("connection closed"));
       return sym("eof");
     }
@@ -4356,6 +4731,7 @@ export namespace acr_h2 {
       const code = __xar_msg.code;
       const detail = __xar_msg.detail;
       send(writer, H2WGoAwayAndClose(0n, code, detail, null));
+      cliWakeReader(cs);
       cliFailEverything(cs, H2Err(detail));
       return sym("proto-err");
     }
@@ -4365,7 +4741,7 @@ export namespace acr_h2 {
       if ((r === null)) {
         return sym("closed");
       } else {
-        return h2CliCoordLoop(r);
+        return h2CliCoordLoop(cliGrantCredit(r));
       }
     }
     return null;
@@ -4377,7 +4753,7 @@ export namespace acr_h2 {
    */
   /** @caps (!io !actors) */
   export function acrH2ConnectTransportOpts(tr: H2Transport, authority: string, scheme: string, maxBody: bigint): H2Client | null {
-    const initWire = (acrH2Preface() + acrH2FrameSettings([cons(2n, 0n), cons(4n, 65535n), cons(5n, 16384n)]));
+    const initWire = (acrH2Preface() + acrH2FrameSettings([cons(2n, 0n), cons(4n, 65535n), cons(5n, 16384n), cons(6n, acrH2MaxHeaderList())]));
     const ok = transportWriteAll(tr, initWire, 10000n);
     if ((!al_truthy(ok))) {
       transportClose(tr);
@@ -4392,15 +4768,16 @@ export namespace acr_h2 {
             }),
             null
           );
-          const _reader = spawn(
+          const reader: Pid<H2ReaderMsg> = spawn(
             (() => {
               transportWatch(tr);
-              return h2CliReaderLoop(tr, "", 16384n, cself);
+              return h2CliReaderLoop(tr, "", 16384n, cself, acrH2ReaderWindow());
             }),
             null
           );
           return h2CliCoordLoop(makeH2clistate(
             writer,
+            reader,
             authority,
             scheme,
             1n,
@@ -4421,7 +4798,10 @@ export namespace acr_h2 {
             2147483647n,
             null,
             null,
-            maxBody
+            maxBody,
+            0n,
+            0n,
+            0n
           ));
         }),
         null

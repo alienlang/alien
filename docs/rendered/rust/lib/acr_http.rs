@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 9 structs | 83 effectful]
+// [Alien pure view (rust) | 157 fns, 9 structs | 87 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -55,11 +55,15 @@ pub mod acr_http {
         TlsStreamCancel,
     }
 
-    /// Replies from the per-stream TLS writer actor.
+    /// Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
+    /// caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
+    /// From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
+    /// AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
     #[derive(Debug, Clone, PartialEq)]
     pub enum TlsStreamAns {
         TlsStreamWriteRes(Pid<TlsStreamCmd>, bool),
         TlsStreamFinishRes(Pid<TlsStreamCmd>, bool, Option<tls::Tlsconnection>),
+        TlsStreamTaken(Pid<TlsStreamCmd>),
     }
 
     /// Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
@@ -74,14 +78,15 @@ pub mod acr_http {
     /// writers registered by 'track-writer, which it likewise only monitors and kills.
     pub type HttpsTracked = AlienVal<(HttpConnMsg, TlsStreamCmd)>;
 
+    /// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
+    /// (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
+    /// socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
+    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, i64, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>)>>;
+
     /// Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
     /// list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
     /// build those commands with cons so the wire list keeps one closed-union element type.
     pub type HttpReaperMsg = AlienVal<(i64, Vec<AlienVal<(Symbol, i64, Pid<HttpConnMsg>, Pid<sup::Supnotice>)>>)>;
-
-    /// Messages accepted by the HTTPS connection reaper: (list 'accept-tls conn), (list 'track-writer wpid),
-    /// (list 'closed conn-pid) and (list 'stop reply-to).
-    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, tls::Tlsconnection, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>)>>;
 
     /// The manager transfers idle sockets; callers perform all connect/write/read operations.
     #[derive(Debug, Clone, PartialEq)]
@@ -1239,22 +1244,68 @@ pub mod acr_http {
         }
     }
 
-    /// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF.
+    /// Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
     // local
     // !caps: !io
-    fn tls_read_chunk(conn: tls::Tlsconnection, timeout_ms: i64) -> P {
+    fn tls_chunk_deadline(timeout_ms: i64) -> i64 {
+        if (timeout_ms < 0) {
+            -1
+        } else {
+            al_wrap((sys_time_ns() + al_wrap(((if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) * 1000000))))
+        }
+    }
+
+    /// Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
+    // local
+    // !caps: !io
+    fn tls_chunk_ms_left(deadline_ns: i64) -> i64 {
+        if (deadline_ns < 0) {
+            -1
+        } else {
+            let left = al_wrap((deadline_ns - sys_time_ns()));
+            if (left <= 0) {
+                0
+            } else {
+                al_wrap((al_wrap(al_div(left, 1000000)) + 1))
+            }
+        }
+    }
+
+    /// Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
+    /// inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
+    /// stream, so it must keep the reader going rather than close the request like an authenticated
+    /// close_notify would.
+    // local
+    // !caps: !io
+    fn tls_read_chunk_loop(conn: tls::Tlsconnection, deadline_ns: i64, rem_empty: i64) -> P {
         let result = {
-            let rd = tls::acr_tls_read(conn, timeout_ms);
+            let rd = tls::acr_tls_read(conn, tls_chunk_ms_left(deadline_ns));
             if rd.is_none() {
                 None
             } else if al_eq(tail(rd), sym("eof")) {
                 cons(head(rd), "")
-            } else if stringp(tail(rd)) {
-                cons(head(rd), tail(rd))
-            } else {
+            } else if (!stringp(tail(rd))) {
                 None
+            } else if (tail(rd).len() == 0) {
+                if (rem_empty <= 0) {
+                    None
+                } else {
+                    tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
+                }
+            } else {
+                cons(head(rd), tail(rd))
             }
         };
+        debug_assert!(al_truthy(pair(tls::tlsconnection, str)));
+        result
+    }
+
+    /// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
+    /// means authenticated close_notify EOF (never an empty record).
+    // local
+    // !caps: !io
+    fn tls_read_chunk(conn: tls::Tlsconnection, timeout_ms: i64) -> P {
+        let result = tls_read_chunk_loop(conn, tls_chunk_deadline(timeout_ms), 16);
         debug_assert!(al_truthy(pair(tls::tlsconnection, str)));
         result
     }
@@ -1867,6 +1918,7 @@ pub mod acr_http {
             );
             let _reg = (if al_truthy(reaper_owned) { send(reaper_opt, vec![sym("track-writer"), wpid]) } else { None });
             let _m = monitor(wpid);
+            let _taken = send(me, acr_http::TlsStreamAns::TlsStreamTaken(wpid));
             let _s = send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, wire));
             let ok = {
                 let __xar_msg = recv_timeout(wait_ms); // recv-match
@@ -2963,6 +3015,34 @@ pub mod acr_http {
         }
     }
 
+    /// Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
+    /// most recent stream writer that took over the connection's TLS state (nil when none did). The serve
+    /// loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
+    // local
+    // !caps: !actors
+    fn tls_drain_taken(last: Option<Pid<TlsStreamCmd>>) -> Option<Pid<TlsStreamCmd>> {
+        let w = {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::TlsStreamAns::TlsStreamTaken(wpid) => {
+                            wpid
+                        }
+                    }
+                }
+            }
+        };
+        if w.is_none() {
+            last
+        } else {
+            tls_drain_taken(w)
+        }
+    }
+
     /// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
     /// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
     // local
@@ -2997,6 +3077,7 @@ pub mod acr_http {
                 let req = map_put(req2, sym(":tls-reaper"), reaper);
                 let head_p = (req.get(sym(":method")) == "HEAD");
                 let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
+                let taken = tls_drain_taken(None);
                 if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
                     let c2 = (if resp.contains_key(sym(":tls-conn")) { resp.get(sym(":tls-conn")) } else { None });
                     if (al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!c2.is_none())) {
@@ -3004,6 +3085,9 @@ pub mod acr_http {
                     } else {
                         c2
                     }
+                } else if (!taken.is_none()) {
+                    send(taken, acr_http::TlsStreamCmd::TlsStreamCancel);
+                    None
                 } else if mapp(resp) {
                     let ka2 = if al_truthy(ka) {
                         (
@@ -3028,19 +3112,27 @@ pub mod acr_http {
         }
     }
 
-    /// Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
+    /// Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
+    /// already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
+    /// keep-alive requests, sends close_notify, and notifies the reaper.
     // local
-    // !caps: (!io !actors !e)
-    fn https_conn_actor<V, W>(conn: tls::Tlsconnection, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
-        let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
-        if (!final_conn.is_none()) {
-            tls::acr_tls_close(final_conn);
+    // !caps: (!io !fs-ro !actors !e)
+    fn https_conn_actor<V, W>(cfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
+        let conn = tls::acr_tls_accept_fd(cfd, cert_der, priv_seed, cfg.get(sym(":handshake-timeout-ms")));
+        if conn.is_none() {
+            send(reaper, cons(sym("closed"), cons(self_(), None)));
+            sym("bad-handshake")
+        } else {
+            let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
+            if (!final_conn.is_none()) {
+                tls::acr_tls_close(final_conn);
+            }
+            send(reaper, cons(sym("closed"), cons(self_(), None)));
+            sym("ok")
         }
-        send(reaper, cons(sym("closed"), cons(self_(), None)));
-        sym("ok")
     }
 
-    /// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+    /// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
     // local
     // !caps: (!io !actors)
     fn https_reaper_await_downs(active: HashMap<Pid<HttpsTracked>, i64>, deadline_ns: i64) -> bool {
@@ -3063,8 +3155,8 @@ pub mod acr_http {
                         } else {
                             active
                         }, deadline_ns)
-                    } else if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
-                        net::acr_tcp_close(tls_conn_fd(nth(1, msg)));
+                    } else if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
+                        net::acr_tcp_close(nth(1, msg));
                         https_reaper_await_downs(active, deadline_ns)
                     } else {
                         https_reaper_await_downs(active, deadline_ns)
@@ -3077,28 +3169,27 @@ pub mod acr_http {
     /// Connection spawner & crash-cleanup reaper for HTTPS connections.
     /// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
     // local
-    // !caps: (!io !actors !e)
-    fn https_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpsTracked>, i64>) -> Symbol {
+    // !caps: (!io !fs-ro !actors !e)
+    fn https_reaper_loop<V, W>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpsTracked>, i64>) -> Symbol {
         let msg = recv();
-        if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
-            let conn = nth(1, msg);
-            let cfd = tls_conn_fd(conn);
+        if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
+            let cfd = nth(1, msg);
             let cpid = spawn(
                 (|| {
-                    https_conn_actor(conn, handler, cfg, reaper_self)
+                    https_conn_actor(cfd, cert_der, priv_seed, handler, cfg, reaper_self)
                 }),
                 None
             );
             monitor(cpid);
-            https_reaper_loop(handler, cfg, reaper_self, map_put(active, cpid, cfd))
+            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_put(active, cpid, cfd))
         } else if (pairp(msg) && al_eq(head(msg), sym("track-writer"))) {
             let wpid = nth(1, msg);
             monitor(wpid);
-            https_reaper_loop(handler, cfg, reaper_self, map_put(active, wpid, -1))
+            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_put(active, wpid, -1))
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
-            https_reaper_loop(handler, cfg, reaper_self, next_active)
+            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
@@ -3107,9 +3198,9 @@ pub mod acr_http {
                 if ((!(al_eq(reason, sym("normal")))) && (cfd >= 0)) {
                     net::acr_tcp_close(cfd);
                 }
-                https_reaper_loop(handler, cfg, reaper_self, map_del(active, cpid))
+                https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_del(active, cpid))
             } else {
-                https_reaper_loop(handler, cfg, reaper_self, active)
+                https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
@@ -3117,19 +3208,21 @@ pub mod acr_http {
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
-            https_reaper_loop(handler, cfg, reaper_self, active)
+            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
         }
     }
 
-    /// Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
+    /// Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
+    /// happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
+    /// cannot hold up every other connection for the handshake timeout.
     // local
-    // !caps: (!io !fs-ro !actors)
-    fn https_accept_loop_actor(lfd: i64, cert_der: String, priv_seed: String, reaper: Pid<HttpsReaperMsg>, hs_tmo: i64) -> Symbol {
-        let conn = tls::acr_tls_accept(lfd, cert_der, priv_seed, hs_tmo);
-        if (!conn.is_none()) {
-            send(reaper, cons(sym("accept-tls"), cons(conn, None)));
+    // !caps: (!io !actors)
+    fn https_accept_loop_actor(lfd: i64, reaper: Pid<HttpsReaperMsg>, poll_ms: i64) -> Symbol {
+        let cfd = net::acr_tcp_accept_opt(lfd, poll_ms);
+        if (!cfd.is_none()) {
+            send(reaper, cons(sym("accept-fd"), cons(cfd, None)));
         }
-        https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo)
+        https_accept_loop_actor(lfd, reaper, poll_ms)
     }
 
     /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
@@ -3148,12 +3241,13 @@ pub mod acr_http {
                 (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
                 (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
                 (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
-                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
+                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000)),
+                (sym(":handshake-timeout-ms"), opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo))
             ]);
-            let hs_tmo = opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo);
+            let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
             let reaper = spawn(
                 (|| {
-                    https_reaper_loop(handler, cfg, self_(), HashMap::new())
+                    https_reaper_loop(cert_der, priv_seed, handler, cfg, self_(), HashMap::new())
                 }),
                 None
             );
@@ -3161,7 +3255,7 @@ pub mod acr_http {
                 sup::acr_child_spec(
                     sym("https-listener"),
                     (|| {
-                        https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo)
+                        https_accept_loop_actor(lfd, reaper, poll_ms)
                     })
                 )
             ];

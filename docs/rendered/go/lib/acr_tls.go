@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 413 fns, 11 structs | 61 effectful]
+// [Alien pure view (go) | 415 fns, 12 structs | 61 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -5928,36 +5928,54 @@ func x509IssuerValid(cert X509Certificate, now int64) bool {
 	)
 }
 
-// Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
+// Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+// allowance left, so an exhaustive search can never cost more checks than it started with.
+type X509PathRes struct {
+	Ok bool
+	Budget int64
+}
+
+func makeX509pathres(ok bool, budget int64) X509PathRes {
+	return X509PathRes{Ok: ok, Budget: budget}
+}
+
+// Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+// Colliding CA candidates would otherwise make path building factorial in the chain length.
 // local
-func x509IssuerSignsCert(cert X509Certificate, issuer X509Certificate, now int64, caBelow int64) bool {
+func x509MaxSigChecks() int64 {
+	return 100
+}
+
+// Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+// local
+func x509IssuerEligible(cert X509Certificate, issuer X509Certificate, now int64, caBelow int64) bool {
 	return alAnd(
 		alEqual(x509certificateIssuer(cert), x509certificateSubject(issuer)),
 		func() any {
 			return alAnd(
 				x509IssuerValid(issuer, now),
 				func() any {
-					return alAnd(
-						((x509certificatePathLen(issuer) < 0) || (caBelow <= x509certificatePathLen(issuer))),
-						func() any {
-							return x509VerifySignature(cert, issuer)
-						},
-					)
+					return ((x509certificatePathLen(issuer) < 0) || (caBelow <= x509certificatePathLen(issuer)))
 				},
 			)
 		},
 	)
 }
 
-// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+// charging each signature check against budget.
 // local
-func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBelow int64) bool {
+func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBelow int64, budget int64) X509PathRes {
 	if (roots == nil) {
-		return nil
-	} else if alTruthy(x509IssuerSignsCert(cert, alHead(roots), now, caBelow)) {
-		return true
+		return makeX509pathres(nil, budget)
+	} else if (budget <= 0) {
+		return makeX509pathres(nil, 0)
+	} else if (!(alTruthy(x509IssuerEligible(cert, alHead(roots), now, caBelow)))) {
+		return x509TryRoots(cert, alTail(roots), now, caBelow, budget)
+	} else if alTruthy(x509VerifySignature(cert, alHead(roots))) {
+		return makeX509pathres(true, alWrap((budget - 1)))
 	} else {
-		return x509TryRoots(cert, alTail(roots), now, caBelow)
+		return x509TryRoots(cert, alTail(roots), now, caBelow, alWrap((budget - 1)))
 	}
 }
 
@@ -5985,41 +6003,96 @@ func x509Without(certs []X509Certificate, used X509Certificate, acc []X509Certif
 
 // Try every matching intermediate candidate in cands and continue path building toward roots; each
 // intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
-// from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
-// the pool size (which mTLS servers cap via tls-max-client-chain).
+// from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+// is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+// rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+// or renewed intermediate sharing a subject and key with a rejected one is still tried.
 // local
-func x509TryIntermediates(cert X509Certificate, cands []X509Certificate, allInter []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64, clientAuth bool) bool {
+func x509TryIntermediates(cert X509Certificate, cands []X509Certificate, allInter []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64, clientAuth bool, budget int64) X509PathRes {
 	if (cands == nil) {
-		return nil
-	} else if (alTruthy(x509EkuPermits(alHead(cands), clientAuth)) &&
-		alTruthy(x509IssuerSignsCert(cert, alHead(cands), now, caBelow)) &&
-		alTruthy(x509ValidatePathLoop(
-			alHead(cands),
-			x509Without(allInter, alHead(cands), nil),
-			roots,
-			now,
-			alWrap((caBelow + 1)),
-			alWrap((depth + 1)),
-			clientAuth,
-		))) {
-		return true
+		return makeX509pathres(nil, budget)
+	} else if (budget <= 0) {
+		return makeX509pathres(nil, 0)
 	} else {
-		return x509TryIntermediates(cert, alTail(cands), allInter, roots, now, caBelow, depth, clientAuth)
+		cand := alHead(cands)
+		if ((!(alTruthy(x509EkuPermits(cand, clientAuth)))) ||
+			(!(alTruthy(x509IssuerEligible(cert, cand, now, caBelow))))) {
+			return x509TryIntermediates(
+				cert,
+				alTail(cands),
+				allInter,
+				roots,
+				now,
+				caBelow,
+				depth,
+				clientAuth,
+				budget,
+			)
+		} else if (!(alTruthy(x509VerifySignature(cert, cand)))) {
+			return x509TryIntermediates(
+				cert,
+				alTail(cands),
+				allInter,
+				roots,
+				now,
+				caBelow,
+				depth,
+				clientAuth,
+				alWrap((budget - 1)),
+			)
+		} else {
+			deeper := x509ValidatePathLoop(
+				cand,
+				x509Without(allInter, cand, nil),
+				roots,
+				now,
+				alWrap((caBelow + 1)),
+				alWrap((depth + 1)),
+				clientAuth,
+				alWrap((budget - 1)),
+			)
+			if alTruthy(x509pathresOk(deeper)) {
+				return deeper
+			} else {
+				return x509TryIntermediates(
+					cert,
+					alTail(cands),
+					allInter,
+					roots,
+					now,
+					caBelow,
+					depth,
+					clientAuth,
+					x509pathresBudget(deeper),
+				)
+			}
+		}
 	}
 }
 
-// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
+// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+// constraints, bounded by the depth limit and the shared signature-verification budget.
 // local
-func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64, clientAuth bool) bool {
-	if (depth > 16) {
-		return nil
+func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate, roots []X509Certificate, now int64, caBelow int64, depth int64, clientAuth bool, budget int64) X509PathRes {
+	if ((depth > 16) || (budget <= 0)) {
+		return makeX509pathres(nil, func() any { if (budget <= 0) { return 0 }; return budget }())
 	} else {
-		return alOr(
-			x509TryRoots(cert, roots, now, caBelow),
-			func() any {
-				return x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth, clientAuth)
-			},
-		)
+		r := x509TryRoots(cert, roots, now, caBelow, budget)
+		if alTruthy(x509pathresOk(r)) {
+			return r
+		} else {
+			return x509TryIntermediates(
+				cert,
+				intermediates,
+				intermediates,
+				roots,
+				now,
+				caBelow,
+				depth,
+				clientAuth,
+				x509pathresBudget(r),
+			)
+		}
 	}
 }
 
@@ -6039,7 +6112,8 @@ func x509LeafUsageOk(cert X509Certificate, clientAuth bool) bool {
 	)
 }
 
-// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
+// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+// spending at most x509-max-sig-checks signature verifications on the whole search.
 // local
 func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostname string, now int64) bool {
 	return alAnd(
@@ -6051,36 +6125,41 @@ func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostnam
 					return alAnd(
 						(now >= 0),
 						func() any {
-							return func() any {
-								leaf := alHead(chain)
-								return alAnd(
-									(now >= x509certificateNotBefore(leaf)),
-									func() any {
+							return alAnd(
+								(alLen(chain) <= tlsMaxPeerChain()),
+								func() any {
+									return func() any {
+										leaf := alHead(chain)
 										return alAnd(
-											(now <= x509certificateNotAfter(leaf)),
+											(now >= x509certificateNotBefore(leaf)),
 											func() any {
 												return alAnd(
-													x509LeafUsageOk(leaf, nil),
+													(now <= x509certificateNotAfter(leaf)),
 													func() any {
 														return alAnd(
-															x509EndpointMatch(
-																hostname,
-																x509certificateSanDnsNames(leaf),
-																x509certificateSanIpNames(leaf),
-																x509certificateCommonName(leaf),
-																x509certificateSanPresent(leaf),
-															),
+															x509LeafUsageOk(leaf, nil),
 															func() any {
-																return x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil)
+																return alAnd(
+																	x509EndpointMatch(
+																		hostname,
+																		x509certificateSanDnsNames(leaf),
+																		x509certificateSanIpNames(leaf),
+																		x509certificateCommonName(leaf),
+																		x509certificateSanPresent(leaf),
+																	),
+																	func() any {
+																		return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil, x509MaxSigChecks()))
+																	},
+																)
 															},
 														)
 													},
 												)
 											},
 										)
-									},
-								)
-							}()
+									}()
+								},
+							)
 						},
 					)
 				},
@@ -6102,25 +6181,30 @@ func x509ValidateClientChain(chain []X509Certificate, roots []X509Certificate, n
 					return alAnd(
 						(now >= 0),
 						func() any {
-							return func() any {
-								leaf := alHead(chain)
-								return alAnd(
-									(now >= x509certificateNotBefore(leaf)),
-									func() any {
+							return alAnd(
+								(alLen(chain) <= tlsMaxPeerChain()),
+								func() any {
+									return func() any {
+										leaf := alHead(chain)
 										return alAnd(
-											(now <= x509certificateNotAfter(leaf)),
+											(now >= x509certificateNotBefore(leaf)),
 											func() any {
 												return alAnd(
-													x509LeafUsageOk(leaf, true),
+													(now <= x509certificateNotAfter(leaf)),
 													func() any {
-														return x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true)
+														return alAnd(
+															x509LeafUsageOk(leaf, true),
+															func() any {
+																return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true, x509MaxSigChecks()))
+															},
+														)
 													},
 												)
 											},
 										)
-									},
-								)
-							}()
+									}()
+								},
+							)
 						},
 					)
 				},
@@ -6348,7 +6432,8 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg TLSClientCfg,
 		} else if (alAt(msg, 0) == 11) {
 			requireCa := tlsclientcfgRequireCa(cfg)
 			pin := tlsclientcfgPin(cfg)
-			ders := tlsExtractCertChain(msg)
+			ders0 := tlsExtractCertChain(msg)
+			ders := func() any { if ((ders0 == nil) || (alLen(ders0) > tlsMaxPeerChain())) { return nil }; return ders0 }()
 			edKey := func() any { if (ders == nil) { return nil }; return tlsExtractCertEd25519Pub(alHead(ders)) }()
 			fastKey := func() any { if (edKey == nil) { return nil }; return makeX509publickey(alSym("ed25519"), edKey, 0) }()
 			chain := func() any { if (alTruthy(requireCa) || (fastKey == nil)) { return func() any { if (ders == nil) { return nil }; return x509ParseList(ders, nil) }() }; return nil }()
@@ -6875,6 +6960,13 @@ func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string
 // local
 func tlsMaxClientChain() int64 {
 	return 5
+}
+
+// Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+// chain of colliding CA candidates cannot drive path building at all.
+// local
+func tlsMaxPeerChain() int64 {
+	return 16
 }
 
 // Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
