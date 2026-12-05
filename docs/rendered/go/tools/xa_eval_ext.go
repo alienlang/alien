@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 1114 fns, 0 structs | 145 effectful]
-// effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
+// [Alien pure view (go) | 1204 fns, 0 structs | 148 effectful]
+// effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
 // Alien semantics helpers used below
@@ -798,7 +798,8 @@ func xaeUnboundSentinel() any {
 	return nil
 }
 
-// Resolves lexical and global bindings before falling back to the unbound t/nil constants.
+// Resolves lexical and global bindings before falling back to the unbound t/nil constants and to the
+// `<fn>__xat_<type>` specialization names the monomorphizer's naming contract publishes.
 // local
 func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 	ent := xaeLenvFind(sym, lenv)
@@ -813,7 +814,12 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 		} else if alEq(sym, alSym("nil")) {
 			return nil
 		} else {
-			return xaeRaise(alCat("Unbound symbol: ", alStr(sym)))
+			spec := xaeXatSpecLookup(sym, genv)
+			if (spec == nil) {
+				return xaeRaise(alCat("Unbound symbol: ", alStr(sym)))
+			} else {
+				return spec
+			}
 		}
 	}
 }
@@ -931,6 +937,8 @@ func xaeTypeName(v any) string {
 		return "i32-vec"
 	} else if u8Vecp(v) {
 		return "u8-vec"
+	} else if alTruthy(strbufp(v)) {
+		return "strbuf"
 	} else {
 		return "object"
 	}
@@ -2544,6 +2552,12 @@ func xaeSnapLenv(lenv XaeLenv, depth int64, acc XaeLenv) XaeLenv {
 					depth,
 					alCons(alCons(sym, []any{alSym("sraw"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4), alAt(desc, 6)}), acc),
 				)
+			} else if alEq(alAt(desc, 0), alSym("xae-trait-disp")) {
+				return xaeSnapLenv(
+					alTail(lenv),
+					depth,
+					alCons(alCons(sym, []any{alSym("stdisp"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4)}), acc),
+				)
 			} else if (alEq(alAt(desc, 0), alSym("xae-clo")) && (depth > 0)) {
 				sub := xaeSnapLenv(alAt(desc, 3), alWrap((depth - 1)), nil)
 				return xaeSnapLenv(alTail(lenv), depth, alCons(alCons(sym, xaeSnapClo(desc, sub)), acc))
@@ -2563,6 +2577,8 @@ func xaeSnapFn(fn XaeCallable) []any {
 		return []any{alSym("sb"), alAt(desc, 1)}
 	} else if alEq(alAt(desc, 0), alSym("xae-raw-ctor")) {
 		return []any{alSym("sraw"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4), alAt(desc, 6)}
+	} else if alEq(alAt(desc, 0), alSym("xae-trait-disp")) {
+		return []any{alSym("stdisp"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4)}
 	} else {
 		return xaeSnapClo(desc, xaeSnapLenv(alAt(desc, 3), 4, nil))
 	}
@@ -2590,6 +2606,12 @@ func xaeSnapGenvLoop(m XaeSymMap, ks XaeSymList, acc XaeSymMap) XaeSymMap {
 					m,
 					alTail(ks),
 					alPut(acc, sym, []any{alSym("sraw"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4), alAt(desc, 6)}),
+				)
+			} else if alEq(alAt(desc, 0), alSym("xae-trait-disp")) {
+				return xaeSnapGenvLoop(
+					m,
+					alTail(ks),
+					alPut(acc, sym, []any{alSym("stdisp"), alAt(desc, 1), alAt(desc, 2), alAt(desc, 3), alAt(desc, 4)}),
 				)
 			} else {
 				sub := xaeSnapLenv(alAt(desc, 3), 4, nil)
@@ -2638,6 +2660,8 @@ func xaeRestoreVal(sval []any, genv []any) any {
 		return alGet(xaeGenvBindings(genv), alAt(sval, 1))
 	} else if alEq(tag, alSym("sraw")) {
 		return xaeMakeRawCtor(alAt(sval, 1), alAt(sval, 2), alAt(sval, 3), alAt(sval, 4), genv, alAt(sval, 5))
+	} else if alEq(tag, alSym("stdisp")) {
+		return xaeMakeTraitDisp(alAt(sval, 1), alAt(sval, 2), alAt(sval, 3), alAt(sval, 4))
 	} else {
 		rlenv := xaeRestoreLenv(alAt(sval, 3), genv, nil)
 		reqs := alVecGetOr(sval, 5, nil)
@@ -3560,6 +3584,29 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 			xaeCheckPtypes(ptypes, argVals, smap, cname)
 		}
 		return alValues(xaeMakeRawStruct(rkind, alApply(vec, alCons(tag, argVals))), genv)
+	} else if alEq(kind, alSym("xae-trait-disp")) {
+		tr := alAt(desc, 1)
+		m := alAt(desc, 2)
+		self := alAt(desc, 3)
+		ar := alAt(desc, 4)
+		n := xaeProperListLenLoop(argVals, 0)
+		if (!(n == ar)) {
+			return xaeRaiseArity(m, ar, n)
+		} else {
+			smap := xaeGenvStructs(genv)
+			ty := xaeTraitValTyname(nth(self, argVals), smap)
+			impl := xaeLookupImpl(tr, ty, smap)
+			if (impl == nil) {
+				return xaeRaise(alCat("Type error: no impl of trait ", tr, " for type ", ty, " (calling trait method ", m, ")"))
+			} else {
+				fn := func() any { if (alGet(impl, alSym(m)) == nil) { return nil }; return alGet(xaeGenvBindings(genv), xaeImplFnSym(tr, ty, m)) }()
+				if (!alTruthy(functionp(fn))) {
+					return xaeRaise(alCat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
+				} else {
+					return xaeApplyTailD(fn, argVals, genv, d)
+				}
+			}
+		}
 	} else {
 		return xaeRaise("Not callable")
 	}
@@ -4209,6 +4256,7 @@ func xaeKnownTypeSymP(sym any) any {
 			alEqual(s, "sym") ||
 			alEqual(s, "symbol") ||
 			alEqual(s, "slice") ||
+			alEqual(s, "strbuf") ||
 			alEqual(s, "f64-vec") ||
 			alEqual(s, "i64-vec") ||
 			alEqual(s, "f32-vec") ||
@@ -4275,7 +4323,8 @@ func xaeAtomicTypeSymP(sym any) any {
 			alEqual(s, "pair") ||
 			alEqual(s, "fn") ||
 			alEqual(s, "function") ||
-			alEqual(s, "future"))
+			alEqual(s, "future") ||
+			alEqual(s, "strbuf"))
 	}
 }
 
@@ -4283,6 +4332,7 @@ func xaeAtomicTypeSymP(sym any) any {
 func xaeTypeFbipBaseP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "map") ||
+		alEqual(s, "strbuf") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -4773,13 +4823,68 @@ func xaeParseTparamsLoop(ps any, nstr any, seen any, acc any) any {
 	}
 }
 
-// Validates generic type parameters and !-prefixed effect parameters in a def/defun header, returning (values tparams eparams).
-func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any) (any, any) {
+// Validates the trait names of one `(tp Trait ...)` constrained type parameter, rejecting non-symbols,
+// reserved type names, and repeats.
+func xaeParseTconTraits(ts any, nstr string, low string, seen any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else {
+		tr := alHead(ts)
+		if ((!symbolp(tr)) ||
+			(tr == nil) ||
+			alEq(tr, true) ||
+			alTruthy(xaeSymBangP(tr)) ||
+			alTruthy(xaeKnownTypeSymP(tr))) {
+			return xaeRaise(alCat("Type error: invalid trait constraint on type parameter ", low, " in ", nstr))
+		} else {
+			tlow := stringDowncase(alStr(tr))
+			if alHas(seen, tlow) {
+				return xaeRaise(alCat("Type error: duplicate trait constraint ", tlow, " on type parameter ", low, " in ", nstr))
+			} else {
+				return xaeParseTconTraits(alTail(ts), nstr, low, alPut(seen, tlow, true), alCons(tlow, acc))
+			}
+		}
+	}
+}
+
+// Parses one `(tp Trait ...)` constrained generic type-parameter entry of a def header into (values tp traits).
+func xaeParseTconEntry(p any, nstr string, seen any) any {
+	if ((xaeProperListLenLoop(p, 0) < 2) || (!symbolp(alHead(p))) || (alHead(p) == nil)) {
+		return xaeRaise(alCat("Type error: malformed trait constraint in ", nstr))
+	} else {
+		raw := alStr(alHead(p))
+		low := stringDowncase(raw)
+		if ((alLen(raw) == 0) ||
+			(stringFind(raw, "/", 0) >= 0) ||
+			(alAt(raw, 0) == 33) ||
+			alTruthy(xaeKnownTypeSymP(alHead(p)))) {
+			return xaeRaise(alCat("Type error: invalid type parameter ", raw, " in ", nstr))
+		} else if alHas(seen, low) {
+			return xaeRaise(alCat("Type error: duplicate type parameter ", low, " in ", nstr))
+		} else {
+			return alValues(low, xaeParseTconTraits(alTail(p), nstr, low, map[any]any{}, nil))
+		}
+	}
+}
+
+// Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
+// def/defun header, returning (values tparams eparams constraints).
+func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cacc any) (any, any, any) {
 	if (ps == nil) {
-		return reverse(tpacc), reverse(epacc)
+		return reverse(tpacc), reverse(epacc), reverse(cacc)
 	} else {
 		p := alHead(ps)
-		if (!symbolp(p)) {
+		if pairp(p) {
+			clow, ctraits := xaeParseTconEntry(p, nstr, seen)
+			return xaeParseFnTparamsLoop(
+				alTail(ps),
+				nstr,
+				alPut(seen, clow, true),
+				alCons(clow, tpacc),
+				epacc,
+				alCons(alCons(clow, ctraits), cacc),
+			)
+		} else if (!symbolp(p)) {
 			return xaeRaise(alCat("Type error: invalid type parameter ", alStr(p), " in ", nstr))
 		} else {
 			raw := alStr(p)
@@ -4796,14 +4901,14 @@ func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any) (an
 				} else if alHas(seen, low) {
 					return xaeRaise(alCat("Type error: duplicate effect parameter ", low, " in ", nstr))
 				} else {
-					return xaeParseFnTparamsLoop(alTail(ps), nstr, alPut(seen, low, true), tpacc, alCons(low, epacc))
+					return xaeParseFnTparamsLoop(alTail(ps), nstr, alPut(seen, low, true), tpacc, alCons(low, epacc), cacc)
 				}
 			} else if alTruthy(xaeKnownTypeSymP(p)) {
 				return xaeRaise(alCat("Type error: invalid type parameter ", raw, " in ", nstr))
 			} else if alHas(seen, low) {
 				return xaeRaise(alCat("Type error: duplicate type parameter ", low, " in ", nstr))
 			} else {
-				return xaeParseFnTparamsLoop(alTail(ps), nstr, alPut(seen, low, true), alCons(low, tpacc), epacc)
+				return xaeParseFnTparamsLoop(alTail(ps), nstr, alPut(seen, low, true), alCons(low, tpacc), epacc, cacc)
 			}
 		}
 	}
@@ -4840,10 +4945,11 @@ func xaeDefHdrName(hdr any) any {
 	}
 }
 
-// Parses a def/def-/defun/defun-local header (name or (name tp1 ... !e ...)) into #(name-sym tparams tpset eparams effset).
+// Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
+// #(name-sym tparams tpset eparams effset constraints).
 func xaeParseFnHdr(hdr any) any {
 	if (symbolp(hdr) && (!(hdr == nil))) {
-		return []any{hdr, nil, map[any]any{}, nil, map[any]any{}}
+		return []any{hdr, nil, map[any]any{}, nil, map[any]any{}, nil}
 	} else if pairp(hdr) {
 		if (xaeProperListLenLoop(hdr, 0) < 0) {
 			return xaeRaise("Type error: malformed generic function header")
@@ -4853,8 +4959,15 @@ func xaeParseFnHdr(hdr any) any {
 			return xaeRaise(alCat("Type error: generic ", stringDowncase(alStr(alHead(hdr))), " expects at least 1 type parameter"))
 		} else {
 			nstr := stringDowncase(alStr(alHead(hdr)))
-			tps, eps := xaeParseFnTparamsLoop(alTail(hdr), nstr, map[any]any{}, nil, nil)
-			return []any{alHead(hdr), tps, xaeTparamSet(tps, map[any]any{}), eps, xaeTparamSet(eps, map[any]any{})}
+			tps, eps, cns := xaeParseFnTparamsLoop(alTail(hdr), nstr, map[any]any{}, nil, nil, nil)
+			return []any{
+				alHead(hdr),
+				tps,
+				xaeTparamSet(tps, map[any]any{}),
+				eps,
+				xaeTparamSet(eps, map[any]any{}),
+				cns,
+			}
 		}
 	} else {
 		return xaeRaise("defun requires name, params, and body")
@@ -5717,6 +5830,8 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 				alEqual(hn, "struct") ||
 				alEqual(hn, "defstruct") ||
 				alEqual(hn, "data") ||
+				alEqual(hn, "trait") ||
+				alEqual(hn, "impl") ||
 				alEqual(hn, "export")) {
 				return true
 			} else {
@@ -6485,7 +6600,7 @@ func xaeParseParamsWithReqs(xs any, who any, smap any, tpset any, effset any) an
 // Runtime type descriptors (mirror of the compiler's normalised types):
 //   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 //   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-//   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+//   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 //   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 //   (name-sym . dtype-key-sym)  struct / data type reference
 // Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -6508,6 +6623,7 @@ func xaeNormSymType(s any) any {
 	} else if (alEqual(s, "sym") || alEqual(s, "symbol")) {
 		return "sym"
 	} else if (alEqual(s, "slice") ||
+		alEqual(s, "strbuf") ||
 		alEqual(s, "f64-vec") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -7026,6 +7142,8 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return i32Vecp(v)
 	} else if alEqual(pt, "u8-vec") {
 		return u8Vecp(v)
+	} else if alEqual(pt, "strbuf") {
+		return strbufp(v)
 	} else if alEqual(pt, "f64-vec") {
 		return f64Vecp(v)
 	} else if alEqual(pt, "i64raw") {
@@ -7401,14 +7519,20 @@ func xaeTparamSet[K any](tps []K, acc map[K]bool) map[K]bool {
 	}
 }
 
-// Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins.
+// Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins or the
+// `__xat_` namespace the monomorphizer reserves for impl helpers and specializations.
 func xaeChkReservedName(nm AlSym) bool {
-	__xar_case_k := alSym(stringDowncase(alStr(nm)))
-	switch __xar_case_k {
-	case alSym("xa-pvec-ok-p"), alSym("xa-pvec-len"), alSym("xa-pvec-ref"), alSym("xa-std-parse-lisp-try"):
+	low := stringDowncase(alStr(nm))
+	if ((alLen(low) >= 6) && alEqual(alSub(low, 0, 6), "__xat_")) {
 		return xaeRaise(alCat("Reserved internal name: ", alStr(nm)))
-	default:
-		return true
+	} else {
+		__xar_case_k := alSym(low)
+		switch __xar_case_k {
+		case alSym("xa-pvec-ok-p"), alSym("xa-pvec-len"), alSym("xa-pvec-ref"), alSym("xa-std-parse-lisp-try"):
+			return xaeRaise(alCat("Reserved internal name: ", alStr(nm)))
+		default:
+			return true
+		}
 	}
 }
 
@@ -7938,6 +8062,1229 @@ func xaeEvalType(args any, genv any) any {
 			)
 			return alValues(nil, xaeGenvWithStructs(genv, smap1))
 		}
+	}
+}
+
+// Registry key of a declared trait record inside the struct/type metadata map.
+func xaeTraitKey(nm string) AlSym {
+	return alSym(alCat("__trait:", nm))
+}
+
+// Registry key mapping one trait method name back to the trait that declares it.
+func xaeTraitMKey(nm string) AlSym {
+	return alSym(alCat("__trait_m:", nm))
+}
+
+// Registry key of the method table of one (trait, concrete type) impl.
+func xaeImplKey(tr string, ty string) AlSym {
+	return alSym(alCat("__impl:", tr, ":", ty))
+}
+
+// Reads a registered trait record #(name tparam methods), or nil when no trait owns the name.
+func xaeLookupTrait(nm string, smap any) any {
+	return alGet(smap, xaeTraitKey(nm))
+}
+
+// Reads the trait that declares a method name, or nil when the symbol is not a trait method.
+func xaeTraitOfMethod(nm string, smap any) any {
+	return alGet(smap, xaeTraitMKey(nm))
+}
+
+// Global binding symbol holding one impl method's closure. The `__xae_b_` prefix is rejected in user source, so
+// the binding is unforgeable, and keeping the closure in the binding map (not in the type registry) leaves the
+// registry pure data that can cross an OS-thread actor snapshot.
+func xaeImplFnSym(tr string, ty string, m string) AlSym {
+	return alSym(alCat("__xae_b_impl:", tr, ":", ty, ":", m))
+}
+
+// Reads the method-name set of one impl, or nil when the type does not implement the trait.
+func xaeLookupImpl(tr string, ty string, smap any) any {
+	return alGet(smap, xaeImplKey(tr, ty))
+}
+
+// Finds one method record #(name params ret eff self-idx arity) of a trait by lowercase method name.
+func xaeTraitMethodRec(ms any, nm string) any {
+	if (!pairp(ms)) {
+		return nil
+	} else if alEqual(alAt(alHead(ms), 0), nm) {
+		return alHead(ms)
+	} else {
+		return xaeTraitMethodRec(alTail(ms), nm)
+	}
+}
+
+// Impl targets are the five primitive type names plus any struct or data type already declared.
+func xaeImplTargetOkP(ty string, smap any) bool {
+	return (alEqual(ty, "i64") ||
+		alEqual(ty, "f64") ||
+		alEqual(ty, "str") ||
+		alEqual(ty, "sym") ||
+		alEqual(ty, "bool") ||
+		(!(alGet(smap, alSym(alCat("__stype:", ty))) == nil)) ||
+		(!(alGet(smap, alSym(alCat("__dtype:", ty))) == nil)))
+}
+
+// Maps a struct tag symbol or ADT variant tag integer back to the declared type name used for impl lookup.
+func xaeTraitTagTyname(tg any, smap any) string {
+	if symbolp(tg) {
+		s := stringDowncase(alStr(tg))
+		if ((alLen(s) > 9) && alEqual(alSub(s, 0, 9), "__struct_")) {
+			return alSub(s, 9, alLen(s))
+		} else {
+			return "vec"
+		}
+	} else if (numberp(tg) && (!f64p(tg)) && alTruthy(xaeFix61p(tg)) && (tg >= 1000)) {
+		base := (tg - alMod((tg - 1000), 64))
+		nm := alGet(smap, alSym(alCat("__data_base:", alStr(base))))
+		if stringp(nm) {
+			return nm
+		} else {
+			return "vec"
+		}
+	} else {
+		return "vec"
+	}
+}
+
+// Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
+// instance. t and nil dispatch as bool (never as sym), matching the typechecker's view of boolean literals.
+func xaeTraitValTyname(v any, smap any) string {
+	if (v == nil) {
+		return "bool"
+	} else if alEq(v, true) {
+		return "bool"
+	} else if f64p(v) {
+		return "f64"
+	} else if numberp(v) {
+		return "i64"
+	} else if stringp(v) {
+		return "str"
+	} else if symbolp(v) {
+		return "sym"
+	} else if alTruthy(xaeRawStructP(v)) {
+		iv := xaeRawStructInner(v)
+		if (alLen(iv) >= 1) {
+			return xaeTraitTagTyname(alAt(iv, 0), smap)
+		} else {
+			return xaeTypeName(v)
+		}
+	} else if alTruthy(xaePlainVecP(v)) {
+		if (alLen(v) >= 1) {
+			return xaeTraitTagTyname(alAt(v, 0), smap)
+		} else {
+			return xaeTypeName(v)
+		}
+	} else {
+		return xaeTypeName(v)
+	}
+}
+
+// Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
+// still honouring lexical shadowing (a let/param binding of the name is found before this global).
+func xaeMakeTraitDisp(tr string, m string, self int64, ar int64) XaeCallable {
+	desc := []any{alSym("xae-trait-disp"), tr, m, self, ar}
+	return func() any {
+		return desc
+	}
+}
+
+// Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam).
+func xaeParseTraitHdr(hdr any, smap any) any {
+	if ((!pairp(hdr)) ||
+		(!(xaeProperListLenLoop(hdr, 0) == 2)) ||
+		(!symbolp(alHead(hdr))) ||
+		(alHead(hdr) == nil) ||
+		(!symbolp(alHead(alTail(hdr)))) ||
+		(alHead(alTail(hdr)) == nil)) {
+		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+	} else {
+		raw := alStr(alHead(hdr))
+		low := stringDowncase(raw)
+		tplow := stringDowncase(alStr(alHead(alTail(hdr))))
+		if (alTruthy(xaeSymBangP(alHead(hdr))) ||
+			alTruthy(xaeKnownTypeSymP(alHead(hdr))) ||
+			(stringFind(raw, "/", 0) >= 0)) {
+			return xaeRaise(alCat("Trait error: invalid trait name ", low))
+		} else if (alTruthy(xaeSymBangP(alHead(alTail(hdr)))) || alTruthy(xaeKnownTypeSymP(alHead(alTail(hdr))))) {
+			return xaeRaise(alCat("Trait error: invalid type parameter ", tplow, " in trait ", low))
+		} else if (!(xaeLookupTrait(low, smap) == nil)) {
+			return xaeRaise(alCat("Trait error: duplicate trait ", low))
+		} else if ((!(alGet(smap, alSym(alCat("__stype:", low))) == nil)) ||
+			(!(alGet(smap, alSym(alCat("__dtype:", low))) == nil)) ||
+			(!(xaeLookupAlias(low, smap) == nil))) {
+			return xaeRaise(alCat("Trait error: trait ", low, " conflicts with an existing type"))
+		} else {
+			return alValues(low, tplow)
+		}
+	}
+}
+
+// Index of the first parameter declared with the trait's own type parameter (the dispatch position), or -1.
+func xaeTraitSelfIdx(ps any, tp string, i int64) int64 {
+	if (!pairp(ps)) {
+		return -1
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		symbolp(alHead(alTail(alHead(ps)))) &&
+		(!(alHead(alTail(alHead(ps))) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(alTail(alHead(ps))))), tp)) {
+		return i
+	} else {
+		return xaeTraitSelfIdx(alTail(ps), tp, alWrap((i + 1)))
+	}
+}
+
+// Validates every `(name type)` entry of a trait method signature inside the trait's type-parameter scope.
+func xaeTraitChkParams(ps any, mlow string, tname string, smap any, tpset any) any {
+	if (ps == nil) {
+		return true
+	} else if (!pairp(ps)) {
+		return xaeRaise(alCat("Trait error: malformed parameter list of method ", mlow, " in trait ", tname))
+	} else {
+		p := alHead(ps)
+		if ((!pairp(p)) ||
+			(!(xaeProperListLenLoop(p, 0) == 2)) ||
+			(!symbolp(alHead(p))) ||
+			(alHead(p) == nil)) {
+			return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " requires typed (name type) parameters"))
+		} else {
+			xaeValidateAndExpandRetType(alHead(alTail(p)), smap, tpset, map[any]any{})
+			return xaeTraitChkParams(alTail(ps), mlow, tname, smap, tpset)
+		}
+	}
+}
+
+// Parses one `(m ((x a) ...) -> T [!eff])` trait method signature into #(name params ret eff self-idx arity),
+// rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
+func xaeParseTraitMethod(msig any, tname string, tp string, seen any, smap any) any {
+	n := xaeProperListLenLoop(msig, 0)
+	if ((n < 4) || (n > 5) || (!pairp(msig)) || (!symbolp(alHead(msig))) || (alHead(msig) == nil)) {
+		return xaeRaise(alCat("Trait error: malformed method signature in trait ", tname))
+	} else {
+		mraw := alStr(alHead(msig))
+		mlow := stringDowncase(mraw)
+		params := alHead(alTail(msig))
+		arrow := nth(2, msig)
+		ret := nth(3, msig)
+		eff := func() any { if (n == 5) { return nth(4, msig) }; return nil }()
+		tpset := xaeTparamSet([]any{tp}, map[any]any{})
+		owner := xaeTraitOfMethod(mlow, smap)
+		if ((alLen(mraw) == 0) || (stringFind(mraw, "/", 0) >= 0) || alTruthy(xaeSymBangP(alHead(msig)))) {
+			return xaeRaise(alCat("Trait error: invalid method name ", mlow, " in trait ", tname))
+		} else if alHas(seen, mlow) {
+			return xaeRaise(alCat("Trait error: duplicate method ", mlow, " in trait ", tname))
+		} else if (!(owner == nil)) {
+			return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " is already declared by trait ", owner))
+		} else if ((!symbolp(arrow)) || (!(alEqual(stringDowncase(alStr(arrow)), "->")))) {
+			return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " requires a -> return type"))
+		} else if (xaeProperListLenLoop(params, 0) < 1) {
+			return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " requires at least 1 parameter"))
+		} else {
+			_rn := xaeChkReservedName(alSym(mlow))
+			_ef := func() any { if (eff == nil) { return true }; return xaeCheckCapSpec(eff, map[any]any{}) }()
+			_uq := xaeTraitChkUnique(params, ret, mlow, tname)
+			_pc := xaeTraitChkParams(params, mlow, tname, smap, tpset)
+			_rt := xaeValidateAndExpandRetType(ret, smap, tpset, map[any]any{})
+			self := xaeTraitSelfIdx(params, tp, 0)
+			if (self < 0) {
+				return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " has no parameter of type ", tp))
+			} else {
+				return []any{mlow, params, ret, eff, self, xaeProperListLenLoop(params, 0)}
+			}
+		}
+	}
+}
+
+// Parses every method signature of a trait declaration in order, threading the duplicate-name set.
+func xaeParseTraitMethods(sigs any, tname string, tp string, seen any, smap any, acc any) any {
+	if (sigs == nil) {
+		return reverse(acc)
+	} else if (!pairp(sigs)) {
+		return xaeRaise(alCat("Trait error: malformed method list in trait ", tname))
+	} else {
+		rec := xaeParseTraitMethod(alHead(sigs), tname, tp, seen, smap)
+		return xaeParseTraitMethods(
+			alTail(sigs),
+			tname,
+			tp,
+			alPut(seen, alAt(rec, 0), true),
+			smap,
+			alCons(rec, acc),
+		)
+	}
+}
+
+// Registers each method of a newly declared trait: its owning-trait metadata plus a global dispatcher binding.
+func xaeTraitRegisterMethods(ms any, tname string, genv any) any {
+	if (ms == nil) {
+		return genv
+	} else {
+		rec := alHead(ms)
+		mlow := alAt(rec, 0)
+		__th_1 := xaeGenvWithStructs(genv, alPut(xaeGenvStructs(genv), xaeTraitMKey(mlow), tname))
+		__th_2 := xaeEnvDefineGlobal(
+			alSym(mlow),
+			xaeMakeTraitDisp(tname, mlow, alAt(rec, 4), alAt(rec, 5)),
+			__th_1,
+		)
+		return xaeTraitRegisterMethods(alTail(ms), tname, __th_2)
+	}
+}
+
+// Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
+// signatures, and one dispatcher per method.
+func xaeEvalTrait(args any, genv any) (any, any) {
+	if ((!pairp(args)) || (!alTruthy(xaeProperListP(args)))) {
+		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+	} else {
+		smap := xaeGenvStructs(genv)
+		tname, tp := xaeParseTraitHdr(alHead(args), smap)
+		if (!pairp(alTail(args))) {
+			return xaeRaise(alCat("Trait error: trait ", tname, " declares no methods"))
+		} else {
+			ms := xaeParseTraitMethods(alTail(args), tname, tp, map[any]any{}, smap, nil)
+			g1 := xaeGenvWithStructs(genv, alPut(smap, xaeTraitKey(tname), []any{tname, tp, ms}))
+			return alSym(tname), xaeTraitRegisterMethods(ms, tname, g1)
+		}
+	}
+}
+
+// Substitutes a trait's type parameter with the impl's concrete type inside a surface type expression.
+func xaeSubstTparam(texpr any, tp string, tysym any) any {
+	if (symbolp(texpr) && (!(texpr == nil)) && alEqual(stringDowncase(alStr(texpr)), tp)) {
+		return tysym
+	} else if pairp(texpr) {
+		return alCons(xaeSubstTparam(alHead(texpr), tp, tysym), xaeSubstTparam(alTail(texpr), tp, tysym))
+	} else {
+		return texpr
+	}
+}
+
+// Flattens a capability specification into the list of effect names it mentions.
+func xaeEffNames(c0 any, acc any) any {
+	if (c0 == nil) {
+		return acc
+	} else if symbolp(c0) {
+		return alCons(stringDowncase(alStr(c0)), acc)
+	} else if pairp(c0) {
+		return xaeEffNames(alTail(c0), xaeEffNames(alHead(c0), acc))
+	} else {
+		return acc
+	}
+}
+
+// Membership test over flattened effect names.
+func xaeEffMemberP(e string, xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if alEqual(e, alHead(xs)) {
+		return true
+	} else {
+		return xaeEffMemberP(e, alTail(xs))
+	}
+}
+
+// Containment test over flattened effect names.
+func xaeEffSubsetP(as any, bs any) bool {
+	if (!pairp(as)) {
+		return true
+	} else if (!(alTruthy(xaeEffMemberP(alHead(as), bs)))) {
+		return nil
+	} else {
+		return xaeEffSubsetP(alTail(as), bs)
+	}
+}
+
+// Compares two capability specifications as sets, so declaration order never decides agreement.
+func xaeEffSameP(a any, b any) bool {
+	xs := xaeEffNames(a, nil)
+	ys := xaeEffNames(b, nil)
+	return alAnd(xaeEffSubsetP(xs, ys), func() any { return xaeEffSubsetP(ys, xs) })
+}
+
+// Reads back the optional capability specification xae-split-defun-cap consumes, without validating it twice.
+func xaeDefunCapSpec(rest any) any {
+	if (pairp(rest) && pairp(alTail(rest))) {
+		c0 := alHead(rest)
+		if (alTruthy(xaeSymBangP(c0)) || (pairp(c0) && alTruthy(xaeSymBangP(alHead(c0))))) {
+			return c0
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Tests whether a surface type expression mentions a `!` uniqueness annotation anywhere inside it.
+func xaeTypeHasUniqueP(texpr any) bool {
+	if alTruthy(xaeSymBangP(texpr)) {
+		return true
+	} else if (!pairp(texpr)) {
+		return nil
+	} else if alTruthy(xaeTypeHasUniqueP(alHead(texpr))) {
+		return true
+	} else {
+		return xaeTypeHasUniqueP(alTail(texpr))
+	}
+}
+
+// Rejects a uniqueness annotation in a trait method signature: a trait method is dispatched, so no impl could
+// honour the affine ownership transfer the annotation promises.
+func xaeTraitChkUnique(params any, ret any, mlow string, tname string) bool {
+	if (alTruthy(xaeTypeHasUniqueP(params)) || alTruthy(xaeTypeHasUniqueP(ret))) {
+		return xaeRaise(alCat("Trait error: uniqueness annotation ! is not supported in the signature of method ", mlow, " of trait ", tname))
+	} else {
+		return true
+	}
+}
+
+// Recognizes the def spellings accepted for an impl method clause.
+func xaeImplDefHeadP(hd any) bool {
+	return alAnd(
+		symbolp(hd),
+		func() any {
+			return alAnd(
+				(!(hd == nil)),
+				func() any {
+					return func() any {
+						s := stringDowncase(alStr(hd))
+						return (alEqual(s, "def") || alEqual(s, "def-") || alEqual(s, "defun") || alEqual(s, "defun-local"))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Rejects an impl method whose parameter count differs from the trait signature.
+func xaeImplChkArity(params any, rec any, mlow string, tname string, ty string) any {
+	n := xaeProperListLenLoop(params, 0)
+	if (n == alAt(rec, 5)) {
+		return true
+	} else {
+		return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " takes ", alStr(n), " parameters, trait declares ", alStr(alAt(rec, 5))))
+	}
+}
+
+// Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
+// to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree).
+func xaeImplChkType(actual any, expected any, what string, tname string, ty string, tp string, tysym any, smap any) any {
+	want := xaeSubstTparam(expected, tp, tysym)
+	if alEqual(xaeNormType(want, map[any]any{}, smap), xaeNormType(actual, map[any]any{}, smap)) {
+		return true
+	} else {
+		return xaeRaise(alCat("Impl error: ", what, " of trait ", tname, " for ", ty, " must be ", xaeFormatSexp(want), ", got ", xaeFormatSexp(actual)))
+	}
+}
+
+// Checks each parameter type of an impl method against the substituted trait signature in declaration order.
+func xaeImplChkParamTypes(ps any, sigs any, mlow string, tname string, ty string, tp string, tysym any, smap any) any {
+	if ((!pairp(ps)) || (!pairp(sigs))) {
+		return true
+	} else if ((!pairp(alHead(ps))) ||
+		(!(xaeProperListLenLoop(alHead(ps), 0) == 2)) ||
+		(!symbolp(alHead(alHead(ps)))) ||
+		(alHead(alHead(ps)) == nil)) {
+		return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " requires typed (name type) parameters"))
+	} else {
+		xaeImplChkType(
+			alHead(alTail(alHead(ps))),
+			alHead(alTail(alHead(sigs))),
+			alCat("parameter ", stringDowncase(alStr(alHead(alHead(ps)))), " of method ", mlow),
+			tname,
+			ty,
+			tp,
+			tysym,
+			smap,
+		)
+		return xaeImplChkParamTypes(alTail(ps), alTail(sigs), mlow, tname, ty, tp, tysym, smap)
+	}
+}
+
+// Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
+// signature, giving it the same runtime parameter and return guards an ordinary typed def gets.
+func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, tp string, genv any) any {
+	n := xaeProperListLenLoop(dform, 0)
+	if ((n < 4) || (!alTruthy(xaeImplDefHeadP(alHead(dform))))) {
+		return xaeRaise(alCat("Impl error: impl of trait ", tname, " for ", ty, " expects (def <method> ((x T) ...) -> R body ...)"))
+	} else {
+		hdr := alHead(alTail(dform))
+		params := nth(2, dform)
+		after := alTail(alTail(alTail(dform)))
+		mlow := alAt(rec, 0)
+		if ((!symbolp(hdr)) || (hdr == nil)) {
+			return xaeRaise(alCat("Impl error: impl method of trait ", tname, " for ", ty, " must have a plain name"))
+		} else if (!(alEqual(stringDowncase(alStr(hdr)), mlow))) {
+			return xaeRaise(alCat("Impl error: expected method ", mlow, " of trait ", tname))
+		} else if (!(pairp(after) &&
+			symbolp(alHead(after)) &&
+			alEqual(stringDowncase(alStr(alHead(after))), "->") &&
+			pairp(alTail(after)) &&
+			pairp(alTail(alTail(after))))) {
+			return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " requires a -> return type and a body"))
+		} else {
+			smap := xaeGenvStructs(genv)
+			ret := alHead(alTail(after))
+			body := xaeSplitDefunCap(alTail(alTail(after)), map[any]any{})
+			_ar := xaeImplChkArity(params, rec, mlow, tname, ty)
+			_pt := xaeImplChkParamTypes(params, alAt(rec, 1), mlow, tname, ty, tp, tysym, smap)
+			_rt := xaeImplChkType(
+				ret,
+				alAt(rec, 2),
+				alCat("return type of method ", mlow),
+				tname,
+				ty,
+				tp,
+				tysym,
+				smap,
+			)
+			_ec := func() any { if alTruthy(xaeEffSameP(xaeDefunCapSpec(alTail(alTail(after))), alAt(rec, 3))) { return true }; return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " declares effects that differ from the trait")) }()
+			pinfo := xaeParseParamsWithReqs(params, "impl method", smap, map[any]any{}, map[any]any{})
+			_rv := func() any { if (alAt(pinfo, 2) >= 0) { return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " cannot take &rest parameters")) }; return true }()
+			_bv := xaeValidateExprsTypes(body, smap, map[any]any{}, map[any]any{})
+			return xaeMakeCloTr(
+				alAt(pinfo, 0),
+				body,
+				nil,
+				genv,
+				mlow,
+				alAt(pinfo, 1),
+				nil,
+				nil,
+				xaeOptPts(xaeParamsPtypes(params, map[any]any{}, smap)),
+				xaeRetMarker(ret, map[any]any{}, smap),
+				-1,
+			)
+		}
+	}
+}
+
+// Builds the method-name set of an impl and defines each method closure in the global binding map, rejecting
+// unknown method names and duplicate definitions.
+func xaeImplMethodsLoop(dfs any, trec any, tname string, ty string, tysym any, tp string, genv any, acc any) any {
+	if (dfs == nil) {
+		return alValues(acc, genv)
+	} else if (!pairp(dfs)) {
+		return xaeRaise(alCat("Impl error: malformed impl of trait ", tname, " for ", ty))
+	} else {
+		dform := alHead(dfs)
+		mnm := func() any {
+			if (pairp(dform) &&
+				pairp(alTail(dform)) &&
+				symbolp(alHead(alTail(dform))) &&
+				(!(alHead(alTail(dform)) == nil))) {
+				return stringDowncase(alStr(alHead(alTail(dform))))
+			} else {
+				return ""
+			}
+		}()
+		rec := func() any { if alEqual(mnm, "") { return nil }; return xaeTraitMethodRec(alAt(trec, 2), mnm) }()
+		if alEqual(mnm, "") {
+			return xaeRaise(alCat("Impl error: malformed method clause in impl of trait ", tname, " for ", ty))
+		} else if (rec == nil) {
+			return xaeRaise(alCat("Impl error: ", mnm, " is not a method of trait ", tname))
+		} else if alHas(acc, alSym(mnm)) {
+			return xaeRaise(alCat("Impl error: duplicate method ", mnm, " in impl of trait ", tname, " for ", ty))
+		} else {
+			clo := xaeImplBuildMethod(dform, rec, tname, ty, tysym, tp, genv)
+			return xaeImplMethodsLoop(
+				alTail(dfs),
+				trec,
+				tname,
+				ty,
+				tysym,
+				tp,
+				xaeEnvDefineGlobal(
+					alSym(xaeXatImplName(tname, ty, mnm)),
+					clo,
+					xaeEnvDefineGlobal(xaeImplFnSym(tname, ty, mnm), clo, genv),
+				),
+				alPut(acc, alSym(mnm), true),
+			)
+		}
+	}
+}
+
+// Rejects an impl that omits any method the trait declares.
+func xaeImplChkComplete(ms any, tbl any, tname string, ty string) any {
+	if (!pairp(ms)) {
+		return true
+	} else if (!(alHas(tbl, alSym(alAt(alHead(ms), 0))))) {
+		return xaeRaise(alCat("Impl error: impl of trait ", tname, " for ", ty, " is missing method ", alAt(alHead(ms), 0)))
+	} else {
+		return xaeImplChkComplete(alTail(ms), tbl, tname, ty)
+	}
+}
+
+// Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
+// unknown traits, checks every method against the trait signature, and registers the impl for dispatch.
+func xaeEvalImpl(args any, genv any) any {
+	if ((!pairp(args)) ||
+		(!alTruthy(xaeProperListP(args))) ||
+		(!pairp(alHead(args))) ||
+		(!(xaeProperListLenLoop(alHead(args), 0) == 2)) ||
+		(!symbolp(alHead(alHead(args)))) ||
+		(alHead(alHead(args)) == nil) ||
+		(!symbolp(alHead(alTail(alHead(args))))) ||
+		(alHead(alTail(alHead(args))) == nil)) {
+		return xaeRaise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
+	} else {
+		smap := xaeGenvStructs(genv)
+		tname := stringDowncase(alStr(alHead(alHead(args))))
+		tysym := alHead(alTail(alHead(args)))
+		ty := stringDowncase(alStr(tysym))
+		trec := xaeLookupTrait(tname, smap)
+		if (trec == nil) {
+			return xaeRaise(alCat("Impl error: unknown trait ", tname))
+		} else if (!(alTruthy(xaeImplTargetOkP(ty, smap)))) {
+			return xaeRaise(alCat("Impl error: ", ty, " is not a primitive, struct, or data type"))
+		} else if (!(xaeLookupImpl(tname, ty, smap) == nil)) {
+			return xaeRaise(alCat("Impl error: duplicate impl of trait ", tname, " for ", ty))
+		} else if (!pairp(alTail(args))) {
+			return xaeRaise(alCat("Impl error: impl of trait ", tname, " for ", ty, " defines no methods"))
+		} else {
+			tbl, g1 := xaeImplMethodsLoop(alTail(args), trec, tname, ty, tysym, alAt(trec, 1), genv, map[any]any{})
+			_cc := xaeImplChkComplete(alAt(trec, 2), tbl, tname, ty)
+			return alValues(alSym(alCat(tname, "/", ty)), xaeGenvWithStructs(g1, alPut(xaeGenvStructs(g1), xaeImplKey(tname, ty), tbl)))
+		}
+	}
+}
+
+// Collects the parameter names a constrained generic header declares with exactly one type parameter.
+func xaeTconParamsOf(ps any, tp string, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xaeTconParamsOf(
+			alTail(ps),
+			tp,
+			func() any {
+				if (pairp(p) &&
+					symbolp(alHead(p)) &&
+					(!(alHead(p) == nil)) &&
+					pairp(alTail(p)) &&
+					symbolp(alHead(alTail(p))) &&
+					(!(alHead(alTail(p)) == nil)) &&
+					alEqual(stringDowncase(alStr(alHead(alTail(p)))), tp)) {
+					return alCons(alHead(p), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Builds the runtime spec `((tp (trait ...) (param ...)) ...)` a constrained generic checks on entry, skipping
+// constraints whose type parameter types no parameter (nothing observable to check).
+func xaeTconSpec(cs any, params any, acc any) any {
+	if (!pairp(cs)) {
+		return reverse(acc)
+	} else {
+		c := alHead(cs)
+		names := xaeTconParamsOf(params, alHead(c), nil)
+		return xaeTconSpec(
+			alTail(cs),
+			params,
+			func() any { if (names == nil) { return acc }; return alCons([]any{alHead(c), alTail(c), names}, acc) }(),
+		)
+	}
+}
+
+// Rejects a constrained generic header naming a trait that is not declared.
+func xaeValidateConstraintTraits(traits any, tp string, smap any) any {
+	if (!pairp(traits)) {
+		return true
+	} else if (xaeLookupTrait(alHead(traits), smap) == nil) {
+		return xaeRaise(alCat("Type error: unknown trait ", alHead(traits), " constraining type parameter ", tp))
+	} else {
+		return xaeValidateConstraintTraits(alTail(traits), tp, smap)
+	}
+}
+
+// Validates every trait constraint of a def/defun header against the declared traits.
+func xaeValidateConstraints(cs any, smap any) any {
+	if (!pairp(cs)) {
+		return true
+	} else {
+		xaeValidateConstraintTraits(alTail(alHead(cs)), alHead(alHead(cs)), smap)
+		return xaeValidateConstraints(alTail(cs), smap)
+	}
+}
+
+// Rejects a constrained generic call whose concrete type implements none of the required traits.
+func xaeTconChkTraits(traits any, tp string, ty string, smap any) any {
+	if (!pairp(traits)) {
+		return true
+	} else if (xaeLookupImpl(alHead(traits), ty, smap) == nil) {
+		return xaeRaise(alCat("Type error: ", ty, " does not implement trait ", alHead(traits), " required by type parameter ", tp))
+	} else {
+		return xaeTconChkTraits(alTail(traits), tp, ty, smap)
+	}
+}
+
+// Resolves the single concrete type a constrained type parameter is bound to in this call, rejecting a call that
+// binds one type parameter to two different types.
+func xaeTconArgTyname(names any, tp string, lenv any, smap any, found any) any {
+	if (!pairp(names)) {
+		return found
+	} else {
+		ent := xaeLenvFind(alHead(names), lenv)
+		ty := func() any { if (ent == nil) { return nil }; return xaeTraitValTyname(alTail(ent), smap) }()
+		if (ty == nil) {
+			return xaeTconArgTyname(alTail(names), tp, lenv, smap, found)
+		} else if (found == nil) {
+			return xaeTconArgTyname(alTail(names), tp, lenv, smap, ty)
+		} else if alEqual(found, ty) {
+			return xaeTconArgTyname(alTail(names), tp, lenv, smap, found)
+		} else {
+			return xaeRaise(alCat("Type error: type parameter ", tp, " is bound to both ", found, " and ", ty, " in the same call"))
+		}
+	}
+}
+
+// Checks one constrained type parameter of the calling frame against its traits.
+func xaeTconCheckOne(ent any, lenv any, genv any) any {
+	smap := xaeGenvStructs(genv)
+	ty := xaeTconArgTyname(nth(2, ent), alHead(ent), lenv, smap, nil)
+	if (ty == nil) {
+		return true
+	} else {
+		return xaeTconChkTraits(alHead(alTail(ent)), alHead(ent), ty, smap)
+	}
+}
+
+// Verifies every trait constraint of a constrained generic call before its body runs.
+func xaeTconCheck(spec any, lenv any, genv any) any {
+	if (!pairp(spec)) {
+		return true
+	} else {
+		xaeTconCheckOne(alHead(spec), lenv, genv)
+		return xaeTconCheck(alTail(spec), lenv, genv)
+	}
+}
+
+// Reads the trait list of one type parameter from a parsed constraint list.
+func xaeTconTraitsOf(cs any, tp string) any {
+	if (!pairp(cs)) {
+		return nil
+	} else if alEqual(alHead(alHead(cs)), tp) {
+		return alTail(alHead(cs))
+	} else {
+		return xaeTconTraitsOf(alTail(cs), tp)
+	}
+}
+
+// Tests whether a trait name appears in a constraint's trait list.
+func xaeTconHasTraitP(tr string, xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if alEqual(alHead(xs), tr) {
+		return true
+	} else {
+		return xaeTconHasTraitP(tr, alTail(xs))
+	}
+}
+
+// Maps each parameter whose declared type is a generic type parameter to `(tparam . traits)` for the audit below.
+func xaeTcallPmap(ps any, tpset any, cs any, acc any) any {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		p := alHead(ps)
+		return xaeTcallPmap(
+			alTail(ps),
+			tpset,
+			cs,
+			func() any {
+				if (pairp(p) &&
+					symbolp(alHead(p)) &&
+					(!(alHead(p) == nil)) &&
+					pairp(alTail(p)) &&
+					symbolp(alHead(alTail(p))) &&
+					(!(alHead(alTail(p)) == nil)) &&
+					alHas(tpset, stringDowncase(alStr(alHead(alTail(p)))))) {
+					tp := stringDowncase(alStr(alHead(alTail(p))))
+					return alPut(acc, stringDowncase(alStr(alHead(p))), alCons(tp, xaeTconTraitsOf(cs, tp)))
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Removes let/let*/par-let binder names from the trait-call audit scope.
+func xaeTcallDropLet(bnds any, pmap any) any {
+	if (!pairp(bnds)) {
+		return pmap
+	} else {
+		b := alHead(bnds)
+		return xaeTcallDropLet(
+			alTail(bnds),
+			func() any {
+				if (!pairp(b)) {
+					return pmap
+				} else if (symbolp(alHead(b)) && (!(alHead(b) == nil))) {
+					return alDel(pmap, stringDowncase(alStr(alHead(b))))
+				} else if (pairp(alHead(b)) && symbolp(alHead(alHead(b))) && (!(alHead(alHead(b)) == nil))) {
+					return alDel(pmap, stringDowncase(alStr(alHead(alHead(b)))))
+				} else {
+					return pmap
+				}
+			}(),
+		)
+	}
+}
+
+// Removes lambda/bind/mv-let binder names from the trait-call audit scope.
+func xaeTcallDropParams(ps any, pmap any) any {
+	if (!pairp(ps)) {
+		return pmap
+	} else {
+		p := alHead(ps)
+		return xaeTcallDropParams(
+			alTail(ps),
+			func() any {
+				if (symbolp(p) && (!(p == nil))) {
+					return alDel(pmap, stringDowncase(alStr(p)))
+				} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
+					return alDel(pmap, stringDowncase(alStr(alHead(p))))
+				} else {
+					return pmap
+				}
+			}(),
+		)
+	}
+}
+
+// Rejects a trait method applied to a value whose declared type is a type parameter the header does not constrain
+// with that trait: no instantiation could pick an impl, so the typechecker rejects it and so does the evaluator.
+func xaeTcallChkArgs(args any, hn string, tr string, pmap any) any {
+	if (!pairp(args)) {
+		return true
+	} else {
+		a := alHead(args)
+		ent := func() any { if (symbolp(a) && (!(a == nil))) { return alGet(pmap, stringDowncase(alStr(a))) }; return nil }()
+		if ((!(ent == nil)) && (xaeTconHasTraitP(tr, alTail(ent)) == nil)) {
+			return xaeRaise(alCat("Type error: unconstrained trait call ", hn, ": type parameter ", alHead(ent), " is not constrained by trait ", tr))
+		} else {
+			return xaeTcallChkArgs(alTail(args), hn, tr, pmap)
+		}
+	}
+}
+
+// Audits one call head: only a registered trait method can make its arguments an unconstrained trait call.
+func xaeTcallChkCall(hn string, args any, pmap any, smap any) any {
+	tr := xaeTraitOfMethod(hn, smap)
+	if (tr == nil) {
+		return true
+	} else {
+		return xaeTcallChkArgs(args, hn, tr, pmap)
+	}
+}
+
+// Walks a list of body forms for unconstrained trait calls.
+func xaeTcallWalk(forms any, pmap any, smap any) any {
+	if (!pairp(forms)) {
+		return true
+	} else {
+		xaeTcallWalkOne(alHead(forms), pmap, smap)
+		return xaeTcallWalk(alTail(forms), pmap, smap)
+	}
+}
+
+// Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope and
+// leaving quoted data and pattern-binding forms alone (a shadowed name must never be reported).
+func xaeTcallWalkOne(f any, pmap any, smap any) any {
+	if (alLen(pmap) == 0) {
+		return true
+	} else if (!pairp(f)) {
+		return true
+	} else if (!alTruthy(xaeProperListP(f))) {
+		return true
+	} else if (!(symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
+		return xaeTcallWalk(f, pmap, smap)
+	} else {
+		hn := stringDowncase(alStr(alHead(f)))
+		if (alEqual(hn, "quote") ||
+			alEqual(hn, "quasiquote") ||
+			alEqual(hn, "match") ||
+			alEqual(hn, "recv-match")) {
+			return true
+		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
+			return xaeTcallWalk(
+				alTail(f),
+				xaeTcallDropLet(
+					func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }(),
+					pmap,
+				),
+				smap,
+			)
+		} else if (alEqual(hn, "lambda") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+			return xaeTcallWalk(
+				alTail(f),
+				xaeTcallDropParams(
+					func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }(),
+					pmap,
+				),
+				smap,
+			)
+		} else {
+			xaeTcallChkCall(hn, alTail(f), pmap, smap)
+			return xaeTcallWalk(alTail(f), pmap, smap)
+		}
+	}
+}
+
+// Audits a generic def body for trait calls on unconstrained type parameters (a no-op without type parameters).
+func xaeTcallChkBody(body any, params any, tpset any, cs any, smap any) any {
+	pmap := xaeTcallPmap(params, tpset, cs, map[any]any{})
+	if (alLen(pmap) == 0) {
+		return true
+	} else {
+		return xaeTcallWalk(body, pmap, smap)
+	}
+}
+
+// Rejects a top-level def that would replace a trait method's dispatcher with an ordinary function.
+func xaeChkNotTraitMethod(nm AlSym, smap any) bool {
+	tr := xaeTraitOfMethod(stringDowncase(alStr(nm)), smap)
+	if (tr == nil) {
+		return true
+	} else {
+		return xaeRaise(alCat("Type error: ", stringDowncase(alStr(nm)), " is a method of trait ", tr, " and cannot be redefined"))
+	}
+}
+
+// Keeps only [a-z0-9] of one already lowercased name component, the compiler's shared mangling contract.
+func xaeXatSanitizeLoop(s string, i int64, n int64, acc string) string {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		return xaeXatSanitizeLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alCat(acc, func() any { if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) { return alSub(s, i, alWrap((i + 1))) }; return "_" }()),
+		)
+	}
+}
+
+// Lowercases and sanitizes a trait, type or method component of a generated name.
+func xaeXatSanitize(s string) string {
+	low := stringDowncase(s)
+	return xaeXatSanitizeLoop(low, 0, alLen(low), "")
+}
+
+// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to.
+func xaeXatImplName(tr string, ty string, m string) string {
+	return alCat("__xat_impl_", xaeXatSanitize(tr), "_", xaeXatSanitize(ty), "_", xaeXatSanitize(m))
+}
+
+// Last start index of `pat` in `s`, or -1: the split point of a `<fn>__xat_<type>` specialization name.
+func xaeXatRfindLoop(s string, pat string, i int64, best int64) int64 {
+	if (i < 0) {
+		return best
+	} else {
+		return xaeXatRfindLoop(s, pat, stringFind(s, pat, alWrap((i + 1))), i)
+	}
+}
+
+// Entry point of the reverse search, seeded with the first occurrence.
+func xaeXatRfind(s string, pat string) int64 {
+	return xaeXatRfindLoop(s, pat, stringFind(s, pat, 0), -1)
+}
+
+// Splits a mangled type suffix on `_`, one component per constrained type parameter of the specialization.
+func xaeXatSplitUs(s string, i int64, st int64, acc any) any {
+	if (i >= alLen(s)) {
+		return reverse(alCons(alSub(s, st, i), acc))
+	} else if (alAt(s, i) == 95) {
+		return xaeXatSplitUs(s, alWrap((i + 1)), alWrap((i + 1)), alCons(alSub(s, st, i), acc))
+	} else {
+		return xaeXatSplitUs(s, alWrap((i + 1)), st, acc)
+	}
+}
+
+// Tests that a concrete type implements every trait one constrained type parameter requires.
+func xaeXatImplsAllP(traits any, ty string, smap any) bool {
+	if (!pairp(traits)) {
+		return true
+	} else if (xaeLookupImpl(alHead(traits), ty, smap) == nil) {
+		return nil
+	} else {
+		return xaeXatImplsAllP(alTail(traits), ty, smap)
+	}
+}
+
+// Tests that the type components of a specialization name match the generic's constraints one for one.
+func xaeXatSpecTysOkP(cns any, tys any, smap any) bool {
+	if ((!pairp(cns)) && (!pairp(tys))) {
+		return true
+	} else if ((!pairp(cns)) || (!pairp(tys))) {
+		return nil
+	} else if (!(alTruthy(xaeXatImplsAllP(alTail(alHead(cns)), alHead(tys), smap)))) {
+		return nil
+	} else {
+		return xaeXatSpecTysOkP(alTail(cns), alTail(tys), smap)
+	}
+}
+
+// Resolves a `<fn>__xat_<type>...` specialization name to the constrained generic it instantiates, so source
+// written against the compiler's naming contract runs unchanged. Only a name whose type components all satisfy
+// the generic's constraints resolves; anything else stays an unbound symbol.
+func xaeXatSpecLookup(s AlSym, genv []any) any {
+	nm := stringDowncase(alStr(s))
+	i := xaeXatRfind(nm, "__xat_")
+	if (i <= 0) {
+		return nil
+	} else {
+		fnm := alSub(nm, 0, i)
+		sfx := alSub(nm, alWrap((i + 6)), alLen(nm))
+		smap := xaeGenvStructs(genv)
+		cns := alGet(smap, alSym(alCat("__xat_gcons:", fnm)))
+		clo := alMapGetOr(xaeGenvBindings(genv), alSym(fnm), xaeUnboundSentinel)
+		tys := func() any { if (xaeProperListLenLoop(cns, 0) == 1) { return []any{sfx} }; return xaeXatSplitUs(sfx, 0, 0, nil) }()
+		if ((cns == nil) ||
+			alEq(clo, xaeUnboundSentinel) ||
+			(!(alTruthy(xaeXatSpecTysOkP(cns, tys, smap))))) {
+			return nil
+		} else {
+			return clo
+		}
+	}
+}
+
+// Collects the head name of every call form in one expression, leaving quoted data alone.
+func xaeXatHeads(f any, acc any) any {
+	if (!pairp(f)) {
+		return acc
+	} else if (!alTruthy(xaeProperListP(f))) {
+		return acc
+	} else if (!(symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
+		return xaeXatHeadsL(f, acc)
+	} else {
+		hn := stringDowncase(alStr(alHead(f)))
+		if (alEqual(hn, "quote") || alEqual(hn, "quasiquote")) {
+			return acc
+		} else {
+			return xaeXatHeadsL(alTail(f), alCons(hn, acc))
+		}
+	}
+}
+
+// Walks a list of forms for call heads.
+func xaeXatHeadsL(fs any, acc any) any {
+	if (!pairp(fs)) {
+		return acc
+	} else {
+		return xaeXatHeadsL(alTail(fs), xaeXatHeads(alHead(fs), acc))
+	}
+}
+
+// All call heads of a def body, the raw edge list the specialization-depth audit filters later (a callee defined
+// after this def is still an edge, so the list is kept unfiltered).
+func xaeXatHeadsAll(body any) any {
+	return xaeXatHeadsL(body, nil)
+}
+
+// Tests whether the compiler can see a static type for one argument expression. Only a call to a user def that
+// declares no return type is opaque; literals, variables, builtins and typed defs all carry a type.
+func xaeXatTyKnownP(e any, smap any) bool {
+	if (!pairp(e)) {
+		return true
+	} else if (!alTruthy(xaeProperListP(e))) {
+		return true
+	} else if (!(symbolp(alHead(e)) && (!(alHead(e) == nil)))) {
+		return true
+	} else {
+		return (alGet(smap, alSym(alCat("__xat_noret:", stringDowncase(alStr(alHead(e)))))) == nil)
+	}
+}
+
+// Tests whether some argument sitting at a parameter declared with type parameter `tp` has a visible type.
+func xaeXatTpInferableP(ps any, args any, tp string, smap any) bool {
+	if ((!pairp(ps)) || (!pairp(args))) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		symbolp(alHead(alTail(alHead(ps)))) &&
+		(!(alHead(alTail(alHead(ps))) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(alTail(alHead(ps))))), tp) &&
+		alTruthy(xaeXatTyKnownP(alHead(args), smap))) {
+		return true
+	} else {
+		return xaeXatTpInferableP(alTail(ps), alTail(args), tp, smap)
+	}
+}
+
+// Rejects a call that leaves a constrained type parameter undetermined: with no call-site type to unify against,
+// the monomorphizer has no instance to emit, so this is a compile-time error and never a run-time dispatch.
+func xaeXatChkCons(cns any, ps any, args any, hn string, smap any) any {
+	if (!pairp(cns)) {
+		return true
+	} else {
+		tp := alHead(alHead(cns))
+		pos := xaeTconParamsOf(ps, tp, nil)
+		if ((pos == nil) || alTruthy(xaeXatTpInferableP(ps, args, tp, smap))) {
+			return xaeXatChkCons(alTail(cns), ps, args, hn, smap)
+		} else {
+			return xaeRaise(alCat("Type error: cannot infer type argument ", tp, " of constrained generic ", hn))
+		}
+	}
+}
+
+// Audits one call head: only a registered constrained generic constrains its arguments, and only a call written
+// with exactly its declared arity is a direct call site (a macro such as ->> supplies arguments later, and the
+// compiler audits the expansion, so a shorter or longer form is left to the ordinary arity check).
+func xaeXatAuditCall(hn string, args any, smap any) any {
+	cns := alGet(smap, alSym(alCat("__xat_gcons:", hn)))
+	if (cns == nil) {
+		return true
+	} else {
+		ps := alGet(smap, alSym(alCat("__xat_gparams:", hn)))
+		if (xaeProperListLenLoop(ps, 0) == xaeProperListLenLoop(args, 0)) {
+			return xaeXatChkCons(cns, ps, args, hn, smap)
+		} else {
+			return true
+		}
+	}
+}
+
+// Walks one body form for calls to constrained generics, leaving quoted data alone.
+func xaeXatAuditForm(f any, smap any) any {
+	if (!pairp(f)) {
+		return true
+	} else if (!alTruthy(xaeProperListP(f))) {
+		return true
+	} else if (!(symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
+		return xaeXatAuditL(f, smap)
+	} else {
+		hn := stringDowncase(alStr(alHead(f)))
+		if (alEqual(hn, "quote") || alEqual(hn, "quasiquote")) {
+			return true
+		} else {
+			xaeXatAuditCall(hn, alTail(f), smap)
+			return xaeXatAuditL(alTail(f), smap)
+		}
+	}
+}
+
+// Walks a list of forms for constrained generic calls.
+func xaeXatAuditL(fs any, smap any) any {
+	if (!pairp(fs)) {
+		return true
+	} else {
+		xaeXatAuditForm(alHead(fs), smap)
+		return xaeXatAuditL(alTail(fs), smap)
+	}
+}
+
+// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+func xaeXatDepthCap() any {
+	return 16
+}
+
+// Adds the still unseen constrained generics one instance calls to the next breadth-first frontier.
+func xaeXatExpandOne(calls any, seen any, smap any, acc any) (any, any) {
+	if (!pairp(calls)) {
+		return acc, seen
+	} else {
+		nm := alHead(calls)
+		if (alHas(seen, nm) || (alGet(smap, alSym(alCat("__xat_gcons:", nm))) == nil)) {
+			return xaeXatExpandOne(alTail(calls), seen, smap, acc)
+		} else {
+			return xaeXatExpandOne(alTail(calls), alPut(seen, nm, true), smap, alCons(nm, acc))
+		}
+	}
+}
+
+// Expands a whole frontier into the instances it newly requires.
+func xaeXatExpand(frontier any, seen any, smap any, acc any) (any, any) {
+	if (!pairp(frontier)) {
+		return acc, seen
+	} else {
+		a2, s2 := xaeXatExpandOne(alGet(smap, alSym(alCat("__xat_gcalls:", alHead(frontier)))), seen, smap, acc)
+		return xaeXatExpand(alTail(frontier), s2, smap, a2)
+	}
+}
+
+// Walks the specialization chain breadth first, failing closed past the depth cap exactly as the compiler's
+// instantiation worklist does (an instance already queued is memoized and never deepens the chain).
+func xaeXatBfs(frontier any, d int64, seen any, smap any) any {
+	if (!pairp(frontier)) {
+		return true
+	} else if (d > xaeXatDepthCap()) {
+		return xaeRaise(alCat("Type error: trait specialization depth exceeded while instantiating ", alHead(frontier)))
+	} else {
+		nf, ns := xaeXatExpand(frontier, seen, smap, nil)
+		return xaeXatBfs(nf, alWrap((d + 1)), ns, smap)
+	}
+}
+
+// Seeds the chain walk with the instances one def requests directly, each at depth 1.
+func xaeXatRoots(calls any, seen any, smap any, acc any) any {
+	if (!pairp(calls)) {
+		return xaeXatBfs(acc, 1, seen, smap)
+	} else {
+		nm := alHead(calls)
+		if (alHas(seen, nm) || (alGet(smap, alSym(alCat("__xat_gcons:", nm))) == nil)) {
+			return xaeXatRoots(alTail(calls), seen, smap, acc)
+		} else {
+			return xaeXatRoots(alTail(calls), alPut(seen, nm, true), smap, alCons(nm, acc))
+		}
+	}
+}
+
+// Stores one `__xat_` registry entry in the type metadata map.
+func xaeXatPut(smap any, k string, v any) any {
+	return alPut(smap, alSym(k), v)
+}
+
+// Records the metadata both audits read (which defs are untyped, and the constraints, parameters and call edges
+// of each constrained generic) and runs them over the def just added. A program with no constrained generic pays
+// for neither walk.
+func xaeXatRegisterDef(fname AlSym, cns any, params any, hasRet bool, body any, genv any) any {
+	low := stringDowncase(alStr(fname))
+	smap := xaeGenvStructs(genv)
+	gen := (!(cns == nil))
+	need := alOr(gen, func() any { return (!(alGet(smap, alSym("__xat_any_gen")) == nil)) })
+	heads := func() any { if alTruthy(need) { return xaeXatHeadsAll(body) }; return nil }()
+	_au := func() any { if (alGet(smap, alSym("__xat_any_gen")) == nil) { return true }; return xaeXatAuditL(body, smap) }()
+	_dc := func() any { if alTruthy(need) { return xaeXatRoots(heads, map[any]any{}, smap, nil) }; return true }()
+	s1 := func() any { if alTruthy(hasRet) { return smap }; return xaeXatPut(smap, alCat("__xat_noret:", low), true) }()
+	s2 := func() any {
+		if (!alTruthy(gen)) {
+			return s1
+		} else {
+			return xaeXatPut(
+				xaeXatPut(
+					xaeXatPut(alPut(s1, alSym("__xat_any_gen"), true), alCat("__xat_gcons:", low), cns),
+					alCat("__xat_gparams:", low),
+					params,
+				),
+				alCat("__xat_gcalls:", low),
+				heads,
+			)
+		}
+	}()
+	if alEq(s2, smap) {
+		return genv
+	} else {
+		return xaeGenvWithStructs(genv, s2)
+	}
+}
+
+// Prepends the constraint check to a constrained generic's body so every call verifies its traits first.
+func xaeTconWrapBody(body any, tspec any) any {
+	if (tspec == nil) {
+		return body
+	} else {
+		return alCons([]any{alSym("__xae_b_tcon_chk"), []any{alSym("quote"), tspec}}, body)
 	}
 }
 
@@ -8946,6 +10293,9 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			fname := alAt(hinfo, 0)
 			_reserved := xaeChkReservedName(fname)
 			smap := xaeGenvStructs(genv)
+			_trm := xaeChkNotTraitMethod(fname, smap)
+			cns := alAt(hinfo, 5)
+			_cns := xaeValidateConstraints(cns, smap)
 			tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
 			effset := alAt(hinfo, 4)
 			pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
@@ -8970,10 +10320,12 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			_qchk := xaeValidateExprsTypes(reqs, smap, tpset, effset)
 			_echk := xaeValidateExprsTypes(ens, smap, tpset, effset)
 			_dchk := xaeValidateExprsTypes(decs, smap, tpset, effset)
+			_tcall := xaeTcallChkBody(body, alHead(alTail(args)), tpset, cns, smap)
+			cbody := xaeTconWrapBody(body, xaeTconSpec(cns, alHead(alTail(args)), nil))
 			clenv := func() any { if ((!(alLen(tpset) == 0)) || (!(alLen(effset) == 0))) { return alCons(alCons(alSym("__xa_tscope"), alCons(tpset, effset)), lenv) }; return lenv }()
 			clo := xaeMakeCloTr(
 				params,
-				body,
+				cbody,
 				clenv,
 				genv,
 				alStr(fname),
@@ -8984,7 +10336,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 				func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }(),
 				restIdx,
 			)
-			ng := xaeEnvDefineGlobal(fname, clo, genv)
+			ng0 := xaeEnvDefineGlobal(fname, clo, genv)
+			ng := xaeXatRegisterDef(fname, cns, alHead(alTail(args)), hasRet, body, ng0)
 			return alValues(fname, ng)
 		}
 	case alSym("export"):
@@ -9023,6 +10376,17 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalDefstruct(args, genv)
 	case alSym("data"):
 		return xaeEvalData(args, genv)
+	case alSym("trait"):
+		return xaeEvalTrait(args, genv)
+	case alSym("impl"):
+		return xaeEvalImpl(args, genv)
+	case alSym("__xae_b_tcon_chk"):
+		xaeTconCheck(
+			func() any { if (pairp(args) && pairp(alHead(args)) && pairp(alTail(alHead(args)))) { return alHead(alTail(alHead(args))) }; return nil }(),
+			lenv,
+			genv,
+		)
+		return alValues(true, genv)
 	case alSym("match"):
 		if (!pairp(args)) {
 			return xaeRaise("match requires a scrutinee expression")
@@ -9328,6 +10692,8 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
 		alEqual(hn, "module") ||
+		alEqual(hn, "trait") ||
+		alEqual(hn, "impl") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
 		alEqual(hn, "setq") ||
@@ -10618,6 +11984,45 @@ func xaeBStringJoin(args any, genv any) any {
 	}
 }
 
+func init() {
+	xaeDefB(xaeBStrbufNew, "strbuf-new", strbufNew, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufp, "strbufp", strbufp, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufLen, "strbuf-len", strbufLen, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushByte, "strbuf-push-byte!", strbufPushByteBang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushStr, "strbuf-push-str!", strbufPushStrBang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushI64, "strbuf-push-i64!", strbufPushI64Bang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufToStr, "strbuf-to-str", strbufToStr, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any)
+}
+
+// Delegate span validation and copy-on-write to the native shared append.
+// local
+func xaeBStrbufPushSlice(args []any, genv any) Strbuf {
+	xaeArity4(args, "strbuf-push-slice!")
+	return strbufPushSliceBang(alHead(args), alHead(alTail(args)), nth(2, args), nth(3, args))
+}
+
 // Builtin handler for funcall enforcing >=1 argument and tail-applying the target callable.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeBFuncall(args any, genv any) any {
@@ -11858,6 +13263,8 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 				}
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				return xaeRaise(alCat("Module error: ", hn, " must be declared at top level, not inside module ", mname))
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				if (!pairp(alTail(f))) {
 					return xaeRaise(alCat("Module error: invalid struct in module ", mname))
@@ -14886,6 +16293,8 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				}
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(f, acc))
 			} else {
 				rw := xaeModRwExpr(f, map[any]any{}, env)
 				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
@@ -15984,6 +17393,41 @@ func xaePvChkDottedEntries(ps any) any {
 	}
 }
 
+// Body forms of one impl method clause, skipping its `-> Type` return annotation.
+func xaePvImplBody(after any) any {
+	if (pairp(after) &&
+		symbolp(alHead(after)) &&
+		alEqual(stringDowncase(alStr(alHead(after))), "->") &&
+		pairp(alTail(after))) {
+		return alTail(alTail(after))
+	} else {
+		return after
+	}
+}
+
+// Validates the executable bodies of every impl method clause up front, like any other top-level code.
+func xaePvImplClauses(cls any) any {
+	if (!pairp(cls)) {
+		return true
+	} else {
+		if (pairp(alHead(cls)) && (xaePvPlen(alHead(cls), 0) >= 4)) {
+			xaePvExprs(xaePvImplBody(alTail(alTail(alTail(alHead(cls))))), nil)
+		} else {
+			_ = true
+		}
+		return xaePvImplClauses(alTail(cls))
+	}
+}
+
+// Up-front validation of a Wave-T9C declaration: a trait block holds only signatures, an impl holds method bodies.
+func xaePvTraitForm(hn any, args any) any {
+	if alEqual(hn, "trait") {
+		return true
+	} else {
+		return xaePvImplClauses(func() any { if pairp(args) { return alTail(args) }; return nil }())
+	}
+}
+
 // Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data/type, export, and module forms.
 func xaePvFormB(hn any, args any, istop any) any {
 	if alEqual(hn, "lambda") {
@@ -16029,6 +17473,8 @@ func xaePvFormB(hn any, args any, istop any) any {
 		return xaePvDefForm(args)
 	} else if (alTruthy(istop) && (alEqual(hn, "defstruct") || alEqual(hn, "struct") || alEqual(hn, "data"))) {
 		return xaePvDeclList(args)
+	} else if (alTruthy(istop) && (alEqual(hn, "trait") || alEqual(hn, "impl"))) {
+		return xaePvTraitForm(hn, args)
 	} else if (alTruthy(istop) && alEqual(hn, "type")) {
 		n := xaePvPlen(args, 0)
 		if (!(alEqual(n, 2))) {
@@ -16677,6 +18123,8 @@ func xaeMacReservedP(hn any) any {
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
 		alEqual(hn, "type") ||
+		alEqual(hn, "trait") ||
+		alEqual(hn, "impl") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
@@ -17914,7 +19362,9 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				alEqual(hn, "type") ||
 				alEqual(hn, "export") ||
 				alEqual(hn, "extern-c") ||
-				alEqual(hn, "export-c")) {
+				alEqual(hn, "export-c") ||
+				alEqual(hn, "trait") ||
+				alEqual(hn, "impl")) {
 				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
 			} else if (!(alTruthy(xaeMacUsesAny([]any{f}, mmap)))) {
 				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
@@ -20503,6 +21953,8 @@ func xaeSmvTopForm(f any, tbl any) any {
 		alEqual(hn, "type") ||
 		alEqual(hn, "extern-c") ||
 		alEqual(hn, "export-c") ||
+		alEqual(hn, "trait") ||
+		alEqual(hn, "impl") ||
 		alEqual(hn, "defmacro") ||
 		alEqual(hn, "__xa_mod_priv_meta") ||
 		alEqual(hn, "__xa_type_meta")) {
@@ -20957,6 +22409,26 @@ func xaeBBytesFindByte(args any, genv any) any {
 		return bytesFindByte(s, i, b)
 	} else {
 		return xaeRaise("Index out of bounds")
+	}
+}
+
+// Dispatch bounded scans after checking offsets with native fixnum semantics.
+func xaeBBoundedScan(args any, name any, mode any) any {
+	if alEq(mode, alSym("find")) {
+		xaeArity4(args, name)
+	} else {
+		xaeArity3(args, name)
+	}
+	b := func() any { if alEq(mode, alSym("find")) { return xaeExpectCidx(nth(3, args), name) }; return 0 }()
+	s := xaeExpectStr(alHead(args), name)
+	i := xaeExpectCidx(alHead(alTail(args)), name)
+	end := xaeExpectCidx(nth(2, args), name)
+	if alEq(mode, alSym("find")) {
+		return bytesFindByteIn(s, i, end, b)
+	} else if alEq(mode, alSym("special")) {
+		return bytesFindJsonSpecial(s, i, end)
+	} else {
+		return bytesSkipJsonWs(s, i, end)
 	}
 }
 
@@ -21960,6 +23432,32 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBBytesScanAtom(argVals, genv)
 	case alSym("bytes-find-byte"):
 		return xaeBBytesFindByte(argVals, genv)
+	case alSym("bytes-find-byte-in"):
+		return xaeBBoundedScan(argVals, "bytes-find-byte-in", alSym("find"))
+	case alSym("bytes-find-json-special"):
+		return xaeBBoundedScan(argVals, "bytes-find-json-special", alSym("special"))
+	case alSym("bytes-skip-json-ws"):
+		return xaeBBoundedScan(argVals, "bytes-skip-json-ws", alSym("ws"))
+	case alSym("bytes-span-eq"):
+		return xaeBStringEqAt(argVals, genv)
+	case alSym("strbuf-new"):
+		return xaeBStrbufNew(argVals, genv)
+	case alSym("strbufp"):
+		return xaeBStrbufp(argVals, genv)
+	case alSym("strbuf-len"):
+		return xaeBStrbufLen(argVals, genv)
+	case alSym("strbuf-push-byte!"):
+		return xaeBStrbufPushByte(argVals, genv)
+	case alSym("strbuf-push-str!"):
+		return xaeBStrbufPushStr(argVals, genv)
+	case alSym("strbuf-push-slice!"):
+		return xaeBStrbufPushSlice(argVals, genv)
+	case alSym("strbuf-push-i64!"):
+		return xaeBStrbufPushI64(argVals, genv)
+	case alSym("strbuf-to-str"):
+		return xaeBStrbufToStr(argVals, genv)
+	case alSym("strbuf-clear!"):
+		return xaeBStrbufClear(argVals, genv)
 	case alSym("bytes-i64-at"):
 		return xaeBBytesI64At(argVals, genv)
 	case alSym("slice"):
@@ -22444,6 +23942,25 @@ func xaeDispatchLeaf(bname any, argVals any, genv any) any {
 	}
 }
 
+// Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+// local
+// !caps: !try
+func xaeDispatchStrbuf(bname AlSym, args []any, genv any) any {
+	r := xaTry(
+		func() any {
+			return alCatchReturn(func() any {
+					return []any{xaeOkSentinel, xaeDispatchPure1(bname, args, genv), genv}
+				})
+		},
+	)
+	prefix := "strbuf: expected builder, got "
+	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaeStrPfxP(alAt(r, 1), prefix))) {
+		return xaeRaiseNonl(alCat(prefix, xaeTypeName(alHead(args)), "\n"))
+	} else {
+		return xaeUnwrapGuardMv(r)
+	}
+}
+
 // Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
@@ -22477,6 +23994,8 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBPfold(argVals, genv)
 	case alSym("force"):
 		return xaeBForce(argVals, genv)
+	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"):
+		return xaeDispatchStrbuf(bname, argVals, genv)
 	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("sha256"), alSym("hmac-sha256"):
 		if (xaeGenvTryDepth(genv) > 0) {
 			return xaeDispatchLeaf(bname, argVals, genv)
@@ -22654,6 +24173,19 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("bytes-scan-atom"),
 			alSym("bytes-find-byte"),
 			alSym("bytes-i64-at"),
+			alSym("bytes-find-byte-in"),
+			alSym("bytes-find-json-special"),
+			alSym("bytes-skip-json-ws"),
+			alSym("bytes-span-eq"),
+			alSym("strbuf-new"),
+			alSym("strbufp"),
+			alSym("strbuf-len"),
+			alSym("strbuf-push-byte!"),
+			alSym("strbuf-push-str!"),
+			alSym("strbuf-push-slice!"),
+			alSym("strbuf-push-i64!"),
+			alSym("strbuf-to-str"),
+			alSym("strbuf-clear!"),
 			alSym("slice"),
 			alSym("slicep"),
 			alSym("slice-len"),
@@ -24288,7 +25820,517 @@ func xaeTestSprint234() any {
 	)
 }
 
-// Dispatches a single built-in self-test suite by short name across all 15 verification suites.
+// Suite 16: Wave-T9C traits, impls, trait-method dispatch and constrained generic headers.
+// Verifies concrete dispatch over the 5 primitives plus struct/ADT targets, lexical shadowing, multi-method
+// traits, constrained generic headers (including an effect parameter), and every rejection the contract names.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeTestT9c() any {
+	return alAnd(
+		xaeAssertRun(
+			"t9c-dispatch-primitives",
+			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n       (list (cmp 1 2) (cmp 2 2) (cmp 3 2) (cmp \"a\" \"a\") (cmp \"a\" \"b\"))",
+			[]any{-1, 0, 1, 0, 1},
+			xaeMakeEnv(),
+		),
+		func() any {
+			return alAnd(
+				xaeAssertRun(
+					"t9c-dispatch-struct-adt-and-rest",
+					"(struct pt (x i64) (y i64))\n       (data shape (circle (r i64)) (sq (s i64)))\n       (trait (Area a) (area ((s a)) -> i64))\n       (impl (Area pt) (def area ((s pt)) -> i64 (+ (pt-x s) (pt-y s))))\n       (impl (Area shape) (def area ((s shape)) -> i64\n         (if (circle-p s) (* 3 (circle-r s)) (* (sq-s s) (sq-s s)))))\n       (impl (Area bool) (def area ((s bool)) -> i64 (if s 1 0)))\n       (impl (Area sym) (def area ((s sym)) -> i64 (len (str s))))\n       (impl (Area f64) (def area ((s f64)) -> i64 2))\n       (list (area (make-pt 1 2)) (area (circle 2)) (area (sq 3))\n             (area t) (area nil) (area 'ab) (area 1.5))",
+					[]any{3, 6, 9, 1, 0, 2, 2},
+					xaeMakeEnv(),
+				),
+				func() any {
+					return alAnd(
+						xaeAssertRun(
+							"t9c-constrained-generic-effect-param",
+							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (trait (Show b) (shw ((x b)) -> str))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n       (impl (Show sym) (def shw ((x sym)) -> str (str x)))\n       (def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> str !e\n         (cat (shw tag) \":\" (str (if (> (cmp x y) 0) x y))))\n       (list (max-of 3 7 'm) (max-of 9 7 'n))",
+							[]any{"m:7", "n:9"},
+							xaeMakeEnv(),
+						),
+						func() any {
+							return alAnd(
+								xaeAssertRun(
+									"t9c-lexical-shadowing-wins",
+									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 7))\n       (list (cmp 1 2) (let ((cmp (lambda (p q) 99))) (cmp 1 2)) (cmp 1 2))",
+									[]any{7, 99, 7},
+									xaeMakeEnv(),
+								),
+								func() any {
+									return alAnd(
+										xaeAssertRun(
+											"t9c-multi-method-and-nesting",
+											"(trait (Num a) (dbl ((x a)) -> a) (zero ((x a)) -> a))\n       (impl (Num i64) (def dbl ((x i64)) -> i64 (+ x x)) (def zero ((x i64)) -> i64 0))\n       (list (dbl 21) (zero 5) (dbl (dbl 2)))",
+											[]any{42, 0, 8},
+											xaeMakeEnv(),
+										),
+										func() any {
+											return alAnd(
+												xaeAssertRun(
+													"t9c-method-effect-tag-and-non-self-param",
+													"(trait (Tag a) (tag-of ((x a) (n i64)) -> str !io))\n       (impl (Tag i64) (def tag-of ((x i64) (n i64)) -> str !io (cat (str x) \"/\" (str n))))\n       (tag-of 4 5)",
+													"4/5",
+													xaeMakeEnv(),
+												),
+												func() any {
+													return alAnd(
+														xaeAssertRun(
+															"t9c-dispatch-inside-spawned-actor",
+															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n       (let ((me (self))) (spawn (lambda () (send me (cmp 1 2))) nil) (recv))",
+															-1,
+															xaeMakeEnv(),
+														),
+														func() any {
+															return alAnd(
+																xaeAssertErr(
+																	"t9c-duplicate-trait",
+																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (trait (Ord a) (cmp2 ((x a) (y a)) -> i64))",
+																	xaeMakeEnv(),
+																),
+																func() any {
+																	return alAnd(
+																		xaeAssertErr("t9c-trait-without-methods", "(trait (Ord a))", xaeMakeEnv()),
+																		func() any {
+																			return alAnd(
+																				xaeAssertErr(
+																					"t9c-method-without-self-param",
+																					"(trait (Ord a) (cmp ((x i64) (y i64)) -> i64))",
+																					xaeMakeEnv(),
+																				),
+																				func() any {
+																					return alAnd(
+																						xaeAssertErr(
+																							"t9c-method-owned-by-another-trait",
+																							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (trait (Eqv b) (cmp ((x b) (y b)) -> bool))",
+																							xaeMakeEnv(),
+																						),
+																						func() any {
+																							return alAnd(
+																								xaeAssertErr(
+																									"t9c-trait-name-clashes-with-struct",
+																									"(struct ord (x i64))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))",
+																									xaeMakeEnv(),
+																								),
+																								func() any {
+																									return alAnd(
+																										xaeAssertErr(
+																											"t9c-impl-unknown-trait",
+																											"(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))",
+																											xaeMakeEnv(),
+																										),
+																										func() any {
+																											return alAnd(
+																												xaeAssertErr(
+																													"t9c-impl-unknown-target-type",
+																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord nope) (def cmp ((x nope) (y nope)) -> i64 1))",
+																													xaeMakeEnv(),
+																												),
+																												func() any {
+																													return alAnd(
+																														xaeAssertErr(
+																															"t9c-duplicate-impl",
+																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))",
+																															xaeMakeEnv(),
+																														),
+																														func() any {
+																															return alAnd(
+																																xaeAssertErr(
+																																	"t9c-impl-missing-method",
+																																	"(trait (Num a) (dbl ((x a)) -> a) (zero ((x a)) -> a))\n       (impl (Num i64) (def dbl ((x i64)) -> i64 (+ x x)))",
+																																	xaeMakeEnv(),
+																																),
+																																func() any {
+																																	return alAnd(
+																																		xaeAssertErr(
+																																			"t9c-impl-unknown-method",
+																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)\n                       (def nope ((x i64)) -> i64 1))",
+																																			xaeMakeEnv(),
+																																		),
+																																		func() any {
+																																			return alAnd(
+																																				xaeAssertErr(
+																																					"t9c-impl-duplicate-method",
+																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)\n                       (def cmp ((x i64) (y i64)) -> i64 2))",
+																																					xaeMakeEnv(),
+																																				),
+																																				func() any {
+																																					return alAnd(
+																																						xaeAssertErr(
+																																							"t9c-impl-arity-mismatch",
+																																							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64)) -> i64 1))",
+																																							xaeMakeEnv(),
+																																						),
+																																						func() any {
+																																							return alAnd(
+																																								xaeAssertErr(
+																																									"t9c-impl-param-type-mismatch",
+																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y str)) -> i64 1))",
+																																									xaeMakeEnv(),
+																																								),
+																																								func() any {
+																																									return alAnd(
+																																										xaeAssertErr(
+																																											"t9c-impl-return-type-mismatch",
+																																											"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))",
+																																											xaeMakeEnv(),
+																																										),
+																																										func() any {
+																																											return alAnd(
+																																												xaeAssertErr(
+																																													"t9c-impl-rest-parameter",
+																																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) &rest (y i64)) -> i64 1))",
+																																													xaeMakeEnv(),
+																																												),
+																																												func() any {
+																																													return alAnd(
+																																														xaeAssertErr(
+																																															"t9c-call-without-impl",
+																																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (cmp 1.5 2.5)",
+																																															xaeMakeEnv(),
+																																														),
+																																														func() any {
+																																															return alAnd(
+																																																xaeAssertErr(
+																																																	"t9c-call-mixed-concrete-arg-types",
+																																																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (cmp 1 \"a\")",
+																																																	xaeMakeEnv(),
+																																																),
+																																																func() any {
+																																																	return alAnd(
+																																																		xaeAssertErr(
+																																																			"t9c-call-arity-mismatch",
+																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (cmp 1)",
+																																																			xaeMakeEnv(),
+																																																		),
+																																																		func() any {
+																																																			return alAnd(
+																																																				xaeAssertErr(
+																																																					"t9c-unconstrained-trait-call",
+																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (def (pick a) ((x a) (y a)) -> i64 (cmp x y))",
+																																																					xaeMakeEnv(),
+																																																				),
+																																																				func() any {
+																																																					return alAnd(
+																																																						xaeAssertErr(
+																																																							"t9c-unknown-trait-in-header",
+																																																							"(def (pick (a Nope)) ((x a) (y a)) -> i64 1)",
+																																																							xaeMakeEnv(),
+																																																						),
+																																																						func() any {
+																																																							return alAnd(
+																																																								xaeAssertErr(
+																																																									"t9c-constraint-unsatisfied-at-call",
+																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (def (pick (a Ord)) ((x a) (y a)) -> i64 (cmp x y))\n       (pick 1.5 2.5)",
+																																																									xaeMakeEnv(),
+																																																								),
+																																																								func() any {
+																																																									return alAnd(
+																																																										xaeAssertErr(
+																																																											"t9c-constraint-mixed-types-at-call",
+																																																											"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (def (pick (a Ord)) ((x a) (y a)) -> i64 (cmp x y))\n       (pick 1 \"a\")",
+																																																											xaeMakeEnv(),
+																																																										),
+																																																										func() any {
+																																																											return alAnd(
+																																																												xaeAssertErr(
+																																																													"t9c-duplicate-constraint-trait",
+																																																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (def (pick (a Ord Ord)) ((x a) (y a)) -> i64 1)",
+																																																													xaeMakeEnv(),
+																																																												),
+																																																												func() any {
+																																																													return alAnd(
+																																																														xaeAssertErr(
+																																																															"t9c-trait-method-redefined-by-def",
+																																																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (def cmp (x y) 1)",
+																																																															xaeMakeEnv(),
+																																																														),
+																																																														func() any {
+																																																															return alAnd(
+																																																																xaeAssertErr(
+																																																																	"t9c-trait-inside-module",
+																																																																	"(module m (export f) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (def f () 1))",
+																																																																	xaeMakeEnv(),
+																																																																),
+																																																																func() any {
+																																																																	return alAnd(
+																																																																		xaeAssertErr(
+																																																																			"t9c-impl-inside-module",
+																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)) (def f () 1))",
+																																																																			xaeMakeEnv(),
+																																																																		),
+																																																																		func() any {
+																																																																			return alAnd(
+																																																																				xaeAssertRun(
+																																																																					"t9c-shadowed-param-is-not-an-unconstrained-call",
+																																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)",
+																																																																					5,
+																																																																					xaeMakeEnv(),
+																																																																				),
+																																																																				func() any {
+																																																																					return xaeTestT9cXat()
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Suite 16 continued: the four rejections and the two naming contracts the evaluator shares with the compiler's
+// monomorphizer (trait/impl effect agreement, no uniqueness in a trait signature, no uninferable type argument,
+// the specialization depth cap, the reserved `__xat_` prefix, and the generated impl and specialization names).
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeTestT9cXat() any {
+	return alAnd(
+		xaeAssertErrMsg(
+			"t9c-impl-drops-trait-effect",
+			"(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 x))",
+			"Impl error: method emit of trait emit for i64 declares effects that differ from the trait",
+			xaeMakeEnv(),
+		),
+		func() any {
+			return alAnd(
+				xaeAssertErrMsg(
+					"t9c-impl-adds-effect",
+					"(trait (Ord a) (cmp ((x a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64)) -> i64 !io x))",
+					"declares effects that differ from the trait",
+					xaeMakeEnv(),
+				),
+				func() any {
+					return alAnd(
+						xaeAssertErrMsg(
+							"t9c-impl-swaps-effect",
+							"(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 !fs x))",
+							"declares effects that differ from the trait",
+							xaeMakeEnv(),
+						),
+						func() any {
+							return alAnd(
+								xaeAssertRun(
+									"t9c-impl-effects-compare-as-a-set",
+									"(trait (Emit a) (emit ((x a)) -> i64 (!io !fs)))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 (!fs !io) x))\n       42",
+									42,
+									xaeMakeEnv(),
+								),
+								func() any {
+									return alAnd(
+										xaeAssertErrMsg(
+											"t9c-unique-param-in-trait-signature",
+											"(trait (Take a) (take ((x a) (buf !vec)) -> i64))",
+											"Trait error: uniqueness annotation ! is not supported in the signature of method take of trait take",
+											xaeMakeEnv(),
+										),
+										func() any {
+											return alAnd(
+												xaeAssertErrMsg(
+													"t9c-unique-map-in-trait-signature",
+													"(trait (Put a) (put-it ((x a) (m !map)) -> i64))",
+													"uniqueness annotation ! is not supported",
+													xaeMakeEnv(),
+												),
+												func() any {
+													return alAnd(
+														xaeAssertErrMsg(
+															"t9c-unique-return-in-trait-signature",
+															"(trait (Make a) (mk ((x a)) -> !i64-vec))",
+															"uniqueness annotation ! is not supported",
+															xaeMakeEnv(),
+														),
+														func() any {
+															return alAnd(
+																xaeAssertErrMsg(
+																	"t9c-uninferable-type-argument",
+																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def opaque (v) v)\n       (def main () -> i64 (max-of (opaque 1) (opaque 2)))",
+																	"Type error: cannot infer type argument a of constrained generic max-of",
+																	xaeMakeEnv(),
+																),
+																func() any {
+																	return alAnd(
+																		xaeAssertRun(
+																			"t9c-one-typed-argument-infers-the-type-argument",
+																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def opaque (v) v)\n       (def pick () -> i64 (max-of (opaque 1) 2))\n       (pick)",
+																			2,
+																			xaeMakeEnv(),
+																		),
+																		func() any {
+																			return alAnd(
+																				xaeAssertRun(
+																					"t9c-specialization-chain-at-the-depth-cap",
+																					"(trait (Ord a) (cmp ((x a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64)) -> i64 x))\n       (def (h1 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h2 1)))\n       (def (h2 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h3 1)))\n       (def (h3 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h4 1)))\n       (def (h4 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h5 1)))\n       (def (h5 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h6 1)))\n       (def (h6 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h7 1)))\n       (def (h7 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h8 1)))\n       (def (h8 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h9 1)))\n       (def (h9 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h10 1)))\n       (def (h10 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h11 1)))\n       (def (h11 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h12 1)))\n       (def (h12 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h13 1)))\n       (def (h13 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h14 1)))\n       (def (h14 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h15 1)))\n       (def (h15 (a Ord)) ((x a)) -> i64 (+ (cmp x) (h16 1)))\n       (def (h16 (a Ord)) ((x a)) -> i64 (cmp x))\n       (def start () -> i64 (h1 1))\n       (start)",
+																					16,
+																					xaeMakeEnv(),
+																				),
+																				func() any {
+																					return alAnd(
+																						xaeAssertErrMsg(
+																							"t9c-specialization-chain-past-the-depth-cap",
+																							"(trait (Ord a) (cmp ((x a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64)) -> i64 x))\n       (def (k1 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k2 1)))\n       (def (k2 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k3 1)))\n       (def (k3 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k4 1)))\n       (def (k4 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k5 1)))\n       (def (k5 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k6 1)))\n       (def (k6 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k7 1)))\n       (def (k7 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k8 1)))\n       (def (k8 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k9 1)))\n       (def (k9 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k10 1)))\n       (def (k10 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k11 1)))\n       (def (k11 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k12 1)))\n       (def (k12 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k13 1)))\n       (def (k13 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k14 1)))\n       (def (k14 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k15 1)))\n       (def (k15 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k16 1)))\n       (def (k16 (a Ord)) ((x a)) -> i64 (+ (cmp x) (k17 1)))\n       (def (k17 (a Ord)) ((x a)) -> i64 (cmp x))\n       (def start () -> i64 (k1 1))",
+																							"Type error: trait specialization depth exceeded while instantiating k17",
+																							xaeMakeEnv(),
+																						),
+																						func() any {
+																							return alAnd(
+																								xaeAssertRun(
+																									"t9c-recursive-generic-never-deepens-the-chain",
+																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (min-of (a Ord)) ((x a) (y a)) -> a (if (<= (cmp x y) 0) x y))\n       (def (min-list (a Ord)) ((xs (list a)) (acc a)) -> a\n         (if (null xs) acc (min-list (cdr xs) (min-of acc (car xs)))))\n       (def go () -> i64 (min-list (list 5 2 9) 100))\n       (go)",
+																									2,
+																									xaeMakeEnv(),
+																								),
+																								func() any {
+																									return alAnd(
+																										xaeAssertErrMsg(
+																											"t9c-xat-prefix-def-rejected",
+																											"(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)",
+																											"Reserved internal name",
+																											xaeMakeEnv(),
+																										),
+																										func() any {
+																											return alAnd(
+																												xaeAssertErrMsg(
+																													"t9c-xat-prefix-defun-local-rejected",
+																													"(defun-local __xat_helper (x) x)",
+																													"Reserved internal name",
+																													xaeMakeEnv(),
+																												),
+																												func() any {
+																													return alAnd(
+																														xaeAssertErrMsg(
+																															"t9c-xat-prefix-private-def-rejected",
+																															"(def- __xat_max_of__xat_i64 (x) x)",
+																															"Reserved internal name",
+																															xaeMakeEnv(),
+																														),
+																														func() any {
+																															return alAnd(
+																																xaeAssertRun(
+																																	"t9c-impl-helper-and-specialization-names",
+																																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (__xat_impl_ord_i64_cmp 7 2) (__xat_impl_ord_str_cmp \"abc\" \"d\")\n             (max-of__xat_i64 9 4) (len (max-of__xat_str \"ab\" \"cde\")))",
+																																	[]any{5, 2, 9, 3},
+																																	xaeMakeEnv(),
+																																),
+																																func() any {
+																																	return alAnd(
+																																		xaeAssertErr(
+																																			"t9c-specialization-name-without-an-impl-is-unbound",
+																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (max-of__xat_f64 1.0 2.0)",
+																																			xaeMakeEnv(),
+																																		),
+																																		func() any {
+																																			return alAnd(
+																																				xaeAssertRun(
+																																					"t9c-effect-polymorphic-constrained-generic",
+																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))",
+																																					[]any{9, 9},
+																																					xaeMakeEnv(),
+																																				),
+																																				func() any {
+																																					return xaeAssertRun(
+																																						"t9c-adt-match-inside-a-constrained-generic",
+																																						"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)",
+																																						5,
+																																						xaeMakeEnv(),
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Dispatches a single built-in self-test suite by short name across all 16 verification suites.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRunSuiteByName(nm any) any {
 	if alEqual(nm, "vec") {
@@ -24319,6 +26361,8 @@ func xaeRunSuiteByName(nm any) any {
 		return xaeTestV2()
 	} else if alEqual(nm, "sprint234") {
 		return xaeTestSprint234()
+	} else if alEqual(nm, "t9c") {
+		return xaeTestT9c()
 	} else if alEqual(nm, "parity") {
 		return xaeTestParity()
 	} else {
@@ -27822,7 +29866,7 @@ func xaeParityT7Types() any {
 func xaeRunAllSuites(suites XaeStrList, passed XaeStrList, failed XaeStrList) int64 {
 	if (suites == nil) {
 		if (failed == nil) {
-			print(alCat("xa_eval_ext self-test PASS (15/15 suites: ", stringJoin(reverse(passed), ", "), ")"))
+			print(alCat("xa_eval_ext self-test PASS (16/16 suites: ", stringJoin(reverse(passed), ", "), ")"))
 			return 0
 		} else {
 			print(alCat("xa_eval_ext self-test FAIL (failed: ", stringJoin(reverse(failed), ", "), ")"))
@@ -27839,7 +29883,7 @@ func xaeRunAllSuites(suites XaeStrList, passed XaeStrList, failed XaeStrList) in
 	}
 }
 
-// Runs all 15 built-in reference-evaluator verification suites for CLI --self-test.
+// Runs all 16 built-in reference-evaluator verification suites for CLI --self-test.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRunSelfTest() int64 {
 	return xaeRunAllSuites(
@@ -27858,6 +29902,7 @@ func xaeRunSelfTest() int64 {
 			"sys",
 			"v2",
 			"sprint234",
+			"t9c",
 			"parity",
 		},
 		nil,

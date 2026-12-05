@@ -185,6 +185,11 @@
          (r (sys-exec args "")))
     (fx= (nth 0 r) 0)))
 
+;; Return `t` iff `/usr/bin/python3` exists and is executable (preflight check for the chunked pipe harness).
+(def- has-python3 () -> bool (!io !exec)
+  (let ((r (sys-exec (list "sh" "-c" "test -x /usr/bin/python3") "")))
+    (fx= (nth 0 r) 0)))
+
 ;; Find qemu-aarch64 binary path or empty string if absent.
 (def- find-qemu () -> str (!io !exec)
   (let ((r1 (sys-exec (list "sh" "-c" "test -x /opt/fb-qemu-user/bin/qemu-aarch64 && echo /opt/fb-qemu-user/bin/qemu-aarch64 || command -v qemu-aarch64 || true") "")))
@@ -227,12 +232,23 @@
          (rp1 (sys-exec (list alien "--file" pipe-aln "--out-elf" pipe-o1 "-O1") ""))
          (rp2 (sys-exec (list alien "--file" pipe-aln "--out-elf" pipe-o2 "-O2") ""))
          (rp3 (sys-exec (list alien "--file" pipe-aln "--target" "aarch64-linux" "--out-elf" pipe-a64 "-O2") ""))
-         (st (z-check st "zerolibc-pipe-x64-O1" (and (fx= (nth 0 rp1) 0) (run-pipe-py tmp pipe-o1 "" ""))))
-         (st (z-check st "zerolibc-pipe-x64-O2" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" ""))))
-         (st (z-check st "zerolibc-pipe-x64-GC64K" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" "65536"))))
-         (st (if (equal qemu "")
-               (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: qemu-aarch64 not found") st)
-               (z-check st "zerolibc-pipe-a64-qemu" (and (fx= (nth 0 rp3) 0) (run-pipe-py tmp pipe-a64 qemu "")))))
+         (have-py (has-python3))
+         (st (if (not have-py)
+               (progn
+                 (print "  [SKIP] zerolibc-pipe-x64-O1: /usr/bin/python3 not found")
+                 (print "  [SKIP] zerolibc-pipe-x64-O2: /usr/bin/python3 not found")
+                 (print "  [SKIP] zerolibc-pipe-x64-GC64K: /usr/bin/python3 not found")
+                 st)
+               (let* ((st (z-check st "zerolibc-pipe-x64-O1" (and (fx= (nth 0 rp1) 0) (run-pipe-py tmp pipe-o1 "" ""))))
+                      (st (z-check st "zerolibc-pipe-x64-O2" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" ""))))
+                      (st (z-check st "zerolibc-pipe-x64-GC64K" (and (fx= (nth 0 rp2) 0) (run-pipe-py tmp pipe-o2 "" "65536")))))
+                 st)))
+         (st (cond
+               ((equal qemu "")
+                (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: qemu-aarch64 not found") st))
+               ((not have-py)
+                (progn (print "  [SKIP] zerolibc-pipe-a64-qemu: /usr/bin/python3 not found") st))
+               (t (z-check st "zerolibc-pipe-a64-qemu" (and (fx= (nth 0 rp3) 0) (run-pipe-py tmp pipe-a64 qemu ""))))))
          ;; --- 3. sys-fd-read-bytes & sys-fd-write-bytes (str + u8-vec) + trap checks ---
          (bio-aln (cat tmp "/bytes_io.aln"))
          (bio-x64 (cat tmp "/bytes_io_x64"))
