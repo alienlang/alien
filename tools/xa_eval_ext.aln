@@ -12907,6 +12907,18 @@
     (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
       (bytes-find-byte s i b)
       (xae-raise "Index out of bounds"))))
+;; Dispatch bounded scans after checking offsets with native fixnum semantics.
+(def xae-b-bounded-scan (args name mode)
+  (if (eq mode 'find) (xae-arity4 args name) (xae-arity3 args name))
+  (let* ((b (if (eq mode 'find) (xae-expect-cidx (nth 3 args) name) 0))
+         (s (xae-expect-str (car args) name))
+         (i (xae-expect-cidx (cadr args) name))
+         (end (xae-expect-cidx (nth 2 args) name)))
+    (cond
+      ((eq mode 'find) (bytes-find-byte-in s i end b))
+      ((eq mode 'special) (bytes-find-json-special s i end))
+      (t (bytes-skip-json-ws s i end)))))
+
 (xae-def-b-bytes-at xae-b-bytes-i64-at "bytes-i64-at" 8 bytes-i64-at)
 
 ;; Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
@@ -13526,6 +13538,10 @@
     (bytes-skip-ws (xae-b-bytes-skip-ws arg-vals genv))
     (bytes-scan-atom (xae-b-bytes-scan-atom arg-vals genv))
     (bytes-find-byte (xae-b-bytes-find-byte arg-vals genv))
+    (bytes-find-byte-in (xae-b-bounded-scan arg-vals "bytes-find-byte-in" 'find))
+    (bytes-find-json-special (xae-b-bounded-scan arg-vals "bytes-find-json-special" 'special))
+    (bytes-skip-json-ws (xae-b-bounded-scan arg-vals "bytes-skip-json-ws" 'ws))
+    (bytes-span-eq (xae-b-string-eq-at arg-vals genv))
     (bytes-i64-at (xae-b-bytes-i64-at arg-vals genv))
     (slice (xae-b-slice arg-vals genv))
     (slicep (xae-b-slicep arg-vals genv))
@@ -13845,6 +13861,7 @@
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
                  pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-i64-at
+                 bytes-find-byte-in bytes-find-json-special bytes-skip-json-ws bytes-span-eq
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
                  map-from-pairs map-merge
                  f64-vec-from-list f64-vec-len f64-vec-ref f64-vec-set f64-vec-dot

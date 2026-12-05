@@ -8391,6 +8391,8 @@ function xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMa
     return xaBeX64EmitXmmBinopEx(99n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
   } else if ((al_equal(opstr, "v.mul") && al_equal(ety, "f64") && (lanes === 2n))) {
     return xaBeX64EmitXmmBinopEx(100n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
+  } else if ((al_equal(opstr, "v.add") && al_equal(ety, "i8") && (lanes === 16n))) {
+    return xaBeX64EmitXmmBinopEx(179n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else if ((al_equal(opstr, "v.cmpeq") && al_equal(ety, "i8") && (lanes === 16n))) {
     return xaBeX64EmitXmmBinopEx(82n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else {
@@ -9119,6 +9121,8 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
         return 169n;
       } else if (al_equal(ety, "i32")) {
         return 154n;
+      } else if (al_equal(ety, "i8")) {
+        return 179n;
       } else {
         return null;
       }
@@ -13902,8 +13906,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + String(idx)), errs);
-    } else if (((op < 0n) || (op > 178n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return cons(("opcode out of range 0..178 at #" + String(idx)), errs);
+    } else if (((op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return cons(("opcode out of range 0..179 at #" + String(idx)), errs);
     } else if (((op === 177n) || (op === 178n))) {
       if (al_truthy(xaBeX64ChkRegP(nth(1n, ins)))) {
         return errs;
@@ -14074,7 +14078,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
       (op === 168n) ||
       (op === 169n) ||
       (op === 170n) ||
-      (op === 173n))) {
+      (op === 173n) ||
+      (op === 179n))) {
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) {
         return errs;
       } else {
@@ -17367,6 +17372,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return live;
     }
@@ -17451,6 +17457,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 174n:
       case 175n:
       case 176n:
+      case 179n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -20243,6 +20250,7 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 174n:
         case 175n:
         case 176n:
+        case 179n:
         {
           return true;
         }
@@ -21438,6 +21446,7 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return 0n;
     }
@@ -21721,6 +21730,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return ins;
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1114 fns, 0 structs | 145 effectful]
+// [Alien pure view (go) | 1115 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -20960,6 +20960,26 @@ func xaeBBytesFindByte(args any, genv any) any {
 	}
 }
 
+// Dispatch bounded scans after checking offsets with native fixnum semantics.
+func xaeBBoundedScan(args any, name any, mode any) any {
+	if alEq(mode, alSym("find")) {
+		xaeArity4(args, name)
+	} else {
+		xaeArity3(args, name)
+	}
+	b := func() any { if alEq(mode, alSym("find")) { return xaeExpectCidx(nth(3, args), name) }; return 0 }()
+	s := xaeExpectStr(alHead(args), name)
+	i := xaeExpectCidx(alHead(alTail(args)), name)
+	end := xaeExpectCidx(nth(2, args), name)
+	if alEq(mode, alSym("find")) {
+		return bytesFindByteIn(s, i, end, b)
+	} else if alEq(mode, alSym("special")) {
+		return bytesFindJsonSpecial(s, i, end)
+	} else {
+		return bytesSkipJsonWs(s, i, end)
+	}
+}
+
 func init() {
 	xaeDefBBytesAt(xaeBBytesI64At, "bytes-i64-at", 8, bytesI64At)
 }
@@ -21960,6 +21980,14 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBBytesScanAtom(argVals, genv)
 	case alSym("bytes-find-byte"):
 		return xaeBBytesFindByte(argVals, genv)
+	case alSym("bytes-find-byte-in"):
+		return xaeBBoundedScan(argVals, "bytes-find-byte-in", alSym("find"))
+	case alSym("bytes-find-json-special"):
+		return xaeBBoundedScan(argVals, "bytes-find-json-special", alSym("special"))
+	case alSym("bytes-skip-json-ws"):
+		return xaeBBoundedScan(argVals, "bytes-skip-json-ws", alSym("ws"))
+	case alSym("bytes-span-eq"):
+		return xaeBStringEqAt(argVals, genv)
 	case alSym("bytes-i64-at"):
 		return xaeBBytesI64At(argVals, genv)
 	case alSym("slice"):
@@ -22654,6 +22682,10 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("bytes-scan-atom"),
 			alSym("bytes-find-byte"),
 			alSym("bytes-i64-at"),
+			alSym("bytes-find-byte-in"),
+			alSym("bytes-find-json-special"),
+			alSym("bytes-skip-json-ws"),
+			alSym("bytes-span-eq"),
 			alSym("slice"),
 			alSym("slicep"),
 			alSym("slice-len"),

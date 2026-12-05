@@ -933,6 +933,8 @@ def xa_air_kind_info_hi(name):
         return [152, 5, -5, -1, True]
     elif al_equal(name, "slice"):
         return [200, 5, -5, 19, None]
+    elif al_equal(name, "strbuf"):
+        return [208, 5, -5, -1, True]
     elif al_equal(name, "string"):
         return [16, 2, -2, -1, True]
     elif al_equal(name, "symbol"):
@@ -7533,22 +7535,25 @@ def xa_air_v_ret_guard_kind_valid_p(k):
                                                 (
                                                     al_equal(k, "slice") or
                                                     (
-                                                        al_equal(k, "pid") or
+                                                        al_equal(k, "strbuf") or
                                                         (
-                                                            al_equal(k, "i64-vec") or
+                                                            al_equal(k, "pid") or
                                                             (
-                                                                al_equal(k, "f64-vec") or
+                                                                al_equal(k, "i64-vec") or
                                                                 (
-                                                                    al_equal(k, "f32-vec") or
+                                                                    al_equal(k, "f64-vec") or
                                                                     (
-                                                                        al_equal(k, "i32-vec") or
+                                                                        al_equal(k, "f32-vec") or
                                                                         (
-                                                                            al_equal(k, "u8-vec") or
+                                                                            al_equal(k, "i32-vec") or
                                                                             (
-                                                                                al_equal(k, "number") or
+                                                                                al_equal(k, "u8-vec") or
                                                                                 (
-                                                                                    al_equal(k, "bigint") or
-                                                                                    (al_equal(k, "future") or (al_equal(k, "raw-f64-struct") or al_equal(k, "raw-i64-struct")))
+                                                                                    al_equal(k, "number") or
+                                                                                    (
+                                                                                        al_equal(k, "bigint") or
+                                                                                        (al_equal(k, "future") or (al_equal(k, "raw-f64-struct") or al_equal(k, "raw-i64-struct")))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
