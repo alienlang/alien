@@ -3667,71 +3667,83 @@
 
     ;; Portable stat helper with automatic statx -> newfstatat fallback on EPERM (-1) and ENOSYS (-38).
     ;; Populates 40-byte out buffer: [0]=mode, [8]=size, [16]=mtime_sec, [24]=ino, [32]=dev ((major<<32)|minor).
+    ;; Android calls newfstatat directly: the API 26-29 app seccomp filter kills the process (SIGSYS) on statx.
     ;; Returns 0 on success or negative Linux errno.
     (routine "rt_w1s_stat_at" ((dirfd i64) (cpath i64) (stx_flags i64) (fstat_flags i64) (out ptr)) -> (i64)
       (attrs noguard)
-      (let* ((buf ptr (alloca 256))
-             (rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
-        (if (== rc 0)
-          (progn
-            (store i64 out 0 (and (zext i64 (load i16 buf 28)) 65535))
-            (store i64 out 8 (load i64 buf 40))
-            (store i64 out 16 (load i64 buf 112))
-            (store i64 out 24 (load i64 buf 32))
-            (store i64 out 32 (or (shl (zext i64 (load i32 buf 136)) 32)
-                                  (and (zext i64 (load i32 buf 140)) 4294967295)))
-            (ret 0)))
-        (if (or (== rc -38) (== rc -1))
-          (progn
-            (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
+      (impl
+        (android (tailcall "rt_w1s_fstatat_out" dirfd cpath fstat_flags out))
+        (portable
+          (let* ((buf ptr (alloca 256))
+                 (rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
             (if (== rc 0)
-              (let* ((st_dev i64 (load i64 buf 0))
-                     (maj i64 (or (and (shr st_dev 8) 4095)
-                                  (and (shr st_dev 32) 4294963200)))
-                     (min i64 (or (and st_dev 255)
-                                  (and (shr st_dev 12) 4294967040)))
-                     (mode i64 (if (== (arch-id) 0)
-                                 (and (zext i64 (load i32 buf 24)) 4294967295)
-                                 (and (zext i64 (load i32 buf 16)) 4294967295))))
-                (store i64 out 0 mode)
-                (store i64 out 8 (load i64 buf 48))
-                (store i64 out 16 (load i64 buf 88))
-                (store i64 out 24 (load i64 buf 8))
-                (store i64 out 32 (or (shl maj 32) min))
-                (ret 0)))))
-        (ret rc)))
+              (progn
+                (store i64 out 0 (and (zext i64 (load i16 buf 28)) 65535))
+                (store i64 out 8 (load i64 buf 40))
+                (store i64 out 16 (load i64 buf 112))
+                (store i64 out 24 (load i64 buf 32))
+                (store i64 out 32 (or (shl (zext i64 (load i32 buf 136)) 32)
+                                      (and (zext i64 (load i32 buf 140)) 4294967295)))
+                (ret 0)))
+            (if (or (== rc -38) (== rc -1))
+              (tailcall "rt_w1s_fstatat_out" dirfd cpath fstat_flags out))
+            (ret rc)))))
 
-    ;; Stat an open file descriptor via AT_EMPTY_PATH (4096) with statx -> newfstatat fallback (PAL on Apple).
+    ;; newfstatat(2) half of rt_w1s_stat_at: decodes the Linux struct stat (st_mode @24 on x86-64, @16 on AArch64, by
+    ;; (arch-id)) into the same 40-byte out record. Returns 0 or negative Linux errno.
+    (routine "rt_w1s_fstatat_out" ((dirfd i64) (cpath i64) (fstat_flags i64) (out ptr)) -> (i64)
+      (attrs noguard)
+      (let* ((buf ptr (alloca 256))
+             (rc i64 (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags)))
+        (if (!= rc 0) (ret rc))
+        (let* ((st_dev i64 (load i64 buf 0))
+               (maj i64 (or (and (shr st_dev 8) 4095)
+                            (and (shr st_dev 32) 4294963200)))
+               (min i64 (or (and st_dev 255)
+                            (and (shr st_dev 12) 4294967040)))
+               (mode i64 (if (== (arch-id) 0)
+                           (and (zext i64 (load i32 buf 24)) 4294967295)
+                           (and (zext i64 (load i32 buf 16)) 4294967295))))
+          (store i64 out 0 mode)
+          (store i64 out 8 (load i64 buf 48))
+          (store i64 out 16 (load i64 buf 88))
+          (store i64 out 24 (load i64 buf 8))
+          (store i64 out 32 (or (shl maj 32) min))
+          (ret 0))))
+
+    ;; Stat an open file descriptor via AT_EMPTY_PATH (4096) with statx -> newfstatat fallback (PAL on Apple, with the
+    ;; real Darwin st_ino and st_dev).
     (routine "rt_w1s_stat_fd" ((fd i64) (out ptr)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let* ((ps ptr (alloca 32))
+          (let* ((ps ptr (alloca 48))
                  (rc i64 (call "rt_pal_fstat" fd (ptr->i64 ps))))
             (if (!= rc 0) (ret rc))
             (store i64 out 0 (zext i64 (load i32 ps 0)))
             (store i64 out 8 (load i64 ps 8))
             (store i64 out 16 (load i64 ps 16))
-            (store i64 out 24 0)
-            (store i64 out 32 0)
+            (store i64 out 24 (load i64 ps 32))
+            (store i64 out 32 (load i64 ps 40))
             (ret 0)))
         (portable
           (let ((emp_c i64 (+ (- (val->i64 (data "rt_d_empty")) 2) 16)))
             (tailcall "rt_w1s_stat_at" fd emp_c 4096 4096 out)))))
 
-    ;; Stat a NUL-terminated path (following symlinks when nofollow == 0, lstat otherwise) with statx -> newfstatat fallback (PAL on Apple).
+    ;; Stat a NUL-terminated path (following symlinks when nofollow == 0, lstat otherwise) with statx -> newfstatat
+    ;; fallback (PAL on Apple, with the real Darwin st_ino and st_dev, e.g. for unix-listen's socket identity check).
     (routine "rt_w1s_stat_path" ((cpath i64) (nofollow i64) (out ptr)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let* ((ps ptr (alloca 32))
+          (let* ((ps ptr (alloca 48))
                  (rc i64 (call "rt_pal_stat" cpath nofollow (ptr->i64 ps))))
             (if (!= rc 0) (ret rc))
             (store i64 out 0 (zext i64 (load i32 ps 0)))
             (store i64 out 8 (load i64 ps 8))
             (store i64 out 16 (load i64 ps 16))
-            (store i64 out 24 0)
-            (store i64 out 32 0)
+            (store i64 out 24 (load i64 ps 32))
+            (store i64 out 32 (load i64 ps 40))
             (ret 0)))
         (portable
           (let ((stx_fl i64 (if (!= nofollow 0) 2304 2048))

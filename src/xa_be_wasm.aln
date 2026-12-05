@@ -3548,7 +3548,8 @@
          (a5 (xa-be-wasm-epi fx a4)))
     (cons (list "xa_init_program" nil nil (xa-be-wasm-gen-locals) a5) mc3)))
 
-;; Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc, program init).
+;; Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
+;; recorded in mc, program init).
 (def xa-be-wasm-gen-rt-init (mc)
   (let* ((tc (xa-be-wasm-tc-base))
          (a (->> nil
@@ -3570,7 +3571,7 @@
               (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (xa-obj-wasm-i64-const (- (xa-be-wasm-ffi-size) 16)) (xa-obj-wasm-mem 55 3 8)
               (xa-obj-wasm-i64-const (xa-be-wasm-shadow-hi)) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
               (xa-obj-wasm-i64-const 0) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
-              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 4194304)
+              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const (xa-be-wasm-mg mc "nursery"))
               (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_main_tc" mc))
               (xa-obj-wasm-call (xa-be-wasm-fidx "xa_init_program" mc))
               (xa-obj-wasm-i32-const 2) (xa-obj-wasm-global-set (xa-be-wasm-g-inited))
@@ -4054,7 +4055,7 @@
   (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-pal)))
 
 ;; Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
-(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
+(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
   (let* ((check (xa-air-verify-mod-opts lmod t))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
          (td tgt-desc)
@@ -4103,7 +4104,8 @@
                                (format-sexp (cons nil nil)) 1))
                 (xa-be-wasm-mput "ntypes" 2)
                 (xa-be-wasm-mput "typelist" (list (list nil nil) (list (list 126 127 127) (list 126))))
-                (xa-be-wasm-mput "flm-any" fn-lbl-map)))
+                (xa-be-wasm-mput "flm-any" fn-lbl-map)
+                (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
          (mc0b (if wasi
                  (car (xa-be-wasm-reg-named (list (list "wasi_fd_write" nil nil) (list "wasi_fd_read" nil nil)
                                                   (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))

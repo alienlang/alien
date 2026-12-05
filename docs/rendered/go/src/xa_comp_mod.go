@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1033 fns, 0 structs | 115 effectful]
+// [Alien pure view (go) | 1034 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21725,7 +21725,19 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 				nurseryBytes,
 			)
 		} else if alEqual(isa, "wasm32") {
-			return xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td)
+			return xaBeWasmCompileMod(
+				cmod0p,
+				lmod,
+				topFn,
+				fnLblMap,
+				dataMap,
+				libP,
+				pfx,
+				exps,
+				exts,
+				td,
+				nurseryBytes,
+			)
 		} else {
 			panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
 		}
@@ -21879,6 +21891,18 @@ func xaObjMainNurseryBytes(raw any) any {
 	}
 }
 
+// Target-aware --gc-size nursery for an object's process entry point: xa-obj-main-nursery-bytes, rounded up to the
+// 16 KiB page of Apple Silicon (Darwin / iOS arm64) so the nursery ends on a page boundary there (the 1 GiB cap and
+// the 4 MiB default are already 16 KiB multiples).
+func xaObjMainNurseryBytesTd(raw any, td any) any {
+	nb := xaObjMainNurseryBytes(raw)
+	if (pairp(td) && alTruthy(xaTgtAppleP(td))) {
+		return (alWrap((nb + 16383)) & -16384)
+	} else {
+		return nb
+	}
+}
+
 // 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjCli() any {
@@ -21911,7 +21935,7 @@ func xaCompileAirObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
-	nurseryBytes := xaObjMainNurseryBytes(alGet(opts, "gc-size"))
+	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
 	xaCompileAirObjOpts(
 		forms,
 		td,

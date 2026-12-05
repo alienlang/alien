@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 326 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 327 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4087,17 +4087,7 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 				return xaAirRtApplyKVal(alCons(alTail(fr), "f64"), kstk, st)
 			}
 		} else if alEqual(hd, "arch-id") {
-			tg := xaAirRtStTarget(st)
-			ch := xaAirRtTargetChain(tg)
-			aid := func() any {
-				if alEqual(tg, "aarch64") {
-					return 1
-				} else if (alTruthy(xaAirRtInListP("android", ch)) && alTruthy(xaAirRtInListP("aarch64", ch))) {
-					return 1
-				} else {
-					return 0
-				}
-			}()
+			aid := func() any { if alTruthy(xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return 1 }; return 0 }()
 			return xaAirRtApplyKVal(alCons([]any{alSym("imm-i"), aid}, "i64"), kstk, st)
 		} else if alEqual(hd, "alloca") {
 			sz := nth(1, form)
@@ -20168,6 +20158,30 @@ func xaAirRtFnRetOp(fn any) any {
 	return xaAirRtBlksRetOp(blocks, 0, xaAirVNblks(blocks))
 }
 
+// Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+// whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+func xaAirRtSelftestArchTdP(tname any, want any) any {
+	m := xaAirRtLowerModGroups(
+		"m4b_arch_td",
+		xaTgtLookup(tname),
+		nil,
+		[]any{
+			[]any{
+				[]any{
+					alSym("routine"),
+					"f_arch_td",
+					nil,
+					alSym("->"),
+					[]any{alSym("i64")},
+					[]any{alSym("ret"), []any{alSym("arch-id")}},
+				},
+			},
+		},
+	)
+	f := xaAirRtFindFn(xaAirModFuncs(m), "f_arch_td")
+	return ((!(f == nil)) && alEqual(xaAirRtFnRetOp(f), []any{alSym("imm-i"), want}))
+}
+
 // Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 func xaAirRtSelftest() any {
 	mX64 := xaAirRtCoreMod("x86-64")
@@ -20641,10 +20655,22 @@ func xaAirRtSelftest() any {
 			return alCons("indexed runtime merge changed declaration order or override semantics", e11)
 		}
 	}()
-	if (e12 == nil) {
+	e13 := func() any {
+		if (alTruthy(xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1)) &&
+			alTruthy(xaAirRtSelftestArchTdP("aarch64-apple-ios", 1)) &&
+			alTruthy(xaAirRtSelftestArchTdP("aarch64-linux-android", 1)) &&
+			alTruthy(xaAirRtSelftestArchTdP("aarch64-linux", 1)) &&
+			alTruthy(xaAirRtSelftestArchTdP("x86-64-linux-android", 0)) &&
+			alTruthy(xaAirRtSelftestArchTdP("x86-64-linux", 0))) {
+			return e12
+		} else {
+			return alCons("(arch-id) ignored the ISA of a target descriptor", e12)
+		}
+	}()
+	if (e13 == nil) {
 		return []any{true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))}
 	} else {
-		return []any{nil, "xa-air-rt-selftest", reverse(e12)}
+		return []any{nil, "xa-air-rt-selftest", reverse(e13)}
 	}
 }
 

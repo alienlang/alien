@@ -14816,7 +14816,7 @@
                       ((equal isa "aarch64")
                        (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td nursery-bytes))
                       ((equal isa "wasm32")
-                       (xa-be-wasm-compile-mod cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
+                       (xa-be-wasm-compile-mod cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td nursery-bytes))
                       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
     (xa-obj-write-file out-obj-path obj-bytes)
     out-obj-path))
@@ -14895,6 +14895,15 @@
         (let ((bounded (cond ((fx< v 65536) 65536) ((fx> v 1073741824) 1073741824) (t v))))
           (fxand (fx+ bounded 4095) -4096))))))
 
+;; Target-aware --gc-size nursery for an object's process entry point: xa-obj-main-nursery-bytes, rounded up to the
+;; 16 KiB page of Apple Silicon (Darwin / iOS arm64) so the nursery ends on a page boundary there (the 1 GiB cap and
+;; the 4 MiB default are already 16 KiB multiples).
+(def xa-obj-main-nursery-bytes-td (raw td)
+  (let ((nb (xa-obj-main-nursery-bytes raw)))
+    (if (and (pairp td) (xa-tgt-apple-p td))
+      (fxand (fx+ nb 16383) -16384)
+      nb)))
+
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 (def xa-compile-air-obj-cli () (!io !fs !try !jit)
   (let* ((av (xa-obj-cli-after-dd (sys-argv)))
@@ -14924,7 +14933,7 @@
          (o2 (not (null (get opts "o2"))))
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
-         (nursery-bytes (xa-obj-main-nursery-bytes (get opts "gc-size"))))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
     (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode nursery-bytes)
     0))
 

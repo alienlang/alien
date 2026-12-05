@@ -835,8 +835,9 @@
 
 ;; Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 ;; reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
-;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
-(def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx) (!jit !io !try)
+;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
+(def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
   (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
          (_tchk (if (null td1) (error (cat "acr-compile-a64-obj: unknown target: " (str td))) t))
          (_achk (if (equal (xa-tgt-isa td1) "aarch64") t
@@ -942,8 +943,9 @@
                   (sa-p (xa-obj-sa-anchor-p lib-p1 exps cbs))
                   (main-ir0 (cond
                               (lib-p1 nil)
-                              (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) td1))
-                              (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) 4194304))))
+                              (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) td1
+                                         nursery-bytes))
+                              (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (cond
                               (lib-p1 (xa-be-a64-emit-lib-lifecycle-wrappers pfx))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
@@ -984,7 +986,8 @@
                (xa-obj-macho-emit bundle)
                (xa-obj-elf-emit bundle)))))))))
 
-;; CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+;; CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+;; --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 (def xa-acr-compile-a64-obj-cli () (!io !fs !try !jit)
   (let* ((av (xa-obj-cli-after-dd (sys-argv)))
          (defaults (put (put (map) "target" "aarch64-apple-darwin") "lib-prefix" ""))
@@ -1000,7 +1003,8 @@
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (forms (xa-obj-read-forms-loop (list file-path) nil))
-         (bytes (xa-acr-compile-a64-obj-td forms tgt o2 t lib-p lib-pfx)))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)))
+         (bytes (xa-acr-compile-a64-obj-td forms tgt o2 t lib-p lib-pfx nursery-bytes)))
     (xa-obj-write-file out-obj bytes)
     out-obj))
 
