@@ -10876,18 +10876,11 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
       null,
       [sym("attrs"), sym("noguard")],
       [
-        sym("impl"),
-        [sym("apple"), [sym("ret")]],
-        [
-          sym("portable"),
-          [
-            sym("let"),
-            [[sym("sa"), sym("ptr"), [sym("alloca"), 32n]]],
-            [sym("memset"), sym("sa"), 0n, 32n],
-            [sym("store"), sym("i64"), sym("sa"), 0n, 1n],
-            [sym("sys-void"), sym("rt_sigaction"), 13n, [sym("ptr->i64"), sym("sa")], 0n, 8n]
-          ]
-        ]
+        sym("let"),
+        [[sym("sa"), sym("ptr"), [sym("alloca"), 32n]]],
+        [sym("memset"), sym("sa"), 0n, 32n],
+        [sym("store"), sym("i64"), sym("sa"), 0n, 1n],
+        [sym("sys-void"), sym("rt_sigaction"), 13n, [sym("ptr->i64"), sym("sa")], 0n, 8n]
       ]
     ],
     [
@@ -11491,7 +11484,11 @@ export function xaAirRtW1sOsIoRoutines(): unknown {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [sym("if"), [sym("=="), sym("sb"), 2n], [sym("ret"), 526913n]],
-      [sym("impl"), [sym("linux"), [sym("ret"), 524353n]], [sym("portable"), [sym("ret"), 524865n]]]
+      [
+        sym("impl"),
+        [sym("linux-kernel"), [sym("ret"), 524353n]],
+        [sym("portable"), [sym("ret"), 524865n]]
+      ]
     ],
     [
       sym("routine"),
@@ -11503,7 +11500,7 @@ export function xaAirRtW1sOsIoRoutines(): unknown {
       [
         sym("impl"),
         [
-          sym("linux"),
+          sym("linux-kernel"),
           [
             sym("if"),
             [sym("!="), sym("wrc"), 0n],
@@ -13761,6 +13758,18 @@ export function xaAirRtW1sOsIoRoutines(): unknown {
       [sym("call-void"), "rt_w1s_chk_cap", 2n],
       [sym("call-void"), "rt_w1s_str_check_no_nul", sym("path")],
       [
+        sym("impl"),
+        [
+          sym("apple"),
+          [
+            sym("tailcall"),
+            "rt_pal_dir_list",
+            [sym("+"), [sym("-"), [sym("val->i64"), sym("path")], 2n], 16n]
+          ]
+        ],
+        [sym("portable")]
+      ],
+      [
         sym("let*"),
         [
           [sym("oflags"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 540672n, 589824n]],
@@ -13896,6 +13905,131 @@ export function xaAirRtW1sOsIoRoutines(): unknown {
       null,
       [sym("attrs"), sym("noguard")],
       [sym("if"), [sym(">"), sym("fd"), 2n], [sym("sys-void"), sym("close"), sym("fd")]]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_exec_fail_p",
+      [[sym("rc"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("=="), sym("rc"), -2n],
+          [sym("=="), sym("rc"), -13n],
+          [sym("=="), sym("rc"), -8n],
+          [sym("=="), sym("rc"), -20n],
+          [sym("=="), sym("rc"), -40n]
+        ],
+        [sym("ret"), 1n]
+      ],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("=="), sym("rc"), -36n],
+          [sym("=="), sym("rc"), -21n],
+          [sym("=="), sym("rc"), -7n],
+          [sym("=="), sym("rc"), -26n],
+          [sym("=="), sym("rc"), -5n]
+        ],
+        [sym("ret"), 1n]
+      ],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_exec_fail_text",
+      [[sym("buf"), sym("i64")], [sym("cap"), sym("i64")], [sym("cmd0"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [[sym("clen"), sym("i64"), 0n], [sym("has_slash"), sym("i64"), 0n], [sym("n"), sym("i64"), 0n]],
+        [
+          sym("while"),
+          [sym("<"), sym("clen"), 4096n],
+          [
+            sym("let"),
+            [
+              [
+                sym("c"),
+                sym("i64"),
+                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("cmd0")], sym("clen")]]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("c"), 0n], [sym("break")]],
+            [sym("if"), [sym("=="), sym("c"), 47n], [sym("set!"), sym("has_slash"), 1n]]
+          ],
+          [sym("set!"), sym("clen"), [sym("+"), sym("clen"), 1n]]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("pre"), sym("i64"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_sexec_pre"]], 2n]],
+            [
+              sym("post"),
+              sym("i64"),
+              [
+                sym("-"),
+                [
+                  sym("val->i64"),
+                  [
+                    sym("if"),
+                    [sym("!="), sym("has_slash"), 0n],
+                    [sym("data"), "rt_d_w1s_sexec_post2"],
+                    [sym("data"), "rt_d_w1s_sexec_post"]
+                  ]
+                ],
+                2n
+              ]
+            ],
+            [sym("prel"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pre")], 8n]],
+            [sym("postl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("post")], 8n]]
+          ],
+          [
+            sym("if"),
+            [
+              sym(">"),
+              [sym("+"), [sym("+"), sym("prel"), sym("clen")], [sym("+"), sym("postl"), 1n]],
+              sym("cap")
+            ],
+            [sym("ret"), 0n]
+          ],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), sym("buf")],
+            [sym("i64->ptr"), [sym("+"), sym("pre"), 16n]],
+            sym("prel")
+          ],
+          [sym("set!"), sym("n"), sym("prel")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+            [sym("i64->ptr"), sym("cmd0")],
+            sym("clen")
+          ],
+          [sym("set!"), sym("n"), [sym("+"), sym("n"), sym("clen")]],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+            [sym("i64->ptr"), [sym("+"), sym("post"), 16n]],
+            sym("postl")
+          ],
+          [sym("set!"), sym("n"), [sym("+"), sym("n"), sym("postl")]],
+          [
+            sym("store"),
+            sym("i8"),
+            [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+            0n,
+            [sym("trunc"), sym("i8"), 10n]
+          ],
+          [sym("ret"), [sym("+"), sym("n"), 1n]]
+        ]
+      ]
     ],
     [
       sym("routine"),
@@ -14110,6 +14244,63 @@ export function xaAirRtW1sOsIoRoutines(): unknown {
                 [sym("sext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("p3")], 4n]]
               ],
               [sym("pid"), sym("i64"), [sym("sys"), sym("clone"), 17n, 0n, 0n, 0n, 0n]]
+            ],
+            [
+              sym("impl"),
+              [
+                sym("darwin"),
+                [
+                  sym("set!"),
+                  sym("pid"),
+                  [
+                    sym("call"),
+                    "rt_pal_spawn_exec_search",
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0n],
+                    sym("av_buf"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0n],
+                    sym("in_rd"),
+                    sym("out_wr"),
+                    sym("err_wr")
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), [sym("call"), "rt_w1s_exec_fail_p", sym("pid")], 0n],
+                  [
+                    sym("let*"),
+                    [
+                      [sym("mb"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4608n]]],
+                      [
+                        sym("ml"),
+                        sym("i64"),
+                        [
+                          sym("call"),
+                          "rt_w1s_exec_fail_text",
+                          sym("mb"),
+                          4608n,
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0n]
+                        ]
+                      ]
+                    ],
+                    [sym("sys-void"), sym("close"), sym("in_rd")],
+                    [sym("sys-void"), sym("close"), sym("in_wr")],
+                    [sym("sys-void"), sym("close"), sym("out_rd")],
+                    [sym("sys-void"), sym("close"), sym("out_wr")],
+                    [sym("sys-void"), sym("close"), sym("err_rd")],
+                    [sym("sys-void"), sym("close"), sym("err_wr")],
+                    [
+                      sym("let*"),
+                      [
+                        [sym("err_s"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("mb"), sym("ml")]],
+                        [sym("l1"), sym("val"), [sym("call"), "rt_b_cons", sym("err_s"), [null]]],
+                        [sym("l2"), sym("val"), [sym("call"), "rt_b_cons", [sym("data"), "rt_d_empty"], sym("l1")]]
+                      ],
+                      [sym("ret"), [sym("call"), "rt_b_cons", [sym("fix-word"), [sym("shl"), 127n, 3n]], sym("l2")]]
+                    ]
+                  ]
+                ]
+              ],
+              [sym("portable")]
             ],
             [
               sym("if"),
@@ -21455,6 +21646,27 @@ export function xaAirRtW1sProcRoutines(): unknown {
                   [sym("sext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("p_out")], 4n]]
                 ],
                 [sym("pid"), sym("i64"), [sym("sys"), sym("clone"), 17n, 0n, 0n, 0n, 0n]]
+              ],
+              [
+                sym("impl"),
+                [
+                  sym("darwin"),
+                  [
+                    sym("set!"),
+                    sym("pid"),
+                    [
+                      sym("call"),
+                      "rt_pal_spawn_exec_search",
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0n],
+                      sym("av_buf"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0n],
+                      sym("in_rd"),
+                      sym("out_wr"),
+                      -1n
+                    ]
+                  ]
+                ],
+                [sym("portable")]
               ],
               [
                 sym("if"),
