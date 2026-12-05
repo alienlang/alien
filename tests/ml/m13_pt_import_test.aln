@@ -1,0 +1,393 @@
+#!/usr/bin/env alien-run
+;;; Real PyTorch checkpoint -> native import -> live CPU plan parity. No safetensors pip dependency.
+;;; Run from the repository root with ALIEN_PYTHON_BIN set to a torch-enabled interpreter.
+(import exp.ml.pt_import :as pt)
+(import exp.ml.num :as num)
+(import exp.sjson :as json)
+(import exp.sh :as sh)
+(import exp.str :as sx)
+
+;; Fails a test with a single useful assertion message.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error (cat "pt-import test: " label))))
+
+;; Unwraps the common result form, attaching a test label to an error.
+(def- checked ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Constructs a raw binary fixture that never depends on optional Python packages.
+(def- st ((header str) (payload str)) -> str
+  (bytes-concat (list (bytes-u64 (len header)) header payload)))
+
+;; Fails unless the pure parser returns err without raising.
+(def- rejects ((label str) (raw str)) -> bool
+  (check label (eq (car (pt/parse-safetensors raw)) 'err)))
+
+;; Covers every supported dtype, empty tensors, scalars, bounds and strict JSON handling.
+(def- parser-tests () -> bool
+  (let* ((raw (st (cat "{\"f\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]},"
+                      "\"b\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[4,6]},"
+                      "\"h\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[6,8]},"
+                      "\"u\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[8,9]},"
+                      "\"l\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[9,17]},"
+                      "\"i\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[17,21]},"
+                      "\"e\":{\"dtype\":\"F32\",\"shape\":[10,0,20],\"data_offsets\":[4,4]}}   ")
+                 (cat (bytes-u32 1065353216) (bytes-u32 1006649216) (bytes-byte 255)
+                      (bytes-u64 28) (bytes-u32 7))))
+         (ck (checked "all supported dtypes" (pt/parse-safetensors raw))) (ts (pt/ptcheckpoint-tensors ck)))
+    (check "seven parsed tensors" (fx= (len (map-keys ts)) 7))
+    (check "unaligned raw slice" (fx= (slice-ref (pt/pttensor-data (get ts "l")) 0) 28))
+    (check "zero-copy view for U8" (fx= (slice-ref (pt/pttensor-data (get ts "u")) 0) 255))
+    (check "F32 scalar decodes" (equal (checked "F32 scalar" (pt/tensor-floats (get ts "f") 1)) (list 1.0)))
+    (check "BF16 value decodes" (equal (checked "BF16 scalar" (pt/tensor-floats (get ts "b") 1)) (list 1.0)))
+    (check "F16 value decodes" (equal (checked "F16 scalar" (pt/tensor-floats (get ts "h") 1)) (list 1.0)))
+    (rejects "truncated file" (sub raw 0 (fx- (len raw) 1)))
+    (rejects "too-short header" "{ }")
+    (rejects "unsigned header length overflow" (cat (bytes-u64 -1) "{}"))
+    (rejects "truncated header" (cat (bytes-u64 200) "{}"))
+    (rejects "trailing payload" (st "{}" "x"))
+    (rejects "invalid header padding" (st "{}\t" ""))
+    (rejects "duplicate key" (st "{\"x\":{},\"x\":{}}" ""))
+    (rejects "invalid metadata" (st "{\"__metadata__\":{\"x\":1}}" ""))
+    (rejects "invalid UTF-8" (st (cat "{\"" (bytes-byte 255) "\":{}}") ""))
+    (rejects "overlap" (st (cat "{\"x\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},"
+                                "\"y\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}") "abc"))
+    (rejects "hole" (st "{\"x\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}" "ab"))
+    (rejects "negative dimension" (st "{\"x\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,0]}}" ""))
+    (rejects "overflow dimension" (st "{\"x\":{\"dtype\":\"F32\",\"shape\":[18446744073709551616,0],\"data_offsets\":[0,0]}}" ""))
+    (rejects "overflow product" (st "{\"x\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}" ""))
+    (rejects "overflow offset" (st "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,18446744073709551616]}}" "abcd"))
+    (rejects "float dimension" (st "{\"x\":{\"dtype\":\"U8\",\"shape\":[1.0],\"data_offsets\":[0,1]}}" "a"))
+    (rejects "unsupported dtype" (st "{\"x\":{\"dtype\":\"F64\",\"shape\":[0],\"data_offsets\":[0,0]}}" ""))))
+
+;; Minimal standard-library wire writer with real PyTorch module parameters and real reference inference.
+(def- fixture-common-python () -> str
+  "import json, pathlib, statistics, struct, sys, time
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+root = pathlib.Path(sys.argv[1])
+torch.manual_seed(124)
+torch.set_num_threads(1)
+
+
+def write(name, tensors, meta=None):
+    kinds = {torch.float32: 'F32', torch.float16: 'F16', torch.bfloat16: 'BF16'}
+    header, data, off = {}, [], 0
+    if meta:
+        header['__metadata__'] = meta
+    for key, tensor in tensors.items():
+        ts = tensor.detach().contiguous()
+        blob = bytes(ts.view(torch.uint8).reshape(-1).tolist())
+        header[key] = dict(dtype=kinds[ts.dtype], shape=list(ts.shape), data_offsets=[off, off + len(blob)])
+        data.append(blob)
+        off += len(blob)
+    h = json.dumps(header, separators=(',', ':')).encode()
+    h += b' ' * (-len(h) % 8)
+    (root / name).write_bytes(struct.pack('<Q', len(h)) + h + b''.join(data))
+
+
+def checkpoint(arch, weights, forward, dense, bags, config=None, shard=False):
+    meta = {'alien_import': json.dumps(config)} if config else None
+    if shard:
+        wm = {}
+        buckets = [{}, {}, {}]
+        for i, (k, v) in enumerate(weights.items()):
+            part = i % len(buckets)
+            wm[k] = f'part-{part}.safetensors'
+            buckets[part][k] = v
+        for part, tensors in enumerate(buckets):
+            write(f'part-{part}.safetensors', tensors, meta if part == 0 else None)
+        (root / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': wm}))
+        write(arch + '-single.safetensors', weights, meta)
+    else:
+        write(arch + '.safetensors', weights, meta)
+    req = dict(items=[dict(dense=d, sparse=s) for d, s in zip(dense.tolist(), bags)])
+    logits = forward()
+    times = []
+    for _ in range(31):
+        t = time.perf_counter_ns()
+        forward()
+        times.append((time.perf_counter_ns() - t) / 1000)
+    metadata = dict(request_json=json.dumps(req), torch_median_us=str(statistics.median(times)))
+    write(arch + '.ref.safetensors', dict(logits=logits), metadata)
+    if arch == 'dlrm':
+        write('bad.ref.safetensors', dict(logits=logits + 1), metadata)
+        write('badshape.ref.safetensors', dict(logits=logits.flatten().unsqueeze(0)), metadata)
+
+
+def linear_state(prefix, module):
+    return {f'{prefix}.{k}': v for k, v in module.state_dict().items()}
+
+
+def mlp(*widths):
+    return nn.ModuleList(nn.Linear(a, b) for a, b in zip(widths, widths[1:]))
+
+
+def apply_mlp(layers, x, last_relu=False):
+    for i, layer in enumerate(layers):
+        x = layer(x)
+        if i + 1 != len(layers) or last_relu:
+            x = F.relu(x)
+    return x
+
+")
+
+;; Builds a sharded DLRM checkpoint and a DCNv2 checkpoint with full-rank and factored cross layers.
+(def- fixture-embedding-python () -> str
+  "
+def dlrm():
+    # Nonalphabetical feature order, empty bag, and a row split crossing file boundaries.
+    nd, d = 4, 32
+    dense = torch.randn(3, nd)
+    bags = [[[0, 13, 14], [2]], [[11, 25], []], [[14], [0, 7, 8]]]
+    tables = nn.ModuleList([nn.EmbeddingBag(40, d, mode='mean'), nn.EmbeddingBag(16, d, mode='mean')])
+    for tab in tables:
+        tab.weight.data.mul_(0.15)
+    bot, top = mlp(nd, 12, d), mlp(d + 3, 9, 1)
+    w = {'ebc.embedding_bags.wide.weight.rows.13': tables[0].weight[13:],
+         'ebc.embedding_bags.wide.weight.rows.0': tables[0].weight[:13],
+         'custom.narrow.weight': tables[1].weight}
+    w.update(linear_state('bottom_mlp', bot))
+    w.update(linear_state('top_mlp', top))
+    def forward():
+        pooled = pool(tables, bags)
+        x = apply_mlp(bot, dense, True)
+        e = torch.stack([x, *pooled], 1)
+        a, b = torch.tril_indices(3, 3, offset=-1)
+        return apply_mlp(top, torch.cat([x, (e @ e.transpose(1, 2))[:, a, b]], 1))
+    ebc = dict(pooling_mode='mean', tables=[
+        dict(name='wide', num_embeddings=40, embedding_dim=d,
+             shards=[dict(tensor='ebc.embedding_bags.wide.weight.rows.13', row_start=13),
+                     dict(tensor='ebc.embedding_bags.wide.weight.rows.0', row_start=0)]),
+        dict(name='narrow', num_embeddings=16, embedding_dim=d, tensor='custom.narrow.weight')])
+    cfg = dict(embedding_bag_collection=ebc)
+    checkpoint('dlrm', w, forward, dense, bags, cfg, shard=True)
+
+
+def pool(tables, bags):
+    out = []
+    for c, tab in enumerate(tables):
+        b = [s[c] for s in bags]
+        ids = torch.tensor([i for bag in b for i in bag], dtype=torch.long)
+        offs = torch.tensor([sum(len(bag) for bag in b[:i]) for i in range(len(b))])
+        out.append(tab(ids, offs))
+    return out
+
+
+def dcnv2():
+    dense = torch.randn(3, 3)
+    bags = [[[1, 2]], [[3]], [[0, 5]]]
+    tab = nn.EmbeddingBag(8, 5, mode='sum')
+    tab.weight.data.mul_(0.2)
+    d = 8
+    full = nn.Linear(d, d)
+    u, v, b = torch.randn(d, 3) * 0.1, torch.randn(3, d) * 0.1, torch.randn(d) * 0.1
+    deep = nn.Sequential(nn.Linear(d, 4), nn.ReLU(), nn.Linear(4, 5), nn.ReLU())
+    head = nn.Linear(d + 5, 1)
+    w = {'embeddings.0.weight': tab.weight, 'cross_net.0.W': full.weight, 'cross_net.0.b': full.bias,
+         'cross_net.1.U': u, 'cross_net.1.V': v, 'cross_net.1.b': b}
+    w.update(linear_state('deep', deep))
+    w.update(linear_state('head', head))
+    def forward():
+        x = torch.cat([dense, *pool([tab], bags)], 1)
+        y = x + x * full(x)
+        y = y + x * F.linear(F.linear(y, v), u, b)
+        return head(torch.cat([y, deep(x)], 1))
+    checkpoint('dcnv2', w, forward, dense, bags, dict(linear_indices='sequential'))
+
+")
+
+;; Builds multi-task and sequence rankers, then runs every fixture generator in inference mode.
+(def- fixture-rankers-python () -> str
+  "
+def mmoe():
+    dense = torch.randn(3, 3)
+    bags = [[[1, 2]], [[3]], [[0, 5]]]
+    tab = nn.EmbeddingBag(8, 5, mode='sum')
+    # Persist BF16 embeddings and F16 gate parameters, then run their exact FP32 values.
+    tab.weight.data = tab.weight.data.mul(0.3).bfloat16().float()
+    experts = nn.ModuleList(mlp(8, 7, 5) for _ in range(3))
+    gates = nn.ModuleList(nn.Linear(8, 3) for _ in range(2))
+    towers = nn.ModuleList(mlp(5, 4, 1) for _ in range(2))
+    for p in gates.parameters():
+        p.data = p.data.half().float()
+    w = {'embeddings.0.weight': tab.weight.bfloat16()}
+    w.update(linear_state('experts', experts))
+    w.update({k: t.half() for k, t in linear_state('gates', gates).items()})
+    w.update(linear_state('towers', towers))
+    def forward():
+        x = torch.cat([dense, *pool([tab], bags)], 1)
+        e = torch.stack([apply_mlp(ex, x, True) for ex in experts], 1)
+        return torch.cat([apply_mlp(tower, (gate(x).softmax(1).unsqueeze(2) * e).sum(1))
+                          for gate, tower in zip(gates, towers)], 1)
+    checkpoint('mmoe', w, forward, dense, bags)
+
+
+def hstu():
+    nd, d, h = 2, 8, 2
+    dense = torch.randn(3, nd)
+    bags = [[[1, 2, 3], [2]], [[0, 1], [5]], [[4], [7]]]
+    table = nn.Embedding(8, d)
+    norm1, norm2 = nn.LayerNorm(d), nn.LayerNorm(d)
+    u, v, q, k, proj = [nn.Linear(d, d) for _ in range(5)]
+    head = mlp(2*d + nd, 5, 1)
+    w = {'item_embedding.weight': table.weight}
+    w.update(linear_state('head', head))
+    for key, module in zip(('u', 'v', 'q', 'k', 'proj', 'norm1', 'norm2'), (u, v, q, k, proj, norm1, norm2)):
+        w.update(linear_state('layers.0.' + key, module))
+    def forward():
+        rows = []
+        for feats, (hist, cand) in zip(dense, bags):
+            x = table(torch.tensor(hist))
+            n = norm1(x)
+            ut, vt, qt, kt = [F.silu(layer(n)).view(-1, h, d//h).transpose(0, 1) for layer in (u, v, q, k)]
+            attn = ((F.silu(qt @ kt.transpose(1, 2)).tril() / 8) @ vt).transpose(0, 1).reshape(-1, d)
+            y = x + proj(norm2(attn) * ut.transpose(0, 1).reshape(-1, d))
+            rows.append(torch.cat([y[-1], table(torch.tensor(cand)).flatten(), feats]))
+        return apply_mlp(head, torch.stack(rows, 0))
+    checkpoint('hstu', w, forward, dense, bags, dict(num_heads=h, max_seq_len=8))
+
+
+with torch.inference_mode():
+    dlrm()
+    dcnv2()
+    mmoe()
+    hstu()
+")
+
+;; Composes bounded fixture fragments into one optional interpreter invocation.
+(def- fixture-python () -> str
+  (cat (fixture-common-python) (fixture-embedding-python) (fixture-rankers-python)))
+
+;; Resolves optional tools before exec; the configured venv takes precedence.
+(def- python-bin () -> (? str) (!fs-ro !exec)
+  (let ((p (sh/getenv "ALIEN_PYTHON_BIN")))
+    (if p (if (sh/exec-p p) p nil) (sh/which "python3"))))
+
+;; Reads the final JSON report from the mixed human/machine stdout stream.
+(def- result-json ((stdout str)) -> (map str any)
+  (checked "CLI JSON report" (json/decode (car (reverse (sx/split-lines (sx/trim-right stdout)))))))
+
+;; Executes the shipped CLI binary against a fixture and checks the live daemon results.
+(def- verify-cli! ((bin str) (dir str) (src str) (arch str) (quant str) (max-diff f64)) -> (map str any)
+  (!io !fs-ro !exec !try)
+  (let* ((out (sh/path-join dir (cat arch "-" quant)))
+         (r (sys-exec (list bin "--checkpoint" (sh/path-join dir src) "--arch" arch "--out" out
+                            "--quant" quant "--verify-ref" (sh/path-join dir (cat arch ".ref.safetensors")) "--bench") ""))
+         (_ (check (cat arch "/" quant " failed: " (str (at r 1)) " " (str (at r 2))) (fx= (at r 0) 0)))
+         (m (result-json (at r 1))) (v (get m "verification")) (p (get v "parity")) (lat (get v "latency")))
+    (check "CLI used live daemon and released handles" (equal (get v "active_handles_after_free") 0))
+    (check "pytorch parity status" (json/json-true-p (get p "passed")))
+    (check "pytorch parity max_abs_diff" (num/f64-le (get p "max_abs_diff") max-diff))
+    (check "pytorch parity cosine" (f64> (get p "cosine_sim") 0.99))
+    (check "warm daemon latency" (and (equal (get lat "samples") 31) (f64> (get lat "daemon_p50_us") 0.0)
+                                      (num/f64-ge (get lat "daemon_p95_us") (get lat "daemon_p50_us"))
+                                      (f64> (get lat "speedup") 0.0)))
+    (check "receipt persisted" (equal (get m "mapping")
+                                  (get (checked "read receipt" (pt/read-json! (sh/path-join out "import-receipt.json"))) "mapping")))
+    (print (cat "[PASS] " arch "/" quant "  " (json/encode p)))
+    m))
+
+;; Checks index/shard reconciliation, including path escape and a reused shard with undeclared data.
+(def- invalid-indexes! ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((path (sh/path-join dir "broken.index.json")))
+    (write-file path "{\"weight_map\":{\"bogus\":\"../part-0.safetensors\"}}")
+    (check "index rejects path traversal" (eq (car (pt/read-checkpoint! path)) 'err))
+    (write-file path "{\"weight_map\":{\"bogus\":\"part-0.safetensors\"}}")
+    (check "index rejects missing tensor" (eq (car (pt/read-checkpoint! path)) 'err))
+    (write-file path "{\"weight_map\":{\"ebc.embedding_bags.wide.weight.rows.13\":\"part-0.safetensors\"}}")
+    (check "index rejects omitted entries" (eq (car (pt/read-checkpoint! path)) 'err))))
+
+;; Expects the CLI to return nonzero and include a precise diagnostic on bad input or parity.
+(def- verify-failure! ((bin str) (dir str) (out str) (gold str) (message str)) -> bool !exec
+  (let ((r (sys-exec (list bin "--checkpoint" (sh/path-join dir "model.safetensors.index.json") "--arch" "dlrm"
+                          "--out" (sh/path-join dir out) "--verify-ref" (sh/path-join dir gold)) "")))
+    (check (cat "expected diagnostic: " message " got: " (str (at r 2)))
+           (and (not (fx= (at r 0) 0)) (sx/contains (at r 2) message)))))
+
+;; Confirms bad EBC geometry and unsupported engines fail without creating a serving directory.
+(def- invalid-imports! ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((ck (checked "read sharded checkpoint" (pt/read-checkpoint! (sh/path-join dir "model.safetensors.index.json"))))
+         (bad (sh/path-join dir "should-not-exist"))
+         (params (checked "fixture metadata" (json/decode (get (pt/ptcheckpoint-metadata ck) "alien_import"))))
+         (ebc (get params "embedding_bag_collection"))
+         (tables (get ebc "tables"))
+         (large (put (at tables 0) "num_embeddings" 41))
+         (hints (put params "embedding_bag_collection" (put ebc "tables" (vec large (at tables 1)))))
+         (r (pt/import-bundle! ck 'dlrm "fp32" bad hints)))
+    (check "EBC rejects a missing final row" (and (eq (car r) 'err) (sx/contains (cdr r) "do not cover")))
+    (check "non-DLRM quantization fails explicitly" (eq (car (pt/import-bundle! ck 'mmoe "int4" bad nil)) 'err))
+    (check "invalid imports do not create output directories" (null (sys-lstat bad)))))
+
+;; Verifies that benchmark-only mode uses a live synthetic request and leaves speedup unknown.
+(def- benchmark-only! ((bin str) (dir str)) -> bool !exec
+  (let* ((r (sys-exec (list bin "--checkpoint" (sh/path-join dir "dlrm-single.safetensors")
+                            "--arch" "dlrm" "--out" (sh/path-join dir "bench-only") "--bench") ""))
+         (_ (check (cat "synthetic benchmark failed: " (str (at r 2))) (fx= (at r 0) 0)))
+         (v (get (result-json (at r 1)) "verification")) (lat (get v "latency")))
+    (check "no fabricated torch speedup" (and (equal (get lat "samples") 31) (not (has lat "speedup"))))))
+
+;; Exercises each supported live inference mode and asserts that quantization really reduces resident bytes.
+(def- integration! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((idx "model.safetensors.index.json")
+         (fp (verify-cli! bin dir idx "dlrm" "fp32" 0.00001)) (bf (verify-cli! bin dir idx "dlrm" "bf16" 0.006))
+         (i8 (verify-cli! bin dir idx "dlrm" "int8" 0.01)) (i4 (verify-cli! bin dir idx "dlrm" "int4" 0.03))
+         (n-fp (get (get fp "verification") "measured_resident_bytes"))
+         (n-bf (get (get bf "verification") "measured_resident_bytes"))
+         (n-8 (get (get i8 "verification") "measured_resident_bytes"))
+         (n-4 (get (get i4 "verification") "measured_resident_bytes")))
+    (check "resident BF16 shrinks FP32" (< n-bf n-fp))
+    (check "resident INT8 shrinks FP32" (< n-8 n-fp))
+    (check "resident INT4 shrinks INT8" (< n-4 n-8))
+    (check "row-fragment provenance" (equal (get (get (get fp "mapping") "sparse.wide") "source")
+                                            (vec "ebc.embedding_bags.wide.weight.rows.0" "ebc.embedding_bags.wide.weight.rows.13")))
+    (verify-cli! bin dir "dcnv2.safetensors" "dcnv2" "fp32" 0.00001)
+    (verify-cli! bin dir "mmoe.safetensors" "mmoe" "fp32" 0.00001)
+    (verify-cli! bin dir "hstu.safetensors" "hstu" "fp32" 0.00001)
+    (verify-failure! bin dir "dlrm-fp32" "dlrm.ref.safetensors" "output must be a new directory")
+    (verify-failure! bin dir "bad-parity" "bad.ref.safetensors" "parity tolerance exceeded")
+    (verify-failure! bin dir "bad-shape" "badshape.ref.safetensors" "golden logits shape")
+    (benchmark-only! bin dir)
+    (invalid-imports! dir)
+    (invalid-indexes! dir)))
+
+;; Generates the fixtures and builds the CLI once, then runs the assertions with cleanup on failure.
+(def- run-in-temp! ((py str) (runner str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((gen (sys-exec (list py "-c" (fixture-python) dir) ""))
+         (_ (check (cat "PyTorch fixtures: " (str (at gen 2))) (fx= (at gen 0) 0)))
+         (build (sys-exec (list runner "--lib-dir" "lib" "--build-only" "tools/scripts/alien-recsys-import.aln") ""))
+         (_ (check (cat "build CLI: " (str (at build 2))) (fx= (at build 0) 0)))
+         (bin (sx/trim (at build 1))))
+    (check "compiled CLI executable" (sh/exec-p bin))
+    (integration! bin dir)))
+
+;; Preflights optional tools, keeps native parser tests unconditional, and prints explicit skips.
+(def- torch-tests! () -> bool (!io !fs !fs-ro !exec !try !dyn)
+  (let* ((py (python-bin)) (root (sh/cwd)) (runner (sh/path-join root "build/alien-run"))
+         (daemon (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/path-join root "build/alien-ml-rt"))))
+    (cond
+      ((null py) (progn (print "[SKIP] PyTorch import parity: Python not found (set ALIEN_PYTHON_BIN)") t))
+      ((not (sh/exec-p runner)) (progn (print "[SKIP] PyTorch import parity: build/alien-run not found") t))
+      ((not (if (sx/starts-with daemon "/") (sh/exec-p daemon) (sh/which daemon)))
+       (progn (print "[SKIP] PyTorch import parity: alien-ml-rt not found") t))
+      ((null (sh/sys-which "mktemp")) (progn (print "[SKIP] PyTorch import parity: mktemp not found") t))
+      ((null (sh/sys-which "rm")) (progn (print "[SKIP] PyTorch import parity: rm not found") t))
+      (t (let ((probe (sys-exec (list py "-c" "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('torch') else 4)") "")))
+           (if (fx= (at probe 0) 4) (progn (print "[SKIP] PyTorch import parity: torch not found") t)
+             (let* ((_ (check (cat "Python preflight failed: " (str (at probe 2))) (fx= (at probe 0) 0)))
+                    (dir (sh/mktemp-dir "alien-pt-import"))
+                    (r (xa-try (lambda () (run-in-temp! py runner dir)))))
+               (sh/rm-rf dir)
+               (check (str (at r 1)) (eq (at r 0) 'ok)))))))))
+
+;; Runs native validation before attempting optional PyTorch integration.
+(def main () -> bool (!io !fs !fs-ro !exec !try !dyn)
+  (parser-tests)
+  (print "[PASS] native safetensors parser")
+  (torch-tests!))
+
+;; Exposes the same suite to alien-run as well as the native ML test runner.
+(def xa-cli-main () -> bool (!io !fs !fs-ro !exec !try !dyn)
+  (main))
