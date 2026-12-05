@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 188 fns, 9 structs | 104 effectful]
-// effects: spawn=10
+// [Alien pure view (js) | 188 fns, 9 structs | 103 effectful]
+// effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -108,62 +108,45 @@ function AcrHttp__TlsBufTooLarge(conn, detail) { return { tag: "AcrHttp__TlsBufT
 /** @param {tls.Tlsconnection} conn @param {string} detail @returns {AcrHttp__TlsBufRes} */
 function AcrHttp__TlsBufErr(conn, detail) { return { tag: "AcrHttp__TlsBufErr", conn, detail }; }
 
-/** Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS. */
-/** @typedef {{ tag: "AcrHttp__TlsStreamWrite", replyTo: Pid<AcrHttp__TlsStreamAns>, wire: string } | { tag: "AcrHttp__TlsStreamFinish", replyTo: Pid<AcrHttp__TlsStreamAns>, wire: string } | { tag: "AcrHttp__TlsStreamFinishAck" } | { tag: "AcrHttp__TlsStreamCancel" }} AcrHttp__TlsStreamCmd */
-/** @param {Pid<AcrHttp__TlsStreamAns>} replyTo @param {string} wire @returns {AcrHttp__TlsStreamCmd} */
-function AcrHttp__TlsStreamWrite(replyTo, wire) { return { tag: "AcrHttp__TlsStreamWrite", replyTo, wire }; }
-/** @param {Pid<AcrHttp__TlsStreamAns>} replyTo @param {string} wire @returns {AcrHttp__TlsStreamCmd} */
-function AcrHttp__TlsStreamFinish(replyTo, wire) { return { tag: "AcrHttp__TlsStreamFinish", replyTo, wire }; }
-/** @returns {AcrHttp__TlsStreamCmd} */
-function AcrHttp__TlsStreamFinishAck() { return { tag: "AcrHttp__TlsStreamFinishAck" }; }
-/** @returns {AcrHttp__TlsStreamCmd} */
-function AcrHttp__TlsStreamCancel() { return { tag: "AcrHttp__TlsStreamCancel" }; }
-
 /**
- * Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
- * caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
- * From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
- * AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
- * TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
- * once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
- * TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
+ * Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
+ * request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
+ * ends the epoch. Claim and Close come only from the connection actor; each command gets one keyed reply.
  */
-/** @typedef {{ tag: "AcrHttp__TlsStreamWriteRes", from: Pid<AcrHttp__TlsStreamCmd>, ok: boolean } | { tag: "AcrHttp__TlsStreamFinishRes", from: Pid<AcrHttp__TlsStreamCmd>, ok: boolean, conn: (tls.Tlsconnection | null) } | { tag: "AcrHttp__TlsStreamTaken", writer: Pid<AcrHttp__TlsStreamCmd> } | { tag: "AcrHttp__TlsStreamGone", writer: Pid<AcrHttp__TlsStreamCmd> } | { tag: "AcrHttp__TlsStreamProxyWrite", from: Pid<AcrHttp__TlsStreamAns>, ok: boolean } | { tag: "AcrHttp__TlsStreamProxyFinish", from: Pid<AcrHttp__TlsStreamAns>, ok: boolean, conn: (tls.Tlsconnection | null) }} AcrHttp__TlsStreamAns */
-/** @param {Pid<AcrHttp__TlsStreamCmd>} from @param {boolean} ok @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamWriteRes(from, ok) { return { tag: "AcrHttp__TlsStreamWriteRes", from, ok }; }
-/** @param {Pid<AcrHttp__TlsStreamCmd>} from @param {boolean} ok @param {(tls.Tlsconnection | null)} conn @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamFinishRes(from, ok, conn) { return { tag: "AcrHttp__TlsStreamFinishRes", from, ok, conn }; }
-/** @param {Pid<AcrHttp__TlsStreamCmd>} writer @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamTaken(writer) { return { tag: "AcrHttp__TlsStreamTaken", writer }; }
-/** @param {Pid<AcrHttp__TlsStreamCmd>} writer @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamGone(writer) { return { tag: "AcrHttp__TlsStreamGone", writer }; }
-/** @param {Pid<AcrHttp__TlsStreamAns>} from @param {boolean} ok @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamProxyWrite(from, ok) { return { tag: "AcrHttp__TlsStreamProxyWrite", from, ok }; }
-/** @param {Pid<AcrHttp__TlsStreamAns>} from @param {boolean} ok @param {(tls.Tlsconnection | null)} conn @returns {AcrHttp__TlsStreamAns} */
-function AcrHttp__TlsStreamProxyFinish(from, ok, conn) { return { tag: "AcrHttp__TlsStreamProxyFinish", from, ok, conn }; }
+/** @typedef {{ tag: "AcrHttp__TlsGateClaim", replyTo: Pid<AcrHttp__TlsGateAns>, epoch: bigint, nonce: bigint, conn: tls.Tlsconnection, wire: string, ka: boolean } | { tag: "AcrHttp__TlsGateWrite", replyTo: Pid<AcrHttp__TlsGateAns>, sid: bigint, nonce: bigint, wire: string, finish: boolean } | { tag: "AcrHttp__TlsGateClose", replyTo: Pid<AcrHttp__TlsGateAns>, epoch: bigint, nonce: bigint }} AcrHttp__TlsGateCmd */
+/** @param {Pid<AcrHttp__TlsGateAns>} replyTo @param {bigint} epoch @param {bigint} nonce @param {tls.Tlsconnection} conn @param {string} wire @param {boolean} ka @returns {AcrHttp__TlsGateCmd} */
+function AcrHttp__TlsGateClaim(replyTo, epoch, nonce, conn, wire, ka) { return { tag: "AcrHttp__TlsGateClaim", replyTo, epoch, nonce, conn, wire, ka }; }
+/** @param {Pid<AcrHttp__TlsGateAns>} replyTo @param {bigint} sid @param {bigint} nonce @param {string} wire @param {boolean} finish @returns {AcrHttp__TlsGateCmd} */
+function AcrHttp__TlsGateWrite(replyTo, sid, nonce, wire, finish) { return { tag: "AcrHttp__TlsGateWrite", replyTo, sid, nonce, wire, finish }; }
+/** @param {Pid<AcrHttp__TlsGateAns>} replyTo @param {bigint} epoch @param {bigint} nonce @returns {AcrHttp__TlsGateCmd} */
+function AcrHttp__TlsGateClose(replyTo, epoch, nonce) { return { tag: "AcrHttp__TlsGateClose", replyTo, epoch, nonce }; }
 
 /**
- * Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
- * module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
- * alias chain; no value of it is built or sent.
+ * Gate replies: 'ok or 'fail for Claim and Write; for Close 'free (no stream, the connection's own state is
+ * current), 'done (finished: continue with conn) or 'abort (close without another record).
+ */
+/** @typedef {{ tag: "AcrHttp__TlsGateReply", from: Pid<AcrHttp__TlsGateCmd>, key: bigint, nonce: bigint, outcome: string, conn: (tls.Tlsconnection | null), ka: boolean }} AcrHttp__TlsGateAns */
+/** @param {Pid<AcrHttp__TlsGateCmd>} from @param {bigint} key @param {bigint} nonce @param {string} outcome @param {(tls.Tlsconnection | null)} conn @param {boolean} ka @returns {AcrHttp__TlsGateAns} */
+function AcrHttp__TlsGateReply(from, key, nonce, outcome, conn, ka) { return { tag: "AcrHttp__TlsGateReply", from, key, nonce, outcome, conn, ka }; }
+
+/** A waited gate reply #(outcome conn ka); outcome is also 'gone (the gate is dead) or 'timeout. */
+/** @typedef {[string, (tls.Tlsconnection | null), boolean]} AcrHttp__GateRes */
+
+/**
+ * Mailbox protocol of a per-connection HTTP/HTTPS actor as the reaper sees it: the reaper only monitors and
+ * kills it, so it never sends a module message through this handle. The marker names that empty protocol and
+ * closes the reaper alias chain; no value of it is built or sent.
  */
 /** @typedef {{ tag: "AcrHttp__HttpConnUnmodelled" }} AcrHttp__HttpConnMsg */
 /** @returns {AcrHttp__HttpConnMsg} */
 function AcrHttp__HttpConnUnmodelled() { return { tag: "AcrHttp__HttpConnUnmodelled" }; }
 
 /**
- * Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
- * writers registered by 'track-writer, which it likewise only monitors and kills.
+ * Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'closed conn-pid), (list 'drained
+ * acceptor), (list 'drain n reply-to) and (list 'stop reply-to). The accept loop hands over a raw accepted
+ * socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
  */
-/** @typedef {(AcrHttp__HttpConnMsg | AcrHttp__TlsStreamCmd)} AcrHttp__HttpsTracked */
-
-/**
- * Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
- * (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
- * The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
- * the reaper spawns.
- */
-/** @typedef {readonly (string | bigint | Pid<AcrHttp__HttpsTracked> | Pid<AcrHttp__TlsStreamCmd> | Pid<sup.Supnotice> | sup.Suppid)[]} AcrHttp__HttpsReaperMsg */
+/** @typedef {readonly (string | bigint | Pid<AcrHttp__HttpConnMsg> | Pid<sup.Supnotice> | sup.Suppid)[]} AcrHttp__HttpsReaperMsg */
 
 /**
  * Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
@@ -2268,254 +2251,226 @@ function acr_http__tlsWriteHttpResponse(conn, resp0, keepAlive, headP) {
   return tls.acrTlsWrite(conn, wire);
 }
 
-/** Close a TLSConnection's underlying TCP fd directly without emitting a TLS record. */
+/**
+ * Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
+ * local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
+ * never eliminates the direct call site.
+ */
 // local
-/** @param {(tls.Tlsconnection | null)} conn @caps !io @returns {boolean} */
-function acr_http__tlsCloseRawFd(conn) {
-  if ((!(conn === null))) {
-    return net.acrTcpClose(acr_http__tlsConnFd(conn));
-  } else {
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_http____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
     return true;
-  }
-}
-
-/**
- * Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
- * Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
- * When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
- * closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
- */
-// local
-/** @param {(tls.Tlsconnection | null)} conn @param {Pid<AcrHttp__TlsStreamAns>} owner @param {boolean} reaperOwned @caps (!io !actors) @returns {string} */
-function acr_http__tlsStreamWriterLoop(conn, owner, reaperOwned) {
-  const wself = self();
-  const __xar_msg = recv(); // recv-match
-  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-    const p = head(tail(__xar_msg));
-    const reason = head(tail(tail(__xar_msg)));
-    if (al_equal(p, owner)) {
-      if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
-        acr_http__tlsCloseRawFd(conn);
-      }
-      return sym("owner-down");
-    }
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamCancel")) {
-    acr_http__tlsCloseRawFd(conn);
-    return sym("cancelled");
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamWrite")) {
-    const replyTo = __xar_msg.replyTo;
-    const wire = __xar_msg.wire;
-    if ((conn === null)) {
-      send(replyTo, AcrHttp__TlsStreamWriteRes(wself, null));
-      return acr_http__tlsStreamWriterLoop(null, owner, reaperOwned);
-    } else {
-      const c2 = tls.acrTlsWrite(conn, wire);
-      send(replyTo, AcrHttp__TlsStreamWriteRes(wself, al_bool((!(c2 === null)))));
-      return acr_http__tlsStreamWriterLoop(c2, owner, reaperOwned);
-    }
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamFinish")) {
-    const replyTo = __xar_msg.replyTo;
-    const wire = __xar_msg.wire;
-    const c2 = ((conn === null) ? null : ((al_len(wire) === 0n) ? conn : tls.acrTlsWrite(conn, wire)));
-    if ((c2 === null)) {
-      send(replyTo, AcrHttp__TlsStreamFinishRes(wself, null, null));
-      return sym("done");
-    } else {
-      send(replyTo, AcrHttp__TlsStreamFinishRes(wself, true, c2));
-      const __xar_msg_2 = recv(); // recv-match
-      if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamFinishAck")) {
-        return sym("done");
-      }
-      if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamCancel")) {
-        acr_http__tlsCloseRawFd(c2);
-        return sym("cancelled");
-      }
-      if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
-        const p = head(tail(__xar_msg_2));
-        const reason = head(tail(tail(__xar_msg_2)));
-        if (al_equal(p, owner)) {
-          if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
-            acr_http__tlsCloseRawFd(c2);
-          }
-          return sym("owner-down");
-        }
-      }
-      return null;
-    }
-  }
-  return acr_http__tlsStreamWriterLoop(conn, owner, reaperOwned);
-}
-
-/**
- * A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
- * wait on this stream fails at once instead of timing out, and fail this one (nil).
- */
-// local
-/** @param {Pid<AcrHttp__TlsStreamAns>} me @param {Pid<AcrHttp__TlsStreamCmd>} wpid @caps !actors @returns {boolean} */
-function acr_http__tlsWriterGone(me, wpid) {
-  send(me, AcrHttp__TlsStreamGone(wpid));
-  return null;
-}
-
-/**
- * Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
- * so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
- */
-// local
-/** @param {Pid<AcrHttp__TlsStreamCmd>} wpid @caps !actors @returns {boolean} */
-function acr_http__tlsWriterReap(wpid) {
-  const __xar_msg = recvTimeout(2000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const p = head(tail(__xar_m));
-      if (al_equal(p, wpid)) {
-        return true;
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamGone")) {
-      const w = __xar_m.writer;
-      if (al_equal(w, wpid)) {
-        return true;
-      }
-    }
-    return null;
-  }
-}
-
-/** Consume a one-shot non-starter stream proxy's single down notice once it has replied. */
-// local
-/** @param {Pid<AcrHttp__TlsStreamAns>} proxy @caps !actors @returns {boolean} */
-function acr_http__tlsProxyReap(proxy) {
-  const __xar_msg = recvTimeout(2000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const p = head(tail(__xar_m));
-      if (al_equal(p, proxy)) {
-        return true;
-      }
-    }
-    return null;
-  }
-}
-
-/** Wait for a linked stream writer's exit signal once it has been finished or cancelled. */
-// local
-/** @param {Pid<AcrHttp__TlsStreamCmd>} wpid @caps !actors @returns {boolean} */
-function acr_http__tlsProxyAwaitExit(wpid) {
-  const __xar_msg = recvTimeout(2000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const p = head(tail(__xar_m));
-      if (al_equal(p, wpid)) {
-        return true;
-      }
-    }
-    return null;
+    return pidp(p);
   }
 }
 
 /**
- * One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
- * so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
- * nor the caller's mailbox accumulates state across chunks.
+ * Connection-scoped TLS stream gate. Holding the stream's TLSConnection here, not as a marker in the handler's
+ * mailbox, means no drain (recv, recv-timeout, wildcard recv-match) or ALIEN_ACR_MAX_MBOX can hide a hand-off:
+ * one Claim per epoch, and Close tells the connection actor whether its own state is still current.
+ * st: 'idle, 'open (streaming), 'done (conn kept for Close) or 'dead; used: some stream was ever granted.
  */
 // local
-/** @param {Pid<AcrHttp__TlsStreamCmd>} wpid @param {Pid<AcrHttp__TlsStreamAns>} caller @param {bigint} waitMs @caps !actors @returns {string} */
-function acr_http__tlsStreamProxyWrite(wpid, caller, waitMs) {
-  sup.trapExit(true);
-  sup.link(wpid);
-  const pself = self();
-  const ok = (() => {
-    const __xar_msg = recvTimeout(waitMs); // recv-match
+/** @param {Pid<AcrHttp__TlsGateAns>} owner @param {bigint} epoch @param {string} st @param {(tls.Tlsconnection | null)} conn @param {boolean} ka @param {boolean} used @caps (!io !actors) @returns {string} */
+function acr_http__tlsGateLoop(owner, epoch, st, conn, ka, used) {
+  const me = self();
+  if ((!al_truthy(acr_http____acr_rt_pid_alive(owner)))) {
+    return acr_http__tlsGateOwnerDown(me, used);
+  } else {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsGateClaim")) {
+      const r = __xar_msg.replyTo;
+      const e = __xar_msg.epoch;
+      const n = __xar_msg.nonce;
+      const c = __xar_msg.conn;
+      const wire = __xar_msg.wire;
+      const k = __xar_msg.ka;
+      if ((al_eq(st, sym("idle")) && (e === epoch) && al_equal(r, owner))) {
+        const c2 = tls.acrTlsWrite(c, wire);
+        send(r, AcrHttp__TlsGateReply(me, e, n, ((c2 === null) ? sym("fail") : sym("ok")), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, ((c2 === null) ? sym("dead") : sym("open")), c2, k, true);
+      } else {
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("fail"), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, st, conn, ka, used);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsGateWrite")) {
+      const r = __xar_msg.replyTo;
+      const sid = __xar_msg.sid;
+      const n = __xar_msg.nonce;
+      const wire = __xar_msg.wire;
+      const fin = __xar_msg.finish;
+      if ((al_eq(st, sym("open")) && (sid === epoch) && (!(conn === null)))) {
+        const c2 = ((al_len(wire) === 0n) ? conn : tls.acrTlsWrite(conn, wire));
+        send(r, AcrHttp__TlsGateReply(me, sid, n, ((c2 === null) ? sym("fail") : sym("ok")), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, ((c2 === null) ? sym("dead") : (al_truthy(fin) ? sym("done") : sym("open"))), c2, ka, used);
+      } else {
+        send(r, AcrHttp__TlsGateReply(me, sid, n, sym("fail"), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, st, conn, ka, used);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsGateClose")) {
+      const r = __xar_msg.replyTo;
+      const e = __xar_msg.epoch;
+      const n = __xar_msg.nonce;
+      if ((!(al_equal(r, owner) && (e === epoch)))) {
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("abort"), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, st, conn, ka, used);
+      } else if (al_eq(st, sym("idle"))) {
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("free"), null, null));
+        return acr_http__tlsGateLoop(owner, al_wrap((epoch + 1n)), sym("idle"), null, null, used);
+      } else if (al_eq(st, sym("done"))) {
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("done"), conn, ka));
+        return acr_http__tlsGateLoop(owner, al_wrap((epoch + 1n)), sym("idle"), null, null, used);
+      } else {
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("abort"), null, null));
+        return acr_http__tlsGateLoop(owner, epoch, sym("dead"), null, null, used);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      if (al_equal(p, owner)) {
+        return acr_http__tlsGateOwnerDown(me, used);
+      }
+    }
+    return acr_http__tlsGateLoop(owner, epoch, st, conn, ka, used);
+  }
+}
+
+/**
+ * The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
+ * its handles); one that streamed lingers 500 ms first.
+ */
+// local
+/** @param {Pid<AcrHttp__TlsGateCmd>} me @param {boolean} used @caps (!io !actors) @returns {string} */
+function acr_http__tlsGateOwnerDown(me, used) {
+  if (al_truthy(used)) {
+    return acr_http__tlsGateLinger(me, al_wrap((sysTimeNs() + 500000000n)));
+  } else {
+    return sym("owner-down");
+  }
+}
+
+/**
+ * Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
+ * deadline is checked before each receive, so continuous producer traffic cannot extend it. Later callers find
+ * the gate dead through the runtime's liveness check.
+ */
+// local
+/** @param {Pid<AcrHttp__TlsGateCmd>} me @param {bigint} deadlineNs @caps (!io !actors) @returns {string} */
+function acr_http__tlsGateLinger(me, deadlineNs) {
+  const leftMs = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
+  if ((leftMs <= 0n)) {
+    return sym("owner-down");
+  } else {
+    const __xar_msg = recvTimeout(leftMs); // recv-match
     if (__xar_msg === null) {
-      send(wpid, AcrHttp__TlsStreamCancel());
-      return null;
+      return sym("owner-down");
     } else {
       const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamWriteRes")) {
-        const from = __xar_m.from;
-        const wok = __xar_m.ok;
-        if (al_equal(from, wpid)) {
-          if (al_truthy(wok)) {
-            return true;
-          } else {
-            send(wpid, AcrHttp__TlsStreamCancel());
-            return null;
-          }
-        }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsGateWrite")) {
+        const r = __xar_m.replyTo;
+        const sid = __xar_m.sid;
+        const n = __xar_m.nonce;
+        const _w = __xar_m.wire;
+        const _f = __xar_m.finish;
+        send(r, AcrHttp__TlsGateReply(me, sid, n, sym("fail"), null, null));
+        return acr_http__tlsGateLinger(me, deadlineNs);
       }
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-        const p = head(tail(__xar_m));
-        if (al_equal(p, wpid)) {
-          return null;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsGateClaim")) {
+        const r = __xar_m.replyTo;
+        const e = __xar_m.epoch;
+        const n = __xar_m.nonce;
+        const _c = __xar_m.conn;
+        const _w = __xar_m.wire;
+        const _k = __xar_m.ka;
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("fail"), null, null));
+        return acr_http__tlsGateLinger(me, deadlineNs);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsGateClose")) {
+        const r = __xar_m.replyTo;
+        const e = __xar_m.epoch;
+        const n = __xar_m.nonce;
+        send(r, AcrHttp__TlsGateReply(me, e, n, sym("abort"), null, null));
+        return acr_http__tlsGateLinger(me, deadlineNs);
+      }
+      return acr_http__tlsGateLinger(me, deadlineNs);
+    }
+  }
+}
+
+/** Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed). */
+// local
+/** @param {Pid<AcrHttp__TlsGateAns>} owner @caps (!io !actors) @returns {Pid<AcrHttp__TlsGateCmd>} */
+function acr_http__tlsGateSpawn(owner) {
+  return spawn(
+    (() => {
+      monitor(owner);
+      return acr_http__tlsGateLoop(owner, 1n, sym("idle"), null, null, null);
+    }),
+    null
+  );
+}
+
+/** Build a GateRes; the typed signature carries the tuple type out of recv-match clauses. */
+// local
+/** @param {string} outcome @param {(tls.Tlsconnection | null)} conn @param {boolean} ka @returns {AcrHttp__GateRes} */
+function acr_http__gateRes(outcome, conn, ka) {
+  return [outcome, conn, ka];
+}
+
+/**
+ * Wait for the gate's reply to (key, nonce) without monitoring it: after each silent slice (doubling to 1 s) ask
+ * the runtime whether the gate still lives. Returns the reply, 'gone (gate dead) or 'timeout at deadline-ns.
+ */
+// local
+/** @param {Pid<AcrHttp__TlsGateCmd>} gate @param {bigint} key @param {bigint} nonce @param {bigint} sliceMs @param {bigint} deadlineNs @caps (!io !actors) @returns {AcrHttp__GateRes} */
+function acr_http__tlsGateAwait(gate, key, nonce, sliceMs, deadlineNs) {
+  const leftMs = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
+  const last = al_bool((leftMs <= sliceMs));
+  const waitMs = ((!al_truthy(last)) ? sliceMs : ((leftMs > 0n) ? leftMs : 0n));
+  const res = (() => {
+    const __xar_msg = recvTimeout(waitMs); // recv-match
+    if (__xar_msg === null) {
+      return acr_http__gateRes((al_truthy(last) ? sym("timeout") : sym("slow")), null, null);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsGateReply")) {
+        const from = __xar_m.from;
+        const k = __xar_m.key;
+        const n = __xar_m.nonce;
+        const outcome = __xar_m.outcome;
+        const conn = __xar_m.conn;
+        const ka = __xar_m.ka;
+        if ((al_equal(from, gate) && (k === key) && (n === nonce))) {
+          return acr_http__gateRes(outcome, conn, ka);
         }
       }
       return null;
     }
   })();
-  sup.unlink(wpid);
-  send(caller, AcrHttp__TlsStreamProxyWrite(pself, ok));
-  return sym("done");
-}
-
-/**
- * One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
- * waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
- */
-// local
-/** @param {Pid<AcrHttp__TlsStreamCmd>} wpid @param {Pid<AcrHttp__TlsStreamAns>} caller @param {bigint} waitMs @param {boolean} cancelOnly @caps !actors @returns {string} */
-function acr_http__tlsStreamProxyFinish(wpid, caller, waitMs, cancelOnly) {
-  sup.trapExit(true);
-  sup.link(wpid);
-  const pself = self();
-  if (al_truthy(cancelOnly)) {
-    send(wpid, AcrHttp__TlsStreamCancel());
-    acr_http__tlsProxyAwaitExit(wpid);
-    sup.unlink(wpid);
-    send(caller, AcrHttp__TlsStreamProxyFinish(pself, null, null));
-    return sym("done");
+  if ((!(al_eq(al_at(res, 0n), sym("slow"))))) {
+    return res;
+  } else if (al_truthy(acr_http____acr_rt_pid_alive(gate))) {
+    return acr_http__tlsGateAwait(gate, key, nonce, ((sliceMs < 500n) ? al_wrap((sliceMs * 2n)) : 1000n), deadlineNs);
   } else {
-    const __xar_msg = recvTimeout(waitMs); // recv-match
+    const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
-      send(wpid, AcrHttp__TlsStreamCancel());
-      acr_http__tlsProxyAwaitExit(wpid);
-      sup.unlink(wpid);
-      send(caller, AcrHttp__TlsStreamProxyFinish(pself, null, null));
-      return sym("done");
+      return acr_http__gateRes(sym("gone"), null, null);
     } else {
       const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamFinishRes")) {
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsGateReply")) {
         const from = __xar_m.from;
-        const ok = __xar_m.ok;
-        const finalConn = __xar_m.conn;
-        if (al_equal(from, wpid)) {
-          if ((!(finalConn === null))) {
-            send(wpid, AcrHttp__TlsStreamFinishAck());
-          }
-          acr_http__tlsProxyAwaitExit(wpid);
-          sup.unlink(wpid);
-          send(caller, AcrHttp__TlsStreamProxyFinish(pself, ok, finalConn));
-          return sym("done");
-        }
-      }
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-        const p = head(tail(__xar_m));
-        if (al_equal(p, wpid)) {
-          sup.unlink(wpid);
-          send(caller, AcrHttp__TlsStreamProxyFinish(pself, null, null));
-          return sym("done");
+        const k = __xar_m.key;
+        const n = __xar_m.nonce;
+        const outcome = __xar_m.outcome;
+        const conn = __xar_m.conn;
+        const ka = __xar_m.ka;
+        if ((al_equal(from, gate) && (k === key) && (n === nonce))) {
+          return acr_http__gateRes(outcome, conn, ka);
         }
       }
       return null;
@@ -2524,11 +2479,49 @@ function acr_http__tlsStreamProxyFinish(wpid, caller, waitMs, cancelOnly) {
 }
 
 /**
+ * Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
+ * already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
+ * blocked gate write at once, then collects that late reply.
+ */
+// local
+/** @param {Pid<AcrHttp__TlsGateCmd>} gate @param {AcrHttp__TlsGateCmd} cmd @param {bigint} key @param {bigint} nonce @param {bigint} waitMs @param {bigint} rawFd @caps (!io !actors) @returns {AcrHttp__GateRes} */
+function acr_http__tlsGateRequest(gate, cmd, key, nonce, waitMs, rawFd) {
+  if ((!al_truthy(acr_http____acr_rt_pid_alive(gate)))) {
+    return acr_http__gateRes(sym("gone"), null, null);
+  } else {
+    const ms = ((waitMs > 86400000n) ? 86400000n : ((waitMs < 1n) ? 1n : waitMs));
+    const _s = send(gate, cmd);
+    const res = acr_http__tlsGateAwait(gate, key, nonce, 1n, al_wrap((sysTimeNs() + al_wrap((ms * 1000000n)))));
+    if (al_eq(al_at(res, 0n), sym("timeout"))) {
+      net.acrTcpClose(rawFd);
+      acr_http__tlsGateAwait(gate, key, nonce, 1n, al_wrap((sysTimeNs() + 1000000000n)));
+      return res;
+    } else {
+      return res;
+    }
+  }
+}
+
+/**
+ * Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
+ * connection actor or any other actor, returning whether the gate encrypted and sent it.
+ */
+// local
+/** @template V @param {ReadonlyMap<string, V>} st @param {string} wire @param {boolean} finish @caps (!io !actors) @returns {boolean} */
+function acr_http__tlsGateCall(st, wire, finish) {
+  const me = self();
+  const sid = st.get(sym(":tls-sid"));
+  const tmo = st.get(sym(":timeout-ms"));
+  const nonce = sysTimeNs();
+  const res = acr_http__tlsGateRequest(st.get(sym(":tls-gate")), AcrHttp__TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, ((tmo > 0n) ? tmo : 15000n), st.get(sym(":tls-fd")));
+  return al_eq(al_at(res, 0n), sym("ok"));
+}
+
+/**
  * Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
- * Handler framing fields are replaced; an informational status never keeps the connection alive.
- * For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
- * map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
- * the returned stream handle may then be written and ended from another actor.
+ * Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+ * only the connection actor may start, with the unmodified current request map (anything else is refused
+ * without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
  * RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
  * connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
  */
@@ -2578,7 +2571,11 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
   const wire = bytesConcat(reverse(cons("\r\n", h3)));
   if ((al_truthy(isReq) && rq.has(sym(":tls-conn")))) {
     const me = self();
-    if (((!rq.has(sym(":tls-owner"))) || (!(al_equal(me, rq.get(sym(":tls-owner"))))))) {
+    if (((!rq.has(sym(":tls-owner"))) ||
+      (!(al_equal(me, rq.get(sym(":tls-owner"))))) ||
+      (!al_truthy(pidp(rq.get(sym(":tls-gate"))))) ||
+      (!numberp(rq.get(sym(":tls-epoch")))) ||
+      f64p(rq.get(sym(":tls-epoch"))))) {
       return acr_http__hrec(new Map([
         [sym(":fd"), fd],
         [sym(":keep-alive"), null],
@@ -2587,87 +2584,24 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
         [sym(":no-body"), noBody]
       ]));
     } else {
-      const prior = (() => {
-        const __xar_msg = recvTimeout(0n); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamTaken")) {
-            const w = __xar_m.writer;
-            return w;
-          }
-          return null;
-        }
-      })();
-      if ((!(prior === null))) {
-        send(me, AcrHttp__TlsStreamTaken(prior));
-        return acr_http__hrec(new Map([
-          [sym(":fd"), fd],
-          [sym(":keep-alive"), null],
-          [sym(":timeout-ms"), tmo],
-          [sym(":ok"), null],
-          [sym(":no-body"), noBody]
-        ]));
-      } else {
-        const tlsConn = rq.get(sym(":tls-conn"));
-        const reaperOpt = (
-          (rq.has(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper")))))
-            ? rq.get(sym(":tls-reaper"))
-            : null
-        );
-        const reaperOwned = al_bool((!(reaperOpt === null)));
-        const waitMs = ((tmo > 0n) ? tmo : 15000n);
-        const wpid = spawn(
-          (() => {
-            monitor(me);
-            return acr_http__tlsStreamWriterLoop(tlsConn, me, reaperOwned);
-          }),
-          null
-        );
-        const _reg = (al_truthy(reaperOwned) ? send(reaperOpt, [sym("track-writer"), wpid]) : null);
-        const _m = monitor(wpid);
-        const _taken = send(me, AcrHttp__TlsStreamTaken(wpid));
-        const _s = send(wpid, AcrHttp__TlsStreamWrite(me, wire));
-        const ok = (() => {
-          const __xar_msg = recvTimeout(waitMs); // recv-match
-          if (__xar_msg === null) {
-            send(wpid, AcrHttp__TlsStreamCancel());
-            return null;
-          } else {
-            const __xar_m = __xar_msg[1];
-            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamWriteRes")) {
-              const from = __xar_m.from;
-              const wok = __xar_m.ok;
-              if (al_equal(from, wpid)) {
-                if (al_truthy(wok)) {
-                  return true;
-                } else {
-                  send(wpid, AcrHttp__TlsStreamCancel());
-                  return null;
-                }
-              }
-            }
-            if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-              const p = head(tail(__xar_m));
-              if (al_equal(p, wpid)) {
-                return acr_http__tlsWriterGone(me, wpid);
-              }
-            }
-            return null;
-          }
-        })();
-        return acr_http__hrec(new Map([
-          [sym(":fd"), fd],
-          [sym(":keep-alive"), kaEff],
-          [sym(":timeout-ms"), tmo],
-          [sym(":ok"), ok],
-          [sym(":no-body"), noBody],
-          [sym(":raw"), raw],
-          [sym(":tls-writer"), wpid],
-          [sym(":tls-starter"), me]
-        ]));
-      }
+      const gate = rq.get(sym(":tls-gate"));
+      const epoch = rq.get(sym(":tls-epoch"));
+      const tlsConn = rq.get(sym(":tls-conn"));
+      const rawFd = acr_http__tlsConnFd(tlsConn);
+      const nonce = sysTimeNs();
+      const res = acr_http__tlsGateRequest(gate, AcrHttp__TlsGateClaim(me, epoch, nonce, tlsConn, wire, kaEff), epoch, nonce, ((tmo > 0n) ? tmo : 15000n), rawFd);
+      return acr_http__hrec(new Map([
+        [sym(":fd"), fd],
+        [sym(":keep-alive"), kaEff],
+        [sym(":timeout-ms"), tmo],
+        [sym(":ok"), al_eq(al_at(res, 0n), sym("ok"))],
+        [sym(":no-body"), noBody],
+        [sym(":raw"), raw],
+        [sym(":tls-gate"), gate],
+        [sym(":tls-sid"), epoch],
+        [sym(":tls-fd"), rawFd],
+        [sym(":tls-starter"), me]
+      ]));
     }
   } else {
     const nw = net.acrTcpWriteOpt(fd, wire, tmo);
@@ -2699,71 +2633,8 @@ function acr_http__acrHttpStreamChunk(st0, data) {
     } else {
       const tmo = st.get(sym(":timeout-ms"));
       const frame = (al_truthy(st.get(sym(":raw"))) ? data : (acr_http__intToHex(n) + "\r\n" + data + "\r\n"));
-      if (st.has(sym(":tls-writer"))) {
-        const me = self();
-        const wpid = st.get(sym(":tls-writer"));
-        const own = (al_bool(st.has(sym(":tls-starter"))) && al_equal(me, st.get(sym(":tls-starter"))));
-        const waitMs = ((tmo > 0n) ? tmo : 15000n);
-        if (al_truthy(own)) {
-          send(wpid, AcrHttp__TlsStreamWrite(me, frame));
-          const __xar_msg = recvTimeout(waitMs); // recv-match
-          if (__xar_msg === null) {
-            send(wpid, AcrHttp__TlsStreamCancel());
-            return null;
-          } else {
-            const __xar_m = __xar_msg[1];
-            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamWriteRes")) {
-              const from = __xar_m.from;
-              const wok = __xar_m.ok;
-              if (al_equal(from, wpid)) {
-                if (al_truthy(wok)) {
-                  return true;
-                } else {
-                  send(wpid, AcrHttp__TlsStreamCancel());
-                  return null;
-                }
-              }
-            }
-            if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-              const p = head(tail(__xar_m));
-              if (al_equal(p, wpid)) {
-                return acr_http__tlsWriterGone(me, wpid);
-              }
-            }
-            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamGone")) {
-              const w = __xar_m.writer;
-              if (al_equal(w, wpid)) {
-                return acr_http__tlsWriterGone(me, wpid);
-              }
-            }
-            return null;
-          }
-        } else {
-          const proxy = spawn(
-            (() => {
-              return acr_http__tlsStreamProxyWrite(wpid, me, waitMs);
-            }),
-            null
-          );
-          const _m = monitor(proxy);
-          send(wpid, AcrHttp__TlsStreamWrite(proxy, frame));
-          const __xar_msg = recv(); // recv-match
-          if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamProxyWrite")) {
-            const from = __xar_msg.from;
-            const wok = __xar_msg.ok;
-            if (al_equal(from, proxy)) {
-              acr_http__tlsProxyReap(proxy);
-              return wok;
-            }
-          }
-          if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-            const p = head(tail(__xar_msg));
-            if (al_equal(p, proxy)) {
-              return null;
-            }
-          }
-          return null;
-        }
+      if (st.has(sym(":tls-gate"))) {
+        return acr_http__tlsGateCall(st, frame, null);
       } else {
         const fd = st.get(sym(":fd"));
         const nw = net.acrTcpWriteOpt(fd, frame, tmo);
@@ -2774,171 +2645,21 @@ function acr_http__acrHttpStreamChunk(st0, data) {
 }
 
 /**
- * Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
- * body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
+ * Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
+ * returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
  */
 /** @template U, V @param {ReadonlyMap<string, U>} st0 @caps (!io !actors) @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpStreamEnd(st0) {
   const st = ((0n === 1n) ? sym("stream") : st0);
-  if (st.has(sym(":tls-writer"))) {
-    const me = self();
-    const wpid = st.get(sym(":tls-writer"));
-    const own = (al_bool(st.has(sym(":tls-starter"))) && al_equal(me, st.get(sym(":tls-starter"))));
-    const tmo = st.get(sym(":timeout-ms"));
-    if ((al_truthy(own) && (!al_truthy(st.get(sym(":ok")))))) {
-      send(wpid, AcrHttp__TlsStreamCancel());
-      acr_http__tlsWriterReap(wpid);
-      return acr_http__hrec(new Map([
-        [sym(":streamed"), true],
-        [sym(":keep-alive"), null],
-        [sym(":ok"), null],
-        [sym(":tls-conn"), null]
-      ]));
-    } else if (al_truthy(own)) {
-      const waitMs = ((tmo > 0n) ? tmo : 15000n);
-      send(
-        wpid,
-        AcrHttp__TlsStreamFinish(
-          me,
-          ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) ? "" : "0\r\n\r\n")
-        )
-      );
-      const __xar_msg = recvTimeout(waitMs); // recv-match
-      if (__xar_msg === null) {
-        send(wpid, AcrHttp__TlsStreamCancel());
-        acr_http__tlsWriterReap(wpid);
-        return acr_http__hrec(new Map([
-          [sym(":streamed"), true],
-          [sym(":keep-alive"), null],
-          [sym(":ok"), null],
-          [sym(":tls-conn"), null]
-        ]));
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamFinishRes")) {
-          const from = __xar_m.from;
-          const ok = __xar_m.ok;
-          const finalConn = __xar_m.conn;
-          if (al_equal(from, wpid)) {
-            if ((!(finalConn === null))) {
-              send(wpid, AcrHttp__TlsStreamFinishAck());
-            }
-            acr_http__tlsWriterReap(wpid);
-            return acr_http__hrec(new Map([
-              [sym(":streamed"), true],
-              [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
-              [sym(":ok"), ok],
-              [sym(":tls-conn"), finalConn],
-              [sym(":tls-reaped"), true]
-            ]));
-          }
-        }
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, wpid)) {
-            return acr_http__hrec(new Map([
-              [sym(":streamed"), true],
-              [sym(":keep-alive"), null],
-              [sym(":ok"), null],
-              [sym(":tls-conn"), null]
-            ]));
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamGone")) {
-          const w = __xar_m.writer;
-          if (al_equal(w, wpid)) {
-            return acr_http__hrec(new Map([
-              [sym(":streamed"), true],
-              [sym(":keep-alive"), null],
-              [sym(":ok"), null],
-              [sym(":tls-conn"), null]
-            ]));
-          }
-        }
-        return null;
-      }
-    } else if ((!al_truthy(st.get(sym(":ok"))))) {
-      const proxy = spawn(
-        (() => {
-          return acr_http__tlsStreamProxyFinish(wpid, me, 0n, true);
-        }),
-        null
-      );
-      const _m = monitor(proxy);
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamProxyFinish")) {
-        const from = __xar_msg.from;
-        const _ok_2 = __xar_msg.ok;
-        const _fc = __xar_msg.conn;
-        if (al_equal(from, proxy)) {
-          acr_http__tlsProxyReap(proxy);
-          return acr_http__hrec(new Map([
-            [sym(":streamed"), true],
-            [sym(":keep-alive"), null],
-            [sym(":ok"), null],
-            [sym(":tls-conn"), null]
-          ]));
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const p = head(tail(__xar_msg));
-        if (al_equal(p, proxy)) {
-          return acr_http__hrec(new Map([
-            [sym(":streamed"), true],
-            [sym(":keep-alive"), null],
-            [sym(":ok"), null],
-            [sym(":tls-conn"), null]
-          ]));
-        }
-      }
-      return null;
-    } else {
-      const waitMs = ((tmo > 0n) ? tmo : 15000n);
-      const proxy = spawn(
-        (() => {
-          return acr_http__tlsStreamProxyFinish(wpid, me, waitMs, null);
-        }),
-        null
-      );
-      const _m = monitor(proxy);
-      send(
-        wpid,
-        AcrHttp__TlsStreamFinish(
-          proxy,
-          ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) ? "" : "0\r\n\r\n")
-        )
-      );
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamProxyFinish")) {
-        const from = __xar_msg.from;
-        const ok = __xar_msg.ok;
-        const finalConn = __xar_msg.conn;
-        if (al_equal(from, proxy)) {
-          acr_http__tlsProxyReap(proxy);
-          return acr_http__hrec(new Map([
-            [sym(":streamed"), true],
-            [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
-            [sym(":ok"), ok],
-            [sym(":tls-conn"), finalConn],
-            [sym(":tls-reaped"), null]
-          ]));
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const p = head(tail(__xar_msg));
-        if (al_equal(p, proxy)) {
-          return acr_http__hrec(new Map([
-            [sym(":streamed"), true],
-            [sym(":keep-alive"), null],
-            [sym(":ok"), null],
-            [sym(":tls-conn"), null]
-          ]));
-        }
-      }
-      return null;
-    }
-  } else if ((!al_truthy(st.get(sym(":ok"))))) {
+  if ((!al_truthy(st.get(sym(":ok"))))) {
     return acr_http__hrec(new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
+  } else if (st.has(sym(":tls-gate"))) {
+    const ok = acr_http__tlsGateCall(st, ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) ? "" : "0\r\n\r\n"), true);
+    return acr_http__hrec(new Map([
+      [sym(":streamed"), true],
+      [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
+      [sym(":ok"), ok]
+    ]));
   } else if ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw"))))) {
     return acr_http__hrec(new Map([
       [sym(":streamed"), true],
@@ -3652,7 +3373,7 @@ function acr_http__reaperDrainFinish(held) {
  * Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
  * 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
  * twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
- * exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+ * exits are tracked as usual. Other requests are set aside for reaper-drain-finish.
  * Returns the updated active map.
  */
 // local
@@ -3696,10 +3417,6 @@ function acr_http__reaperDrain(active, pending, acked, deadlineNs, held) {
         } else {
           return acr_http__reaperDrain(active, pending, acked, deadlineNs, held);
         }
-      } else if ((pairp(msg) && al_eq(head(msg), sym("track-writer")))) {
-        const wpid = nth(1n, msg);
-        monitor(wpid);
-        return acr_http__reaperDrain(mapPut(active, wpid, -1n), pending, acked, deadlineNs, held);
       } else {
         return acr_http__reaperDrain(active, pending, acked, deadlineNs, cons(msg, held));
       }
@@ -4200,40 +3917,13 @@ function acr_http__tlsReadHttpRequest(conn, buf, cfg) {
 }
 
 /**
- * Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
- * most recent stream writer that took over the connection's TLS state (nil when none did). The serve
- * loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
+ * Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
+ * connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
+ * gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
  */
 // local
-/** @param {(Pid<AcrHttp__TlsStreamCmd> | null)} last @caps !actors @returns {(Pid<AcrHttp__TlsStreamCmd> | null)} */
-function acr_http__tlsDrainTaken(last) {
-  const w = (() => {
-    const __xar_msg = recvTimeout(0n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttp__TlsStreamTaken")) {
-        const wpid = __xar_m.writer;
-        return wpid;
-      }
-      return null;
-    }
-  })();
-  if ((w === null)) {
-    return last;
-  } else {
-    return acr_http__tlsDrainTaken(w);
-  }
-}
-
-/**
- * Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
- * Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
- */
-// local
-/** @template V, W @param {tls.Tlsconnection} conn @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !actors !e) @returns {(tls.Tlsconnection | null)} */
-function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) {
+/** @template V, W @param {tls.Tlsconnection} conn @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @param {(Pid<AcrHttp__TlsGateCmd> | null)} gate0 @param {bigint} epoch @caps (!io !actors !e) @returns {(tls.Tlsconnection | null)} */
+function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, gate0, epoch) {
   if ((remReqs <= 0n)) {
     return conn;
   } else {
@@ -4252,32 +3942,35 @@ function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) 
         return c1;
       }
     } else {
+      const me = self();
+      const gate = ((gate0 === null) ? acr_http__tlsGateSpawn(me) : gate0);
       const req1 = ((0n === 1n) ? sym("req") : req0);
       const nextBuf = al_at(rr, 3n);
       const ka = (al_truthy(req1.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
       const req2 = (al_eq(req1.get(sym(":keep-alive")), ka) ? req1 : mapPut(req1, sym(":keep-alive"), ka));
-      const req = mapPut(mapPut(req2, sym(":tls-reaper"), reaper), sym(":tls-owner"), self());
+      const req = mapPut(mapPut(mapPut(req2, sym(":tls-owner"), me), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch);
       const headP = al_equal(req.get(sym(":method")), "HEAD");
       const resp = ((0n === 1n) ? sym("resp") : handler(req));
-      const taken = acr_http__tlsDrainTaken(null);
-      if ((mapp(resp) && al_truthy(resp.get(sym(":streamed"))))) {
-        const c2 = (resp.has(sym(":tls-conn")) ? resp.get(sym(":tls-conn")) : null);
-        if ((al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!(c2 === null)))) {
-          if (((!(taken === null)) &&
-            (!(resp.has(sym(":tls-reaped")) && al_truthy(resp.get(sym(":tls-reaped"))))))) {
-            acr_http__tlsWriterReap(taken);
-          }
-          return acr_http__httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), reaper);
-        } else if ((!(c2 === null))) {
-          return c2;
-        } else {
-          if ((!(taken === null))) {
-            send(taken, AcrHttp__TlsStreamCancel());
-          }
+      const tmo = cfg.get(sym(":write-timeout-ms"));
+      const nonce = sysTimeNs();
+      const closed = acr_http__tlsGateRequest(gate, AcrHttp__TlsGateClose(me, epoch, nonce), epoch, nonce, ((tmo > 0n) ? tmo : 15000n), acr_http__tlsConnFd(c1));
+      const outcome = al_at(closed, 0n);
+      if (al_eq(outcome, sym("done"))) {
+        const cf = al_at(closed, 1n);
+        if ((cf === null)) {
           return null;
+        } else if ((al_truthy(ka) &&
+          al_truthy(al_at(closed, 2n)) &&
+          mapp(resp) &&
+          al_truthy(resp.get(sym(":streamed"))) &&
+          al_truthy(resp.get(sym(":keep-alive"))))) {
+          return acr_http__httpsConnServeLoop(cf, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), gate, al_wrap((epoch + 1n)));
+        } else {
+          return cf;
         }
-      } else if ((!(taken === null))) {
-        send(taken, AcrHttp__TlsStreamCancel());
+      } else if ((!(al_eq(outcome, sym("free"))))) {
+        return null;
+      } else if ((mapp(resp) && al_truthy(resp.get(sym(":streamed"))))) {
         return null;
       } else if (mapp(resp)) {
         const ka2 = (
@@ -4292,7 +3985,7 @@ function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) 
         if ((c2 === null)) {
           return null;
         } else if (al_truthy(ka2)) {
-          return acr_http__httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), reaper);
+          return acr_http__httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), gate, al_wrap((epoch + 1n)));
         } else {
           return c2;
         }
@@ -4317,7 +4010,7 @@ function acr_http__httpsConnActor(cfd, certDer, privSeed, handler, cfg, reaper) 
     send(reaper, cons(sym("closed"), cons(self(), null)));
     return sym("bad-handshake");
   } else {
-    const finalConn = acr_http__httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
+    const finalConn = acr_http__httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), null, 1n);
     if ((!(finalConn === null))) {
       tls.acrTlsClose(finalConn);
     } else {
@@ -4330,7 +4023,7 @@ function acr_http__httpsConnActor(cfd, certDer, privSeed, handler, cfg, reaper) 
 
 /** Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets. */
 // local
-/** @param {ReadonlyMap<Pid<AcrHttp__HttpsTracked>, bigint>} active @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
+/** @param {ReadonlyMap<Pid<AcrHttp__HttpConnMsg>, bigint>} active @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
 function acr_http__httpsReaperAwaitDowns(active, deadlineNs) {
   if ((al_len(active) === 0n)) {
     return true;
@@ -4359,11 +4052,11 @@ function acr_http__httpsReaperAwaitDowns(active, deadlineNs) {
 }
 
 /**
- * Connection spawner & crash-cleanup reaper for HTTPS connections.
- * Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+ * Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
+ * so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
  */
 // local
-/** @template V, W @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpsTracked>, bigint>} active @caps (!io !fs-ro !actors !e) @returns {string} */
+/** @template V, W @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpConnMsg>, bigint>} active @caps (!io !fs-ro !actors !e) @returns {string} */
 function acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active) {
   const msg = recv();
   if ((pairp(msg) && al_eq(head(msg), sym("accept-fd")))) {
@@ -4376,10 +4069,6 @@ function acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, 
     );
     monitor(cpid);
     return acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
-  } else if ((pairp(msg) && al_eq(head(msg), sym("track-writer")))) {
-    const wpid = nth(1n, msg);
-    monitor(wpid);
-    return acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, mapPut(active, wpid, -1n));
   } else if ((pairp(msg) && al_eq(head(msg), sym("closed")))) {
     const cpid = nth(1n, msg);
     const nextActive = (active.has(cpid) ? mapDel(active, cpid) : active);
@@ -4388,9 +4077,8 @@ function acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, 
     const cpid = nth(1n, msg);
     const reason = nth(2n, msg);
     if (active.has(cpid)) {
-      const cfd = active.get(cpid);
-      if (((!(al_eq(reason, sym("normal")))) && (cfd >= 0n))) {
-        net.acrTcpClose(cfd);
+      if ((!(al_eq(reason, sym("normal"))))) {
+        net.acrTcpClose(active.get(cpid));
       }
       return acr_http__httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, mapDel(active, cpid));
     } else {
