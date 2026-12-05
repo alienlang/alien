@@ -4107,6 +4107,28 @@ static inline bool rt_quant_compute_scale_f32(const float *data, int64_t len, fl
 }
 
 #if defined(__AVX512F__)
+/* Quantizes 16 finite values with the scalar packer's division and nearest-even rounding.
+ * Clamp before converting: for integral bounds this equals clamping the rounded quotient. */
+static inline __m512i rt_quant_round16_avx512(__m512 x, __m512 scale, __m512 lo, __m512 hi) {
+    __m512 q = _mm512_div_ps(x, scale);
+    q = _mm512_max_ps(lo, _mm512_min_ps(hi, q));
+    return _mm512_cvt_roundps_epi32(q, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+
+/* Packs 32 rounded q4 values in consecutive low/high nibble pairs. */
+static inline void rt_quant_pack_q4_chunk_avx512(const float *src, uint8_t *dst, __m512 scale) {
+    const __m512 lo = _mm512_set1_ps(-7.0f), hi = _mm512_set1_ps(7.0f);
+    const __m512i idx_even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i idx_odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    __m512i q0 = rt_quant_round16_avx512(_mm512_loadu_ps(src), scale, lo, hi);
+    __m512i q1 = rt_quant_round16_avx512(_mm512_loadu_ps(src + 16), scale, lo, hi);
+    __m512i qe = _mm512_permutex2var_epi32(q0, idx_even, q1);
+    __m512i qo = _mm512_permutex2var_epi32(q0, idx_odd, q1);
+    /* Combine signed digits, then add the two nibble biases: (qe+8)+16*(qo+8). */
+    __m512i packed = _mm512_add_epi32(_mm512_add_epi32(qe, _mm512_slli_epi32(qo, 4)), _mm512_set1_epi32(136));
+    _mm_storeu_si128((__m128i *)(void *)dst, _mm512_cvtusepi32_epi8(packed));
+}
+
 static inline float rt_avx512_hsum_ps(__m512 v) {
     /* Use 128-bit extracts so this path needs AVX-512F, not AVX-512DQ. */
     __m128 lo4 = _mm_add_ps(_mm512_castps512_ps128(v), _mm512_extractf32x4_ps(v, 2));
@@ -4185,7 +4207,16 @@ static void rt_quant_pack_worker(void *arg, int tid, int nthreads) {
                 t->out_f32[row] = sc;
             } else {
                 uint8_t *drow = t->out_u8 + row * k;
-                for (int64_t j = 0; j < k; ++j) {
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                const __m512 scale = _mm512_set1_ps(sc);
+                const __m512 lo = _mm512_set1_ps(-127.0f), hi = _mm512_set1_ps(127.0f);
+                for (; j + 16 <= k; j += 16) {
+                    __m512i q = rt_quant_round16_avx512(_mm512_loadu_ps(srow + j), scale, lo, hi);
+                    _mm_storeu_si128((__m128i *)(void *)(drow + j), _mm512_cvtsepi32_epi8(q));
+                }
+#endif
+                for (; j < k; ++j) {
                     float x = srow[j];
                     if (x == 0.0f) x = 0.0f;
                     int32_t q = rt_rne_i32(x / sc);
@@ -4212,7 +4243,13 @@ static void rt_quant_pack_worker(void *arg, int tid, int nthreads) {
                     t->out_f32[row * ng + g] = sc;
                 } else {
                     uint8_t *dg = t->out_u8 + row * half_k + g * half_g;
-                    for (int64_t i = 0; i < half_g; ++i) {
+                    int64_t i = 0;
+#if defined(__AVX512F__)
+                    const __m512 scale = _mm512_set1_ps(sc);
+                    for (; i + 16 <= half_g; i += 16)
+                        rt_quant_pack_q4_chunk_avx512(sg + 2 * i, dg + i, scale);
+#endif
+                    for (; i < half_g; ++i) {
                         float x0 = sg[2 * i];
                         float x1 = sg[2 * i + 1];
                         if (x0 == 0.0f) x0 = 0.0f;
@@ -4596,6 +4633,85 @@ static void rt_qgemm_vnni_m1_avx512(const uint8_t *au, const int8_t *wi, const f
 #endif
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
+/* The tile uses the M=1 signed-activation identity to reuse each weight load across R rows.
+ * K <= 16384 bounds the entire raw dot by 16384*255*127, so no chunk/widen loop is needed.
+ * R is constant to keep all dot accumulators in registers and share an eight-way reduction. */
+#define RT_DEFINE_VNNI_TILE(R) \
+static inline void rt_qgemm_vnni_tile##R(const RtQgemmTask *t, int64_t row, int64_t col, \
+                                          const int32_t *correction) { \
+    const int64_t k = t->k, n = t->n; \
+    const int8_t *w = (const int8_t *)t->qw + col * k; \
+    const uint8_t *a = t->a_u8 + row * k; \
+    const __m512i flip = _mm512_set1_epi8((char)0x80); \
+    __m512i d[R][4]; \
+    for (int r = 0; r < R; ++r) \
+        for (int c = 0; c < 4; ++c) d[r][c] = _mm512_setzero_si512(); \
+    for (int64_t j = 0; j < k; j += 64) { \
+        __m512i av[R]; \
+        for (int r = 0; r < R; ++r) av[r] = _mm512_xor_si512(_mm512_loadu_si512(a + r * k + j), flip); \
+        for (int c = 0; c < 4; ++c) { \
+            __m512i wv = _mm512_xor_si512(_mm512_loadu_si512(w + c * k + j), flip); \
+            for (int r = 0; r < R; ++r) d[r][c] = _mm512_dpbusd_epi32(d[r][c], wv, av[r]); \
+        } \
+    } \
+    const __m256d sw = _mm256_cvtps_pd(_mm_loadu_ps(t->sw + col)); \
+    for (int r = 0; r < R; r += 2) { \
+        __m512i *d0 = d[r]; \
+        __m512i *d1 = d[(r + 1 < R) ? r + 1 : r]; \
+        __m256i sums = rt_avx512_reduce8_epi32(d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]); \
+        __m128i s0 = _mm_sub_epi32(_mm256_castsi256_si128(sums), _mm_set1_epi32(correction[r])); \
+        __m256d p0 = _mm256_mul_pd(_mm256_cvtepi32_pd(s0), _mm256_set1_pd((double)t->a_scales[row + r])); \
+        _mm_storeu_ps(t->out + (row + r) * n + col, _mm256_cvtpd_ps(_mm256_mul_pd(p0, sw))); \
+        if (r + 1 < R) { \
+            __m128i s1 = _mm_sub_epi32(_mm256_extracti128_si256(sums, 1), _mm_set1_epi32(correction[r + 1])); \
+            __m256d p1 = _mm256_mul_pd(_mm256_cvtepi32_pd(s1), _mm256_set1_pd((double)t->a_scales[row + r + 1])); \
+            _mm_storeu_ps(t->out + (row + r + 1) * n + col, _mm256_cvtpd_ps(_mm256_mul_pd(p1, sw))); \
+        } \
+    } \
+}
+RT_DEFINE_VNNI_TILE(2)
+RT_DEFINE_VNNI_TILE(3)
+RT_DEFINE_VNNI_TILE(4)
+#undef RT_DEFINE_VNNI_TILE
+
+/* Reuses the per-row bias correction across all column tiles, keeping the general path for
+ * arbitrary K, zero rows and M=1. The full-width loops require K to be a multiple of 64. */
+static bool rt_qgemm_vnni_small_avx512(const RtQgemmTask *t, int64_t n0, int64_t n1) {
+    if (t->m > 32 || t->k > 16384 || (t->k & 63) != 0 || n1 - n0 < 4) return false;
+    for (int64_t r = 0; r < t->m; ++r)
+        if (t->a_zero[r]) return false;
+    int32_t correction[32];
+    for (int64_t r = 0; r < t->m; ++r) {
+        const uint8_t *a = t->a_u8 + r * t->k;
+        __m512i sum = _mm512_setzero_si512();
+        for (int64_t j = 0; j < t->k; j += 64)
+            sum = _mm512_add_epi64(sum, _mm512_sad_epu8(_mm512_loadu_si512(a + j), _mm512_setzero_si512()));
+        /* With the K bound, each 64-bit SAD lane fits in 32 bits and its upper half is zero. */
+        correction[r] = 128 * (rt_avx512_hsum_epi32(sum) - 128 * (int32_t)t->k);
+    }
+    int64_t col = n0;
+    for (; col + 4 <= n1; col += 4) {
+        int64_t r = 0, left = t->m;
+        for (; left >= 6; left -= 4, r += 4) rt_qgemm_vnni_tile4(t, r, col, correction + r);
+        switch (left) {
+            case 2: rt_qgemm_vnni_tile2(t, r, col, correction + r); break;
+            case 3: rt_qgemm_vnni_tile3(t, r, col, correction + r); break;
+            case 4: rt_qgemm_vnni_tile4(t, r, col, correction + r); break;
+            case 5:
+                rt_qgemm_vnni_tile3(t, r, col, correction + r);
+                rt_qgemm_vnni_tile2(t, r + 3, col, correction + r + 3);
+                break;
+        }
+    }
+    const int8_t *w = (const int8_t *)t->qw;
+    for (int64_t r = 0; r < t->m; ++r)
+        for (int64_t c = col; c < n1; ++c) {
+            int64_t dot = rt_dot_q8_vnni_row(t->a_u8 + r * t->k, w + c * t->k, t->k, RT_QGEMM_IMPL_AVX512);
+            t->out[r * t->n + c] = (float)((double)dot * (double)t->a_scales[r] * (double)t->sw[c]);
+        }
+    return true;
+}
+
 /* Overflow-safe chunked sum of int8 weights for one row (reused across all M rows). */
 static inline int64_t rt_wsum_q8_vnni_avx512(const int8_t *wi, int64_t k) {
     const int64_t CHUNK = 16384;
@@ -4896,7 +5012,9 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                 return;
             }
 
-            /* M >= 2: Precompute w_sum once per N-block and run 4x4 register-blocked VNNI microkernel. */
+            if (rt_qgemm_vnni_small_avx512(t, n0, n1)) return;
+
+            /* General M >= 2 path: compute w_sum once per N-block and use chunked accumulators. */
             int64_t ni = n0;
             for (; ni + 4 <= n1; ni += 4) {
                 const int8_t *w0 = wi + (ni + 0) * k;
@@ -5379,10 +5497,7 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
                     const __m512 vmax127 = _mm512_set1_ps(127.0f);
                     const __m512i v128 = _mm512_set1_epi32(128);
                     for (; j + 16 <= k; j += 16) {
-                        __m512 vx = _mm512_loadu_ps(arow + j);
-                        __m512 vq = _mm512_div_ps(vx, vasc);
-                        vq = _mm512_max_ps(vmin127, _mm512_min_ps(vmax127, vq));
-                        __m512i qi = _mm512_cvt_roundps_epi32(vq, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                        __m512i qi = rt_quant_round16_avx512(_mm512_loadu_ps(arow + j), vasc, vmin127, vmax127);
                         __m512i qu = _mm512_add_epi32(qi, v128);
                         _mm_storeu_si128((__m128i *)(void *)(au + j), _mm512_cvtusepi32_epi8(qu));
                     }

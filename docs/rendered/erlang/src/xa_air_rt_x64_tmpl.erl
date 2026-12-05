@@ -858,12 +858,12 @@ xa_air_m4b_mod_uses_jit_p(Lmod, Bclos) ->
             end
     end.
 
-%% Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
-%% linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+%% Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
+%% A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 xa_air_m4b_unbacked_jit_roots(Refs, Bclos, Roots) ->
     case (al_truthy(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", Refs)) orelse
         al_truthy(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", Bclos))) of
-        true -> ["rt_sandbox_worker_main" | ["rt_w2s_jit_cli_exec" | al_cons("rt_w2s_jit_cli_cleanup", Roots)]];
+        true -> ["rt_w2s_jit_cli_exec" | al_cons("rt_w2s_jit_cli_cleanup", Roots)];
         false -> Roots
     end.
 
