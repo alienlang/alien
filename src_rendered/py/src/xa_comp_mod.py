@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 873 fns, 0 structs | 107 effectful]
+# [Alien pure view (python) | 875 fns, 0 structs | 107 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -10939,12 +10939,11 @@ def xa_comp_tmpl_pieces(lut, s, i, end, acc):
         r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
         return xa_comp_tmpl_pieces(lut, s, nth(0, r), end, cons(cons(nth(1, r), reverse(nth(2, r))), acc))
 
-# Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
-def xa_comp_tmpl_index(text):
+# Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+def xa_comp_tmpl_shard(lut, text, shard, o1, o2):
     n = al_len(text)
-    lut = xa_air_m4b_tmpl_lut(255, None)
     if al_num_eq(n, 0):
-        return [text, [], [], {}, lut, {}]
+        return [[text, [], []], o1, o2]
     else:
         e1 = string_find(text, "\n", 0)
         e2 = (-1 if (e1 < 0) else string_find(text, "\n", al_wrap((e1 + 1))))
@@ -10952,9 +10951,26 @@ def xa_comp_tmpl_index(text):
             return xa_air_m4b_tmpl_corrupt()
         else:
             dict_2 = xa_comp_tmpl_words(text, 0, e1, None)
-            pieces = xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)
-            recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, {}, {})
-            return [text, dict_2, pieces, head(recs), lut, tail(recs)]
+            recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, shard, o1, o2)
+            return [
+                [text, dict_2, xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)],
+                head(recs),
+                tail(recs)
+            ]
+
+# Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+def xa_comp_tmpl_index_loop(lut, texts, shard, subs, o1, o2):
+    if (texts is None):
+        return [xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2]
+    elif (shard >= xa_air_m4b_tmpl_max_shards()):
+        return xa_air_m4b_tmpl_corrupt()
+    else:
+        r = xa_comp_tmpl_shard(lut, head(texts), shard, o1, o2)
+        return xa_comp_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r))
+
+# Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
+def xa_comp_tmpl_index(texts):
+    return xa_comp_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {})
 
 # Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
 def xa_comp_tmpl_defs(lut, s, i, end, dict_2, labels, pos, sdefs):
@@ -10997,12 +11013,14 @@ def xa_comp_tmpl_code(lut, s, i, end, sdict, pieces, pos, labels, acc):
 
 # Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates.
 def xa_comp_tmpl_link_fast(index, start, cur_id, mod, pos, acc, sdefs):
-    s = al_at(index, 0)
-    dict_2 = al_at(index, 1)
-    pieces = al_at(index, 2)
+    sub = al_at(al_at(index, 0), (start & 15))
+    s = al_at(sub, 0)
+    dict_2 = al_at(sub, 1)
+    pieces = al_at(sub, 2)
     lut = al_at(index, 4)
-    end = string_find(s, "\n", start)
-    h = al_wrap((start + 3))
+    off = (start >> 4)
+    end = string_find(s, "\n", off)
+    h = al_wrap((off + 3))
     hend = xa_comp_tmpl_skip_to_sp(s, h, end)
     kind = al_at(s, h)
     i0 = al_wrap((hend + 1))
@@ -11174,7 +11192,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
         cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
         nworkers = 8
         id0 = xa_cmod_xcmid(cmodp)
-        tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_text())
+        tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
         starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None)
         res_vec = (
             (
@@ -14641,7 +14659,7 @@ def xa_air_m4b_unpack_fused_loop(raw_vec, idx, n, chunks_rev, jit_p, bseen, bacc
 # runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 def xa_air_m4b_select_rt_raw(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl):
     if al_truthy(uses_jit_p):
-        if (al_len(xa_air_m4b_tmpl_text()) > 0):
+        if al_truthy(xa_air_m4b_tmpl_have_p()):
             return xa_comp_rt_full_fast()
         else:
             return xa_air_rt_full_raw_and_lbl_map()
@@ -15202,7 +15220,7 @@ def xa_comp_rt_par_full_worker(task):
         None
     )
     m0 = xa_air_preintern_data_loop(rt_data, m0a)
-    tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_text())
+    tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
     starts = xa_comp_rt_tmpl_starts(rt_rforms, tmpl, m0, None)
     res = (
         xa_comp_rt_tmpl_chunk_loop(starts, xa_cmod_xcmid(m0), m0, 0, None, None, None, None, tmpl)

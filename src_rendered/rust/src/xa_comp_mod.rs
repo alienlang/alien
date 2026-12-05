@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 873 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 875 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -12740,12 +12740,11 @@ pub fn xa_comp_tmpl_pieces(lut: Val, s: Val, i: Val, end: Val, acc: Val) -> Val 
     }
 }
 
-/// Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
-pub fn xa_comp_tmpl_index(text: Val) -> Val {
+/// Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+pub fn xa_comp_tmpl_shard(lut: Val, text: Val, shard: Val, o1: Val, o2: Val) -> Val {
     let n = text.len();
-    let lut = xa_air_m4b_tmpl_lut(255, None);
     if (n == 0) {
-        vec![text, vec![], vec![], HashMap::new(), lut, HashMap::new()]
+        vec![vec![text, vec![], vec![]], o1, o2]
     } else {
         let e1 = string_find(text, "\n", 0);
         let e2 = (if (e1 < 0) { -1 } else { string_find(text, "\n", al_wrap((e1 + 1))) });
@@ -12753,11 +12752,31 @@ pub fn xa_comp_tmpl_index(text: Val) -> Val {
             xa_air_m4b_tmpl_corrupt()
         } else {
             let dict_2 = xa_comp_tmpl_words(text, 0, e1, None);
-            let pieces = xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None);
-            let recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, HashMap::new(), HashMap::new());
-            vec![text, dict_2, pieces, head(recs), lut, tail(recs)]
+            let recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, shard, o1, o2);
+            vec![
+                vec![text, dict_2, xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)],
+                head(recs),
+                tail(recs)
+            ]
         }
     }
+}
+
+/// Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+pub fn xa_comp_tmpl_index_loop(lut: Val, texts: Val, shard: Val, subs: Val, o1: Val, o2: Val) -> Val {
+    if texts.is_none() {
+        vec![xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2]
+    } else if (shard >= xa_air_m4b_tmpl_max_shards()) {
+        xa_air_m4b_tmpl_corrupt()
+    } else {
+        let r = xa_comp_tmpl_shard(lut, head(texts), shard, o1, o2);
+        xa_comp_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r))
+    }
+}
+
+/// Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
+pub fn xa_comp_tmpl_index(texts: Val) -> Val {
+    xa_comp_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, HashMap::new(), HashMap::new())
 }
 
 /// Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
@@ -12830,12 +12849,14 @@ pub fn xa_comp_tmpl_code(lut: Val, s: Val, i: Val, end: Val, sdict: Val, pieces:
 
 /// Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates.
 pub fn xa_comp_tmpl_link_fast(index: Val, start: Val, cur_id: Val, mod_: Val, pos: Val, acc: Val, sdefs: Val) -> Val {
-    let s = al_at(index, 0);
-    let dict_2 = al_at(index, 1);
-    let pieces = al_at(index, 2);
+    let sub = al_at(al_at(index, 0), (start & 15));
+    let s = al_at(sub, 0);
+    let dict_2 = al_at(sub, 1);
+    let pieces = al_at(sub, 2);
     let lut = al_at(index, 4);
-    let end = string_find(s, "\n", start);
-    let h = al_wrap((start + 3));
+    let off = (start >> 4);
+    let end = string_find(s, "\n", off);
+    let h = al_wrap((off + 3));
     let hend = xa_comp_tmpl_skip_to_sp(s, h, end);
     let kind = al_at(s, h);
     let i0 = al_wrap((hend + 1));
@@ -13031,7 +13052,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
         let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
         let nworkers = 8;
         let id0 = xa_cmod_xcmid(cmodp);
-        let tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_text());
+        let tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
         let starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None);
         let res_vec = if (!starts.is_none()) {
             {
@@ -16699,7 +16720,7 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
 /// runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, bclo_tbl: Val) -> Val {
     if al_truthy(uses_jit_p) {
-        if (xa_air_m4b_tmpl_text().len() > 0) {
+        if al_truthy(xa_air_m4b_tmpl_have_p()) {
             xa_comp_rt_full_fast()
         } else {
             xa_air_rt_full_raw_and_lbl_map()
@@ -17281,7 +17302,7 @@ pub fn xa_comp_rt_par_full_worker(task: Val) -> Val {
         None
     );
     let m0 = xa_air_preintern_data_loop(rt_data, m0a);
-    let tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_text());
+    let tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
     let starts = xa_comp_rt_tmpl_starts(rt_rforms, tmpl, m0, None);
     let res = if (!starts.is_none()) {
         xa_comp_rt_tmpl_chunk_loop(starts, xa_cmod_xcmid(m0), m0, 0, None, None, None, None, tmpl)
