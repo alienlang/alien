@@ -455,15 +455,19 @@
         (let ((v i64 (load i64 lo 0)))
           (if (== v 0) (ret 0) (ret (+ v 65536))))))
 
-    ;; Spawn a Win32 worker thread via CreateThread (8 MiB stack), storing thread HANDLE in *out_tid.
-    (routine "rt_pal_thread_spawn" ((fn_ptr i64) (arg i64) (out_tid i64)) -> (i64)
+    ;; Runtime threads (pool workers, actors, node readers) start an Alien-ABI entry with the thread context pinned in
+    ;; r15, which needs a C-ABI CreateThread start trampoline that the Win64 x64 backend does not emit yet. Handing
+    ;; entry to CreateThread directly would run Alien code under the Win64 C ABI with no thread context, so fail closed
+    ;; with -ENOSYS: the pool and actor spawners already turn that into their clean clone error.
+    (routine "rt_pal_spawn_thread" ((entry i64) (arg i64) (sbase i64) (ssz i64) (tc i64) (counted i64)) -> (i64)
       (attrs noguard)
-      (let ((tid_buf ptr (alloca 8)))
-        (store i64 tid_buf 0 0)
-        (let ((h i64 (call-ext-raw "CreateThread" 0 0 8388608 fn_ptr arg 0 (ptr->i64 tid_buf))))
-          (if (== h 0) (ret (call "rt_pal_neg_errno")))
-          (if (!= out_tid 0) (store i64 (i64->ptr out_tid) 0 h))
-          (ret 0))))
+      (ret -38))
+
+    ;; Return the calling thread's Win32 thread ID (GetCurrentThreadId, a DWORD) as the handle the dead-thread reaper
+    ;; records, the way static Linux builds use the kernel tid (never the -ENOSYS of the unmapped gettid syscall).
+    (routine "rt_pal_thread_handle" () -> (i64)
+      (attrs noguard)
+      (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))
 
     ;; ========================================================================
     ;; 5. 64-Bucket SRWLOCK + CONDITION_VARIABLE Futex Table (kernel32 only!)
@@ -1070,7 +1074,9 @@
           (call-void "rt_lib_lock_release")
           (ret tc))))
 
-    ;; Detach calling thread's TC on Windows via TlsGetValue / TlsSetValue(key, NULL).
+    ;; Detach calling thread's TC on Windows via TlsGetValue / TlsSetValue(key, NULL). Refuses (-1) inside an active
+    ;; export-c frame (TC+70040 ffi-depth) and on library-owned runtime threads (TC+70072 marker), whose TC the runtime
+    ;; owns, matching the portable rt_lib_thread_detach.
     (routine "rt_lib_thread_detach" () -> (i64)
       (attrs noguard no-tc)
       (call-void "rt_lib_lock_acquire")
@@ -1080,7 +1086,7 @@
              (tc i64 (call-ext-raw "TlsGetValue" 0 key)))
         (if (== tc 0)
           (progn (call-void "rt_lib_lock_release") (ret 0)))
-        (if (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
+        (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
           (progn (call-void "rt_lib_lock_release") (ret -1)))
         (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key 0)))))
           (if (== ok 0)

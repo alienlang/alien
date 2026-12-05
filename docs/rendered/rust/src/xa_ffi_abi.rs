@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -241,11 +241,13 @@ pub fn xa_ffi_type_is_fpr_p(ty: Val) -> Val {
     (stringp(ty) && ((ty == "f64") || (ty == "f32")))
 }
 
-/// Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+/// Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+/// fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+/// [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
 pub fn xa_ffi_type_to_alien_norm(ty: Val) -> Val {
     if al_truthy(xa_ffi_c_fn_ty_p(ty)) {
-        1
-    } else if ((ty == "i64") || (ty == "u64") || (ty == "i32") || (ty == "u32") || (ty == "c-ptr")) {
+        0
+    } else if ((ty == "i32") || (ty == "u32")) {
         1
     } else if ((ty == "f64") || (ty == "f32")) {
         "f64"
@@ -271,7 +273,10 @@ pub fn xa_ffi_raw_type_atom(raw_ty: Val) -> Val {
     }
 }
 
-/// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation.
+/// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
+/// unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
+/// `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
+/// i64 overflow error.
 pub fn xa_ffi_alien_type_compat_p(ffi_ty: Val, norm_ty: Val, raw_ty: Val, is_ret_p: Val) -> Val {
     let ratom = xa_ffi_raw_type_atom(raw_ty);
     if (al_truthy(is_ret_p) && (ffi_ty == "void")) {
@@ -372,6 +377,56 @@ pub fn xa_ffi_parse_params_loop(ps: Val, seen: Val, acc: Val, ctx: Val) -> Val {
     xa_ffi_parse_params_loop_opts(ps, seen, acc, ctx, None, None)
 }
 
+/// Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+/// `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+/// any call, so an extern-c binding of that name could never be called.
+pub fn xa_ffi_special_form_name_p(low: Val) -> Val {
+    xa_ffi_str_in_p(low, vec![
+        "quote",
+        "quasiquote",
+        "unquote",
+        "unquote-splicing",
+        "if",
+        "cond",
+        "case",
+        "match",
+        "recv-match",
+        "let",
+        "let*",
+        "par-let",
+        "mv-let",
+        "bind",
+        "lambda",
+        "fn",
+        "progn",
+        "and",
+        "or",
+        "def",
+        "def-",
+        "defun",
+        "defun-local",
+        "defmacro",
+        "struct",
+        "defstruct",
+        "data",
+        "module",
+        "import",
+        "export",
+        "setq",
+        "defvar",
+        "while",
+        "with-arena",
+        "catch-return",
+        "return-val",
+        "values",
+        "future",
+        "->>",
+        "extern-c",
+        "export-c",
+        "ffi-callback"
+    ])
+}
+
 /// Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 pub fn xa_ffi_parse_extern(form: Val) -> Val {
     if (pairp(form).is_none() || (!(xa_ffi_list_len(form) == 6))) {
@@ -386,6 +441,8 @@ pub fn xa_ffi_parse_extern(form: Val) -> Val {
             panic!("{}", "FFI error: extern-c alien-name must be a non-reserved symbol");
         } else if (string_downcase(aname_sym.to_string()) == "ffi-callback") {
             panic!("{}", "FFI error: extern-c alien-name ffi-callback is a reserved form");
+        } else if al_truthy(xa_ffi_special_form_name_p(string_downcase(aname_sym.to_string()))) {
+            panic!("{}", concat("FFI error: extern-c alien-name ", concat(aname_sym.to_string(), " is a special form or reserved keyword (the form would shadow every call)")));
         } else if al_truthy({
             let low = string_downcase(aname_sym.to_string());
             (
@@ -1342,18 +1399,24 @@ pub fn xa_ffi_has_c_fn_param_p(ps: Val) -> Val {
     }
 }
 
-/// Map extern-c names with c-fn parameters to their complete parameter lists.
+/// Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+/// calls and rejects any extern-c binding used as a first-class value.
 pub fn xa_ffi_extern_params_map_loop(exts: Val, tbl: Val) -> Val {
     if exts.is_none() {
         tbl
     } else {
         let d = head(exts);
-        let ps = xa_ffi_ext_params(d);
-        xa_ffi_extern_params_map_loop(tail(exts), if al_truthy(xa_ffi_has_c_fn_param_p(ps)) {
-            map_put(tbl, xa_ffi_ext_alien_name(d), ps)
-        } else {
-            tbl
-        })
+        xa_ffi_extern_params_map_loop(tail(exts), map_put(tbl, xa_ffi_ext_alien_name(d), xa_ffi_ext_params(d)))
+    }
+}
+
+/// Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+/// directly (a direct call is also what lets the checker verify c-fn callback arguments).
+pub fn xa_ffi_first_class_extern_err(nm: Val, ps: Val) -> Val {
+    if al_truthy(xa_ffi_has_c_fn_param_p(ps)) {
+        panic!("{}", concat("FFI error: extern-c with c-fn parameters requires a direct call: ", nm));
+    } else {
+        panic!("{}", concat("FFI error: extern-c ", concat(nm, " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")));
     }
 }
 
@@ -1500,7 +1563,8 @@ pub fn xa_ffi_check_cb_target_local(e: Val, cb_env: Val) -> Val {
     }
 }
 
-/// Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+/// Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+/// callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
 pub fn xa_ffi_check_cb_calls_loop(stk: Val, ext_map: Val) -> Val {
     if stk.is_none() {
         true
@@ -1514,7 +1578,7 @@ pub fn xa_ffi_check_cb_calls_loop(stk: Val, ext_map: Val) -> Val {
                 (!e.is_none()) &&
                 ext_map.contains_key(e.to_string()) &&
                 (!cb_env.contains_key(e.to_string()))) {
-                panic!("{}", concat("FFI error: extern-c with c-fn parameters requires a direct call: ", e.to_string()));
+                xa_ffi_first_class_extern_err(e.to_string(), ext_map.get(e.to_string()))
             } else {
                 xa_ffi_check_cb_calls_loop(rem, ext_map)
             }
@@ -1594,7 +1658,7 @@ pub fn xa_ffi_cb_body_env(body: Val) -> Val {
     map_put(HashMap::new(), sym("ffi-mutated"), xa_typ_scan_mset_loop(body, None))
 }
 
-/// Check all functions and top-level expressions when callbacks or typed externs require analysis.
+/// Check all functions and top-level expressions of a module with callbacks or extern-c declarations.
 pub fn xa_ffi_check_callback_call_sites(mod_: Val, exts: Val, cbs: Val) -> Val {
     let ext_map = xa_ffi_extern_params_map_loop(exts, HashMap::new());
     if (cbs.is_none() && (ext_map.len() == 0)) {

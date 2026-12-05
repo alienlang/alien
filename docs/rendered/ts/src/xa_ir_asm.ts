@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 397 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 401 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9984,32 +9984,116 @@ export function xaObjX64UnwPreOkP(ins: unknown): unknown {
 /**
  * Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
  * rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
- * Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+ * With more than 30 pushes F would overflow the 4-bit FrameOffset (240 bytes), so SET_FPREG(rbp, 15) goes right after
+ * the 30th push and the later pushes (8-byte allocations such as counted-frame nil slots) are left undescribed: the
+ * unwinder resets rsp from rbp before undoing the first 30, and the prolog then ends at that SET_FPREG. Returns the
+ * reversed op list; a nonvolatile register pushed past the 30th push cannot be described and fails compilation.
  */
-export function xaObjX64UnwFpClose(ops: unknown, pro: unknown, nk: unknown): unknown {
-  const pad = (((nk & 1n) === 1n) ? 8n : 0n);
-  const f = (al_wrap((al_wrap((nk * 8n)) + pad)) >> 4n);
-  const ops1 = ((pad === 8n) ? cons([sym("alloc"), pro, 8n], ops) : ops);
-  if ((f > 15n)) {
-    return null;
-  } else {
+export function xaObjX64UnwFpClose(fn: unknown, ops: unknown, pro: unknown, nk: unknown): unknown {
+  if ((nk <= 30n)) {
+    const pad = (((nk & 1n) === 1n) ? 8n : 0n);
+    const f = (al_wrap((al_wrap((nk * 8n)) + pad)) >> 4n);
+    const ops1 = ((pad === 8n) ? cons([sym("alloc"), pro, 8n], ops) : ops);
     return cons([sym("set-fpreg"), pro, 5n, f], ops1);
+  } else {
+    const kept = xaObjX64UnwDropAllocs(fn, ops, al_wrap((nk - 30n)));
+    return cons([sym("set-fpreg"), nth(1n, head(kept)), 5n, 15n], kept);
   }
 }
 
-/** Finish the reversed op list of the current collection mode (only an open rbp frame needs closing). */
-export function xaObjX64UnwFinal(mode: unknown, ops: unknown, pro: unknown, nk: unknown): unknown {
+/**
+ * Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
+ * (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+ */
+export function xaObjX64UnwDropAllocs(fn: unknown, ops: unknown, k: unknown): unknown {
+  if ((k <= 0n)) {
+    return ops;
+  } else if (al_eq(head(head(ops)), sym("alloc"))) {
+    return xaObjX64UnwDropAllocs(fn, tail(ops), al_wrap((k - 1n)));
+  } else {
+    throw new Error(("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in " + al_str(fn)));
+  }
+}
+
+/**
+ * Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
+ * left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
+ * prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+ */
+export function xaObjX64UnwChkCutoff(fn: unknown, mode: unknown, insts: unknown): unknown {
   if (al_eq(mode, sym("fppush"))) {
-    return xaObjX64UnwFpClose(ops, pro, nk);
+    return xaObjX64UnwChkTailPushes(fn, insts);
+  } else if ((al_eq(mode, sym("nofp")) && pairp(insts) && al_truthy(xaObjX64UnwPrologOpP(head(insts))))) {
+    throw new Error(("xa-emit-x64-obj-bundle-opts: Win64 unwind: prologue longer than 255 bytes in " + al_str(fn)));
+  } else {
+    return true;
+  }
+}
+
+/** Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register. */
+export function xaObjX64UnwChkTailPushes(fn: unknown, insts: unknown): unknown {
+  if ((insts === null)) {
+    return true;
+  } else if ((head(head(insts)) === 20n)) {
+    return xaObjX64UnwChkTailPushes(fn, tail(insts));
+  } else if (((head(head(insts)) === 18n) && (!(al_truthy(xaObjX64Win64NonvolP(nth(1n, head(insts)))))))) {
+    return xaObjX64UnwChkTailPushes(fn, tail(insts));
+  } else if ((head(head(insts)) === 18n)) {
+    throw new Error(("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in " + al_str(fn)));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
+ * mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+ */
+export function xaObjX64UnwPrologOpP(ins: unknown): unknown {
+  const op = head(ins);
+  return (
+    al_bool((op === 18n)) ||
+    (
+      al_bool((op === 20n)) ||
+      (
+        (al_bool((op === 1n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
+        (
+          (
+            al_bool((op === 12n)) &&
+            (
+              al_bool((nth(1n, ins) === 4n)) &&
+              (al_bool((nth(2n, ins) > 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n)))
+            )
+          ) ||
+          (
+            (al_bool((op === 14n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
+            (
+              (al_bool((op === 151n)) || al_bool((op === 98n))) &&
+              (al_bool((nth(1n, ins) === 4n)) && al_bool((nth(3n, ins) >= 6n)))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Finish the reversed op list of the current collection mode (only an open rbp frame needs closing). */
+export function xaObjX64UnwFinal(fn: unknown, mode: unknown, ops: unknown, pro: unknown, nk: unknown): unknown {
+  if (al_eq(mode, sym("fppush"))) {
+    return xaObjX64UnwFpClose(fn, ops, pro, nk);
   } else {
     return ops;
   }
 }
 
-/** Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. */
+/**
+ * Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. The
+ * prolog ends at the newest described op, which is pro except for a SET_FPREG capped by xa-obj-x64-unw-fp-close.
+ */
 export function xaObjX64UnwEmit(fn: unknown, start: unknown, pos: unknown, pro: unknown, ops: unknown, acc: unknown): unknown {
   if (((!(fn === null)) && pairp(ops))) {
-    return cons([fn, start, pos, pro, reverse(ops)], acc);
+    return cons([fn, start, pos, ((nth(1n, head(ops)) < pro) ? nth(1n, head(ops)) : pro), reverse(ops)], acc);
   } else {
     return acc;
   }
@@ -10047,28 +10131,29 @@ export function xaObjX64UnwPushOp(r: unknown, rel: unknown): unknown {
  */
 export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unknown, fn: unknown, start: unknown, mode: unknown, pro: unknown, ops: unknown, nk: unknown, acc: unknown): unknown {
   if ((insts === null)) {
-    return reverse(xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+    return reverse(xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc));
   } else {
     const ins = head(insts);
     const op = head(ins);
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if (al_equal(lbl, "rt_tail_guard_ret")) {
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, [[sym("set-fpreg"), 0n, 5n, 1n], [sym("alloc"), 0n, 16n], [sym("push-nonvol"), 0n, 5n]], 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, [[sym("set-fpreg"), 0n, 5n, 1n], [sym("alloc"), 0n, 16n], [sym("push-nonvol"), 0n, 5n]], 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc));
       } else if (al_equal(lbl, "rt_try_catch")) {
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, xaObjX64UnwZeroOffs(xaObjX64UnwFinal(mode, ops, pro, nk), null), 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, xaObjX64UnwZeroOffs(xaObjX64UnwFinal(fn, mode, ops, pro, nk), null), 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc));
       } else if ((stringp(lbl) && (!al_truthy(xaObjDotLblP(lbl))))) {
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("pre"), 0n, null, 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("pre"), 0n, null, 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc));
       } else if (al_eq(mode, sym("pre"))) {
         return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, fn, start, mode, pro, ops, nk, acc);
       } else {
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(mode, ops, pro, nk), 0n, acc);
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), 0n, acc);
       }
     } else {
       const npos = al_wrap((pos + xaInstSizeOpts(ins, pos, tcR15P)));
       const rel = al_wrap((npos - start));
       if ((al_eq(mode, sym("done")) || ((!(al_eq(mode, sym("pre")))) && (rel > 255n)))) {
-        return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(mode, ops, pro, nk), 0n, acc);
+        const _cut = xaObjX64UnwChkCutoff(fn, mode, insts);
+        return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), 0n, acc);
       } else if (al_eq(mode, sym("pre"))) {
         if (((op === 18n) && (nth(1n, ins) === 5n))) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, pos, sym("fpwait"), al_wrap((npos - pos)), [[sym("push-nonvol"), al_wrap((npos - pos)), 5n]], 0n, acc);
@@ -10091,7 +10176,7 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
         } else if ((op === 20n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("fppush"), rel, cons([sym("alloc"), rel, 8n], ops), al_wrap((nk + 1n)), acc);
         } else {
-          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFpClose(ops, pro, nk), 0n, acc);
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFpClose(fn, ops, pro, nk), 0n, acc);
         }
       } else {
         if ((op === 18n)) {
