@@ -53,14 +53,15 @@
                   (or (not (= r 0)) (= result 0))))
     (tbe-shard-cut n r w))
 
-  ;; Compute shard end floor((r + 1) * n / w) for w in {1, 2, 4, 8}, 0 <= r < w and prove result in [0, n].
+  ;; The last rank ends at n; every interior end is the next rank's start by construction.
   (def tbe-shard-hi ((n i64) (r i64) (w i64)) -> i64
     (requires (and (>= n 0) (<= n 134217728)
                    (or (= w 1) (= w 2) (= w 4) (= w 8))
                    (>= r 0) (< r w)))
     (ensures (and (>= result 0) (<= result n)
                   (or (not (= (+ r 1) w)) (= result n))))
-    (tbe-shard-cut n (+ r 1) w))
+    (let ((next (+ r 1)))
+      (if (= next w) n (tbe-shard-lo n next w))))
 
   ;; Prove adjacent rank shards r and r + 1 meet with zero gap and zero overlap: hi(r) - lo(r + 1) == 0.
   (def tbe-shard-adj ((n i64) (r i64) (w i64)) -> i64

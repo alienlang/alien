@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1246 fns, 0 structs | 148 effectful]
+# [Alien pure view (python) | 1275 fns, 0 structs | 149 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6350,11 +6350,12 @@ def xae_tparam_set[K](tps: list[K], acc: dict[K, bool]) -> dict[K, bool]:
         return xae_tparam_set(tail(tps), map_put(acc, head(tps), True))
 
 # Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins or the
-# `__xat_` namespace the monomorphizer reserves for impl helpers and specializations.
+# `__xat_` namespace the monomorphizer reserves for impl helpers and specializations: like the compiler, any name
+# containing `__xat_` is refused (specialization names `<fn>__xat_<type>` included) with its diagnostic.
 def xae_chk_reserved_name(nm: str) -> bool:
     low = string_downcase(str(nm))
-    if ((al_len(low) >= 6) and al_equal(al_sub(low, 0, 6), "__xat_")):
-        return xae_raise(("Reserved internal name: " + str(nm)))
+    if (string_find(low, "__xat_", 0) >= 0):
+        return xae_raise(("Trait error: forbidden internal compiler name " + low + ": the __xat_ prefix is reserved for trait lowering"))
     else:
         __xar_case_k = string_to_symbol(low)
         if al_equal(__xar_case_k, sym("xa-pvec-ok-p")) or al_equal(__xar_case_k, sym("xa-pvec-len")) or al_equal(__xar_case_k, sym("xa-pvec-ref")) or al_equal(__xar_case_k, sym("xa-std-parse-lisp-try")):
@@ -6903,11 +6904,33 @@ def xae_trait_chk_params(ps, mlow: str, tname: str, smap, tpset):
             xae_validate_and_expand_ret_type(head(tail(p)), smap, tpset, {})
             return xae_trait_chk_params(tail(ps), mlow, tname, smap, tpset)
 
-# Parses one `(m ((x a) ...) -> T [!eff])` trait method signature into #(name params ret eff self-idx arity),
-# rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
+# Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
+def xae_trait_cap_form_p(x) -> bool:
+    return al_or(xae_sym_bang_p(x), lambda: (xae_sym_bang_p(head(x)) if pairp(x) else None))
+
+# Validates the `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses that may follow a trait method's return
+# type and effect clause, with the compiler's diagnostic for anything else.
+def xae_trait_chk_contracts(cs, mlow: str, tname: str) -> bool:
+    if (not pairp(cs)):
+        return True
+    elif (pairp(head(cs)) and
+        al_truthy(xae_proper_list_p(head(cs))) and
+        symbolp(head(head(cs))) and
+        pairp(tail(head(cs))) and
+        al_truthy((
+            lambda h:
+                (al_equal(h, "requires") or (al_equal(h, "ensures") or al_equal(h, "decreases")))
+        )(string_downcase(str(head(head(cs))))))):
+        return xae_trait_chk_contracts(tail(cs), mlow, tname)
+    else:
+        return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " has a malformed effect clause"))
+
+# Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
+# #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
+# signatures with no dispatchable parameter.
 def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
     n = xae_proper_list_len_loop(msig, 0)
-    if ((n > 5) or (not pairp(msig)) or (not symbolp(head(msig))) or (head(msig) is None)):
+    if ((not pairp(msig)) or (not symbolp(head(msig))) or (head(msig) is None)):
         return xae_raise(("Trait error: malformed method signature in trait " + tname))
     else:
         mraw = str(head(msig))
@@ -6915,7 +6938,10 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
         params = (head(tail(msig)) if (n >= 2) else None)
         arrow = (nth(2, msig) if (n >= 3) else None)
         ret = (nth(3, msig) if (n >= 4) else None)
-        eff = (nth(4, msig) if al_num_eq(n, 5) else None)
+        tail_2 = (tail(tail(tail(tail(msig)))) if (n >= 4) else None)
+        has_eff = (xae_trait_cap_form_p(head(tail_2)) if pairp(tail_2) else None)
+        eff = (head(tail_2) if al_truthy(has_eff) else None)
+        ctrs = (tail(tail_2) if al_truthy(has_eff) else tail_2)
         tpset = xae_tparam_set([tp], {})
         owner = xae_trait_of_method(mlow, smap)
         if (al_num_eq(al_len(mraw), 0) or
@@ -6930,8 +6956,11 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
             return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " must declare a return type"))
         elif (xae_proper_list_len_loop(params, 0) < 1):
             return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " requires at least 1 parameter"))
+        elif al_truthy(xae_params_bind_result_p(params)):
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " may not name a parameter result (result names the return value in contracts)"))
         else:
             _rn = xae_chk_reserved_name(string_to_symbol(mlow))
+            _ct = xae_trait_chk_contracts(ctrs, mlow, tname)
             _ef = (True if (eff is None) else xae_check_cap_spec(eff, {}))
             _uq = xae_trait_chk_unique(params, ret, mlow, tname)
             _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset)
@@ -6940,7 +6969,7 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
             if (self < 0):
                 return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " must take a parameter of type " + tp))
             else:
-                return [mlow, params, ret, eff, self, xae_proper_list_len_loop(params, 0)]
+                return [mlow, params, ret, eff, self, xae_proper_list_len_loop(params, 0), ctrs]
 
 # Parses every method signature of a trait declaration in order, threading the duplicate-name set.
 def xae_parse_trait_methods(sigs, tname: str, tp: str, seen, smap, acc):
@@ -6963,6 +6992,25 @@ def xae_trait_register_methods(ms, tname: str, genv):
         __th_2 = xae_env_define_global(string_to_symbol(mlow), xae_make_trait_disp(tname, mlow, al_at(rec, 4), al_at(rec, 5)), __th_1)
         return xae_trait_register_methods(tail(ms), tname, __th_2)
 
+# Rejects a trait method that would take over a special form or an existing global binding (a builtin, a
+# definition, an FFI import, a struct or ADT helper): its dispatcher would silently replace the binding, the
+# capture the compiler refuses with the same diagnostics.
+def xae_trait_chk_free(ms, tname: str, genv):
+    if (not pairp(ms)):
+        return True
+    else:
+        mlow = al_at(head(ms), 0)
+        v = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(mlow), xae_unbound_sentinel)
+        if (al_truthy(xae_mac_reserved_p(mlow)) or
+            (al_truthy(functionp(v)) and
+                (not al_eq(v, xae_unbound_sentinel)) and
+                al_eq(al_at(v(), 0), sym("xae-builtin")))):
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " may not take the name of a builtin, special form or keyword"))
+        elif (not al_eq(v, xae_unbound_sentinel)):
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " collides with the definition of " + mlow + " in this unit"))
+        else:
+            return xae_trait_chk_free(tail(ms), tname, genv)
+
 # Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
 # signatures, and one dispatcher per method.
 def xae_eval_trait(args, genv):
@@ -6975,6 +7023,7 @@ def xae_eval_trait(args, genv):
             return xae_raise(("Trait error: trait " + tname + " declares no methods"))
         else:
             ms = xae_parse_trait_methods(tail(args), tname, tp, {}, smap, None)
+            _fr = xae_trait_chk_free(ms, tname, genv)
             g1 = xae_genv_with_structs(genv, map_put(map_put(smap, sym("__xat_any_trait"), True), xae_trait_key(tname), [tname, tp, ms]))
             return (string_to_symbol(tname), xae_trait_register_methods(ms, tname, g1))
 
@@ -7101,8 +7150,66 @@ def xae_impl_chk_param_types(ps, sigs, mlow: str, tname: str, ty: str, tp: str, 
         xae_impl_chk_type(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + string_downcase(str(head(head(ps)))) + " of method " + mlow), "must have type", tname, ty, tp, tysym, smap)
         return xae_impl_chk_param_types(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap)
 
+# Tests whether a parameter list binds the name `result`, the name contracts give the return value: a trait or impl
+# method parameter so named would be read by every `ensures` clause instead of the return value.
+def xae_params_bind_result_p(ps) -> bool:
+    if (not pairp(ps)):
+        return None
+    elif (symbolp(head(ps)) and
+        (not (head(ps) is None)) and
+        al_equal(string_downcase(str(head(ps))), "result")):
+        return True
+    elif (pairp(head(ps)) and
+        symbolp(head(head(ps))) and
+        (not (head(head(ps)) is None)) and
+        al_equal(string_downcase(str(head(head(ps)))), "result")):
+        return True
+    else:
+        return xae_params_bind_result_p(tail(ps))
+
+# Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
+# `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
+def xae_trait_ctr_binds(tps, ips, acc):
+    if ((not pairp(tps)) or (not pairp(ips))):
+        return reverse(acc)
+    else:
+        tq = head(tps)
+        iq = head(ips)
+        tn = (head(tq) if (pairp(tq) and symbolp(head(tq)) and (not (head(tq) is None))) else None)
+        in_ = (head(iq) if (pairp(iq) and symbolp(head(iq)) and (not (head(iq) is None))) else None)
+        return xae_trait_ctr_binds(tail(tps), tail(ips), (
+            acc
+            if ((tn is None) or
+                (in_ is None) or
+                al_equal(string_downcase(str(tn)), string_downcase(str(in_))) or
+                al_equal(string_downcase(str(tn)), "result"))
+            else cons([tn, in_], acc)
+        ))
+
+# Wraps each contract predicate in the `let` of `binds` (when there is any).
+def xae_trait_wrap_preds(ps, binds, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        return xae_trait_wrap_preds(tail(ps), binds, cons((head(ps) if (binds is None) else [sym("let"), binds, head(ps)]), acc))
+
+# The predicates of every `requires` (kind "requires") or `ensures` clause of a trait method, in order, each in
+# scope of the trait's parameter names bound to the impl's: capture-free by construction, the meaning the
+# compiler and alien-lean's capture-avoiding substitution give the same contract.
+def xae_trait_ctr_preds(cs, kind: str, binds, acc):
+    if (not pairp(cs)):
+        return reverse(acc)
+    elif (pairp(head(cs)) and
+        symbolp(head(head(cs))) and
+        al_equal(string_downcase(str(head(head(cs)))), kind)):
+        return xae_trait_ctr_preds(tail(cs), kind, binds, xae_rev_append(xae_trait_wrap_preds(tail(head(cs)), binds, None), acc))
+    else:
+        return xae_trait_ctr_preds(tail(cs), kind, binds, acc)
+
 # Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
-# signature, giving it the same runtime parameter and return guards an ordinary typed def gets.
+# signature, giving it the same runtime parameter and return guards an ordinary typed def gets. Its own
+# `requires`/`ensures`/`decreases` clauses are split off like a def's, and the trait's contracts (renamed onto the
+# impl's parameters) precede them, so `--check-contracts` checks an impl exactly as the compiler does.
 def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv):
     n = xae_proper_list_len_loop(dform, 0)
     if ((n < 4) or (not al_truthy(xae_impl_def_head_p(head(dform))))):
@@ -7116,6 +7223,8 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
             return xae_raise(("Impl error: impl method of trait " + tname + " for " + ty + " must have a plain name"))
         elif (not al_equal(string_downcase(str(hdr)), mlow)):
             return xae_raise(("Impl error: expected method " + mlow + " of trait " + tname))
+        elif al_truthy(xae_params_bind_result_p(params)):
+            return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " may not name a parameter result (result names the return value in contracts)"))
         elif (not (pairp(after) and
             symbolp(head(after)) and
             al_equal(string_downcase(str(head(after))), "->") and
@@ -7128,6 +7237,10 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
             rem = xae_split_defun_cap(tail(tail(after)), {})
             cinfo = xae_split_contracts_loop(rem, None, None, None)
             body = al_at(cinfo, 3)
+            binds = xae_trait_ctr_binds(al_at(rec, 1), params, None)
+            tctrs = (al_at(rec, 6) if (al_len(rec) >= 7) else None)
+            treqs = xae_trait_ctr_preds(tctrs, "requires", binds, None)
+            tens = xae_trait_ctr_preds(tctrs, "ensures", binds, None)
             _ar = xae_impl_chk_arity(params, rec, mlow, tname, ty)
             _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap)
             _rt = xae_impl_chk_type(ret, al_at(rec, 2), ("method " + mlow), "must return", tname, ty, tp, tysym, smap)
@@ -7142,8 +7255,8 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
                 if (al_at(pinfo, 2) >= 0)
                 else True
             )
-            reqs = append(al_at(pinfo, 1), al_at(cinfo, 0))
-            ens = al_at(cinfo, 1)
+            reqs = append(al_at(pinfo, 1), append(treqs, al_at(cinfo, 0)))
+            ens = append(tens, al_at(cinfo, 1))
             decs = al_at(cinfo, 2)
             _bv = xae_validate_exprs_types(body, smap, {}, {})
             _qv = xae_validate_exprs_types(reqs, smap, {}, {})
@@ -7466,27 +7579,29 @@ def xae_tcall_chk_body(body, params, tpset, cs, smap):
     else:
         return xae_tcall_walk(body, pmap, smap)
 
-# Rejects a top-level def that would replace a trait method's dispatcher with an ordinary function.
+# Rejects a top-level definition that would replace a trait method's dispatcher with an ordinary function, with
+# the compiler's diagnostic for the same collision.
 def xae_chk_not_trait_method(nm: str, smap) -> bool:
-    tr = xae_trait_of_method(string_downcase(str(nm)), smap)
+    low = string_downcase(str(nm))
+    tr = xae_trait_of_method(low, smap)
     if (tr is None):
         return True
     else:
-        return xae_raise(("Type error: " + string_downcase(str(nm)) + " is a method of trait " + tr + " and cannot be redefined"))
+        return xae_raise(("Trait error: method " + low + " of trait " + tr + " collides with the definition of " + low + " in this unit"))
 
-# Keeps only [a-z0-9] of one already lowercased name component, the compiler's shared mangling contract.
+# Lowercase hex digit of one nibble, the alphabet of the `z<hh>` byte escape.
+def xae_xat_hex(v: int) -> str:
+    return al_sub("0123456789abcdef", v, al_wrap((v + 1)))
+
+# Z-encodes one already lowercased name component, the compiler's shared mangling contract (`xa-tr-zenc`).
 def xae_xat_sanitize_loop(s: str, i: int, n: int, acc: str) -> str:
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
-        return xae_xat_sanitize_loop(s, al_wrap((i + 1)), n, (acc + (
-            al_sub(s, i, al_wrap((i + 1)))
-            if (((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57)))
-            else "_"
-        )))
+        return xae_xat_sanitize_loop(s, al_wrap((i + 1)), n, (acc + ("zz" if al_num_eq(c, 122) else (al_sub(s, i, al_wrap((i + 1))) if (((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57))) else ("z" + xae_xat_hex(al_div(c, 16)) + xae_xat_hex((c % 16)))))))
 
-# Lowercases and sanitizes a trait, type or method component of a generated name.
+# Lowercases and z-encodes a trait, type or method component of a generated name.
 def xae_xat_sanitize(s: str) -> str:
     low = string_downcase(s)
     return xae_xat_sanitize_loop(low, 0, al_len(low), "")
@@ -7535,9 +7650,56 @@ def xae_xat_spec_tys_ok_p(cns, tys, smap) -> bool:
     else:
         return xae_xat_spec_tys_ok_p(tail(cns), tail(tys), smap)
 
+# Concrete type one z-encoded component of a specialization name denotes: a primitive or a declared struct or data
+# type whose encoded name equals it (the encoding is injective, so at most one does), or nil.
+def xae_xat_comp_type(comp: str, smap):
+    prim = xae_xat_comp_prim(comp, ["i64", "f64", "str", "sym", "bool"])
+    if (prim is None):
+        return xae_xat_comp_decl(comp, map_keys(smap))
+    else:
+        return prim
+
+# Primitive type whose encoded name equals a component, or nil.
+def xae_xat_comp_prim(comp: str, cands):
+    if (not pairp(cands)):
+        return None
+    elif al_equal(xae_xat_sanitize(head(cands)), comp):
+        return head(cands)
+    else:
+        return xae_xat_comp_prim(comp, tail(cands))
+
+# Declared struct or data type (an `__stype:` / `__dtype:` registry key) whose encoded name equals a component.
+def xae_xat_comp_decl(comp: str, ks):
+    if (not pairp(ks)):
+        return None
+    else:
+        k = str(head(ks))
+        ty = (
+            al_sub(k, 8, al_len(k))
+            if ((al_len(k) > 8) and
+                (al_equal(al_sub(k, 0, 8), "__stype:") or al_equal(al_sub(k, 0, 8), "__dtype:")))
+            else None
+        )
+        if ((not (ty is None)) and al_equal(xae_xat_sanitize(ty), comp)):
+            return ty
+        else:
+            return xae_xat_comp_decl(comp, tail(ks))
+
+# Concrete types of every component of a specialization suffix, or nil when one denotes no type.
+def xae_xat_comp_types(comps, smap, acc):
+    if (not pairp(comps)):
+        return reverse(acc)
+    else:
+        ty = xae_xat_comp_type(head(comps), smap)
+        if (ty is None):
+            return None
+        else:
+            return xae_xat_comp_types(tail(comps), smap, cons(ty, acc))
+
 # Resolves a `<fn>__xat_<type>...` specialization name to the constrained generic it instantiates, so source
-# written against the compiler's naming contract runs unchanged. Only a name whose type components all satisfy
-# the generic's constraints resolves; anything else stays an unbound symbol.
+# written against the compiler's naming contract runs unchanged. The last `__xat_` splits the name (z-encoded
+# components never contain `_`, so a suffix never holds another marker), and only a name whose components all
+# denote types satisfying the generic's constraints resolves; anything else stays an unbound symbol.
 def xae_xat_spec_lookup(s: str, genv: list[Any]):
     nm = string_downcase(str(s))
     i = xae_xat_rfind(nm, "__xat_")
@@ -7549,7 +7711,7 @@ def xae_xat_spec_lookup(s: str, genv: list[Any]):
         smap = xae_genv_structs(genv)
         cns = smap.get(string_to_symbol(("__xat_gcons:" + fnm)))
         clo = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(fnm), xae_unbound_sentinel)
-        tys = ([sfx] if al_num_eq(xae_proper_list_len_loop(cns, 0), 1) else xae_xat_split_us(sfx, 0, 0, None))
+        tys = (None if (cns is None) else xae_xat_comp_types(xae_xat_split_us(sfx, 0, 0, None), smap, None))
         if ((cns is None) or
             al_eq(clo, xae_unbound_sentinel) or
             (not al_truthy(xae_xat_spec_tys_ok_p(cns, tys, smap)))):
@@ -8376,7 +8538,8 @@ def xae_xat_prescan_def(f, smap):
                     lambda rpair:
                         xae_xat_decl_tyname(head(rpair), tpset, smap)
                 )(xae_split_ret_refinement(head(tail(after)), smap, tpset))
-                if al_truthy(has_ret)
+                if (al_truthy(has_ret) and
+                    (symbolp(head(tail(after))) or al_truthy(xae_proper_list_p(head(tail(after))))))
                 else ""
             )
             s0 = xae_xat_put(smap, ("__xat_fn:" + low), rty)
@@ -9488,6 +9651,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         else:
             aname = head(args)
             csym = head(tail(args))
+            _rsv = xae_chk_reserved_name(aname)
+            _trm = xae_chk_not_trait_method(aname, xae_genv_structs(genv))
             msg = ("FFI error: cannot execute extern-c function '" + str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)")
             clo = xae_make_clo_tr([sym("_ffi_args")], [[sym("error"), msg]], None, genv, str(aname), None, None, None, None, None, 0)
             ng = xae_env_define_global(aname, clo, genv)
@@ -14911,6 +15076,10 @@ def xae_pv_shape_match_cls(cls):
         return True
     elif (xae_pv_plen(head(cls), 0) < 1):
         return xae_raise("Malformed match clauses")
+    elif (symbolp(head(head(cls))) and
+        (not (head(head(cls)) is None)) and
+        al_equal(string_downcase(str(head(head(cls)))), "quote")):
+        return xae_pv_forbid("quote")
     else:
         return xae_pv_shape_match_cls(tail(cls))
 
@@ -16844,6 +17013,21 @@ def xae_mac_ret_refinement_p(rawret) -> bool:
     else:
         return None
 
+# Expands user macros inside every `def` member of an impl block (its parameters, return refinement and body),
+# leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
+# has lowered it to an ordinary definition.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_mac_exp_impl_members(ms, mmap, mid, tot, menv, acc):
+    if (not pairp(ms)):
+        return (reverse(acc), mid, tot)
+    else:
+        m = head(ms)
+        if (pairp(m) and al_truthy(xae_impl_def_head_p(head(m)))):
+            out, m1, t1 = xae_mac_exp_top_loop([m], mmap, mid, tot, menv, None)
+            return xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc))
+        else:
+            return xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc))
+
 # Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
@@ -16878,6 +17062,12 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                     return xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc)
             elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
                 return xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
+            elif (al_equal(hn, "impl") and
+                al_truthy(xae_proper_list_p(f)) and
+                pairp(tail(f)) and
+                al_truthy(xae_mac_uses_any([f], mmap))):
+                ms, m1, t1 = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None)
+                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc))
             elif (al_equal(hn, "struct") or
                 al_equal(hn, "defstruct") or
                 al_equal(hn, "data") or
@@ -18875,6 +19065,212 @@ def xae_plain_map_program_p(stk: list[Any]) -> bool:
         else:
             return xae_plain_map_program_p(rest)
 
+# Tests whether a program declares any trait or impl at its top level.
+def xae_has_trait_p(forms) -> bool:
+    if (not pairp(forms)):
+        return None
+    elif al_truthy((lambda h: (al_equal(h, "trait") or al_equal(h, "impl")))(xae_top_head(head(forms)))):
+        return True
+    else:
+        return xae_has_trait_p(tail(forms))
+
+# Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
+def xae_top_head(f) -> str:
+    if (pairp(f) and symbolp(head(f)) and (not (head(f) is None))):
+        return string_downcase(str(head(f)))
+    else:
+        return ""
+
+# Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
+def xae_trait_order_loop(forms, decls, traits, rest):
+    if (not pairp(forms)):
+        return append(reverse(decls), append(reverse(traits), reverse(rest)))
+    else:
+        f = head(forms)
+        h = xae_top_head(f)
+        if (al_equal(h, "struct") or
+            al_equal(h, "defstruct") or
+            al_equal(h, "data") or
+            al_equal(h, "type")):
+            return xae_trait_order_loop(tail(forms), cons(f, decls), traits, rest)
+        elif al_equal(h, "trait"):
+            return xae_trait_order_loop(tail(forms), decls, cons(f, traits), rest)
+        else:
+            return xae_trait_order_loop(tail(forms), decls, traits, cons(f, rest))
+
+# Gives a trait program the compiler's whole-program view: every struct, ADT, alias and trait is declared before
+# any impl, definition or expression runs, so an impl may precede the trait or type it names, and a trait's
+# methods are checked against every struct and ADT helper. Local binders taking the reserved `__xat_` namespace
+# are refused first, as the compiler refuses them in a trait program. Programs without traits keep their order.
+def xae_trait_order(forms):
+    if al_truthy(xae_has_trait_p(forms)):
+        _lb = xae_xat_chk_locals(forms)
+        return xae_trait_order_loop(forms, None, None, None)
+    else:
+        return forms
+
+# Rejects one local binder taking the reserved `__xat_` namespace with the compiler's diagnostic: in the compiled
+# program such a binder would shadow the impl helper or specialization calls Pass B writes inside its scope.
+def xae_xat_bind_chk(x) -> bool:
+    if (symbolp(x) and (not (x is None)) and (string_find(string_downcase(str(x)), "__xat_", 0) >= 0)):
+        return xae_raise(("Trait error: forbidden internal compiler name " + string_downcase(str(x)) + ": the __xat_ prefix is reserved for trait lowering"))
+    else:
+        return True
+
+# Checks a parameter or binder list: plain symbols, `(name type ...)` entries, and a dotted or bare rest symbol.
+def xae_xat_chk_params(ps) -> bool:
+    if symbolp(ps):
+        return xae_xat_bind_chk(ps)
+    elif (not pairp(ps)):
+        return True
+    else:
+        p = head(ps)
+        _c = (xae_xat_bind_chk(p) if symbolp(p) else (xae_xat_bind_chk(head(p)) if (pairp(p) and symbolp(head(p))) else True))
+        return xae_xat_chk_params(tail(ps))
+
+# Checks `let`-style bindings: `name`, `(name init)` and `((name type) init)`.
+def xae_xat_chk_bnds(bs) -> bool:
+    if (not pairp(bs)):
+        return True
+    else:
+        b = head(bs)
+        _c = (xae_xat_bind_chk(b) if symbolp(b) else (xae_xat_bind_chk(head(b)) if (pairp(b) and symbolp(head(b))) else (xae_xat_bind_chk(head(head(b))) if (pairp(b) and pairp(head(b)) and symbolp(head(head(b)))) else True)))
+        return xae_xat_chk_bnds(tail(bs))
+
+# Checks every symbol a `match` pattern binds (quoted literals excepted).
+def xae_xat_chk_pat(stk) -> bool:
+    if (not pairp(stk)):
+        return True
+    else:
+        p = head(stk)
+        if symbolp(p):
+            xae_xat_bind_chk(p)
+            return xae_xat_chk_pat(tail(stk))
+        elif (pairp(p) and
+            al_truthy((lambda ph: (al_equal(ph, "quote") or al_equal(ph, "quasiquote")))(xae_top_head(p)))):
+            return xae_xat_chk_pat(tail(stk))
+        elif pairp(p):
+            return xae_xat_chk_pat(cons(head(p), cons(tail(p), tail(stk))))
+        else:
+            return xae_xat_chk_pat(tail(stk))
+
+# Checks the pattern of every clause of a `match` / `recv-match`.
+def xae_xat_chk_clauses(cls) -> bool:
+    if (not pairp(cls)):
+        return True
+    else:
+        _p = (xae_xat_chk_pat([head(head(cls))]) if pairp(head(cls)) else True)
+        return xae_xat_chk_clauses(tail(cls))
+
+# Pushes the initializer expressions of `let`-style bindings onto a worklist.
+def xae_xat_bnd_inits(bs, stk):
+    if (not pairp(bs)):
+        return stk
+    elif (pairp(head(bs)) and pairp(tail(head(bs)))):
+        return xae_xat_bnd_inits(tail(bs), append(tail(head(bs)), stk))
+    else:
+        return xae_xat_bnd_inits(tail(bs), stk)
+
+# Pushes the refinement predicates of `(x T pred)` parameters onto a worklist.
+def xae_xat_push_param_preds(ps, stk):
+    if (not pairp(ps)):
+        return stk
+    elif (pairp(head(ps)) and pairp(tail(head(ps))) and pairp(tail(tail(head(ps))))):
+        return xae_xat_push_param_preds(tail(ps), append(tail(tail(head(ps))), stk))
+    else:
+        return xae_xat_push_param_preds(tail(ps), stk)
+
+# Checks the binders of every `match` / `recv-match` clause pattern and pushes each clause's guard and body
+# expressions onto a worklist.
+def xae_xat_cls_exprs(cls, stk):
+    if (not pairp(cls)):
+        return stk
+    elif pairp(head(cls)):
+        _p = xae_xat_chk_pat([head(head(cls))])
+        return xae_xat_cls_exprs(tail(cls), append(tail(head(cls)), stk))
+    else:
+        return xae_xat_cls_exprs(tail(cls), stk)
+
+# Walks a trait program (a worklist of forms) structurally, checking the binders of every `let`, `let*`,
+# `par-let`, `lambda`, `bind`, `mv-let`, definition parameter and `match` / `recv-match` pattern, and walking
+# initializers, refinements, guards and bodies as expressions; quoted data is skipped. Mirrors the binders the
+# compiler's Pass B checks.
+def xae_xat_chk_locals(stk) -> bool:
+    if (not pairp(stk)):
+        return True
+    else:
+        f = head(stk)
+        rem = tail(stk)
+        if (not pairp(f)):
+            return xae_xat_chk_locals(rem)
+        else:
+            h = xae_top_head(f)
+            args = (tail(f) if al_truthy(xae_proper_list_p(f)) else None)
+            if (al_equal(h, "quote") or al_equal(h, "quasiquote")):
+                return xae_xat_chk_locals(rem)
+            elif (al_equal(h, "let") or al_equal(h, "let*") or al_equal(h, "par-let")):
+                _b = (xae_xat_chk_bnds(head(args)) if pairp(args) else True)
+                return xae_xat_chk_locals((xae_xat_bnd_inits(head(args), append(tail(args), rem)) if pairp(args) else rem))
+            elif (al_equal(h, "lambda") or al_equal(h, "bind") or al_equal(h, "mv-let")):
+                _b = (xae_xat_chk_params(head(args)) if pairp(args) else True)
+                return xae_xat_chk_locals((xae_xat_push_param_preds(head(args), append(tail(args), rem)) if pairp(args) else rem))
+            elif (al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local")):
+                if (pairp(args) and pairp(tail(args))):
+                    _b = xae_xat_chk_params(head(tail(args)))
+                    return xae_xat_chk_locals(xae_xat_push_param_preds(head(tail(args)), append(tail(tail(args)), rem)))
+                else:
+                    return xae_xat_chk_locals(rem)
+            elif al_equal(h, "match"):
+                return xae_xat_chk_locals((cons(head(args), xae_xat_cls_exprs(tail(args), rem)) if pairp(args) else rem))
+            elif al_equal(h, "recv-match"):
+                return xae_xat_chk_locals(xae_xat_cls_exprs(args, rem))
+            else:
+                return xae_xat_chk_locals(append((f if al_truthy(xae_proper_list_p(f)) else None), rem))
+
+# Lowercase names of the top-level `defmacro` forms of a program.
+def xae_trait_macro_names(forms, acc):
+    if (not pairp(forms)):
+        return acc
+    elif (al_equal(xae_top_head(head(forms)), "defmacro") and
+        pairp(tail(head(forms))) and
+        symbolp(head(tail(head(forms)))) and
+        (not (head(tail(head(forms))) is None))):
+        return xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(str(head(tail(head(forms))))), True))
+    else:
+        return xae_trait_macro_names(tail(forms), acc)
+
+# First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
+def xae_trait_macro_hit_ms(ms, tlow: str, mset):
+    if (not pairp(ms)):
+        return None
+    elif (pairp(head(ms)) and
+        symbolp(head(head(ms))) and
+        (not (head(head(ms)) is None)) and
+        (string_downcase(str(head(head(ms)))) in mset)):
+        return cons(string_downcase(str(head(head(ms)))), tlow)
+    else:
+        return xae_trait_macro_hit_ms(tail(ms), tlow, mset)
+
+# Rejects a trait method named like a user macro before the macros expand, with the compiler's diagnostic: the
+# macro would silently rewrite every call of the method into its expansion.
+def xae_trait_chk_macros(forms, mset) -> bool:
+    if (not pairp(forms)):
+        return True
+    elif (al_equal(xae_top_head(head(forms)), "trait") and
+        pairp(tail(head(forms))) and
+        pairp(head(tail(head(forms)))) and
+        symbolp(head(head(tail(head(forms)))))):
+        hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(str(head(head(tail(head(forms)))))), mset)
+        if (hit is None):
+            return xae_trait_chk_macros(tail(forms), mset)
+        else:
+            return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with the definition of " + head(hit) + " in this unit"))
+    else:
+        return xae_trait_chk_macros(tail(forms), mset)
+
 # Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -18889,6 +19285,11 @@ def xae_eval_program(forms0, genv):
     expanded0 = head(mpr)
     privmap = tail(mpr)
     _pchk0 = (xae_mod_chk_all_privs_pre(expanded0, privmap) if al_truthy(hasm) else True)
+    _tmac = (
+        xae_trait_chk_macros(expanded0, xae_trait_macro_names(expanded0, {}))
+        if (al_truthy(hasmac) and al_truthy(xae_has_trait_p(expanded0)))
+        else True
+    )
     expanded1 = (
         xae_norm_f64_lits(xae_mac_run_waves(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0))
         if al_truthy(xae_has_defmacro_p(expanded0))
@@ -18916,7 +19317,7 @@ def xae_eval_program(forms0, genv):
         if al_eq(al_at(genv, 17), sym("check-maps"))
         else g1
     )
-    v, ng = xae_eval_forms_loop(expanded, g2, None)
+    v, ng = xae_eval_forms_loop(xae_trait_order(expanded), g2, None)
     smap2 = xae_genv_structs(ng)
     if ((not (smap2.get(sym("__xat_any_gen")) is None)) or
         (not (smap2.get(sym("__xat_any_trait")) is None))):

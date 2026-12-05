@@ -116,6 +116,14 @@
           ((< (simtimer-fire-ms item) (simtimer-fire-ms (car q))) (rev-append acc (cons item q)))
           (t (timer-insert item (cdr q) (cons (car q) acc)))))
 
+  ;; Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+  (def- sat-add-nonneg ((a i64) (b i64)) -> i64
+    (if (fx> b (fx- 1152921504606846975 a)) 1152921504606846975 (fx+ a b)))
+
+  ;; Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+  (def- sat-add-signed ((a i64) (b i64)) -> i64
+    (if (fx>= b 0) (sat-add-nonneg a b) (fx+ a b)))
+
   ;; Start at a nonnegative virtual millisecond timestamp.
   (def sim-clock-new ((start i64)) -> SimClock
     (make-SimClock (if (< start 0) 0 start) 0 nil))
@@ -127,9 +135,9 @@
   (def sim-clock-schedule-at ((clk SimClock) (at-ms i64) (node str) (tag sym) (payload str)) -> SimClock
     (let* ((now (simclock-now-ms clk)) (fire (if (< at-ms now) now at-ms)) (seq (simclock-next-seq clk)))
       (make-SimClock now (+ seq 1) (timer-insert (make-SimTimer fire seq node tag payload) (simclock-queue clk) nil))))
-  ;; Schedule relative to now; negative delays are immediate.
+  ;; Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
   (def sim-clock-schedule ((clk SimClock) (delay i64) (node str) (tag sym) (payload str)) -> SimClock
-    (sim-clock-schedule-at clk (+ (sim-clock-now clk) (if (< delay 0) 0 delay)) node tag payload))
+    (sim-clock-schedule-at clk (sat-add-nonneg (sim-clock-now clk) (if (< delay 0) 0 delay)) node tag payload))
   ;; Pop one timer and jump to its deadline; empty queues return nil without changing time.
   (def sim-clock-pop ((clk SimClock)) -> (pair (? SimTimer) SimClock)
     (let ((q (simclock-queue clk)))
@@ -145,9 +153,10 @@
   (def chaos-clock-cancel ((clk SimClock) (seq i64)) -> SimClock
     (make-SimClock (simclock-now-ms clk) (simclock-next-seq clk)
       (timer-remove-seq seq (simclock-queue clk) nil)))
-  ;; Advance monotonically without discarding overdue timers.
+  ;; Advance monotonically without discarding overdue timers, saturating at i64 max.
   (def sim-clock-advance ((clk SimClock) (delta i64)) -> SimClock
-    (make-SimClock (+ (sim-clock-now clk) (if (< delta 0) 0 delta)) (simclock-next-seq clk) (simclock-queue clk)))
+    (make-SimClock (sat-add-nonneg (sim-clock-now clk) (if (< delta 0) 0 delta))
+      (simclock-next-seq clk) (simclock-queue clk)))
 
   ;; Percent probabilities and inclusive latency bounds; reorder adds extra latency.
   (struct FaultConfig (drop-pct i64) (dup-pct i64) (min-delay-ms i64) (max-delay-ms i64) (reorder-pct i64))
@@ -199,9 +208,9 @@
     (record (make-SimWorld (simworld-now-ms w) (simworld-step w) (simworld-next-seq w) (simworld-rng w) (simworld-cfg w)
       (simworld-queue w) (simworld-partitions w) (simworld-crashed w) (put (simworld-clock-skew w) node skew) (simworld-trace-rev w))
       'skew node node (str skew)))
-  ;; Local perceived time may be negative; only the global clock is monotonic.
+  ;; Local perceived time may be negative; positive overflow saturates at i64 max.
   (def sim-world-node-time ((w SimWorld) (node str)) -> i64
-    (+ (sim-world-now w) (get-or (simworld-clock-skew w) node 0)))
+    (sat-add-signed (sim-world-now w) (get-or (simworld-clock-skew w) node 0)))
   ;; Block a directed link, without blocking reverse traffic.
   (def chaos-partition-oneway ((w SimWorld) (a str) (b str)) -> SimWorld
     (record (set-parts w (put (simworld-partitions w) (link-key a b) t)) 'partition-oneway a b ""))
@@ -252,19 +261,25 @@
   (def- set-queue ((w SimWorld) (q (list SimEvent)) (rng ChaosRng) (seq i64)) -> SimWorld
     (make-SimWorld (simworld-now-ms w) (simworld-step w) seq rng (simworld-cfg w) q
       (simworld-partitions w) (simworld-crashed w) (simworld-clock-skew w) (simworld-trace-rev w)))
-  ;; Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans.
+  ;; Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+  ;; clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
   (def- sample-delay ((rng ChaosRng) (cfg FaultConfig)) -> (pair i64 ChaosRng)
-    (let* ((p (chaos-rng-range rng (faultconfig-min-delay-ms cfg) (faultconfig-max-delay-ms cfg)))
+    (let* ((lo (faultconfig-min-delay-ms cfg))
+           (hi0 (faultconfig-max-delay-ms cfg))
+           (hi (if (fx>= (fx- hi0 lo) 1152921504606846975) (fx- hi0 1) hi0))
+           (p (chaos-rng-range rng lo hi))
            (r (chaos-rng-prob (cdr p) (faultconfig-reorder-pct cfg))))
       (if (car r)
-        (let* ((span (+ (- (faultconfig-max-delay-ms cfg) (faultconfig-min-delay-ms cfg)) 1))
-               (extra (chaos-rng-range (cdr r) span (* span 4))))
-          (cons (+ (car p) (car extra)) (cdr extra)))
+        (let* ((span (fx+ (fx- hi lo) 1))
+               (extra-hi (if (fx> span 288230376151711743) 1152921504606846975 (fx* span 4)))
+               (extra (chaos-rng-range (cdr r) span extra-hi)))
+          (cons (sat-add-nonneg (car p) (car extra)) (cdr extra)))
         (cons (car p) (cdr r)))))
   ;; Enqueue a message at an absolute deadline with a fresh deterministic identity.
   (def- enqueue-msg ((w SimWorld) (a str) (b str) (payload str) (delay i64) (rng ChaosRng)) -> SimWorld
     (let ((seq (simworld-next-seq w)))
-      (set-queue w (event-insert (make-SimEvent (+ (sim-world-now w) delay) seq 'msg a b payload) (simworld-queue w) nil) rng (+ seq 1))))
+      (set-queue w (event-insert (make-SimEvent (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)) seq 'msg a b payload)
+        (simworld-queue w) nil) rng (+ seq 1))))
   ;; Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
   (def sim-world-send ((w SimWorld) (a str) (b str) (payload str)) -> SimWorld
     (if (or (chaos-is-crashed w a) (chaos-is-crashed w b) (chaos-is-partitioned w a b))
@@ -282,7 +297,7 @@
   (def sim-world-schedule-timer ((w SimWorld) (delay i64) (node str) (payload str)) -> SimWorld
     (if (chaos-is-crashed w node) (record w 'drop node node payload)
       (let ((seq (simworld-next-seq w)))
-        (set-queue w (event-insert (make-SimEvent (+ (sim-world-now w) (if (< delay 0) 0 delay)) seq 'timer node node payload)
+        (set-queue w (event-insert (make-SimEvent (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)) seq 'timer node node payload)
           (simworld-queue w) nil) (simworld-rng w) (+ seq 1)))))
   ;; Dispatch exactly one queue entry. nil means empty OR blocked; callers inspect pending count to continue.
   (def sim-world-step ((w SimWorld)) -> (pair (? SimEvent) SimWorld)
@@ -316,8 +331,9 @@
     (init (fn (i64 SimWorld) (pair s SimWorld))) (step-fn (fn (SimEvent s SimWorld) (pair s SimWorld)))
     (inv (fn (s SimWorld) (? str)))) -> CheckResult
     (if (<= n 0) (make-CheckResult t -1 0 nil "")
-      (let* ((p (init seed (sim-world-new seed cfg))) (fail (run-seed seed steps (car p) (cdr p) step-fn inv)))
-        (if (null fail) (seeds-loop (+ seed 1) (- n 1) steps cfg init step-fn inv) fail))))
+      (let* ((p (init seed (sim-world-new seed cfg))) (fail (run-seed seed steps (car p) (cdr p) step-fn inv))
+             (next-seed (if (fx= seed 1152921504606846975) -1152921504606846976 (fx+ seed 1))))
+        (if (null fail) (seeds-loop next-seed (- n 1) steps cfg init step-fn inv) fail))))
   ;; Workload transitions and invariant are pure callbacks; nil diagnostic means invariant holds.
   (def (chaos-check-seeds s) ((seed i64) (n i64) (steps i64) (cfg FaultConfig)
     (init (fn (i64 SimWorld) (pair s SimWorld))) (step-fn (fn (SimEvent s SimWorld) (pair s SimWorld)))
@@ -338,7 +354,7 @@
         (cond ((and hit (eq (faultop-kind op) 'drop)) (fault-queue (cdr q) op out))
               ((and hit (eq (faultop-kind op) 'delay))
                 (let ((d (faultop-param op)))
-                  (fault-queue (cdr q) op (event-insert (make-SimEvent (+ (simevent-deliver-ms ev) (if (< d 0) 0 d))
+                  (fault-queue (cdr q) op (event-insert (make-SimEvent (sat-add-nonneg (simevent-deliver-ms ev) (if (< d 0) 0 d))
                     (simevent-seq ev) (simevent-kind ev) (simevent-src ev) (simevent-dst ev) (simevent-payload ev)) out nil))))
               (t (fault-queue (cdr q) op (event-insert ev out nil)))))))
   ;; Apply one explicit injection now; schedule timing belongs to chaos-schedule-step, not this primitive.
@@ -485,7 +501,7 @@
     (parts (map str bool)) (q (list ProxyPending)) (seq i64) (stats ChaosProxyStats)) -> sym (!io !actors !try)
     (let* ((drained (drain-downs nodes dead)) (live-nodes (car drained)) (dead-nodes (cdr drained))
            (now (wall-ms)) (f (flush now q live-nodes dead-nodes parts stats)) (pending (car f)) (st (cdr f))
-           (wait (if (null pending) 5000 (let ((d (- (proxypending-due-ms (car pending)) now))) (if (<= d 0) 1 d)))))
+           (wait (if (null pending) 5000 (let ((d (- (proxypending-due-ms (car pending)) now))) (cond ((<= d 0) 1) ((> d 5000) 5000) (t d))))))
       (recv-match
         ((list 'down p _reason) :when (pidp p)
           (let ((next (evict-dead-keys (map-keys live-nodes) p live-nodes dead-nodes)))
@@ -529,7 +545,7 @@
                         (proxy-loop (cdr delay) cfg live-nodes dead-nodes parts pending seq
                           (deliver live-nodes dead-nodes parts st a b payload))
                         (proxy-loop (cdr delay) cfg live-nodes dead-nodes parts
-                          (pending-insert (make-ProxyPending (+ (wall-ms) (car delay)) seq a b payload) pending nil) (+ seq 1)
+                          (pending-insert (make-ProxyPending (sat-add-nonneg (wall-ms) (car delay)) seq a b payload) pending nil) (+ seq 1)
                           (make-ChaosProxyStats (chaosproxystats-delivered st) (chaosproxystats-dropped st)
                             (chaosproxystats-partitioned st) (+ (chaosproxystats-delayed st) 1)
                             (chaosproxystats-dropped-dead st))))))))))

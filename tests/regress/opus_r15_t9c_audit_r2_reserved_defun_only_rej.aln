@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 round-2 review (Neon e2cdf750) #3: a program of plain `defun` forms needs no macro expansion, so the
+;; trait passes never ran and a `__xat_` definition slipped through (and, linked beside a trait unit, stood in for
+;; its impl helper). The expansion gate now also asks `xa-tr-needs-p`, so the reserved-name check always runs.
+(defun __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 777)
+(defun main () -> i64 (__xat_impl_ord_i64_cmp 9 2))

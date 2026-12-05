@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1146 fns, 0 structs | 79 effectful]
+// [Alien pure view (ts) | 1150 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -22034,6 +22034,11 @@ function xalT9cParseParams(ps: unknown, what: string, seen: ReadonlyMap<string, 
       const low = stringDowncase(al_str(head(p)));
       if (seen.has(low)) {
         return cons(null, ("Trait error: duplicate parameter " + low + " in " + what));
+      } else if (al_equal(low, "result")) {
+        return cons(
+          null,
+          ("Trait error: " + what + " may not name a parameter result (result names the return value in contracts)")
+        );
       } else {
         return xalT9cParseParams(tail(ps), what, mapPut(seen, low, true), cons(p, acc));
       }
@@ -22759,6 +22764,41 @@ function xalT9cSubstContract(e: unknown, psub: ReadonlyMap<string, unknown>, tsu
   }
 }
 
+/** Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract. */
+// local
+function xalT9cHex(v: bigint): string {
+  return al_sub("0123456789abcdef", v, al_wrap((v + 1n)));
+}
+
+/**
+ * Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+ * doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+ */
+// local
+function xalT9cZencLoop(s: string, i: bigint, n: bigint, acc: string): string {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    return xalT9cZencLoop(s, al_wrap((i + 1n)), n, (acc + ((c === 122n) ? "zz" : ((((c >= 97n) && (c <= 122n)) || ((c >= 48n) && (c <= 57n))) ? al_sub(s, i, al_wrap((i + 1n))) : ("z" + xalT9cHex(al_div(c, 16n)) + xalT9cHex(al_mod(c, 16n)))))));
+  }
+}
+
+/** Z-encoded component of a generated name. */
+// local
+function xalT9cZenc(s: string): string {
+  return xalT9cZencLoop(s, 0n, al_len(s), "");
+}
+
+/**
+ * The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
+ * function the compiled binary calls.
+ */
+// local
+function xalT9cImplName(tlow: string, ty: string, mlow: string): string {
+  return stringToSymbol(("__xat_impl_" + xalT9cZenc(tlow) + "_" + xalT9cZenc(ty) + "_" + xalT9cZenc(mlow)));
+}
+
 /**
  * Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
  * trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
@@ -22790,7 +22830,7 @@ function xalT9cLowerMember(mem: unknown, trec: readonly unknown[], tlow: string,
         const psub = xalT9cContractSub(al_at(tm, 1n), al_at(mr, 1n), new Map());
         const targets = xalT9cContractTargets(al_at(mr, 1n), new Map());
         const tcs = head(xalT9cScList(al_at(tm, 3n), psub, tsub, targets, 0n, null));
-        const nm = stringToSymbol(("__xat_impl_" + tlow + "_" + ctys + "_" + mlow));
+        const nm = xalT9cImplName(tlow, ctys, mlow);
         return cons(
           true,
           cons(
@@ -22997,7 +23037,7 @@ function xalT9cInstName(fname: string, tys: readonly string[], acc: string): str
   if ((tys === null)) {
     return (al_str(fname) + "__xat" + acc);
   } else {
-    return xalT9cInstName(fname, tail(tys), (acc + "_" + head(tys)));
+    return xalT9cInstName(fname, tail(tys), (acc + "_" + xalT9cZenc(head(tys))));
   }
 }
 
@@ -23690,7 +23730,7 @@ function xalT9cRwTraitCall(e: unknown, hn: string, env: ReadonlyMap<string, unkn
       } else if ((!(al_at(ctx, 2n)).has((tlow + "/" + rty)))) {
         return cons(null, ("Trait error: missing impl of trait " + tlow + " for " + rty));
       } else {
-        return cons(true, [cons(stringToSymbol(("__xat_impl_" + tlow + "_" + rty + "_" + hn)), al_at(ar, 0n)), rt]);
+        return cons(true, [cons(xalT9cImplName(tlow, rty, hn), al_at(ar, 0n)), rt]);
       }
     })());
   }
@@ -23752,7 +23792,7 @@ function xalT9cInstSuffix(cs: readonly unknown[], sol: ReadonlyMap<string, strin
     } else if ((!(al_truthy(xalT9cHasAllImplsP(trList, ty, impls))))) {
       return cons(null, ("Trait error: missing impl: " + ty + " does not implement trait " + head(trList)));
     } else {
-      return xalT9cInstSuffix(tail(cs), sol, impls, (acc + "_" + ty));
+      return xalT9cInstSuffix(tail(cs), sol, impls, (acc + "_" + xalT9cZenc(ty)));
     }
   }
 }

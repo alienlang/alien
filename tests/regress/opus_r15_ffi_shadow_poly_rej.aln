@@ -43,16 +43,12 @@
     t
     (and (fx= (car (build path obj (car sets))) 0) (builds-all-p path obj (cdr sets)))))
 
-;; `t` when source `s`, written to `path`, is refused under every flag set with a diagnostic containing `diag`.
-(def- case-diag-p ((path str) (obj str) (s str) (diag str) (sets (list (list str)))) -> bool (!fs !exec)
+;; `t` when source `s`, written to `path`, is rejected for a dynamic effect under every flag set.
+(def- case-rejects-p ((path str) (obj str) (s str) (sets (list (list str)))) -> bool (!fs !exec)
   (let* ((_w (write-file path s))
-         (ok (rejects-all-p path obj diag sets))
+         (ok (rejects-all-p path obj "function effect dynamic exceeds expected ()" sets))
          (_u (sys-unlink path)))
     ok))
-
-;; `t` when source `s`, written to `path`, is rejected as dynamic under every flag set.
-(def- case-rejects-p ((path str) (obj str) (s str) (sets (list (list str)))) -> bool (!fs !exec)
-  (case-diag-p path obj s "function effect dynamic exceeds expected ()" sets))
 
 ;; `t` when source `s`, written to `path`, builds under every flag set.
 (def- case-builds-p ((path str) (obj str) (s str) (sets (list (list str)))) -> bool (!fs !exec)
@@ -76,9 +72,9 @@
          (res (list
                 ;; (list pinc) for a `(list (fn ... !e))` param, with `list` bound by extern-c.
                 (case-rejects-p path obj (src d1 lst lbody "(list pinc)") sets)
-                ;; (cons pinc nil) for the same param, with `cons` bound by extern-c: the foreign signature makes
-                ;; this one a type error before the effect analysis runs, so it was never a live bypass.
-                (case-diag-p path obj (src d3 lst lbody "(cons pinc nil)") "Type error in bad:" sets)
+                ;; `i64` FFI params admit BigInts, so `(cons pinc nil)` no longer hits an early fixnum type error.
+                ;; It must still fail the pure-lambda check rather than infer effects from the builtin constructor.
+                (case-rejects-p path obj (src d3 lst lbody "(cons pinc nil)") sets)
                 ;; (vec pinc) for a `(vec (fn ... !e))` param, with `vec` bound by extern-c.
                 (case-rejects-p path obj (src d2 "(vec (fn (i64) i64 !e))" "(+ x (len fs))" "(vec pinc)") sets)
                 ;; (cons pinc 1) for a `(pair (fn ... !e) i64)` param, with `cons` bound by extern-c.
