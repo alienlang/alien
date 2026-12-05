@@ -29,7 +29,9 @@
 
   ;; Turn state constants matching IDLE / MEASURE_PENDING / PATCH_PENDING.
   (def TURN-IDLE () -> i64 0)
+  ;; Turn state: staged, waiting for the host's AMMR measurement answer.
   (def TURN-MEASURE-PENDING () -> i64 1)
+  ;; Turn state: staged patch emitted, waiting for commit or abort.
   (def TURN-PATCH-PENDING () -> i64 2)
 
   ;; Pure application callbacks defining init, update, view, render-row, and text measurer.
@@ -277,24 +279,25 @@
       ((= (car (car revs)) nid) (cons (cons nid rev) (cdr revs)))
       (t (cons (car revs) (put-staged-host-rev (cdr revs) nid rev)))))
 
-  ;; Check whether async pair (kind . id) exists in pending-async list.
-  (def- async-in-list? ((k i64) (id i64) (xs (list (pair i64 i64)))) -> bool
-    (if (null xs)
-      nil
-      (let ((h (car xs)))
-        (if (and (= (car h) k) (= (cdr h) id))
-          t
-          (async-in-list? k id (cdr xs))))))
-
-  ;; Remove async pair (kind . id) from pending-async list.
+  ;; Remove async pair (kind . id) from the pending-async list: Some(rest) when
+  ;; it was pending, None when it was never issued or already consumed, so
+  ;; callers can drop forged or duplicate completions (R15 H-8; mirrors the
+  ;; bool-returning async_remove in am_runtime.c).
   (def- remove-async ((k i64) (id i64) (xs (list (pair i64 i64)))
-                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+                      (acc (list (pair i64 i64)))) -> (res/Option (list (pair i64 i64)))
     (if (null xs)
-      (reverse acc)
+      (res/None)
       (let ((h (car xs)))
         (if (and (= (car h) k) (= (cdr h) id))
-          (append (reverse acc) (cdr xs))
+          (res/Some (append (reverse acc) (cdr xs)))
           (remove-async k id (cdr xs) (cons h acc))))))
+
+  ;; True iff async pair (kind . id) is in xs.
+  (def- async-member? ((k i64) (id i64) (xs (list (pair i64 i64)))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (= (car (car xs)) k) (= (cdr (car xs)) id)) t)
+      (t (async-member? k id (cdr xs)))))
 
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
   (def- register-effects ((effs (list ui/Effect)) (pend (list (pair i64 i64)))
@@ -387,17 +390,27 @@
                (ev-cep (cod/u32-bits (cod/amevrecord-arg3 ev))))
            (if (not (= ev-cep cep))
              (res/Ok acc)
-             (let ((pend1 (remove-async k id (batchacc-pending-async acc) nil))
-                   (cons1 (append (batchacc-consumed-async acc) (list (cons k id)))))
-               (let ((acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
-                                          (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
-                                          (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
-                                          (batchacc-list-states acc) (batchacc-scroll-states acc)
-                                          (batchacc-host-revs acc) (batchacc-text-edits acc)
-                                          (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
-                                          pend1 cons1
-                                          (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
-                 (apply-update spec ev acc1))))))
+             ;; Only a completion for an effect that was already committed and
+             ;; delivered before this batch began, and is still pending in it,
+             ;; runs update(). An unissued, duplicate or replayed completion,
+             ;; or one naming an effect emitted earlier in this same batch (not
+             ;; yet delivered to the host), is dropped with no receipt and no
+             ;; state change (R15 H-8, Neon HIGH-1).
+             (match (if (async-member? k id (appruntime-pending-async rt))
+                      (remove-async k id (batchacc-pending-async acc) nil)
+                      (res/None))
+               ((res/None) (res/Ok acc))
+               ((res/Some pend1)
+                (let* ((cons1 (append (batchacc-consumed-async acc) (list (cons k id))))
+                       (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                            (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                            (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                            (batchacc-list-states acc) (batchacc-scroll-states acc)
+                                            (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                            (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
+                                            pend1 cons1
+                                            (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+                  (apply-update spec ev acc1)))))))
         ((not allow-ui)
          (res/Ok acc))
         ((not (= (cod/u32-bits (cod/amevrecord-arg3 ev)) vep))
@@ -552,10 +565,13 @@
              (id (cod/u32-bits (cod/amevrecord-arg1 ev)))
              (ev-cep (cod/u32-bits (cod/amevrecord-arg3 ev))))
         (if (or (not (or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT))))
-                (not (= ev-cep (appruntime-committed-code-epoch rt))))
+                (not (= ev-cep (appruntime-committed-code-epoch rt)))
+                ;; Quarantine retires exactly one issued completion; an unissued
+                ;; or already-consumed (kind, id) is rejected (R15 H-8).
+                (res/none-p (remove-async k id (appruntime-pending-async rt) nil)))
           (res/Err (p/AM-ERR-INVALID))
           (let* ((tok (+ (appruntime-pending-token rt) 1))
-                 (pend1 (remove-async k id (appruntime-pending-async rt) nil))
+                 (pend1 (res/some-val (remove-async k id (appruntime-pending-async rt) nil)))
                  (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
                                            (appruntime-committed-frame-seq rt) nil)))
             (match (cod/encode-ambp pkt)

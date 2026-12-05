@@ -867,8 +867,191 @@ public final class AndroidPulseFeedSmoke {
         /* 10. Sol Remediation Regression Suite (H-1, H-2, H-3, H-4, H-6, H-8, H-10, M-4) */
         testSolRemediationSuite(counterBc, pulseBc);
 
-        System.out.println("[PASS] AndroidPulseFeedSmoke: ALL 10 suites passed under -Xcheck:jni ("
+        /* 11. R15 M-6: Pass 2 never targets ids destroyed later in the same patch */
+        testR15DestroyedTargets();
+
+        System.out.println("[PASS] AndroidPulseFeedSmoke: ALL 11 suites passed under -Xcheck:jni ("
             + (AlienJniBridge.nativeIsReleaseBuild() ? "RELEASE" : "DEV") + " build)");
+    }
+
+    /* ===================================================================== */
+    /* 11. R15 M-6: Pass 2 skips frame/window/scroll ops on destroyed ids    */
+    /* ===================================================================== */
+
+    /**
+     * Backend proxy that behaves like a real view backend: a frame, list-window
+     * or scroll call whose id has no live view (or whose view cannot scroll) is
+     * recorded as a violation instead of being silently ignored the way
+     * HeadlessAndroidBackend ignores unknown ids.
+     */
+    private static AlienViewBackend strictBackend(final HeadlessAndroidBackend inner,
+                                                  final AtomicInteger violations) {
+        return (AlienViewBackend) java.lang.reflect.Proxy.newProxyInstance(
+            AlienViewBackend.class.getClassLoader(), new Class<?>[] {AlienViewBackend.class},
+            new java.lang.reflect.InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args)
+                        throws Throwable {
+                    String name = m.getName();
+                    boolean frame = name.equals("setFrame");
+                    boolean window = name.equals("setListWindow");
+                    boolean scroll = name.equals("scrollTo") || name.equals("scrollRestore");
+                    if (frame || window || scroll) {
+                        HeadlessAndroidBackend.HeadlessNode n = inner.getNode((Long) args[0]);
+                        if (n == null
+                                || (window && n.kind != AmProtocol.VIEW_LAZY_LIST)
+                                || (scroll && n.kind != AmProtocol.VIEW_LAZY_LIST
+                                    && n.kind != AmProtocol.VIEW_SCROLL_VIEW)) {
+                            violations.incrementAndGet();
+                        }
+                    }
+                    try {
+                        return m.invoke(inner, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            });
+    }
+
+    private static void applyStrict(byte[] patch, String label, long liveId, int liveKind) {
+        AlienViewReconciler rec = new AlienViewReconciler();
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        AtomicInteger violations = new AtomicInteger();
+        rec.applyValidated(rec.validatePatch(patch, 16), strictBackend(backend, violations));
+        check(violations.get() == 0, label + ": Pass 2 targeted a destroyed or wrong-kind id");
+        HeadlessAndroidBackend.HeadlessNode n = backend.getNode(1);
+        if (liveKind < 0) {
+            check(n == null, label + ": destroyed id 1 stays destroyed");
+        } else {
+            check(n != null && n.kind == liveKind, label + ": re-created id 1 has its final kind");
+        }
+        check(backend.getNode(liveId) != null, label + ": root survives");
+    }
+
+    private static void testR15DestroyedTargets() {
+        /* Root BOX 2 keeps every candidate tree non-empty. */
+        applyStrict(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_LAZY_LIST)
+                .listWindow(1, 42, 10, 0, 0, 640, 6400, 0, 0, 0, 0)
+                .setFrame(1, 0, 0, 1600, 800)
+                .destroy(1)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
+            "LIST_WINDOW + SET_FRAME then DESTROY", 2, -1);
+        applyStrict(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_SCROLL_VIEW)
+                .setFrame(1, 0, 0, 1600, 800)
+                .scrollTo(1, 160, 1)
+                .destroy(1)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
+            "SCROLL_TO then DESTROY", 2, -1);
+        applyStrict(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_SCROLL_VIEW)
+                .scrollRestore(1, 0, 1)
+                .destroy(1)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
+            "SCROLL_RESTORE then DESTROY", 2, -1);
+        applyStrict(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_LAZY_LIST)
+                .listWindow(1, 42, 10, 0, 0, 640, 6400, 0, 0, 0, 0)
+                .destroy(1)
+                .create(1, AmProtocol.VIEW_BOX)
+                .insertChild(2, 1, 0)
+                .setFrame(1, 0, 0, 1600, 800)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
+            "LIST_WINDOW then re-create as BOX", 2, AmProtocol.VIEW_BOX);
+        applyStrict(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_SCROLL_VIEW)
+                .scrollTo(1, 160, 1)
+                .destroy(1)
+                .create(1, AmProtocol.VIEW_TEXT)
+                .insertChild(2, 1, 0)
+                .setFrame(1, 0, 0, 1600, 800)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
+            "SCROLL_TO then re-create as TEXT", 2, AmProtocol.VIEW_TEXT);
+        testR15SameIdReincarnation();
+        System.out.println("[PASS] 11. R15 M-6 + Neon MEDIUM-1: Pass 2 skips setFrame/setListWindow/scrollTo on destroyed, re-kinded or re-created ids");
+    }
+
+    /**
+     * Neon MEDIUM-1: CREATE -> op -> DESTROY -> CREATE of the SAME id and kind. Neither the
+     * destroyed incarnation's Pass 1 evidence nor its queued Pass 2 frame/scroll ops may apply
+     * to the new incarnation.
+     */
+    private static void testR15SameIdReincarnation() {
+        /* SCROLL_TO queued for the destroyed incarnation is never replayed. */
+        AlienViewReconciler rec = new AlienViewReconciler();
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        rec.applyValidated(rec.validatePatch(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_SCROLL_VIEW)
+                .scrollTo(1, 160, 1)
+                .destroy(1)
+                .create(1, AmProtocol.VIEW_SCROLL_VIEW)
+                .insertChild(2, 1, 0)
+                .setFrame(1, 0, 0, 1600, 800)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1), 16), backend);
+        HeadlessAndroidBackend.HeadlessNode sv = backend.getNode(1);
+        check(sv != null && sv.scrollTargetYQ4 == 0L && sv.scrollJumpSeq == 0L,
+            "MEDIUM-1: re-created SCROLL_VIEW receives no stale SCROLL_TO");
+
+        /* SET_FRAME queued for the destroyed incarnation is never replayed. */
+        rec = new AlienViewReconciler();
+        backend = new HeadlessAndroidBackend();
+        rec.applyValidated(rec.validatePatch(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_BOX)
+                .setFrame(1, 16, 32, 320, 480)
+                .destroy(1)
+                .create(1, AmProtocol.VIEW_BOX)
+                .insertChild(2, 1, 0)
+                .setFrame(1, 0, 0, 640, 160)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1), 16), backend);
+        HeadlessAndroidBackend.HeadlessNode box = backend.getNode(1);
+        check(box != null && box.setFrameCalls == 1L && box.xQ4 == 0 && box.wQ4 == 640,
+            "MEDIUM-1: re-created node receives only its own SET_FRAME");
+
+        /* A destroyed TEXT_FIELD's PROP_TEXT cannot pair a new incarnation's PROP_TEXT_REV. */
+        AlienViewReconciler rec3 = new AlienViewReconciler();
+        try {
+            rec3.validatePatch(new AmbpBuilder()
+                .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+                .create(1, AmProtocol.VIEW_TEXT_FIELD)
+                .setPropI32(1, AmProtocol.PROP_FIELD_ID, 7)
+                .setPropStr(1, AmProtocol.PROP_TEXT, "stale")
+                .destroy(1)
+                .create(1, AmProtocol.VIEW_TEXT_FIELD)
+                .insertChild(2, 1, 0)
+                .setPropI32(1, AmProtocol.PROP_FIELD_ID, 7)
+                .setPropI32(1, AmProtocol.PROP_TEXT_REV, 1)
+                .setFrame(1, 0, 0, 1600, 320)
+                .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1), 16);
+            throw new AssertionError("MEDIUM-1: unpaired PROP_TEXT_REV on a re-created TEXT_FIELD accepted");
+        } catch (AlienViewReconciler.PatchValidationException expected) {
+            check(expected.getMessage().contains("PROP_TEXT_REV without paired PROP_TEXT"),
+                "MEDIUM-1: re-created TEXT_FIELD rejected for its own unpaired PROP_TEXT_REV: "
+                    + expected.getMessage());
+        }
+        /* Control: the same patch with the new incarnation's own paired TEXT is accepted. */
+        rec3 = new AlienViewReconciler();
+        rec3.validatePatch(new AmbpBuilder()
+            .create(2, AmProtocol.VIEW_BOX).setRoot(2).setFrame(2, 0, 0, 1600, 1600)
+            .create(1, AmProtocol.VIEW_TEXT_FIELD)
+            .setPropI32(1, AmProtocol.PROP_FIELD_ID, 7)
+            .setPropStr(1, AmProtocol.PROP_TEXT, "stale")
+            .destroy(1)
+            .create(1, AmProtocol.VIEW_TEXT_FIELD)
+            .insertChild(2, 1, 0)
+            .setPropI32(1, AmProtocol.PROP_FIELD_ID, 7)
+            .setPropStr(1, AmProtocol.PROP_TEXT, "fresh")
+            .setPropI32(1, AmProtocol.PROP_TEXT_REV, 1)
+            .setFrame(1, 0, 0, 1600, 320)
+            .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1), 16);
     }
 
     /* ===================================================================== */

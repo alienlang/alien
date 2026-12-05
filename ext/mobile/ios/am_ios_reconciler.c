@@ -97,6 +97,10 @@ struct AmIosHost {
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, deferred_destroy;
+  /* Liveness token of the innermost API frame that must touch the host after
+   * a turn returns; destroy_now() clears it so that frame can tell the host
+   * was freed by a deferred destroy inside the turn (R15 M-4). */
+  bool *liveness;
 #ifdef IOS_HAS_OWNER_THREAD
   pthread_t owner_thread;
 #endif
@@ -729,6 +733,19 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
         rc = AM_ERR_INVALID;
         break;
       }
+      /* Range-check every geometry field BEFORE deriving the logical base:
+       * the raw wire origin/content_h are arbitrary int64 values, and
+       * validate_final() only runs after this op has been folded in. These
+       * are the same exact-equality and bound rules validate_final()
+       * enforces on the final shadow (R15 H-2). */
+      if (op.total > AM_MAX_LAZY_TOTAL || op.item_h < AM_LAZY_ITEM_H_MIN ||
+          op.item_h > AM_LAZY_ITEM_H_MAX || op.first > op.end ||
+          op.end > op.total || op.end - op.first > AM_MAX_LAZY_ROWS ||
+          op.content_h != (int64_t)op.total * op.item_h ||
+          op.origin != (int64_t)op.first * op.item_h) {
+        rc = AM_ERR_INVALID;
+        break;
+      }
       bool provenance_reset =
           reset || n->list.list_id == 0U || n->list.scroll_gen != op.scroll_gen ||
           n->list.jump_seq != op.jump_seq;
@@ -803,6 +820,61 @@ static int callback_result(AmIosHost *h, int rc) {
   return AM_OK;
 }
 
+/* Commit-boundary replay of OP_LIST_WINDOW / OP_SCROLL_TO /
+ * OP_SCROLL_RESTORE (second Pass 2 loop). last_create[k] / last_lw[k] hold
+ * 1 + the stream index of the last CREATE / LIST_WINDOW of candidate node k
+ * (0 = none). An op runs only for the incarnation of its id that survives the
+ * patch (it comes after that id's last CREATE) and with the right kind, and
+ * only the last LIST_WINDOW of a list is projected; by then every row CREATE,
+ * INSERT and raw SET_FRAME has run (Neon MEDIUM-2, R15 C-2). */
+static int pass2_windows(AmIosHost *host, const PatchHeader *h,
+                         const ShadowTree *cand, const uint8_t *buf,
+                         size_t len, const uint32_t *last_create,
+                         const uint32_t *last_lw) {
+  int rc = AM_OK;
+  size_t pos = AM_AMBP_HDR_SIZE;
+  for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
+    AmBpOp op;
+    if (am_ambp_next_op(buf, len, &pos, &op) != AM_OK)
+      return AM_IOS_ERR_HOST_APPLY;
+    if (op.op != AM_BP_LIST_WINDOW && op.op != AM_BP_SCROLL_TO &&
+        op.op != AM_BP_SCROLL_RESTORE)
+      continue;
+    int32_t k = node_index(cand, op.node_id);
+    if (k < 0 || i + 1U < last_create[k])
+      continue; /* destroyed later in this patch, maybe re-created */
+    const ShadowNode *n = &cand->nodes[k];
+    if (op.op == AM_BP_LIST_WINDOW) {
+      if (n->kind != AM_VIEW_LAZY_LIST || i + 1U != last_lw[k])
+        continue;
+      rc = host->ops.list_window(host->ops_ctx, op.node_id, &n->list);
+      for (uint32_t c = 0; c < n->child_count && rc == AM_OK; ++c) {
+        const ShadowNode *row = node_find_c(cand, n->children[c]);
+        if (row == NULL) {
+          rc = AM_ERR_INVALID;
+          break;
+        }
+        int64_t py =
+            n->list.window_origin_y_q4 - n->list.logical_base_y_q4 + row->y;
+        if (py < AM_Q4_COORD_MIN || py > AM_Q4_COORD_MAX) {
+          rc = AM_ERR_INVALID;
+          break;
+        }
+        rc = host->ops.set_frame(host->ops_ctx, row->node_id, row->x,
+                                 (int32_t)py, row->w, row->h);
+      }
+    } else {
+      if (n->kind != AM_VIEW_LAZY_LIST && n->kind != AM_VIEW_SCROLL_VIEW)
+        continue;
+      rc = host->ops.scroll_to(host->ops_ctx, op.node_id, op.target,
+                               op.jump_seq, n->list.bind_incarnation,
+                               op.op == AM_BP_SCROLL_RESTORE);
+    }
+    rc = callback_result(host, rc);
+  }
+  return rc;
+}
+
 static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
                  const uint8_t *buf, size_t len) {
   int rc = AM_OK;
@@ -812,15 +884,29 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
     if (rc != AM_OK)
       return rc;
   }
+  uint32_t *marks = NULL;
+  if (cand->count != 0U) {
+    marks = (uint32_t *)ios_calloc((size_t)cand->count * 2U, sizeof(uint32_t));
+    if (marks == NULL)
+      return AM_IOS_ERR_HOST_APPLY;
+  }
+  uint32_t *last_create = marks;
+  uint32_t *last_lw = marks != NULL ? marks + cand->count : NULL;
   size_t pos = AM_AMBP_HDR_SIZE;
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
     AmBpOp op;
-    if (am_ambp_next_op(buf, len, &pos, &op) != AM_OK)
-      return AM_IOS_ERR_HOST_APPLY;
+    if (am_ambp_next_op(buf, len, &pos, &op) != AM_OK) {
+      rc = AM_IOS_ERR_HOST_APPLY;
+      break;
+    }
     switch (op.op) {
-    case AM_BP_CREATE:
+    case AM_BP_CREATE: {
+      int32_t k = node_index(cand, op.node_id);
+      if (k >= 0)
+        last_create[k] = i + 1U;
       rc = host->ops.create_view(host->ops_ctx, op.node_id, (AmViewKind)op.a);
       break;
+    }
     case AM_BP_SET_ROOT:
       rc = host->ops.set_root(host->ops_ctx, op.node_id);
       break;
@@ -871,38 +957,25 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
                                op.h);
       break;
     case AM_BP_LIST_WINDOW: {
-      const ShadowNode *n = node_find_c(cand, op.node_id);
-      rc = host->ops.list_window(host->ops_ctx, op.node_id, &n->list);
-      if (rc == AM_OK)
-        for (uint32_t k = 0; k < n->child_count && rc == AM_OK; ++k) {
-          const ShadowNode *row = node_find_c(cand, n->children[k]);
-          int64_t py =
-              n->list.window_origin_y_q4 - n->list.logical_base_y_q4 + row->y;
-          if (py < AM_Q4_COORD_MIN || py > AM_Q4_COORD_MAX) {
-            rc = AM_ERR_INVALID;
-            break;
-          }
-          rc = host->ops.set_frame(host->ops_ctx, row->node_id, row->x,
-                                   (int32_t)py, row->w, row->h);
-        }
+      /* Deferred to pass2_windows(): rows may be created after this op and
+       * the id may be destroyed and re-created later in the patch. */
+      int32_t k = node_index(cand, op.node_id);
+      if (k >= 0)
+        last_lw[k] = i + 1U;
       break;
     }
     case AM_BP_SCROLL_TO:
-      rc = host->ops.scroll_to(
-          host->ops_ctx, op.node_id, op.target, op.jump_seq,
-          node_find_c(cand, op.node_id)->list.bind_incarnation, false);
-      break;
     case AM_BP_SCROLL_RESTORE:
-      rc = host->ops.scroll_to(
-          host->ops_ctx, op.node_id, op.target, op.jump_seq,
-          node_find_c(cand, op.node_id)->list.bind_incarnation, true);
-      break;
+      break; /* Deferred to pass2_windows() with the list windows. */
     default:
       rc = AM_ERR_INVALID;
       break;
     }
     rc = callback_result(host, rc);
   }
+  if (rc == AM_OK && pos == len)
+    rc = pass2_windows(host, h, cand, buf, len, last_create, last_lw);
+  ios_free(marks);
   if (rc == AM_OK && pos == len && present_seen) {
     AmIosPresentation entries[AM_IOS_MAX_PRESENT_DEPTH];
     for (uint32_t i = 0; i < cand->present_count; ++i) {
@@ -956,6 +1029,13 @@ static int measure_once(AmIosHost *host, const AmMeasureEnvelope *m,
                                 am_rd_u16(q + qp + 6), am_rd_i32(q + qp + 8),
                                 am_rd_i32(q + qp + 12), am_rd_u16(q + qp + 16),
                                 q + qp + 20, sl, &w, &hh);
+    /* measure_text asked to destroy the host: stop measuring and never feed
+     * this round to the core; finish_turn aborts the turn and frees the host
+     * once the turn has unwound (Neon HIGH-2). */
+    if (host->deferred_destroy) {
+      rc = AM_IOS_ERR_HOST_APPLY;
+      break;
+    }
     if (rc == AM_OK &&
         (w < 0 || hh < 0 || w > AM_Q4_COORD_MAX || hh > AM_Q4_COORD_MAX))
       rc = AM_ERR_INVALID;
@@ -979,6 +1059,8 @@ static int measure_once(AmIosHost *host, const AmMeasureEnvelope *m,
 static void destroy_now(AmIosHost *h) {
   if (!h)
     return;
+  if (h->liveness)
+    *h->liveness = false;
   tree_clear(&h->live);
   ios_free(h->pending_scrolls);
   if (h->app)
@@ -1042,11 +1124,11 @@ int am_ios_host_register_aot(AmIosHost *h, const AmAotVTable *v) {
   return am_app_register_aot(h->app, v);
 }
 
-int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
-                            bool *need_reset) {
-  int guard = owner_status(h);
-  if (guard != AM_OK)
-    return guard;
+/* Pass 1, Pass 2 and the live-tree swap for one patch. The caller holds
+ * apply_in_progress for the whole call and frees a host whose destroy was
+ * deferred by a callback only after the turn has unwound. */
+static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
+                              bool *need_reset) {
   if (need_reset)
     *need_reset = false;
   if (!e || !e->patch_bytes)
@@ -1058,8 +1140,6 @@ int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
   int rc = pass1(h, e->patch_bytes, e->patch_len, &ph, &cand);
   if (rc != AM_OK)
     return rc;
-  bool outer = h->apply_in_progress;
-  h->apply_in_progress = true;
   rc = pass2(h, &ph, &cand, e->patch_bytes, e->patch_len);
   if (rc == AM_OK && e->measure_env_gen != 0U &&
       e->measure_env_gen != h->measure_env_gen)
@@ -1079,16 +1159,32 @@ int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
       if (h->live.nodes[i].list.bind_incarnation > h->next_bind_incarnation)
         h->next_bind_incarnation = h->live.nodes[i].list.bind_incarnation;
   }
-  if (!outer) {
-    h->apply_in_progress = false;
-    if (h->deferred_destroy)
-      destroy_now(h);
-  }
   return rc;
 }
 
-static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
-                       AmMeasureEnvelope *m) {
+int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
+                            bool *need_reset) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (need_reset)
+    *need_reset = false;
+  /* A patch applied from inside a host callback (a UIKit op or measure_text)
+   * would replace the live tree under the turn that is running (Neon HIGH-2). */
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  h->apply_in_progress = true;
+  int rc = apply_patch_locked(h, e, need_reset);
+  h->apply_in_progress = false;
+  if (h->deferred_destroy)
+    destroy_now(h);
+  return rc;
+}
+
+/* Measure rounds, patch apply and commit/abort of one staged turn; runs with
+ * apply_in_progress held by finish_turn. */
+static int finish_turn_locked(AmIosHost *h, int rc, AmPatchEnvelope *p,
+                              AmMeasureEnvelope *m) {
   uint32_t rounds = 0;
   while (rc == AM_STATUS_MEASURE_PENDING) {
     if (++rounds > 16U) {
@@ -1104,27 +1200,34 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
   }
   if (rc != AM_STATUS_PATCH_PENDING)
     return rc;
-  h->apply_in_progress = true;
   bool reset = false;
-  int ar = am_ios_host_apply_patch(h, p, &reset);
-  int out;
+  int ar = apply_patch_locked(h, p, &reset);
   if (ar != AM_OK) {
     am_app_abort(h->app, p->pending_token,
                  reset ? AM_ABORT_HOST_RESET : AM_ABORT_VALIDATION);
-    out = ar;
-  } else {
-    out = am_app_commit(h->app, p->pending_token);
-    if (out == AM_OK) {
-      h->committed_view_epoch = am_app_committed_view_epoch(h->app);
-      h->committed_frame_seq = am_app_committed_frame_seq(h->app);
-      retire_scroll_acks(h, p);
-    }
+    return ar;
   }
+  int out = am_app_commit(h->app, p->pending_token);
+  if (out == AM_OK) {
+    h->committed_view_epoch = am_app_committed_view_epoch(h->app);
+    h->committed_frame_seq = am_app_committed_frame_seq(h->app);
+    retire_scroll_acks(h, p);
+  }
+  return out;
+}
+
+/* Run the rest of a staged turn as ONE host callback window: every
+ * measure_text and UIKit callback sees apply_in_progress, so a re-entrant
+ * apply, step, reload or viewport call is refused with AM_ERR_BUSY and a
+ * destroy is deferred until the turn has unwound (Neon HIGH-2). Callers must
+ * not touch h after a turn during which it may have been destroyed. */
+static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
+                       AmMeasureEnvelope *m) {
+  h->apply_in_progress = true;
+  int out = finish_turn_locked(h, rc, p, m);
   h->apply_in_progress = false;
-  if (h->deferred_destroy) {
+  if (h->deferred_destroy)
     destroy_now(h);
-    return ar == AM_OK ? AM_OK : ar;
-  }
   return out;
 }
 int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) {
@@ -1150,6 +1253,10 @@ int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n,
     return guard;
   if (!h->app || !b)
     return AM_ERR_INVALID;
+  /* A reload issued from inside a host callback would start a nested turn
+   * and apply a second patch over the one being applied (R15 M-4). */
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
   AmPatchEnvelope p;
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
@@ -1161,11 +1268,17 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
                                          const uint8_t *r, size_t rn,
                                          const uint8_t *vp, size_t vn,
                                          uint8_t mac[32]) {
+  /* The host MAC is an output on every path: never leave caller garbage in
+   * it when the request is refused before reaching the core. */
+  if (mac != NULL)
+    am_memset(mac, 0, 32);
   int guard = owner_status(h);
   if (guard != AM_OK)
     return guard;
   if (!h->app || !a || !r)
     return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
   AmPatchEnvelope p;
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
@@ -1229,9 +1342,14 @@ static int send_viewport_impl(AmIosHost *h, int32_t w, int32_t hh, int32_t st,
   int guard = owner_status(h);
   if (guard != AM_OK)
     return guard;
-  if (w < 0 || hh < 0 || st < 0 || sb < 0 || scale < AM_SCALE_Q4_MIN ||
-      scale > AM_SCALE_Q4_MAX)
+  if (w < 0 || hh < 0 || st < 0 || sb < 0 || w > AM_Q4_COORD_MAX ||
+      hh > AM_Q4_COORD_MAX || st > AM_Q4_COORD_MAX || sb > AM_Q4_COORD_MAX ||
+      scale < AM_SCALE_Q4_MIN || scale > AM_SCALE_Q4_MAX)
     return AM_ERR_INVALID;
+  /* Refuse before touching display scale or the measurement environment:
+   * the step below would be refused anyway inside a host callback. */
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
   uint16_t flags = request_reset ? AM_EV_FLAG_REQUEST_RESET : 0U;
   if (h->display_scale_q4 != scale) {
     if (h->committed_frame_seq != 0U) {
@@ -1294,6 +1412,10 @@ int am_ios_host_send_scroll_provenance(
       (n->kind == AM_VIEW_LAZY_LIST && n->list.scroll_gen != gen) ||
       live_jump != jump_seq)
     return AM_IOS_ERR_STALE_EVENT;
+  /* Inside a host callback the step is refused: do not stage a pending
+   * scroll sample that no event will ever carry. */
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
   PendingScroll *pending = NULL;
   if (n->kind == AM_VIEW_LAZY_LIST) {
     pending = pending_get(h, n->list.list_id);
@@ -1358,13 +1480,37 @@ int am_ios_host_send_text_change(AmIosHost *h, uint32_t id, uint32_t hd,
   if (guard != AM_OK)
     return guard;
   const ShadowNode *n = event_node(h, id, AM_EV_TEXT_CHANGE, hd, ep);
-  if (!n || n->kind != AM_VIEW_TEXT_FIELD || !s || !am_utf8_valid(s, sl) ||
-      rev == 0U || (rev & 1U) || rev <= n->local_text_rev ||
-      rev <= n->committed_text_rev)
+  /* An emptied field may legitimately report (NULL, 0); only a NULL buffer
+   * with a non-zero length is malformed (R15 M-4). */
+  if (!n || n->kind != AM_VIEW_TEXT_FIELD || (s == NULL && sl != 0U) ||
+      (sl != 0U && !am_utf8_valid(s, sl)) || rev == 0U || (rev & 1U) ||
+      rev <= n->local_text_rev || rev <= n->committed_text_rev)
     return AM_IOS_ERR_STALE_EVENT;
-  ((ShadowNode *)n)->local_text_rev = rev;
-  return send_event(h, AM_EV_TEXT_CHANGE, id, hd, ts, 0, (int32_t)rev, 0,
-                    (int32_t)ep, 0, 0, s, sl);
+  /* Burn the revision only once the turn succeeded: a refused or failed step
+   * (BUSY, OOM, a trapping update, a rejected patch) leaves rev reusable for
+   * a retry. The applied patch replaces the live shadow tree, so the node is
+   * looked up again, and only within the same view epoch (node ids are only
+   * stable inside one epoch). A host destroyed by a callback inside the turn
+   * is never touched again (R15 M-4). */
+  bool alive = true;
+  bool *outer = h->liveness;
+  h->liveness = &alive;
+  uint32_t epoch = h->committed_view_epoch;
+  int rc = send_event(h, AM_EV_TEXT_CHANGE, id, hd, ts, 0, (int32_t)rev, 0,
+                      (int32_t)ep, 0, 0, s, sl);
+  if (!alive) {
+    if (outer != NULL)
+      *outer = false;
+    return rc;
+  }
+  h->liveness = outer;
+  if (rc == AM_OK && h->committed_view_epoch == epoch) {
+    ShadowNode *live = node_find(&h->live, id);
+    if (live != NULL && live->kind == AM_VIEW_TEXT_FIELD &&
+        rev > live->local_text_rev)
+      live->local_text_rev = rev;
+  }
+  return rc;
 }
 int am_ios_host_send_text_submit(AmIosHost *h, uint32_t id, uint32_t hd,
                                  uint32_t ep, uint32_t rev, const uint8_t *s,
