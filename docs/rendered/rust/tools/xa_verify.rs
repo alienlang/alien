@@ -10052,23 +10052,55 @@ pub fn xan_s_gcd_norm_loop(act: Val, bank: Val, bn: Val, srev: Val, out_act: Val
     }
 }
 
-/// Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
-/// Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+/// Pack two small term IDs and their relative unit sign into a disjoint key range.
+/// The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+// local
+fn xan_s_cs_unit_pair_key(p: (i64, i64), q: (i64, i64), fallback: Vec<Val>) -> Val {
+    let v = head(p);
+    let w = head(q);
+    let c = tail(p);
+    let d = tail(q);
+    if ((v >= 0) &&
+        (v < w) &&
+        (w < 134217728) &&
+        (al_eq(c, 1) || al_eq(c, -1)) &&
+        (al_eq(d, 1) || al_eq(d, -1))) {
+        let k = al_wrap(((if al_eq(c, d) { 54043195528445952 } else { 36028797018963968 }) + al_wrap((al_wrap((v * 134217728)) + w))));
+        if al_eq(c, 1) {
+            k
+        } else {
+            al_wrap((-1 - k))
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
 // local
 fn xan_s_cs_key(cs: Vec<Val>) -> Val {
-    if (pairp(cs) && tail(cs).is_none()) {
+    if cs.is_none() {
+        cs
+    } else {
         let p = head(cs);
-        let v = head(p);
-        let c = tail(p);
-        if (c == 1) {
-            v
-        } else if (c == -1) {
-            al_wrap((-1 - v))
+        let tail_2 = tail(cs);
+        if tail_2.is_none() {
+            let v = head(p);
+            let c = tail(p);
+            if ((v < 0) || (v >= 36028797018963968)) {
+                cs
+            } else if al_eq(c, 1) {
+                v
+            } else if al_eq(c, -1) {
+                al_wrap((-1 - v))
+            } else {
+                cs
+            }
+        } else if tail(tail_2).is_none() {
+            xan_s_cs_unit_pair_key(p, head(tail_2), cs)
         } else {
             cs
         }
-    } else {
-        cs
     }
 }
 
@@ -11155,11 +11187,6 @@ pub fn xan_s_prove_lia_only_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms
     }
 }
 
-/// Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas).
-pub fn xan_s_prove_lia_only(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val) -> Val {
-    xan_s_prove_lia_only_ex(hyps_le, hyps_teq, all_tids, terms, xan_s_classify_nl(all_tids, terms))
-}
-
 /// Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation.
 pub fn xan_s_find_vlen_id(tids: Val, terms: Val, v: Val) -> Val {
     if tids.is_none() {
@@ -11178,8 +11205,8 @@ pub fn xan_s_find_vlen_id(tids: Val, terms: Val, v: Val) -> Val {
     }
 }
 
-/// Add vector read-over-write / read-over-make edges verified by LIA bounds proofs (exact int vecs only, NEVER f32vec!)
-pub fn xan_s_cc_add_vec_axioms(tids: Val, all_tids: Val, hyps_le: Val, hyps_teq: Val, terms: Val, adj: Val) -> Val {
+/// Add exact integer-vector edges using the same nonlinear inventory for every bound proof in this VC.
+pub fn xan_s_cc_add_vec_axioms(tids: Val, all_tids: Val, hyps_le: Val, hyps_teq: Val, terms: Val, nl_info: Val, adj: Val) -> Val {
     if tids.is_none() {
         adj
     } else {
@@ -11207,8 +11234,8 @@ pub fn xan_s_cc_add_vec_axioms(tids: Val, all_tids: Val, hyps_le: Val, hyps_teq:
                     vec![sym("refl"), i]
                 } else {
                     {
-                        let clt = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_sub(xan_lin_var(i), xan_lin_var(j)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms);
-                        let cgt = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_sub(xan_lin_var(j), xan_lin_var(i)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms);
+                        let clt = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_sub(xan_lin_var(i), xan_lin_var(j)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info);
+                        let cgt = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_sub(xan_lin_var(j), xan_lin_var(i)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info);
                         if ((!clt.is_none()) && (!cgt.is_none())) {
                             vec![sym("lia-eq"), clt, cgt]
                         } else {
@@ -11217,15 +11244,15 @@ pub fn xan_s_cc_add_vec_axioms(tids: Val, all_tids: Val, hyps_le: Val, hyps_teq:
                     }
                 };
                 if ((!vlen_id.is_none()) && (!eq_ij.is_none())) {
-                    let c_ge0 = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_var(i), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms);
-                    let c_lt = xan_s_prove_lia_only(cons(xan_lin_sub(xan_lin_var(vlen_id), xan_lin_var(i)), hyps_le), hyps_teq, all_tids, terms);
+                    let c_ge0 = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_var(i), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info);
+                    let c_lt = xan_s_prove_lia_only_ex(cons(xan_lin_sub(xan_lin_var(vlen_id), xan_lin_var(i)), hyps_le), hyps_teq, all_tids, terms, nl_info);
                     if ((!c_ge0.is_none()) && (!c_lt.is_none())) {
-                        xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, xan_s_adj_add(adj, tid, x, vec![sym("vec-ref-set-same"), eq_ij, vlen_id, c_ge0, c_lt]))
+                        xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, xan_s_adj_add(adj, tid, x, vec![sym("vec-ref-set-same"), eq_ij, vlen_id, c_ge0, c_lt]))
                     } else {
-                        xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                        xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
                     }
                 } else {
-                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
                 }
             } else if (al_eq(al_at(ds, 0), sym("app")) &&
                 pairp(al_at(ds, 1)) &&
@@ -11234,18 +11261,18 @@ pub fn xan_s_cc_add_vec_axioms(tids: Val, all_tids: Val, hyps_le: Val, hyps_teq:
                 (xan_proper_list_len(al_at(ds, 2)) == 2)) {
                 let n = nth(0, al_at(ds, 2));
                 let x = nth(1, al_at(ds, 2));
-                let c_ge0 = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_var(j), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms);
-                let c_lt = xan_s_prove_lia_only(cons(xan_lin_sub(xan_lin_var(n), xan_lin_var(j)), hyps_le), hyps_teq, all_tids, terms);
+                let c_ge0 = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_var(j), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info);
+                let c_lt = xan_s_prove_lia_only_ex(cons(xan_lin_sub(xan_lin_var(n), xan_lin_var(j)), hyps_le), hyps_teq, all_tids, terms, nl_info);
                 if ((!c_ge0.is_none()) && (!c_lt.is_none())) {
-                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, xan_s_adj_add(adj, tid, x, vec![sym("vec-ref-make"), c_ge0, c_lt]))
+                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, xan_s_adj_add(adj, tid, x, vec![sym("vec-ref-make"), c_ge0, c_lt]))
                 } else {
-                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                    xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
                 }
             } else {
-                xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
             }
         } else {
-            xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+            xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
         }
     }
 }
@@ -11364,7 +11391,7 @@ pub fn xan_prove_refutation_core(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, nex
     let buckets = xan_s_cc_build_buckets(all_tids, terms);
     let adj0 = xan_s_cc_init_hyps(hyps_teq, HashMap::new());
     let adj1 = xan_s_cc_add_struct_projs(all_tids, terms, adj0);
-    let adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, adj1);
+    let adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj1);
     let adj3 = xan_s_cc_saturate_buckets(buckets, terms, adj2, 5);
     let cc_hit = al_or(xan_s_cc_check_tne(hyps_tne, adj3), || xan_s_cc_check_disjoint(all_tids, terms, adj3));
     if (!cc_hit.is_none()) {
@@ -19539,18 +19566,37 @@ fn xan_st_solver_keys() -> bool {
     let unit = tail(xan_lin_var(vmax));
     let nonunit = vec![cons(0, 1152921504606846976)];
     let mixed = vec![cons(0, -1), cons(1, 1)];
+    let same = vec![cons(0, -1), cons(1, -1)];
+    let edge = vec![cons(134217726, 1), cons(134217727, -1)];
+    let wide = vec![cons(134217727, 1), cons(134217728, -1)];
     let hyps = vec![xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)];
     let first = xan_s_load_hyps(hyps, 0, HashMap::new(), None);
-    if al_eq(xan_s_cs_key(unit), vmax) {
-        if al_eq(xan_s_cs_opposite_key(vmax), xan_fx_min()) {
-            if al_eq(xan_s_cs_opposite_key(xan_fx_min()), vmax) {
-                if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
-                    if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
-                        if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
-                            if (xan_s_cs_opposite_key(xan_s_cs_key(mixed)) == vec![cons(0, 1), cons(1, -1)]) {
-                                if al_eq(head(first), 1) {
-                                    if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
-                                        xan_st_direct_cg()
+    if (xan_s_cs_key(unit) == unit) {
+        if (xan_s_cs_opposite_key(xan_s_cs_key(unit)) == vec![cons(vmax, -1)]) {
+            if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
+                if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
+                    if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
+                        if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key(vec![cons(0, 1), cons(1, -1)])) {
+                            if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key(vec![cons(0, 1), cons(1, 1)])) {
+                                if (!(al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))) {
+                                    if numberp(xan_s_cs_key(edge)) {
+                                        if (xan_s_cs_key(wide) == wide) {
+                                            if (xan_s_cs_key(vec![cons(36028797018963968, 1)]) == vec![cons(36028797018963968, 1)]) {
+                                                if al_eq(head(first), 1) {
+                                                    if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
+                                                        xan_st_direct_cg()
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
