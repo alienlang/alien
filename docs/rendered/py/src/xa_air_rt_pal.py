@@ -509,19 +509,6 @@ def xa_air_rt_pal_core_routines():
         ],
         [
             sym("routine"),
-            "rt_pal_madvise",
-            [[sym("addr"), sym("i64")], [sym("sz"), sym("i64")], [sym("advice"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("impl"),
-                [sym("apple"), [sym("ret"), 0]],
-                [sym("portable"), [sym("ret"), [sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]]
-            ]
-        ],
-        [
-            sym("routine"),
             "rt_pal_mmap_file_ro",
             [[sym("fd"), sym("i64")], [sym("sz"), sym("i64")]],
             sym("->"),
@@ -4108,6 +4095,267 @@ def xa_air_rt_pal_ffi_routines():
                 ],
                 [sym("store"), sym("f64"), [sym("i64->ptr"), sym("addr")], 0, sym("x")],
                 [sym("ret"), [None]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_alloc_buf",
+            [[sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<="), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095], -4096]],
+                        [sym("m"), sym("i64"), [sym("call"), "rt_pal_mmap_anon", sym("sz")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [None]]]
+                    ],
+                    [sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_free_buf",
+            [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("p"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<="), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [[sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095], -4096]]],
+                    [sym("call"), "rt_pal_munmap", sym("p"), sym("sz")],
+                    [sym("ret"), [None]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_sys_fd_read_ptr",
+            [[sym("fdv"), sym("val")], [sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fd"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("fdv")]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("p"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                [
+                    sym("let"),
+                    [[sym("r"), sym("i64"), -4]],
+                    [
+                        sym("while"),
+                        [sym("=="), sym("r"), -4],
+                        [sym("set!"), sym("r"), [sym("call"), "rt_pal_read", sym("fd"), sym("p"), sym("n")]]
+                    ],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", sym("r")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_sys_fd_read_exact_ptr",
+            [[sym("fdv"), sym("val")], [sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fd"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("fdv")]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("p"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                [
+                    sym("let"),
+                    [[sym("got"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("got"), sym("n")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("r"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_pal_read",
+                                        sym("fd"),
+                                        [sym("+"), sym("p"), sym("got")],
+                                        [sym("-"), sym("n"), sym("got")]
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("=="), sym("r"), -4], [sym("continue")]],
+                            [sym("if"), [sym("<"), sym("r"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", sym("r")]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("r"), 0],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("got"), 0],
+                                    [sym("tailcall"), "rt_ffi_i64_to_val", 0],
+                                    [sym("tailcall"), "rt_ffi_i64_to_val", -1]
+                                ]
+                            ],
+                            [sym("set!"), sym("got"), [sym("+"), sym("got"), sym("r")]]
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", sym("got")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_sys_fd_write_ptr",
+            [[sym("fdv"), sym("val")], [sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fd"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("fdv")]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("p"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                [
+                    sym("let"),
+                    [[sym("sent"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("sent"), sym("n")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("w"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_pal_write",
+                                        sym("fd"),
+                                        [sym("+"), sym("p"), sym("sent")],
+                                        [sym("-"), sym("n"), sym("sent")]
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("=="), sym("w"), -4], [sym("continue")]],
+                            [sym("if"), [sym("<"), sym("w"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", sym("w")]],
+                            [sym("if"), [sym("=="), sym("w"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -5]],
+                            [sym("set!"), sym("sent"), [sym("+"), sym("sent"), sym("w")]]
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", sym("sent")]
+                ]
             ]
         ]
     ]

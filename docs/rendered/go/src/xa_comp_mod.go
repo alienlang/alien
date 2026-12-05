@@ -7060,7 +7060,7 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 		} else {
 			return acc
 		}
-	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168, 179:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168:
 		return xaLeanPushRegreg(op, nth(1, ins), nth(2, ins), acc)
 	case 2, 14, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143:
 		return xaLeanPushRegmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -20125,12 +20125,12 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
 	cmod1 := xaAirPreinternDataLoop(rtModData, cmod0)
-	ur := xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, nil)
-	cmod2 := alHead(ur)
-	uIrs := alTail(ur)
-	rr := xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, nil)
-	cmod3 := alHead(rr)
+	rr := xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod1, nil)
+	cmod2 := alHead(rr)
 	rtIrs := alTail(rr)
+	ur := xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod2, nil)
+	cmod3 := alHead(ur)
+	uIrs := alTail(ur)
 	ipr := xaObjX64InitProgramIr(cmod3, topFn)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
@@ -20204,12 +20204,12 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
 	cmod1 := xaAirPreinternDataLoop(rtModData, cmod0)
 	raTgt := xaAirRaTargetA64()
-	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
-	cmod2 := alHead(ur)
-	uIrs := alTail(ur)
-	rr := xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, nil)
-	cmod3 := alHead(rr)
+	rr := xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod1, raTgt, nil)
+	cmod2 := alHead(rr)
 	rtIrs := alTail(rr)
+	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod2, raTgt, nil)
+	cmod3 := alHead(ur)
+	uIrs := alTail(ur)
 	ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)

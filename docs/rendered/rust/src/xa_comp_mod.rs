@@ -6502,7 +6502,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
                 acc
             }
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 | 179 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
         }
         2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 => {
@@ -19085,12 +19085,12 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let rt_mod_data = xa_air_mod_data(rt_mod);
     let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
     let cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0);
-    let ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, None);
-    let cmod2 = head(ur);
-    let u_irs = tail(ur);
-    let rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, None);
-    let cmod3 = head(rr);
+    let rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod1, None);
+    let cmod2 = head(rr);
     let rt_irs = tail(rr);
+    let ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod2, None);
+    let cmod3 = head(ur);
+    let u_irs = tail(ur);
     let ipr = xa_obj_x64_init_program_ir(cmod3, top_fn);
     let modf = head(ipr);
     let init_ir = tail(ipr);
@@ -19170,12 +19170,12 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, HashMap::new());
     let cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0);
     let ra_tgt = xa_air_ra_target_a64();
-    let ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None);
-    let cmod2 = head(ur);
-    let u_irs = tail(ur);
-    let rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, None);
-    let cmod3 = head(rr);
+    let rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod1, ra_tgt, None);
+    let cmod2 = head(rr);
     let rt_irs = tail(rr);
+    let ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod2, ra_tgt, None);
+    let cmod3 = head(ur);
+    let u_irs = tail(ur);
     let ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map);
     let modf = head(ipr);
     let init_ir = tail(ipr);
