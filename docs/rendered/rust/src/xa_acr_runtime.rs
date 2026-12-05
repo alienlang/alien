@@ -2055,7 +2055,6 @@ fn xa_acr_rt_core_routines() -> Val {
                     ]
                 ],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0, 0],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 123000]], 0, 0],
                 vec![
                     sym("if"),
                     vec![
@@ -13982,35 +13981,6 @@ fn xa_acr_rt_abi_routines() -> Val {
         ],
         vec![
             sym("routine"),
-            "rt_acr_mv_nohuge",
-            vec![vec![sym("base"), sym("i64")], vec![sym("end"), sym("i64")]],
-            sym("->"),
-            None,
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("impl"),
-                vec![
-                    sym("linux-kernel"),
-                    vec![
-                        sym("if"),
-                        vec![
-                            sym("and"),
-                            vec![sym("!="), sym("base"), 0],
-                            vec![sym("u>"), sym("end"), sym("base")],
-                            vec![
-                                sym("=="),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_opt_sbworker"]], 0],
-                                0
-                            ]
-                        ],
-                        vec![sym("sys-void"), sym("madvise"), sym("base"), vec![sym("-"), sym("end"), sym("base")], 15]
-                    ]
-                ],
-                vec![sym("portable"), vec![sym("ret")]]
-            ]
-        ],
-        vec![
-            sym("routine"),
             "rt_acr_mv_old_bump",
             vec![vec![sym("sz0"), sym("i64")]],
             sym("->"),
@@ -14076,13 +14046,6 @@ fn xa_acr_rt_abi_routines() -> Val {
                                 sym("if"),
                                 vec![sym("=="), vec![sym("call"), "rt_w1s_old_try_init", sym("isz")], 0],
                                 vec![sym("ret"), 0]
-                            ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 123000]],
-                                0,
-                                0
                             ]
                         ]
                     ]
@@ -14253,41 +14216,6 @@ fn xa_acr_rt_abi_routines() -> Val {
                                     vec![sym("u>"), vec![sym("+"), sym("ob"), sym("sz")], sym("oe")]
                                 ],
                                 vec![sym("ret"), 0]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("let*"),
-                        vec![
-                            vec![sym("tc1"), sym("i64"), vec![sym("tc-load"), sym("base")]],
-                            vec![sym("cur_os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]],
-                            vec![
-                                sym("nohuge_tag"),
-                                sym("i64"),
-                                vec![
-                                    sym("xor"),
-                                    sym("cur_os"),
-                                    vec![sym("or"), vec![sym("shl"), vec![sym("tc-load"), sym("gc-major-cnt")], 1], 1]
-                                ]
-                            ]
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("!="),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc1"), 123000]], 0],
-                                sym("nohuge_tag")
-                            ],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_acr_mv_nohuge", sym("cur_os"), vec![sym("tc-load"), sym("old-end")]],
-                                vec![
-                                    sym("store"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc1"), 123000]],
-                                    0,
-                                    sym("nohuge_tag")
-                                ]
                             ]
                         ]
                     ],
@@ -15852,7 +15780,6 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
             vec!["rt_acr_mv_detach", vec!["val"], vec!["i64"]],
             vec!["rt_acr_mv_drop", vec!["i64"], None],
             vec!["rt_acr_mv_pin_ok", vec!["i64"], vec!["i64"]],
-            vec!["rt_acr_mv_nohuge", vec!["i64", "i64"], None],
             vec!["rt_acr_mv_old_bump", vec!["i64"], vec!["i64"]],
             vec!["rt_acr_mv_adopt", vec!["i64"], vec!["val"]],
             vec!["rt_acr_send_move", vec!["val", "val"], vec!["val"]],

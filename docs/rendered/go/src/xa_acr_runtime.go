@@ -2500,13 +2500,6 @@ func xaAcrRtCoreRoutines() any {
 					0,
 				},
 				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 123000}},
-					0,
-					0,
-				},
-				[]any{
 					alSym("if"),
 					[]any{
 						alSym("<="),
@@ -17794,46 +17787,6 @@ func xaAcrRtAbiRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
-			"rt_acr_mv_nohuge",
-			[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("end"), alSym("i64")}},
-			alSym("->"),
-			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("impl"),
-				[]any{
-					alSym("linux-kernel"),
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("!="), alSym("base"), 0},
-							[]any{alSym("u>"), alSym("end"), alSym("base")},
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_opt_sbworker"}},
-									0,
-								},
-								0,
-							},
-						},
-						[]any{
-							alSym("sys-void"),
-							alSym("madvise"),
-							alSym("base"),
-							[]any{alSym("-"), alSym("end"), alSym("base")},
-							15,
-						},
-					},
-				},
-				[]any{alSym("portable"), []any{alSym("ret")}},
-			},
-		},
-		[]any{
-			alSym("routine"),
 			"rt_acr_mv_old_bump",
 			[]any{[]any{alSym("sz0"), alSym("i64")}},
 			alSym("->"),
@@ -17917,13 +17870,6 @@ func xaAcrRtAbiRoutines() any {
 								alSym("if"),
 								[]any{alSym("=="), []any{alSym("call"), "rt_w1s_old_try_init", alSym("isz")}, 0},
 								[]any{alSym("ret"), 0},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 123000}},
-								0,
-								0,
 							},
 						},
 					},
@@ -18180,51 +18126,6 @@ func xaAcrRtAbiRoutines() any {
 									[]any{alSym("u>"), []any{alSym("+"), alSym("ob"), alSym("sz")}, alSym("oe")},
 								},
 								[]any{alSym("ret"), 0},
-							},
-						},
-					},
-					[]any{
-						alSym("let*"),
-						[]any{
-							[]any{alSym("tc1"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
-							[]any{alSym("cur_os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
-							[]any{
-								alSym("nohuge_tag"),
-								alSym("i64"),
-								[]any{
-									alSym("xor"),
-									alSym("cur_os"),
-									[]any{alSym("or"), []any{alSym("shl"), []any{alSym("tc-load"), alSym("gc-major-cnt")}, 1}, 1},
-								},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("!="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc1"), 123000}},
-									0,
-								},
-								alSym("nohuge_tag"),
-							},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("call-void"),
-									"rt_acr_mv_nohuge",
-									alSym("cur_os"),
-									[]any{alSym("tc-load"), alSym("old-end")},
-								},
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc1"), 123000}},
-									0,
-									alSym("nohuge_tag"),
-								},
 							},
 						},
 					},
@@ -20171,7 +20072,6 @@ func xaAcrRtExpectedSigs() any {
 			[]any{"rt_acr_mv_detach", []any{"val"}, []any{"i64"}},
 			[]any{"rt_acr_mv_drop", []any{"i64"}, nil},
 			[]any{"rt_acr_mv_pin_ok", []any{"i64"}, []any{"i64"}},
-			[]any{"rt_acr_mv_nohuge", []any{"i64", "i64"}, nil},
 			[]any{"rt_acr_mv_old_bump", []any{"i64"}, []any{"i64"}},
 			[]any{"rt_acr_mv_adopt", []any{"i64"}, []any{"val"}},
 			[]any{"rt_acr_send_move", []any{"val", "val"}, []any{"val"}},
