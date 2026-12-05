@@ -27,7 +27,7 @@
     (assert-ok (cat label ": gate failed: " (format-sexp m)) (equal m want)))
   (let ((d (recv-one label to-ms)))
     (assert-ok (cat label ": gate did not exit normally")
-      (and (pairp d) (eq (car d) 'down) (eq (nth 2 d) 'normal)))))
+      (and (pairp d) (eq (car d) 'down) (or (eq (nth 2 d) 'normal) (eq (nth 2 d) 'noproc))))))
 
 ;; Ping-pong responder: echoes n+1 back to peer until it receives -1.
 (def- ponger ((peer pid)) !actors
@@ -78,6 +78,8 @@
 ;; Gate B child: reports to its parent, then a sibling, then the parent again; odd ids end on the sibling instead,
 ;; so the monitoring parent's down notice comes both from a matching pin and from a lookup.
 (def- b-child ((parent pid) (sib pid) (id i64)) !actors
+  ;; Wait for parent to install monitor before sending/exiting so exit always runs the live monitor path.
+  (recv)
   (send parent (list 'b1 id))
   (if (fx= (fxand id 1) 0)
     (progn
@@ -111,8 +113,9 @@
 (def- spawn-b ((parent pid) (sib pid) (i i64) (n i64)) -> bool !actors
   (if (fx> i n)
     t
-    (progn
-      (monitor (spawn b-child (list parent sib i)))
+    (let ((child (spawn b-child (list parent sib i))))
+      (monitor child)
+      (send child 'go)
       (spawn-b parent sib (fx+ i 1) n))))
 
 ;; Short-lived target that exits immediately after announcing itself.

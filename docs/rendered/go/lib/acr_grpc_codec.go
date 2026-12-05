@@ -8,8 +8,6 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
-func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -474,7 +472,7 @@ func mdNameLoop(s string, i int64, n int64) bool {
 // True for a non-empty, lowercase gRPC metadata name.
 // local
 func mdNameOk(s string) bool {
-	return alAnd((alLen(s) > 0), func() any { return mdNameLoop(s, 0, alLen(s)) })
+	return ((alLen(s) > 0) && alTruthy(mdNameLoop(s, 0, alLen(s))))
 }
 
 // Check every byte of an ASCII metadata value from i (printable ASCII and space only).
@@ -498,21 +496,17 @@ func mdValueOk(s string) bool {
 // Names an application may never set as custom metadata (transport and gRPC-reserved headers).
 // local
 func mdReserved(k string) bool {
-	return alOr(
-		startsWith(k, "grpc-"),
-		func() any {
-			return (alEqual(k, "content-type") ||
-				alEqual(k, "te") ||
-				alEqual(k, "user-agent") ||
-				alEqual(k, "host") ||
-				alEqual(k, "connection") ||
-				alEqual(k, "keep-alive") ||
-				alEqual(k, "proxy-connection") ||
-				alEqual(k, "transfer-encoding") ||
-				alEqual(k, "upgrade") ||
-				alEqual(k, "content-length"))
-		},
-	)
+	return (alTruthy(startsWith(k, "grpc-")) ||
+		alEqual(k, "content-type") ||
+		alEqual(k, "te") ||
+		alEqual(k, "user-agent") ||
+		alEqual(k, "host") ||
+		alEqual(k, "connection") ||
+		alEqual(k, "keep-alive") ||
+		alEqual(k, "proxy-connection") ||
+		alEqual(k, "transfer-encoding") ||
+		alEqual(k, "upgrade") ||
+		alEqual(k, "content-length"))
 }
 
 // Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
@@ -640,17 +634,9 @@ func pairsToMap(ps []struct{ Head string; Tail string }, acc map[string]string) 
 // True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
 func grpcContentTypeP(ct string) bool {
 	c := stringDowncase(ct)
-	return alOr(
-		alEqual(c, "application/grpc"),
-		func() any {
-			return alOr(
-				startsWith(c, "application/grpc+"),
-				func() any {
-					return startsWith(c, "application/grpc;")
-				},
-			)
-		},
-	)
+	return (alEqual(c, "application/grpc") ||
+		alTruthy(startsWith(c, "application/grpc+")) ||
+		alTruthy(startsWith(c, "application/grpc;")))
 }
 
 // Validated request header block: err is "" when well-formed.
@@ -700,12 +686,8 @@ func wsByteP(c int64) bool {
 // local
 func hvOk(v string) bool {
 	n := alLen(v)
-	return alAnd(
-		hvOkLoop(v, 0, n),
-		func() any {
-			return ((n == 0) || (!(alTruthy(wsByteP(alAt(v, 0))) || alTruthy(wsByteP(alAt(v, alWrap((n - 1))))))))
-		},
-	)
+	return (alTruthy(hvOkLoop(v, 0, n)) &&
+		((n == 0) || (!(alTruthy(wsByteP(alAt(v, 0))) || alTruthy(wsByteP(alAt(v, alWrap((n - 1)))))))))
 }
 
 // True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.

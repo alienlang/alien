@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 9 structs | 103 effectful]
+# [Alien pure view (python) | 190 fns, 9 structs | 105 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2687,11 +2687,43 @@ def acr_http__conn_serve_loop[V, W](fd: int, buf: str, start: int, handler: Call
             else:
                 return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)))
 
-# Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+# RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+# response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+# some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+# is graceful. Returns nil only when that budget ran out.
+# local
+# !caps: !io
+def acr_http__linger_drain(fd: int, first_ms: int) -> bool:
+    first = net.acr_tcp_read_opt(fd, 65536, first_ms)
+    if ((first is None) or al_num_eq(al_len(first), 0)):
+        return True
+    else:
+        return acr_http__linger_drain_loop(fd, al_wrap((sys_time_ns() + 1000000000)))
+
+# Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
+# local
+# !caps: !io
+def acr_http__linger_drain_loop(fd: int, deadline_ns: int) -> bool:
+    left_ms = al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000))
+    if (left_ms <= 0):
+        return None
+    else:
+        chunk = net.acr_tcp_read_opt(fd, 65536, (left_ms if (left_ms < 100) else 100))
+        if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
+            return True
+        else:
+            return acr_http__linger_drain_loop(fd, deadline_ns)
+
+# Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+# answer unless the client already closed), and notifies reaper before exiting.
 # local
 # !caps: (!io !actors !e)
 def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpReaperMsg]) -> str:
-    acr_http__conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")))
+    tag = acr_http__conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")))
+    if (al_eq(tag, sym("eof")) or al_eq(tag, sym("eof-partial"))):
+        None
+    else:
+        acr_http__linger_drain(fd, 0)
     net.acr_tcp_close(fd)
     send(reaper, cons(sym("closed"), cons(self(), None)))
     return sym("ok")
@@ -3265,7 +3297,7 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
 
 # Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 # already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-# keep-alive requests, sends close_notify, and notifies the reaper.
+# keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 # local
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__https_conn_actor[V, W](cfd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
@@ -3277,9 +3309,9 @@ def acr_http__https_conn_actor[V, W](cfd: int, cert_der: str, priv_seed: str, ha
     else:
         final_conn = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1)
         if (not (final_conn is None)):
-            tls.acr_tls_close(final_conn)
-        else:
-            net.acr_tcp_close(cfd)
+            tls.acr_tls_close_notify(final_conn)
+            acr_http__linger_drain(cfd, 20)
+        net.acr_tcp_close(cfd)
         send(reaper, cons(sym("closed"), cons(self(), None)))
         return sym("ok")
 

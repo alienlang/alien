@@ -4,6 +4,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Abort an air-m4b compile on a malformed template table instead of linking wrong code.
@@ -79,10 +88,10 @@ pub fn xa_air_m4b_tmpl_num(s: Val, i: Val, j: Val) -> Val {
 pub fn xa_air_m4b_tmpl_digits_p(s: Val, i: Val, j: Val) -> Val {
     if (i >= j) {
         true
-    } else if al_truthy({
+    } else if al_truthy(&({
         let c = al_at(s, i);
         ((c >= 48) && (c <= 57))
-    }) {
+    })) {
         xa_air_m4b_tmpl_digits_p(s, al_wrap((i + 1)), j)
     } else {
         None
@@ -92,7 +101,7 @@ pub fn xa_air_m4b_tmpl_digits_p(s: Val, i: Val, j: Val) -> Val {
 /// Parse the signed decimal 64-bit data word in [i, j) (at most 19 digits); its value may exceed the fixnum range.
 pub fn xa_air_m4b_tmpl_int(s: Val, i: Val, j: Val) -> Val {
     let d = (if ((i < j) && (al_at(s, i) == 45)) { al_wrap((i + 1)) } else { i });
-    if ((d < j) && (al_wrap((j - d)) <= 19) && al_truthy(xa_air_m4b_tmpl_digits_p(s, d, j))) {
+    if ((d < j) && (al_wrap((j - d)) <= 19) && al_truthy(&(xa_air_m4b_tmpl_digits_p(s, d, j)))) {
         string_to_number((&s[i..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
         xa_air_m4b_tmpl_corrupt()
@@ -197,13 +206,13 @@ pub fn xa_air_m4b_tmpl_records(lut: Val, s: Val, i: Val, n: Val, dict_2: Val, sh
     } else {
         let eol = string_find(s, "\n", i);
         let o2 = (al_at(s, i) == 42);
-        let st = (if al_truthy(o2) { al_wrap((i + 1)) } else { i });
+        let st = (if al_truthy(&(o2)) { al_wrap((i + 1)) } else { i });
         if (eol < al_wrap((st + 3))) {
             xa_air_m4b_tmpl_corrupt()
         } else {
             let name = al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, st));
             let start = al_wrap((al_wrap((st << 4)) + shard));
-            if al_truthy(o2) {
+            if al_truthy(&(o2)) {
                 xa_air_m4b_tmpl_records(lut, s, al_wrap((eol + 1)), n, dict_2, shard, acc, xa_sb_put(name, start, acc2))
             } else {
                 xa_air_m4b_tmpl_records(lut, s, al_wrap((eol + 1)), n, dict_2, shard, xa_sb_put(name, start, acc), acc2)
@@ -275,7 +284,7 @@ pub fn xa_air_m4b_tmpl_index(texts: Val) -> Val {
 /// compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
 pub fn xa_air_m4b_tmpl_find(index: Val, name: Val, mod_: Val) -> Val {
     let o1 = xa_sb_get_val(name, al_at(index, 3));
-    if ((!o1.is_none()) && al_truthy(xa_cmod_o2_p(mod_))) {
+    if ((!o1.is_none()) && al_truthy(&(xa_cmod_o2_p(mod_)))) {
         let o2 = xa_sb_get_val(name, al_at(index, 5));
         if o2.is_none() {
             o1
@@ -298,7 +307,7 @@ pub fn xa_air_m4b_tmpl_align_op_p(op: Val) -> Val {
 pub fn xa_air_m4b_tmpl_align_p(ir: Val) -> Val {
     if ir.is_none() {
         None
-    } else if al_truthy(xa_air_m4b_tmpl_align_op_p(head(head(ir)))) {
+    } else if al_truthy(&(xa_air_m4b_tmpl_align_op_p(head(head(ir))))) {
         true
     } else {
         xa_air_m4b_tmpl_align_p(tail(ir))
@@ -537,7 +546,11 @@ pub fn xa_air_m4b_tmpl_err_roots(names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
-        xa_air_m4b_tmpl_err_roots(tail(names), (if al_truthy(string_eq_at(head(names), 0, "rt_err_")) { cons(head(names), acc) } else { acc }))
+        xa_air_m4b_tmpl_err_roots(tail(names), if al_truthy(&(string_eq_at(head(names), 0, "rt_err_"))) {
+            cons(head(names), acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -551,17 +564,21 @@ pub fn xa_air_m4b_tmpl_reach(wl: Val, visited: Val, recs: Val, als: Val, bclo_tb
     } else {
         let sym_2 = head(wl);
         let rest = tail(wl);
-        if ((!stringp(sym_2)) || al_truthy(xa_sb_has_p(sym_2, visited))) {
+        if ((!stringp(sym_2)) || al_truthy(&(xa_sb_has_p(sym_2, visited)))) {
             xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
         } else {
             let start0 = xa_sb_get_val(sym_2, recs);
             let canon = (if start0.is_none() { xa_sb_get_val(sym_2, als) } else { None });
             let key = (if canon.is_none() { sym_2 } else { canon });
             let start = (if canon.is_none() { start0 } else { xa_sb_get_val(canon, recs) });
-            if ((!canon.is_none()) && al_truthy(xa_sb_has_p(key, visited))) {
+            if ((!canon.is_none()) && al_truthy(&(xa_sb_has_p(key, visited)))) {
                 xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
             } else if start.is_none() {
-                let clo = (if al_truthy(string_eq_at(key, 0, "rt_clo_")) { xa_sb_get_val(key, bclo_tbl) } else { None });
+                let clo = if al_truthy(&(string_eq_at(key, 0, "rt_clo_"))) {
+                    xa_sb_get_val(key, bclo_tbl)
+                } else {
+                    None
+                };
                 xa_air_m4b_tmpl_reach((if clo.is_none() { rest } else { cons(head(clo), rest) }), xa_sb_put(key, true, visited), recs, als, bclo_tbl, index)
             } else {
                 let deps = xa_air_m4b_tmpl_start_deps(index, start, rest);
@@ -580,9 +597,9 @@ pub fn xa_air_m4b_tmpl_reach(wl: Val, visited: Val, recs: Val, als: Val, bclo_tb
 pub fn xa_air_m4b_tmpl_kept(rnames: Val, visited: Val, recs: Val, acc: Val) -> Val {
     if rnames.is_none() {
         acc
-    } else if (!(al_truthy(xa_sb_has_p(head(rnames), visited)))) {
+    } else if (!(al_truthy(&(xa_sb_has_p(head(rnames), visited))))) {
         xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, acc)
-    } else if al_truthy(xa_sb_has_p(head(rnames), recs)) {
+    } else if al_truthy(&(xa_sb_has_p(head(rnames), recs))) {
         xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, cons(head(rnames), acc))
     } else {
         None
@@ -688,7 +705,7 @@ pub fn xa_air_m4b_tmpl_have_p() -> Val {
 /// Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
 /// JIT/sandbox capability still takes the full-runtime path.
 pub fn xa_air_m4b_full_runtime_ref_p(ref_: Val) -> Val {
-    if al_truthy(xa_air_rt_jit_ref_p(ref_)) {
+    if al_truthy(&(xa_air_rt_jit_ref_p(ref_))) {
         ((!(ref_ == "rt_b_xa_jit_call")) && (!(ref_ == "rt_clo_xa_jit_call")))
     } else {
         None
@@ -699,7 +716,7 @@ pub fn xa_air_m4b_full_runtime_ref_p(ref_: Val) -> Val {
 pub fn xa_air_m4b_any_full_runtime_ref_p(refs: Val) -> Val {
     if refs.is_none() {
         None
-    } else if al_truthy(xa_air_m4b_full_runtime_ref_p(head(refs))) {
+    } else if al_truthy(&(xa_air_m4b_full_runtime_ref_p(head(refs)))) {
         true
     } else {
         xa_air_m4b_any_full_runtime_ref_p(tail(refs))
@@ -720,8 +737,8 @@ pub fn xa_air_m4b_mod_uses_jit_p(lmod: Val, bclos: Val) -> Val {
 /// Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 /// A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 pub fn xa_air_m4b_unbacked_jit_roots(refs: Val, bclos: Val, roots: Val) -> Val {
-    if (al_truthy(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", refs)) ||
-        al_truthy(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", bclos))) {
+    if (al_truthy(&(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", refs))) ||
+        al_truthy(&(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", bclos)))) {
         cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots))
     } else {
         roots

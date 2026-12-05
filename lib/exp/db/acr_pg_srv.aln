@@ -1,0 +1,404 @@
+;;; lib/exp/db/acr_pg_srv.aln -- Loopback-only PostgreSQL v3.0 Simple Query wire server over ACR
+;;; Compile with: build/alien --acr --lib-dir lib ...
+;;; M0 security boundary: binds strictly to 127.0.0.1 loopback (rejects non-loopback fail-closed),
+;;; handles SSLRequest ('N'), StartupMessage v3.0, optional cleartext password auth, Simple Query 'Q',
+;;; rejects Extended Query with SQLSTATE 0A000, and caps frame/query/row sizes.
+
+(module exp.db.acr_pg_srv
+  (export
+    PgSrvConfig make-pgsrvconfig pgsrvconfig-host pgsrvconfig-port pgsrvconfig-trust-loopback
+    pgsrvconfig-password pgsrvconfig-timeout-ms
+    PgServerHandle make-pgserverhandle pgserverhandle-port pgserverhandle-stop-pid
+    pg-srv-start pg-srv-stop)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_pg :as pg)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.acr_shard :as sh)
+
+  ;; Configuration for the loopback PostgreSQL v3.0 wire server.
+  (struct PgSrvConfig
+    (host str)
+    (port i64)
+    (trust-loopback bool)
+    (password str)
+    (timeout-ms i64))
+
+  ;; Handle to a running loopback PG wire server actor.
+  (struct PgServerHandle
+    (port i64)
+    (stop-pid (pid sym)))
+
+  ;; Maximum inbound PG message length enforced by M0 server (1 MiB).
+  (def- PG-SRV-MAX-FRAME () -> i64 1048576)
+
+  ;; Maximum SQL query string length accepted over PG wire (64 KiB).
+  (def- PG-SRV-MAX-QUERY () -> i64 65536)
+
+  ;; Maximum encoded PG response payload size (16 MiB).
+  (def- PG-SRV-MAX-RESP () -> i64 16777216)
+
+  ;; Constant-time byte-XOR equality helper over two strings (prevents timing leaks on password compare).
+  (def- ct-str-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-str-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (at a i) (at b i))))))
+
+  ;; Constant-time string comparison evaluating full length without early exit on byte mismatch.
+  (def- ct-str-eq ((a str) (b str)) -> bool
+    (let ((la (len a))
+          (lb (len b)))
+      (if (not (fx= la lb))
+        nil
+        (ct-str-eq-loop a b 0 la 0))))
+
+  ;; Read big-endian unsigned 32-bit integer at byte offset off of s (bounds-checked precondition: off+4 <= len).
+  (def- be-u32-at ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> 4 (fx- (len s) off)))
+      0
+      (fxor (fxshl (at s off) 24)
+            (fxor (fxshl (at s (fx+ off 1)) 16)
+                  (fxor (fxshl (at s (fx+ off 2)) 8)
+                        (at s (fx+ off 3)))))))
+
+  ;; Accumulate TCP chunks in a reversed list against an absolute monotonic deadline (defeats Slowloris & O(N^2) cat).
+  (def- read-chunks-loop ((h i64) (chunks (list str)) (have i64) (want i64) (dl-ns i64)) -> (? str) !io
+    (if (fx>= have want)
+      (bytes-concat (reverse chunks))
+      (let* ((now (sys-time-ns))
+             (rem-ms (fx/ (fx- dl-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let ((chunk (net/acr-tcp-read-opt h 65536 rem-ms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              nil
+              (read-chunks-loop h (cons chunk chunks) (fx+ have (len chunk)) want dl-ns)))))))
+
+  ;; Read at least want bytes from TCP handle h within total timeout-ms (linear O(N) concatenation).
+  (def- read-at-least ((h i64) (buf str) (want i64) (tmo i64)) -> (? str) !io
+    (if (fx>= (len buf) want)
+      buf
+      (let ((dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000))))
+        (read-chunks-loop h (if (fx= (len buf) 0) nil (list buf)) (len buf) want dl-ns))))
+
+  ;; Write full byte string s to TCP handle h within timeout-ms.
+  (def- write-all ((h i64) (s str) (tmo i64)) -> bool !io
+    (if (fx= (len s) 0)
+      t
+      (let ((nw (net/acr-tcp-write-opt h s tmo)))
+        (cond
+          ((or (null nw) (fx<= nw 0)) nil)
+          ((fx>= nw (len s)) t)
+          (t (write-all h (sub s nw (len s)) tmo))))))
+
+  ;; Convert a DbVal to its PG text wire representation (nil = SQL NULL).
+  (def- dbval-to-pg-text ((v dbt/DbVal)) -> (? str)
+    (match v
+      (dbt/DbNull nil)
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbReal r) (f64->str r))
+      ((dbt/DbText s) s)
+      ((dbt/DbBool b) (if b "t" "f"))
+      ((dbt/DbBytes bs) bs)))
+
+  ;; Build PgColDesc records for every output column name.
+  (def- make-col-descs ((cols (list str)) (idx i64) (acc (list pg/PgColDesc))) -> (list pg/PgColDesc)
+    (if (null cols)
+      (reverse acc)
+      (make-col-descs (cdr cols) (fx+ idx 1)
+                      (cons (pg/make-pgcoldesc (car cols) 0 idx 25 -1 -1 0) acc))))
+
+  ;; Convert one row of DbVals into PG text field list.
+  (def- row-to-pg-fields ((vs (list dbt/DbVal)) (acc (list (? str)))) -> (list (? str))
+    (if (null vs)
+      (reverse acc)
+      (row-to-pg-fields (cdr vs) (cons (dbval-to-pg-text (car vs)) acc))))
+
+  ;; Encode all DataRow frames enforcing the 16 MiB response byte cap.
+  (def- encode-data-rows-bounded ((rows (list (list dbt/DbVal))) (tot i64) (acc (list str))) -> (res/Result str str)
+    (if (null rows)
+      (res/Ok (bytes-concat (reverse acc)))
+      (match (pg/pg-encode-data-row (row-to-pg-fields (car rows) nil))
+        ((res/Err m) (res/Err m))
+        ((res/Ok bs)
+         (let ((nt (fx+ tot (len bs))))
+           (if (fx> nt (PG-SRV-MAX-RESP))
+             (res/Err "PG response exceeds 16 MiB M0 cap")
+             (encode-data-rows-bounded (cdr rows) nt (cons bs acc))))))))
+
+  ;; Encode all DataRow frames for query result rows.
+  (def- encode-data-rows ((rows (list (list dbt/DbVal))) (acc (list str))) -> (res/Result str str)
+    (encode-data-rows-bounded rows 0 acc))
+
+  ;; Format a PostgreSQL ErrorResponse + ReadyForQuery frame sequence.
+  (def- send-pg-error ((h i64) (sqlstate str) (msg str) (tmo i64)) -> bool !io
+    (let ((ef (list (cons 83 "ERROR") (cons 67 sqlstate) (cons 77 msg))))
+      (match (pg/pg-encode-error ef)
+        ((res/Err _) nil)
+        ((res/Ok eb)
+         (match (pg/pg-encode-ready 73)
+           ((res/Err _) nil)
+           ((res/Ok rb) (write-all h (cat eb rb) tmo)))))))
+
+  ;; Split ASCII whitespace-delimited SQL tokens for the zero-return-val ACR Simple Query evaluator.
+  (def- split-ws-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse (if (fx>= start 0) (cons (sub s start n) acc) acc))
+      (let* ((b (at s i))
+             (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59))))
+        (cond
+          ((and ws (fx>= start 0)) (split-ws-loop s (fx+ i 1) n -1 (cons (sub s start i) acc)))
+          (ws (split-ws-loop s (fx+ i 1) n -1 acc))
+          ((fx< start 0) (split-ws-loop s (fx+ i 1) n i acc))
+          (t (split-ws-loop s (fx+ i 1) n start acc))))))
+
+  ;; Find 0-based column index by lowercase name in ColDef list, or -1 if absent.
+  (def- find-col-idx ((cols (list dbt/ColDef)) (cname str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) cname) i)
+      (t (find-col-idx (cdr cols) cname (fx+ i 1)))))
+
+  ;; Sum integer values at column cidx across all rows using checked 61-bit addition.
+  (def- sum-col-loop ((rws (list dbt/DbRow)) (cidx i64) (acc i64)) -> (res/Result i64 str)
+    (if (null rws)
+      (res/Ok acc)
+      (let ((vs (dbt/dbrow-vals (car rws))))
+        (if (fx>= cidx (len vs))
+          (sum-col-loop (cdr rws) cidx acc)
+          (match (at vs cidx)
+            ((dbt/DbInt v)
+             (match (dbt/db-i64-add acc v)
+               ((res/Err e) (res/Err (dbt/db-err-msg e)))
+               ((res/Ok nxt) (sum-col-loop (cdr rws) cidx nxt))))
+            (_ (sum-col-loop (cdr rws) cidx acc)))))))
+
+  ;; Project all rows of table td into PG text rows (fails closed if row count exceeds 10,000 cap).
+  (def- rows-to-dbvals ((rws (list dbt/DbRow)) (rem i64) (acc (list (list dbt/DbVal))))
+      -> (res/Result (list (list dbt/DbVal)) str)
+    (cond
+      ((null rws) (res/Ok (reverse acc)))
+      ((fx<= rem 0) (res/Err "result exceeds 10000-row M0 cap"))
+      (t
+       (let* ((vs (dbt/dbrow-vals (car rws)))
+              (lst (vec-to-list vs 0 (len vs) nil)))
+         (rows-to-dbvals (cdr rws) (fx- rem 1) (cons lst acc))))))
+
+  ;; Convert a DbVal vector to a list in index order.
+  (def- vec-to-list ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx>= i n) (reverse acc) (vec-to-list vs (fx+ i 1) n (cons (at vs i) acc))))
+
+  ;; Collect schema column names in order.
+  (def- schema-col-names ((cs (list dbt/ColDef)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc) (schema-col-names (cdr cs) (cons (dbt/coldef-name (car cs)) acc))))
+
+  ;; Lightweight ACR-safe Simple Query evaluator strictly requiring exact 4-token SELECT */COUNT(*)/SUM(col) FROM <table>.
+  (def- eval-pg-simple-sql ((snap st/DbSnap) (qstr str)) -> (res/Result (pair (list str) (list (list dbt/DbVal))) str)
+    (let ((toks (split-ws-loop qstr 0 (len qstr) -1 nil)))
+      (if (or (null toks) (not (equal (string-downcase (car toks)) "select")) (not (fx= (len toks) 4)))
+        (res/Err "M0 PG wire strictly supports 4-token SELECT */COUNT(*)/SUM(col) FROM <table> (no WHERE/LIMIT)")
+        (let* ((sel (string-downcase (nth 1 toks)))
+               (kw-from (string-downcase (nth 2 toks)))
+               (tname (string-downcase (nth 3 toks))))
+          (if (not (equal kw-from "from"))
+            (res/Err "expected FROM clause")
+            (match (st/db-table-by-name snap tname)
+              ((res/Err e) (res/Err (dbt/db-err-msg e)))
+              ((res/Ok td)
+               (let* ((sc (st/tabledata-schema td))
+                      (tid (dbt/tableschema-id sc))
+                      (rws (st/db-snap-all-rows snap tid)))
+                 (cond
+                   ((equal sel "*")
+                    (match (rows-to-dbvals rws 10000 nil)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok drows) (res/Ok (cons (schema-col-names (dbt/tableschema-cols sc) nil) drows)))))
+                   ((equal sel "count(*)")
+                    (res/Ok (cons (list "count") (list (list (dbt/DbInt (len rws)))))))
+                   ((and (fx> (len sel) 5) (string-eq-at sel 0 "sum(") (fx= (at sel (fx- (len sel) 1)) 41))
+                    (let* ((cname (sub sel 4 (fx- (len sel) 1)))
+                           (cidx (find-col-idx (dbt/tableschema-cols sc) cname 0)))
+                      (if (fx< cidx 0)
+                        (res/Err (cat "unknown column: " cname))
+                        (match (sum-col-loop rws cidx 0)
+                          ((res/Err m) (res/Err m))
+                          ((res/Ok tot) (res/Ok (cons (list "sum") (list (list (dbt/DbInt tot))))))))))
+                   (t (res/Err (cat "unsupported SELECT target: " sel))))))))))))
+
+  ;; Execute a Simple Query string against DbShard snapshot and send RowDescription + DataRows + CommandComplete + Ready.
+  (def- handle-simple-query ((h i64) (shard sh/DbShard) (qstr str) (tmo i64)) -> bool (!actors !io)
+    (if (fx> (len qstr) (PG-SRV-MAX-QUERY))
+      (send-pg-error h "54000" "query exceeds 64 KiB M0 cap" tmo)
+      (let ((snap (sh/db-shard-snap shard tmo)))
+        (if (null snap)
+          (send-pg-error h "57P01" "shard snapshot unavailable" tmo)
+          (match (eval-pg-simple-sql snap qstr)
+            ((res/Err m) (send-pg-error h "42000" m tmo))
+            ((res/Ok qr)
+             (let* ((cols (car qr))
+                    (rows (cdr qr))
+                    (tag (cat "SELECT " (str (len rows)))))
+               (match (pg/pg-encode-row-desc (make-col-descs cols 1 nil))
+                 ((res/Err m) (send-pg-error h "XX000" m tmo))
+                 ((res/Ok rdb)
+                  (match (encode-data-rows rows nil)
+                    ((res/Err m) (send-pg-error h "XX000" m tmo))
+                    ((res/Ok drb)
+                     (match (pg/pg-encode-cmd-complete tag)
+                       ((res/Err m) (send-pg-error h "XX000" m tmo))
+                       ((res/Ok ccb)
+                        (match (pg/pg-encode-ready 73)
+                          ((res/Err m) (send-pg-error h "XX000" m tmo))
+                          ((res/Ok rqb) (write-all h (bytes-concat (list rdb drb ccb rqb)) tmo))))))))))))))))
+
+  ;; Handle inbound typed PG v3 frontend messages ('Q' simple query, 'X' terminate, reject Extended Query).
+  (def- conn-query-loop ((h i64) (shard sh/DbShard) (buf str) (tmo i64)) -> bool (!actors !io)
+    (let ((b1 (read-at-least h buf 5 tmo)))
+      (if (null b1)
+        nil
+        (let* ((mtype (at b1 0))
+               (mlen (be-u32-at b1 1))
+               (total (fx+ 1 mlen)))
+          (cond
+            ((or (fx< mlen 4) (fx> total (PG-SRV-MAX-FRAME)))
+             (let ((_ (send-pg-error h "08P01" "invalid or oversized PG frame" tmo))) nil))
+            ((fx= mtype 88) t)
+            (t
+             (let ((b2 (read-at-least h b1 total tmo)))
+               (if (null b2)
+                 nil
+                 (let ((rem (sub b2 total (len b2))))
+                   (cond
+                     ((fx= mtype 81)
+                      (let* ((raw-q (sub b2 5 total))
+                             (qlen (len raw-q))
+                             (qstr (if (and (fx> qlen 0) (fx= (at raw-q (fx- qlen 1)) 0))
+                                     (sub raw-q 0 (fx- qlen 1))
+                                     raw-q)))
+                        (if (handle-simple-query h shard qstr tmo)
+                          (conn-query-loop h shard rem tmo)
+                          nil)))
+                     ((or (fx= mtype 80) (fx= mtype 66) (fx= mtype 68) (fx= mtype 69) (fx= mtype 83))
+                      (if (send-pg-error h "0A000" "Extended Query Protocol deferred to Phase 1" tmo)
+                        (conn-query-loop h shard rem tmo)
+                        nil))
+                     (t
+                      (if (send-pg-error h "0A000" "unsupported PG message type" tmo)
+                        (conn-query-loop h shard rem tmo)
+                        nil))))))))))))
+
+  ;; Send AuthOk + ParameterStatus + BackendKeyData + ReadyForQuery after startup succeeds.
+  (def- send-startup-ready ((h i64) (tmo i64)) -> bool !io
+    (match (pg/pg-encode-param-status "server_version" "16.0-aliendb")
+      ((res/Err _) nil)
+      ((res/Ok ps)
+       (match (pg/pg-encode-backend-key 1 4242)
+         ((res/Err _) nil)
+         ((res/Ok bk)
+          (match (pg/pg-encode-ready 73)
+            ((res/Err _) nil)
+            ((res/Ok rq)
+             (write-all h (bytes-concat (list (pg/pg-encode-auth-ok) ps bk rq)) tmo))))))))
+
+  ;; Perform PG v3 startup handshake handling SSLRequest ('N') and optional cleartext password auth.
+  (def- handle-conn ((h i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io)
+    (let* ((tmo (pgsrvconfig-timeout-ms cfg))
+           (b0 (read-at-least h "" 8 tmo)))
+      (if (null b0)
+        (let ((_ (net/acr-tcp-close h))) nil)
+        (let ((slen (be-u32-at b0 0))
+              (code (be-u32-at b0 4)))
+          (if (and (fx= slen 8) (fx= code 80877103))
+            (let ((_n (write-all h "N" tmo)))
+              (handle-conn-after-ssl h cfg shard (sub b0 8 (len b0))))
+            (handle-conn-after-ssl h cfg shard b0))))))
+
+  ;; Complete startup packet validation after optional SSLRequest rejection.
+  (def- handle-conn-after-ssl ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str))
+      -> bool (!actors !io)
+    (let* ((tmo (pgsrvconfig-timeout-ms cfg))
+           (b1 (read-at-least h buf 8 tmo)))
+      (if (null b1)
+        (let ((_ (net/acr-tcp-close h))) nil)
+        (let ((slen (be-u32-at b1 0))
+              (ver (be-u32-at b1 4)))
+          (if (or (fx< slen 8) (fx> slen 10000) (not (fx= ver (pg/PG-PROTOCOL-V3))))
+            (let ((_ (send-pg-error h "08P01" "invalid startup packet" tmo))
+                  (_c (net/acr-tcp-close h)))
+              nil)
+            (let ((b2 (read-at-least h b1 slen tmo)))
+              (if (null b2)
+                (let ((_ (net/acr-tcp-close h))) nil)
+                (let ((rem (sub b2 slen (len b2))))
+                  (if (pgsrvconfig-trust-loopback cfg)
+                    (let ((_ok (if (send-startup-ready h tmo) (conn-query-loop h shard rem tmo) nil))
+                          (_c (net/acr-tcp-close h)))
+                      t)
+                    (let ((_a (write-all h (pg/pg-encode-auth-cleartext) tmo))
+                          (bp (read-at-least h rem 5 tmo)))
+                      (if (or (null bp) (not (fx= (at bp 0) 112)))
+                        (let ((_ (send-pg-error h "28P01" "authentication failed" tmo))
+                              (_c (net/acr-tcp-close h)))
+                          nil)
+                        (let* ((plen (be-u32-at bp 1))
+                               (ptot (fx+ 1 plen))
+                               (bp2 (if (or (fx< plen 5) (fx> ptot 1024)) nil (read-at-least h bp ptot tmo))))
+                          (if (null bp2)
+                            (let ((_ (net/acr-tcp-close h))) nil)
+                            (let* ((nul-ok (fx= (at bp2 (fx- ptot 1)) 0))
+                                   (raw-p (sub bp2 5 (fx- ptot 1)))
+                                   (rem2 (sub bp2 ptot (len bp2))))
+                              (if (and nul-ok (ct-str-eq raw-p (pgsrvconfig-password cfg)))
+                                (let ((_ok (if (send-startup-ready h tmo) (conn-query-loop h shard rem2 tmo) nil))
+                                      (_c (net/acr-tcp-close h)))
+                                  t)
+                                (let ((_ (send-pg-error h "28P01" "invalid password" tmo))
+                                      (_c (net/acr-tcp-close h)))
+                                  nil))))))))))))))))
+
+  ;; Spawn argument struct bundling connection or listener fd with server config and target shard.
+  (struct ConnArg
+    (fd i64)
+    (cfg PgSrvConfig)
+    (shard sh/DbShard))
+
+  ;; Spawn entrypoint for one client connection actor.
+  (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io)
+    (handle-conn (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg)))
+
+  ;; Accept loop spawning one green actor per client connection until stop signal arrives.
+  (def- accept-loop ((lfd i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io)
+    (let ((stopped (recv-match ('stop t) ((:after 0) nil))))
+      (if stopped
+        (let ((_ (net/acr-tcp-close lfd))) t)
+        (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+          (if (and (not (null cfd)) (fx>= cfd 0))
+            (let ((_ (spawn conn-actor-entry (list (make-connarg cfd cfg shard)))))
+              (accept-loop lfd cfg shard))
+            (accept-loop lfd cfg shard))))))
+
+  ;; Spawn entrypoint for the loopback listener actor.
+  (def- accept-actor-entry ((arg ConnArg)) -> bool (!actors !io)
+    (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg)))
+
+  ;; Start the loopback-only PG v3.0 wire server (rejects any non-127.0.0.1 bind host fail-closed).
+  (def pg-srv-start ((cfg PgSrvConfig) (shard sh/DbShard)) -> (res/Result PgServerHandle str) (!actors !io)
+    (cond
+      ((not (equal (pgsrvconfig-host cfg) "127.0.0.1"))
+       (res/Err "M0 security boundary: PG wire listener restricted strictly to 127.0.0.1 loopback"))
+      ((and (not (pgsrvconfig-trust-loopback cfg)) (fx= (len (pgsrvconfig-password cfg)) 0))
+       (res/Err "non-trust loopback PG server requires non-empty password"))
+      (t
+       (let ((fp (net/acr-tcp-listen-opt (pgsrvconfig-port cfg))))
+         (if (null fp)
+           (res/Err "failed to bind 127.0.0.1 PG listener")
+           (let* ((lfd (car fp))
+                  (bound-port (cdr fp))
+                  (spid (spawn accept-actor-entry (list (make-connarg lfd cfg shard)))))
+             (res/Ok (make-pgserverhandle bound-port spid))))))))
+
+  ;; Cleanly stop a running PG wire server actor.
+  (def pg-srv-stop ((srv PgServerHandle)) -> bool !actors
+    (let ((_ (send (pgserverhandle-stop-pid srv) 'stop))) t)))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: `(? int)` and `(? num)` are ordinary nullable wrappers that take part in the same
+;; one-way widening, so `(? i64)` flows into `(? int)` and `(? int)` into `(? num)`.
+(def oi ((x (? i64))) -> (? int) x)
+(def on ((x (? int))) -> (? num) x)
+
+(def main () -> i64 !io
+  (print (if (null (on (oi nil))) 1 0))
+  0)

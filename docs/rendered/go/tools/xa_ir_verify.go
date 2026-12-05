@@ -170,7 +170,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -482,7 +482,7 @@ func xavStrStartsWithP(s string, pfx string) bool {
 // Match a literal suffix, rejecting shorter strings before computing the offset.
 func xavStrEndsWithP(s string, sfx string) bool {
 	start := alWrap((alLen(s) - alLen(sfx)))
-	return alAnd((start >= 0), func() any { return stringEqAt(s, start, sfx) })
+	return ((start >= 0) && alTruthy(stringEqAt(s, start, sfx)))
 }
 
 // Return true if haystack contains the literal substring.
@@ -911,44 +911,36 @@ func xavTrapLabelP(lbl any) bool {
 	if (!stringp(lbl)) {
 		return nil
 	} else {
-		return alOr(
-			xavStrStartsWithP(lbl, "rt_err_"),
-			func() any {
-				return alOr(
-					xavStrStartsWithP(lbl, "rt_sb_unwind"),
-					func() any {
-						return (alEqual(lbl, "rt_fatal") ||
-							alEqual(lbl, "rt_b_error") ||
-							alEqual(lbl, "rt_b_error_sb") ||
-							alEqual(lbl, "rt_prim_oob") ||
-							alEqual(lbl, "rt_bytes_notstr") ||
-							alEqual(lbl, "rt_io_err") ||
-							alEqual(lbl, "rt_bad_ret") ||
-							alEqual(lbl, "rt_unwind_return") ||
-							alEqual(lbl, "rt_cap_err") ||
-							alEqual(lbl, "rt_contract_err") ||
-							alEqual(lbl, "rt_fx_ovf") ||
-							alEqual(lbl, "rt_div_zero") ||
-							alEqual(lbl, "rt_oom") ||
-							alEqual(lbl, "rt_gc_oom") ||
-							alEqual(lbl, "rt_oob_err") ||
-							alEqual(lbl, "rt_type_err") ||
-							alEqual(lbl, "rt_sandbox_fuel_err") ||
-							alEqual(lbl, "rt_sandbox_mem_err") ||
-							alEqual(lbl, "rt_sandbox_stack_err") ||
-							alEqual(lbl, "rt_sb_stack_err") ||
-							alEqual(lbl, "rt_sb_cap_err") ||
-							alEqual(lbl, "rt_sb_bad_lim") ||
-							alEqual(lbl, "rt_sb_bad_arity") ||
-							alEqual(lbl, "rt_sb_fn_notstr") ||
-							alEqual(lbl, "rt_sb_nested_err") ||
-							alEqual(lbl, "rt_sb_nested_sb_err") ||
-							alEqual(lbl, "rt_sb_nested_try_err") ||
-							alEqual(lbl, "rt_sb_do_longjmp"))
-					},
-				)
-			},
-		)
+		return (alTruthy(xavStrStartsWithP(lbl, "rt_err_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "rt_sb_unwind")) ||
+			alEqual(lbl, "rt_fatal") ||
+			alEqual(lbl, "rt_b_error") ||
+			alEqual(lbl, "rt_b_error_sb") ||
+			alEqual(lbl, "rt_prim_oob") ||
+			alEqual(lbl, "rt_bytes_notstr") ||
+			alEqual(lbl, "rt_io_err") ||
+			alEqual(lbl, "rt_bad_ret") ||
+			alEqual(lbl, "rt_unwind_return") ||
+			alEqual(lbl, "rt_cap_err") ||
+			alEqual(lbl, "rt_contract_err") ||
+			alEqual(lbl, "rt_fx_ovf") ||
+			alEqual(lbl, "rt_div_zero") ||
+			alEqual(lbl, "rt_oom") ||
+			alEqual(lbl, "rt_gc_oom") ||
+			alEqual(lbl, "rt_oob_err") ||
+			alEqual(lbl, "rt_type_err") ||
+			alEqual(lbl, "rt_sandbox_fuel_err") ||
+			alEqual(lbl, "rt_sandbox_mem_err") ||
+			alEqual(lbl, "rt_sandbox_stack_err") ||
+			alEqual(lbl, "rt_sb_stack_err") ||
+			alEqual(lbl, "rt_sb_cap_err") ||
+			alEqual(lbl, "rt_sb_bad_lim") ||
+			alEqual(lbl, "rt_sb_bad_arity") ||
+			alEqual(lbl, "rt_sb_fn_notstr") ||
+			alEqual(lbl, "rt_sb_nested_err") ||
+			alEqual(lbl, "rt_sb_nested_sb_err") ||
+			alEqual(lbl, "rt_sb_nested_try_err") ||
+			alEqual(lbl, "rt_sb_do_longjmp"))
 	}
 }
 
@@ -1739,7 +1731,7 @@ func xavIsTgSublabelP(lbl string) bool {
 	} else {
 		after := alWrap((pos + 3))
 		n := alLen(lbl)
-		return alAnd((after < n), func() any { return xavAllDigitsP(lbl, after, n) })
+		return ((after < n) && alTruthy(xavAllDigitsP(lbl, after, n)))
 	}
 }
 
@@ -1761,37 +1753,13 @@ func xavCollectLabelsLoop(insts []any, m XaiStrSet) XaiStrSet {
 // Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 func xavIsTermInstP(ins []any) bool {
 	op := alHead(ins)
-	return alOr(
-		(op == 5),
-		func() any {
-			return alOr(
-				(op == 6),
-				func() any {
-					return alOr(
-						(op == 7),
-						func() any {
-							return alOr(
-								(op == 8),
-								func() any {
-									return alOr(
-										(op == 21),
-										func() any {
-											return alOr(
-												(op == 60),
-												func() any {
-													return alAnd((op == 9), func() any { return xavTrapLabelP(nth(1, ins)) })
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((op == 5) ||
+		(op == 6) ||
+		(op == 7) ||
+		(op == 8) ||
+		(op == 21) ||
+		(op == 60) ||
+		((op == 9) && alTruthy(xavTrapLabelP(nth(1, ins)))))
 }
 
 // Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
@@ -2804,12 +2772,10 @@ func xavFirstBitLoop(mask int64, i int64) int64 {
 
 // Check whether [rbp + off] is inside the GC-scanned local slot window [-8*(nslots+1), -40]
 func xavIsGcSlotP(framed bool, nslots int64, off int64) bool {
-	return alAnd(
-		framed,
-		func() any {
-			return ((nslots > 3) && (off <= -40) && (off >= alWrap((-8 * alWrap((nslots + 1))))))
-		},
-	)
+	return (alTruthy(framed) &&
+		(nslots > 3) &&
+		(off <= -40) &&
+		(off >= alWrap((-8 * alWrap((nslots + 1))))))
 }
 
 // Floor-align signed byte offset to 8-byte slot boundary via two's-complement bitmask
@@ -3010,16 +2976,13 @@ func xavStaticDataTagP(lbl any, tag int64, codeLbls XaiStrSet) bool {
 		__xar_case_k := tag
 		switch __xar_case_k {
 		case 2:
-			return alOr(xavAmirUserNsP(lbl, "xstr_"), func() any { return xavAmirUserNsP(lbl, "xbx_db_") })
+			return (alTruthy(xavAmirUserNsP(lbl, "xstr_")) || alTruthy(xavAmirUserNsP(lbl, "xbx_db_")))
 		case 4:
-			return alOr(
-				xavAmirUserNsP(lbl, "xclo_"),
-				func() any {
-					return alOr(xavAmirUserNsP(lbl, "xclo:"), func() any { return xavStrStartsWithP(lbl, "rt_clo_") })
-				},
-			)
+			return (alTruthy(xavAmirUserNsP(lbl, "xclo_")) ||
+				alTruthy(xavAmirUserNsP(lbl, "xclo:")) ||
+				alTruthy(xavStrStartsWithP(lbl, "rt_clo_")))
 		case 5:
-			return alOr(xavAmirUserNsP(lbl, "xbx_df64_"), func() any { return xavAmirUserNsP(lbl, "xbx_dtv_") })
+			return (alTruthy(xavAmirUserNsP(lbl, "xbx_df64_")) || alTruthy(xavAmirUserNsP(lbl, "xbx_dtv_")))
 		default:
 			return nil
 		}
@@ -4981,32 +4944,13 @@ func xavIsBranchMnemP(m string) bool {
 
 // Tight NOP filter: match ONLY genuine NOP encodings (never arbitrary "data16 ..." instructions!)
 func xavIsNopLineP(s string) bool {
-	return alOr(
-		alEqual(s, "nop"),
-		func() any {
-			return alOr(
-				xavStrStartsWithP(s, "nop "),
-				func() any {
-					return alOr(
-						xavStrStartsWithP(s, "cs nop"),
-						func() any {
-							return alOr(
-								xavStrStartsWithP(s, "data16 cs nop"),
-								func() any {
-									return alOr(
-										xavStrStartsWithP(s, "data16 nop"),
-										func() any {
-											return (alEqual(s, "data16 xchg ax,ax") || alEqual(s, "xchg ax,ax"))
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(s, "nop") ||
+		alTruthy(xavStrStartsWithP(s, "nop ")) ||
+		alTruthy(xavStrStartsWithP(s, "cs nop")) ||
+		alTruthy(xavStrStartsWithP(s, "data16 cs nop")) ||
+		alTruthy(xavStrStartsWithP(s, "data16 nop")) ||
+		alEqual(s, "data16 xchg ax,ax") ||
+		alEqual(s, "xchg ax,ax"))
 }
 
 // Canonicalize one objdump Intel-syntax instruction, resolving exact branch and RIP targets to indices.
@@ -5394,23 +5338,19 @@ func xavAirTermOpP(op any) bool {
 
 // Tail clauses emitted at end of instructions / terminators by xa-air-print-mod
 func xavAirTailClauseP(x any) bool {
-	return alAnd(
-		pairp(x),
-		func() any {
-			return func() any {
-				h := xavAirId(alHead(x))
-				return ((!(h == nil)) &&
-					(alEqual(h, "facts") ||
-						alEqual(h, "src") ||
-						alEqual(h, "ord") ||
-						alEqual(h, "reuse") ||
-						alEqual(h, "cap") ||
-						alEqual(h, "eff") ||
-						alEqual(h, "attr") ||
-						alEqual(h, "attrs")))
-			}()
-		},
-	)
+	return (pairp(x) &&
+		alTruthy(func() any {
+			h := xavAirId(alHead(x))
+			return ((!(h == nil)) &&
+				(alEqual(h, "facts") ||
+					alEqual(h, "src") ||
+					alEqual(h, "ord") ||
+					alEqual(h, "reuse") ||
+					alEqual(h, "cap") ||
+					alEqual(h, "eff") ||
+					alEqual(h, "attr") ||
+					alEqual(h, "attrs")))
+		}()))
 }
 
 // Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
@@ -5500,17 +5440,9 @@ func xavAirFnHasAllocEffP(attrs any) bool {
 		a := alHead(attrs)
 		h := func() any { if pairp(a) { return xavAirId(alHead(a)) }; return nil }()
 		if alEqual(h, "effects") {
-			return alOr(
-				xavAirListHasIdP(alTail(a), "alloc"),
-				func() any {
-					return alOr(
-						xavAirListHasIdP(alTail(a), "move"),
-						func() any {
-							return xavAirListHasIdP(alTail(a), "hp")
-						},
-					)
-				},
-			)
+			return (alTruthy(xavAirListHasIdP(alTail(a), "alloc")) ||
+				alTruthy(xavAirListHasIdP(alTail(a), "move")) ||
+				alTruthy(xavAirListHasIdP(alTail(a), "hp")))
 		} else {
 			return xavAirFnHasAllocEffP(alTail(attrs))
 		}
@@ -6378,7 +6310,7 @@ func xavAirInstIsSafepointP(ins []any, fnEffMap XaiStrSet) bool {
 		if (pairp(c0) && alEqual(xavAirId(alHead(c0)), "sym") && pairp(alTail(c0))) {
 			cn := xavAirId(nth(1, c0))
 			if ((!(cn == nil)) && alHas(fnEffMap, cn)) {
-				return alOr(alGet(fnEffMap, cn), func() any { return xavAirClausesHasAttrP(cls, "safepoint") })
+				return (alTruthy(alGet(fnEffMap, cn)) || alTruthy(xavAirClausesHasAttrP(cls, "safepoint")))
 			} else {
 				return true
 			}
@@ -6528,17 +6460,9 @@ func xavAirP1StMerge(s1 XaiP1State, s2 XaiP1State) XaiP1State {
 
 // Check exact equality of two Rule P1 3-set abstract states to detect fixed-point convergence.
 func xavAirP1StEqP(s1 XaiP1State, s2 XaiP1State) bool {
-	return alAnd(
-		xavSetEqP(nth(0, s1), nth(0, s2)),
-		func() any {
-			return alAnd(
-				xavSetEqP(nth(1, s1), nth(1, s2)),
-				func() any {
-					return xavSetEqP(nth(2, s1), nth(2, s2))
-				},
-			)
-		},
-	)
+	return (alTruthy(xavSetEqP(nth(0, s1), nth(0, s2))) &&
+		alTruthy(xavSetEqP(nth(1, s1), nth(1, s2))) &&
+		alTruthy(xavSetEqP(nth(2, s1), nth(2, s2))))
 }
 
 // Insert any `ptr`-typed block parameters into the active live-heap-pointer set at block entry.
@@ -6586,7 +6510,7 @@ func xavAirTermIsSafepointP(term []any, fnEffMap XaiStrSet) bool {
 		if (pairp(c0) && alEqual(xavAirId(alHead(c0)), "sym") && pairp(alTail(c0))) {
 			cn := xavAirId(nth(1, c0))
 			if ((!(cn == nil)) && alHas(fnEffMap, cn)) {
-				return alOr(alGet(fnEffMap, cn), func() any { return xavAirClausesHasAttrP(cls, "safepoint") })
+				return (alTruthy(alGet(fnEffMap, cn)) || alTruthy(xavAirClausesHasAttrP(cls, "safepoint")))
 			} else {
 				return true
 			}
@@ -7326,19 +7250,19 @@ func xavAirTyInP(ty any, cls string) bool {
 	} else if alEqual(cls, "float") {
 		return (alEqual(ty, "f64") || alEqual(ty, "f32"))
 	} else if alEqual(cls, "scalar") {
-		return alOr(xavAirRawIntTyP(ty), func() any { return (alEqual(ty, "f64") || alEqual(ty, "f32")) })
+		return (alTruthy(xavAirRawIntTyP(ty)) || alEqual(ty, "f64") || alEqual(ty, "f32"))
 	} else if alEqual(cls, "mem-base") {
 		return (alEqual(ty, "val") || alEqual(ty, "ptr"))
 	} else if alEqual(cls, "int-or-ptr") {
-		return alOr(xavAirRawIntTyP(ty), func() any { return alEqual(ty, "ptr") })
+		return (alTruthy(xavAirRawIntTyP(ty)) || alEqual(ty, "ptr"))
 	} else if alEqual(cls, "i64-or-ptr") {
 		return (alEqual(ty, "i64") || alEqual(ty, "ptr"))
 	} else if alEqual(cls, "val-or-i64") {
 		return (alEqual(ty, "val") || alEqual(ty, "i64"))
 	} else if alEqual(cls, "val-or-raw-int") {
-		return alOr(alEqual(ty, "val"), func() any { return xavAirRawIntTyP(ty) })
+		return (alEqual(ty, "val") || alTruthy(xavAirRawIntTyP(ty)))
 	} else if alEqual(cls, "b1-or-raw-int") {
-		return alOr(alEqual(ty, "b1"), func() any { return xavAirRawIntTyP(ty) })
+		return (alEqual(ty, "b1") || alTruthy(xavAirRawIntTyP(ty)))
 	} else if alEqual(cls, "i64-or-i8") {
 		return (alEqual(ty, "i64") || alEqual(ty, "i8"))
 	} else {
@@ -7562,20 +7486,16 @@ func xavAirMemLoadOpP(op string) bool {
 
 // Memory ops (loads, stores and atomics) whose base operand must be a `val` or `ptr`.
 func xavAirMemBaseOpP(op string) bool {
-	return alOr(
-		xavAirMemLoadOpP(op),
-		func() any {
-			return (alEqual(op, "l.store") ||
-				alEqual(op, "l.storex") ||
-				alEqual(op, "l.store.wb") ||
-				alEqual(op, "l.store.rel") ||
-				alEqual(op, "l.store.sc") ||
-				alEqual(op, "l.cas") ||
-				alEqual(op, "l.xadd") ||
-				alEqual(op, "l.xchg") ||
-				alEqual(op, "v.store"))
-		},
-	)
+	return (alTruthy(xavAirMemLoadOpP(op)) ||
+		alEqual(op, "l.store") ||
+		alEqual(op, "l.storex") ||
+		alEqual(op, "l.store.wb") ||
+		alEqual(op, "l.store.rel") ||
+		alEqual(op, "l.store.sc") ||
+		alEqual(op, "l.cas") ||
+		alEqual(op, "l.xadd") ||
+		alEqual(op, "l.xchg") ||
+		alEqual(op, "v.store"))
 }
 
 // Raw-integer ALU ops taking and producing i8..i64 only (never a val or ptr, so neither can be laundered).
@@ -9284,10 +9204,10 @@ func xavAirEffRawInstSpP(form any, fnEffMap XaiStrSet) bool {
 			return true
 		} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
 			ok, ins, _e := xavAirParseInst(form)
-			return alAnd(ok, func() any { return xavAirInstIsSafepointP(ins, fnEffMap) })
+			return (alTruthy(ok) && alTruthy(xavAirInstIsSafepointP(ins, fnEffMap)))
 		} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
 			ok, ins, _e := xavAirParseInst(form)
-			return alAnd(ok, func() any { return xavAirTermIsSafepointP(ins, fnEffMap) })
+			return (alTruthy(ok) && alTruthy(xavAirTermIsSafepointP(ins, fnEffMap)))
 		} else {
 			return nil
 		}
@@ -9419,62 +9339,19 @@ func xavAirVerifyModOpts(modForm any, allowEmpty bool) (any, any, any) {
 // internal jump of rt_unwind_return) or its own jumps could land in the runtime.
 // local
 func xavAmirRtReservedLblP(lbl any) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alOr(
-				xavStrStartsWithP(lbl, "_"),
-				func() any {
-					return alOr(
-						xavStrStartsWithP(lbl, "xa_"),
-						func() any {
-							return alOr(
-								xavStrStartsWithP(lbl, "m4b_"),
-								func() any {
-									return alOr(
-										xavStrStartsWithP(lbl, "acr_"),
-										func() any {
-											return alOr(
-												xavStrStartsWithP(lbl, ".Lm4b_"),
-												func() any {
-													return alOr(
-														xavStrStartsWithP(lbl, ".Lrt_"),
-														func() any {
-															return alOr(
-																xavStrStartsWithP(lbl, ".Lxa_"),
-																func() any {
-																	return alOr(
-																		xavStrStartsWithP(lbl, ".Lx64_"),
-																		func() any {
-																			return alOr(
-																				xavStrStartsWithP(lbl, ".Ljit_"),
-																				func() any {
-																					return alOr(
-																						xavStrStartsWithP(lbl, ".Lswd_"),
-																						func() any {
-																							return alOr(xavStrStartsWithP(lbl, ".Lswdr_"), func() any { return xavStrStartsWithP(lbl, ".Lctbl_") })
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(alTruthy(xavStrStartsWithP(lbl, "_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xa_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "m4b_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "acr_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lm4b_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lrt_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lxa_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lx64_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Ljit_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lswd_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lswdr_")) ||
+			alTruthy(xavStrStartsWithP(lbl, ".Lctbl_"))))
 }
 
 // True when a dump may define the string label `lbl` in .text: the AIR x86-64 backend names user code only with
@@ -9485,37 +9362,12 @@ func xavAmirRtReservedLblP(lbl any) bool {
 // `xpc_*`, ...) would share the one assembler label table with a definition outside the dump.
 // local
 func xavAmirTextLblOkP(lbl any) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alOr(
-				xavStrStartsWithP(lbl, "xfn_"),
-				func() any {
-					return alOr(
-						xavStrStartsWithP(lbl, "xfn:"),
-						func() any {
-							return alOr(
-								xavStrStartsWithP(lbl, "xjta_"),
-								func() any {
-									return alOr(
-										xavStrStartsWithP(lbl, "xjtd_"),
-										func() any {
-											return alAnd(
-												xavStrStartsWithP(lbl, ".L"),
-												func() any {
-													return (!(alTruthy(xavStrContainsP(lbl, "#"))))
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(alTruthy(xavStrStartsWithP(lbl, "xfn_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xfn:")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xjta_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xjtd_")) ||
+			(alTruthy(xavStrStartsWithP(lbl, ".L")) && (!(alTruthy(xavStrContainsP(lbl, "#")))))))
 }
 
 // True when `lbl` names an 8-byte .data slot the AIR backend loads a tagged Alien value from with `mov-rrip` (op 16):
@@ -9525,23 +9377,15 @@ func xavAmirTextLblOkP(lbl any) bool {
 // namespace dressed up as one (`rt_*`, `_*`, `xa_*`, `m4b_*`, `acr_*`, dot-labels).
 // local
 func xavAmirRripValLblP(lbl any, codeLbls XaiStrSet) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alAnd(
-				xavRripNonfxLblP(lbl),
-				func() any {
-					return ((!((!(codeLbls == nil)) && alHas(codeLbls, lbl))) &&
-						(alEqual(lbl, "rt_val_t") ||
-							alEqual(lbl, "rt_val_empty_str") ||
-							(!(alTruthy(xavStrStartsWithP(lbl, "rt_")) ||
-								alTruthy(xavAmirRtReservedLblP(lbl)) ||
-								alTruthy(xavAmirRtTrampCodeLblP(lbl)) ||
-								alTruthy(xavStrStartsWithP(lbl, "."))))))
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		alTruthy(xavRripNonfxLblP(lbl)) &&
+		(!((!(codeLbls == nil)) && alHas(codeLbls, lbl))) &&
+		(alEqual(lbl, "rt_val_t") ||
+			alEqual(lbl, "rt_val_empty_str") ||
+			(!(alTruthy(xavStrStartsWithP(lbl, "rt_")) ||
+				alTruthy(xavAmirRtReservedLblP(lbl)) ||
+				alTruthy(xavAmirRtTrampCodeLblP(lbl)) ||
+				alTruthy(xavStrStartsWithP(lbl, "."))))))
 }
 
 // True when `lbl` names a raw data word user MIR may read rip-relative (op 16, value kind raw): the CPU feature flags
@@ -9549,22 +9393,11 @@ func xavAmirRripValLblP(lbl any, codeLbls XaiStrSet) bool {
 // are also the only labels mov-ripr (op 17) may write.
 // local
 func xavAmirRripRawLblP(lbl any, codeLbls XaiStrSet) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alAnd(
-				(!((!(codeLbls == nil)) && alHas(codeLbls, lbl))),
-				func() any {
-					return alOr(
-						alEqual(lbl, "rt_has_avx2_fma"),
-						func() any {
-							return alOr(alEqual(lbl, "rt_has_fsgsbase"), func() any { return xavStrStartsWithP(lbl, "xpc_") })
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(!((!(codeLbls == nil)) && alHas(codeLbls, lbl))) &&
+		(alEqual(lbl, "rt_has_avx2_fma") ||
+			alEqual(lbl, "rt_has_fsgsbase") ||
+			alTruthy(xavStrStartsWithP(lbl, "xpc_"))))
 }
 
 // True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
@@ -9572,32 +9405,13 @@ func xavAmirRripRawLblP(lbl any, codeLbls XaiStrSet) bool {
 // program (`main` and the `--lib` exports `alien_*`), whose address unprivileged MIR may not take.
 // local
 func xavAmirRtTrampCodeLblP(lbl any) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alOr(
-				xavStrStartsWithP(lbl, "_"),
-				func() any {
-					return alOr(
-						xavStrStartsWithP(lbl, "m4b_"),
-						func() any {
-							return alOr(
-								alEqual(lbl, "xa_init_program"),
-								func() any {
-									return alOr(
-										xavStrStartsWithP(lbl, "xa_qs_"),
-										func() any {
-											return alOr(alEqual(lbl, "main"), func() any { return xavStrStartsWithP(lbl, "alien_") })
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(alTruthy(xavStrStartsWithP(lbl, "_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "m4b_")) ||
+			alEqual(lbl, "xa_init_program") ||
+			alTruthy(xavStrStartsWithP(lbl, "xa_qs_")) ||
+			alEqual(lbl, "main") ||
+			alTruthy(xavStrStartsWithP(lbl, "alien_"))))
 }
 
 // Internal runtime unwind, barrier, catch-hook, thread-start, context-switch and return-guard labels unprivileged MIR
@@ -9620,202 +9434,47 @@ func xavAmirRtTrampCodeLblP(lbl any) bool {
 // `rt_acr_ctx_switch.gs_done`). Audited by name against src/xa_acr*.aln and src/xa_air_rt*.aln.
 // local
 func xavAmirInternalUnwindP(lbl any) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alOr(
-				alEqual(lbl, "rt_catch_barrier"),
-				func() any {
-					return alOr(
-						alEqual(lbl, "rt_sb_longjmp"),
-						func() any {
-							return alOr(
-								alEqual(lbl, "rt_try_catch"),
-								func() any {
-									return alOr(
-										alEqual(lbl, "rt_sb_catch"),
-										func() any {
-											return alOr(
-												alEqual(lbl, "rt_tail_guard_ret"),
-												func() any {
-													return alOr(
-														alEqual(lbl, "rt_w2p_actor_catch"),
-														func() any {
-															return alOr(
-																alEqual(lbl, "rt_acr_actor_catch"),
-																func() any {
-																	return alOr(
-																		alEqual(lbl, "rt_thr_pthread_start"),
-																		func() any {
-																			return alOr(
-																				alEqual(lbl, "rt_pal_pthread_trampoline"),
-																				func() any {
-																					return alOr(
-																						alEqual(lbl, "rt_pal_pthread_trampoline_prep"),
-																						func() any {
-																							return alOr(
-																								alEqual(lbl, "rt_pal_pthread_trampoline_fini"),
-																								func() any {
-																									return alOr(
-																										alEqual(lbl, "rt_m4b_ur_arena_r15"),
-																										func() any {
-																											return alOr(
-																												alEqual(lbl, "rt_init_main_tc"),
-																												func() any {
-																													return alOr(
-																														alEqual(lbl, "rt_init_main_stk"),
-																														func() any {
-																															return alOr(
-																																alEqual(lbl, "rt_pal_init_fsgsbase"),
-																																func() any {
-																																	return alOr(
-																																		alEqual(lbl, "rt_acr_clear_tc"),
-																																		func() any {
-																																			return alOr(
-																																				alEqual(lbl, "rt_acr_clear_desc"),
-																																				func() any {
-																																					return alOr(
-																																						alEqual(lbl, "rt_acr_init_tc"),
-																																						func() any {
-																																							return alOr(
-																																								alEqual(lbl, "rt_acr_reactor_wait_park"),
-																																								func() any {
-																																									return alOr(
-																																										alEqual(lbl, "rt_acr_actor_finish"),
-																																										func() any {
-																																											return alOr(
-																																												alEqual(lbl, "rt_acr_finish_handoff"),
-																																												func() any {
-																																													return alOr(
-																																														alEqual(lbl, "rt_acr_sys_mremap"),
-																																														func() any {
-																																															return alOr(
-																																																alEqual(lbl, "rt_acr_madvise"),
-																																																func() any {
-																																																	return alOr(
-																																																		alEqual(lbl, "rt_w2s_install_jit"),
-																																																		func() any {
-																																																			return alOr(
-																																																				alEqual(lbl, "rt_w2s_unpack_chunks"),
-																																																				func() any {
-																																																					return alOr(
-																																																						alEqual(lbl, "rt_w2s_cleanup_jit_chain"),
-																																																						func() any {
-																																																							return alAnd(
-																																																								xavStrStartsWithP(lbl, "rt_"),
-																																																								func() any {
-																																																									return alOr(
-																																																										xavStrStartsWithP(lbl, "rt_acr_ctx_"),
-																																																										func() any {
-																																																											return alOr(
-																																																												xavStrStartsWithP(lbl, "rt_lib_"),
-																																																												func() any {
-																																																													return alOr(
-																																																														xavStrStartsWithP(lbl, "rt_acr_tc_"),
-																																																														func() any {
-																																																															return alOr(
-																																																																xavStrStartsWithP(lbl, "rt_acr_desc_"),
-																																																																func() any {
-																																																																	return alOr(
-																																																																		xavStrStartsWithP(lbl, "rt_acr_scrub_"),
-																																																																		func() any {
-																																																																			return alOr(
-																																																																				xavStrStartsWithP(lbl, "rt_acr_park_"),
-																																																																				func() any {
-																																																																					return alOr(
-																																																																						xavStrStartsWithP(lbl, "rt_w2s_jit_"),
-																																																																						func() any {
-																																																																							return alOr(
-																																																																								xavStrContainsP(lbl, "."),
-																																																																								func() any {
-																																																																									return alOr(
-																																																																										xavStrEndsWithP(lbl, "_entry"),
-																																																																										func() any {
-																																																																											return alOr(
-																																																																												xavStrEndsWithP(lbl, "_main"),
-																																																																												func() any {
-																																																																													return alOr(
-																																																																														xavStrEndsWithP(lbl, "_job"),
-																																																																														func() any {
-																																																																															return alOr(xavStrEndsWithP(lbl, "_loop"), func() any { return xavStrEndsWithP(lbl, "_worker") })
-																																																																														},
-																																																																													)
-																																																																												},
-																																																																											)
-																																																																										},
-																																																																									)
-																																																																								},
-																																																																							)
-																																																																						},
-																																																																					)
-																																																																				},
-																																																																			)
-																																																																		},
-																																																																	)
-																																																																},
-																																																															)
-																																																														},
-																																																													)
-																																																												},
-																																																											)
-																																																										},
-																																																									)
-																																																								},
-																																																							)
-																																																						},
-																																																					)
-																																																				},
-																																																			)
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(alEqual(lbl, "rt_catch_barrier") ||
+			alEqual(lbl, "rt_sb_longjmp") ||
+			alEqual(lbl, "rt_try_catch") ||
+			alEqual(lbl, "rt_sb_catch") ||
+			alEqual(lbl, "rt_tail_guard_ret") ||
+			alEqual(lbl, "rt_w2p_actor_catch") ||
+			alEqual(lbl, "rt_acr_actor_catch") ||
+			alEqual(lbl, "rt_thr_pthread_start") ||
+			alEqual(lbl, "rt_pal_pthread_trampoline") ||
+			alEqual(lbl, "rt_pal_pthread_trampoline_prep") ||
+			alEqual(lbl, "rt_pal_pthread_trampoline_fini") ||
+			alEqual(lbl, "rt_m4b_ur_arena_r15") ||
+			alEqual(lbl, "rt_init_main_tc") ||
+			alEqual(lbl, "rt_init_main_stk") ||
+			alEqual(lbl, "rt_pal_init_fsgsbase") ||
+			alEqual(lbl, "rt_acr_clear_tc") ||
+			alEqual(lbl, "rt_acr_clear_desc") ||
+			alEqual(lbl, "rt_acr_init_tc") ||
+			alEqual(lbl, "rt_acr_reactor_wait_park") ||
+			alEqual(lbl, "rt_acr_actor_finish") ||
+			alEqual(lbl, "rt_acr_finish_handoff") ||
+			alEqual(lbl, "rt_acr_sys_mremap") ||
+			alEqual(lbl, "rt_acr_madvise") ||
+			alEqual(lbl, "rt_w2s_install_jit") ||
+			alEqual(lbl, "rt_w2s_unpack_chunks") ||
+			alEqual(lbl, "rt_w2s_cleanup_jit_chain") ||
+			(alTruthy(xavStrStartsWithP(lbl, "rt_")) &&
+				(alTruthy(xavStrStartsWithP(lbl, "rt_acr_ctx_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_lib_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_acr_tc_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_acr_desc_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_acr_scrub_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_acr_park_")) ||
+					alTruthy(xavStrStartsWithP(lbl, "rt_w2s_jit_")) ||
+					alTruthy(xavStrContainsP(lbl, ".")) ||
+					alTruthy(xavStrEndsWithP(lbl, "_entry")) ||
+					alTruthy(xavStrEndsWithP(lbl, "_main")) ||
+					alTruthy(xavStrEndsWithP(lbl, "_job")) ||
+					alTruthy(xavStrEndsWithP(lbl, "_loop")) ||
+					alTruthy(xavStrEndsWithP(lbl, "_worker"))))))
 }
 
 // Labels whose address unprivileged MIR may never materialize via `lea-rip` (op 15) or a quad-label data word (op 47):
@@ -9850,15 +9509,11 @@ func xavAmirForbidLripP(lbl any, localLbls XaiStrSet) bool {
 // no rip-relative reference may name (its blocks are verified only in that function's own states).
 // local
 func xavAmirForeignCodeLblP(lbl any, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet) bool {
-	return alAnd(
-		(stringp(lbl) || numberp(lbl)),
-		func() any {
-			return func() any {
-				k := xavLblKey(lbl)
-				return (alHas(codeLbls, k) && (!(alHas(fnEntries, k))) && (!(alHas(localLbls, k))))
-			}()
-		},
-	)
+	return ((stringp(lbl) || numberp(lbl)) &&
+		alTruthy(func() any {
+			k := xavLblKey(lbl)
+			return (alHas(codeLbls, k) && (!(alHas(fnEntries, k))) && (!(alHas(localLbls, k))))
+		}()))
 }
 
 // True when byte `c` is an ASCII letter or digit, the bytes of an XAO object prefix (xav-amir-objpfx-len).
@@ -9940,62 +9595,20 @@ func xavAmirUserNsP(lbl string, ns string) bool {
 // as code and every word read through it is marked too (data bytes are never code).
 // local
 func xavAmirStaticObjLblP(lbl any, codeLbls XaiStrSet) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alAnd(
-				(!((!(codeLbls == nil)) && alHas(codeLbls, xavLblKey(lbl)))),
-				func() any {
-					return alAnd(
-						(!(alTruthy(xavAmirUserNsP(lbl, "xfn_")))),
-						func() any {
-							return alAnd(
-								(!(alTruthy(xavAmirUserNsP(lbl, "xfn:")))),
-								func() any {
-									return alOr(
-										alAnd(
-											xavStrStartsWithP(lbl, "rt_clo_"),
-											func() any {
-												return ((!(alEqual(lbl, "rt_clo_name"))) && (!(alEqual(lbl, "rt_clo_name_in_table"))))
-											},
-										),
-										func() any {
-											return alAnd(
-												(!(alTruthy(xavStrStartsWithP(lbl, "rt_")))),
-												func() any {
-													return alAnd(
-														(!(alTruthy(xavStrStartsWithP(lbl, ".")))),
-														func() any {
-															return alAnd(
-																(!alTruthy(xavAmirRtReservedLblP(lbl))),
-																func() any {
-																	return alOr(
-																		xavAmirUserNsP(lbl, "xstr_"),
-																		func() any {
-																			return alOr(
-																				xavAmirUserNsP(lbl, "xbx_"),
-																				func() any {
-																					return alOr(xavAmirUserNsP(lbl, "xclo_"), func() any { return xavAmirUserNsP(lbl, "xclo:") })
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		(!((!(codeLbls == nil)) && alHas(codeLbls, xavLblKey(lbl)))) &&
+		(!(alTruthy(xavAmirUserNsP(lbl, "xfn_")))) &&
+		(!(alTruthy(xavAmirUserNsP(lbl, "xfn:")))) &&
+		((alTruthy(xavStrStartsWithP(lbl, "rt_clo_")) &&
+				(!(alEqual(lbl, "rt_clo_name"))) &&
+				(!(alEqual(lbl, "rt_clo_name_in_table")))) ||
+			((!(alTruthy(xavStrStartsWithP(lbl, "rt_")))) &&
+				(!(alTruthy(xavStrStartsWithP(lbl, ".")))) &&
+				(!alTruthy(xavAmirRtReservedLblP(lbl))) &&
+				(alTruthy(xavAmirUserNsP(lbl, "xstr_")) ||
+					alTruthy(xavAmirUserNsP(lbl, "xbx_")) ||
+					alTruthy(xavAmirUserNsP(lbl, "xclo_")) ||
+					alTruthy(xavAmirUserNsP(lbl, "xclo:"))))))
 }
 
 // True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
@@ -10024,12 +9637,9 @@ func xavAmirLripLblOkP(lbl any, localLbls XaiStrSet, fnEntries XaiStrSet, codeLb
 		alTruthy(xavAmirRtReservedLblP(lbl))) {
 		return nil
 	} else {
-		return alOr(
-			xavAmirUserNsP(lbl, "xfn_"),
-			func() any {
-				return alOr(xavAmirUserNsP(lbl, "xfn:"), func() any { return xavAmirUserNsP(lbl, "xjtbl_") })
-			},
-		)
+		return (alTruthy(xavAmirUserNsP(lbl, "xfn_")) ||
+			alTruthy(xavAmirUserNsP(lbl, "xfn:")) ||
+			alTruthy(xavAmirUserNsP(lbl, "xjtbl_")))
 	}
 }
 
@@ -10145,62 +9755,19 @@ func xavAmirRtDataGlobals() []any {
 // src/xa_comp_mod.aln.
 // local
 func xavAmirRtDataLblP(lbl any) bool {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alAnd(
-				xavStrStartsWithP(lbl, "rt_"),
-				func() any {
-					return alOr(
-						xavStrStartsWithP(lbl, "rt_d_"),
-						func() any {
-							return alOr(
-								xavStrStartsWithP(lbl, "rt_has_"),
-								func() any {
-									return alOr(
-										xavStrStartsWithP(lbl, "rt_sa_"),
-										func() any {
-											return alOr(
-												xavStrStartsWithP(lbl, "rt_opt_"),
-												func() any {
-													return alOr(
-														xavStrStartsWithP(lbl, "rt_acr_clo_"),
-														func() any {
-															return alOr(
-																alAnd(
-																	xavStrStartsWithP(lbl, "rt_clo_"),
-																	func() any {
-																		return ((!(alEqual(lbl, "rt_clo_name"))) && (!(alEqual(lbl, "rt_clo_name_in_table"))))
-																	},
-																),
-																func() any {
-																	return alOr(
-																		alEqual(lbl, "rt_val_t"),
-																		func() any {
-																			return alOr(
-																				alEqual(lbl, "rt_val_empty_str"),
-																				func() any {
-																					return xavAmirStrInP(lbl, xavAmirRtDataGlobals())
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (stringp(lbl) &&
+		alTruthy(xavStrStartsWithP(lbl, "rt_")) &&
+		(alTruthy(xavStrStartsWithP(lbl, "rt_d_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "rt_has_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "rt_sa_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "rt_opt_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")) ||
+			(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")) &&
+				(!(alEqual(lbl, "rt_clo_name"))) &&
+				(!(alEqual(lbl, "rt_clo_name_in_table")))) ||
+			alEqual(lbl, "rt_val_t") ||
+			alEqual(lbl, "rt_val_empty_str") ||
+			alTruthy(xavAmirStrInP(lbl, xavAmirRtDataGlobals()))))
 }
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
@@ -10723,17 +10290,11 @@ func xavAmirCsDirtyBit(r int64) int64 {
 
 // AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
 func xavAmirIsGcSlotP(framed bool, hasPushi bool, nslots int64, off int64) bool {
-	return alAnd(
-		framed,
-		func() any {
-			return alAnd(
-				hasPushi,
-				func() any {
-					return ((nslots > 0) && (off <= -16) && (off >= alWrap((-8 * alWrap((nslots + 1))))))
-				},
-			)
-		},
-	)
+	return (alTruthy(framed) &&
+		alTruthy(hasPushi) &&
+		(nslots > 0) &&
+		(off <= -16) &&
+		(off >= alWrap((-8 * alWrap((nslots + 1))))))
 }
 
 // Taint every 8-byte aligned GC root slot overlapping `[lo, hi)` within `[gc-lo, -8)` as holding raw/unrooted data.
@@ -10813,62 +10374,22 @@ func xavAmirSoffsEqLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap) bool {
 
 // Return true when two callee-saved register offset maps have identical entries.
 func xavAmirSoffsEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
-	return alAnd((alLen(a) == alLen(b)), func() any { return xavAmirSoffsEqLoop(mapKeys(a), a, b) })
+	return ((alLen(a) == alLen(b)) && alTruthy(xavAmirSoffsEqLoop(mapKeys(a), a, b)))
 }
 
 // Check structural equality of two 11-field AIR MIR abstract states to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 []any, s2 []any) bool {
-	return alAnd(
-		(nth(0, s1) == nth(0, s2)),
-		func() any {
-			return alAnd(
-				(nth(1, s1) == nth(1, s2)),
-				func() any {
-					return alAnd(
-						(nth(2, s1) == nth(2, s2)),
-						func() any {
-							return alAnd(
-								(nth(3, s1) == nth(3, s2)),
-								func() any {
-									return alAnd(
-										(nth(4, s1) == nth(4, s2)),
-										func() any {
-											return alAnd(
-												(nth(5, s1) == nth(5, s2)),
-												func() any {
-													return alAnd(
-														(nth(8, s1) == nth(8, s2)),
-														func() any {
-															return alAnd(
-																(nth(9, s1) == nth(9, s2)),
-																func() any {
-																	return alAnd(
-																		alEqual(nth(6, s1), nth(6, s2)),
-																		func() any {
-																			return alAnd(
-																				xavAmirSoffsEqP(nth(7, s1), nth(7, s2)),
-																				func() any {
-																					return alEqual(nth(10, s1), nth(10, s2))
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((nth(0, s1) == nth(0, s2)) &&
+		(nth(1, s1) == nth(1, s2)) &&
+		(nth(2, s1) == nth(2, s2)) &&
+		(nth(3, s1) == nth(3, s2)) &&
+		(nth(4, s1) == nth(4, s2)) &&
+		(nth(5, s1) == nth(5, s2)) &&
+		(nth(8, s1) == nth(8, s2)) &&
+		(nth(9, s1) == nth(9, s2)) &&
+		alEqual(nth(6, s1), nth(6, s2)) &&
+		alTruthy(xavAmirSoffsEqP(nth(7, s1), nth(7, s2))) &&
+		alEqual(nth(10, s1), nth(10, s2)))
 }
 
 // Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
@@ -11079,12 +10600,8 @@ func xavAmirRawLoadP(ins []any, rsp int64, framed bool, rcFrame bool, rslots Xai
 			(!(xavFpmTcProv(fpm, nth(2, ins)) == nil)) ||
 			(!(xavFpmTcProv(fpm, nth(3, ins)) == nil)))
 	} else if ((op == 72) || (op == 73) || (op == 74)) {
-		return alOr(
-			(!(xavFpBaseEa(nth(1, ins), rsp, framed, fpm) == nil)),
-			func() any {
-				return xavTcRawLoadP(xavFpmTcProv(fpm, nth(1, ins)), nth(2, ins))
-			},
-		)
+		return ((!(xavFpBaseEa(nth(1, ins), rsp, framed, fpm) == nil)) ||
+			alTruthy(xavTcRawLoadP(xavFpmTcProv(fpm, nth(1, ins)), nth(2, ins))))
 	} else {
 		return nil
 	}
@@ -11721,35 +11238,15 @@ func xavAmirCstackStep(ins []any, fpm XaiFpMap, fpm1 XaiFpMap) XaiFpMap {
 // just loaded with the address of a non-entry local block label: the only handler a catch record may name (the entry
 // block is entered only by calls and tail transfers, so it gets no handler registration edge, xav-amir-exec-blk).
 func xavAmirHlblP(ins []any, prevIns any, l2b XaiStrIntMap) bool {
-	return alAnd(
-		(alHead(ins) == 3),
-		func() any {
-			return alAnd(
-				pairp(prevIns),
-				func() any {
-					return alAnd(
-						alEqual(alHead(prevIns), 15),
-						func() any {
-							return alAnd(
-								alEqual(nth(1, prevIns), nth(3, ins)),
-								func() any {
-									return alAnd(
-										(stringp(nth(2, prevIns)) || numberp(nth(2, prevIns))),
-										func() any {
-											return func() any {
-												k := xavLblKey(nth(2, prevIns))
-												return (alHas(l2b, k) && (alGet(l2b, k) > 0))
-											}()
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((alHead(ins) == 3) &&
+		pairp(prevIns) &&
+		alEqual(alHead(prevIns), 15) &&
+		alEqual(nth(1, prevIns), nth(3, ins)) &&
+		(stringp(nth(2, prevIns)) || numberp(nth(2, prevIns))) &&
+		alTruthy(func() any {
+			k := xavLblKey(nth(2, prevIns))
+			return (alHas(l2b, k) && (alGet(l2b, k) > 0))
+		}()))
 }
 
 // Direct `gs:` store check (op 71/150) at an offset outside gs:[0..8) and the catch chain gs:[201..216), which
@@ -11949,40 +11446,16 @@ func xavAmirFpmUncountedGcErr(fpm XaiFpMap, r int64, nslots int64, metaNgc int64
 // them, so the store must forget them like a direct `gs:` store does.
 func xavAmirTcbMvWriteP(fpm XaiFpMap, base int64, disp any, w int64) bool {
 	p := xavFpmTcProv(fpm, base)
-	return alAnd(
-		pairp(p),
-		func() any {
-			return alAnd(
-				alEq(alHead(p), alSym("tcb")),
-				func() any {
-					return alAnd(
-						numberp(alTail(p)),
-						func() any {
-							return alAnd(
-								numberp(disp),
-								func() any {
-									return alAnd(
-										(disp >= -1000000000),
-										func() any {
-											return alAnd(
-												(disp <= 1000000000),
-												func() any {
-													return func() any {
-														e := alWrap((alTail(p) + disp))
-														return ((e < 232) && (alWrap((e + w)) > 208))
-													}()
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (pairp(p) &&
+		alEq(alHead(p), alSym("tcb")) &&
+		numberp(alTail(p)) &&
+		numberp(disp) &&
+		(disp >= -1000000000) &&
+		(disp <= 1000000000) &&
+		alTruthy(func() any {
+			e := alWrap((alTail(p) + disp))
+			return ((e < 232) && (alWrap((e + w)) > 208))
+		}()))
 }
 
 // Provenance state in which `ins` is stepped when it completes a pair whose result never depends on the old value of
@@ -12192,15 +11665,11 @@ func xavAmirTrampTargetReg(lbl any) int64 {
 // local
 func xavTcCodeFreeP(off int64, w int64) bool {
 	end := alWrap((off + w))
-	return alOr(
-		xavTcCleanP(off, w),
-		func() any {
-			return (((off >= 0) && (end <= 8)) ||
-				((off >= 208) && (end <= 216)) ||
-				((off >= 224) && (end <= 232)) ||
-				((off >= 504) && (end <= 512)))
-		},
-	)
+	return (alTruthy(xavTcCleanP(off, w)) ||
+		((off >= 0) && (end <= 8)) ||
+		((off >= 208) && (end <= 216)) ||
+		((off >= 224) && (end <= 232)) ||
+		((off >= 504) && (end <= 512)))
 }
 
 // True when loading `w` bytes at `[base+disp]` through TC provenance `p` may read a code address: any byte outside
@@ -12381,32 +11850,13 @@ func xavAmirAddrReadOpP(op int64) bool {
 // value.
 // local
 func xavAmirStaticTagP(prevIns any, r int64, tag any, codeLbls XaiStrSet) bool {
-	return alAnd(
-		pairp(prevIns),
-		func() any {
-			return alAnd(
-				alEqual(alHead(prevIns), 15),
-				func() any {
-					return alAnd(
-						alEqual(nth(1, prevIns), r),
-						func() any {
-							return alAnd(
-								numberp(tag),
-								func() any {
-									return alAnd(
-										(tag >= 1),
-										func() any {
-											return alAnd((tag <= 7), func() any { return xavStaticDataTagP(nth(2, prevIns), tag, codeLbls) })
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (pairp(prevIns) &&
+		alEqual(alHead(prevIns), 15) &&
+		alEqual(nth(1, prevIns), r) &&
+		numberp(tag) &&
+		(tag >= 1) &&
+		(tag <= 7) &&
+		alTruthy(xavStaticDataTagP(nth(2, prevIns), tag, codeLbls)))
 }
 
 // Exact-label-address mask (fpm key 37) after `ins` from `e0`, with the GPRs whose result must be marked a local code
@@ -13506,32 +12956,63 @@ func xavVkClobberMaskLoop(vk int64, mask int64, r int64) int64 {
 // Return true when `ins` is a multi-value nil-clamping `cmovle` right after `cmp r11, k`
 // with proven `gs:[224] == rsp`, `r11 == gs:[216]`, and a tagged fallback operand `src`.
 func xavAmirMvCmovOkP(prevIns any, ins []any, mvCntOk bool, vk int64) bool {
-	return alAnd(
-		mvCntOk,
-		func() any {
+	return (alTruthy(mvCntOk) &&
+		(!(prevIns == nil)) &&
+		(alHead(prevIns) == 10) &&
+		(nth(1, prevIns) == 11) &&
+		(alHead(ins) == 76) &&
+		alEqual(nth(1, ins), "le") &&
+		(xavVkGet(vk, nth(3, ins)) == 1) &&
+		alTruthy(func() any {
+			k := nth(2, prevIns)
+			d := nth(2, ins)
+			return (((k == 1) && (d == 2)) || ((k == 2) && (d == 1)) || ((k == 3) && (d == 8)))
+		}()))
+}
+
+// Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
+// proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
+func xavAmirFallthroughMvMarkerP(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) bool {
+	return ((alWrap((e - s)) >= 3) &&
+		alTruthy(func() any {
+			i2 := alAt(imap, alWrap((e - 3)))
+			i1 := alAt(imap, alWrap((e - 2)))
+			i0 := alAt(imap, alWrap((e - 1)))
 			return alAnd(
-				(!(prevIns == nil)),
+				(alHead(i2) == 70),
 				func() any {
 					return alAnd(
-						(alHead(prevIns) == 10),
+						(nth(2, i2) == 224),
 						func() any {
 							return alAnd(
-								(nth(1, prevIns) == 11),
+								(alHead(i1) == 22),
 								func() any {
 									return alAnd(
-										(alHead(ins) == 76),
+										(nth(1, i1) == nth(1, i2)),
 										func() any {
 											return alAnd(
-												alEqual(nth(1, ins), "le"),
+												(nth(2, i1) == 4),
 												func() any {
 													return alAnd(
-														(xavVkGet(vk, nth(3, ins)) == 1),
+														((alHead(i0) == 5) || (alHead(i0) == 6)),
 														func() any {
-															return func() any {
-																k := nth(2, prevIns)
-																d := nth(2, ins)
-																return (((k == 1) && (d == 2)) || ((k == 2) && (d == 1)) || ((k == 3) && (d == 8)))
-															}()
+															return alAnd(
+																alEqual(nth(1, i0), "ne"),
+																func() any {
+																	return func() any {
+																		tgt := nth(2, i0)
+																		return alOr(
+																			xavTrapLabelP(tgt),
+																			func() any {
+																				return func() any {
+																					tk := xavLblKey(tgt)
+																					return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
+																				}()
+																			},
+																		)
+																	}()
+																},
+															)
 														},
 													)
 												},
@@ -13544,70 +13025,7 @@ func xavAmirMvCmovOkP(prevIns any, ins []any, mvCntOk bool, vk int64) bool {
 					)
 				},
 			)
-		},
-	)
-}
-
-// Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
-// proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
-func xavAmirFallthroughMvMarkerP(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) bool {
-	return alAnd(
-		(alWrap((e - s)) >= 3),
-		func() any {
-			return func() any {
-				i2 := alAt(imap, alWrap((e - 3)))
-				i1 := alAt(imap, alWrap((e - 2)))
-				i0 := alAt(imap, alWrap((e - 1)))
-				return alAnd(
-					(alHead(i2) == 70),
-					func() any {
-						return alAnd(
-							(nth(2, i2) == 224),
-							func() any {
-								return alAnd(
-									(alHead(i1) == 22),
-									func() any {
-										return alAnd(
-											(nth(1, i1) == nth(1, i2)),
-											func() any {
-												return alAnd(
-													(nth(2, i1) == 4),
-													func() any {
-														return alAnd(
-															((alHead(i0) == 5) || (alHead(i0) == 6)),
-															func() any {
-																return alAnd(
-																	alEqual(nth(1, i0), "ne"),
-																	func() any {
-																		return func() any {
-																			tgt := nth(2, i0)
-																			return alOr(
-																				xavTrapLabelP(tgt),
-																				func() any {
-																					return func() any {
-																						tk := xavLblKey(tgt)
-																						return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
-																					}()
-																				},
-																			)
-																		}()
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			}()
-		},
-	)
+		}()))
 }
 
 // Return true when basic block `[s, e)` ends with `(70 9 208) (10 9 0) (5 "e" "rt_unwind_return")`,
@@ -13648,36 +13066,28 @@ func xavAmirCatchArenaUnwindP(imap XaiInstVec, idx int64, end int64) bool {
 // Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
 // publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
 func xavAmirCatchRetTailP(imap XaiInstVec, idx int64, end int64) bool {
-	return alAnd(
-		(alWrap((idx + 11)) == end),
-		func() any {
-			return alAnd(
-				func() any {
-					i0 := alAt(imap, idx)
-					return (pairp(i0) &&
-						(xavListLen(i0) == 3) &&
-						alEqual(alHead(i0), 4) &&
-						alEqual(nth(1, i0), 11) &&
-						numberp(nth(2, i0)) &&
-						(!(f64p(nth(2, i0)))) &&
-						(nth(2, i0) >= 2) &&
-						(nth(2, i0) <= 8))
-				}(),
-				func() any {
-					return (alEqual(alAt(imap, alWrap((idx + 1))), []any{71, 216, 11}) &&
-						alEqual(alAt(imap, alWrap((idx + 2))), []any{2, 10, 9, 16}) &&
-						alEqual(alAt(imap, alWrap((idx + 3))), []any{71, 224, 10}) &&
-						alEqual(alAt(imap, alWrap((idx + 4))), []any{2, 10, 9, 0}) &&
-						alEqual(alAt(imap, alWrap((idx + 5))), []any{71, 208, 10}) &&
-						alEqual(alAt(imap, alWrap((idx + 6))), []any{2, 5, 9, 8}) &&
-						alEqual(alAt(imap, alWrap((idx + 7))), []any{2, 4, 9, 16}) &&
-						alEqual(alAt(imap, alWrap((idx + 8))), []any{2, 11, 9, 24}) &&
-						alEqual(alAt(imap, alWrap((idx + 9))), []any{1, 0, 7}) &&
-						alEqual(alAt(imap, alWrap((idx + 10))), []any{60, 11}))
-				},
-			)
-		},
-	)
+	return ((alWrap((idx + 11)) == end) &&
+		alTruthy(func() any {
+			i0 := alAt(imap, idx)
+			return (pairp(i0) &&
+				(xavListLen(i0) == 3) &&
+				alEqual(alHead(i0), 4) &&
+				alEqual(nth(1, i0), 11) &&
+				numberp(nth(2, i0)) &&
+				(!(f64p(nth(2, i0)))) &&
+				(nth(2, i0) >= 2) &&
+				(nth(2, i0) <= 8))
+		}()) &&
+		alEqual(alAt(imap, alWrap((idx + 1))), []any{71, 216, 11}) &&
+		alEqual(alAt(imap, alWrap((idx + 2))), []any{2, 10, 9, 16}) &&
+		alEqual(alAt(imap, alWrap((idx + 3))), []any{71, 224, 10}) &&
+		alEqual(alAt(imap, alWrap((idx + 4))), []any{2, 10, 9, 0}) &&
+		alEqual(alAt(imap, alWrap((idx + 5))), []any{71, 208, 10}) &&
+		alEqual(alAt(imap, alWrap((idx + 6))), []any{2, 5, 9, 8}) &&
+		alEqual(alAt(imap, alWrap((idx + 7))), []any{2, 4, 9, 16}) &&
+		alEqual(alAt(imap, alWrap((idx + 8))), []any{2, 11, 9, 24}) &&
+		alEqual(alAt(imap, alWrap((idx + 9))), []any{1, 0, 7}) &&
+		alEqual(alAt(imap, alWrap((idx + 10))), []any{60, 11}))
 }
 
 // Raw-slot map without its 'fx proofs (they become clean, i.e. tagged), for the registration edge of a handler
