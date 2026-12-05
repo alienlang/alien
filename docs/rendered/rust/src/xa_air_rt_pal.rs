@@ -5640,6 +5640,37 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_waitid_exited_nowait_nohang",
+            vec![vec![sym("pid"), sym("i64")], vec![sym("si"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("rc"),
+                                sym("i64"),
+                                vec![
+                                    sym("sext"),
+                                    sym("i64"),
+                                    vec![sym("trunc"), sym("i32"), vec![sym("call-ext-raw"), "waitid", 0, 1, sym("pid"), sym("si"), 37]]
+                                ]
+                            ]
+                        ],
+                        vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
+                        vec![sym("ret"), 0]
+                    ]
+                ],
+                vec![sym("portable"), vec![sym("ret"), -38]]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_sys_kill",
             vec![vec![sym("pid"), sym("i64")], vec![sym("sig"), sym("i64")]],
             sym("->"),
