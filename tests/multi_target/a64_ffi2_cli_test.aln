@@ -505,6 +505,28 @@
          (chk st (and (ok-p r) (ok-p pcm))
               (cat "clang -fmodules builds the module from the emitted modulemap" (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))))))
 
+;; R4 #3: a modulemap path containing ".." (relative to the compiler cwd) still references the header correctly.
+(def modulemap-dotdot-check (st clang alien tdir) (!io !fs !exec !try)
+  (if (null clang)
+    (skip st "clang -fmodules accepts a ../ modulemap path" "clang not found")
+    (let* ((wd (pj tdir "mmw"))
+           (_m1 (sh/mkdir-p (pj wd "inc")))
+           (_m2 (sh/mkdir-p (pj tdir "mmm")))
+           (_w1 (write-file (pj wd "p.aln") "(def add2 (a b) (+ a b))\n(export-c \"w5_add2\" add2 ((a i64) (b i64)) -> i64)\n"))
+           (_w2 (write-file (pj tdir "mm_dd.c") "#include \"Foo.h\"\nint64_t use_it(void){return w5_add2(1, 2);}\n"))
+           (r (sh/exec-in-dir wd nil (list alien "--target" "aarch64-apple-darwin" "--lib" "--out-obj" "x.o" "--emit-header" "inc/Foo.h"
+                                           "--emit-modulemap" "../mmm/module.modulemap" "--file" "p.aln") ""))
+           (mmt (slurp (pj tdir "mmm/module.modulemap")))
+           (cache (pj tdir "mcache_dd"))
+           (c (if (ok-p r)
+                (run (list clang "-x" "c" "-fmodules" (cat "-fmodules-cache-path=" cache)
+                           (cat "-fmodule-map-file=" (pj tdir "mmm/module.modulemap")) (cat "-I" (pj wd "inc")) "-fsyntax-only" (pj tdir "mm_dd.c")))
+                r))
+           (pcm (run (list "/bin/sh" "-c" "find \"$1\" -name 'Foo-*.pcm' | grep -q ." "_" cache))))
+      (chk st (and (ok-p r) (s/contains mmt "header \"../mmw/inc/Foo.h\"") (ok-p c) (ok-p pcm))
+           (cat "--emit-modulemap ../mmm/module.modulemap references ../mmw/inc/Foo.h and clang -fmodules builds it"
+                (if (and (ok-p r) (ok-p c)) "" (cat ": " (s/trim (cat (combined-out r) (combined-out c))))))))))
+
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 5: fail-closed rejections (iOS, Android, Windows, wasm32, modulemap, api level).
 ;; ------------------------------------------------------------------------------------------------
@@ -908,6 +930,69 @@
          (st2 (rest-o2-target st1 tools alien tdir "aarch64-linux")))
     (rest-o2-target st2 tools alien tdir "wasm32-wasi")))
 
+;; ------------------------------------------------------------------------------------------------
+;; Group 11: Apple --link-staticlib archives carry a Darwin symbol table (llvm-ar --format=darwin) or fail closed (R4 #5).
+;; ------------------------------------------------------------------------------------------------
+
+;; Return t when llvm-ar is reachable through the CLI's vetted lookup dirs (so the missing-archiver case cannot be forced).
+(def vetted-llvm-ar-p () (!fs-ro !exec)
+  (let ((home (env-nonempty "HOME" "/nonexistent")))
+    (not (null (first-exec (list "/usr/bin/llvm-ar" "/bin/llvm-ar" "/usr/local/bin/llvm-ar" (sh/path-join home ".local/bin/llvm-ar")))))))
+
+;; Build an Apple static library through $LLVM_AR and check its archive map; without any llvm-ar the CLI must refuse.
+(def run-apple-staticlib-group (st tools alien tdir) (!io !fs !exec !try)
+  (let* ((ar (get tools "llvm-ar"))
+         (nm (get tools "nm"))
+         (src (pj tdir "w5.aln"))
+         (lib (pj tdir "libw5_darwin.a"))
+         (st1 (if (or (null ar) (null nm))
+                (skip st "aarch64-apple-darwin --link-staticlib archive map" "llvm-ar or llvm-nm not found")
+                (let* ((r (sh/exec-env (list (cons "LLVM_AR" ar)) (list alien "--target" "aarch64-apple-darwin" "--link-staticlib" lib "--file" src) ""))
+                       (m (if (ok-p r) (at (run (list nm "--print-armap" lib)) 1) "")))
+                  (chk st (and (ok-p r) (s/contains m "Archive map") (s/contains m "_w5_add2"))
+                       (cat "aarch64-apple-darwin --link-staticlib via llvm-ar --format=darwin has an archive map naming _w5_add2"
+                            (if (ok-p r) "" (cat ": " (s/trim (combined-out r))))))))))
+    (if (or (vetted-llvm-ar-p) (equal (s/trim (at (run (list "uname" "-s")) 1)) "Darwin"))
+      (skip st1 "Apple --link-staticlib missing-archiver diagnostic" "llvm-ar (or macOS ar) is installed in a vetted dir")
+      (let ((r (sh/exec-env (list (cons "LLVM_AR" nil)) (list alien "--target" "aarch64-apple-ios" "--link-staticlib" (pj tdir "libw5_ios.a") "--file" src) "")))
+        (chk st1 (and (not (ok-p r)) (s/contains (combined-out r) "requires llvm-ar") (s/contains (combined-out r) "'--format=darwin'"))
+             "aarch64-apple-ios --link-staticlib without llvm-ar fails closed with the exact llvm-ar command")))))
+
+;; ------------------------------------------------------------------------------------------------
+;; Group 12: extern-c `-> bool` returns use only the ABI-defined low byte (R4 #6), on AArch64 and x86-64.
+;; ------------------------------------------------------------------------------------------------
+
+;; Alien side: two bool-returning C functions, one with garbage above bit 7 (false) and one with low byte 1 (true).
+(def bool-ret-aln-src ()
+  "(extern-c rbool \"c_rbool\" () -> bool)\n(extern-c rbool1 \"c_rbool1\" () -> bool)\n(def xa-cli-main () (!io !ffi) (print (list (rbool) (rbool1))) 0)\n")
+
+;; Compile, link and run the bool-return program on aarch64-linux (qemu) and x86-64-linux (gcc).
+(def run-bool-ret-group (st tools alien tdir) (!io !fs !exec !try)
+  (let* ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")) (gcc (get tools "gcc"))
+         (_w0 (write-file (pj tdir "brt.aln") (bool-ret-aln-src)))
+         (st1 (if (or (null clang) (null lld) (null qemu) (not (sh/file-p (pj tdir "start.o"))))
+                (skip st "aarch64-linux extern-c bool return narrowing" "clang, ld.lld or qemu-aarch64 not found")
+                (let* ((_w1 (write-file (pj tdir "brt_a64.S")
+                              ".globl c_rbool, c_rbool1\nc_rbool: mov x0, #0x100\n  ret\nc_rbool1: movz x0, #1\n  movk x0, #0x1234, lsl #32\n  ret\n"))
+                       (c (cc-a64 clang (pj tdir "brt_a64.S") (pj tdir "brt_a64_s.o")))
+                       (r (run (list alien "--target" "aarch64-linux" "--out-obj" (pj tdir "brt_a64.o") "--file" (pj tdir "brt.aln"))))
+                       (l (if (and (ok-p c) (ok-p r))
+                            (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "brt_a64_s.o") (pj tdir "brt_a64.o")) (pj tdir "brt_a64.elf"))
+                            (vec 1 "" (cat (combined-out c) (combined-out r)))))
+                       (x (if (ok-p l) (run (list "timeout" "30" qemu (pj tdir "brt_a64.elf"))) (vec 1 "" (combined-out l)))))
+                  (chk st (and (ok-p x) (equal (at x 1) "(nil t)\n"))
+                       (cat "aarch64-linux extern-c bool returns x0=0x100 -> nil, x0=0x1234_00000001 -> t out=" (s/trim (combined-out x))))))))
+    (if (null gcc)
+      (skip st1 "x86-64-linux extern-c bool return narrowing" "gcc not found")
+      (let* ((_w1 (write-file (pj tdir "brt_x64.S")
+                    (cat ".globl c_rbool, c_rbool1\nc_rbool: movl $0x100, %eax\n  ret\nc_rbool1: movabsq $0x1234567800000001, %rax\n  ret\n"
+                         ".section .note.GNU-stack,\"\",@progbits\n")))
+             (r (run (list alien "--target" "x86-64-linux" "--out-obj" (pj tdir "brt_x64.o") "--file" (pj tdir "brt.aln"))))
+             (l (if (ok-p r) (run (list gcc "-no-pie" (pj tdir "brt_x64.S") (pj tdir "brt_x64.o") "-o" (pj tdir "brt_x64") "-lpthread")) r))
+             (x (if (ok-p l) (run (list "timeout" "30" (pj tdir "brt_x64"))) (vec 1 "" (combined-out l)))))
+        (chk st1 (and (ok-p x) (equal (at x 1) "(nil t)\n"))
+             (cat "x86-64-linux extern-c bool returns eax=0x100 -> nil, rax low byte 1 -> t out=" (s/trim (combined-out x))))))))
+
 ;; Print the preflight result for each optional tool.
 (def print-tools (tools keys) !io
   (if (null keys)
@@ -925,7 +1010,8 @@
          (m4 (put m3 "nm" (find-tool "LLVM_NM" "llvm-nm" (list "/opt/llvm/bin/llvm-nm"))))
          (m5 (put m4 "readobj" (find-tool "LLVM_READOBJ" "llvm-readobj" (list "/opt/llvm/bin/llvm-readobj"))))
          (m6 (put m5 "gcc" (find-tool "GCC" "gcc" (list "/usr/bin/gcc")))))
-    (put m6 "node" (find-tool "NODE" "node" (list "/usr/local/bin/node")))))
+    (put (put m6 "node" (find-tool "NODE" "node" (list "/usr/local/bin/node"))) "llvm-ar"
+         (find-tool "LLVM_AR" "llvm-ar" (list "/opt/llvm/bin/llvm-ar")))))
 
 ;; Entry point: preflight optional tools, run every group, and print the PASS/FAIL/SKIP summary.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -937,20 +1023,23 @@
       (let* ((alien (pj bin-dir "alien"))
              (comp (pj bin-dir "alien-compiler"))
              (tools (preflight-tools))
-             (_pf (print-tools tools (list "clang" "lld" "qemu" "objdump" "nm" "readobj" "gcc" "node")))
+             (_pf (print-tools tools (list "clang" "lld" "qemu" "objdump" "nm" "readobj" "gcc" "node" "llvm-ar")))
              (src (pj tdir "w5.aln"))
              (_ws (write-file src "(def add2 (a b) (+ a b))\n(export-c \"w5_add2\" add2 ((a i64) (b i64)) -> i64)\n(def xa-cli-main () !io (print (add2 1 2)) 0)\n"))
              (s1 (run-live-linux-group (mk-stats) tools alien tdir))
              (s2 (run-callback-group s1 tools alien tdir))
              (s3 (run-apple-group s2 tools alien tdir))
              (s4 (matrix-loop s3 (get tools "clang") alien tdir src (all-targets)))
-             (s5 (modulemap-clang-check s4 (get tools "clang") tdir))
+             (s5a (modulemap-clang-check s4 (get tools "clang") tdir))
+             (s5 (modulemap-dotdot-check s5a (get tools "clang") alien tdir))
              (s6 (run-reject-group s5 alien comp tdir))
              (s7 (run-cli-forwarding-group s6 alien tdir))
              (s8a (run-ndk-shim-group s7 tools alien tdir))
              (s8b (run-xcframework-group s8a bin-dir tdir))
              (s8c (run-sa-tc-group s8b tools alien tdir))
-             (s8 (run-rest-o2-group s8c tools alien tdir))
+             (s8d (run-rest-o2-group s8c tools alien tdir))
+             (s8e (run-apple-staticlib-group s8d tools alien tdir))
+             (s8 (run-bool-ret-group s8e tools alien tdir))
              (_rm (sh/rm-rf tdir)))
         (print (cat "=== W5 A64 FFI v2 / CLI SUMMARY: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
         (if (fx= (at s8 1) 0) 0 1)))))

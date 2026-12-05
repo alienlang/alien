@@ -13552,22 +13552,40 @@
 (def xa-obj-abs-path-p (s)
   (and (fx> (len s) 0) (fx= (char-code-at s 0) 47)))
 
-;; Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
-;; paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
-(def xa-obj-modmap-hdr-ref (modmap-path hdr-path)
-  (let* ((mm-dir (xa-obj-path-comps-loop modmap-path 0 0 nil))
-         (mm-dir1 (if (pairp mm-dir) (reverse (cdr (reverse mm-dir))) nil))
-         (hc (xa-obj-path-comps-loop hdr-path 0 0 nil))
-         (same-anchor (eq (xa-obj-abs-path-p modmap-path) (xa-obj-abs-path-p hdr-path)))
-         (pr (xa-obj-drop-common mm-dir1 hc))
-         (up (car pr)))
-    (if (and same-anchor (not (xa-sb-has-p ".." (xa-obj-list-to-set up (map)))) (pairp (cdr pr)))
-      (xa-obj-dotdot-loop (xa-list-len up) (xa-obj-join-comps (cdr pr) ""))
-      hdr-path)))
+;; Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
+(def xa-obj-norm-dots-loop (cs acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((equal (car cs) "..") (xa-obj-norm-dots-loop (cdr cs) (if (pairp acc) (cdr acc) acc)))
+    (t (xa-obj-norm-dots-loop (cdr cs) (cons (car cs) acc)))))
 
-;; Build a membership set from a string list.
-(def xa-obj-list-to-set (xs acc)
-  (if (null xs) acc (xa-obj-list-to-set (cdr xs) (xa-sb-put (car xs) t acc))))
+;; Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
+(def xa-obj-abs-comps (p cwd)
+  (xa-obj-norm-dots-loop
+    (if (xa-obj-abs-path-p p)
+      (xa-obj-path-comps-loop p 0 0 nil)
+      (xa-append-fast (xa-obj-path-comps-loop cwd 0 0 nil) (xa-obj-path-comps-loop p 0 0 nil)))
+    nil))
+
+;; Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+;; both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+;; modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+(def xa-obj-modmap-hdr-ref (modmap-path hdr-path cwd)
+  (let ((cwd-ok (and (stringp cwd) (xa-obj-abs-path-p cwd))))
+    (if (and (not cwd-ok) (not (and (xa-obj-abs-path-p modmap-path) (xa-obj-abs-path-p hdr-path))))
+      hdr-path
+      (let* ((mm (xa-obj-abs-comps modmap-path cwd))
+             (mm-dir (if (pairp mm) (reverse (cdr (reverse mm))) nil))
+             (hc (xa-obj-abs-comps hdr-path cwd))
+             (pr (xa-obj-drop-common mm-dir hc)))
+        (if (pairp (cdr pr))
+          (xa-obj-dotdot-loop (xa-list-len (car pr)) (xa-obj-join-comps (cdr pr) ""))
+          (cat "/" (xa-obj-join-comps hc "")))))))
+
+;; Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
+(def xa-obj-safe-cwd () (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) nil)))
 
 ;; Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
 (def xa-obj-modname-ok-p (s)
@@ -13605,7 +13623,7 @@
                  (write-file hdr-path (xa-ffi-emit-header-ext exps exts pfx))
                  nil))
          (_mm (if has-mm
-                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path)))
+                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd))))
                 nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
