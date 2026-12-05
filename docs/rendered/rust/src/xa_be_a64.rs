@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1187 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1195 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4435,33 +4435,112 @@ pub fn xa_be_a64_peep_mid_reads_p(mid: Val, r: Val) -> Val {
     }
 }
 
-/// Zero-alloc prescan testing whether `xs` contains any adjacent or 1-insn-apart pairable load/store.
+/// A pure register instruction can cross a load/store only if it preserves the base and transferred value.
 // local
-fn xa_be_a64_peep_has_pair_p(xs: Val) -> Val {
-    if (xs.is_none() || tail(xs).is_none()) {
+fn xa_be_a64_peep_mem_cross_p(mem: Val, mid: Val) -> Val {
+    let d = head(tail(mid));
+    let r = nth(2, mem);
+    (
+        (!(d == nth(3, mem))) &&
+        (
+            (!(al_eq(head(mem), sym("x")))) ||
+            (
+                (!(d == r)) &&
+                ((!(al_truthy(nth(1, mem)))) || (!(al_truthy(xa_be_a64_peep_mid_reads_p(mid, r)))))
+            )
+        )
+    )
+}
+
+/// Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement).
+// local
+fn xa_be_a64_peep_pair_over_one(i0: Val, m0: Val, r1: Val) -> Val {
+    let mid = head(r1);
+    let i2 = head(tail(r1));
+    let p = xa_be_a64_peep_try_pair_ldst(i0, i2);
+    if p.is_none() {
+        None
+    } else if al_truthy(xa_be_a64_peep_mem_cross_p(m0, mid)) {
+        cons(tail(tail(r1)), vec![mid, p])
+    } else if al_truthy(xa_be_a64_peep_mem_cross_p(xa_be_a64_peep_mem_info(i2), mid)) {
+        cons(tail(tail(r1)), vec![p, mid])
+    } else {
+        None
+    }
+}
+
+/// Pair across two pure instructions without swapping the two middle instructions.
+// local
+fn xa_be_a64_peep_pair_over_two(i0: Val, m0: Val, mid0: Val, r2: Val) -> Val {
+    let mid1 = head(r2);
+    let i3 = head(tail(r2));
+    let p = xa_be_a64_peep_try_pair_ldst(i0, i3);
+    if p.is_none() {
         None
     } else {
-        let i0 = head(xs);
-        let r1 = tail(xs);
-        let m0 = xa_be_a64_peep_mem_info(i0);
-        if m0.is_none() {
-            xa_be_a64_peep_has_pair_p(r1)
+        let sink0 = xa_be_a64_peep_mem_cross_p(m0, mid0);
+        let m3 = xa_be_a64_peep_mem_info(i3);
+        if (al_truthy(sink0) && al_truthy(xa_be_a64_peep_mem_cross_p(m0, mid1))) {
+            cons(tail(tail(r2)), vec![mid0, mid1, p])
+        } else if (al_truthy(sink0) && al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid1))) {
+            cons(tail(tail(r2)), vec![mid0, p, mid1])
+        } else if (al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid0)) &&
+            al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid1))) {
+            cons(tail(tail(r2)), vec![p, mid0, mid1])
         } else {
-            let i1 = head(r1);
-            if (!(xa_be_a64_peep_try_pair_ldst(i0, i1)).is_none()) {
-                true
-            } else if (pairp(tail(r1)) &&
-                al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1)) &&
-                (!(xa_be_a64_peep_try_pair_ldst(i0, head(tail(r1)))).is_none())) {
-                true
-            } else {
-                xa_be_a64_peep_has_pair_p(r1)
-            }
+            None
         }
     }
 }
 
-/// Linear post-peephole pass pairing adjacent or 1-insn-apart same-base loads/stores into `ldp`/`stp` (`X`, `D`, `Q`).
+/// Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+// local
+fn xa_be_a64_peep_pair_at(xs: Val) -> Val {
+    let i0 = head(xs);
+    let m0 = xa_be_a64_peep_mem_info(i0);
+    let r1 = tail(xs);
+    if (m0.is_none() || r1.is_none()) {
+        None
+    } else {
+        let i1 = head(r1);
+        let r2 = tail(r1);
+        let p = xa_be_a64_peep_try_pair_ldst(i0, i1);
+        if al_truthy(p) {
+            cons(r2, vec![p])
+        } else if (pairp(r2) && al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1))) {
+            al_or(
+                xa_be_a64_peep_pair_over_one(i0, m0, r1),
+                || if pairp(tail(r2)) {
+                    if al_truthy(xa_be_a64_peep_pure_reg_mid_p(head(r2))) {
+                        xa_be_a64_peep_pair_over_two(i0, m0, i1, r2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            )
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan for the first pair so pair-free functions can retain their original list.
+// local
+fn xa_be_a64_peep_has_pair_p(xs: Val) -> Val {
+    if pairp(xs) {
+        if pairp(tail(xs)) {
+            al_or(xa_be_a64_peep_pair_at(xs), || xa_be_a64_peep_has_pair_p(tail(xs)))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Linear post-peephole X/D/Q pairing across up to two pure register ops.
 pub fn xa_be_a64_peep_pair_ldst(xs: Val, acc: Val) -> Val {
     if (acc.is_none() && (!al_truthy(xa_be_a64_peep_has_pair_p(xs)))) {
         xs
@@ -4470,64 +4549,17 @@ pub fn xa_be_a64_peep_pair_ldst(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Rewriting loop for `xa-be-a64-peep-pair-ldst` invoked only when at least one pairable load/store exists.
+/// Emit each replacement in order and advance past its consumed instructions.
 // local
 fn xa_be_a64_peep_pair_ldst_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
-    } else if tail(xs).is_none() {
-        reverse(cons(head(xs), acc))
     } else {
-        let i0 = head(xs);
-        let r1 = tail(xs);
-        let m0 = xa_be_a64_peep_mem_info(i0);
-        if m0.is_none() {
-            xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
+        let paired = xa_be_a64_peep_pair_at(xs);
+        if paired.is_none() {
+            xa_be_a64_peep_pair_ldst_loop(tail(xs), cons(head(xs), acc))
         } else {
-            let i1 = head(r1);
-            let p = xa_be_a64_peep_try_pair_ldst(i0, i1);
-            if (!p.is_none()) {
-                xa_be_a64_peep_pair_ldst_loop(tail(r1), cons(p, acc))
-            } else if (pairp(tail(r1)) && al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1))) {
-                let i2 = head(tail(r1));
-                let p2 = xa_be_a64_peep_try_pair_ldst(i0, i2);
-                if p2.is_none() {
-                    xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-                } else {
-                    let m2 = xa_be_a64_peep_mem_info(i2);
-                    let k0 = nth(0, m0);
-                    let ld0 = nth(1, m0);
-                    let rt0 = nth(2, m0);
-                    let rn0 = nth(3, m0);
-                    let rt2 = nth(2, m2);
-                    let md = head(tail(i1));
-                    if (md == rn0) {
-                        xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-                    } else if al_truthy(if al_truthy(ld0) {
-                        (
-                            (!(al_eq(k0, sym("x")))) ||
-                            ((!(md == rt0)) && (!(al_truthy(xa_be_a64_peep_mid_reads_p(i1, rt0)))))
-                        )
-                    } else {
-                        ((!(al_eq(k0, sym("x")))) || (!(md == rt0)))
-                    }) {
-                        xa_be_a64_peep_pair_ldst_loop(tail(tail(r1)), cons(p2, cons(i1, acc)))
-                    } else if al_truthy(if al_truthy(ld0) {
-                        (
-                            (!(al_eq(k0, sym("x")))) ||
-                            ((!(md == rt2)) && (!(al_truthy(xa_be_a64_peep_mid_reads_p(i1, rt2)))))
-                        )
-                    } else {
-                        ((!(al_eq(k0, sym("x")))) || (!(md == rt2)))
-                    }) {
-                        xa_be_a64_peep_pair_ldst_loop(tail(tail(r1)), cons(i1, cons(p2, acc)))
-                    } else {
-                        xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-                    }
-                }
-            } else {
-                xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-            }
+            xa_be_a64_peep_pair_ldst_loop(head(paired), xa_rev_prepend(tail(paired), acc))
         }
     }
 }
@@ -11202,10 +11234,16 @@ pub fn xa_be_a64_par_merge_packed_opts(code_chunks: Val, data_forms: Val, bss_si
     xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p, 0, None)
 }
 
-/// Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy.
-pub fn xa_be_a64_link_acr_packed(code_chunks: Val, rt_data: Val, acr_and_user_data: Val) -> Val {
+/// Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
+// local
+fn xa_be_a64_link_runtime_packed(code_chunks: Val, rt_data: Val, user_data: Val, jit_note_p: Val) -> Val {
     let split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
-    xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), acr_and_user_data), 0, None, head(tail(split)), tail(tail(split)))
+    xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+}
+
+/// Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
+pub fn xa_be_a64_link_acr_packed(code_chunks: Val, rt_data: Val, acr_and_user_data: Val) -> Val {
+    xa_be_a64_link_runtime_packed(code_chunks, rt_data, acr_and_user_data, None)
 }
 
 /// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
@@ -31280,32 +31318,23 @@ pub fn xa_be_a64_tramp_start_ir() -> Val {
         vec![sym("lbl"), "a64_cstr_eq"],
         vec![sym("movz"), 2, 0, 0],
         vec![sym("lbl"), ".La_ceq_lp"],
-        vec![sym("add-r"), 16, 0, 2],
-        vec![sym("ldr-b"), 3, 16, 0],
-        vec![sym("add-r"), 16, 1, 2],
-        vec![sym("ldr-b"), 4, 16, 0],
+        vec![sym("ldr-rb"), 3, 0, 2, 0],
+        vec![sym("ldr-rb"), 4, 1, 2, 0],
         vec![sym("cmp-r"), 3, 4],
         vec![sym("bcond"), "ne", ".La_ceq_no"],
-        vec![sym("cmp-i"), 3, 0],
-        vec![sym("bcond"), "eq", ".La_ceq_yes"],
         vec![sym("add-i"), 2, 2, 1],
-        vec![sym("b"), ".La_ceq_lp"],
-        vec![sym("lbl"), ".La_ceq_yes"],
+        vec![sym("cbnz"), 3, ".La_ceq_lp"],
         vec![sym("movz"), 0, 1, 0],
         vec![sym("ret")],
         vec![sym("lbl"), ".La_ceq_no"],
         vec![sym("movz"), 0, 0, 0],
         vec![sym("ret")],
         vec![sym("lbl"), "a64_write_cstr_raw"],
-        vec![sym("movz"), 2, 0, 0],
+        vec![sym("movn"), 2, 0, 0],
         vec![sym("lbl"), ".La_wcr_lp"],
-        vec![sym("add-r"), 16, 1, 2],
-        vec![sym("ldr-b"), 3, 16, 0],
-        vec![sym("cmp-i"), 3, 0],
-        vec![sym("bcond"), "eq", ".La_wcr_go"],
         vec![sym("add-i"), 2, 2, 1],
-        vec![sym("b"), ".La_wcr_lp"],
-        vec![sym("lbl"), ".La_wcr_go"],
+        vec![sym("ldr-rb"), 3, 1, 2, 0],
+        vec![sym("cbnz"), 3, ".La_wcr_lp"],
         vec![sym("movz"), 8, 64, 0],
         vec![sym("svc"), 0],
         vec![sym("ret")],
@@ -31325,8 +31354,7 @@ pub fn xa_be_a64_tramp_start_ir() -> Val {
         vec![sym("str-b"), 7, 3, 0],
         vec![sym("add-i"), 5, 5, 1],
         vec![sym("mov-rr"), 1, 6],
-        vec![sym("cmp-i"), 1, 0],
-        vec![sym("bcond"), "ne", ".La_wu_lp"],
+        vec![sym("cbnz"), 1, ".La_wu_lp"],
         vec![sym("lbl"), ".La_wu_pad"],
         vec![sym("cmp-r"), 5, 2],
         vec![sym("bcond"), "ge", ".La_wu_wr"],
@@ -34367,13 +34395,13 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     };
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
-    let data_forms = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms), udata);
+    let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms);
     let jit_note_p = if al_truthy(uses_jit_p) {
         xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf))
     } else {
         None
     };
-    xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, jit_note_p)
+    xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
 }
 
 /// Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
@@ -40147,9 +40175,145 @@ fn xa_be_a64_acr_bss_selftest() -> Val {
     )
 }
 
+/// Exercise a split pair, both GPR dependencies, and the signed scaled offset limits.
+// local
+fn xa_be_a64_r16_pair_selftest() -> Val {
+    let split = vec![
+        vec![sym("ldur-x"), 1, 29, -16],
+        vec![sym("add-i"), 5, 2, 1],
+        vec![sym("add-i"), 6, 1, 2],
+        vec![sym("ldur-x"), 2, 29, -8]
+    ];
+    let blocked = vec![
+        vec![sym("ldur-x"), 1, 29, -16],
+        vec![sym("add-i"), 5, 1, 1],
+        vec![sym("add-i"), 6, 2, 2],
+        vec![sym("ldur-x"), 2, 29, -8]
+    ];
+    let out_of_range = vec![
+        vec![sym("ldr-x"), 1, 0, 512],
+        vec![sym("movz"), 4, 1, 0],
+        vec![sym("movz"), 5, 1, 0],
+        vec![sym("ldr-x"), 2, 0, 520]
+    ];
+    let base_changed = vec![
+        vec![sym("str-x"), 1, 3, 0],
+        vec![sym("add-i"), 3, 3, 8],
+        vec![sym("movz"), 4, 1, 0],
+        vec![sym("str-x"), 2, 3, 8]
+    ];
+    (
+        (xa_be_a64_peep_pair_ldst(split, None) == vec![vec![sym("add-i"), 5, 2, 1], vec![sym("ldp-off"), 1, 2, 29, -2], vec![sym("add-i"), 6, 1, 2]]) &&
+        (
+            (xa_be_a64_peep_pair_ldst(blocked, None) == blocked) &&
+            (
+                (xa_be_a64_peep_pair_ldst(base_changed, None) == base_changed) &&
+                (
+                    (xa_be_a64_peep_pair_ldst(out_of_range, None) == out_of_range) &&
+                    (xa_be_a64_peep_pair_ldst(vec![
+                        vec![sym("ldr-x"), 1, 0, 512],
+                        vec![sym("movz"), 4, 1, 0],
+                        vec![sym("movz"), 5, 1, 0],
+                        vec![sym("ldr-x"), 2, 0, 504]
+                    ], None) == vec![vec![sym("movz"), 4, 1, 0], vec![sym("movz"), 5, 1, 0], vec![sym("ldp-off"), 2, 1, 0, 63]])
+                )
+            )
+        )
+    )
+}
+
+/// Place one branch at an exact signed displacement and check both streaming and non-streaming layout.
+// local
+fn xa_be_a64_r16_branch_limit(op: Val, far_op: Val, limit: Val, delta: Val) -> Val {
+    let bit_p = al_eq(op, sym("tbz"));
+    let br = (if al_truthy(bit_p) { vec![op, 0, 63, 2] } else { vec![op, 0, 2] });
+    let forms = if (delta < 0) {
+        vec![
+            vec![sym("lbl"), 2],
+            vec![sym("ret")],
+            vec![sym("zeros"), al_wrap((al_wrap((0 - delta)) - 4))],
+            br,
+            vec![sym("ret")]
+        ]
+    } else {
+        vec![br, vec![sym("zeros"), al_wrap((delta - 4))], vec![sym("lbl"), 2], vec![sym("ret")]]
+    };
+    let layout = xa_be_a64_fn_layout_fixpoint(forms, 0, 4194304, HashMap::new(), None);
+    let raw = xa_be_a64_layout_code_fixpoint(forms, 0, 4194304);
+    let expected = (if ((delta >= al_wrap((0 - limit))) && (delta < limit)) { op } else { far_op });
+    let pos = (if (delta < 0) { 3 } else { 0 });
+    (
+        al_eq(head(nth(pos, nth(4, layout))), expected) &&
+        al_eq(head(nth(pos, nth(2, raw))), expected)
+    )
+}
+
+/// Check both endpoints, and require a second layout round when a long CBZ pushes TBZ out of range.
+// local
+fn xa_be_a64_r16_branch_selftest() -> Val {
+    let cascade = vec![
+        vec![sym("tbz"), 0, 63, 1],
+        vec![sym("cbnz"), 1, 2],
+        vec![sym("zeros"), 32756],
+        vec![sym("lbl"), 1],
+        vec![sym("ret")],
+        vec![sym("zeros"), 1048576],
+        vec![sym("lbl"), 2],
+        vec![sym("ret")]
+    ];
+    let wide = nth(4, xa_be_a64_fn_layout_fixpoint(cascade, 0, 4194304, HashMap::new(), None));
+    let wide_raw = nth(2, xa_be_a64_layout_code_fixpoint(cascade, 0, 4194304));
+    if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, 32764)) {
+        if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, 32768)) {
+            if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, -32768)) {
+                if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, -32772)) {
+                    if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, 1048572)) {
+                        if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, 1048576)) {
+                            if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, -1048576)) {
+                                if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, -1048580)) {
+                                    (
+                                        (head(wide) == vec![sym("tbz-far"), 0, 63, 1]) &&
+                                        ((head(tail(wide)) == vec![sym("cbnz-far"), 1, 2]) && (wide_raw == wide))
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
+    let _r16_pair = if al_truthy(xa_be_a64_r16_pair_selftest()) {
+        true
+    } else {
+        panic!("{}", "a64 R16 pairing selftest failed")
+    };
+    let _r16_branch = if al_truthy(xa_be_a64_r16_branch_selftest()) {
+        true
+    } else {
+        panic!("{}", "a64 R16 branch range selftest failed")
+    };
     let _acr_bss_check = if al_truthy(xa_be_a64_acr_bss_selftest()) {
         true
     } else {
