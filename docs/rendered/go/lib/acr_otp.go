@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 14 structs | 43 effectful]
+// [Alien pure view (go) | 56 fns, 14 structs | 45 effectful]
 // effects: spawn=7
 package acr_otp
 
@@ -1639,14 +1639,28 @@ func psSubscribedP[P any](topics map[AlSym]map[P]bool, ks []AlSym, who P) bool {
 	}
 }
 
-// Send a message to each subscriber pid for a topic.
+// Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+// (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
+func psTrySend[Q any](sub AlPid[PubSubSubMsg[Q]], msg PubSubSubMsg[Q]) bool {
+	r := xaTry(
+		func() bool {
+			send(sub, msg)
+			return true
+		},
+	)
+	return (vecp(r) && alEq(alAt(r, 0), alSym("ok")))
+}
+
+// Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+// local
+// !caps: (!actors !try)
 func psFanout[Q any](ks []AlPid[PubSubSubMsg[Q]], topic AlSym, payload Q) bool {
 	if (ks == nil) {
 		return true
 	} else {
-		send(alHead(ks), PsEvent{Topic: topic, Payload: payload})
+		psTrySend(alHead(ks), PsEvent[Q]{Topic: topic, Payload: payload})
 		return psFanout(alTail(ks), topic, payload)
 	}
 }
@@ -1666,10 +1680,34 @@ func psPrune[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored 
 	}
 }
 
-// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-// each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+// Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
+func psAckStop(to_2 AlPid[PubSubReply], reply PubSubReply, retries int64) bool {
+	r := xaTry(
+		func() any {
+			return send(to_2, reply)
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return true
+	} else if (retries <= 0) {
+		return nil
+	} else {
+		__xar_msg := alRecvTimeout(10) // recv-match
+		if __xar_msg == nil {
+			return psAckStop(to_2, reply, alWrap((retries - 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
+// the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
+// monitored stores remote refs, or 0 for local subscribers.
+// local
+// !caps: (!actors !try)
 func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored map[AlPid[PubSubSubMsg[Q]]]int64) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(PsSubscribe); ok {
@@ -1750,14 +1788,15 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		_ = ref
 		from := __xar_v.ReplyTo
 		_ = from
-		send(from, PubSubStopped{Ref: ref})
+		psAckStop(from, PubSubStopped{Ref: ref}, 50)
 		return alSym("stopped")
 	}
 	return psLoop(topics, monitored)
 }
 
-// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-// !caps: !actors
+// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+// !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+// !caps: (!actors !try)
 func pubsubStart[Q any]() AlPid[PubSubCmd[Q]] {
 	return spawn(
 		func() any {
@@ -1785,7 +1824,7 @@ func pubsubPublish[Q any](ps AlPid[PubSubCmd[Q]], topic AlSym, msg Q) bool {
 	return send(ps, PsPublish{Topic: topic, Payload: msg})
 }
 
-// Cleanly stop the pub-sub actor.
+// Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 // !caps: (!io !actors)
 func pubsubStop[Q any](ps AlPid[PubSubCmd[Q]]) bool {
 	var me AlPid[PubSubReply] = self()
