@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -272,9 +273,9 @@ function xaStdFmtLoop(stk, out, lp, rp) {
     } else if ((item === null)) {
       return xaStdFmtLoop(rem, cons("nil", out1), lp, rp);
     } else if (symbolp(item)) {
-      return xaStdFmtLoop(rem, cons(xaStdSymRepr(String(item)), out1), lp, rp);
+      return xaStdFmtLoop(rem, cons(xaStdSymRepr(al_str(item)), out1), lp, rp);
     } else if (numberp(item)) {
-      return xaStdFmtLoop(rem, cons(String(item), out1), lp, rp);
+      return xaStdFmtLoop(rem, cons(al_str(item), out1), lp, rp);
     } else if (stringp(item)) {
       return xaStdFmtLoop(rem, cons(xaStdEscapeStr(item), out1), lp, rp);
     } else if (pairp(item)) {
@@ -1729,7 +1730,7 @@ function xaStdAtomCmp(r, a, b) {
   } else if ((r === 0n)) {
     return xaStdCmpNum(a, b);
   } else if ((r === 3n)) {
-    return xaStdCmpStr(String(a), String(b));
+    return xaStdCmpStr(al_str(a), al_str(b));
   } else if ((r === 1n)) {
     return xaStdCmpF64(a, b);
   } else {
@@ -1812,7 +1813,7 @@ function xaStdFvCmp(r, a, b) {
 
 /** Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties. */
 function xaStdKcmpRaw(r, a, b, rest) {
-  const c = (((r === 9n) || (r === 13n) || (r === 14n)) ? xaStdPkCmp(r, a, b) : (((r === 11n) || (r === 12n)) ? xaStdFvCmp(r, a, b) : xaStdCmpStr(String(a), String(b))));
+  const c = (((r === 9n) || (r === 13n) || (r === 14n)) ? xaStdPkCmp(r, a, b) : (((r === 11n) || (r === 12n)) ? xaStdFvCmp(r, a, b) : xaStdCmpStr(al_str(a), al_str(b))));
   if ((c === 0n)) {
     return xaStdKcmpLoop(rest);
   } else {
@@ -1877,7 +1878,7 @@ function xaStdDeco(k) {
   const r = xaStdKr(k);
   return cons(
     r,
-    cons(((r === 3n) ? String(k) : ((r === 8n) ? String(k) : ((r === 10n) ? String(k) : k))), k)
+    cons(((r === 3n) ? al_str(k) : ((r === 8n) ? al_str(k) : ((r === 10n) ? al_str(k) : k))), k)
   );
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1218 fns, 0 structs | 148 effectful]
+# [Alien pure view (python) | 1246 fns, 0 structs | 148 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6975,7 +6975,7 @@ def xae_eval_trait(args, genv):
             return xae_raise(("Trait error: trait " + tname + " declares no methods"))
         else:
             ms = xae_parse_trait_methods(tail(args), tname, tp, {}, smap, None)
-            g1 = xae_genv_with_structs(genv, map_put(smap, xae_trait_key(tname), [tname, tp, ms]))
+            g1 = xae_genv_with_structs(genv, map_put(map_put(smap, sym("__xat_any_trait"), True), xae_trait_key(tname), [tname, tp, ms]))
             return (string_to_symbol(tname), xae_trait_register_methods(ms, tname, g1))
 
 # Substitutes a trait's type parameter with the impl's concrete type inside a surface type expression.
@@ -7149,6 +7149,8 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
             _qv = xae_validate_exprs_types(reqs, smap, {}, {})
             _ev = xae_validate_exprs_types(ens, smap, {}, {})
             _dv = xae_validate_exprs_types(decs, smap, {}, {})
+            sh0 = xae_xat_shadow_params(params, {}, {}, smap)
+            _au = xae_xat_audit_def_parts(body, reqs, ens, decs, sh0, xae_xat_decl_tyname(ret, {}, smap), smap, None)
             return xae_make_clo_tr(al_at(pinfo, 0), body, None, genv, mlow, reqs, ens, decs, xae_opt_pts(xae_params_ptypes(params, {}, smap)), xae_ret_marker(ret, {}, smap), -1)
 
 # Builds the method-name set of an impl and defines each method closure in the global binding map, rejecting
@@ -7392,8 +7394,30 @@ def xae_tcall_walk(forms, pmap, smap):
         xae_tcall_walk_one(head(forms), pmap, smap)
         return xae_tcall_walk(tail(forms), pmap, smap)
 
-# Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope and
-# leaving quoted data and pattern-binding forms alone (a shadowed name must never be reported).
+# Walks `let` / `par-let` binding RHS forms under outer `pmap`, then returns `pmap` with bound names dropped.
+def xae_tcall_walk_let_bnds(bnds, pmap, bmap, is_star, smap):
+    if (not pairp(bnds)):
+        return bmap
+    else:
+        b = head(bnds)
+        rhs = (tail(b) if (pairp(b) and pairp(tail(b))) else None)
+        _r = (True if (rhs is None) else xae_tcall_walk(rhs, (bmap if al_truthy(is_star) else pmap), smap))
+        nbmap = xae_tcall_drop_let([b], bmap)
+        return xae_tcall_walk_let_bnds(tail(bnds), pmap, nbmap, is_star, smap)
+
+# Walks `cond` clauses as expression lists rather than calls.
+def xae_tcall_walk_cond(cls, pmap, smap):
+    if (not pairp(cls)):
+        return True
+    else:
+        if pairp(head(cls)):
+            xae_tcall_walk(head(cls), pmap, smap)
+        else:
+            True
+        return xae_tcall_walk_cond(tail(cls), pmap, smap)
+
+# Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
+# auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
 def xae_tcall_walk_one(f, pmap, smap):
     if al_num_eq(al_len(pmap), 0):
         return True
@@ -7405,18 +7429,34 @@ def xae_tcall_walk_one(f, pmap, smap):
         return xae_tcall_walk(f, pmap, smap)
     else:
         hn = string_downcase(str(head(f)))
+        rest = tail(f)
         if (al_equal(hn, "quote") or
             al_equal(hn, "quasiquote") or
             al_equal(hn, "match") or
             al_equal(hn, "recv-match")):
             return True
+        elif al_equal(hn, "cond"):
+            return xae_tcall_walk_cond(rest, pmap, smap)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
-            return xae_tcall_walk(tail(f), xae_tcall_drop_let((head(tail(f)) if pairp(tail(f)) else None), pmap), smap)
-        elif (al_equal(hn, "lambda") or al_equal(hn, "bind") or al_equal(hn, "mv-let")):
-            return xae_tcall_walk(tail(f), xae_tcall_drop_params((head(tail(f)) if pairp(tail(f)) else None), pmap), smap)
+            if pairp(rest):
+                bmap = xae_tcall_walk_let_bnds(head(rest), pmap, pmap, al_equal(hn, "let*"), smap)
+                return xae_tcall_walk(tail(rest), bmap, smap)
+            else:
+                return True
+        elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
+            if (pairp(rest) and pairp(tail(rest))):
+                xae_tcall_walk_one(head(tail(rest)), pmap, smap)
+                return xae_tcall_walk(tail(tail(rest)), xae_tcall_drop_params(head(rest), pmap), smap)
+            else:
+                return True
+        elif al_equal(hn, "lambda"):
+            if pairp(rest):
+                return xae_tcall_walk(tail(rest), xae_tcall_drop_params(head(rest), pmap), smap)
+            else:
+                return True
         else:
-            xae_tcall_chk_call(hn, tail(f), pmap, smap)
-            return xae_tcall_walk(tail(f), pmap, smap)
+            xae_tcall_chk_call(hn, rest, pmap, smap)
+            return xae_tcall_walk(rest, pmap, smap)
 
 # Audits a generic def body for trait calls on unconstrained type parameters (a no-op without type parameters).
 def xae_tcall_chk_body(body, params, tpset, cs, smap):
@@ -7583,121 +7623,596 @@ def xae_xat_chk_cons(cns, ps, args, hn: str, smap):
         else:
             return xae_raise(("Type error: cannot infer type argument " + tp + " of constrained generic " + hn))
 
-# Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
-# constrained generic's name is never audited as a call to it.
-def xae_xat_shadow_let(bnds, sh):
-    if (not pairp(bnds)):
-        return sh
+# Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
+# type parameters), or "" when the type is generic, container-shaped, or unknown.
+def xae_xat_decl_tyname(texpr, tpset, smap) -> str:
+    if (texpr is None):
+        return ""
     else:
-        b = head(bnds)
-        return xae_xat_shadow_let(tail(bnds), (sh if (not pairp(b)) else (map_put(sh, string_downcase(str(head(b))), True) if (symbolp(head(b)) and (not (head(b) is None))) else (map_put(sh, string_downcase(str(head(head(b)))), True) if (pairp(head(b)) and symbolp(head(head(b))) and (not (head(head(b)) is None))) else sh))))
+        typ = xae_expand_type(texpr, smap, tpset, {}, {})
+        if (symbolp(typ) and (not (typ is None))):
+            nm = string_downcase(str(typ))
+            if (nm in tpset):
+                return ""
+            elif (al_equal(nm, "int") or al_equal(nm, "fixnum")):
+                return "i64"
+            elif al_equal(nm, "float"):
+                return "f64"
+            elif al_equal(nm, "string"):
+                return "str"
+            elif al_equal(nm, "symbol"):
+                return "sym"
+            elif al_equal(nm, "boolean"):
+                return "bool"
+            elif al_truthy(xae_impl_target_ok_p(nm, smap)):
+                return nm
+            elif ((xae_lookup_alias(nm, smap) is None) and
+                al_equal(smap.get(string_to_symbol(("__typ_decl:" + nm))), 0)):
+                return nm
+            else:
+                return ""
+        else:
+            return ""
 
-# Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
-def xae_xat_shadow_params(ps, sh):
+# Returns the owning ADT type name of a registered variant symbol, or "" when `s` is not an ADT variant.
+def xae_xat_dvar_owner(s: str, smap) -> str:
+    hit = xae_dvar_lookup(s, smap)
+    if (hit is None):
+        return ""
+    else:
+        tg = head(hit)
+        base = (
+            (tg - ((tg - 1000) % 64))
+            if (numberp(tg) and (not f64p(tg)) and al_truthy(xae_fix61p(tg)) and (tg >= 1000))
+            else -1
+        )
+        nm = (smap.get(string_to_symbol(("__data_base:" + str(base)))) if (base >= 0) else None)
+        if stringp(nm):
+            return nm
+        else:
+            return ""
+
+# Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+def xae_xat_quote_ty(args) -> str:
+    if (not pairp(args)):
+        return ""
+    else:
+        q = head(args)
+        if (q is None):
+            return ""
+        elif stringp(q):
+            return "str"
+        elif f64p(q):
+            return "f64"
+        elif numberp(q):
+            if al_truthy(xae_fix61p(q)):
+                return "i64"
+            else:
+                return ""
+        elif symbolp(q):
+            return "sym"
+        else:
+            return ""
+
+# Tests whether every inferred type in a non-empty list equals `want`.
+def xae_xat_all_ty_p(tys, want: str) -> bool:
+    if (not pairp(tys)):
+        return True
+    elif al_equal(head(tys), want):
+        return xae_xat_all_ty_p(tail(tys), want)
+    else:
+        return None
+
+# Conservative static return type of an ordinary call: checks user-defined functions first (including
+# untyped/forward definitions that shadow builtins), then constructors, ADT variants, and core builtins.
+def xae_xat_call_ret_ty(hn: str, atys, smap) -> str:
+    fk = string_to_symbol(("__xat_fn:" + hn))
+    if (fk in smap):
+        ret = smap.get(fk)
+        if stringp(ret):
+            return ret
+        else:
+            return ""
+    elif ((al_len(hn) > 5) and
+        al_equal(al_sub(hn, 0, 5), "make-") and
+        (not (smap.get(string_to_symbol(("__stype:" + al_sub(hn, 5, al_len(hn))))) is None))):
+        return al_sub(hn, 5, al_len(hn))
+    else:
+        own = xae_xat_dvar_owner(string_to_symbol(hn), smap)
+        if (not al_equal(own, "")):
+            return own
+        elif (al_equal(hn, "len") or
+            al_equal(hn, "fx+") or
+            al_equal(hn, "fx-") or
+            al_equal(hn, "fx*") or
+            al_equal(hn, "fx/") or
+            al_equal(hn, "string-find") or
+            al_equal(hn, "int") or
+            al_equal(hn, "byte")):
+            return "i64"
+        elif (al_equal(hn, "cat") or
+            al_equal(hn, "str") or
+            al_equal(hn, "sub") or
+            al_equal(hn, "string-downcase") or
+            al_equal(hn, "string-upcase") or
+            al_equal(hn, "format-sexp")):
+            return "str"
+        elif al_equal(hn, "sym"):
+            return "sym"
+        elif (al_equal(hn, "f64+") or
+            al_equal(hn, "f64-") or
+            al_equal(hn, "f64*") or
+            al_equal(hn, "f64/") or
+            al_equal(hn, "float")):
+            return "f64"
+        elif (al_equal(hn, "null") or
+            al_equal(hn, "pairp") or
+            al_equal(hn, "vecp") or
+            al_equal(hn, "mapp") or
+            al_equal(hn, "numberp") or
+            al_equal(hn, "stringp") or
+            al_equal(hn, "symbolp") or
+            al_equal(hn, "f64p") or
+            al_equal(hn, "not") or
+            al_equal(hn, "equal") or
+            al_equal(hn, "eq") or
+            al_equal(hn, "<") or
+            al_equal(hn, ">") or
+            al_equal(hn, "<=") or
+            al_equal(hn, ">=") or
+            al_equal(hn, "=") or
+            al_equal(hn, "fx<") or
+            al_equal(hn, "fx>") or
+            al_equal(hn, "fx<=") or
+            al_equal(hn, "fx>=") or
+            al_equal(hn, "fx=") or
+            al_equal(hn, "f64<") or
+            al_equal(hn, "f64>") or
+            al_equal(hn, "f64=")):
+            return "bool"
+        elif ((al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*")) and pairp(atys)):
+            if al_truthy(xae_xat_all_ty_p(atys, "i64")):
+                return "i64"
+            elif al_truthy(xae_xat_all_ty_p(atys, "f64")):
+                return "f64"
+            else:
+                return ""
+        else:
+            return ""
+
+# Adds the names a def/lambda/bind/mv-let parameter list introduces to the shadow/type map (skipping &rest).
+def xae_xat_shadow_params(ps, sh, tpset, smap):
     if (not pairp(ps)):
         return sh
     else:
         p = head(ps)
-        return xae_xat_shadow_params(tail(ps), (map_put(sh, string_downcase(str(p)), True) if (symbolp(p) and (not (p is None))) else (map_put(sh, string_downcase(str(head(p))), True) if (pairp(p) and symbolp(head(p)) and (not (head(p) is None))) else sh)))
+        return xae_xat_shadow_params(tail(ps), (sh if al_truthy(xae_rest_marker_p(p)) else (map_put(sh, string_downcase(str(p)), "") if (symbolp(p) and (not (p is None))) else ((
+            lambda ty:
+                map_put(sh, string_downcase(str(head(p))), ty)
+        )((xae_xat_decl_tyname(head(tail(p)), tpset, smap) if pairp(tail(p)) else "")) if (pairp(p) and symbolp(head(p)) and (not (head(p) is None))) else sh))), tpset, smap)
 
-# Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
-# count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
-def xae_xat_audit_call(hn: str, args, adj: int, sh, smap):
-    if (hn in sh):
+# Pushes every element (and dotted tail) of a sub-pattern list onto the pattern-binder extraction stack.
+def xae_xat_pat_push(xs, stk):
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xae_xat_pat_push(tail(xs), cons(head(xs), stk))
+    else:
+        return cons(xs, stk)
+
+# Extracts pattern-bound variable names into `sh` (mapped to unknown type "") so match/recv-match binders
+# shadow generics, trait methods, and outer typed bindings without treating constructors or literals as binders.
+def xae_xat_shadow_pat_loop(stk, sh, smap):
+    if (stk is None):
+        return sh
+    else:
+        p = head(stk)
+        rem = tail(stk)
+        if ((p is None) or al_eq(p, True) or numberp(p) or stringp(p)):
+            return xae_xat_shadow_pat_loop(rem, sh, smap)
+        elif symbolp(p):
+            s = string_downcase(str(p))
+            if (al_equal(s, "_") or
+                al_equal(s, "nil") or
+                al_equal(s, "t") or
+                (not (xae_dvar_lookup(p, smap) is None))):
+                return xae_xat_shadow_pat_loop(rem, sh, smap)
+            else:
+                return xae_xat_shadow_pat_loop(rem, map_put(sh, s, ""), smap)
+        elif pairp(p):
+            if (symbolp(head(p)) and
+                al_truthy((
+                    lambda hn:
+                        (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit"))
+                )(string_downcase(str(head(p)))))):
+                return xae_xat_shadow_pat_loop(rem, sh, smap)
+            else:
+                return xae_xat_shadow_pat_loop(xae_xat_pat_push(tail(p), rem), sh, smap)
+        else:
+            return xae_xat_shadow_pat_loop(rem, sh, smap)
+
+# Shadowing scope of one match/recv-match arm pattern: a bare top-level `else` catch-all binds nothing.
+def xae_xat_shadow_pat(pat, sh, smap):
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return sh
+    else:
+        return xae_xat_shadow_pat_loop([pat], sh, smap)
+
+# Concrete type one trait parameter or return demands at a statically known dispatch type `dty`, or "".
+def xae_xat_trait_param_want(pty, tp: str, dty: str, smap) -> str:
+    if (symbolp(pty) and (not (pty is None)) and al_equal(string_downcase(str(pty)), tp)):
+        return dty
+    else:
+        return xae_xat_decl_tyname(pty, {}, smap)
+
+# Rejects a trait-method call whose statically known arguments disagree with the trait signature at `dty`.
+def xae_xat_chk_trait_args(ps, atys, tp: str, dty: str, hn: str, i: int, smap):
+    if ((not pairp(ps)) or (not pairp(atys))):
         return True
     else:
-        cns = smap.get(string_to_symbol(("__xat_gcons:" + hn)))
-        if (cns is None):
-            return True
+        p = head(ps)
+        want = (
+            xae_xat_trait_param_want(head(tail(p)), tp, dty, smap)
+            if (pairp(p) and pairp(tail(p)))
+            else ""
+        )
+        got = head(atys)
+        if ((not al_equal(want, "")) and (not al_equal(got, "")) and (not al_equal(want, got))):
+            return xae_raise(("Type error: argument " + str(i) + " of trait method " + hn + " expects " + want + " but got " + got))
         else:
-            ps = smap.get(string_to_symbol(("__xat_gparams:" + hn)))
-            declared = xae_proper_list_len_loop(ps, 0)
-            got = xae_proper_list_len_loop(args, 0)
-            if (not al_num_eq(al_wrap((declared - adj)), got)):
-                return xae_raise(("Type error: constrained generic " + hn + " expects " + str(declared) + " arguments"))
-            elif al_num_eq(adj, 0):
-                return xae_xat_chk_cons(cns, ps, args, hn, smap)
-            else:
-                return True
+            return xae_xat_chk_trait_args(tail(ps), tail(atys), tp, dty, hn, al_wrap((i + 1)), smap)
 
-# Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument.
-def xae_xat_audit_thread(steps, sh, smap):
-    if (not pairp(steps)):
+# Resolves the unique concrete type a constrained generic type parameter is bound to by statically typed args.
+def xae_xat_chk_gen_tp_ty(ps, atys, tp: str, found: str) -> str:
+    if ((not pairp(ps)) or (not pairp(atys))):
+        return found
+    else:
+        p = head(ps)
+        matches = (
+            pairp(p) and
+            (
+                pairp(tail(p)) and
+                (
+                    symbolp(head(tail(p))) and
+                    (al_bool((not (head(tail(p)) is None))) and al_equal(string_downcase(str(head(tail(p)))), tp))
+                )
+            )
+        )
+        got = (head(atys) if al_truthy(matches) else "")
+        if al_equal(got, ""):
+            return xae_xat_chk_gen_tp_ty(tail(ps), tail(atys), tp, found)
+        elif al_equal(found, ""):
+            return xae_xat_chk_gen_tp_ty(tail(ps), tail(atys), tp, got)
+        elif al_equal(found, got):
+            return xae_xat_chk_gen_tp_ty(tail(ps), tail(atys), tp, found)
+        else:
+            return xae_raise(("Type error: type parameter " + tp + " is bound to both " + found + " and " + got + " in the same call"))
+
+# Checks statically known type-parameter bindings of a constrained generic call for conflicts and missing impls.
+def xae_xat_chk_gen_impls(cns, ps, atys, smap, chk_impls: bool):
+    if (not pairp(cns)):
         return True
+    else:
+        tp = head(head(cns))
+        ty = xae_xat_chk_gen_tp_ty(ps, atys, tp, "")
+        if (al_truthy(chk_impls) and (not al_equal(ty, ""))):
+            xae_tcon_chk_traits(tail(head(cns)), tp, ty, smap)
+        else:
+            True
+        return xae_xat_chk_gen_impls(tail(cns), ps, atys, smap, chk_impls)
+
+# Audits one call head: checks unshadowed trait methods (arity, missing impl when `chk-impls`, arg types) and
+# constrained generics (arity, inferability, conflicting/missing impls), returning the inferred concrete type.
+def xae_xat_audit_call(hn: str, args, atys, sh, smap, chk_impls: bool) -> str:
+    if (hn in sh):
+        return ""
+    else:
+        tr = xae_trait_of_method(hn, smap)
+        if (not (tr is None)):
+            trec = xae_lookup_trait(tr, smap)
+            mrec = (None if (trec is None) else xae_trait_method_rec(al_at(trec, 2), hn))
+            if (mrec is None):
+                return ""
+            else:
+                ps = al_at(mrec, 1)
+                ret = al_at(mrec, 2)
+                self = al_at(mrec, 4)
+                ar = al_at(mrec, 5)
+                tp = al_at(trec, 1)
+                got = xae_proper_list_len_loop(args, 0)
+                if (not al_num_eq(got, ar)):
+                    return xae_raise(("Type error: trait method " + hn + " expects " + str(ar) + " arguments"))
+                else:
+                    dty = (nth(self, atys) if ((self >= 0) and (self < got)) else "")
+                    if (al_truthy(chk_impls) and (not al_equal(dty, "")) and (xae_lookup_impl(tr, dty, smap) is None)):
+                        xae_raise(("Type error: type " + dty + " does not implement trait " + tr + " (calling trait method " + hn + ")"))
+                    else:
+                        True
+                    xae_xat_chk_trait_args(ps, atys, tp, dty, hn, 1, smap)
+                    return xae_xat_trait_param_want(ret, tp, dty, smap)
+        else:
+            cns = smap.get(string_to_symbol(("__xat_gcons:" + hn)))
+            if (cns is None):
+                return xae_xat_call_ret_ty(hn, atys, smap)
+            else:
+                ps = smap.get(string_to_symbol(("__xat_gparams:" + hn)))
+                declared = xae_proper_list_len_loop(ps, 0)
+                got = xae_proper_list_len_loop(args, 0)
+                if (not al_num_eq(declared, got)):
+                    return xae_raise(("Type error: constrained generic " + hn + " expects " + str(declared) + " arguments"))
+                else:
+                    xae_xat_chk_cons(cns, ps, args, hn, smap)
+                    xae_xat_chk_gen_impls(cns, ps, atys, smap, chk_impls)
+                    ret = smap.get(string_to_symbol(("__xat_fn:" + hn)))
+                    if stringp(ret):
+                        return ret
+                    else:
+                        return ""
+
+# Audits a list of call arguments in order, returning their inferred static type names.
+def xae_xat_audit_args(fs, sh, smap, chk_impls: bool, acc):
+    if (not pairp(fs)):
+        return reverse(acc)
+    else:
+        ty = xae_xat_audit_form(head(fs), sh, smap, chk_impls)
+        return xae_xat_audit_args(tail(fs), sh, smap, chk_impls, cons(ty, acc))
+
+# Audits the steps of a `->>` pipeline, including bare-symbol steps, threading the prior expression and type as
+# each step's trailing argument.
+def xae_xat_audit_thread(steps, cur_expr, cur_ty: str, sh, smap, chk_impls: bool) -> str:
+    if (not pairp(steps)):
+        return cur_ty
     else:
         s = head(steps)
-        if (pairp(s) and al_truthy(xae_proper_list_p(s)) and symbolp(head(s)) and (not (head(s) is None))):
+        if (symbolp(s) and (not (s is None))):
+            hn = string_downcase(str(s))
+            nt = xae_xat_audit_call(hn, [cur_expr], [cur_ty], sh, smap, chk_impls)
+            return xae_xat_audit_thread(tail(steps), [s, cur_expr], nt, sh, smap, chk_impls)
+        elif (pairp(s) and al_truthy(xae_proper_list_p(s)) and symbolp(head(s)) and (not (head(s) is None))):
             hn = string_downcase(str(head(s)))
             if (al_equal(hn, "quote") or al_equal(hn, "quasiquote")):
-                True
+                return xae_xat_audit_thread(tail(steps), s, "", sh, smap, chk_impls)
             else:
-                xae_xat_audit_call(hn, tail(s), 1, sh, smap)
-                xae_xat_audit_l(tail(s), sh, smap)
+                atys0 = xae_xat_audit_args(tail(s), sh, smap, chk_impls, None)
+                args = append(tail(s), [cur_expr])
+                atys = append(atys0, [cur_ty])
+                nt = xae_xat_audit_call(hn, args, atys, sh, smap, chk_impls)
+                return xae_xat_audit_thread(tail(steps), cons(head(s), args), nt, sh, smap, chk_impls)
         else:
-            xae_xat_audit_form(s, sh, smap)
-        return xae_xat_audit_thread(tail(steps), sh, smap)
+            xae_xat_audit_form(s, sh, smap, chk_impls)
+            return xae_xat_audit_thread(tail(steps), s, "", sh, smap, chk_impls)
 
-# Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
-# alone, so literal data is never mistaken for a call.
-def xae_xat_audit_clauses(cls, sh, smap):
+# Audits `case` clause bodies while leaving each clause's literal datum key list alone.
+def xae_xat_audit_case_cls(cls, sh, smap, chk_impls: bool):
     if (not pairp(cls)):
         return True
     else:
         if pairp(head(cls)):
-            xae_xat_audit_l(tail(head(cls)), sh, smap)
+            xae_xat_audit_seq(tail(head(cls)), sh, smap, chk_impls)
         else:
-            True
-        return xae_xat_audit_clauses(tail(cls), sh, smap)
+            ""
+        return xae_xat_audit_case_cls(tail(cls), sh, smap, chk_impls)
 
-# Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
-# expression positions, so they are skipped rather than audited as calls.
-def xae_xat_audit_form(f, sh, smap):
-    if (not pairp(f)):
+# Audits `cond` clauses as expression lists rather than calls, returning the common type if all arms agree.
+def xae_xat_audit_cond_cls(cls, sh, smap, chk_impls: bool, cur: str, first: bool) -> str:
+    if (not pairp(cls)):
+        if al_truthy(first):
+            return ""
+        else:
+            return cur
+    else:
+        cl = head(cls)
+        ty = (xae_xat_audit_seq(cl, sh, smap, chk_impls) if pairp(cl) else "")
+        next = (ty if al_truthy(first) else (cur if ((not al_equal(cur, "")) and al_equal(cur, ty)) else ""))
+        return xae_xat_audit_cond_cls(tail(cls), sh, smap, chk_impls, next, None)
+
+# Audits `match` / `recv-match` arms (including `:when` guards and `recv-match` `(:after ms)` timeouts) with
+# per-arm pattern-bound variables shadowing outer generics, trait methods, and typed locals.
+def xae_xat_audit_match_cls(cls, is_recv: bool, sh, smap, chk_impls: bool):
+    if (not pairp(cls)):
         return True
+    else:
+        cl = head(cls)
+        if pairp(cl):
+            pat = head(cl)
+            crem = tail(cl)
+            if (al_truthy(is_recv) and
+                pairp(pat) and
+                symbolp(head(pat)) and
+                al_equal(string_downcase(str(head(pat))), ":after") and
+                pairp(tail(pat))):
+                xae_xat_audit_form(head(tail(pat)), sh, smap, chk_impls)
+                xae_xat_audit_seq(crem, sh, smap, chk_impls)
+            else:
+                sh2 = xae_xat_shadow_pat(pat, sh, smap)
+                if (pairp(crem) and
+                    symbolp(head(crem)) and
+                    al_equal(string_downcase(str(head(crem))), ":when") and
+                    pairp(tail(crem))):
+                    xae_xat_audit_form(head(tail(crem)), sh2, smap, chk_impls)
+                    xae_xat_audit_seq(tail(tail(crem)), sh2, smap, chk_impls)
+                else:
+                    xae_xat_audit_seq(crem, sh2, smap, chk_impls)
+        else:
+            ""
+        return xae_xat_audit_match_cls(tail(cls), is_recv, sh, smap, chk_impls)
+
+# Audits `let` / `par-let` / `let*` bindings: `let` and `par-let` audit every RHS under `outer-sh` before adding
+# any new name, while `let*` adds each name sequentially after auditing its own RHS.
+def xae_xat_audit_let_bnds(bnds, outer_sh, cur_sh, is_star: bool, smap, chk_impls: bool):
+    if (not pairp(bnds)):
+        return cur_sh
+    else:
+        b = head(bnds)
+        if (not pairp(b)):
+            return xae_xat_audit_let_bnds(tail(bnds), outer_sh, cur_sh, is_star, smap, chk_impls)
+        else:
+            lhs = head(b)
+            nm = (string_downcase(str(lhs)) if (symbolp(lhs) and (not (lhs is None))) else (string_downcase(str(head(lhs))) if (pairp(lhs) and symbolp(head(lhs)) and (not (head(lhs) is None))) else ""))
+            dty = (xae_xat_decl_tyname(head(tail(lhs)), {}, smap) if (pairp(lhs) and pairp(tail(lhs))) else "")
+            rhs_sh = (cur_sh if al_truthy(is_star) else outer_sh)
+            rhs_ty = (xae_xat_audit_seq(tail(b), rhs_sh, smap, chk_impls) if pairp(tail(b)) else "")
+            vty = (dty if (not al_equal(dty, "")) else rhs_ty)
+            next_sh = (cur_sh if al_equal(nm, "") else map_put(cur_sh, nm, vty))
+            return xae_xat_audit_let_bnds(tail(bnds), outer_sh, next_sh, is_star, smap, chk_impls)
+
+# Walks depth-0 unquote holes inside a quasiquote template for static trait/generic checks.
+def xae_xat_audit_qq(q, depth: int, sh, smap, chk_impls: bool):
+    if (not pairp(q)):
+        return True
+    elif (symbolp(head(q)) and pairp(tail(q)) and (tail(tail(q)) is None)):
+        hn = string_downcase(str(head(q)))
+        if (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
+            if al_num_eq(depth, 0):
+                xae_xat_audit_form(head(tail(q)), sh, smap, chk_impls)
+                return True
+            else:
+                return xae_xat_audit_qq(head(tail(q)), al_wrap((depth - 1)), sh, smap, chk_impls)
+        elif al_equal(hn, "quasiquote"):
+            return xae_xat_audit_qq(head(tail(q)), al_wrap((depth + 1)), sh, smap, chk_impls)
+        else:
+            xae_xat_audit_qq(head(q), depth, sh, smap, chk_impls)
+            return xae_xat_audit_qq(tail(q), depth, sh, smap, chk_impls)
+    else:
+        xae_xat_audit_qq(head(q), depth, sh, smap, chk_impls)
+        return xae_xat_audit_qq(tail(q), depth, sh, smap, chk_impls)
+
+# Walks one body form for static trait/generic checks (bare trait/generic values, wrong arity, arg-type
+# mismatches, uninferable generics, and missing impls) while respecting every lexical binding scope.
+def xae_xat_audit_form(f, sh, smap, chk_impls: bool) -> str:
+    if (f is None):
+        return ""
+    elif al_eq(f, True):
+        return "bool"
+    elif stringp(f):
+        return "str"
+    elif f64p(f):
+        return "f64"
+    elif numberp(f):
+        if al_truthy(xae_fix61p(f)):
+            return "i64"
+        else:
+            return ""
+    elif symbolp(f):
+        s = string_downcase(str(f))
+        if (s in sh):
+            return al_map_get_or(sh, s, "")
+        elif (not (xae_trait_of_method(s, smap) is None)):
+            return xae_raise(("Unbound variable: " + str(f)))
+        elif (not (smap.get(string_to_symbol(("__xat_gcons:" + s))) is None)):
+            return xae_raise(("Unbound variable: " + str(f)))
+        else:
+            return ""
+    elif (not pairp(f)):
+        return ""
     elif (not al_truthy(xae_proper_list_p(f))):
-        return True
+        return ""
     elif (not (symbolp(head(f)) and (not (head(f) is None)))):
-        return xae_xat_audit_l(f, sh, smap)
+        xae_xat_audit_seq(f, sh, smap, chk_impls)
+        return ""
     else:
         hn = string_downcase(str(head(f)))
         rest = tail(f)
-        if (al_equal(hn, "quote") or al_equal(hn, "quasiquote")):
-            return True
-        elif (al_equal(hn, "match") or al_equal(hn, "recv-match")):
+        if al_equal(hn, "quote"):
+            return xae_xat_quote_ty(rest)
+        elif (al_equal(hn, "__xa_vec_lit") or al_equal(hn, "ffi-callback")):
+            return ""
+        elif al_equal(hn, "quasiquote"):
             if pairp(rest):
-                xae_xat_audit_form(head(rest), sh, smap)
-                return xae_xat_audit_clauses(tail(rest), sh, smap)
+                xae_xat_audit_qq(head(rest), 0, sh, smap, chk_impls)
             else:
-                return True
+                True
+            return ""
+        elif al_equal(hn, "match"):
+            if pairp(rest):
+                xae_xat_audit_form(head(rest), sh, smap, chk_impls)
+                xae_xat_audit_match_cls(tail(rest), None, sh, smap, chk_impls)
+            else:
+                True
+            return ""
+        elif al_equal(hn, "recv-match"):
+            xae_xat_audit_match_cls(rest, True, sh, smap, chk_impls)
+            return ""
         elif al_equal(hn, "case"):
             if pairp(rest):
-                xae_xat_audit_form(head(rest), sh, smap)
-                return xae_xat_audit_clauses(tail(rest), sh, smap)
+                xae_xat_audit_form(head(rest), sh, smap, chk_impls)
+                xae_xat_audit_case_cls(tail(rest), sh, smap, chk_impls)
             else:
-                return True
+                True
+            return ""
+        elif al_equal(hn, "cond"):
+            return xae_xat_audit_cond_cls(rest, sh, smap, chk_impls, "", True)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
-            sh2 = xae_xat_shadow_let((head(rest) if pairp(rest) else None), sh)
-            xae_xat_audit_clauses((head(rest) if pairp(rest) else None), sh2, smap)
-            return xae_xat_audit_l(tail(rest), sh2, smap)
-        elif (al_equal(hn, "lambda") or al_equal(hn, "bind") or al_equal(hn, "mv-let")):
-            return xae_xat_audit_l(tail(rest), xae_xat_shadow_params((head(rest) if pairp(rest) else None), sh), smap)
+            if pairp(rest):
+                sh2 = xae_xat_audit_let_bnds(head(rest), sh, sh, al_equal(hn, "let*"), smap, chk_impls)
+                return xae_xat_audit_seq(tail(rest), sh2, smap, chk_impls)
+            else:
+                return ""
+        elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
+            if (pairp(rest) and pairp(tail(rest))):
+                xae_xat_audit_form(head(tail(rest)), sh, smap, chk_impls)
+                return xae_xat_audit_seq(tail(tail(rest)), xae_xat_shadow_params(head(rest), sh, {}, smap), smap, chk_impls)
+            else:
+                return ""
+        elif al_equal(hn, "lambda"):
+            if pairp(rest):
+                after = tail(rest)
+                body = (
+                    tail(tail(after))
+                    if (pairp(after) and
+                        symbolp(head(after)) and
+                        al_equal(string_downcase(str(head(after))), "->") and
+                        pairp(tail(after)))
+                    else after
+                )
+                xae_xat_audit_seq(body, xae_xat_shadow_params(head(rest), sh, {}, smap), smap, chk_impls)
+            else:
+                ""
+            return ""
         elif al_equal(hn, "->>"):
             if pairp(rest):
-                xae_xat_audit_form(head(rest), sh, smap)
-                return xae_xat_audit_thread(tail(rest), sh, smap)
+                t0 = xae_xat_audit_form(head(rest), sh, smap, chk_impls)
+                return xae_xat_audit_thread(tail(rest), head(rest), t0, sh, smap, chk_impls)
             else:
-                return True
+                return ""
+        elif al_equal(hn, "if"):
+            atys = xae_xat_audit_args(rest, sh, smap, chk_impls, None)
+            if (al_num_eq(xae_proper_list_len_loop(atys, 0), 3) and
+                (not al_equal(head(tail(atys)), "")) and
+                al_equal(head(tail(atys)), nth(2, atys))):
+                return head(tail(atys))
+            else:
+                return ""
+        elif (al_equal(hn, "progn") or al_equal(hn, "with-arena") or al_equal(hn, "catch-return")):
+            return xae_xat_audit_seq(rest, sh, smap, chk_impls)
+        elif (al_equal(hn, "and") or al_equal(hn, "or")):
+            xae_xat_audit_seq(rest, sh, smap, chk_impls)
+            return ""
         else:
-            xae_xat_audit_call(hn, rest, 0, sh, smap)
-            return xae_xat_audit_l(rest, sh, smap)
+            atys = xae_xat_audit_args(rest, sh, smap, chk_impls, None)
+            return xae_xat_audit_call(hn, rest, atys, sh, smap, chk_impls)
 
-# Walks a list of expression forms for constrained generic calls.
-def xae_xat_audit_l(fs, sh, smap):
+# Walks a sequence of expression forms, returning the inferred static type of the last expression (or "").
+def xae_xat_audit_seq(fs, sh, smap, chk_impls: bool) -> str:
     if (not pairp(fs)):
-        return True
+        return ""
     else:
-        xae_xat_audit_form(head(fs), sh, smap)
-        return xae_xat_audit_l(tail(fs), sh, smap)
+        ty = xae_xat_audit_form(head(fs), sh, smap, chk_impls)
+        if pairp(tail(fs)):
+            return xae_xat_audit_seq(tail(fs), sh, smap, chk_impls)
+        else:
+            return ty
+
+# Audits the body and contract clauses of one def or impl method under its parameter shadow/type map.
+def xae_xat_audit_def_parts(body, reqs, ens, decs, sh, rty: str, smap, chk_impls: bool):
+    xae_xat_audit_seq(reqs, sh, smap, chk_impls)
+    xae_xat_audit_seq(decs, sh, smap, chk_impls)
+    xae_xat_audit_seq(body, sh, smap, chk_impls)
+    if pairp(ens):
+        xae_xat_audit_seq(ens, map_put(sh, "result", rty), smap, chk_impls)
+    else:
+        ""
+    return True
 
 # The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
 def xae_xat_depth_cap():
@@ -7748,22 +8263,179 @@ def xae_xat_roots(calls, seen, smap, acc):
 def xae_xat_put(smap, k: str, v):
     return map_put(smap, string_to_symbol(k), v)
 
-# Records the metadata both audits read (which defs are untyped, and the constraints, parameters and call edges
-# of each constrained generic) and runs them over the def just added. A program with no constrained generic pays
-# for neither walk.
-def xae_xat_register_def(fname: str, cns, params, has_ret: bool, body, genv):
+# Recognizes top-level declaration and progn forms that are audited by their own handlers rather than as bare expressions.
+def xae_xat_decl_head_p(f) -> bool:
+    return (
+        (
+            (
+                lambda hn:
+                    (
+                        al_equal(hn, "defun") or
+                        (
+                            al_equal(hn, "defun-local") or
+                            (
+                                al_equal(hn, "def") or
+                                (
+                                    al_equal(hn, "def-") or
+                                    (
+                                        al_equal(hn, "struct") or
+                                        (
+                                            al_equal(hn, "defstruct") or
+                                            (
+                                                al_equal(hn, "data") or
+                                                (
+                                                    al_equal(hn, "type") or
+                                                    (
+                                                        al_equal(hn, "trait") or
+                                                        (
+                                                            al_equal(hn, "impl") or
+                                                            (
+                                                                al_equal(hn, "export") or
+                                                                (
+                                                                    al_equal(hn, "extern-c") or
+                                                                    (
+                                                                        al_equal(hn, "export-c") or
+                                                                        (
+                                                                            al_equal(hn, "defmacro") or
+                                                                            (
+                                                                                al_equal(hn, "progn") or
+                                                                                (al_equal(hn, "__xa_mod_priv_meta") or al_equal(hn, "__xa_type_meta"))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+            )(string_downcase(str(head(f))))
+            if symbolp(head(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
+
+# Collects optional refinement predicates from a parameter list so load-time trait audits check them too.
+def xae_xat_param_preds(ps, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        return xae_xat_param_preds(tail(ps), (cons(nth(2, p), acc) if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p)))) else acc))
+
+# Collects type-parameter names from a raw `(name a (b Trait) !e ...)` def header into a lowercase set.
+def xae_xat_hdr_tpset_loop(xs, acc):
+    if (not pairp(xs)):
+        return acc
+    else:
+        x = head(xs)
+        return xae_xat_hdr_tpset_loop(tail(xs), (map_put(acc, string_downcase(str(x)), True) if (symbolp(x) and (not (x is None)) and (not al_truthy(xae_sym_bang_p(x)))) else (map_put(acc, string_downcase(str(head(x))), True) if (pairp(x) and
+            symbolp(head(x)) and
+            (not (head(x) is None)) and
+            (not al_truthy(xae_sym_bang_p(head(x))))) else acc)))
+
+# Prescans one top-level `def`/`def-`/`defun`/`defun-local` signature into `smap` before evaluation,
+# recording every user-defined function under `__xat_fn:<name>` (and `__xat_noret:<name>` when untyped)
+# so user defs shadowing builtins (including forward defs) never fall back to builtin return types.
+def xae_xat_prescan_def(f, smap):
+    if ((not pairp(tail(f))) or (not pairp(tail(tail(f)))) or (not pairp(tail(tail(tail(f)))))):
+        return smap
+    else:
+        hdr = head(tail(f))
+        fname = (hdr if (symbolp(hdr) and (not (hdr is None))) else (head(hdr) if (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))) else None))
+        if (fname is None):
+            return smap
+        else:
+            low = string_downcase(str(fname))
+            tpset = (
+                xae_xat_hdr_tpset_loop(tail(hdr), {})
+                if pairp(hdr)
+                else al_map_get_or(smap, sym("__all_tparams"), {})
+            )
+            after = tail(tail(tail(f)))
+            has_ret = (
+                pairp(after) and
+                (
+                    symbolp(head(after)) and
+                    (
+                        al_equal(string_downcase(str(head(after))), "->") and
+                        (pairp(tail(after)) and pairp(tail(tail(after))))
+                    )
+                )
+            )
+            rty = (
+                (
+                    lambda rpair:
+                        xae_xat_decl_tyname(head(rpair), tpset, smap)
+                )(xae_split_ret_refinement(head(tail(after)), smap, tpset))
+                if al_truthy(has_ret)
+                else ""
+            )
+            s0 = xae_xat_put(smap, ("__xat_fn:" + low), rty)
+            if al_truthy(has_ret):
+                return s0
+            else:
+                return xae_xat_put(s0, ("__xat_noret:" + low), True)
+
+# Prescans all top-level user definitions (unwrapping `progn` and `__xa_mod_top`) before evaluation,
+# matching the compiler's `xa-tr-collect-sigs` pre-pass.
+def xae_xat_prescan_defs(forms, smap):
+    if (not pairp(forms)):
+        return smap
+    else:
+        f = head(forms)
+        if (not (pairp(f) and symbolp(head(f)))):
+            return xae_xat_prescan_defs(tail(forms), smap)
+        else:
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "defun") or
+                al_equal(hn, "defun-local") or
+                al_equal(hn, "def") or
+                al_equal(hn, "def-")):
+                return xae_xat_prescan_defs(tail(forms), xae_xat_prescan_def(f, smap))
+            elif (al_equal(hn, "extern-c") and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None))):
+                return xae_xat_prescan_defs(tail(forms), xae_xat_put(smap, ("__xat_fn:" + string_downcase(str(head(tail(f))))), ""))
+            elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
+                return xae_xat_prescan_defs(tail(forms), xae_xat_prescan_defs(tail(f), smap))
+            elif (al_equal(hn, "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f)))):
+                return xae_xat_prescan_defs(tail(forms), xae_xat_prescan_defs([nth(2, f)], smap))
+            else:
+                return xae_xat_prescan_defs(tail(forms), smap)
+
+# Records the metadata both audits read (which defs are untyped, concrete return types, and the constraints,
+# parameters and call edges of each constrained generic) and runs static trait/generic audits over the def just added.
+def xae_xat_register_def(fname: str, cns, params, tpset, has_ret: bool, rawret, reqs, ens, decs, body, genv):
     low = string_downcase(str(fname))
     smap = xae_genv_structs(genv)
     gen = al_bool((not (cns is None)))
-    need = (gen if al_truthy(gen) else al_bool((not (smap.get(sym("__xat_any_gen")) is None))))
+    any_gen = al_bool((not (smap.get(sym("__xat_any_gen")) is None)))
+    any_tr = al_bool((not (smap.get(sym("__xat_any_trait")) is None)))
+    need = (gen if al_truthy(gen) else any_gen)
+    rty = (xae_xat_decl_tyname(rawret, tpset, smap) if al_truthy(has_ret) else "")
     heads = (xae_xat_heads_all(body) if al_truthy(need) else None)
     _au = (
-        True
-        if (smap.get(sym("__xat_any_gen")) is None)
-        else xae_xat_audit_l(body, xae_xat_shadow_params(params, {}), smap)
+        xae_xat_audit_def_parts(body, reqs, ens, decs, xae_xat_shadow_params(params, {}, tpset, smap), rty, smap, None)
+        if (al_truthy(any_gen) or al_truthy(any_tr))
+        else True
     )
     _dc = (xae_xat_roots(heads, {}, smap, None) if al_truthy(need) else True)
-    s1 = (smap if al_truthy(has_ret) else xae_xat_put(smap, ("__xat_noret:" + low), True))
+    s0 = xae_xat_put(smap, ("__xat_fn:" + low), rty)
+    s1 = (
+        map_del(s0, string_to_symbol(("__xat_noret:" + low)))
+        if al_truthy(has_ret)
+        else xae_xat_put(s0, ("__xat_noret:" + low), True)
+    )
     s2 = (
         s1
         if (not al_truthy(gen))
@@ -7773,6 +8445,110 @@ def xae_xat_register_def(fname: str, cns, params, has_ret: bool, body, genv):
         return genv
     else:
         return xae_genv_with_structs(genv, s2)
+
+# Audits one top-level `def`/`defun`/`def-`/`defun-local` form during the post-load whole-program pass.
+def xae_xat_audit_top_def(f, smap):
+    if ((not pairp(tail(f))) or (not pairp(tail(tail(f)))) or (not pairp(tail(tail(tail(f)))))):
+        return True
+    else:
+        args = tail(f)
+        hinfo = xae_parse_fn_hdr(head(args))
+        tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
+        effset = al_at(hinfo, 4)
+        params = head(tail(args))
+        after = tail(tail(args))
+        has_ret = (
+            pairp(after) and
+            (
+                symbolp(head(after)) and
+                (
+                    al_equal(string_downcase(str(head(after))), "->") and
+                    (pairp(tail(after)) and pairp(tail(tail(after))))
+                )
+            )
+        )
+        rpair = (
+            xae_split_ret_refinement(head(tail(after)), smap, tpset)
+            if al_truthy(has_ret)
+            else cons(None, None)
+        )
+        rty = (xae_xat_decl_tyname(head(rpair), tpset, smap) if al_truthy(has_ret) else "")
+        rpred = tail(rpair)
+        after1 = (tail(tail(after)) if al_truthy(has_ret) else after)
+        rem = xae_split_defun_cap(after1, effset)
+        cinfo = xae_split_contracts_loop(rem, None, None, None)
+        reqs = append(xae_xat_param_preds(params, None), al_at(cinfo, 0))
+        ens0 = al_at(cinfo, 1)
+        ens = (ens0 if (rpred is None) else cons(rpred, ens0))
+        decs = al_at(cinfo, 2)
+        body = al_at(cinfo, 3)
+        sh0 = xae_xat_shadow_params(params, {}, tpset, smap)
+        xae_tcall_chk_body(body, params, tpset, al_at(hinfo, 5), smap)
+        xae_xat_audit_def_parts(body, reqs, ens, decs, sh0, rty, smap, True)
+        if (not (smap.get(sym("__xat_any_gen")) is None)):
+            return xae_xat_roots(xae_xat_heads_all(body), {}, smap, None)
+        else:
+            return True
+
+# Audits the method bodies of one top-level `impl` form during the post-load whole-program pass.
+def xae_xat_audit_top_impl(dfs, smap):
+    if (not pairp(dfs)):
+        return True
+    else:
+        d = head(dfs)
+        if (pairp(d) and al_truthy(xae_impl_def_head_p(head(d)))):
+            xae_xat_audit_top_def(d, smap)
+        else:
+            True
+        return xae_xat_audit_top_impl(tail(dfs), smap)
+
+# Audits one top-level expanded form after all traits, impls, and constrained generics are registered.
+def xae_xat_audit_top_form(f, smap):
+    if (not (pairp(f) and symbolp(head(f)))):
+        xae_xat_audit_form(f, {}, smap, True)
+        return True
+    else:
+        hn = string_downcase(str(head(f)))
+        if (al_equal(hn, "defun") or
+            al_equal(hn, "defun-local") or
+            al_equal(hn, "def") or
+            al_equal(hn, "def-")):
+            return xae_xat_audit_top_def(f, smap)
+        elif al_equal(hn, "impl"):
+            if pairp(tail(f)):
+                return xae_xat_audit_top_impl(tail(tail(f)), smap)
+            else:
+                return True
+        elif al_equal(hn, "progn"):
+            return xae_xat_audit_program(tail(f), smap)
+        elif al_equal(hn, "__xa_mod_top"):
+            if (pairp(tail(f)) and pairp(tail(tail(f)))):
+                return xae_xat_audit_top_form(nth(2, f), smap)
+            else:
+                return True
+        elif (al_equal(hn, "struct") or
+            al_equal(hn, "defstruct") or
+            al_equal(hn, "data") or
+            al_equal(hn, "type") or
+            al_equal(hn, "trait") or
+            al_equal(hn, "export") or
+            al_equal(hn, "extern-c") or
+            al_equal(hn, "export-c") or
+            al_equal(hn, "defmacro") or
+            al_equal(hn, "__xa_mod_priv_meta") or
+            al_equal(hn, "__xa_type_meta")):
+            return True
+        else:
+            xae_xat_audit_form(f, {}, smap, True)
+            return True
+
+# Post-load static trait/generic audit over all top-level forms once every trait, impl, and generic is registered.
+def xae_xat_audit_program(forms, smap):
+    if (not pairp(forms)):
+        return True
+    else:
+        xae_xat_audit_top_form(head(forms), smap)
+        return xae_xat_audit_program(tail(forms), smap)
 
 # Prepends the constraint check to a constrained generic's body so every call verifies its traits first.
 def xae_tcon_wrap_body(body, tspec):
@@ -8701,7 +9477,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             )
             clo = xae_make_clo_tr(params, cbody, clenv, genv, str(fname), reqs, ens, decs, xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)), (xae_ret_marker(head(rpair), tpset, smap) if al_truthy(has_ret) else None), rest_idx)
             ng0 = xae_env_define_global(fname, clo, genv)
-            ng = xae_xat_register_def(fname, cns, head(tail(args)), has_ret, body, ng0)
+            ng = xae_xat_register_def(fname, cns, head(tail(args)), tpset, has_ret, head(rpair), reqs, ens, decs, body, ng0)
             return (fname, ng)
     elif al_equal(__xar_case_k, sym("export")):
         xae_check_sym_list(args, "export")
@@ -9174,6 +9950,13 @@ def xae_eval(expr, genv):
         al_truthy(xae_proper_list_p(expr))):
         return xae_eval_top_progn(tail(expr), genv, None)
     else:
+        smap = xae_genv_structs(genv)
+        if ((not al_truthy(xae_xat_decl_head_p(expr))) and
+            ((not (smap.get(sym("__xat_any_gen")) is None)) or
+                (not (smap.get(sym("__xat_any_trait")) is None)))):
+            xae_xat_audit_form(expr, {}, smap, None)
+        else:
+            ""
         return xae_eval_nt(expr, None, genv)
 
 # Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
@@ -18120,7 +18903,8 @@ def xae_eval_program(forms0, genv):
     smap1 = xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv))
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)
-    g1 = xae_genv_with_structs(genv, smap1)
+    smap1d = xae_xat_prescan_defs(expanded, smap1)
+    g1 = xae_genv_with_structs(genv, smap1d)
     g2 = (
         map_put(g1, 17, (
             sym("plain-maps")
@@ -18132,7 +18916,14 @@ def xae_eval_program(forms0, genv):
         if al_eq(al_at(genv, 17), sym("check-maps"))
         else g1
     )
-    return xae_eval_forms_loop(expanded, g2, None)
+    v, ng = xae_eval_forms_loop(expanded, g2, None)
+    smap2 = xae_genv_structs(ng)
+    if ((not (smap2.get(sym("__xat_any_gen")) is None)) or
+        (not (smap2.get(sym("__xat_any_trait")) is None))):
+        xae_xat_audit_program(expanded, smap2)
+    else:
+        True
+    return (v, ng)
 
 # Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -21344,7 +22135,59 @@ def xae_test_t9c_xat():
                                                                                                                             (
                                                                                                                                 (
                                                                                                                                     (
-                                                                                                                                        xae_assert_run("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5, xae_make_env())
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    (
+                                                                                                                                                        (
+                                                                                                                                                            (
+                                                                                                                                                                (
+                                                                                                                                                                    (
+                                                                                                                                                                        (
+                                                                                                                                                                            (
+                                                                                                                                                                                (
+                                                                                                                                                                                    (
+                                                                                                                                                                                        (
+                                                                                                                                                                                            xae_assert_run("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1, xae_make_env())
+                                                                                                                                                                                            if al_truthy(xae_assert_run("t10-mb-user-def-shadows-builtin-before", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def sub (a b) (- a b))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (go)", -1, xae_make_env()))
+                                                                                                                                                                                            else None
+                                                                                                                                                                                        )
+                                                                                                                                                                                        if al_truthy(xae_assert_run("t10-ma-bare-adt-variant-is-ctor-not-value", "(data Shape Zero (Circle (r i64)))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def unused () -> i64 (cmp 5 Zero))\n       42", 42, xae_make_env()))
+                                                                                                                                                                                        else None
+                                                                                                                                                                                    )
+                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-m2-dead-trait-arg-type-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def dead () -> i64 (if nil (cmp 1 \"a\") 7))\n       42", "Type error: argument 2 of trait method cmp expects i64 but got str", xae_make_env()))
+                                                                                                                                                                                    else None
+                                                                                                                                                                                )
+                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t10-m2-dead-trait-arity-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def dead () -> i64 (cmp 1))\n       42", "Type error: trait method cmp expects 2 arguments", xae_make_env()))
+                                                                                                                                                                                else None
+                                                                                                                                                                            )
+                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-m2-dead-bare-trait-method-value", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def dead () -> i64 (funcall cmp 1 2))\n       42", "Unbound variable: cmp", xae_make_env()))
+                                                                                                                                                                            else None
+                                                                                                                                                                        )
+                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t10-m2-thread-bare-symbol-arity", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (->> 5 max-of))\n       42", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                                                                        else None
+                                                                                                                                                                    )
+                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-m2-bind-rhs-checked-before-shadow", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (bind (max-of) (max-of 1) 0))\n       42", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                                                                    else None
+                                                                                                                                                                )
+                                                                                                                                                                if al_truthy(xae_assert_run("t10-m2-letstar-sequential-shadow-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (let* ((max-of (lambda (x) (+ x 1))) (r (max-of 5))) r))\n       (go)", 6, xae_make_env()))
+                                                                                                                                                                else None
+                                                                                                                                                            )
+                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-m2-parlet-rhs-checked-before-shadow", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (par-let ((max-of (max-of 1))) 0))\n       42", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                                                            else None
+                                                                                                                                                        )
+                                                                                                                                                        if al_truthy(xae_assert_err_msg("t10-m2-let-rhs-checked-before-shadow", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (let ((max-of (max-of 1))) 0))\n       42", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                                    if al_truthy(xae_assert_run("t10-m1-match-guard-and-recv-match-shadow", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> (list i64) !actors\n         (let ((me (self)))\n           (progn\n             (send me 39)\n             (list\n               (match (lambda (x) (* x 10))\n                 (max-of :when (= (max-of 1) 10) (max-of 4))\n                 (_ 0))\n               (recv-match\n                 (max-of :when (> max-of 0) (+ max-of 1))\n                 ((:after 100) 0))))))\n       (go)", [40, 40], xae_make_env()))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_truthy(xae_assert_run("t10-m1-match-pat-shadows-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64\n         (match (lambda (x) (* x 10))\n           (max-of (max-of 4))))\n       (go)", 40, xae_make_env()))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if al_truthy(xae_assert_run("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5, xae_make_env()))
+                                                                                                                                            else None
+                                                                                                                                        )
                                                                                                                                         if al_truthy(xae_assert_run("t9c-effect-polymorphic-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))", [9, 9], xae_make_env()))
                                                                                                                                         else None
                                                                                                                                     )

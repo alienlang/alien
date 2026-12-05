@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -643,7 +644,7 @@ export namespace acr_http {
       }
       default:
       {
-        return ("HTTP/1.1 " + String(code) + " " + statusReason(code) + "\r\n");
+        return ("HTTP/1.1 " + al_str(code) + " " + statusReason(code) + "\r\n");
       }
     }
   }
@@ -1928,7 +1929,7 @@ export namespace acr_http {
   function formatCookiesLoop<C>(ks: string, cookies0: C, acc: readonly string[]): readonly string[] {
     const cookies = ((0n === 1n) ? sym("cs") : cookies0);
     if (pairp(cookies)) {
-      return formatCookiesLoop(ks, tail(cookies), cons((ks + ": " + sanitizeHdrStr(String(head(cookies))) + "\r\n"), acc));
+      return formatCookiesLoop(ks, tail(cookies), cons((ks + ": " + sanitizeHdrStr(al_str(head(cookies))) + "\r\n"), acc));
     } else {
       return acc;
     }
@@ -1944,7 +1945,7 @@ export namespace acr_http {
       return [acc, hasCl, hasConn, hasTe, hasHost];
     } else {
       const k0 = head(keys);
-      const name = trimOws(String(k0));
+      const name = trimOws(al_str(k0));
       const n = al_len(name);
       const cl = ((n === 14n) ? eqCiSliceP(name, 0n, 14n, "content-length") : null);
       const te = ((n === 17n) ? eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null);
@@ -1959,7 +1960,7 @@ export namespace acr_http {
             al_truthy(eqCiSliceP(name, 0n, 10n, "set-cookie")) &&
             ((v === null) || pairp(v)))
             ? formatCookiesLoop(name, v, acc)
-            : cons((name + ": " + sanitizeHdrStr(String(v)) + "\r\n"), acc)
+            : cons((name + ": " + sanitizeHdrStr(al_str(v)) + "\r\n"), acc)
         );
         return formatHeadersTracked(hdrs, tail(keys), lines, (al_truthy(hasCl) ? hasCl : cl), (al_truthy(hasConn) ? hasConn : ((n === 10n) ? eqCiSliceP(name, 0n, 10n, "connection") : null)), (al_truthy(hasTe) ? hasTe : te), (al_truthy(hasHost) ? hasHost : ((n === 4n) ? eqCiSliceP(name, 0n, 4n, "host") : null)), dropCl, dropTe);
       }
@@ -1996,10 +1997,10 @@ export namespace acr_http {
       return null;
     } else {
       const k0 = head(keys);
-      const name = trimOws(String(k0));
+      const name = trimOws(al_str(k0));
       if (((al_len(name) === 10n) &&
         al_truthy(eqCiSliceP(name, 0n, 10n, "connection")) &&
-        al_truthy(headerHasTokenCiP(sanitizeHdrStr(String(hdrs.get(k0))), "close")))) {
+        al_truthy(headerHasTokenCiP(sanitizeHdrStr(al_str(hdrs.get(k0))), "close")))) {
         return true;
       } else {
         return headersCloseLoop(hdrs, tail(keys));
@@ -2047,7 +2048,7 @@ export namespace acr_http {
     if ((size < 100n)) {
       return al_at(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size);
     } else {
-      return String(size);
+      return al_str(size);
     }
   }
 
@@ -2085,7 +2086,7 @@ export namespace acr_http {
     } else if (((hlen === 1n) && hdrs.has("content-type"))) {
       const ct = hdrs.get("content-type");
       const line = canonicalContentTypeLine(ct);
-      return formatSimpleResponse(statusLine, ((line === null) ? ("content-type: " + sanitizeHdrStr(String(ct)) + "\r\n") : line), connHdr, body, al_len(body0), noBody);
+      return formatSimpleResponse(statusLine, ((line === null) ? ("content-type: " + sanitizeHdrStr(al_str(ct)) + "\r\n") : line), connHdr, body, al_len(body0), noBody);
     } else {
       const keepCl = al_or(
         (al_truthy(headP) ? al_bool((!al_truthy(noBody))) : null),
@@ -2099,7 +2100,7 @@ export namespace acr_http {
       const h2 = (
         (al_truthy(noBody) || al_truthy(hasCl) || al_truthy(hasTe))
           ? h1
-          : cons(("content-length: " + String(al_len(body0)) + "\r\n"), h1)
+          : cons(("content-length: " + al_str(al_len(body0)) + "\r\n"), h1)
       );
       const h3 = (
         al_truthy(hasConn)
@@ -2483,7 +2484,7 @@ export namespace acr_http {
       return hdrs;
     } else {
       const k0 = head(keys);
-      const name = trimOws(String(k0));
+      const name = trimOws(al_str(k0));
       const n = al_len(name);
       const drop = al_or(
         ((n === 14n) ? eqCiSliceP(name, 0n, 14n, "content-length") : null),
@@ -2503,7 +2504,7 @@ export namespace acr_http {
       return acc;
     } else {
       const k0 = head(keys);
-      return copyStrHeaders(hdrs, tail(keys), mapPut(acc, String(k0), String(hdrs.get(k0))));
+      return copyStrHeaders(hdrs, tail(keys), mapPut(acc, al_str(k0), al_str(hdrs.get(k0))));
     }
   }
 
@@ -2551,7 +2552,7 @@ export namespace acr_http {
       const kaEff = (al_truthy(ka) ? al_bool((!al_truthy(closes))) : null);
       const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [formatStatusLine(status)], null, null, null, null, true, true);
       const h1 = al_at(ft, 0n);
-      const h2 = (al_truthy(statusNoBodyP(status)) ? h1 : cons(("content-length: " + String(size) + "\r\n"), h1));
+      const h2 = (al_truthy(statusNoBodyP(status)) ? h1 : cons(("content-length: " + al_str(size) + "\r\n"), h1));
       const h3 = cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2);
       const wire = bytesConcat(reverse(cons("\r\n", h3)));
       const bodyCnt = (al_truthy(bodyless) ? 0n : size);
@@ -3162,7 +3163,7 @@ export namespace acr_http {
     } else {
       return cons(
         sup.acrChildSpec(
-          stringToSymbol(("http-listener-" + String(idx))),
+          stringToSymbol(("http-listener-" + al_str(idx))),
           (() => {
             return acceptLoopActor(head(listeners), reaper, pollMs);
           })
@@ -3794,7 +3795,7 @@ export namespace acr_http {
     const hasConn = al_at(ft, 2n);
     const hasTe = al_at(ft, 3n);
     const hasHost = al_at(ft, 4n);
-    const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
+    const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + al_str(port) + "\r\n"), h1));
     const h3 = (
       al_truthy(hasConn)
         ? h2
@@ -3805,7 +3806,7 @@ export namespace acr_http {
         al_truthy(hasTe) ||
         ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
         ? h3
-        : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
+        : cons(("Content-Length: " + al_str(al_len(reqBody)) + "\r\n"), h3)
     );
     const parts = ((al_len(reqBody) > 0n) ? cons(reqBody, cons("\r\n", h4)) : cons("\r\n", h4));
     return bytesConcat(reverse(parts));
@@ -4415,7 +4416,7 @@ export namespace acr_http {
     if ((keys === null)) {
       return true;
     } else {
-      const name = asciiLower(trimOws(String(head(keys))));
+      const name = asciiLower(trimOws(al_str(head(keys))));
       return (
         (!(al_equal(name, "transfer-encoding") ||
           al_equal(name, "content-length") ||
@@ -4531,7 +4532,7 @@ export namespace acr_http {
     } else {
       const wire = formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
       const nonce = net.acrMonotonicNs();
-      const key = (host + ":" + String(port));
+      const key = (host + ":" + al_str(port));
       const ioMs = ((timeoutMs < 0n) ? 15000n : ((timeoutMs > 86400000n) ? 86400000n : timeoutMs));
       const deadline = al_wrap((nonce + 2000000000n));
       send(pool, HttpPoolCheckout(self(), nonce, key, deadline));

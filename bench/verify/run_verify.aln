@@ -2722,10 +2722,9 @@
                                                      (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
                                                      (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
                                                      (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
-                                                     (macro-threads (if (equal hj "4") "3" hj))
-                                                     ;; Dispatch the longest independent kernel checks first. Imports still wait on their producers below.
+                                                     ;; Dispatch the longest independent kernel checks first, using the affinity-derived thread budget.
                                                      (heavy-first (list
-                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" macro-threads (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
+                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
                                                                     (vec "suite:security_invariants" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)))
                                                      (w1-core (list
                                                                 (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)

@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -224,7 +225,7 @@ function xaBeWasmAccAppend(fragRev, acc) {
 
 /** Map an AIR type to its wasm valtype byte (126 i64 for val/int/ptr, 127 i32 for b1, 124 f64, 125 f32, 123 v128). */
 function xaBeWasmVt(ty) {
-  const s = (stringp(ty) ? ty : (symbolp(ty) ? String(ty) : (pairp(ty) ? "vec" : "val")));
+  const s = (stringp(ty) ? ty : (symbolp(ty) ? al_str(ty) : (pairp(ty) ? "vec" : "val")));
   if (al_equal(s, "f64")) {
     return 124n;
   } else if (al_equal(s, "f32")) {
@@ -243,7 +244,7 @@ function xaBeWasmTyname(ty) {
   if (stringp(ty)) {
     return ty;
   } else if (symbolp(ty)) {
-    return String(ty);
+    return al_str(ty);
   } else if (pairp(ty)) {
     return "vec";
   } else {
@@ -299,7 +300,7 @@ function xaBeWasmResolveBody(rev, amap, out) {
       const a = amap.get(lbl);
       const _ = (
         (a === null)
-          ? (() => { throw new Error(("xa-be-wasm: unresolved data label " + String(lbl))); })()
+          ? (() => { throw new Error(("xa-be-wasm: unresolved data label " + al_str(lbl))); })()
           : true
       );
       const v = (a + nth(2n, x));
@@ -828,7 +829,7 @@ function xaBeWasmRtNogcP(nm) {
 
 /** Classify whether an instruction is a GC safepoint (may allocate or move objects). */
 function xaBeWasmSafepointP(ins) {
-  const op = String(xaAirInstOp(ins));
+  const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   if ((al_equal(op, "call") ||
     al_equal(op, "call.u") ||
@@ -852,7 +853,7 @@ function xaBeWasmSafepointP(ins) {
 
 /** Val operands that must survive (be reloaded after) a safepoint because the op consumes them after allocating. */
 function xaBeWasmPostUses(ins, valtbl) {
-  const op = String(xaAirInstOp(ins));
+  const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   if (al_equal(op, "h.clo.new")) {
     return xaBeWasmFilterVals(xaBeWasmOpsVars(tail(args), null), valtbl, null);
@@ -989,7 +990,7 @@ function xaBeWasmNamesToIdx(names, bidx, acc) {
   } else {
     const i = bidx.get(head(names));
     if ((i === null)) {
-      throw new Error(("xa-be-wasm: unknown block target " + String(head(names))));
+      throw new Error(("xa-be-wasm: unknown block target " + al_str(head(names))));
     } else {
       return xaBeWasmNamesToIdx(tail(names), bidx, cons(i, acc));
     }
@@ -1110,7 +1111,7 @@ function xaBeWasmAssignNames(names, m, k) {
 function xaBeWasmLoc(name, fx_2) {
   const i = fx_2.get("loc").get(name);
   if ((i === null)) {
-    throw new Error(("xa-be-wasm: unknown SSA value " + String(name) + " in " + String(fx_2.get("name"))));
+    throw new Error(("xa-be-wasm: unknown SSA value " + al_str(name) + " in " + al_str(fx_2.get("name"))));
   } else {
     return i;
   }
@@ -1155,7 +1156,7 @@ function xaBeWasmConv(from, to_2, acc) {
   } else if (((from === 124n) && (to_2 === 127n))) {
     return cons(167n, cons(189n, acc));
   } else {
-    throw new Error(("xa-be-wasm: unsupported value conversion " + String(from) + " -> " + String(to_2)));
+    throw new Error(("xa-be-wasm: unsupported value conversion " + al_str(from) + " -> " + al_str(to_2)));
   }
 }
 
@@ -1266,7 +1267,7 @@ function xaBeWasmDataConst(lbl, boxed, fx_2, mc, acc) {
   const dm = fx_2.get("dm");
   const entry = ((dm === null) ? null : dm.get(lbl));
   if ((entry === null)) {
-    throw new Error(("unsupported on wasm32: unresolved AIR data label " + String(lbl)));
+    throw new Error(("unsupported on wasm32: unresolved AIR data label " + al_str(lbl)));
   } else {
     const kind = nth(0n, entry);
     const payload = nth(1n, entry);
@@ -1301,14 +1302,14 @@ function xaBeWasmDataConst(lbl, boxed, fx_2, mc, acc) {
         return cons(xaObjWasmI64Const(0n, acc), mc);
       }
     } else if (al_equal(kind, "symbol")) {
-      return xaBeWasmSymConst(String(payload), mc, acc);
+      return xaBeWasmSymConst(al_str(payload), mc, acc);
     } else if (al_equal(kind, "bigint")) {
       const dec = (stringp(payload) ? payload : numberToString(payload));
       const pr = xaCmodInternBig(dec, mc.get("cmod"));
       const cm = tail(pr);
       return cons(xaBeWasmLoadCell(xaObjSym("xbig_", head(pr), cm), acc), mapPut(mc, "cmod", cm));
     } else if (al_equal(kind, "f64")) {
-      const bits = xaBeWasmFbits((f64p(payload) ? f64ToStr(payload) : String(payload)));
+      const bits = xaBeWasmFbits((f64p(payload) ? f64ToStr(payload) : al_str(payload)));
       if (al_truthy(boxed)) {
         return xaBeWasmStaticF64Box(bits, mc, acc);
       } else {
@@ -1377,7 +1378,7 @@ function xaBeWasmOp(op, want, boxed, fx_2, mc, acc) {
   } else if (al_eq(tag, sym("imm-t"))) {
     return cons(xaBeWasmConv(126n, want, xaBeWasmLoadCell("rt_val_t", acc)), mc);
   } else if (al_eq(tag, sym("imm-sym"))) {
-    const r = xaBeWasmSymConst(String(a1), mc, acc);
+    const r = xaBeWasmSymConst(al_str(a1), mc, acc);
     return cons(xaBeWasmConv(126n, want, head(r)), tail(r));
   } else if (al_eq(tag, sym("imm-str"))) {
     const r = xaBeWasmStrConst(a1, mc, acc);
@@ -1386,7 +1387,7 @@ function xaBeWasmOp(op, want, boxed, fx_2, mc, acc) {
     const r = xaBeWasmDataConst(a1, boxed, fx_2, mc, acc);
     return cons(xaBeWasmConv(126n, want, head(r)), tail(r));
   } else {
-    throw new Error(("xa-be-wasm: unsupported operand " + String(op)));
+    throw new Error(("xa-be-wasm: unsupported operand " + al_str(op)));
   }
 }
 
@@ -1395,7 +1396,7 @@ function xaBeWasmOps(ops, wants, fx_2, mc, acc) {
   if ((ops === null)) {
     return cons(acc, mc);
   } else if ((wants === null)) {
-    throw new Error(("xa-be-wasm: too many call arguments in " + String(fx_2.get("name"))));
+    throw new Error(("xa-be-wasm: too many call arguments in " + al_str(fx_2.get("name"))));
   } else {
     const r = xaBeWasmOp(head(ops), head(wants), null, fx_2, mc, acc);
     return xaBeWasmOps(tail(ops), tail(wants), fx_2, tail(r), head(r));
@@ -1553,7 +1554,7 @@ function xaBeWasmThunkSlot(name, mc) {
   if ((!(hit === null))) {
     return cons(hit, mc);
   } else if ((xaBeWasmFnInfo(name, mc) === null)) {
-    throw new Error(("xa-be-wasm: address of unknown function " + String(name)));
+    throw new Error(("xa-be-wasm: address of unknown function " + al_str(name)));
   } else {
     const k = al_wrap((mc.get("nthunk") + 1n));
     return cons(
@@ -1744,7 +1745,7 @@ function xaBeWasmVariadicP(nm, mc) {
 function xaBeWasmEmitCallCore(nm, cargs, fx_2, mc, acc) {
   const info = xaBeWasmFnInfo(nm, mc);
   if ((info === null)) {
-    throw new Error(("unsupported on wasm32: call to unknown function " + String(nm)));
+    throw new Error(("unsupported on wasm32: call to unknown function " + al_str(nm)));
   } else if (al_truthy(xaBeWasmVariadicP(nm, mc))) {
     const r = xaBeWasmStage(cargs, 0n, fx_2, mc, acc);
     const a1 = (() => {
@@ -1759,7 +1760,7 @@ function xaBeWasmEmitCallCore(nm, cargs, fx_2, mc, acc) {
     const pv = xaBeWasmInfoPvts(info);
     const _ = (
       (!(xaListLen(pv) === xaListLen(cargs)))
-        ? (() => { throw new Error(("xa-be-wasm: arity mismatch calling " + (String(nm) + (" from " + String(fx_2.get("name")))))); })()
+        ? (() => { throw new Error(("xa-be-wasm: arity mismatch calling " + (al_str(nm) + (" from " + al_str(fx_2.get("name")))))); })()
         : true
     );
     const r = xaBeWasmOps(cargs, pv, fx_2, mc, acc);
@@ -1945,7 +1946,7 @@ function xaBeWasmEmitCloNew(ins, bi, ii, fx_2, mc, acc) {
   if ((envs === null)) {
     const clbl = xaBeA64CloLbl(fname, fx_2.get("flm"));
     if ((clbl === null)) {
-      throw new Error(("unsupported on wasm32: unknown builtin closure " + String(fname)));
+      throw new Error(("unsupported on wasm32: unknown builtin closure " + al_str(fname)));
     } else {
       return cons(xaBeWasmSet(dname, 126n, fx_2, xaBeWasmAddr64(clbl, 4n, acc)), mc);
     }
@@ -2384,7 +2385,7 @@ function xaBeWasmTcAddr(sname, idx, fx_2, mc, acc) {
   const sinfo = xaAirTcSlotInfo(sname);
   const _ = (
     (sinfo === null)
-      ? (() => { throw new Error(("unsupported on wasm32: unknown TC slot " + String(sname))); })()
+      ? (() => { throw new Error(("unsupported on wasm32: unknown TC slot " + al_str(sname))); })()
       : true
   );
   const off = (xaBeWasmTcBase() + nth(0n, sinfo));
@@ -2589,7 +2590,7 @@ function xaBeWasmUnsupSysMsg(nm, wasi) {
 /** Lower a supported syscall to emulation or a documented probe result. */
 function xaBeWasmEmitSys(ins, bi, ii, fx_2, mc, acc) {
   const args = xaAirInstArgs(ins);
-  const nm = stringDowncase(String(xaAirVOpArg1(head(args))));
+  const nm = stringDowncase(al_str(xaAirVOpArg1(head(args))));
   const dsts = xaAirInstDsts(ins);
   const rnm = ("rt_wasm_sys_" + nm);
   if ((al_truthy(xaBeWasmSysRoutineP(nm)) && (!(xaBeWasmFnInfo(rnm, mc) === null)))) {
@@ -2882,7 +2883,7 @@ function xaBeWasmEmitFma(ins, fx_2, mc, acc) {
 
 /** Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address. */
 function xaBeWasmEmitSymAddr(ins, fx_2, mc, acc) {
-  const lbl = String(xaAirVOpArg1(head(xaAirInstArgs(ins))));
+  const lbl = al_str(xaAirVOpArg1(head(xaAirInstArgs(ins))));
   const dn = xaAirVDstName(head(xaAirInstDsts(ins)));
   const fnm = xaBeWasmCodeLblName(lbl, mc);
   if ((fnm === null)) {
@@ -2902,7 +2903,7 @@ function xaBeWasmEmitNullaryCall(ins, nm, pre, fx_2, mc, acc) {
 
 /** Main per-instruction AIR-L -> wasm lowering dispatcher (every opcode lowered or rejected explicitly). */
 function xaBeWasmLowerInst(ins, bi, ii, fx_2, mc, acc) {
-  const op = String(xaAirInstOp(ins));
+  const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
   const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
@@ -3136,7 +3137,7 @@ function xaBeWasmLowerInst(ins, bi, ii, fx_2, mc, acc) {
 
 /** Wasm valtype of an FFI scalar type at the host boundary (i64/u64/int -> i64, f64, f32, else i32). */
 function xaBeWasmFfiVt(ty) {
-  const s = String(ty);
+  const s = al_str(ty);
   if ((al_equal(s, "i64") || al_equal(s, "u64") || al_equal(s, "int"))) {
     return 126n;
   } else if (al_equal(s, "f64")) {
@@ -3151,7 +3152,7 @@ function xaBeWasmFfiVt(ty) {
 /** Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). */
 function xaBeWasmEmitCallExt(ins, bi, ii, fx_2, mc, acc) {
   const args = xaAirInstArgs(ins);
-  const sym_2 = String(xaAirVOpArg1(head(args)));
+  const sym_2 = al_str(xaAirVOpArg1(head(args)));
   const imp = mc.get("imports").get(sym_2);
   if ((imp === null)) {
     throw new Error(("unsupported on wasm32: call.ext " + sym_2 + " (only declared extern-c host imports are callable)"));
@@ -3281,7 +3282,7 @@ function xaBeWasmEdgePush(eargs, params, fx_2, mc, acc) {
   if (((eargs === null) && (params === null))) {
     return cons(acc, mc);
   } else if (((eargs === null) || (params === null))) {
-    throw new Error(("xa-be-wasm: block argument count mismatch in " + String(fx_2.get("name"))));
+    throw new Error(("xa-be-wasm: block argument count mismatch in " + al_str(fx_2.get("name"))));
   } else {
     const r = xaBeWasmOp(head(eargs), xaBeWasmLvt(head(params), fx_2), null, fx_2, mc, acc);
     return xaBeWasmEdgePush(tail(eargs), tail(params), fx_2, tail(r), head(r));
@@ -3356,7 +3357,7 @@ function xaBeWasmEmitTailcall(tm, fx_2, mc, acc) {
   const info = xaBeWasmFnInfo(nm, mc);
   const _ = (
     (info === null)
-      ? (() => { throw new Error(("unsupported on wasm32: tail call to unknown function " + String(nm))); })()
+      ? (() => { throw new Error(("unsupported on wasm32: tail call to unknown function " + al_str(nm))); })()
       : true
   );
   const rvt = xaBeWasmInfoRvt(info);
@@ -3438,7 +3439,7 @@ function xaBeWasmTrapFn(kind) {
 
 /** Lower a block terminator at extra structured-nesting depth d. */
 function xaBeWasmLowerTerm(tm, bi, d, fx_2, mc, acc) {
-  const op = String(xaAirTermOp(tm));
+  const op = al_str(xaAirTermOp(tm));
   const args = xaAirTermArgs(tm);
   if (al_equal(op, "jump")) {
     return xaBeWasmEdge(head(args), bi, d, fx_2, mc, acc);
@@ -3468,7 +3469,7 @@ function xaBeWasmLowerTerm(tm, bi, d, fx_2, mc, acc) {
   } else if (al_equal(op, "tailcall.clo")) {
     return xaBeWasmEmitTailcallClo(tm, fx_2, mc, acc);
   } else if (al_equal(op, "trap")) {
-    const kind = String(xaAirVOpArg1(head(args)));
+    const kind = al_str(xaAirVOpArg1(head(args)));
     if (al_equal(kind, "user")) {
       const targs = tail(args);
       const r = xaBeWasmStage(targs, 0n, fx_2, mc, acc);
@@ -3617,7 +3618,7 @@ function xaBeWasmUnsupRtMsg(nm, kind) {
   if (al_equal(nm, "rt_b_xa_try")) {
     return "xa-try";
   } else {
-    return (kind + " to native-only routine " + String(nm));
+    return (kind + " to native-only routine " + al_str(nm));
   }
 }
 
@@ -3627,10 +3628,10 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
     return null;
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const op = String(xaAirInstOp(ins));
+    const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + String(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
-      const s = String(xaAirVOpArg1(head(args)));
+    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
+      const s = al_str(xaAirVOpArg1(head(args)));
       const imp = mc.get("imports").get(s);
       if (((imp === null) ||
         (!(xaAirVOpArg1(nth(1n, args)) === 0n)) ||
@@ -3647,7 +3648,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
         return null;
       }
     })() : (al_equal(op, "l.sym.addr") ? (() => {
-      const s = String(xaAirVOpArg1(head(args)));
+      const s = al_str(xaAirVOpArg1(head(args)));
       if (((xaBeWasmCodeLblName(s, mc) === null) && (!(al_truthy(xaBeWasmDataLblKnownP(s, mc)))))) {
         return ("address of native-only symbol " + s);
       } else {
@@ -3671,7 +3672,7 @@ function xaBeWasmUnsupTerm(tm, mc) {
   if ((tm === null)) {
     return null;
   } else {
-    const op = String(xaAirTermOp(tm));
+    const op = al_str(xaAirTermOp(tm));
     const args = xaAirTermArgs(tm);
     if ((al_equal(op, "jump") ||
       al_equal(op, "br") ||
@@ -3688,7 +3689,7 @@ function xaBeWasmUnsupTerm(tm, mc) {
         return null;
       }
     } else if (al_equal(op, "trap")) {
-      const kind = String(xaAirVOpArg1(head(args)));
+      const kind = al_str(xaAirVOpArg1(head(args)));
       if ((al_equal(kind, "user") || (!(xaBeWasmFnInfo(xaBeWasmTrapFn(kind), mc) === null)))) {
         return null;
       } else {
@@ -3778,7 +3779,7 @@ function xaBeWasmSeedParams(fps, eps, i, loc, lvt) {
 
 /** Peak stage-slot need of one instruction. */
 function xaBeWasmInstStage(ins, mc) {
-  const op = String(xaAirInstOp(ins));
+  const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
     return al_wrap((xaListLen(args) - 1n));
@@ -3804,7 +3805,7 @@ function xaBeWasmTermStage(tm, mc) {
   if ((tm === null)) {
     return 0n;
   } else {
-    const op = String(xaAirTermOp(tm));
+    const op = al_str(xaAirTermOp(tm));
     const args = xaAirTermArgs(tm);
     if (al_equal(op, "tailcall.clo")) {
       return al_wrap((xaListLen(args) - 1n));
@@ -3814,7 +3815,7 @@ function xaBeWasmTermStage(tm, mc) {
       } else {
         return 0n;
       }
-    } else if ((al_equal(op, "trap") && al_equal(String(xaAirVOpArg1(head(args))), "user"))) {
+    } else if ((al_equal(op, "trap") && al_equal(al_str(xaAirVOpArg1(head(args))), "user"))) {
       return al_wrap((xaListLen(args) - 1n));
     } else {
       return 0n;
@@ -3848,7 +3849,7 @@ function xaBeWasmScanInsts(insts, i, n, mc, s, r, am, fpp) {
     return [s, r, am, fpp];
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const op = String(xaAirInstOp(ins));
+    const op = al_str(xaAirInstOp(ins));
     const st = xaBeWasmInstStage(ins, mc);
     const s1 = ((st > s) ? st : s);
     const allocaP = al_equal(op, "l.alloca");
@@ -4074,7 +4075,7 @@ function xaBeWasmCompileFn(fn, dm, flm, rtP, mc) {
   const rv = xaBeWasmResVts(xaAirFnRets(fn));
   const msg = xaBeWasmFnUnsup(fn, mc);
   if ((!(msg === null))) {
-    throw new Error(("unsupported on wasm32: " + msg + " in " + String(nm)));
+    throw new Error(("unsupported on wasm32: " + msg + " in " + al_str(nm)));
   } else {
     const fx_2 = xaBeWasmMkFx(fn, dm, flm, rtP, mc);
     const r = xaBeWasmEmitBody(fn, fx_2, mc);
@@ -5192,10 +5193,10 @@ function xaBeWasmQIntern(qv, mc) {
   if ((qv === null)) {
     return mc;
   } else if (symbolp(qv)) {
-    if (al_equal(stringDowncase(String(qv)), "t")) {
+    if (al_equal(stringDowncase(al_str(qv)), "t")) {
       return mc;
     } else {
-      return mapPut(mc, "cmod", tail(xaCmodInternSym(stringDowncase(String(qv)), mc.get("cmod"))));
+      return mapPut(mc, "cmod", tail(xaCmodInternSym(stringDowncase(al_str(qv)), mc.get("cmod"))));
     }
   } else if ((numberp(qv) && (!f64p(qv)) && (!al_truthy(xaBeA64FixnumFits(qv))))) {
     return mapPut(mc, "cmod", tail(xaCmodInternBig(numberToString(qv), mc.get("cmod"))));
@@ -5251,7 +5252,7 @@ function xaBeWasmQAtom(qv, mc) {
   } else if (stringp(qv)) {
     return xaBeWasmStrConst(qv, mc, null);
   } else if (symbolp(qv)) {
-    return xaBeWasmSymConst(String(qv), mc, null);
+    return xaBeWasmSymConst(al_str(qv), mc, null);
   } else if (f64p(qv)) {
     return xaBeWasmStaticF64Box(xaBeA64F64ToBits(qv), mc, null);
   } else if (numberp(qv)) {
@@ -5523,7 +5524,7 @@ function xaBeWasmGenMain(entry, mc) {
 
 /** Runtime routine converting an FFI parameter of type ty (wasm valtype already on stack) into a val. */
 function xaBeWasmFfiIn(ty, mc, acc) {
-  const s = String(ty);
+  const s = al_str(ty);
   if ((al_equal(s, "i64") || al_equal(s, "int"))) {
     return xaObjWasmCall(xaBeWasmFidx("rt_ffi_i64_to_val", mc), acc);
   } else if (al_equal(s, "u64")) {
@@ -5551,7 +5552,7 @@ function xaBeWasmFfiIn(ty, mc, acc) {
 
 /** Convert the val on the stack to an FFI result of type ty (wasm valtype), or drop for void. */
 function xaBeWasmFfiOut(ty, mc, acc) {
-  const s = String(ty);
+  const s = al_str(ty);
   if ((al_equal(s, "i64") || al_equal(s, "int"))) {
     return xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i64", mc), acc);
   } else if (al_equal(s, "u64")) {
@@ -5580,7 +5581,7 @@ function xaBeWasmFfiOut(ty, mc, acc) {
 /** Zero/sentinel value of an FFI result valtype for error returns. */
 function xaBeWasmFfiZero(ty, acc) {
   const vt = xaBeWasmFfiVt(ty);
-  const s = String(ty);
+  const s = al_str(ty);
   if (al_equal(s, "void")) {
     return acc;
   } else if ((vt === 126n)) {
@@ -5620,11 +5621,11 @@ function xaBeWasmGenExport(d, mc) {
   const ret = xaFfiExpRet(d);
   const np = xaListLen(ps);
   const pvts = xaBeWasmFfiPvts(ps, null);
-  const rvt = (al_equal(String(ret), "void") ? null : xaBeWasmFfiVt(ret));
+  const rvt = (al_equal(al_str(ret), "void") ? null : xaBeWasmFfiVt(ret));
   const info = xaBeWasmFnInfo(afn, mc);
   const _ = (
     (info === null)
-      ? (() => { throw new Error(("xa-be-wasm: export-c target not found: " + String(afn))); })()
+      ? (() => { throw new Error(("xa-be-wasm: export-c target not found: " + al_str(afn))); })()
       : true
   );
   const fx_2 = xaBeWasmGenFx(np, ((np > 0n) ? np : 1n));
@@ -5820,7 +5821,7 @@ function xaBeWasmDataPass1(ins, pos, amap) {
     } else if ((op === 51n)) {
       return xaBeWasmDataPass1(tail(ins), xaBeWasmAlign(pos, 16n), amap);
     } else {
-      throw new Error(("xa-be-wasm: unsupported data IR op " + String(op)));
+      throw new Error(("xa-be-wasm: unsupported data IR op " + al_str(op)));
     }
   }
 }
@@ -5845,7 +5846,7 @@ function xaBeWasmDataPass2(ins, pos, amap, mc, acc) {
       } else {
         const a = amap.get(lbl);
         if ((a === null)) {
-          throw new Error(("xa-be-wasm: unresolved data label " + String(lbl)));
+          throw new Error(("xa-be-wasm: unresolved data label " + al_str(lbl)));
         } else {
           return xaBeWasmDataPass2(tail(ins), al_wrap((pos + 8n)), amap, mc, xaObjWasmLe(a, 8n, acc));
         }
@@ -5861,7 +5862,7 @@ function xaBeWasmDataPass2(ins, pos, amap, mc, acc) {
       const np = xaBeWasmAlign(pos, 16n);
       return xaBeWasmDataPass2(tail(ins), np, amap, mc, xaBeWasmRepeat(0n, al_wrap((np - pos)), acc));
     } else {
-      throw new Error(("xa-be-wasm: unsupported data IR op " + String(op)));
+      throw new Error(("xa-be-wasm: unsupported data IR op " + al_str(op)));
     }
   }
 }
@@ -5998,8 +5999,8 @@ function xaBeWasmExtImports(exts, idx, ents, m) {
     const sym_2 = xaFfiExtCSym(d);
     const pvts = xaBeWasmFfiPvts(xaFfiExtParams(d), null);
     const rt = xaFfiExtRet(d);
-    const rvt = (al_equal(String(rt), "void") ? null : xaBeWasmFfiVt(rt));
-    const signed = (al_equal(String(rt), "i32") || al_equal(String(rt), "int"));
+    const rvt = (al_equal(al_str(rt), "void") ? null : xaBeWasmFfiVt(rt));
+    const signed = (al_equal(al_str(rt), "i32") || al_equal(al_str(rt), "int"));
     if ((!(m.get(sym_2) === null))) {
       return xaBeWasmExtImports(tail(exts), idx, ents, m);
     } else {
