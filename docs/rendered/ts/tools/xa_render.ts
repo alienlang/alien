@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 1468 fns, 0 structs | 105 effectful]
-// effects: sys-exec=53, spawn=1
+// [Alien pure view (ts) | 1507 fns, 0 structs | 106 effectful]
+// effects: sys-exec=54, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2724,6 +2724,28 @@ export function xarStblWithTpset(stbl: unknown, tpset: unknown): unknown {
   }
 }
 
+/**
+ * Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
+ * application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
+ * argument instead of leaking an undeclared target type parameter.
+ */
+export function xarStblWithEvset(stbl: unknown, evset: unknown): unknown {
+  if ((evset === null)) {
+    return stbl;
+  } else {
+    return mapPut(((stbl === null) ? new Map() : stbl), "__cur_evset", evset);
+  }
+}
+
+/** Resolve the enclosing function's effect-variable set from the symbol table's scoped slot. */
+export function xarCurEvset(stbl: unknown): unknown {
+  if ((stbl === null)) {
+    return null;
+  } else {
+    return stbl.get("__cur_evset");
+  }
+}
+
 /** Resolve the active generic type-parameter set from an explicit argument or the symbol table's scoped slot. */
 export function xarEffTpset(tpset: unknown, stbl: unknown): unknown {
   if ((!(tpset === null))) {
@@ -2790,6 +2812,227 @@ export function xarPartitionTparamsLoop(tps: unknown, accT: unknown, accE: unkno
 /** Split a generic header parameter list into `(values value-tparams effect-vars)` preserving declaration order. */
 export function xarPartitionTparams(tps: unknown): unknown {
   return xarPartitionTparamsLoop(tps, null, null);
+}
+
+/** Value (non-effect) parameters of a declared type header, the arity a target type application carries. */
+export function xarValueTparams(tps: unknown): unknown {
+  const [vtps, _evs] = xarPartitionTparams(tps);
+  return vtps;
+}
+
+/**
+ * Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
+ * `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
+ */
+export function xarBangSymP(x: unknown): boolean {
+  return (
+    symbolp(x)
+      ? (() => {
+        const s = String(x);
+        return (al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 33n)));
+      })()
+      : null
+  );
+}
+
+/** Lowercased name of a `!`-prefixed symbol with the sigil removed (`!fs-ro` -> `fs-ro`). */
+export function xarBangSymName(x: unknown): string {
+  const s = String(x);
+  return stringDowncase(al_sub(s, 1n, al_len(s)));
+}
+
+/** Recognize a static capability argument (`!io`, `!fs-ro`, ...) applied to an effect-parameterized type. */
+export function xarCapTypeArgP(x: unknown): boolean {
+  return (al_truthy(xarBangSymP(x)) ? xarCapNameValidP(xarBangSymName(x)) : null);
+}
+
+/**
+ * Recognize an effect argument filling a slot the applied header does not resolve: when the type constructor is
+ * imported or otherwise unknown, a `!`-symbol naming one of the enclosing function's declared effect variables is
+ * an effect argument, never a value type (a `!Node` uniqueness sigil names no effect variable and stays a value).
+ */
+export function xarEvsetEffArgP(a: unknown, tp: unknown, evset: unknown): boolean {
+  return (
+    al_equal(tp, "")
+      ? (
+        (!(evset === null))
+          ? (al_truthy(xarBangSymP(a)) ? al_bool(evset.has(stringDowncase(String(a)))) : null)
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
+ * (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
+ * or a declared effect variable applied to an unresolved (imported or external) constructor.
+ */
+export function xarEffTypeArgP(a: unknown, tp: unknown, evset: unknown): boolean {
+  const tpEff = (stringp(tp) ? xarEffVarStrP(tp) : null);
+  if (al_truthy(xarBangSymP(a))) {
+    return al_or(xarCapTypeArgP(a), () => (al_truthy(tpEff) ? tpEff : xarEvsetEffArgP(a, tp, evset)));
+  } else if ((a === null)) {
+    return tpEff;
+  } else if ((pairp(a) && al_truthy(xarProperListP(a)) && al_truthy(xarAllP(a, xarEffSymValidP)))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk a type application's arguments against the applied declaration's header parameters in
+ * lockstep, dropping every argument that fills an `!e` effect slot (or names a capability directly).
+ */
+export function xarStripEffArgsLoop(args: unknown, tps: unknown, evset: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(args);
+    const tp = (pairp(tps) ? head(tps) : "");
+    const remTps = (pairp(tps) ? tail(tps) : null);
+    if (al_truthy(xarEffTypeArgP(a, tp, evset))) {
+      return xarStripEffArgsLoop(tail(args), remTps, evset, acc);
+    } else {
+      return xarStripEffArgsLoop(tail(args), remTps, evset, cons(a, acc));
+    }
+  }
+}
+
+/**
+ * Cheap guard: could any argument be an effect spec at all (so the applied header is resolved only
+ * for the rare effect-parameterized application)?
+ */
+export function xarAnyEffShapedArgP(args: unknown): boolean {
+  if ((!pairp(args))) {
+    return null;
+  } else if (((head(args) === null) ||
+    al_truthy(xarBangSymP(head(args))) ||
+    (pairp(head(args)) &&
+      al_truthy(xarProperListP(head(args))) &&
+      al_truthy(xarAllP(head(args), xarEffSymValidP))))) {
+    return true;
+  } else {
+    return xarAnyEffShapedArgP(tail(args));
+  }
+}
+
+/**
+ * Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
+ * type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
+ * view are untouched.
+ */
+export function xarStripEffTypeArgs(args: unknown, hn: unknown, stbl: unknown, modCtx: unknown): unknown {
+  if ((!al_truthy(xarAnyEffShapedArgP(args)))) {
+    return args;
+  } else {
+    return xarStripEffArgsLoop(args, xarResolveTypeTparams(hn, stbl, modCtx), xarCurEvset(stbl), null);
+  }
+}
+
+/**
+ * Literal natural-number length of a length-indexed vector annotation, or -1 when the argument is
+ * missing, is not an integer literal, is negative, or exceeds i64 (`(vec T n)` with a symbolic `n`
+ * stays unindexed).
+ */
+export function xarVecLenLit(x: unknown): bigint {
+  if ((numberp(x) && (!f64p(x)) && (x >= 0n) && (x <= 9223372036854775807n))) {
+    return x;
+  } else {
+    return -1n;
+  }
+}
+
+/** Declared length of `(vec T N)` / `(pvec T N)`, or -1 for a plain one-argument vector annotation. */
+export function xarVecTailLen(args: unknown): bigint {
+  if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+    return xarVecLenLit(head(tail(args)));
+  } else {
+    return -1n;
+  }
+}
+
+/** Declared length of a primitive `(f64-vec N)`-style annotation, or -1 when it carries no literal length. */
+export function xarPrimVecLen(args: unknown): bigint {
+  if ((pairp(args) && (tail(args) === null))) {
+    return xarVecLenLit(head(args));
+  } else {
+    return -1n;
+  }
+}
+
+/** Recognize the five length-indexable primitive vector heads (`f64-vec`, `i64-vec`, `f32-vec`, `i32-vec`, `u8-vec`). */
+export function xarPrimVecHeadP(nm: string): boolean {
+  return (
+    al_equal(nm, "f64-vec") ||
+    (
+      al_equal(nm, "i64-vec") ||
+      (al_equal(nm, "f32-vec") || (al_equal(nm, "i32-vec") || al_equal(nm, "u8-vec")))
+    )
+  );
+}
+
+/** `/* len=N * /` provenance comment appended to targets whose type system cannot carry the length itself. */
+export function xarLenCmt(n: bigint): string {
+  return (" /* len=" + String(n) + " */");
+}
+
+/** Element type of a primitive length-indexed vector in Python, JS/TS, or Rust (Rust uses it to build `[T; N]`). */
+export function xarPrimVecElem(nm: string, lang: string): string {
+  if (al_equal(nm, "f64-vec")) {
+    return xarLangCase(lang, "float", "number", "f64");
+  } else if (al_equal(nm, "f32-vec")) {
+    return xarLangCase(lang, "float", "number", "f32");
+  } else if (al_equal(nm, "i64-vec")) {
+    return xarLangCase(lang, "int", "bigint", "i64");
+  } else if (al_equal(nm, "i32-vec")) {
+    return xarLangCase(lang, "int", "number", "i32");
+  } else {
+    return xarLangCase(lang, "int", "number", "u8");
+  }
+}
+
+/** Go element type of a primitive length-indexed vector, used to build `[]T /* len=N * /`. */
+export function xarGoPrimVecElem(nm: string): string {
+  if (al_equal(nm, "f64-vec")) {
+    return "float64";
+  } else if (al_equal(nm, "f32-vec")) {
+    return "float32";
+  } else if (al_equal(nm, "i64-vec")) {
+    return "int64";
+  } else if (al_equal(nm, "i32-vec")) {
+    return "int32";
+  } else {
+    return "uint8";
+  }
+}
+
+/** C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N * /`. */
+export function xarCppPrimVecElem(nm: string): string {
+  if (al_equal(nm, "f64-vec")) {
+    return "double";
+  } else if (al_equal(nm, "f32-vec")) {
+    return "float";
+  } else if (al_equal(nm, "i64-vec")) {
+    return "int64_t";
+  } else if (al_equal(nm, "i32-vec")) {
+    return "int32_t";
+  } else {
+    return "uint8_t";
+  }
+}
+
+/**
+ * Erlang element type of a primitive length-indexed vector: Erlang lists carry no length, so
+ * `(f64-vec N)` is the same `list(float())` its unindexed spelling renders as.
+ */
+export function xarErlPrimVecElem(nm: string): string {
+  if ((al_equal(nm, "f64-vec") || al_equal(nm, "f32-vec"))) {
+    return "float()";
+  } else {
+    return "integer()";
+  }
 }
 
 /** Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map. */
@@ -3050,16 +3293,24 @@ export function xarIsTypeExprCtxP(ty: unknown, stbl: unknown, tpset: unknown, mo
     const args = tail(ty);
     const n = xarProperListLen(args);
     if ((al_truthy(isb) && al_equal(hn, "vec"))) {
-      return ((n === 1n) ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx) : null);
+      return (
+        ((n === 1n) || ((n === 2n) && (xarVecTailLen(args) >= 0n)))
+          ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx)
+          : null
+      );
     } else if ((al_truthy(isb) && al_equal(hn, "map"))) {
       return ((n === 2n) ? xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) : null);
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      return (al_bool((n === 1n)) && al_bool((xarPrimVecLen(args) >= 0n)));
     } else if (al_truthy(isb)) {
       return null;
-    } else if ((al_equal(hn, "list") ||
-      al_equal(hn, "vec") ||
-      al_equal(hn, "pvec") ||
-      al_equal(hn, "?") ||
-      al_equal(hn, "future"))) {
+    } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
+      return (
+        ((n === 1n) || ((n === 2n) && (xarVecTailLen(args) >= 0n)))
+          ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx)
+          : null
+      );
+    } else if ((al_equal(hn, "list") || al_equal(hn, "?") || al_equal(hn, "future"))) {
       return ((n === 1n) ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx) : null);
     } else if (al_truthy(xarStrEq2(hn, "map", "pair"))) {
       return ((n === 2n) ? xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) : null);
@@ -3086,10 +3337,16 @@ export function xarIsTypeExprCtxP(ty: unknown, stbl: unknown, tpset: unknown, mo
           : null
       );
     } else {
-      const tps = xarResolveTypeTparams(stringDowncase(String(head(ty))), stbl, modCtx);
+      const lowhd = stringDowncase(String(head(ty)));
+      const tps = xarResolveTypeTparams(lowhd, stbl, modCtx);
+      const vargs = xarStripEffTypeArgs(args, lowhd, stbl, modCtx);
       return (
         (!(tps === null))
-          ? ((n === xarProperListLen(tps)) ? xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) : null)
+          ? (
+            (xarProperListLen(vargs) === xarProperListLen(xarValueTparams(tps)))
+              ? xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx)
+              : null
+          )
           : null
       );
     }
@@ -3462,7 +3719,7 @@ export function xarRenderTypeIn(ty0: unknown, lang: unknown, kw: unknown, env: u
     }
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
-    const args = tail(ty);
+    const args = xarStripEffTypeArgs(tail(ty), hn, stbl, xarEnvToModCtx(env));
     const stblSub = xarStblRustDyn(stbl, lang);
     if (al_equal(hn, "?")) {
       const inner = (
@@ -3499,14 +3756,41 @@ export function xarRenderTypeIn(ty0: unknown, lang: unknown, kw: unknown, env: u
           ? xarRenderTypeIn(head(args), lang, kw, env, stblSub)
           : xarRenderTypeIn(sym("any"), lang, kw, env, stblSub)
       );
-      return xarLangCase(lang, ("list[" + elem + "]"), (
+      const vlen = (al_equal(hn, "list") ? -1n : xarVecTailLen(args));
+      const tsArr = (
         ((al_truthy(xarStrContainsP(elem, "=>")) ||
             al_truthy(xarStrContainsP(elem, " | ")) ||
+            al_truthy(xarStrContainsP(elem, "/*")) ||
             ((al_len(elem) >= 9n) && al_equal(al_sub(elem, 0n, 9n), "readonly "))) &&
           (!al_truthy(xarParenWrappedP(elem))))
           ? ("readonly (" + elem + ")[]")
           : ("readonly " + elem + "[]")
-      ), ("Vec<" + elem + ">"));
+      );
+      if ((vlen < 0n)) {
+        return xarLangCase(lang, ("list[" + elem + "]"), tsArr, ("Vec<" + elem + ">"));
+      } else if (al_equal(lang, "py")) {
+        return ("Annotated[list[" + elem + "], " + String(vlen) + "]");
+      } else if (al_equal(lang, "js")) {
+        return ("Array<" + elem + ">");
+      } else if (al_equal(lang, "ts")) {
+        return (tsArr + xarLenCmt(vlen));
+      } else {
+        return ("[" + elem + "; " + String(vlen) + "]");
+      }
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      const vlen = xarPrimVecLen(args);
+      const base = xarRenderTypeIn(head(ty), lang, kw, env, stbl);
+      if ((vlen < 0n)) {
+        return base;
+      } else if (al_equal(lang, "py")) {
+        return ("Annotated[" + base + ", " + String(vlen) + "]");
+      } else if (al_equal(lang, "js")) {
+        return base;
+      } else if (al_equal(lang, "ts")) {
+        return (base + xarLenCmt(vlen));
+      } else {
+        return ("[" + xarPrimVecElem(hn, lang) + "; " + String(vlen) + "]");
+      }
     } else if (al_equal(hn, "map")) {
       const kt = (
         pairp(args)
@@ -5028,6 +5312,69 @@ export function xarLamvarCallK(callee: unknown, stbl: unknown): unknown {
   }
 }
 
+/** Push every element of a form onto the length-indexed-vector scan worklist (improper tails included). */
+export function xarSizedVecPush(f: unknown, stk: unknown): unknown {
+  if ((!pairp(f))) {
+    return stk;
+  } else {
+    return xarSizedVecPush(tail(f), cons(head(f), stk));
+  }
+}
+
+/**
+ * Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
+ * the element type to reject value forms such as the `(vec 1 2)` vector literal.
+ */
+export function xarSizedVecFormP(f: unknown, stbl: unknown): unknown {
+  return (
+    pairp(f)
+      ? (
+        symbolp(head(f))
+          ? (
+            (!(head(f) === null))
+              ? (
+                (!(al_eq(head(f), true)))
+                  ? (
+                    al_truthy(xarProperListP(f))
+                      ? (() => {
+                        const [_isb, hn] = xarStripBang(stringDowncase(String(head(f))));
+                        const args = tail(f);
+                        if (al_truthy(xarPrimVecHeadP(hn))) {
+                          return al_bool((xarPrimVecLen(args) >= 0n));
+                        } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
+                          return ((xarVecTailLen(args) >= 0n) ? xarIsTypeExprP(head(args), stbl) : null);
+                        } else {
+                          return null;
+                        }
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
+ * `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
+ */
+export function xarPrescanSizedVecLoop(stk: unknown, stbl: unknown): unknown {
+  if ((!pairp(stk))) {
+    return stbl;
+  } else if ((!pairp(head(stk)))) {
+    return xarPrescanSizedVecLoop(tail(stk), stbl);
+  } else if (al_truthy(xarSizedVecFormP(head(stk), stbl))) {
+    return mapPut(stbl, "__has_sized_vec", true);
+  } else {
+    return xarPrescanSizedVecLoop(xarSizedVecPush(head(stk), tail(stk)), stbl);
+  }
+}
+
 /**
  * Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
  * and return the summary stats vector.
@@ -5038,7 +5385,8 @@ export function xarPrescanTopLoop(forms: unknown, df: unknown, st: unknown, ef: 
   const s2 = xarPrescanTypeFieldsLoop(forms, s1b, new Map(), null);
   const s3 = xarPrescanVarfnsLoop(forms, s2, null);
   const s4 = xarPrescanLamvarsLoop(forms, s3);
-  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s4, cases, new Map(), null);
+  const s5 = xarPrescanSizedVecLoop([forms], s4);
+  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, new Map(), null);
 }
 
 /** Pre-scan parsed forms using a pre-extracted raw-source declaration casing table. */
@@ -5127,7 +5475,12 @@ export function xarRenderBanner(stats: unknown, lang: unknown): unknown {
       })()
       : ""
   );
-  return (head_2 + effLine + intLine + pyDc + pyGen);
+  const pyAnn = (
+    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_sized_vec"))
+      ? ((((st > 0n) || al_truthy(hasGen)) ? "" : "from __future__ import annotations\n") + "from typing import Annotated\n")
+      : ""
+  );
+  return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn);
 }
 
 /** Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust. */
@@ -11022,8 +11375,8 @@ export function xarRenderDefunEnvEx(form: unknown, isLocal: unknown, isMacro: un
   );
   const modCtx = xarEnvToModCtx(env0);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, null);
-  const stblTp = xarStblWithTpset(stbl, tpset);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
+  const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   const tgenPy = ((tvars === null) ? "" : ("[" + stringJoin(tvars, ", ") + "]"));
   const tgenBr = ((tvars === null) ? "" : ("<" + stringJoin(tvars, ", ") + ">"));
   const tmplAcc = ((tvars === null) ? null : [("@template " + stringJoin(tvars, ", "))]);
@@ -15821,7 +16174,7 @@ export function xarGoRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl:
     }
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
-    const args = tail(ty);
+    const args = xarStripEffTypeArgs(tail(ty), hn, stbl, xarEnvToModCtx(env));
     if (al_equal(hn, "?")) {
       const inner = (pairp(args) ? xarGoRenderTypeTp(head(args), kw, env, stbl, tpset) : "any");
       if ((al_equal(inner, "any") ||
@@ -15837,7 +16190,21 @@ export function xarGoRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl:
       return "any";
     } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
       const elem = (pairp(args) ? xarGoRenderTypeTp(head(args), kw, env, stbl, tpset) : "any");
-      return ("[]" + elem);
+      const vlen = (al_equal(hn, "list") ? -1n : xarVecTailLen(args));
+      if ((vlen < 0n)) {
+        return ("[]" + elem);
+      } else if (al_truthy(xarStrContainsP(elem, "/* len="))) {
+        return ("[]" + xarLenCmt(vlen) + " " + elem);
+      } else {
+        return ("[]" + elem + xarLenCmt(vlen));
+      }
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      const vlen = xarPrimVecLen(args);
+      if ((vlen < 0n)) {
+        return xarGoRenderTypeTp(head(ty), kw, env, stbl, tpset);
+      } else {
+        return ("[]" + xarGoPrimVecElem(hn) + xarLenCmt(vlen));
+      }
     } else if (al_equal(hn, "map")) {
       const kt = (pairp(args) ? xarGoRenderTypeTp(head(args), kw, env, stbl, tpset) : "any");
       const vt = (
@@ -18082,7 +18449,7 @@ export function xarGoRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkno
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, true);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return ("var " + fnName + " = " + xarGoRenderExpr(params, env0, stbl) + "\n\n");
   } else {
@@ -19697,7 +20064,7 @@ export function xarErlRenderType(ty0: unknown, env: unknown, stbl: unknown, tpse
     }
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     const [isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
-    const args = tail(ty);
+    const args = xarStripEffTypeArgs(tail(ty), hn, stbl, xarEnvToModCtx(env));
     const rawHd = (al_truthy(isb) ? al_sub(String(head(ty)), 1n, al_len(String(head(ty)))) : String(head(ty)));
     if (al_equal(hn, "?")) {
       const el = (pairp(args) ? xarErlRenderType(head(args), env, stbl, effTp) : "any()");
@@ -19710,6 +20077,12 @@ export function xarErlRenderType(ty0: unknown, env: unknown, stbl: unknown, tpse
     } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
       const el = (pairp(args) ? xarErlRenderType(head(args), env, stbl, effTp) : "any()");
       return ("list(" + el + ")");
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      if ((xarPrimVecLen(args) < 0n)) {
+        return xarErlRenderType(head(ty), env, stbl, effTp);
+      } else {
+        return ("list(" + xarErlPrimVecElem(hn) + ")");
+      }
     } else if (al_equal(hn, "map")) {
       const kt = (pairp(args) ? xarErlRenderType(head(args), env, stbl, effTp) : "any()");
       const vt = (
@@ -21885,7 +22258,7 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
   const modCtx = xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)));
   const tpset = ((tparams === null) ? null : xarTparamStrsToSet(tparams, new Map()));
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");
   const [hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body] = xarSplitDefunPartsEv(rest, evset);
   const [retTyExpr, hasRpred, rpred] = (
@@ -22391,16 +22764,19 @@ export function xarErlTypeSafeP(ty: unknown, env: unknown, stbl: unknown, tpset:
       return (al_truthy(xarProperListP(args)) ? xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) : null);
     } else if (al_equal(hn, "pid")) {
       return true;
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      return al_bool((xarPrimVecLen(args) >= 0n));
     } else {
       const [tatom, isRem] = xarErlResolveTypeAtom(rawHd, env, stbl);
-      const n = xarProperListLen(args);
+      const vargs = xarStripEffTypeArgs(args, stringDowncase(String(head(ty))), stbl, xarEnvToModCtx(env));
+      const n = xarProperListLen(vargs);
       return (
         (!al_truthy(isRem))
           ? (
             (n >= 0n)
               ? (
                 safeSet.has((tatom + "/" + String(n)))
-                  ? xarErlTypeSafeListP(args, env, stbl, tpset, safeSet)
+                  ? xarErlTypeSafeListP(vargs, env, stbl, tpset, safeSet)
                   : null
               )
               : null
@@ -23988,7 +24364,7 @@ export function xarCppRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl
     }
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
-    const args = tail(ty);
+    const args = xarStripEffTypeArgs(tail(ty), hn, stbl, xarEnvToModCtx(env));
     const stblNobox = ((boxSet === null) ? stbl : mapPut(stbl, "__cpp_box_types", null));
     if (al_equal(hn, "?")) {
       const inner = (pairp(args) ? xarCppRenderTypeTp(head(args), kw, env, stbl, tpset) : "AlVal");
@@ -24004,7 +24380,19 @@ export function xarCppRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl
       return "AlVal";
     } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
       const elem = (pairp(args) ? xarCppRenderTypeTp(head(args), kw, env, stblNobox, tpset) : "AlVal");
-      return ("std::vector<" + elem + ">");
+      const vlen = (al_equal(hn, "list") ? -1n : xarVecTailLen(args));
+      if ((vlen < 0n)) {
+        return ("std::vector<" + elem + ">");
+      } else {
+        return ("std::vector<" + elem + ">" + xarLenCmt(vlen));
+      }
+    } else if (al_truthy(xarPrimVecHeadP(hn))) {
+      const vlen = xarPrimVecLen(args);
+      if ((vlen < 0n)) {
+        return xarCppRenderTypeTp(head(ty), kw, env, stbl, tpset);
+      } else {
+        return ("std::vector<" + xarCppPrimVecElem(hn) + ">" + xarLenCmt(vlen));
+      }
     } else if (al_equal(hn, "map")) {
       const kt = (pairp(args) ? xarCppRenderTypeTp(head(args), kw, env, stblNobox, tpset) : "AlVal");
       const vt = (
@@ -27893,7 +28281,7 @@ export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: un
     const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
     const tdecl = xarCppFmtTparamsDeclOpts(tvars, true, null);
     const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
-    const stblTp = xarStblWithTpset(stbl, tpset);
+    const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
     const [hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body] = xarSplitDefunPartsEv(rest, evset);
     const [retTyExpr, _hrp, _rpred] = (
   al_truthy(hasRet)
@@ -28140,7 +28528,7 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
   const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
   const tdecl = xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return ("inline const auto " + fnName + " = " + xarCppRenderExpr(params, env0, stbl) + ";\n\n");
   } else {
@@ -35802,7 +36190,419 @@ export function xarStCppRegress(td: unknown): unknown {
   }
 }
 
-/** Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses. */
+/**
+ * Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
+ * declarations and their `!io` applications, plus all six length-indexed vector annotations.
+ */
+export function xarStT9bSrc(): unknown {
+  return ("(struct (Router !e) (id i64))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(data (Res a !e) (Ok (v a)) (Err (m str)))\n" + "(type RouterIo (Router !io))\n" + "(type RouterPure (Router ()))\n" + "(type RouteIo (Route str i64 !io))\n" + "(type RouteFs (Route str i64 (!io !fs)))\n" + "(type ResIo (Res i64 !io))\n" + "(type Cells (f64-vec 4))\n" + "(type Tags (vec str 3))\n" + "(type Mask (u8-vec 8))\n" + "(type Counts (i64-vec 5))\n" + "(type Mixf (f32-vec 6))\n" + "(type Idx (i32-vec 7))\n" + "(type Grid (vec (vec i64 2) 3))\n" + "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n" + "(def t9b-router-id ((r (Router !io))) -> i64 (Router-id r))\n" + "(def t9b-route-key ((r (Route str i64 !io))) -> str (Route-k r))\n" + "(def t9b-board-cells ((b Board)) -> (f64-vec 4) (Board-cells b))\n" + "(def t9b-tag-count ((ts (vec str 3))) -> i64 (len ts))\n" + "(def t9b-cells-len ((cs (f64-vec 4))) -> i64 (len cs))\n" + "(def t9b-mask-len ((m (u8-vec 8))) -> i64 (len m))\n" + "(def t9b-grid-rows ((g (vec (vec i64 2) 3))) -> i64 (len g))\n" + "(def t9b-demo () -> i64\n" + "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n" + "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n");
+}
+
+/**
+ * Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
+ * effect parameters and the `[T; N]` length-indexed arrays for real.
+ */
+export function xarStT9bRsSrc(): unknown {
+  return ("(struct (Router !e) (id i64))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(data (Res a !e) (Ok (v a)) (Err (m str)))\n" + "(type RouterIo (Router !io))\n" + "(type RouterPure (Router ()))\n" + "(type RouteIo (Route str i64 !io))\n" + "(type RouteFs (Route str i64 (!io !fs)))\n" + "(type ResIo (Res i64 !io))\n" + "(type Cells (f64-vec 4))\n" + "(type Mask (u8-vec 8))\n" + "(type Counts (i64-vec 5))\n" + "(type Mixf (f32-vec 6))\n" + "(type Idx (i32-vec 7))\n" + "(type Tags (vec str 3))\n" + "(type Grid (vec (vec i64 2) 3))\n" + "(def t9b-rs-cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n" + "(def t9b-rs-mask ((m (u8-vec 8))) -> (u8-vec 8) m)\n" + "(def t9b-rs-counts ((c (i64-vec 5))) -> (i64-vec 5) c)\n" + "(def t9b-rs-mix ((m (f32-vec 6))) -> (f32-vec 6) m)\n" + "(def t9b-rs-idx ((i (i32-vec 7))) -> (i32-vec 7) i)\n" + "(def t9b-rs-tags ((ts (vec str 3))) -> (vec str 3) ts)\n" + "(def t9b-rs-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3) g)\n" + "(def t9b-rs-router ((r (Router !io))) -> (Router !io) r)\n" + "(def t9b-rs-route ((r (Route str i64 !io))) -> (Route str i64 !io) r)\n" + "(def t9b-rs-res ((r (Res i64 !io))) -> (Res i64 !io) r)\n");
+}
+
+/** Python tail invoking the rendered demo so the length-indexed view runs end to end under python3. */
+export function xarStT9bPyTail(): unknown {
+  return "print(t9b_demo())\n";
+}
+
+/** Node tail invoking the rendered demo so the JSDoc view runs end to end under node. */
+export function xarStT9bJsTail(): unknown {
+  return "console.log(String(t9bDemo()));\n";
+}
+
+/**
+ * Assert the Python view erases `!e`/`!io` from class and alias type parameters and spells every
+ * length-indexed vector as an imported `Annotated[list[T], N]`.
+ */
+export function xarStT9bPyOk(py: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(py, "Io]"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(py, "class Router(Generic"))))
+          ? xarHasAll(py, "from typing import Annotated", "class Route(Generic[V, W]):", "type RouterIo = Router", "type RouterPure = Router", "type RouteIo = Route[str, int]", "type RouteFs = Route[str, int]", "type ResIo = Res[int]", "type Cells = Annotated[list[float], 4]", "type Tags = Annotated[list[str], 3]", "type Mask = Annotated[list[int], 8]", "type Counts = Annotated[list[int], 5]", "type Mixf = Annotated[list[float], 6]", "type Idx = Annotated[list[int], 7]", "type Grid = Annotated[list[Annotated[list[int], 2]], 3]", "    cells: Annotated[list[float], 4]", "    tags: Annotated[list[str], 3]", "def t9b_router_id(r: Router) -> int:", "def t9b_route_key(r: Route[str, int]) -> str:", "def t9b_board_cells(b: Board) -> Annotated[list[float], 4]:", "def t9b_grid_rows(g: Annotated[list[Annotated[list[int], 2]], 3]) -> int:")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the JSDoc view drops effect arguments from `@typedef` applications and spells a
+ * length-indexed `(vec T N)` as `Array<T>` (JSDoc types carry no comments) with typed arrays intact.
+ */
+export function xarStT9bJsOk(js: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(js, "<Io>"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(js, "Io>"))))
+          ? xarHasAll(js, "/** @typedef {Router} RouterIo */", "/** @typedef {Route<string, bigint>} RouteIo */", "/** @typedef {Res<bigint>} ResIo */", "/** @typedef {Float64Array} Cells */", "/** @typedef {Array<string>} Tags */", "/** @typedef {Uint8Array} Mask */", "/** @typedef {bigint[]} Counts */", "/** @typedef {Float32Array} Mixf */", "/** @typedef {Int32Array} Idx */", "/** @typedef {Array<Array<bigint>>} Grid */", "@param {Router} r", "@param {Route<string, bigint>} r")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the TypeScript view erases effect arguments and carries every vector length in a
+ * `/* len=N * /` comment, parenthesizing a commented element before the array suffix.
+ */
+export function xarStT9bTsOk(ts: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(ts, "<Io>"))))
+      ? xarHasAll(ts, "export interface Route<V, W> {", "export type RouterIo = Router;", "export type RouterPure = Router;", "export type RouteIo = Route<string, bigint>;", "export type RouteFs = Route<string, bigint>;", "export type ResIo = Res<bigint>;", "export type Cells = Float64Array /* len=4 */;", "export type Tags = readonly string[] /* len=3 */;", "export type Mask = Uint8Array /* len=8 */;", "export type Counts = bigint[] /* len=5 */;", "export type Mixf = Float32Array /* len=6 */;", "export type Idx = Int32Array /* len=7 */;", "export type Grid = readonly (readonly bigint[] /* len=2 */)[] /* len=3 */;", "  readonly cells: Float64Array /* len=4 */;", "  readonly tags: readonly string[] /* len=3 */;", "export function t9bRouterId(r: Router): bigint {", "export function t9bTagCount(ts: readonly string[] /* len=3 */): bigint {")
+      : null
+  );
+}
+
+/**
+ * Assert the Rust view erases effect parameters from struct and alias generics and lowers every
+ * length-indexed vector to a native fixed-size array `[T; N]`.
+ */
+export function xarStT9bRsOk(rs: unknown, rsLive: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(rs, "<Io>"))))
+      ? (
+        al_truthy(xarHasAll(rs, "pub struct Route<V, W> {", "pub type RouterIo = Router;", "pub type RouteIo = Route<String, i64>;", "pub type ResIo = Res<i64>;", "pub type Cells = [f64; 4];", "pub type Tags = [String; 3];", "pub type Grid = [[i64; 2]; 3];", "    pub cells: [f64; 4],"))
+          ? xarHasAll(rsLive, "pub type RouterPure = Router;", "pub type RouteFs = Route<String, i64>;", "pub type Mask = [u8; 8];", "pub type Counts = [i64; 5];", "pub type Mixf = [f32; 6];", "pub type Idx = [i32; 7];", "pub fn t9b_rs_cells(c: [f64; 4]) -> [f64; 4] {", "pub fn t9b_rs_mask(m: [u8; 8]) -> [u8; 8] {", "pub fn t9b_rs_grid(g: [[i64; 2]; 3]) -> [[i64; 2]; 3] {", "pub fn t9b_rs_router(r: Router) -> Router {", "pub fn t9b_rs_route(r: Route<String, i64>) -> Route<String, i64> {", "pub fn t9b_rs_res(r: Res<i64>) -> Res<i64> {")
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the Go view erases effect arguments from instantiations and documents each slice length in
+ * a `/* len=N * /` comment, keeping a nested length with its own `[]`.
+ */
+export function xarStT9bGoOk(goOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(goOut, "[Io]"))))
+      ? xarHasAll(goOut, "type Route[V any, W any] struct {", "type RouterIo = Router", "type RouterPure = Router", "type RouteIo = Route[string, int64]", "type RouteFs = Route[string, int64]", "type ResIo = Res[int64]", "type Cells = []float64 /* len=4 */", "type Tags = []string /* len=3 */", "type Mask = []uint8 /* len=8 */", "type Counts = []int64 /* len=5 */", "type Mixf = []float32 /* len=6 */", "type Idx = []int32 /* len=7 */", "type Grid = [] /* len=3 */ []int64 /* len=2 */", "\tCells []float64 /* len=4 */", "func t9bRouterId(r Router) int64 {", "func t9bCellsLen(cs []float64 /* len=4 */) int64 {")
+      : null
+  );
+}
+
+/**
+ * Assert the Erlang view erases the effect argument of a record-backed type and emits real `-type`
+ * attributes for the length-indexed vectors, whose lists carry no length.
+ */
+export function xarStT9bErlOk(erlOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(erlOut, "router(io())"))))
+      ? (
+        (!(al_truthy(xarStrContainsP(erlOut, "f64_vec("))))
+          ? (
+            (!(al_truthy(xarStrContainsP(erlOut, "%% -type cells"))))
+              ? xarHasAll(erlOut, "-export_type([cells/0, tags/0, mask/0, counts/0, mixf/0, idx/0, grid/0]).", "-type cells() :: list(float()).", "-type tags() :: list(string()).", "-type mask() :: list(integer()).", "-type counts() :: list(integer()).", "-type mixf() :: list(float()).", "-type idx() :: list(integer()).", "-type grid() :: list(list(integer())).", "%% -type routerio() :: router().", "%% -type routerpure() :: router().", "%% -type routeio() :: route(string(), integer()).", "%% -type routefs() :: route(string(), integer()).", "%% -type resio() :: res(integer()).", "% -spec t9b_router_id(router()) -> integer().", "% -spec t9b_cells_len(list(float())) -> integer().")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Assert the C++20 view erases effect arguments from alias templates and documents each
+ * `std::vector` length in a non-nesting `/* len=N * /` comment.
+ */
+export function xarStT9bCppOk(cppOut: unknown): unknown {
+  return (
+    (!(al_truthy(xarStrContainsP(cppOut, "Router<"))))
+      ? xarHasAll(cppOut, "using RouterIo = Router;", "using RouterPure = Router;", "using RouteIo = Route<std::string, int64_t>;", "using RouteFs = Route<std::string, int64_t>;", "using ResIo = Res<int64_t>;", "using Cells = std::vector<double> /* len=4 */;", "using Tags = std::vector<std::string> /* len=3 */;", "using Mask = std::vector<uint8_t> /* len=8 */;", "using Counts = std::vector<int64_t> /* len=5 */;", "using Mixf = std::vector<float> /* len=6 */;", "using Idx = std::vector<int32_t> /* len=7 */;", "using Grid = std::vector<std::vector<int64_t> /* len=2 */> /* len=3 */;", "  std::vector<double> /* len=4 */ cells;", "[[nodiscard]] int64_t t9b_router_id(Router r) {")
+      : null
+  );
+}
+
+/**
+ * Assert both compact rewriters round-trip every Wave-T9B form verbatim (effect parameters and
+ * vector lengths preserved) and still re-read as Alien.
+ */
+export function xarStT9bCmpOk(cmpSrc: unknown, cmpAst: unknown): unknown {
+  return (
+    (!(head(xarParseLisp(cmpSrc)) === null))
+      ? (
+        (!(head(xarParseLisp(cmpAst)) === null))
+          ? (
+            al_truthy(xarHasAll(cmpSrc, "(struct (Router !e) (id i64))", "(struct (Route v w !e) (k v) (val w))", "(data (Res a !e) (Ok (v a)) (Err (m str)))", "(type RouterIo (Router !io))", "(type RouterPure (Router ()))", "(type RouteIo (Route str i64 !io))", "(type RouteFs (Route str i64 (!io !fs)))", "(type Cells (f64-vec 4))", "(type Grid (vec (vec i64 2) 3))", "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))", "(def t9b-tag-count ((ts (vec str 3))) -> i64"))
+              ? xarHasAll(cmpAst, "(struct (router !e) (id i64))", "(struct (route v w !e) (k v) (val w))", "(type routerio (router !io))", "(type routerpure (router nil))", "(type routeio (route str i64 !io))", "(type routefs (route str i64 (!io !fs)))", "(type cells (f64-vec 4))", "(type grid (vec (vec i64 2) 3))", "(def t9b-tag-count ((ts (vec str 3))) -> i64")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
+ * their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
+ * `!Node` uniqueness argument and a real value type parameter.
+ */
+export function xarStT9bExtSrc(): unknown {
+  return ("(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n" + "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n" + "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n" + "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n" + "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n" + "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n");
+}
+
+/**
+ * Render the external-constructor fixture into one target view, so the erasure assertions cover all 8 targets
+ * with no external toolchain and therefore no optional-tool skips.
+ */
+export function xarStT9bExtView(src: unknown, forms: unknown, lang: unknown): unknown {
+  if (al_equal(lang, "go")) {
+    const [o, _a, _b, _c, _d] = xarRenderGoProgramSrc(src, forms, null);
+    return o;
+  } else if (al_equal(lang, "compact")) {
+    const [o, _a, _b, _c, _d] = xarRenderCompactSrc(src, forms, new Map());
+    return o;
+  } else {
+    const [o, _a, _b, _c, _d] = xarRenderProgramSrc(src, forms, lang, null);
+    return o;
+  }
+}
+
+/**
+ * Assert that an imported or external type constructor erases its effect argument on every target, so no view
+ * can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+ */
+export function xarStT9bExtOk(): unknown {
+  const src = xarStT9bExtSrc();
+  const pres = xarParseLisp(src);
+  if ((head(pres) === null)) {
+    return null;
+  } else {
+    const forms = tail(pres);
+    const py = xarStT9bExtView(src, forms, "py");
+    const js = xarStT9bExtView(src, forms, "js");
+    const ts = xarStT9bExtView(src, forms, "ts");
+    const rs = xarStT9bExtView(src, forms, "rust");
+    const goOut = xarStT9bExtView(src, forms, "go");
+    const erlOut = xarStT9bExtView(src, forms, "erl");
+    const cppOut = xarStT9bExtView(src, forms, "cpp");
+    const cmp = xarStT9bExtView(src, forms, "compact");
+    return (
+      (!(al_truthy(xarStrContainsP(py, "Extrouter[E]"))))
+        ? (
+          (!(al_truthy(xarStrContainsP(py, "Extbox[A, E]"))))
+            ? (
+              (!(al_truthy(xarStrContainsP(js, "Extrouter<E>"))))
+                ? (
+                  (!(al_truthy(xarStrContainsP(js, "Extbox<A, E>"))))
+                    ? (
+                      (!(al_truthy(xarStrContainsP(ts, "Extrouter<E>"))))
+                        ? (
+                          (!(al_truthy(xarStrContainsP(ts, "<A, E>"))))
+                            ? (
+                              (!(al_truthy(xarStrContainsP(rs, "Extrouter<E>"))))
+                                ? (
+                                  (!(al_truthy(xarStrContainsP(rs, "<A, E>"))))
+                                    ? (
+                                      (!(al_truthy(xarStrContainsP(goOut, "Extrouter[E]"))))
+                                        ? (
+                                          (!(al_truthy(xarStrContainsP(goOut, "[A any, E any]"))))
+                                            ? (
+                                              (!(al_truthy(xarStrContainsP(erlOut, "extrouter(e())"))))
+                                                ? (
+                                                  (!(al_truthy(xarStrContainsP(cppOut, "Extrouter<E>"))))
+                                                    ? (
+                                                      (!(al_truthy(xarStrContainsP(cppOut, "typename A, typename E"))))
+                                                        ? (
+                                                          al_truthy(xarHasAll(py, "def t9b_ext_var(r: Extrouter) -> int:", "def t9b_ext_io(r: Extrouter) -> int:", "def t9b_ext_pure(r: Extrouter) -> int:", "def t9b_ext_ret(r: Extrouter) -> Extrouter:", "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:", "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"))
+                                                            ? (
+                                                              al_truthy(xarHasAll(js, "/** @param {Extrouter} r @caps !e @returns {bigint} */", "/** @param {Extrouter} r @caps !io @returns {bigint} */", "/** @param {Extrouter} r @returns {bigint} */", "/** @param {Extrouter} r @caps !e @returns {Extrouter} */", "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */", "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"))
+                                                                ? (
+                                                                  al_truthy(xarHasAll(ts, "export function t9bExtVar(r: Extrouter): bigint {", "export function t9bExtIo(r: Extrouter): bigint {", "export function t9bExtPure(r: Extrouter): bigint {", "export function t9bExtRet(r: Extrouter): Extrouter {", "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {", "export function t9bExtUniq(r: Extrouter<Node>): bigint {"))
+                                                                    ? (
+                                                                      al_truthy(xarHasAll(rs, "pub fn t9b_ext_var(r: Extrouter) -> i64 {", "pub fn t9b_ext_io(r: Extrouter) -> i64 {", "pub fn t9b_ext_pure(r: Extrouter) -> i64 {", "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {", "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {", "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"))
+                                                                        ? (
+                                                                          al_truthy(xarHasAll(goOut, "func t9bExtVar(r Extrouter) int64 {", "func t9bExtIo(r Extrouter) int64 {", "func t9bExtPure(r Extrouter) int64 {", "func t9bExtRet(r Extrouter) Extrouter {", "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {", "func t9bExtUniq(r Extrouter[Node]) int64 {"))
+                                                                            ? (
+                                                                              al_truthy(xarHasAll(erlOut, "% -spec t9b_ext_var(extrouter()) -> integer().", "% -spec t9b_ext_io(extrouter()) -> integer().", "% -spec t9b_ext_pure(extrouter()) -> integer().", "% -spec t9b_ext_ret(extrouter()) -> extrouter().", "% -spec t9b_ext_val(extbox(A)) -> extbox(A).", "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."))
+                                                                                ? (
+                                                                                  al_truthy(xarHasAll(cppOut, "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {", "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {", "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {", "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {", "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {", "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"))
+                                                                                    ? xarHasAll(cmp, "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))", "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))", "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))", "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)", "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)", "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)")
+                                                                                    : null
+                                                                                )
+                                                                                : null
+                                                                            )
+                                                                            : null
+                                                                        )
+                                                                        : null
+                                                                    )
+                                                                    : null
+                                                                )
+                                                                : null
+                                                            )
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Wave-T9B typing parity: effect-parameterized `struct`/`data`/`type` (`!e` erased in every target
+ * type parameter list, preserved in compact), imported or external constructors (`(ExtRouter !e)`),
+ * and length-indexed vectors `(vec T N)` / `(f64-vec N)` .. `(u8-vec N)` rendered idiomatically across
+ * all 8 targets, with live python3 and node runs (`15`), Node TS stripping, `rustc`, `gofmt`, `erlc`
+ * and `g++ -std=c++20` checks.
+ */
+/** @caps (!io !fs !exec) */
+export function xarStT9bTypesAllLangs(td: unknown): unknown {
+  const src = xarStT9bSrc();
+  const rsSrc = xarStT9bRsSrc();
+  const pres = xarParseLisp(src);
+  const rsPres = xarParseLisp(rsSrc);
+  if (((head(pres) === null) || (head(rsPres) === null))) {
+    return xarStReport("t9b-types-all-langs", null, "parse error in t9b-types-all-langs fixtures");
+  } else {
+    const forms = tail(pres);
+    const rsForms = tail(rsPres);
+    const [py, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(src, forms, "py", null);
+    const [js, _a2, _b2, _c2, _d2] = xarRenderProgramSrc(src, forms, "js", null);
+    const [ts, _a3, _b3, _c3, _d3] = xarRenderProgramSrc(src, forms, "ts", null);
+    const [rs, _a4, _b4, _c4, _d4] = xarRenderProgramSrc(src, forms, "rust", null);
+    const [goOut, _a5, _b5, _c5, _d5] = xarRenderGoProgramSrc(src, forms, null);
+    const [erlOut, _a6, _b6, _c6, _d6] = xarRenderProgramSrc(src, forms, "erl", null);
+    const [cmpSrc, _a7, _b7, _c7, _d7] = xarRenderCompactSrc(src, forms, new Map());
+    const [cmpAst, _a8, _b8, _c8, _d8] = xarRenderCompact(forms, "", new Map());
+    const [rsLive, _a9, _b9, _c9, _d9] = xarRenderProgramSrc(rsSrc, rsForms, "rust", null);
+    const [cppOut, _a10, _b10, _c10, _d10] = xarRenderProgramSrc(src, forms, "cpp", null);
+    return xarWithPyJsCheck(td, "t9bty", py, js, pySynOk, pySynErr, jsSynOk, jsSynErr, (() => {
+      const tsp = xarPathJoin(td, "t9b_typing.ts");
+      const gp = xarPathJoin(td, "t9b_typing.go");
+      const rsp = xarPathJoin(td, "t9b_typing.rs");
+      const ep = xarPathJoin(td, "alien_mod.erl");
+      writeFile(tsp, ts);
+      writeFile(gp, goOut);
+      writeFile(rsp, rsLive);
+      writeFile(ep, erlOut);
+      const [tsOk, tsErr] = xarValidateTs(tsp);
+      const [goOk, goErr] = xarValidateGo(gp);
+      const [rsOk, rsErr] = xarValidateRust(rsp, td);
+      const [erlOk, erlErr] = xarValidateErl(ep, td);
+      const [cppOk, cppErr] = xarStCppCheckOne(td, "t9b_cpp", cppOut);
+      xarSafeUnlink(tsp);
+      xarSafeUnlink(gp);
+      xarSafeUnlink(rsp);
+      xarSafeUnlink(ep);
+      xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
+      const nodeb = xarWhichCached("node", td);
+      const jr = (
+        al_equal(nodeb, "")
+          ? (() => {
+            xarSkip("node", "t9b-types node", (td + "/x"));
+            return [0n, "15", ""];
+          })()
+          : sysExec([nodeb, "-"], (js + "\n" + xarStT9bJsTail()))
+      );
+      const pyRun = xarStRunPy(td, "t9b-types python", py, xarStT9bPyTail(), "15");
+      const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "15"));
+      const pyChk = xarStT9bPyOk(py);
+      const jsChk = xarStT9bJsOk(js);
+      const tsChk = xarStT9bTsOk(ts);
+      const rsChk = xarStT9bRsOk(rs, rsLive);
+      const goChk = xarStT9bGoOk(goOut);
+      const erlChk = xarStT9bErlOk(erlOut);
+      const cppChk = xarStT9bCppOk(cppOut);
+      const cmpOk = xarStT9bCmpOk(cmpSrc, cmpAst);
+      const extOk = xarStT9bExtOk();
+      const ok = (
+        al_truthy(pySynOk)
+          ? (
+            al_truthy(jsSynOk)
+              ? (
+                al_truthy(tsOk)
+                  ? (
+                    al_truthy(goOk)
+                      ? (
+                        al_truthy(rsOk)
+                          ? (
+                            al_truthy(erlOk)
+                              ? (
+                                al_truthy(cppOk)
+                                  ? (
+                                    al_truthy(pyRun)
+                                      ? (
+                                        al_truthy(jsRun)
+                                          ? (
+                                            al_truthy(pyChk)
+                                              ? (
+                                                al_truthy(jsChk)
+                                                  ? (
+                                                    al_truthy(tsChk)
+                                                      ? (
+                                                        al_truthy(rsChk)
+                                                          ? (
+                                                            al_truthy(goChk)
+                                                              ? (al_truthy(erlChk) ? (al_truthy(cppChk) ? (al_truthy(cmpOk) ? extOk : null) : null) : null)
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xarStReport("t9b-types-all-langs", ok, (
+        al_truthy(ok)
+          ? "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+          : ("py-syn=" + xarOkstr(pySynOk, pySynErr) + " js-syn=" + xarOkstr(jsSynOk, jsSynErr) + " ts=" + xarOkstr(tsOk, tsErr) + " go=" + xarOkstr(goOk, goErr) + " rs=" + xarOkstr(rsOk, rsErr) + " erl=" + xarOkstr(erlOk, erlErr) + " cpp=" + xarOkstr(cppOk, cppErr) + " py-run=" + (al_truthy(pyRun) ? "t" : "nil") + " js-run=" + (al_truthy(jsRun) ? "t" : ("nil(" + head(tail(jr)) + "|" + nth(2n, jr) + ")")) + " py=" + (al_truthy(pyChk) ? "t" : "nil") + " js=" + (al_truthy(jsChk) ? "t" : "nil") + " ts-c=" + (al_truthy(tsChk) ? "t" : "nil") + " rs-c=" + (al_truthy(rsChk) ? "t" : "nil") + " go-c=" + (al_truthy(goChk) ? "t" : "nil") + " erl-c=" + (al_truthy(erlChk) ? "t" : "nil") + " cpp-c=" + (al_truthy(cppChk) ? "t" : "nil") + " ext=" + (al_truthy(extOk) ? "t" : "nil") + " cmp=" + (al_truthy(cmpOk) ? "t" : "nil"))
+      ));
+    })());
+  }
+}
+
+/** Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunOne(idx: unknown, td: unknown): unknown {
   switch (idx) {
@@ -35970,6 +36770,10 @@ export function xarStRunOne(idx: unknown, td: unknown): unknown {
     {
       return xarStCppRegress(td);
     }
+    case 42n:
+    {
+      return xarStT9bTypesAllLangs(td);
+    }
     default:
     {
       return null;
@@ -36102,7 +36906,7 @@ export function xarStCollect(i: unknown, n: unknown, td: unknown, rmap: unknown,
 }
 
 /**
- * Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+ * Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
  * time, clean up the temp dir, and return exit code 0 or 1.
  */
 /** @caps (!io !fs !exec !actors !try) */
@@ -36121,6 +36925,7 @@ export function xarRunSelfTest(): unknown {
       15n,
       41n,
       40n,
+      42n,
       38n,
       39n,
       37n,
@@ -36163,7 +36968,7 @@ export function xarRunSelfTest(): unknown {
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 41n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 42n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + String(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
@@ -36383,8 +37188,8 @@ export function xaCliMain(): unknown {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 41n))) {
-        return xarErr(("invalid --st-case index (expected 1..41): " + sidx));
+      if (((idx < 1n) || (idx > 42n))) {
+        return xarErr(("invalid --st-case index (expected 1..42): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

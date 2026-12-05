@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Merge-review C2: a declared return type that publishes `!e` covers only the RETURN position. Stashing the
+;; `!e` callback in a side slot whose component type publishes no effect is still an escape needing !dyn.
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+(def (stash !e) ((f (fn (i64) i64 !e)) (slot (!vec any))) -> (values (Box !e) (vec any)) !e
+  (values (NoBox 0) (vec-set slot 0 f)))
+
+(def main () -> i64 0)

@@ -5532,6 +5532,27 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((pairp eff) (xac-fn-eff-list-p eff))
     (t nil)))
 
+;; Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
+(def xac-vec-len-max () -> i64 1048576)
+
+;; Check whether an AST node is a usable length index of `(vec T N)` / `(f64-vec N)`: an integer in `0..1048576`.
+(def xac-vec-len-ok-p ((x any)) -> bool
+  (and (numberp x) (not (f64p x)) (>= x 0) (<= x (xac-vec-len-max))))
+
+;; Recognize the five unboxed typed-array heads that accept a length index, e.g. `(f64-vec 4)`.
+(def xac-typed-vec-head-p ((s str)) -> bool
+  (or (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
+      (equal s "i32-vec") (equal s "u8-vec")))
+
+;; Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
+;; (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+(def xac-targ-list-p ((xs any) (tmap xac-StrIntMap)) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (or (xac-fn-eff-sym-p (car xs) t) (xac-type-expr-p (car xs) tmap)))
+     (xac-targ-list-p (cdr xs) tmap))
+    (t nil)))
+
 ;; Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 (def xac-type-expr-p ((expr any) (tmap xac-StrIntMap)) -> bool
   (cond
@@ -5547,8 +5568,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             (s (xac-unbang-str hd))
             (n (xac-proper-list-len-loop args 0)))
        (cond
-         ((or (equal hs "list") (equal hs "pvec") (equal hs "?") (equal hs "future")
-              (equal s "vec"))
+         ((equal s "vec")
+          (and (or (fx= n 1) (and (fx= n 2) (xac-vec-len-ok-p (cadr args))))
+               (xac-type-expr-p (car args) tmap)))
+         ((xac-typed-vec-head-p s)
+          (and (fx= n 1) (xac-vec-len-ok-p (car args))))
+         ((or (equal hs "list") (equal hs "pvec") (equal hs "?") (equal hs "future"))
           (and (fx= n 1) (xac-type-expr-p (car args) tmap)))
          ((or (equal hs "pair") (equal s "map"))
           (and (fx= n 2) (xac-type-expr-list-p args tmap)))
@@ -5569,7 +5594,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-type-expr-p (cadr args) tmap)))
          (t
           (let ((nt (map-get-or tmap hs 0)))
-            (and (fx> nt 0) (fx= n nt) (xac-type-expr-list-p args tmap)))))))
+            (and (fx> nt 0) (fx= n nt) (xac-targ-list-p args tmap)))))))
     (t nil)))
 
 ;; Explicit-stack mirror of the compiler's xa-ret-mentions-result-loop: true when an unquoted `result`
@@ -6302,6 +6327,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-prelude-thm-p ((tname str)) -> bool
   (or (equal tname "aTruth_aBool")
     (equal tname "aTruth_if_true_nil")
+    (xac-str-starts-with-p tname "__xal_vlen_")
     (equal tname "aMapGetList_remove_ne")
     (equal tname "aMapGetOrList_remove_ne")
     (equal tname "aMapHasList_put_eq")
