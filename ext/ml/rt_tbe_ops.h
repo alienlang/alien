@@ -55,19 +55,28 @@ static inline void rt_tbe_prefetch_row(const uint8_t *base, int64_t row_bytes) {
     }
 }
 
-/* Returns configured prefetch distance in rows (0 disables prefetching). */
+/* Returns configured prefetch distance in rows (0 disables prefetching).
+ * Caches ALIEN_ML_TBE_PREFETCH once per process to avoid getenv() on every TBE op. */
 static inline int rt_tbe_prefetch_distance(size_t table_bytes) {
-    const char *env = getenv("ALIEN_ML_TBE_PREFETCH");
-    if (env && env[0] != '\0') {
-        char *end = NULL;
-        errno = 0;
-        long v = strtol(env, &end, 10);
-        if (errno == 0 && end && *end == '\0') {
-            if (v <= 0) return 0;
-            if (v > RT_TBE_MAX_PREFETCH) return RT_TBE_MAX_PREFETCH;
-            return (int)v;
+    static _Atomic int g_tbe_pf_env = -1;
+    int cached = atomic_load_explicit(&g_tbe_pf_env, memory_order_relaxed);
+    if (__builtin_expect(cached == -1, 0)) {
+        int parsed = -2;
+        const char *env = getenv("ALIEN_ML_TBE_PREFETCH");
+        if (env && env[0] != '\0') {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(env, &end, 10);
+            if (errno == 0 && end && *end == '\0') {
+                if (v <= 0) parsed = 0;
+                else if (v > RT_TBE_MAX_PREFETCH) parsed = RT_TBE_MAX_PREFETCH;
+                else parsed = (int)v;
+            }
         }
+        atomic_store_explicit(&g_tbe_pf_env, parsed, memory_order_relaxed);
+        cached = parsed;
     }
+    if (cached >= 0) return cached;
     if (table_bytes <= RT_TBE_L2_PREFETCH_MIN_BYTES) return 0;
     return RT_TBE_DEFAULT_PREFETCH;
 }
@@ -543,12 +552,50 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
         return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets[0] out of range");
     }
     int64_t prev_b = b0;
-    for (int64_t i = 1; i <= tb; ++i) {
-        int64_t cur_b = rt_read_idx_elem(bag_offs, i);
-        if (cur_b < prev_b || cur_b > L) {
-            return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+    if (bag_offs->dtype == DT_I64) {
+        const int64_t *bo64 = (const int64_t *)bag_offs->host_ptr;
+        int64_t i = 1;
+#if defined(__AVX512F__)
+        const __m512i vL = _mm512_set1_epi64((long long)L);
+        for (; i + 8 <= tb + 1; i += 8) {
+            __m512i vp = _mm512_loadu_si512((const void *)(bo64 + i - 1));
+            __m512i vc = _mm512_loadu_si512((const void *)(bo64 + i));
+            if (_mm512_cmpgt_epi64_mask(vp, vc) != 0 || _mm512_cmpgt_epi64_mask(vc, vL) != 0) {
+                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+            }
         }
-        prev_b = cur_b;
+        prev_b = bo64[i - 1];
+#endif
+        for (; i <= tb; ++i) {
+            int64_t cur_b = bo64[i];
+            if (cur_b < prev_b || cur_b > L) {
+                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+            }
+            prev_b = cur_b;
+        }
+    } else {
+        const int32_t *bo32 = (const int32_t *)bag_offs->host_ptr;
+        int64_t i = 1;
+#if defined(__AVX512F__)
+        if (L <= (int64_t)INT32_MAX) {
+            const __m512i vL = _mm512_set1_epi32((int)L);
+            for (; i + 16 <= tb + 1; i += 16) {
+                __m512i vp = _mm512_loadu_si512((const void *)(bo32 + i - 1));
+                __m512i vc = _mm512_loadu_si512((const void *)(bo32 + i));
+                if (_mm512_cmpgt_epi32_mask(vp, vc) != 0 || _mm512_cmpgt_epi32_mask(vc, vL) != 0) {
+                    return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                }
+            }
+            prev_b = (int64_t)bo32[i - 1];
+        }
+#endif
+        for (; i <= tb; ++i) {
+            int64_t cur_b = (int64_t)bo32[i];
+            if (cur_b < prev_b || cur_b > L) {
+                return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+            }
+            prev_b = cur_b;
+        }
     }
 
     /* Pre-validate every index against its table's local row count [0, V_t). */
@@ -2952,6 +2999,149 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
     }
 }
 
+#if defined(__AVX512F__)
+/* Specialized register-only AVX-512 fast path for D == 32, bits in {8, 4}, psw == NULL.
+ * Keeps acc0/acc1 in ZMMs, hoists dtype/mode/bit branches out of the bag loop, prefetches
+ * single-line rows (q_stride <= 32B) and q_params, and matches scalar dequant bit-for-bit. */
+static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
+                                             int64_t b_start, int64_t b_end) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    const uint8_t *q_data = c->q_data;
+    const float *q_params = c->q_params;
+    float *out = c->out;
+    const int64_t B = c->B, T = c->T;
+    const int bits = c->bits;
+    const bool is_mean = (c->mode == 1);
+    const int pf_dist = c->pf_dist;
+    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
+    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
+    const int64_t *bo64 = (c->bag_offs->dtype == DT_I64) ? (const int64_t *)c->bag_offs->host_ptr : NULL;
+    const int32_t *bo32 = (c->bag_offs->dtype == DT_I32) ? (const int32_t *)c->bag_offs->host_ptr : NULL;
+    const int64_t *ro64 = (c->row_offs->dtype == DT_I64) ? (const int64_t *)c->row_offs->host_ptr : NULL;
+    const int32_t *ro32 = (c->row_offs->dtype == DT_I32) ? (const int32_t *)c->row_offs->host_ptr : NULL;
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+
+    /* Tile b in blocks of 8 so the active slice of out [8, T, 32] stays warm in L1d. */
+    const int64_t B_TILE = 8;
+    for (int64_t b0 = b_start; b0 < b_end; b0 += B_TILE) {
+        int64_t b1 = (b0 + B_TILE < b_end) ? (b0 + B_TILE) : b_end;
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t row_base = ro64 ? ro64[t] : (int64_t)ro32[t];
+            const int64_t tb_base = t * B;
+            const int64_t pf_end = pf_dist > 0 ? (bo64 ? bo64[tb_base + b1] : (int64_t)bo32[tb_base + b1]) : 0;
+            const int64_t pf_stop = pf_dist > 0 ? pf_end - pf_dist : 0;
+
+            if (bits == 8) {
+                for (int64_t b = b0; b < b1; ++b) {
+                    const int64_t tb_idx = tb_base + b;
+                    const int64_t s0 = bo64 ? bo64[tb_idx] : (int64_t)bo32[tb_idx];
+                    const int64_t s1 = bo64 ? bo64[tb_idx + 1] : (int64_t)bo32[tb_idx + 1];
+                    float *dst = out + (b * T + t) * 32;
+                    if (__builtin_expect(s0 >= s1, 0)) {
+                        __m512 z = _mm512_setzero_ps();
+                        _mm512_storeu_ps(dst, z);
+                        _mm512_storeu_ps(dst + 16, z);
+                        continue;
+                    }
+                    __m512 acc0 = _mm512_setzero_ps();
+                    __m512 acc1 = _mm512_setzero_ps();
+                    for (int64_t k = s0; k < s1; ++k) {
+                        if (k < pf_stop) {
+                            int64_t next = row_base + (idx64 ? idx64[k + pf_dist] : (int64_t)idx32[k + pf_dist]);
+                            _mm_prefetch((const char *)(q_data + (next << 5)), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(q_params + (next << 1)), _MM_HINT_T0);
+                        }
+                        int64_t row = row_base + (idx64 ? idx64[k] : (int64_t)idx32[k]);
+                        const uint8_t *qrow = q_data + (row << 5);
+                        float scale = q_params[row << 1];
+                        float bias = q_params[(row << 1) + 1];
+                        if (__builtin_expect(!isfinite(255.0f * scale), 0)) {
+                            _mm512_storeu_ps(dst, acc0);
+                            _mm512_storeu_ps(dst + 16, acc1);
+                            double sd = (double)scale, bd = (double)bias;
+                            for (int d = 0; d < 32; ++d) dst[d] += (float)((double)qrow[d] * sd + bd);
+                            acc0 = _mm512_loadu_ps(dst);
+                            acc1 = _mm512_loadu_ps(dst + 16);
+                            continue;
+                        }
+                        __m512 vs = _mm512_set1_ps(scale);
+                        __m512 vb = _mm512_set1_ps(bias);
+                        __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)qrow)));
+                        __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(qrow + 16))));
+                        acc0 = _mm512_add_ps(acc0, _mm512_add_ps(_mm512_mul_ps(qf0, vs), vb));
+                        acc1 = _mm512_add_ps(acc1, _mm512_add_ps(_mm512_mul_ps(qf1, vs), vb));
+                    }
+                    if (is_mean && (s1 - s0) > 1) {
+                        __m512 vi = _mm512_set1_ps(1.0f / (float)(s1 - s0));
+                        acc0 = _mm512_mul_ps(acc0, vi);
+                        acc1 = _mm512_mul_ps(acc1, vi);
+                    }
+                    _mm512_storeu_ps(dst, acc0);
+                    _mm512_storeu_ps(dst + 16, acc1);
+                }
+            } else {
+                for (int64_t b = b0; b < b1; ++b) {
+                    const int64_t tb_idx = tb_base + b;
+                    const int64_t s0 = bo64 ? bo64[tb_idx] : (int64_t)bo32[tb_idx];
+                    const int64_t s1 = bo64 ? bo64[tb_idx + 1] : (int64_t)bo32[tb_idx + 1];
+                    float *dst = out + (b * T + t) * 32;
+                    if (__builtin_expect(s0 >= s1, 0)) {
+                        __m512 z = _mm512_setzero_ps();
+                        _mm512_storeu_ps(dst, z);
+                        _mm512_storeu_ps(dst + 16, z);
+                        continue;
+                    }
+                    __m512 acc0 = _mm512_setzero_ps();
+                    __m512 acc1 = _mm512_setzero_ps();
+                    for (int64_t k = s0; k < s1; ++k) {
+                        if (k < pf_stop) {
+                            int64_t next = row_base + (idx64 ? idx64[k + pf_dist] : (int64_t)idx32[k + pf_dist]);
+                            _mm_prefetch((const char *)(q_data + (next << 4)), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(q_params + (next << 1)), _MM_HINT_T0);
+                        }
+                        int64_t row = row_base + (idx64 ? idx64[k] : (int64_t)idx32[k]);
+                        const uint8_t *qrow = q_data + (row << 4);
+                        float scale = q_params[row << 1];
+                        float bias = q_params[(row << 1) + 1];
+                        if (__builtin_expect(!isfinite(15.0f * scale), 0)) {
+                            _mm512_storeu_ps(dst, acc0);
+                            _mm512_storeu_ps(dst + 16, acc1);
+                            double sd = (double)scale, bd = (double)bias;
+                            for (int d = 0; d < 32; ++d) {
+                                uint8_t byte = qrow[d >> 1];
+                                uint8_t q = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
+                                dst[d] += (float)((double)q * sd + bd);
+                            }
+                            acc0 = _mm512_loadu_ps(dst);
+                            acc1 = _mm512_loadu_ps(dst + 16);
+                            continue;
+                        }
+                        __m512 vs = _mm512_set1_ps(scale);
+                        __m512 vb = _mm512_set1_ps(bias);
+                        __m128i packed = _mm_loadu_si128((const __m128i *)(const void *)qrow);
+                        __m128i lo = _mm_and_si128(packed, mask0f);
+                        __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
+                        __m512 qf0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi)));
+                        __m512 qf1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi)));
+                        acc0 = _mm512_add_ps(acc0, _mm512_add_ps(_mm512_mul_ps(qf0, vs), vb));
+                        acc1 = _mm512_add_ps(acc1, _mm512_add_ps(_mm512_mul_ps(qf1, vs), vb));
+                    }
+                    if (is_mean && (s1 - s0) > 1) {
+                        __m512 vi = _mm512_set1_ps(1.0f / (float)(s1 - s0));
+                        acc0 = _mm512_mul_ps(acc0, vi);
+                        acc1 = _mm512_mul_ps(acc1, vi);
+                    }
+                    _mm512_storeu_ps(dst, acc0);
+                    _mm512_storeu_ps(dst + 16, acc1);
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
     const RtTbeQuantFwdCtx *c = (const RtTbeQuantFwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D;
@@ -2962,6 +3152,12 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t remb = B % nthreads;
         int64_t b_start = (int64_t)tid * qb + ((int64_t)tid < remb ? (int64_t)tid : remb);
         int64_t b_end = b_start + qb + ((int64_t)tid < remb ? 1 : 0);
+#if defined(__AVX512F__)
+        if (D == 32 && !c->psw) {
+            rt_tbe_quant_fwd_d32_fast_avx512(c, b_start, b_end);
+            return;
+        }
+#endif
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;

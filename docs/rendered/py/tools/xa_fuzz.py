@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 47 effectful]
 # effects: sys-exec=13, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -857,8 +857,9 @@ def xaf_gen_wave2_prog(seed: int) -> tuple[int, str]:
     )
     return (s11, src)
 
-# Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-def xaf_curated_cases() -> XafzCuratedList:
+# Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
+# local
+def xaf_curated_cases_core() -> XafzCuratedList:
     return [
         [
             0,
@@ -949,7 +950,13 @@ def xaf_curated_cases() -> XafzCuratedList:
                 ],
                 "\n"
             )
-        ],
+        ]
+    ]
+
+# Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO.
+# local
+def xaf_curated_cases_jit() -> XafzCuratedList:
+    return [
         [
             4,
             "curated-jit-shadow-hamt-mv",
@@ -1008,7 +1015,13 @@ def xaf_curated_cases() -> XafzCuratedList:
                 ],
                 "\n"
             )
-        ],
+        ]
+    ]
+
+# Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors.
+# local
+def xaf_curated_cases_wave2() -> XafzCuratedList:
+    return [
         [
             5,
             "curated-wave2",
@@ -1075,6 +1088,10 @@ def xaf_curated_cases() -> XafzCuratedList:
             )
         ]
     ]
+
+# Return the 6 deterministic curated regression programs run under --self-test across all generator families.
+def xaf_curated_cases() -> XafzCuratedList:
+    return append(xaf_curated_cases_core(), append(xaf_curated_cases_jit(), xaf_curated_cases_wave2()))
 
 # Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 # !caps: (!fs-ro !exec)

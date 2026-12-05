@@ -177,13 +177,17 @@
     (print "[BH10] PADDED_TO_JAGGED L=2^62 and EMBEDDING_BAG B=2^31 fail closed PASS")
     t))
 
-;; Builds the cuBLASLt buffer unit test (ASan+UBSan via clang.par when present) and requires its pass marker.
+;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when present) and requires its pass marker.
 (def- lt-bufs-unit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((fbcl "/usr/local/fbcode/platform010/bin/clang.par")
-         (asan (sh/file-p fbcl))
+  (let* ((env-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+         (w-clang (sh/which "clang"))
+         (san-cc (cond ((and (fx> (len env-cc) 0) (sh/file-p env-cc)) env-cc)
+                       ((and (stringp w-clang) (sh/file-p w-clang)) w-clang)
+                       (t "")))
+         (asan (fx> (len san-cc) 0))
          (bin (sh/path-join dir "m12_bh10_lt_bufs_unit"))
          (flags (if asan
-                  (list fbcl "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
+                  (list san-cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
                   (list (cc-bin) "-std=c11" "-O1")))
          (b (sh/exec-cmd (append flags
                                  (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/fixtures/m12_bh10_lt_bufs_unit.c"

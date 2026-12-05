@@ -10,18 +10,18 @@ For tutorials, runnable examples, and guidance on when to pick ACR vs. stock OS-
 
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
-- **Compiler & runtime modules (`src/`, 12 of 57 `COMPILER_MODULES`)**: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, `src/xa_acr_reactor.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln), `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, and `src/xa_acr_compile_a64.aln`.
+- **Compiler & runtime modules (`src/`, 14 of 74 `COMPILER_MODULES`)**: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_runtime_core.aln`, `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, `src/xa_acr_reactor.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln), `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, and `src/xa_acr_compile_a64.aln`.
 - **Standard libraries (`lib/`)**:
   - `lib/acr_supervisor.aln` (`(import acr_supervisor)`): `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, `start-supervisor-opts` (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart-intensity windows `max-restarts` within `max-seconds`).
   - [`lib/acr_net.aln`](../lib/acr_net.aln) (`(import acr_net)`): TCP over IPv4/IPv6, UDP over IPv4/IPv6, and DNS (A and AAAA queries).
   - [`lib/acr_http.aln`](../lib/acr_http.aln) (`(import acr_http)`): HTTP/1.1 client and supervised server, unified HTTP/HTTPS routing, keep-alive, chunked output, and Server-Sent Events (SSE). On HTTPS connections, only the connection actor may call `acr-http-stream-start` (passing the unmodified map of the current request; missing or mismatched `:tls-owner` is refused fail-closed without writing), while any actor may write chunks to and end the returned stream handle. When the server ends a connection that still has unanswered client input queued (requests pipelined past `:max-keep-alive-requests` or in their own TLS records after `Connection: close`, or the rest of an upload refused with 413), it lingers before closing (RFC 9112 Section 9.6): HTTPS sends `close_notify` first, then input is discarded until the client closes or pauses for 100 ms (at most 1 s), so the close cannot reset the connection and drop the final response.
   - [`lib/acr_tls.aln`](../lib/acr_tls.aln) (`(import acr_tls)`): Zero-dependency pure-Alien RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, HKDF-SHA256, SHA-512, Ed25519, ECDSA-P256, RSA-PSS/PKCS1v15-SHA256, full X.509 v3 chain + PEM CA bundle validation with RFC 6125 SNI, typed DNS/IP SANs, leaf/intermediate EKU & NamedBitList `keyUsage`, fail-closed `NameConstraints`, structural SPKI key pinning, OpenSSL 3.x interop) and HTTPS client/server. It handles `KeyUpdate` in both directions (`acr-tls-key-update` starts one), answers a ClientHello without an X25519 share with one HelloRetryRequest, and signs with constant-time fixed-window Ed25519 scalar multiplication. `acr-tls-close-notify` sends `close_notify` without closing the socket (`acr-tls-close` sends it and closes). A `timeout-ms` bounds the whole handshake or `acr-tls-read` call, not each record. The HTTPS server closes the socket of any handler that crashes, rejects CR/LF in request lines and response headers, and caps header blocks at 64 KiB.
-  - [`lib/acr_ws.aln`](../lib/acr_ws.aln) (`(import acr_ws)`): Zero-dependency pure-Alien RFC 6455 WebSocket client and server (framing, masking, fragmentation, UTF-8 validation, SHA-1/Base64 upgrade handshake, ping/pong/close lifecycle, pub-sub), plus WSS over TLS 1.3. A WSS connection keeps at most one automatic Pong in flight and answers only the most recent unanswered Ping (RFC 6455 section 5.5.3), so a Ping flood cannot grow its queues.
+  - [`lib/acr_ws.aln`](../lib/acr_ws.aln) (`(import acr_ws)`): Zero-dependency pure-Alien RFC 6455 WebSocket client and server (framing, masking, fragmentation, UTF-8 validation, SHA-1/Base64 upgrade handshake, ping/pong/close lifecycle, pub-sub), plus WSS over TLS 1.3. A WSS connection keeps at most one automatic Pong in flight and answers only the most recent unanswered Ping (RFC 6455 section 5.5.3), so a Ping flood cannot grow its queues. Both ws:// and wss:// readers cap one fragmented message at 65536 frames (Close 1009) and read the whole HTTP Upgrade head under one `read-timeout-ms` deadline, so neither a 1-byte continuation stream nor a trickled handshake can pin a connection.
   - [`lib/acr_cluster.aln`](../lib/acr_cluster.aln) (`(import acr_cluster)`): Distributed ACR v2 with location-transparent remote `monitor`/`demonitor`, `:DOWN :noconnection` on peer disconnect, cluster named process registry, and TLS 1.3 node bridge.
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln); [`bench/acr/conc_bench/`](../bench/acr/conc_bench/README.md) compares Alien ACR against Go, Erlang, C, and Rust with zero external dependencies.
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4166) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4172) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
@@ -103,7 +103,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1430). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -202,7 +202,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1430). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|

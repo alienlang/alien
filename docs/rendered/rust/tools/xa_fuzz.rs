@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 47 effectful]
 // effects: sys-exec=13, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -953,8 +953,9 @@ pub fn xaf_gen_wave2_prog(seed: i64) -> (i64, String) {
     (s11, src)
 }
 
-/// Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-pub fn xaf_curated_cases() -> XafzCuratedList {
+/// Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
+// local
+fn xaf_curated_cases_core() -> XafzCuratedList {
     vec![
         vec![
             0,
@@ -1045,7 +1046,14 @@ pub fn xaf_curated_cases() -> XafzCuratedList {
                 ],
                 "\n"
             )
-        ],
+        ]
+    ]
+}
+
+/// Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO.
+// local
+fn xaf_curated_cases_jit() -> XafzCuratedList {
+    vec![
         vec![
             4,
             "curated-jit-shadow-hamt-mv",
@@ -1104,7 +1112,14 @@ pub fn xaf_curated_cases() -> XafzCuratedList {
                 ],
                 "\n"
             )
-        ],
+        ]
+    ]
+}
+
+/// Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors.
+// local
+fn xaf_curated_cases_wave2() -> XafzCuratedList {
+    vec![
         vec![
             5,
             "curated-wave2",
@@ -1171,6 +1186,11 @@ pub fn xaf_curated_cases() -> XafzCuratedList {
             )
         ]
     ]
+}
+
+/// Return the 6 deterministic curated regression programs run under --self-test across all generator families.
+pub fn xaf_curated_cases() -> XafzCuratedList {
+    append(xaf_curated_cases_core(), append(xaf_curated_cases_jit(), xaf_curated_cases_wave2()))
 }
 
 /// Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.

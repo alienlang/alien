@@ -17,8 +17,9 @@
 -type payloadmap() :: #{atom() => any()}.
 
 %% Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-%% The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
-%% integers, and sandbox results that no closed union over the typed scalars could describe.
+%% The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+%% no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+%% integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
 %% -type jitmsg() :: {jitreq, jitpid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), jitpid(), any()} | {jitbye}.
 
 %% Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
@@ -86,13 +87,15 @@ ast_bounded_p(Form, MaxNodes, MaxDepth) ->
     ast_bounded_loop([al_vec([Form, 0])], MaxNodes, MaxDepth).
 
 %% Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
-%% so malformed requests are dropped before reaching the JIT sandbox.
+%% so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+%% a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+%% here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
 % local
 % -spec valid_req_fields_p(any(), any(), any(), any()) -> boolean().
 valid_req_fields_p(ReplyPid, ReplyPort, Code, FnName) ->
     case is_pid(ReplyPid) of
         true ->
-            case is_number(ReplyPort) of
+            case al_truthy(fixnump(ReplyPort)) of
                 true ->
                     case (ReplyPort >= 1024) of
                         true ->

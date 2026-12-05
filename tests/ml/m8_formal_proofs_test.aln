@@ -61,7 +61,7 @@
 
 ;; Build an environment pair list that ensures Lean 4 and build/alien are on PATH.
 (def lean-env-pairs () -> (list (pair str str)) !exec
-  (let* ((home (sh/getenv-or "HOME" "/home/yariv"))
+  (let* ((home (sh/getenv-or "HOME" "/tmp"))
          (local-bin (sh/path-join home ".local/bin"))
          (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
          (new-path (cat local-bin ":build:" cur-path)))

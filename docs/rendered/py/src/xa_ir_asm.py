@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -806,6 +806,10 @@ def xa_rt_epi_onto(acc):
 # portable-runtime and AIR XAO data emitters).
 def xa_rt_data_cstr(lbl, text, acc):
     return xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
+
+# Emit a byte-addressed C string without padding; callers must align any following tagged objects.
+def xa_rt_data_packed_cstr(lbl, text, acc):
+    return xa_asm(acc, label(lbl), ascii(text), zero_bytes(1))
 
 # Emit a labeled 64-bit integer scalar word into .data.
 def xa_rt_data_q(lbl, val, acc):
@@ -3713,7 +3717,7 @@ def xa_emit_gas_loop(insts: list[Any], acc: XaIrStrList) -> str:
 # Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
 def xa_emit_gas(codeinsts: list[Any], datainsts: list[Any], bsssize: int) -> str:
     hdr = ".intel_syntax noprefix\n.text\n.global _start\n"
-    ctxt = xa_emit_gas_loop(xa_norm_insts(codeinsts), None)
+    ctxt = xa_emit_gas_loop(xa_x64_compact_tc_stores(xa_norm_insts(codeinsts)), None)
     dhdr = "\n.data\n.p2align 3\n"
     dtxt = xa_emit_gas_loop(xa_norm_insts(datainsts), None)
     btxt = xa_cat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", str(bsssize), "\n")

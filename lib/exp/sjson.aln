@@ -39,8 +39,8 @@
   ;; because exact integers wider than a 61-bit fixnum have no `(or ...)` member to match.
   (type JsonValue any)
 
-  ;; Exact JSON integer, up to the 4300-digit encode limit. Gradual for the fixnum-width reason above.
-  (type JsonInt any)
+  ;; Exact JSON integer, up to the 4300-digit encode limit: `int` is exact at every width, fixnum or BigInt.
+  (type JsonInt int)
 
   ;; ---- Sentinels (reserved symbols: never constructible from JSON input) ----
 
@@ -672,7 +672,7 @@
       default))
 
   ;; Returns exact integer value at key in JSON object map m, or default if absent or not an exact integer.
-  ;; A decoded integer may also be wider than a 61-bit fixnum, which no i64 annotation would accept.
+  ;; A decoded integer may also be wider than a 61-bit fixnum, which uses `int` while keeping `default` gradual `any`.
   (def jget-int ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))

@@ -249,7 +249,7 @@
         (t (let ((direct (sh/exec-timeout 15 nil (list exe "-c" "import torch") "")))
              (if (fx= (at direct 0) 0) exe candidate)))))))
 
-;; Searches PATH without running the Meta telemetry wrapper as an automatic candidate.
+;; Searches PATH without running a system wrapper at /usr/local/bin/python3 as an automatic candidate.
 (def- find-torch-in-path ((dirs (list str))) -> (? str) (!fs-ro !exec)
   (if (null dirs) nil
     (let* ((cand (sh/path-join (car dirs) "python3"))
@@ -269,7 +269,7 @@
              (venv-exe (if (or (not (null hint)) (fx= (len venv) 0)) nil
                          (probe-torch-python (sh/path-join venv "bin/python3") nil)))
              (platform-exe (if (or (not (null hint)) (not (null venv-exe))) nil
-                             (probe-torch-python "/usr/local/fbcode/platform010/bin/python3.12" nil))))
+                             (probe-torch-python (sh/getenv "ALIEN_TORCH_PYTHON") nil))))
         (cond
           ((not (null hint)) hint)
           ((not (null venv-exe)) venv-exe)

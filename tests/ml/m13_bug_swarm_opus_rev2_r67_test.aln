@@ -27,7 +27,7 @@
 ;;;
 ;;; The C checks live in tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c, built against the shared library
 ;;; (dlopen) and, with a sanitizer-capable compiler, with the runtime compiled in under ASan+UBSan.
-;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang.par, clang and gcc are
+;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are
 ;;; probed). Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary.
 
 (import exp.sh :as sh)
@@ -202,7 +202,7 @@
          (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc1) 0)))
          (tmp (sh/mktemp-dir "alien-m13-r67"))
          (env-san (sh/getenv "ALIEN_ML_SAN_CC"))
-         (san-cc (first-san-cc (present (list env-san (sh/which "clang.par") (sh/which "clang") (sh/which "gcc")) nil) tmp))
+         (san-cc (first-san-cc (present (list env-san (sh/which "clang") (sh/which "gcc")) nil) tmp))
          (_san (if (equal san-cc "")
                  (print "[SKIP] ASan+UBSan harness: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)")
                  nil))

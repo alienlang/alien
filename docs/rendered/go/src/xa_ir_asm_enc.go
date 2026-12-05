@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -238,7 +238,7 @@ func xaInstSize(ins any, pos any) any {
 	case 7, 9, 69, 79, 80, 92, 93:
 		return 5
 	case 10, 11, 12, 31, 32, 33:
-		return xaAluriSize(nth(2, ins))
+		return xaAluriSize(nth(1, ins), nth(2, ins))
 	case 13:
 		return xaTestriSize(nth(1, ins), nth(2, ins))
 	case 15, 16, 17:
@@ -249,7 +249,9 @@ func xaInstSize(ins any, pos any) any {
 		return xaPushiSize(nth(1, ins))
 	case 21:
 		return 1
-	case 34, 35, 36, 37, 76, 78, 139:
+	case 34, 35, 36:
+		return xaShiftriSize(nth(2, ins))
+	case 37, 76, 78, 139:
 		return 4
 	case 38:
 		return alWrap((3 + xaMemTailLen(nth(2, ins), nth(3, ins))))
@@ -278,7 +280,7 @@ func xaInstSize(ins any, pos any) any {
 	case 73:
 		return alWrap((3 + xaMemTailLen(nth(1, ins), nth(2, ins))))
 	case 77:
-		return xaAluriSize(nth(3, ins))
+		return xaImm8Or32Size(nth(3, ins))
 	case 81:
 		tl := xaMemTailLen(nth(2, ins), nth(3, ins))
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
@@ -446,12 +448,32 @@ func xaTestri8Size(dst any) any {
 	}
 }
 
-// Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
-func xaAluriSize(imm any) any {
+// Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+func xaImm8Or32Size(imm any) any {
 	if alTruthy(xaI8Fits(imm)) {
 		return 4
 	} else {
 		return 7
+	}
+}
+
+// Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte.
+func xaAluriSize(dst any, imm any) any {
+	if alTruthy(xaI8Fits(imm)) {
+		return 4
+	} else if (dst == 0) {
+		return 6
+	} else {
+		return 7
+	}
+}
+
+// x86 has an implicit-one immediate shift encoding that omits the count byte.
+func xaShiftriSize(cnt any) any {
+	if (cnt == 1) {
+		return 3
+	} else {
+		return 4
 	}
 }
 
@@ -1724,11 +1746,15 @@ func xaEncImulrrRaw(dst any, src any, acc any) any {
 	return alCons(xaPk4(rex, 15, 175, mrm), acc)
 }
 
-// Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
+// Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
 func xaEncShiftrRaw(op any, dst any, cnt any, acc any) any {
 	rex := xaRex(1, 0, 0, xaRegHi(dst))
 	mrm := xaModrm(3, xaShiftExt(op), xaRegLo(dst))
-	return alCons(xaPk4(rex, 193, mrm, cnt), acc)
+	if (cnt == 1) {
+		return alCons(xaPk3(rex, 209, mrm), acc)
+	} else {
+		return alCons(xaPk4(rex, 193, mrm, cnt), acc)
+	}
 }
 
 // Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
@@ -1762,12 +1788,15 @@ func xaEncTestri8Raw(dst any, imm any, acc any) any {
 	}
 }
 
-// Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32).
+// Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
 func xaEncAluriRaw(op any, dst any, imm any, acc any) any {
 	rex := xaRex(1, 0, 0, xaRegHi(dst))
-	mrm := xaModrm(3, xaAluRiExt(op), xaRegLo(dst))
+	ext := xaAluRiExt(op)
+	mrm := xaModrm(3, ext, xaRegLo(dst))
 	if alTruthy(xaI8Fits(imm)) {
 		return alCons(xaPk4(rex, 131, mrm, imm), acc)
+	} else if (dst == 0) {
+		return alCons(xaPk2U32(rex, alWrap((5 + alWrap(alShl(ext, 3)))), xaChkI32(imm, "alu-ri")), acc)
 	} else {
 		return alCons(xaPk3U32(rex, 129, mrm, xaChkI32(imm, "alu-ri")), acc)
 	}
@@ -1993,21 +2022,28 @@ func xaPass1AlignLoop(insts any, pos any, vbase any, acnt any, tbl any) any {
 	}
 }
 
-// Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each.
-func xaCanShortBrP(lbl any, va any, acnt any, tbl any) any {
-	info := xaSbGetVal(lbl, tbl)
-	if (info == nil) {
-		return nil
+// Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
+// Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+// local
+func xaRel8SpanP(dst any, pos any, aligns any, nearSize any) any {
+	gap := alWrap((dst - pos))
+	pad := alWrap((xaAbsVal(aligns) * 15))
+	if (gap > 0) {
+		return (alWrap((alWrap((gap - nearSize)) + pad)) <= 127)
 	} else {
-		dstva := alHead(info)
-		dstac := alTail(info)
-		delta := alWrap((alWrap((dstva - va)) - 2))
-		dist := xaAbsVal(delta)
-		ddelta := alWrap((dstac - acnt))
-		dac := xaAbsVal(ddelta)
-		pad := alWrap((dac * 15))
-		return (alWrap((dist + pad)) <= 120)
+		return (alWrap((alWrap((2 - gap)) + pad)) <= 128)
 	}
+}
+
+// Test a branch's short displacement against the pre-relaxation label table.
+func xaCanShortBrP(lbl any, va any, acnt any, tbl any, nearSize any) any {
+	info := xaSbGetVal(lbl, tbl)
+	return alAnd(
+		(!(info == nil)),
+		func() any {
+			return xaRel8SpanP(alHead(info), va, alWrap((alTail(info) - acnt)), nearSize)
+		},
+	)
 }
 
 // Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
@@ -2034,7 +2070,7 @@ func xaRelaxPass1Loop(insts any, oldp any, newp any, vbase any, acnt any, tbla a
 			return xaRelaxP1Align8(ins, alTail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
 		} else {
 			va := alWrap((vbase + oldp))
-			if ((op == 5) && alTruthy(xaCanShortBrP(nth(2, ins), va, acnt, tbla))) {
+			if ((op == 5) && alTruthy(xaCanShortBrP(nth(2, ins), va, acnt, tbla, 6))) {
 				return xaRelaxPass1Loop(
 					alTail(insts),
 					alWrap((oldp + 6)),
@@ -2045,7 +2081,7 @@ func xaRelaxPass1Loop(insts any, oldp any, newp any, vbase any, acnt any, tbla a
 					tbl1,
 					alCons([]any{6, nth(1, ins), nth(2, ins)}, acc),
 				)
-			} else if ((op == 7) && alTruthy(xaCanShortBrP(nth(1, ins), va, acnt, tbla))) {
+			} else if ((op == 7) && alTruthy(xaCanShortBrP(nth(1, ins), va, acnt, tbla, 5))) {
 				return xaRelaxPass1Loop(
 					alTail(insts),
 					alWrap((oldp + 5)),
@@ -2105,9 +2141,61 @@ func xaRelaxP1Align8(ins any, rem any, oldp any, newp any, vbase any, acnt any, 
 	)
 }
 
+// A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
+// Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
+// local
+func xaX64TcStoreSrc(prev any, ins any) any {
+	imm := nth(2, ins)
+	op := alHead(prev)
+	if (alEq(op, 4) && alEqual(nth(2, prev), imm) && alTruthy(xaI32Fits(imm))) {
+		return alHead(alTail(prev))
+	} else if ((alEq(op, 27) || alEq(op, 163)) && alEq(imm, 0) && alEq(alHead(alTail(prev)), nth(2, prev))) {
+		return alHead(alTail(prev))
+	} else {
+		return nil
+	}
+}
+
+// Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR.
+// local
+func xaX64CompactTcPrefix(xs any, end any, acc any) any {
+	if alEq(xs, end) {
+		return acc
+	} else {
+		return xaX64CompactTcPrefix(alTail(xs), end, alCons(alHead(xs), acc))
+	}
+}
+
+// Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers.
+// local
+func xaX64CompactTcLoop(xs any, prev any, start any, acc any) any {
+	if (xs == nil) {
+		return xaRevPrepend(acc, start)
+	} else if alEq(caar(xs), 150) {
+		reg := xaX64TcStoreSrc(prev, alHead(xs))
+		if (reg == nil) {
+			return xaX64CompactTcLoop(alTail(xs), alHead(xs), start, acc)
+		} else {
+			return xaX64CompactTcLoop(
+				alTail(xs),
+				alHead(xs),
+				alTail(xs),
+				alCons([]any{71, alHead(alTail(alHead(xs))), reg}, xaX64CompactTcPrefix(start, xs, acc)),
+			)
+		}
+	} else {
+		return xaX64CompactTcLoop(alTail(xs), alHead(xs), start, acc)
+	}
+}
+
+// Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations.
+func xaX64CompactTcStores(insts any) any {
+	return xaX64CompactTcLoop(insts, nil, insts, nil)
+}
+
 // Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 func xaRelaxCodeChunk(insts any, startpos any, vbase any, seedtbl any) any {
-	ninsts := xaNormInsts(insts)
+	ninsts := xaX64CompactTcStores(xaNormInsts(insts))
 	p1a := xaPass1AlignLoop(ninsts, startpos, vbase, 0, nil)
 	return xaRelaxPass1Loop(ninsts, startpos, startpos, vbase, 0, alTail(p1a), seedtbl, nil)
 }
@@ -2226,21 +2314,15 @@ func xaPackPosAcnt(pos any, acnt any) any {
 	}
 }
 
-// Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
-// intervening align directive and requiring total distance <= 120.
-func xaCanShortBrPosP(lbl any, pos any, acnt any, tbl any) any {
+// Apply the same rel8 bound to the compact streaming label table.
+func xaCanShortBrPosP(lbl any, pos any, acnt any, tbl any, nearSize any) any {
 	info := xaLblGetVal(lbl, tbl)
 	if (info == nil) {
 		return nil
 	} else {
 		dstp := func() any { if pairp(info) { return alHead(info) }; return alShr(info, 20) }()
 		dstac := func() any { if pairp(info) { return alTail(info) }; return (info & 1048575) }()
-		delta := alWrap((alWrap((dstp - pos)) - 2))
-		dist := func() any { if (delta < 0) { return alWrap((0 - delta)) }; return delta }()
-		ddelta := alWrap((dstac - acnt))
-		dac := func() any { if (ddelta < 0) { return alWrap((0 - ddelta)) }; return ddelta }()
-		pad := alWrap((dac * 15))
-		return (alWrap((dist + pad)) <= 120)
+		return xaRel8SpanP(dstp, pos, alWrap((dstac - acnt)), nearSize)
 	}
 }
 
@@ -2336,8 +2418,8 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 		case 9:
 			return xaStreamPass1AlignCursor(rest, alWrap((pos + 5)), origin, evts, meta)
 		case 10, 11, 12, 31, 32, 33:
-			imm := alHead(alTail(alTail(ins)))
-			sz := func() any { if ((imm >= -128) && (imm <= 127)) { return 4 }; return 7 }()
+			args := alTail(ins)
+			sz := xaAluriSize(alHead(args), alHead(alTail(args)))
 			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
 		case 13:
 			t1 := alTail(ins)
@@ -2350,7 +2432,9 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
 		case 21:
 			return xaStreamPass1AlignCursor(rest, alWrap((pos + 1)), origin, evts, meta)
-		case 34, 35, 36, 37:
+		case 34, 35, 36:
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + xaShiftriSize(nth(2, ins)))), origin, evts, meta)
+		case 37:
 			return xaStreamPass1AlignCursor(rest, alWrap((pos + 4)), origin, evts, meta)
 		case 50, 51:
 			next := alWrap((pos + func() any { if (op == 51) { return xaAlign16Pad(pos) }; return xaAlign8Pad(pos) }()))
@@ -2486,7 +2570,7 @@ func xaRelaxFnEvents(evts any, newp any, vbase any, tbla any, usemap any, gtbl a
 			case 5:
 				oldp := func() any { if pairp(pa) { return alHead(pa) }; return alShr(pa, 20) }()
 				acnt := func() any { if pairp(pa) { return alTail(pa) }; return (pa & 1048575) }()
-				if alTruthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla)) {
+				if alTruthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla, 6)) {
 					return xaRelaxFnEvents(rest, alWrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, alCons(true, brflags))
 				} else {
 					return xaRelaxFnEvents(rest, alWrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, alCons(nil, brflags))
@@ -2494,7 +2578,7 @@ func xaRelaxFnEvents(evts any, newp any, vbase any, tbla any, usemap any, gtbl a
 			default:
 				oldp := func() any { if pairp(pa) { return alHead(pa) }; return alShr(pa, 20) }()
 				acnt := func() any { if pairp(pa) { return alTail(pa) }; return (pa & 1048575) }()
-				if alTruthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla)) {
+				if alTruthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla, 5)) {
 					return xaRelaxFnEvents(rest, alWrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, alCons(true, brflags))
 				} else {
 					return xaRelaxFnEvents(rest, alWrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, alCons(nil, brflags))
@@ -2910,30 +2994,17 @@ func xaStreamFnPass2Loop(insts any, va any, gtbl any, ltbl any, brflags any, acc
 				),
 			)
 		case 10, 11, 12, 31, 32, 33:
-			t1 := alTail(ins)
-			dst := alHead(t1)
-			imm := alHead(alTail(t1))
-			rex := xaRexB(xaRegHi(dst))
-			mrm := xaModrm(3, xaAluRiExt(op), xaRegLo(dst))
-			if ((imm >= -128) && (imm <= 127)) {
-				return xaStreamFnPass2Loop(
-					rest,
-					alWrap((va + 4)),
-					gtbl,
-					ltbl,
-					brflags,
-					alCons((288230376151745280 | (rex | (alWrap(alShl(mrm, 16)) | alWrap(alShl((imm & 255), 24))))), acc),
-				)
-			} else {
-				return xaStreamFnPass2Loop(
-					rest,
-					alWrap((va + 7)),
-					gtbl,
-					ltbl,
-					brflags,
-					alCons((504403158265528576 | (rex | (alWrap(alShl(mrm, 16)) | alWrap(alShl((xaChkI32(imm, "alu-ri") & 4294967295), 24))))), acc),
-				)
-			}
+			args := alTail(ins)
+			dst := alHead(args)
+			imm := alHead(alTail(args))
+			return xaStreamFnPass2Loop(
+				rest,
+				alWrap((va + xaAluriSize(dst, imm))),
+				gtbl,
+				ltbl,
+				brflags,
+				xaEncAluriRaw(op, dst, imm, acc),
+			)
 		case 13:
 			t1 := alTail(ins)
 			dst := alHead(t1)
@@ -3097,29 +3168,16 @@ func xaStreamFnPass2Loop(insts any, va any, gtbl any, ltbl any, brflags any, acc
 				alCons(xaEncRrWord(xaAluRrOpcode(op), alHead(fields), alHead(alTail(fields))), acc),
 			)
 		case 34, 35, 36:
-			t1 := alTail(ins)
-			dst := alHead(t1)
-			cnt := alHead(alTail(t1))
-			ext := func() any {
-				__xar_case_k_2 := op
-				switch __xar_case_k_2 {
-				case 34:
-					return 4
-				case 35:
-					return 5
-				default:
-					return 7
-				}
-			}()
-			rex := xaRexB(xaRegHi(dst))
-			mrm := xaModrm(3, ext, xaRegLo(dst))
+			args := alTail(ins)
+			dst := alHead(args)
+			cnt := alHead(alTail(args))
 			return xaStreamFnPass2Loop(
 				rest,
-				alWrap((va + 4)),
+				alWrap((va + xaShiftriSize(cnt))),
 				gtbl,
 				ltbl,
 				brflags,
-				alCons((288230376151761152 | (rex | (alWrap(alShl(mrm, 16)) | alWrap(alShl((cnt & 255), 24))))), acc),
+				xaEncShiftrRaw(op, dst, cnt, acc),
 			)
 		case 37:
 			t1 := alTail(ins)
@@ -3279,7 +3337,13 @@ func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any) any 
 
 // Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 func xaStreamAddFnIr(insts any, vbase any, sst any) any {
-	return xaStreamAddFnIrNorm(insts, alHead(sst), vbase, nth(1, sst), nth(2, sst))
+	return xaStreamAddFnIrNorm(
+		xaX64CompactTcStores(xaNormInsts(insts)),
+		alHead(sst),
+		vbase,
+		nth(1, sst),
+		nth(2, sst),
+	)
 }
 
 // Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
@@ -4088,7 +4152,8 @@ func xaObjX64SectionPayload(chunks any, flatP any) any {
 // Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 // local
 func xaEmitX64ObjBundleFormat(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any, flatP any) any {
-	ncode := xaNormInsts(codeInsts)
+	ncode0 := xaNormInsts(codeInsts)
+	ncode := func() any { if alTruthy(flatP) { return nth(2, xaRelaxCodeChunk(ncode0, 0, 0, nil)) }; return ncode0 }()
 	ndata := xaNormInsts(dataInsts)
 	cp1 := xaObjX64Pass1(ncode, 0, map[any]any{}, nil)
 	textSz := nth(0, cp1)

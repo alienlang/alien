@@ -773,6 +773,7 @@ typedef struct {
     RtCompiledPlan *plans[RT_MAX_PLANS];
     RtPlanMmapCache plan_mmap[RT_MAX_PLANS];
     void *streams_state;
+    struct HtState *hybrid_tbe_state;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;
@@ -794,6 +795,7 @@ typedef struct {
     /* CR1-W2 begin */
     void *tbe_scratch;
     /* CR1-W2 end */
+    void *qgemm_scratch;
     void *hstu_scratch;
     int hstu_scratch_cap;
     /* CR1-W3 begin */

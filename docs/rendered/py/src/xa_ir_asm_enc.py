@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -116,7 +116,7 @@ def xa_inst_size(ins, pos):
     elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93):
         return 5
     elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
-        return xa_aluri_size(nth(2, ins))
+        return xa_aluri_size(nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 13):
         return xa_testri_size(nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
@@ -127,7 +127,9 @@ def xa_inst_size(ins, pos):
         return xa_pushi_size(nth(1, ins))
     elif al_equal(__xar_case_k, 21):
         return 1
-    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        return xa_shiftri_size(nth(2, ins))
+    elif al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
         return 4
     elif al_equal(__xar_case_k, 38):
         return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
@@ -156,7 +158,7 @@ def xa_inst_size(ins, pos):
     elif al_equal(__xar_case_k, 73):
         return al_wrap((3 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
     elif al_equal(__xar_case_k, 77):
-        return xa_aluri_size(nth(3, ins))
+        return xa_imm8_or32_size(nth(3, ins))
     elif al_equal(__xar_case_k, 81):
         tl = xa_mem_tail_len(nth(2, ins), nth(3, ins))
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
@@ -299,12 +301,28 @@ def xa_testri8_size(dst):
     else:
         return 4
 
-# Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
-def xa_aluri_size(imm):
+# Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+def xa_imm8_or32_size(imm):
     if al_truthy(xa_i8_fits(imm)):
         return 4
     else:
         return 7
+
+# Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte.
+def xa_aluri_size(dst, imm):
+    if al_truthy(xa_i8_fits(imm)):
+        return 4
+    elif al_num_eq(dst, 0):
+        return 6
+    else:
+        return 7
+
+# x86 has an implicit-one immediate shift encoding that omits the count byte.
+def xa_shiftri_size(cnt):
+    if al_num_eq(cnt, 1):
+        return 3
+    else:
+        return 4
 
 # Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
 def xa_alu_rr_opcode(op):
@@ -1430,11 +1448,14 @@ def xa_enc_imulrr_raw(dst, src, acc):
     mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src))
     return cons(xa_pk4(rex, 15, 175, mrm), acc)
 
-# Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
+# Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
 def xa_enc_shiftr_raw(op, dst, cnt, acc):
     rex = xa_rex(1, 0, 0, xa_reg_hi(dst))
     mrm = xa_modrm(3, xa_shift_ext(op), xa_reg_lo(dst))
-    return cons(xa_pk4(rex, 193, mrm, cnt), acc)
+    if al_num_eq(cnt, 1):
+        return cons(xa_pk3(rex, 209, mrm), acc)
+    else:
+        return cons(xa_pk4(rex, 193, mrm, cnt), acc)
 
 # Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
 def xa_enc_unary_raw(op, dst, acc):
@@ -1462,12 +1483,15 @@ def xa_enc_testri8_raw(dst, imm, acc):
     else:
         return cons(xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(dst)), imm), acc)
 
-# Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32).
+# Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
 def xa_enc_aluri_raw(op, dst, imm, acc):
     rex = xa_rex(1, 0, 0, xa_reg_hi(dst))
-    mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst))
+    ext = xa_alu_ri_ext(op)
+    mrm = xa_modrm(3, ext, xa_reg_lo(dst))
     if al_truthy(xa_i8_fits(imm)):
         return cons(xa_pk4(rex, 131, mrm, imm), acc)
+    elif al_num_eq(dst, 0):
+        return cons(xa_pk2_u32(rex, al_wrap((5 + al_wrap((ext << 3)))), xa_chk_i32(imm, "alu-ri")), acc)
     else:
         return cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc)
 
@@ -1640,20 +1664,25 @@ def xa_pass1_align_loop(insts, pos, vbase, acnt, tbl):
             else:
                 return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, acnt, tbl)
 
-# Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each.
-def xa_can_short_br_p(lbl, va, acnt, tbl):
-    info = xa_sb_get_val(lbl, tbl)
-    if (info is None):
-        return None
+# Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
+# Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+# local
+def xa_rel8_span_p(dst, pos, aligns, near_size):
+    gap = al_wrap((dst - pos))
+    pad = al_wrap((xa_abs_val(aligns) * 15))
+    if (gap > 0):
+        return al_bool((al_wrap((al_wrap((gap - near_size)) + pad)) <= 127))
     else:
-        dstva = head(info)
-        dstac = tail(info)
-        delta = al_wrap((al_wrap((dstva - va)) - 2))
-        dist = xa_abs_val(delta)
-        ddelta = al_wrap((dstac - acnt))
-        dac = xa_abs_val(ddelta)
-        pad = al_wrap((dac * 15))
-        return al_bool((al_wrap((dist + pad)) <= 120))
+        return al_bool((al_wrap((al_wrap((2 - gap)) + pad)) <= 128))
+
+# Test a branch's short displacement against the pre-relaxation label table.
+def xa_can_short_br_p(lbl, va, acnt, tbl, near_size):
+    info = xa_sb_get_val(lbl, tbl)
+    return (
+        xa_rel8_span_p(head(info), va, al_wrap((tail(info) - acnt)), near_size)
+        if (not (info is None))
+        else None
+    )
 
 # Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
 def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
@@ -1670,9 +1699,9 @@ def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
             return xa_relax_p1_align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         else:
             va = al_wrap((vbase + oldp))
-            if (al_num_eq(op, 5) and al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla))):
+            if (al_num_eq(op, 5) and al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla, 6))):
                 return xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 6)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons([6, nth(1, ins), nth(2, ins)], acc))
-            elif (al_num_eq(op, 7) and al_truthy(xa_can_short_br_p(nth(1, ins), va, acnt, tbla))):
+            elif (al_num_eq(op, 7) and al_truthy(xa_can_short_br_p(nth(1, ins), va, acnt, tbla, 5))):
                 return xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 5)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons([8, nth(1, ins)], acc))
             else:
                 sz = xa_inst_size(ins, oldp)
@@ -1690,9 +1719,48 @@ def xa_relax_p1_align8(ins, rem, oldp, newp, vbase, acnt, tbla, tbl1, acc):
     nsz = xa_align8_pad(newp)
     return xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
 
+# A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
+# Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
+# local
+def xa_x64_tc_store_src(prev, ins):
+    imm = nth(2, ins)
+    op = head(prev)
+    if (al_eq(op, 4) and al_equal(nth(2, prev), imm) and al_truthy(xa_i32_fits(imm))):
+        return head(tail(prev))
+    elif ((al_eq(op, 27) or al_eq(op, 163)) and al_eq(imm, 0) and al_eq(head(tail(prev)), nth(2, prev))):
+        return head(tail(prev))
+    else:
+        return None
+
+# Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR.
+# local
+def xa_x64_compact_tc_prefix(xs, end, acc):
+    if al_eq(xs, end):
+        return acc
+    else:
+        return xa_x64_compact_tc_prefix(tail(xs), end, cons(head(xs), acc))
+
+# Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers.
+# local
+def xa_x64_compact_tc_loop(xs, prev, start, acc):
+    if (xs is None):
+        return xa_rev_prepend(acc, start)
+    elif al_eq(caar(xs), 150):
+        reg = xa_x64_tc_store_src(prev, head(xs))
+        if (reg is None):
+            return xa_x64_compact_tc_loop(tail(xs), head(xs), start, acc)
+        else:
+            return xa_x64_compact_tc_loop(tail(xs), head(xs), tail(xs), cons([71, head(tail(head(xs))), reg], xa_x64_compact_tc_prefix(start, xs, acc)))
+    else:
+        return xa_x64_compact_tc_loop(tail(xs), head(xs), start, acc)
+
+# Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations.
+def xa_x64_compact_tc_stores(insts):
+    return xa_x64_compact_tc_loop(insts, None, insts, None)
+
 # Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 def xa_relax_code_chunk(insts, startpos, vbase, seedtbl):
-    ninsts = xa_norm_insts(insts)
+    ninsts = xa_x64_compact_tc_stores(xa_norm_insts(insts))
     p1a = xa_pass1_align_loop(ninsts, startpos, vbase, 0, None)
     return xa_relax_pass1_loop(ninsts, startpos, startpos, vbase, 0, tail(p1a), seedtbl, None)
 
@@ -1796,21 +1864,15 @@ def xa_pack_pos_acnt(pos, acnt):
     else:
         return cons(pos, acnt)
 
-# Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
-# intervening align directive and requiring total distance <= 120.
-def xa_can_short_br_pos_p(lbl, pos, acnt, tbl):
+# Apply the same rel8 bound to the compact streaming label table.
+def xa_can_short_br_pos_p(lbl, pos, acnt, tbl, near_size):
     info = xa_lbl_get_val(lbl, tbl)
     if (info is None):
         return None
     else:
         dstp = (head(info) if pairp(info) else (info >> 20))
         dstac = (tail(info) if pairp(info) else (info & 1048575))
-        delta = al_wrap((al_wrap((dstp - pos)) - 2))
-        dist = (al_wrap((0 - delta)) if (delta < 0) else delta)
-        ddelta = al_wrap((dstac - acnt))
-        dac = (al_wrap((0 - ddelta)) if (ddelta < 0) else ddelta)
-        pad = al_wrap((dac * 15))
-        return al_bool((al_wrap((dist + pad)) <= 120))
+        return xa_rel8_span_p(dstp, pos, al_wrap((dstac - acnt)), near_size)
 
 # Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 # the inner loop keeps the run's origin fixed and only computes its length when it records an event.
@@ -1868,8 +1930,8 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
         elif al_equal(__xar_case_k, 9):
             return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 5)), origin, evts, meta)
         elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
-            imm = head(tail(tail(ins)))
-            sz = (4 if ((imm >= -128) and (imm <= 127)) else 7)
+            args = tail(ins)
+            sz = xa_aluri_size(head(args), head(tail(args)))
             return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
         elif al_equal(__xar_case_k, 13):
             t1 = tail(ins)
@@ -1882,7 +1944,9 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
             return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
         elif al_equal(__xar_case_k, 21):
             return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 1)), origin, evts, meta)
-        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37):
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_shiftri_size(nth(2, ins)))), origin, evts, meta)
+        elif al_equal(__xar_case_k, 37):
             return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 4)), origin, evts, meta)
         elif al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51):
             next = al_wrap((pos + (xa_align16_pad(pos) if al_num_eq(op, 51) else xa_align8_pad(pos))))
@@ -1965,14 +2029,14 @@ def xa_relax_fn_events(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags):
             elif al_equal(__xar_case_k, 5):
                 oldp = (head(pa) if pairp(pa) else (pa >> 20))
                 acnt = (tail(pa) if pairp(pa) else (pa & 1048575))
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
+                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla, 6)):
                     return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
                 else:
                     return xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
             else:
                 oldp = (head(pa) if pairp(pa) else (pa >> 20))
                 acnt = (tail(pa) if pairp(pa) else (pa & 1048575))
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
+                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla, 5)):
                     return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
                 else:
                     return xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
@@ -2143,18 +2207,10 @@ def xa_stream_fn_pass2_loop(insts, va, gtbl, ltbl, brflags, acc):
             lbl = head(tail(ins))
             return xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, va, (ltbl if numberp(lbl) else gtbl), acc))
         elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
-            t1 = tail(ins)
-            dst = head(t1)
-            imm = head(tail(t1))
-            rex = xa_rex_b(xa_reg_hi(dst))
-            mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst))
-            if ((imm >= -128) and (imm <= 127)):
-                return xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151745280 | (rex | (al_wrap((mrm << 16)) | al_wrap(((imm & 255) << 24))))), acc))
-            else:
-                return xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons(
-                    (504403158265528576 | (rex | (al_wrap((mrm << 16)) | al_wrap(((xa_chk_i32(imm, "alu-ri") & 4294967295) << 24))))),
-                    acc
-                ))
+            args = tail(ins)
+            dst = head(args)
+            imm = head(tail(args))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((va + xa_aluri_size(dst, imm))), gtbl, ltbl, brflags, xa_enc_aluri_raw(op, dst, imm, acc))
         elif al_equal(__xar_case_k, 13):
             t1 = tail(ins)
             dst = head(t1)
@@ -2215,13 +2271,10 @@ def xa_stream_fn_pass2_loop(insts, va, gtbl, ltbl, brflags, acc):
             fields = tail(ins)
             return xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(fields), head(tail(fields))), acc))
         elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
-            t1 = tail(ins)
-            dst = head(t1)
-            cnt = head(tail(t1))
-            ext = (lambda __xar_k: (4 if al_equal(__xar_k, 34) else (5 if al_equal(__xar_k, 35) else 7)))(op)
-            rex = xa_rex_b(xa_reg_hi(dst))
-            mrm = xa_modrm(3, ext, xa_reg_lo(dst))
-            return xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151761152 | (rex | (al_wrap((mrm << 16)) | al_wrap(((cnt & 255) << 24))))), acc))
+            args = tail(ins)
+            dst = head(args)
+            cnt = head(tail(args))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((va + xa_shiftri_size(cnt))), gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, dst, cnt, acc))
         elif al_equal(__xar_case_k, 37):
             t1 = tail(ins)
             return xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
@@ -2306,7 +2359,7 @@ def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
 
 # Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 def xa_stream_add_fn_ir(insts, vbase, sst):
-    return xa_stream_add_fn_ir_norm(insts, head(sst), vbase, nth(1, sst), nth(2, sst))
+    return xa_stream_add_fn_ir_norm(xa_x64_compact_tc_stores(xa_norm_insts(insts)), head(sst), vbase, nth(1, sst), nth(2, sst))
 
 # Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 # `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
@@ -2883,7 +2936,8 @@ def xa_obj_x64_section_payload(chunks, flat_p):
 # Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 # local
 def xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p):
-    ncode = xa_norm_insts(code_insts)
+    ncode0 = xa_norm_insts(code_insts)
+    ncode = (nth(2, xa_relax_code_chunk(ncode0, 0, 0, None)) if al_truthy(flat_p) else ncode0)
     ndata = xa_norm_insts(data_insts)
     cp1 = xa_obj_x64_pass1(ncode, 0, {}, None)
     text_sz = nth(0, cp1)
