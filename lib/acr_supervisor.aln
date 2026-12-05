@@ -111,7 +111,7 @@
 
   ;; Validate every legacy child spec synchronously before spawning: proper spec list, exact
   ;; (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
-  (def- (sup-validate-specs e) ((specs (list e)) (seen (list e))) -> bool !dyn
+  (def- (sup-validate-specs e) ((specs (list e)) (seen (list e))) -> bool
     (cond
       ((null specs) t)
       ((not (pairp specs))
