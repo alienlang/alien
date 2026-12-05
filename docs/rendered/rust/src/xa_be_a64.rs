@@ -32302,6 +32302,7 @@ pub fn xa_be_a64_init_quotes_loop(quos: Val, max_slot: Val, cmod: Val, acc: Val)
 
 /// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
 /// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+/// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
 pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
     let qr = xa_be_a64_init_quotes_loop(reverse(xa_cmod_xcmquos(cmod)), 0, cmod, None);
     let nq0 = nth(0, qr);
@@ -32394,11 +32395,7 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
         }
     } else {
         {
-            let st2b = if (al_truthy(allowskip) && sb_p.is_none() && (initlbl == "xa_init_program")) {
-                xa_be_a64_emit(vec![sym("bl"), "rt_freeze_const_globals"], st2)
-            } else {
-                st2
-            };
+            let st2b = (if (al_truthy(allowskip) && sb_p.is_none() && (initlbl == "xa_init_program")) { xa_be_a64_emit(vec![sym("bl"), "rt_freeze_const_globals"], st2) } else { (if (allowskip.is_none() && sb_p.is_none()) { xa_be_a64_emit(vec![sym("bl"), "rt_w2s_jit_init_freeze"], st2) } else { st2 }) });
             let st3 = if al_truthy(has_top) {
                 if (al_truthy(allowskip) && sb_p.is_none()) {
                     {

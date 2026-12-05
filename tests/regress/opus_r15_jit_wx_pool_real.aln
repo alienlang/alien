@@ -1,0 +1,130 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; W^X xa-jit-call region reuse through the real embedded compiler (--jit-aln driver): 30 units cycling small, data-heavy
+;; (string, quoted list, float, bigint literals) and 41-function code-heavy shapes, error exits inside xa-try (an
+;; error message that lives in the unit's data, a compile error, a missing export, a rejected closure) each followed
+;; by a call that reuses the parked region, string results evacuated before their region is zeroed, three nested levels
+;; of xa-jit-call, and /proc/self/maps checks: no RWX mapping, one extra executable page only while a unit runs, at most
+;; two parked 32 MiB regions afterwards. Runs on the default and a 64 KiB compiler heap, then `run-wr-conc`: three actors
+;; and the main thread race 12 real units each through the two-slot cache (default and 64 KiB heap, every answer exact).
+
+;; Source of the --jit-aln driver (entry `run-wr`).
+(def- wr-src ()
+  (string-join
+    (list
+      "(def wr-hex (s i j acc)"
+      "  (if (fx>= i j)"
+      "    acc"
+      "    (let ((c (byte s i)))"
+      "      (wr-hex s (fx+ i 1) j (+ (* acc 16) (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t 0)))))))"
+      "(def wr-scan (s i rwx xan r32)"
+      "  (if (fx>= i (len s))"
+      "    (list rwx xan r32)"
+      "    (let* ((nl (string-find s \"\\n\" i))"
+      "           (e (if (fx< nl 0) (len s) nl))"
+      "           (ln (sub s i e))"
+      "           (dash (string-find ln \"-\" 0))"
+      "           (sp (string-find ln \" \" 0))"
+      "           (size (if (and (fx> dash 0) (fx> sp dash)) (- (wr-hex ln (fx+ dash 1) sp 0) (wr-hex ln 0 dash 0)) 0))"
+      "           (perm (if (fx> sp 0) (sub ln (fx+ sp 1) (fx+ sp 5)) \"\"))"
+      "           (anon (and (fx< (string-find ln \"/\" 0) 0) (fx< (string-find ln \"[\" 0) 0))))"
+      "      (wr-scan s (fx+ e 1)"
+      "        (if (fx>= (string-find perm \"wx\" 0) 0) (fx+ rwx 1) rwx)"
+      "        (if (and anon (fx= (len perm) 4) (equal (sub perm 2 3) \"x\")) (fx+ xan 1) xan)"
+      "        (if (= size 33554432) (fx+ r32 1) r32)))))"
+      "(def wr-maps () !fs-ro (wr-scan (read-file \"/proc/self/maps\") 0 0 0 0))"
+      "(def wr-rep (c n acc) (if (fx<= n 0) acc (wr-rep c (fx- n 1) (cat acc c))))"
+      "(def wr-iota (i n acc) (if (fx>= i n) (reverse acc) (wr-iota (fx+ i 1) n (cons i acc))))"
+      "(def wr-small (k) (list (list 'def 'f '(x) (list '+ 'x k))))"
+      "(def wr-data (k)"
+      "  (list (list 'def 'f '(x)"
+      "          (list '+ 'x (list 'len (wr-rep \"q\" (fx* k 7) \"\")) (list 'length (list 'quote (wr-iota 0 k nil)))"
+      "                '(if (> 1.5 0.5) 1 0) '(- 123456789012345678901234567890 123456789012345678901234567889)))))"
+      "(def wr-gdef (i) (list 'def (sym (cat \"wr-g\" (str i))) '(x) (list '+ (list '* 'x (+ i 1)) i)))"
+      "(def wr-gcalls (i n acc) (if (fx>= i n) acc (wr-gcalls (fx+ i 1) n (cons (list (sym (cat \"wr-g\" (str i))) 'x) acc))))"
+      "(def wr-gdefs (i n acc) (if (fx>= i n) acc (wr-gdefs (fx+ i 1) n (cons (wr-gdef i) acc))))"
+      "(def wr-code (k) (cons (list 'def 'f '(x) (cons '+ (cons k (wr-gcalls 0 40 nil)))) (wr-gdefs 0 40 nil)))"
+      "(def wr-gsum (x i acc) (if (fx>= i 40) acc (wr-gsum x (fx+ i 1) (+ acc (* x (+ i 1)) i))))"
+      "(def wr-want (kind k x)"
+      "  (case kind"
+      "    ((0) (+ x k))"
+      "    ((1) (+ x (fx* k 7) k 1 1))"
+      "    (else (+ k (wr-gsum x 0 0)))))"
+      "(def wr-forms (kind k) (case kind ((0) (wr-small k)) ((1) (wr-data k)) (else (wr-code k))))"
+      "(def wr-loop (i n salt bad) !jit"
+      "  (if (fx>= i n)"
+      "    bad"
+      "    (let* ((kind (fxmod (+ i salt) 3))"
+      "           (k (fxmod (+ (fx* i 13) salt) 50))"
+      "           (r (xa-jit-call (wr-forms kind k) \"f\" (list i))))"
+      "      (wr-loop (fx+ i 1) n salt (if (= r (wr-want kind k i)) bad (fx+ bad 1))))))"
+      "(def wr-err-p (r sub) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1)) (fx>= (string-find (at r 1) sub 0) 0)))"
+      "(def wr-errors () (!jit !try)"
+      "  (let* ((e1 (xa-try (lambda () (xa-jit-call '((def f () (error \"wr-msg-from-region-data\"))) \"f\" nil))))"
+      "         (c1 (xa-jit-call (wr-data 9) \"f\" (list 1)))"
+      "         (e2 (xa-try (lambda () (xa-jit-call '((def f () (wr-no-such-fn 1))) \"f\" nil))))"
+      "         (c2 (xa-jit-call (wr-code 3) \"f\" (list 2)))"
+      "         (e3 (xa-try (lambda () (xa-jit-call '((def g () 1)) \"f\" nil))))"
+      "         (c3 (xa-jit-call (wr-small 4) \"f\" (list 3)))"
+      "         (e4 (xa-try (lambda () (xa-jit-call '((def f () (lambda (y) y))) \"f\" nil))))"
+      "         (c4 (xa-jit-call (wr-data 2) \"f\" (list 4))))"
+      "    (list (wr-err-p e1 \"wr-msg-from-region-data\") (= c1 (wr-want 1 9 1))"
+      "          (and (vecp e2) (eq (at e2 0) 'err)) (= c2 (wr-want 2 3 2))"
+      "          (wr-err-p e3 \"Function not found\") (= c3 7)"
+      "          (wr-err-p e4 \"closure\") (= c4 (wr-want 1 2 4)))))"
+      "(def wr-strs (i n acc) !jit"
+      "  (if (fx>= i n)"
+      "    (reverse acc)"
+      "    (wr-strs (fx+ i 1) n (cons (xa-jit-call (list (list 'def 'f '() (cat \"wr-str-\" (str i) \"-\" (wr-rep \"z\" i \"\")))) \"f\" nil) acc))))"
+      "(def wr-strs-ok (xs i) (cond ((null xs) t) ((equal (car xs) (cat \"wr-str-\" (str i) \"-\" (wr-rep \"z\" i \"\"))) (wr-strs-ok (cdr xs) (fx+ i 1))) (t nil)))"
+      "(def wr-nested () !jit"
+      "  (xa-jit-call"
+      "    '((def outer (n) !jit"
+      "        (+ n (xa-jit-call '((def mid (m) !jit (+ (* m 10) (xa-jit-call '((def leaf (z) (* z 100))) \"leaf\" (list m))))) \"mid\" (list n)))))"
+      "    \"outer\" (list 7)))"
+      "(def wr-worker (parent salt) (!actors !jit) (send parent (wr-loop 0 12 salt 0)))"
+      "(def run-wr () (!io !fs-ro !jit !try)"
+      "  (let* ((m0 (wr-maps))"
+      "         (inside (wr-scan (xa-jit-call '((def f () !fs-ro (read-file \"/proc/self/maps\"))) \"f\" nil) 0 0 0 0))"
+      "         (seq (wr-loop 0 30 0 0))"
+      "         (errs (wr-errors))"
+      "         (strs (wr-strs 0 12 nil))"
+      "         (more (wr-loop 0 9 5 0))"
+      "         (nest (wr-nested))"
+      "         (m1 (wr-maps)))"
+      "    (list seq errs (wr-strs-ok strs 0) more nest"
+      "          (nth 0 inside) (fx- (nth 1 inside) (nth 1 m0)) (nth 0 m1) (fx- (nth 1 m1) (nth 1 m0)) (fx<= (- (nth 2 m1) (nth 2 m0)) 2))))"
+      "(def run-wr-conc () (!io !fs-ro !jit !actors)"
+      "  (let* ((me (self))"
+      "         (_a (spawn wr-worker (list me 1)))"
+      "         (_b (spawn wr-worker (list me 2)))"
+      "         (_c (spawn wr-worker (list me 3)))"
+      "         (mn (wr-loop 0 12 4 0))"
+      "         (rs (list (recv) (recv) (recv)))"
+      "         (m1 (wr-maps)))"
+      "    (list mn rs (nth 0 m1))))")
+    "\n"))
+
+;; Runs argv under a 60 s timeout and returns `(rc stdout)`.
+(def- wr-exec (argv) !exec
+  (let ((r (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "60") argv) "")))
+    (list (car r) (cadr r))))
+
+;; t when the run exited 0 printing exactly `want`, else the raw `(rc stdout)` for the failure report.
+(def- wr-check (r want)
+  (if (and (fx= (car r) 0) (equal (cadr r) (cat want "\n"))) t r))
+
+;; Runs `run-wr` on the default and the 64 KiB heap (both must exit 0 with the same result line), then `run-wr-conc`
+;; twice on the default heap and twice on the 64 KiB heap.
+(def main () (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_wr_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p (wr-src)))
+         (r1 (wr-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "run-wr")))
+         (r2 (wr-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call" "run-wr")))
+         (cd (list "./build/alien-compiler" "--jit-aln" p "--call" "run-wr-conc"))
+         (cg (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call" "run-wr-conc"))
+         (c1 (wr-check (wr-exec cd) "(0 (0 0 0) 0)"))
+         (c2 (wr-check (wr-exec cd) "(0 (0 0 0) 0)"))
+         (c3 (wr-check (wr-exec cg) "(0 (0 0 0) 0)"))
+         (c4 (wr-check (wr-exec cg) "(0 (0 0 0) 0)"))
+         (_u (sys-unlink p)))
+    (list (car r1) (car r2) (equal (cadr r1) (cadr r2)) (cadr r1) (list c1 c2 c3 c4))))

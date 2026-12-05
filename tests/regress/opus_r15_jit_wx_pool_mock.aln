@@ -1,0 +1,146 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; W^X xa-jit-call region reuse (rt_w2s_jit_acquire / rt_w2s_jit_release) on x86-64 and AArch64: a mock in-binary
+;; xa-jit-compile emits hand-made packages whose function reads a data slot that is either written (dirty) or left to a
+;; zero run (clean), with code sizes alternating across the 64 KiB data boundary, so a reused region that kept any byte
+;; of the previous unit (old code turned data, an old slot value) returns a wrong sum. Error exits inside xa-try: a
+;; missing export or a rejected package parks the region like a normal return, while a compile error unwinds through
+;; xa-try and rt_w2s_unwind_try_jit unmaps the region; the next call must still be exact either way. Three actors race
+;; the main thread through the two-slot cache; /proc/self/maps shows no RWX mapping, no executable JIT page after the
+;; calls and at most two parked regions.
+
+;; Little-endian code bytes of 32-bit AArch64 instruction words.
+(def- wpm-a64 (ws acc)
+  (if (null ws) (bytes-concat (reverse acc)) (wpm-a64 (cdr ws) (cons (bytes-u32 (car ws)) acc))))
+
+;; n copies of the one-byte string b (x86-64 padding).
+(def- wpm-rep (b n acc)
+  (if (fx<= n 0) (bytes-concat acc) (wpm-rep b (fx- n 1) (cons b acc))))
+
+;; n AArch64 nop words.
+(def- wpm-nops (n acc)
+  (if (fx<= n 0) acc (wpm-nops (fx- n 1) (cons 3573751839 acc))))
+
+;; Code bytes: `ret` init at +0, then at +16 f(x) = x + slot + (k << 3), where slot is the data word at slot-addr,
+;; followed by npad padding bytes (nops) that push the data start past 64 KiB when large.
+(def- wpm-code (a64 k slot-addr npad jitvbase)
+  (if a64
+    (let ((imm19 (fxshr (- slot-addr (+ jitvbase 16)) 2)))
+      (wpm-a64
+        (append
+          (list 3596551104 3573751839 3573751839 3573751839
+                (fxor 1476395009 (fxshl (fxand imm19 524287) 5))
+                2332098560
+                (+ 2432696320 (fxshl (fxshl k 3) 10))
+                3596551104)
+          (wpm-nops (fxshr npad 2) nil))
+        nil))
+    (bytes-concat
+      (list (bytes-byte 195) (wpm-rep (bytes-byte 204) 15 nil)
+            (bytes-byte 72) (bytes-byte 139) (bytes-byte 5) (bytes-u32 (- slot-addr (+ jitvbase 23)))
+            (bytes-byte 72) (bytes-byte 1) (bytes-byte 248)
+            (bytes-byte 72) (bytes-byte 5) (bytes-u32 (fxshl k 3))
+            (bytes-byte 195)
+            (wpm-rep (bytes-byte 144) npad nil)))))
+
+;; Package (total code entry exports roots-lo roots-hi chunks) for f: name, closure and exports table at the data start,
+;; then the 8-byte slot (a tagged fixnum v, or a zero run when v is nil); bad-p overstates total so install rejects it.
+(def- wpm-pkg (a64 k v npad bad-p jitvbase)
+  (let* ((clen (+ 32 npad))
+         (dataoff (fx* 65536 (fx+ 1 (fxshr clen 16))))
+         (dva (+ jitvbase dataoff))
+         (slot (+ dva 96))
+         (code (wpm-code a64 k slot npad jitvbase))
+         (pad (- 0 (- dataoff (len code))))
+         (head (bytes-concat
+                 (list "f" (wpm-rep (bytes-byte 0) 7 nil)
+                       (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 1) (bytes-u64 0) (bytes-u64 7)
+                       (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                       (bytes-u64 0) (bytes-u64 0) (bytes-u64 0))))
+         (tail (if (null v) -8 (bytes-u64 (fxshl v 3)))))
+    (list (if bad-p 40000000 (+ dataoff 104)) dataoff jitvbase (+ dva 48) (+ dva 104) (+ dva 104)
+          (list code pad head tail))))
+
+;; Mock JIT compiler: forms = (k v npad mode); mode 1 rejects the package, mode 2 raises a compile error.
+(def xa-jit-compile (forms symalist jitvbase)
+  (let ((a64 (not (null (assoc "__xa_arch_a64" symalist))))
+        (mode (nth 3 forms)))
+    (if (fx= mode 2)
+      (error "wpm-compile-boom")
+      (wpm-pkg a64 (car forms) (nth 1 forms) (nth 2 forms) (fx= mode 1) jitvbase))))
+
+;; Code padding for iteration i: a 70000-byte unit (data at 128 KiB) follows a small one and precedes small ones.
+(def- wpm-npad (i)
+  (case (fxand i 3)
+    ((1) 70000)
+    ((2) 4)
+    ((3) 200)
+    (else 0)))
+
+;; Runs n mock JIT calls from iteration i (stride 1); returns the number of wrong results.
+(def- wpm-run (i n salt bad) !jit
+  (if (fx>= i n)
+    bad
+    (let* ((k (fxmod (+ (fx* i 37) salt) 500))
+           (v (if (fx= (fxand i 1) 1) (+ 1000 i) nil))
+           (r (xa-jit-call (list k v (wpm-npad i) 0) "f" (list i)))
+           (want (+ i k (if (null v) 0 v))))
+      (wpm-run (fx+ i 1) n salt (if (= r want) bad (fx+ bad 1))))))
+
+;; True when an xa-try result is #(err msg) with msg containing sub.
+(def- wpm-err-p (r sub)
+  (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1)) (fx>= (string-find (at r 1) sub 0) 0)))
+
+;; The three error exits inside xa-try, each followed by a clean call that must reuse a parked region correctly.
+(def- wpm-errors () (!jit !try)
+  (let* ((e1 (xa-try (lambda () (xa-jit-call (list 3 77 0 0) "g" (list 1)))))
+         (c1 (xa-jit-call (list 5 nil 0 0) "f" (list 10)))
+         (e2 (xa-try (lambda () (xa-jit-call (list 3 77 70000 1) "f" (list 1)))))
+         (c2 (xa-jit-call (list 6 nil 0 0) "f" (list 10)))
+         (e3 (xa-try (lambda () (xa-jit-call (list 3 77 0 2) "f" (list 1)))))
+         (c3 (xa-jit-call (list 7 nil 70000 0) "f" (list 10))))
+    (and (wpm-err-p e1 "Function not found") (= c1 15)
+         (wpm-err-p e2 "JIT compilation or mmap failed") (= c2 16)
+         (wpm-err-p e3 "wpm-compile-boom") (= c3 17))))
+
+;; Actor body: 24 mock JIT calls with its own salt, reporting the number of wrong results.
+(def- wpm-actor (parent salt) (!actors !jit)
+  (send parent (wpm-run 0 24 salt 0)))
+
+;; Value of hex digits s[i..j).
+(def- wpm-hex (s i j acc)
+  (if (fx>= i j)
+    acc
+    (let ((c (byte s i)))
+      (wpm-hex s (fx+ i 1) j
+        (+ (* acc 16) (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t 0)))))))
+
+;; (rwx-count exec-anon-count region32-count) over /proc/self/maps lines from i: anonymous executable mappings exclude
+;; file-backed text and the [vdso]/[vsyscall] pages; region32 counts 32 MiB mappings (parked or live JIT regions).
+(def- wpm-scan (s i rwx xan r32)
+  (if (fx>= i (len s))
+    (list rwx xan r32)
+    (let* ((nl (string-find s "\n" i))
+           (e (if (fx< nl 0) (len s) nl))
+           (ln (sub s i e))
+           (dash (string-find ln "-" 0))
+           (sp (string-find ln " " 0))
+           (size (if (and (fx> dash 0) (fx> sp dash)) (- (wpm-hex ln (fx+ dash 1) sp 0) (wpm-hex ln 0 dash 0)) 0))
+           (perm (if (fx> sp 0) (sub ln (fx+ sp 1) (fx+ sp 5)) ""))
+           (anon (and (fx< (string-find ln "/" 0) 0) (fx< (string-find ln "[" 0) 0))))
+      (wpm-scan s (fx+ e 1)
+        (if (fx>= (string-find perm "wx" 0) 0) (fx+ rwx 1) rwx)
+        (if (and anon (fx= (len perm) 4) (equal (sub perm 2 3) "x")) (fx+ xan 1) xan)
+        (if (= size 33554432) (fx+ r32 1) r32)))))
+
+(def main () (!io !fs-ro !jit !try !actors)
+  (let* ((seq (wpm-run 0 48 0 0))
+         (errs (wpm-errors))
+         (me (self))
+         (_a (spawn wpm-actor (list me 101)))
+         (_b (spawn wpm-actor (list me 202)))
+         (_c (spawn wpm-actor (list me 303)))
+         (mainc (wpm-run 0 24 404 0))
+         (rs (list (recv) (recv) (recv)))
+         (after (wpm-run 0 8 505 0))
+         (m (wpm-scan (read-file "/proc/self/maps") 0 0 0 0)))
+    (list seq errs mainc rs after (nth 0 m) (nth 1 m) (fx<= (nth 2 m) 2))))

@@ -25223,8 +25223,9 @@ pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, sy
 }
 
 /// Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
-/// symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
-/// sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+/// symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+/// to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+/// const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
 pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
     let initregs = vec![3, 14, 15];
     let ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None);
@@ -25254,10 +25255,11 @@ pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) ->
     let b3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod3)), objpfx, b2);
     let b4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod3)), objpfx, b3);
     let b5 = xa_rev_prepend(quocode, b4);
+    let b5f = (if al_truthy(sb_p) { b5 } else { xa_asm(b5, call("rt_w2s_jit_init_freeze")) });
     let b6 = if xa_cmod_xcmtops(smod3).is_none() {
-        b5
+        b5f
     } else {
-        xa_asm(b5, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
+        xa_asm(b5f, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
     };
     let b7 = xa_rt_epi_onto(b6);
     cons(smod3, xa_peephole_for_mod(reverse(b7), smod3))

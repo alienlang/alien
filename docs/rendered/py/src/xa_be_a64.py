@@ -29240,6 +29240,7 @@ def xa_be_a64_init_quotes_loop(quos, max_slot, cmod, acc):
 
 # Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
 # for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+# JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
 def xa_be_a64_init_program_ir_as(initlbl, allowskip, cmod, top_fn, fn_lbl_map):
     qr = xa_be_a64_init_quotes_loop(reverse(xa_cmod_xcmquos(cmod)), 0, cmod, None)
     nq0 = nth(0, qr)
@@ -29416,11 +29417,7 @@ def xa_be_a64_init_program_ir_as(initlbl, allowskip, cmod, top_fn, fn_lbl_map):
                         if al_truthy(has_top)
                         else st2b
                     ))
-        )((
-                xa_be_a64_emit([sym("bl"), "rt_freeze_const_globals"], st2)
-                if (al_truthy(allowskip) and (sb_p is None) and al_equal(initlbl, "xa_init_program"))
-                else st2
-            ))
+        )((xa_be_a64_emit([sym("bl"), "rt_freeze_const_globals"], st2) if (al_truthy(allowskip) and (sb_p is None) and al_equal(initlbl, "xa_init_program")) else (xa_be_a64_emit([sym("bl"), "rt_w2s_jit_init_freeze"], st2) if ((allowskip is None) and (sb_p is None)) else st2)))
     )
     return cons(nth(2, st4), reverse(nth(0, st4)))
 

@@ -22582,6 +22582,7 @@
 
 ;; Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
 ;; for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+;; JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
 (def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
   (let* ((qr (xa-be-a64-init-quotes-loop (reverse (xa-cmod-xcmquos cmod)) 0 cmod nil))
          (nq0 (nth 0 qr))
@@ -22642,9 +22643,12 @@
                       (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
                       (xa-be-a64-emit (list 'ret)))
                     st-end))
-                (let* ((st2b (if (and allowskip (null sb-p) (equal initlbl "xa_init_program"))
-                               (xa-be-a64-emit (list 'bl "rt_freeze_const_globals") st2)
-                               st2))
+                (let* ((st2b (cond
+                               ((and allowskip (null sb-p) (equal initlbl "xa_init_program"))
+                                (xa-be-a64-emit (list 'bl "rt_freeze_const_globals") st2))
+                               ((and (null allowskip) (null sb-p))
+                                (xa-be-a64-emit (list 'bl "rt_w2s_jit_init_freeze") st2))
+                               (t st2)))
                        (st3 (if has-top
                               (if (and allowskip (null sb-p))
                                 (->> st2b

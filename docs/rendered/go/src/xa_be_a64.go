@@ -37658,6 +37658,7 @@ func xaBeA64InitQuotesLoop(quos any, maxSlot any, cmod any, acc any) any {
 
 // Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
 // for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
 func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnLblMap any) any {
 	qr := xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0, cmod, nil)
 	nq0 := nth(0, qr)
@@ -37738,7 +37739,15 @@ func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnL
 				return stEnd
 			}
 		} else {
-			st2b := func() any { if (alTruthy(allowskip) && (sbP == nil) && alEqual(initlbl, "xa_init_program")) { return xaBeA64Emit([]any{alSym("bl"), "rt_freeze_const_globals"}, st2) }; return st2 }()
+			st2b := func() any {
+				if (alTruthy(allowskip) && (sbP == nil) && alEqual(initlbl, "xa_init_program")) {
+					return xaBeA64Emit([]any{alSym("bl"), "rt_freeze_const_globals"}, st2)
+				} else if ((allowskip == nil) && (sbP == nil)) {
+					return xaBeA64Emit([]any{alSym("bl"), "rt_w2s_jit_init_freeze"}, st2)
+				} else {
+					return st2
+				}
+			}()
 			st3 := func() any {
 				if alTruthy(hasTop) {
 					if (alTruthy(allowskip) && (sbP == nil)) {

@@ -23644,8 +23644,9 @@ def xa_be_x64_emit_jit(u_irs, init_ir, top_irs, udata, symalist, jitvbase):
     return xa_stream_finish_jit(sst4, xa_be_x64_jit_rewrite_data(udata_n, local_lbls, ext_tbl, None), jitvbase)
 
 # Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
-# symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
-# sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+# symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+# to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+# const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
 def xa_be_x64_jit_init_program_ir(cmod, top_fn, fn_lbl_map):
     initregs = [3, 14, 15]
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
@@ -23675,10 +23676,11 @@ def xa_be_x64_jit_init_program_ir(cmod, top_fn, fn_lbl_map):
     b3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod3)), objpfx, b2)
     b4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod3)), objpfx, b3)
     b5 = xa_rev_prepend(quocode, b4)
+    b5f = (b5 if al_truthy(sb_p) else xa_asm(b5, call("rt_w2s_jit_init_freeze")))
     b6 = (
-        b5
+        b5f
         if (xa_cmod_xcmtops(smod3) is None)
-        else xa_asm(b5, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
+        else xa_asm(b5f, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
     )
     b7 = xa_rt_epi_onto(b6)
     return cons(smod3, xa_peephole_for_mod(reverse(b7), smod3))
