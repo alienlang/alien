@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-7: putting an `any` key into an inferred map holding `(Router !pure)` keys must widen the key type.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def call-all ((rs (list (Router !pure)))) -> i64
+  (if (null rs) 0 (+ (funcall (Router-h (car rs)) 1) (call-all (cdr rs)))))
+
+(def launder ((x any)) -> i64
+  (let* ((m1 (put (make-map) (make-Router inc) 1))
+         (m2 (put m1 x 2)))
+    (call-all (map-keys m2))))
+
+(def main () -> i64 !io (launder (make-Router io-fn)))

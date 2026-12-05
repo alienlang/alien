@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-1c: `at` projection of a 2-arg `(fn (i64) i64)` field out of a mixed `!e` struct must require `!dyn`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct (Mixed !e) (r (Router !e)) (bad (fn (i64) i64)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pc ((bad (fn (i64) i64))) -> i64 (funcall (at (make-Mixed (make-Router inc) bad) 2) 1))
+
+(def main () -> i64 !io (pc (Router-h (make-Router io-fn))))

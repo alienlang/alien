@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-1d: projecting a 2-arg `(fn ...)` out of a mixed `!e` container parameter must require `!dyn`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def (smuggle-param !e) ((p (pair (fn (i64) i64 !e) (fn (i64) i64)))) -> i64 !e (funcall (cdr p) 1))
+
+(def pc ((bad (fn (i64) i64))) -> i64 (smuggle-param (cons inc bad)))
+
+(def main () -> i64 !io (pc (Router-h (make-Router io-fn))))

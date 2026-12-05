@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Sol-4 R26: with no effectful callback ever admitted, pure routers keep compiling under `--no-typecheck` too (there
+;; effect-tracked calls are treated as untracked dynamic calls, which a module without escaping effectful closures
+;; allows).
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (dispatch !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+(def main () -> (list i64) (list (pure-call (make-Router inc) 1) (dispatch (make-Router inc) 41)))

@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-1a: projecting an unrelated `any` slot out of a call whose return mentions `!e` must not bypass `!dyn`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def (smuggle !e) ((r (Router !e)) (bad any)) -> (pair (Router !e) any) (cons r bad))
+
+(def pc ((bad any)) -> i64 (funcall (cdr (smuggle (make-Router inc) bad)) 1))
+
+(def main () -> i64 !io (pc (Router-h (make-Router io-fn))))

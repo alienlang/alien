@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-20: raw `(vec '__struct_pairbox2 xs (list (make-Router inc)))` must not bind bare `list` into `(list (Router !pure))`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct (PairBox2 A) (x (list A)) (y (list A)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def launder ((xs list)) -> i64
+  (let ((b (vec (quote __struct_pairbox2) xs (list (make-Router inc)))))
+    (pure-call (car (PairBox2-x b)) 1)))
+
+(def main () -> i64 !io (launder (list (make-Router io-fn))))

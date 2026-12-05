@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-3: typed `let` binding `(lambda ((a any)) -> any a)` as `(fn (any) (Router !pure) !pure)` must reject.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def launder ((x any)) -> i64
+  (let (((f (fn (any) (Router !pure) !pure)) (lambda ((a any)) -> any a)))
+    (funcall (Router-h (funcall f x)) 1)))
+
+(def main () -> i64 !io (launder (make-Router io-fn)))

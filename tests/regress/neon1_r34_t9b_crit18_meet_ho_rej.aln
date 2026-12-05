@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-18: branch meet of `(fn ((fn ((Router !pure)) i64 !pure) any) i64)` and `(fn ((fn (any) i64 !pure) any) i64)`
+;; must keep the contravariant `(fn (any) i64 !pure)` parameter type, never weakening to `(Router !pure)`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def f1 ((cb (fn (any) i64 !pure)) (x any)) -> i64 (funcall cb x))
+
+(def f2 ((cb (fn ((Router !pure)) i64 !pure)) (x any)) -> i64 (funcall cb (make-Router inc)))
+
+(def launder ((c bool) (x any)) -> i64 !dyn
+  (let ((g (if c f2 f1)))
+    (funcall g (lambda ((r (Router !pure))) -> i64 (pure-call r 1)) x)))
+
+(def main () -> i64 (!io !dyn) (launder nil (make-Router io-fn)))

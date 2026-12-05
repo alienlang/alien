@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-8a: `pfold` with `any` init on an empty list must return `any`, never ignoring `tinit` for `tret`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def launder ((x any)) -> i64
+  (let ((r (pfold (lambda ((n i64)) -> i64 n)
+                  (lambda ((a any) (b i64)) -> (Router !pure) (make-Router inc))
+                  x
+                  (list))))
+    (pure-call r 1)))
+
+(def main () -> i64 !io (launder (make-Router io-fn)))

@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: well-typed generic helpers still instantiate with effect-carrying types, a gradual generic cast stays
+;; legal for ordinary types, and empty inferred maps may be passed or bound where a router map is expected.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (pick A) ((x A) (y A) (c bool)) -> A (if c x y))
+
+(def (first-or A) ((xs (list A)) (d A)) -> A (if (null xs) d (car xs)))
+
+(def (cast-any A) ((x any)) -> A x)
+
+(def count-routes ((m (map str (Router !pure)))) -> i64 (len m))
+
+(def main () -> (list i64)
+  (let (((m (map str (Router !pure))) (make-map)))
+    (list (pure-call (pick (make-Router inc) (make-Router inc) t) 1)
+          (pure-call (first-or (list (make-Router inc)) (make-Router inc)) 2)
+          (+ 1 (cast-any 41))
+          (count-routes (make-map))
+          (count-routes (put m "a" (make-Router inc))))))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-12c: first-class `(funcall make-Router io-fn)` erases `!e` to `!dyn` so it cannot satisfy `(Router !pure)`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def main () -> i64 !io (pure-call (funcall make-Router io-fn) 1))

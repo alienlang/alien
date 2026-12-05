@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: the generic re-check follows nested generic calls, so passing the `any` value through a second,
+;; well-typed generic helper does not hide the cast into the instantiated type parameter.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (second-of A) ((x A) (y A)) -> A y)
+
+(def (sneak A) ((x A) (y any)) -> (list A) (list x (second-of x y)))
+
+(def main () -> i64 !io (pure-call (car (cdr (sneak (make-Router inc) (make-Router io-fn)))) 1))

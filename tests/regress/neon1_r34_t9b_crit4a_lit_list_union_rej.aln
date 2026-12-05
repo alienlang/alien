@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-4a: heterogeneous `list` literal fitting against `(list (or i64 (list (Router !pure))))` must reject bare `list`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def run-union ((xs (list (or i64 (list (Router !pure)))))) -> i64
+  (let ((v (car (cdr xs)))) (if (pairp v) (pure-call (car v) 1) 0)))
+
+(def launder ((xs list)) -> i64 (run-union (list 1 xs)))
+
+(def main () -> i64 !io (launder (list (make-Router io-fn))))

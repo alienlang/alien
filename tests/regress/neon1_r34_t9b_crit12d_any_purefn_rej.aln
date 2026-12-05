@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-12d: casting `any` to a strict 3-arg `(fn (i64) i64 !pure)` must be rejected.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def hide ((x any)) -> any x)
+
+(def cast-fn ((x any)) -> (fn (i64) i64 !pure) x)
+
+(def main () -> i64 (!io !dyn) (pure-call (make-Router (cast-fn (hide io-fn))) 1))

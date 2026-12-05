@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-5a: `Holder2-p` must not narrow `any` to an effect-carrying non-`!e` struct whose inner `!pure` is erased.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct Holder2 (r (Router !pure)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def f ((h any)) -> i64 (if (Holder2-p h) (funcall (Router-h (Holder2-r h)) 1) 0))
+
+(def main () -> i64 !io (f (vec (quote __struct_holder2) (make-Router io-fn))))

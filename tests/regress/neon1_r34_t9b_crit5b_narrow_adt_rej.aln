@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-5b: `HolderD-p` must not narrow `any` to an effect-carrying non-`!e` ADT whose variant payload holds `!pure`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(data HolderD (MkH (r (Router !pure))))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def f ((h any)) -> i64
+  (if (HolderD-p h) (match h ((MkH r) (funcall (Router-h r) 1))) 0))
+
+(def main () -> i64 !io
+  (let ((tag (at (MkH (make-Router inc)) 0))) (f (vec tag (make-Router io-fn)))))

@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-6a: `(append (list (make-Router inc)) xs)` with `xs : (list any)` must not keep element type `(Router !pure)`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def launder ((xs (list any))) -> i64
+  (let ((ys (append (list (make-Router inc)) xs))) (pure-call (car (cdr ys)) 1)))
+
+(def main () -> i64 !io (launder (list (make-Router io-fn))))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-2b: `mv-let` binding `(values any i64)` into a typed `(Router !pure)` slot must reject the erased cast.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def launder ((x any)) -> i64 (mv-let ((r (Router !pure)) (n i64)) (values x 1) (pure-call r n)))
+
+(def main () -> i64 !io (launder (make-Router io-fn)))

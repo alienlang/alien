@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k
+;; Valid effect-parameterized constructs stay accepted: typed mv-let, typed let lambda, append, map keys, pfold,
+;; optional struct predicate narrowing, phantom ADT joins, and legacy `!dyn` route construction.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct Holder2 (r (Router !pure)))
+
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def try-fn ((x i64)) -> i64 !try (+ x (vec-len (xa-try (lambda () x)))))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def test-mvlet ((r0 (Router !pure))) -> i64
+  (mv-let ((r (Router !pure)) (n i64)) (values r0 1) (pure-call r n)))
+
+(def test-let-lam ((r0 (Router !pure))) -> i64
+  (let (((f (fn ((Router !pure)) (Router !pure) !pure)) (lambda ((a (Router !pure))) -> (Router !pure) a)))
+    (pure-call (funcall f r0) 2)))
+
+(def test-append ((r0 (Router !pure))) -> i64
+  (let ((ys (append (list r0) (list (make-Router inc))))) (pure-call (car (cdr ys)) 3)))
+
+(def test-map-keys ((r0 (Router !pure))) -> i64
+  (let* ((m1 (put (make-map) r0 1))
+         (m2 (put m1 (make-Router inc) 2)))
+    (pure-call (car (map-keys m2)) 4)))
+
+(def test-pfold ((r0 (Router !pure))) -> i64
+  (let ((r (pfold (lambda ((n i64)) -> i64 n)
+                  (lambda ((a (Router !pure)) (b i64)) -> (Router !pure) a)
+                  r0
+                  (list 1 2))))
+    (pure-call r 5)))
+
+(def test-opt-narrow ((h (? Holder2))) -> i64
+  (if (Holder2-p h) (pure-call (Holder2-r h) 6) 0))
+
+(def test-nobox-join ((c bool)) -> (Box !try) !try
+  (if c (HBox try-fn) (NoBox 8)))
+
+(def hide ((x any)) -> any x)
+
+(def test-legacy-dyn () -> (Router !dyn) !dyn
+  (make-Router (hide inc)))
+
+(def run-dyn ((r (Router !dyn)) (x i64)) -> i64 !dyn
+  (funcall (Router-h r) x))
+
+(def main () -> (list i64) (!try !dyn)
+  (let ((r0 (make-Router inc)))
+    (list (test-mvlet r0)
+          (test-let-lam r0)
+          (test-append r0)
+          (test-map-keys r0)
+          (test-pfold r0)
+          (test-opt-narrow (make-Holder2 r0))
+          (match (test-nobox-join nil) ((HBox h) (funcall h 0)) ((NoBox n) n))
+          (run-dyn (test-legacy-dyn) 8))))

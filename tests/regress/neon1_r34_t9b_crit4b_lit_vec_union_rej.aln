@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-4b: heterogeneous `vec` literal fitting against `(vec (or i64 (vec (Router !pure))))` must reject bare `vec`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def run-union ((xs (vec (or i64 (vec (Router !pure)))))) -> i64
+  (let ((v (at xs 1))) (if (vecp v) (pure-call (at v 0) 1) 0)))
+
+(def launder ((xs vec)) -> i64 (run-union (vec 1 xs)))
+
+(def main () -> i64 !io (launder (vec (make-Router io-fn))))
