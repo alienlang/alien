@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -84,35 +85,69 @@ static inline void rt_cpu_relax(void) {
 #endif
 }
 
+/* Scoped thread-local SIGBUS guard for mmap-backed table accesses.
+ * Installed once via pthread_once; when armed on a faulting thread, recovers
+ * cleanly via siglongjmp so external truncation or ENOSPC returns ERR_IO
+ * without terminating the daemon. Unarmed faults re-raise the prior handler. */
+static _Thread_local sigjmp_buf g_rt_sigbus_jmp;
+static _Thread_local volatile sig_atomic_t g_rt_sigbus_armed = 0;
+static struct sigaction g_rt_sigbus_prev;
+static pthread_once_t g_rt_sigbus_once = PTHREAD_ONCE_INIT;
+
+static void rt_sigbus_handler(int sig) {
+    if (g_rt_sigbus_armed) {
+        g_rt_sigbus_armed = 0;
+        siglongjmp(g_rt_sigbus_jmp, 1);
+    }
+    sigaction(sig, &g_rt_sigbus_prev, NULL);
+    raise(sig);
+}
+
+static void rt_sigbus_install_impl(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rt_sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGBUS, &sa, &g_rt_sigbus_prev);
+}
+
+static inline void rt_sigbus_init(void) {
+    pthread_once(&g_rt_sigbus_once, rt_sigbus_install_impl);
+}
+
+static inline int rt_sigbus_arm_after_setjmp(int jmp_ret) {
+    if (jmp_ret == 0) {
+        g_rt_sigbus_armed = 1;
+        return 0;
+    }
+    g_rt_sigbus_armed = 0;
+    return 1;
+}
+
+#define RT_SIGBUS_TRY() (rt_sigbus_arm_after_setjmp(sigsetjmp(g_rt_sigbus_jmp, 1)))
+#define RT_SIGBUS_END() do { g_rt_sigbus_armed = 0; } while (0)
+
+static inline bool rt_memcpy_sigbus_guarded(void *dst, const void *src, size_t nbytes) {
+    if (nbytes == 0) return true;
+    rt_sigbus_init();
+    if (RT_SIGBUS_TRY()) return false;
+    memcpy(dst, src, nbytes);
+    RT_SIGBUS_END();
+    return true;
+}
+
 typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
 
 typedef struct RtPool RtPool;
-
-typedef struct {
-    RtPool *pool;
-    int tid;
-    _Atomic uint64_t target_gen;
-    _Atomic bool sleeping;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-} RtPoolWorkerArg;
+typedef struct RtPoolCore RtPoolCore;
 
 struct RtPool {
     bool initialized;
-    _Atomic bool shutdown;
-    _Atomic bool main_waiting;
     int cpu_budget; /* Effective CPU capacity, cached on first use by the dispatch thread. */
     int nthreads;
     int nworkers;
-    int job_nthreads;
-    int expected_done;
-    _Atomic int workers_done;
-    RtPoolTaskFn fn;
-    void *ctx;
-    pthread_mutex_t mu;
-    pthread_cond_t cv_done;
-    pthread_t threads[RT_POOL_MAX_THREADS];
-    RtPoolWorkerArg wargs[RT_POOL_MAX_THREADS];
+    RtPoolCore *core; /* 64-byte aligned dispatch/barrier state, allocated in rt_pool_init. */
 };
 
 /* Dtype codes matching AlienArg */
@@ -452,6 +487,8 @@ typedef struct {
     /* CR1-W3 begin */
     bool arena_owned;
     /* CR1-W3 end */
+    bool is_mmap;
+    bool mmap_writable;
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
@@ -1218,63 +1255,199 @@ static int rt_pool_default_threads(RtPool *p) {
 #endif
 /* CR1-W3 end */
 
+#define RT_POOL_DEFAULT_SPIN_US 220u
+#define RT_POOL_TSAN_DEFAULT_SPIN_US 20u
+#define RT_POOL_MAX_SPIN_US 1000000u
+#define RT_POOL_MAX_SPIN_ITERS 2000000u
+#define RT_POOL_MAIN_YIELD_ITERS 8
+#define RT_POOL_TAG_SHUTDOWN 0xFFu
+
+_Static_assert(RT_POOL_MAX_THREADS <= 30, "RtPool bitmasks must fit in uint32_t");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "RtPool futex words require lock-free 32-bit atomics");
+_Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) &&
+               _Alignof(_Atomic uint32_t) == _Alignof(uint32_t),
+               "RtPool futex words must match uint32_t layout");
+
+typedef struct {
+    _Alignas(64) _Atomic uint64_t done_gen;
+    RtPoolCore *core;
+    int tid;
+} RtPoolWorkerSlot;
+
+/* Cache-line isolated thread-pool core allocated 64-byte aligned via posix_memalign so
+ * embedding RtPool in calloc()-allocated RtState never violates alignment rules. */
+struct RtPoolCore {
+    /* Line 0: job payload + single-word dispatch ((gen << 8) | tag).
+     * Packing fn, ctx, and dispatch on one line delivers all three to waking workers in a
+     * single cross-core coherence transfer while remaining strictly synchronized via
+     * dispatch (release/acquire) going in and slots[t].done_gen (release/acquire) coming out. */
+    _Alignas(64) RtPoolTaskFn fn;
+    void *ctx;
+    _Atomic uint64_t dispatch;
+
+    /* Line 1: slow-path worker park/wake state (untouched on warm spin bursts). */
+    _Alignas(64) _Atomic uint32_t parked_mask;
+    _Atomic uint32_t wake_epoch;
+
+    /* Line 2: slow-path main-thread barrier park/wake state (untouched on warm bursts). */
+    _Alignas(64) _Atomic uint32_t main_waiting;
+    _Atomic uint32_t done_epoch;
+
+    /* Lines 3..: per-worker private completion cache lines (zero inter-worker RMW contention). */
+    _Alignas(64) RtPoolWorkerSlot slots[RT_POOL_MAX_THREADS];
+
+    /* Cold metadata owned by the dispatch thread (read-only by workers after init). */
+    _Alignas(64) uint64_t cur_gen;
+    int worker_spin_iters;
+    int main_spin_iters;
+    pthread_t threads[RT_POOL_MAX_THREADS];
+};
+
+_Static_assert(_Alignof(RtPoolCore) == 64 && (sizeof(RtPoolCore) % 64u) == 0u,
+               "RtPoolCore must be 64-byte aligned");
+
+static inline void rt_pool_futex_wait_bitset(_Atomic uint32_t *uaddr, uint32_t expected,
+                                             uint32_t bitset) {
+    (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAIT_BITSET_PRIVATE,
+                  expected, NULL, NULL, bitset);
+}
+
+static inline void rt_pool_futex_wake_bitset(_Atomic uint32_t *uaddr, int count,
+                                             uint32_t bitset) {
+    (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAKE_BITSET_PRIVATE,
+                  count, NULL, NULL, bitset);
+}
+
+static inline void rt_pool_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected) {
+    (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+static inline void rt_pool_futex_wake(_Atomic uint32_t *uaddr, int count) {
+    (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+}
+
+static uint64_t rt_pool_spin_us(void) {
+    const char *env = getenv("ALIEN_ML_POOL_SPIN_US");
+    if (env && env[0] != '\0') {
+        uint64_t us = 0;
+        if (rt_parse_u64(env, &us)) {
+            return us > RT_POOL_MAX_SPIN_US ? RT_POOL_MAX_SPIN_US : us;
+        }
+    }
 #if defined(RT_HAS_TSAN)
-#define RT_POOL_WORKER_SPIN_ITERS 0
-#define RT_POOL_MAIN_SPIN_ITERS 0
+    return RT_POOL_TSAN_DEFAULT_SPIN_US;
 #else
-#define RT_POOL_WORKER_SPIN_ITERS 3000
-#define RT_POOL_MAIN_SPIN_ITERS 1500
+    return RT_POOL_DEFAULT_SPIN_US;
 #endif
+}
+
+/* One-time micro-calibration of (rt_cpu_relax + acquire load) so ALIEN_ML_POOL_SPIN_US maps
+ * accurately to wall-clock microseconds across Zen, Skylake, ARM64, and sanitizer builds
+ * without calling clock_gettime inside the hot spin loop. */
+static int rt_pool_calibrate_spin_iters(uint64_t spin_us) {
+    if (spin_us == 0u) return 0;
+    if (spin_us > RT_POOL_MAX_SPIN_US) spin_us = RT_POOL_MAX_SPIN_US;
+
+    _Atomic uint64_t probe = 0;
+    int64_t best_ns = INT64_MAX;
+    for (int trial = 0; trial < 3; ++trial) {
+        struct timespec t0, t1;
+        if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+            best_ns = 0;
+            break;
+        }
+        uint64_t sink = 0;
+        for (int i = 0; i < 128; ++i) {
+            rt_cpu_relax();
+            sink += atomic_load_explicit(&probe, memory_order_acquire);
+        }
+        if (sink != 0u) atomic_store_explicit(&probe, sink, memory_order_relaxed);
+        if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
+            best_ns = 0;
+            break;
+        }
+        int64_t dt = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000LL +
+                     (int64_t)(t1.tv_nsec - t0.tv_nsec);
+        if (dt > 0 && dt < best_ns) best_ns = dt;
+    }
+
+    uint64_t iter_ns = 32u;
+    if (best_ns > 0 && best_ns < INT64_MAX) {
+        uint64_t measured = (uint64_t)best_ns / 128u;
+        if (measured < 2u) measured = 2u;
+        if (measured > 10000u) measured = 10000u;
+        iter_ns = measured;
+    }
+    uint64_t target_ns = spin_us * 1000u;
+    uint64_t iters = (target_ns + iter_ns - 1u) / iter_ns;
+    if (iters < 1u) iters = 1u;
+    if (iters > RT_POOL_MAX_SPIN_ITERS) iters = RT_POOL_MAX_SPIN_ITERS;
+    return (int)iters;
+}
 
 static void *rt_pool_worker_main(void *arg) {
-    RtPoolWorkerArg *wa = (RtPoolWorkerArg *)arg;
-    RtPool *p = wa->pool;
-    int tid = wa->tid;
-    uint64_t my_gen = 0;
+    RtPoolWorkerSlot *sl = (RtPoolWorkerSlot *)arg;
+    RtPoolCore *c = sl->core;
+    const int tid = sl->tid;
+    const uint32_t my_bit = 1u << (unsigned)tid;
+    const int spin_limit = c->worker_spin_iters;
+    uint64_t my_dispatch = 0;
 
     for (;;) {
-        uint64_t gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
-        bool stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
-        if (!stop && gen == my_gen) {
-            for (int spin = 0; spin < RT_POOL_WORKER_SPIN_ITERS; ++spin) {
+        uint64_t w = atomic_load_explicit(&c->dispatch, memory_order_acquire);
+        uint32_t tag = (uint32_t)(w & 0xFFu);
+        if (w == my_dispatch || (tag != RT_POOL_TAG_SHUTDOWN && (uint32_t)tid >= tag)) {
+            my_dispatch = w;
+            /* Phase 1: bounded pause-spin so back-to-back dispatches wake in ~1 us.
+             * Jobs that do not include tid advance my_dispatch without resetting the spin
+             * budget so unused workers still park cleanly at 0% idle CPU. */
+            for (int spin = 0; spin < spin_limit; ++spin) {
                 rt_cpu_relax();
-                gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
-                stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
-                if (stop || gen != my_gen) break;
-            }
-        }
-        if (!stop && gen == my_gen) {
-            pthread_mutex_lock(&wa->mu);
-            atomic_store_explicit(&wa->sleeping, true, memory_order_seq_cst);
-            while (!atomic_load_explicit(&p->shutdown, memory_order_seq_cst) &&
-                   atomic_load_explicit(&wa->target_gen, memory_order_seq_cst) == my_gen) {
-                pthread_cond_wait(&wa->cv, &wa->mu);
-            }
-            atomic_store_explicit(&wa->sleeping, false, memory_order_seq_cst);
-            gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
-            stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
-            pthread_mutex_unlock(&wa->mu);
-        }
-        if (stop) break;
-
-        my_gen = gen;
-        RtPoolTaskFn fn = p->fn;
-        void *ctx = p->ctx;
-        int job_nt = p->job_nthreads;
-        int expect = p->expected_done;
-
-        if (tid < job_nt && fn) {
-            fn(ctx, tid, job_nt);
-        }
-
-        if (atomic_fetch_add_explicit(&p->workers_done, 1, memory_order_seq_cst) + 1 == expect) {
-            if (atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
-                pthread_mutex_lock(&p->mu);
-                if (atomic_load_explicit(&p->main_waiting, memory_order_relaxed)) {
-                    pthread_cond_signal(&p->cv_done);
+                w = atomic_load_explicit(&c->dispatch, memory_order_acquire);
+                if (w != my_dispatch) {
+                    tag = (uint32_t)(w & 0xFFu);
+                    if (tag == RT_POOL_TAG_SHUTDOWN || (uint32_t)tid < tag) break;
+                    my_dispatch = w;
                 }
-                pthread_mutex_unlock(&p->mu);
             }
+        }
+
+        /* Phase 2: Dekker-verified futex park (0.0% idle CPU, zero lost wakeups). */
+        if (w == my_dispatch || (tag != RT_POOL_TAG_SHUTDOWN && (uint32_t)tid >= tag)) {
+            my_dispatch = w;
+            for (;;) {
+                uint32_t ep = atomic_load_explicit(&c->wake_epoch, memory_order_acquire);
+                atomic_fetch_or_explicit(&c->parked_mask, my_bit, memory_order_seq_cst);
+                w = atomic_load_explicit(&c->dispatch, memory_order_seq_cst);
+                if (w != my_dispatch) {
+                    tag = (uint32_t)(w & 0xFFu);
+                    if (tag == RT_POOL_TAG_SHUTDOWN || (uint32_t)tid < tag) break;
+                    my_dispatch = w;
+                    continue;
+                }
+                rt_pool_futex_wait_bitset(&c->wake_epoch, ep, my_bit);
+                w = atomic_load_explicit(&c->dispatch, memory_order_acquire);
+                if (w != my_dispatch) {
+                    tag = (uint32_t)(w & 0xFFu);
+                    if (tag == RT_POOL_TAG_SHUTDOWN || (uint32_t)tid < tag) break;
+                    my_dispatch = w;
+                }
+            }
+            atomic_fetch_and_explicit(&c->parked_mask, ~my_bit, memory_order_acq_rel);
+        }
+
+        if (tag == RT_POOL_TAG_SHUTDOWN) break;
+        my_dispatch = w;
+
+        RtPoolTaskFn fn = c->fn;
+        void *ctx = c->ctx;
+        if (fn) fn(ctx, tid, (int)tag);
+
+        /* Publish private completion gen with SC Dekker check against main_waiting. */
+        atomic_store_explicit(&sl->done_gen, w >> 8, memory_order_seq_cst);
+        if (__builtin_expect(atomic_load_explicit(&c->main_waiting, memory_order_seq_cst) != 0u, 0)) {
+            atomic_fetch_add_explicit(&c->done_epoch, 1u, memory_order_seq_cst);
+            rt_pool_futex_wake(&c->done_epoch, 1);
         }
     }
     return NULL;
@@ -1283,13 +1456,7 @@ static void *rt_pool_worker_main(void *arg) {
 static void rt_pool_init(RtPool *p) {
     if (p->initialized) return;
     p->initialized = true;
-    atomic_store_explicit(&p->shutdown, false, memory_order_relaxed);
-    atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
-    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
-    p->job_nthreads = 1;
-    p->expected_done = 0;
-    p->fn = NULL;
-    p->ctx = NULL;
+    p->core = NULL;
 
     int nt = rt_pool_default_threads(p);
     if (nt <= 1) {
@@ -1298,43 +1465,43 @@ static void rt_pool_init(RtPool *p) {
         return;
     }
 
-    if (pthread_mutex_init(&p->mu, NULL) != 0) {
+    void *mem = NULL;
+    if (posix_memalign(&mem, 64u, sizeof(RtPoolCore)) != 0 || !mem) {
         p->nthreads = 1;
         p->nworkers = 0;
         return;
     }
-    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
-        pthread_mutex_destroy(&p->mu);
-        p->nthreads = 1;
-        p->nworkers = 0;
-        return;
-    }
+    RtPoolCore *c = (RtPoolCore *)mem;
+    memset(c, 0, sizeof(*c));
+    int spin_iters = rt_pool_calibrate_spin_iters(rt_pool_spin_us());
+    c->worker_spin_iters = spin_iters;
+    c->main_spin_iters = spin_iters;
+    atomic_store_explicit(&c->dispatch, 0u, memory_order_relaxed);
+    atomic_store_explicit(&c->parked_mask, 0u, memory_order_relaxed);
+    atomic_store_explicit(&c->wake_epoch, 0u, memory_order_relaxed);
+    atomic_store_explicit(&c->main_waiting, 0u, memory_order_relaxed);
+    atomic_store_explicit(&c->done_epoch, 0u, memory_order_relaxed);
 
     int created = 0;
     for (int t = 1; t < nt; ++t) {
-        RtPoolWorkerArg *wa = &p->wargs[t];
-        wa->pool = p;
-        wa->tid = t;
-        atomic_store_explicit(&wa->target_gen, 0, memory_order_relaxed);
-        atomic_store_explicit(&wa->sleeping, false, memory_order_relaxed);
-        if (pthread_mutex_init(&wa->mu, NULL) != 0) break;
-        if (pthread_cond_init(&wa->cv, NULL) != 0) {
-            pthread_mutex_destroy(&wa->mu);
-            break;
-        }
-        if (pthread_create(&p->threads[t], NULL, rt_pool_worker_main, wa) != 0) {
-            pthread_cond_destroy(&wa->cv);
-            pthread_mutex_destroy(&wa->mu);
+        RtPoolWorkerSlot *sl = &c->slots[t];
+        sl->core = c;
+        sl->tid = t;
+        atomic_store_explicit(&sl->done_gen, 0u, memory_order_relaxed);
+        if (pthread_create(&c->threads[t], NULL, rt_pool_worker_main, sl) != 0) {
             break;
         }
         created++;
     }
+    if (created == 0) {
+        free(c);
+        p->nworkers = 0;
+        p->nthreads = 1;
+        return;
+    }
+    p->core = c;
     p->nworkers = created;
     p->nthreads = created + 1;
-    if (created == 0) {
-        pthread_cond_destroy(&p->cv_done);
-        pthread_mutex_destroy(&p->mu);
-    }
 }
 
 static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {
@@ -1346,75 +1513,93 @@ static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) 
     if (!p->initialized) {
         rt_pool_init(p);
     }
-    if (p->nworkers <= 0) {
+    if (p->nworkers <= 0 || !p->core) {
         fn(ctx, 0, 1);
         return;
     }
     int nt = max_threads < p->nthreads ? max_threads : p->nthreads;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
     if (nt <= 1) {
         fn(ctx, 0, 1);
         return;
     }
 
-    int expect = nt - 1;
-    p->fn = fn;
-    p->ctx = ctx;
-    p->job_nthreads = nt;
-    p->expected_done = expect;
-    atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
-    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
+    RtPoolCore *c = p->core;
+    c->fn = fn;
+    c->ctx = ctx;
+    c->cur_gen++;
+    const uint64_t gen = c->cur_gen;
+    const uint64_t next_dispatch = (gen << 8) | (uint64_t)(unsigned)nt;
+    const uint32_t active_mask = ((1u << (unsigned)nt) - 1u) & ~1u;
 
-    for (int t = 1; t < nt; ++t) {
-        RtPoolWorkerArg *wa = &p->wargs[t];
-        atomic_fetch_add_explicit(&wa->target_gen, 1, memory_order_seq_cst);
-        if (atomic_load_explicit(&wa->sleeping, memory_order_seq_cst)) {
-            pthread_mutex_lock(&wa->mu);
-            pthread_cond_signal(&wa->cv);
-            pthread_mutex_unlock(&wa->mu);
-        }
+    /* Publish job to all workers in one cache-line write; Dekker-check parked_mask. */
+    atomic_store_explicit(&c->dispatch, next_dispatch, memory_order_seq_cst);
+    if (__builtin_expect((atomic_load_explicit(&c->parked_mask, memory_order_seq_cst) & active_mask) != 0u, 0)) {
+        atomic_fetch_add_explicit(&c->wake_epoch, 1u, memory_order_seq_cst);
+        rt_pool_futex_wake_bitset(&c->wake_epoch, INT_MAX, active_mask);
     }
 
     fn(ctx, 0, nt);
 
-    int done = atomic_load_explicit(&p->workers_done, memory_order_acquire);
-    if (done < expect) {
-        for (int spin = 0; spin < RT_POOL_MAIN_SPIN_ITERS; ++spin) {
+    /* MLP bitmask sweep over private done_gen lines: issues all worker completion loads
+     * concurrently instead of stalling serially on one worker cache line at a time. */
+    uint32_t pending = active_mask;
+    int spin_left = c->main_spin_iters;
+    int yield_left = spin_left > 0 ? RT_POOL_MAIN_YIELD_ITERS : 0;
+    while (pending != 0u) {
+        uint32_t m = pending;
+        while (m != 0u) {
+            int t = __builtin_ctz(m);
+            m &= m - 1u;
+            if (atomic_load_explicit(&c->slots[t].done_gen, memory_order_acquire) == gen) {
+                pending &= ~(1u << (unsigned)t);
+            }
+        }
+        if (pending == 0u) return;
+        if (spin_left > 0) {
+            --spin_left;
             rt_cpu_relax();
-            done = atomic_load_explicit(&p->workers_done, memory_order_acquire);
-            if (done >= expect) break;
+            continue;
         }
-    }
-    if (done < expect) {
-        pthread_mutex_lock(&p->mu);
-        atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
-        while (atomic_load_explicit(&p->workers_done, memory_order_seq_cst) < expect) {
-            pthread_cond_wait(&p->cv_done, &p->mu);
+        if (yield_left > 0) {
+            --yield_left;
+            sched_yield();
+            continue;
         }
-        atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
-        pthread_mutex_unlock(&p->mu);
+        /* Slow path: Dekker-verified park on done_epoch until remaining workers finish. */
+        uint32_t ep = atomic_load_explicit(&c->done_epoch, memory_order_acquire);
+        atomic_store_explicit(&c->main_waiting, 1u, memory_order_seq_cst);
+        m = pending;
+        while (m != 0u) {
+            int t = __builtin_ctz(m);
+            m &= m - 1u;
+            if (atomic_load_explicit(&c->slots[t].done_gen, memory_order_seq_cst) == gen) {
+                pending &= ~(1u << (unsigned)t);
+            }
+        }
+        if (pending != 0u) {
+            rt_pool_futex_wait(&c->done_epoch, ep);
+        }
+        atomic_store_explicit(&c->main_waiting, 0u, memory_order_relaxed);
     }
 }
 
 static void rt_pool_destroy(RtPool *p) {
     if (!p || !p->initialized) return;
-    if (p->nworkers > 0) {
-        atomic_store_explicit(&p->shutdown, true, memory_order_seq_cst);
+    RtPoolCore *c = p->core;
+    if (c && p->nworkers > 0) {
+        c->cur_gen++;
+        uint64_t stop_word = (c->cur_gen << 8) | (uint64_t)RT_POOL_TAG_SHUTDOWN;
+        atomic_store_explicit(&c->dispatch, stop_word, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&c->wake_epoch, 1u, memory_order_seq_cst);
+        rt_pool_futex_wake_bitset(&c->wake_epoch, INT_MAX, FUTEX_BITSET_MATCH_ANY);
         for (int t = 1; t <= p->nworkers; ++t) {
-            RtPoolWorkerArg *wa = &p->wargs[t];
-            pthread_mutex_lock(&wa->mu);
-            pthread_cond_signal(&wa->cv);
-            pthread_mutex_unlock(&wa->mu);
+            pthread_join(c->threads[t], NULL);
         }
-        for (int t = 1; t <= p->nworkers; ++t) {
-            pthread_join(p->threads[t], NULL);
-            pthread_cond_destroy(&p->wargs[t].cv);
-            pthread_mutex_destroy(&p->wargs[t].mu);
-        }
-        pthread_cond_destroy(&p->cv_done);
-        pthread_mutex_destroy(&p->mu);
     }
+    free(c);
+    p->core = NULL;
     p->initialized = false;
-    atomic_store_explicit(&p->shutdown, false, memory_order_relaxed);
     p->nworkers = 0;
     p->nthreads = 0;
 }
