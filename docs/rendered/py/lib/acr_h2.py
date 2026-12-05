@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 41 structs | 95 effectful]
+# [Alien pure view (python) | 226 fns, 39 structs | 96 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -157,6 +157,7 @@ class AcrH2__HpackCtx:
     proto_max_size: int
     huff: AcrH2__H2HuffTable
     pending_upd: int
+    static_names: dict[str, int]
 
 # Result of decoding an HPACK header block.
 @dataclass(frozen=True)
@@ -675,23 +676,6 @@ class AcrH2__HuffTrieAcc:
     syms: list[int]
     alloc: int
 
-# Result of flushing complete bytes from the Huffman bit accumulator.
-@dataclass(frozen=True)
-class AcrH2__HuffFlushRes:
-    acc: int
-    nbits: int
-    out: list[str]
-
-# Result of decoding 8 bits of one Huffman input octet.
-@dataclass(frozen=True)
-class AcrH2__HuffDecStep:
-    ok: bool
-    node: int
-    bits_in_sym: int
-    all_ones: bool
-    out: list[str]
-    count: int
-
 # Result of one round-robin pass draining pending outbound DATA frames.
 @dataclass(frozen=True)
 class AcrH2__DrainPassRes:
@@ -716,22 +700,15 @@ def acr_h2__acr_h2_preface() -> str:
 def acr_h2__u16_be(v: int) -> str:
     return bytes_concat([bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
 
-# Encode an unsigned 24-bit integer as 3 big-endian bytes.
+# Reverse an unsigned 32-bit word for network-order reads and writes.
 # local
-def acr_h2__u24_be(v: int) -> str:
-    return bytes_concat([bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
+def acr_h2__swap_u32(v: int) -> int:
+    return (al_wrap(((v & 255) << 24)) | (al_wrap(((v & 65280) << 8)) | (((v >> 8) & 65280) | ((v >> 24) & 255))))
 
 # Encode an unsigned 32-bit integer as 4 big-endian bytes.
 # local
 def acr_h2__u32_be(v: int) -> str:
-    return bytes_concat(
-        [
-            bytes_byte(((v >> 24) & 255)),
-            bytes_byte(((v >> 16) & 255)),
-            bytes_byte(((v >> 8) & 255)),
-            bytes_byte((v & 255))
-        ]
-    )
+    return bytes_u32(acr_h2__swap_u32(v))
 
 # Read an unsigned 16-bit big-endian integer from s at offset off.
 # local
@@ -746,7 +723,7 @@ def acr_h2__read_u24_be(s: str, off: int) -> int:
 # Read an unsigned 32-bit big-endian integer from s at offset off.
 # local
 def acr_h2__read_u32_be(s: str, off: int) -> int:
-    return (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
+    return acr_h2__swap_u32(bytes_u32_at(s, off))
 
 # Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off.
 # local
@@ -794,15 +771,7 @@ def acr_h2__fx_max(a: int, b: int) -> int:
 def acr_h2__acr_h2_encode_frame(ftype: int, flags: int, stream_id: int, payload: str) -> str:
     plen = al_len(payload)
     sid = (stream_id & 2147483647)
-    return bytes_concat(
-        [
-            acr_h2__u24_be(plen),
-            bytes_byte((ftype & 255)),
-            bytes_byte((flags & 255)),
-            acr_h2__u32_be(sid),
-            payload
-        ]
-    )
+    return (acr_h2__u32_be((al_wrap(((plen & 16777215) << 8)) | (ftype & 255))) + bytes_byte((flags & 255)) + acr_h2__u32_be(sid) + payload)
 
 # Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid.
 # local
@@ -1396,35 +1365,36 @@ def acr_h2__build_huff_table() -> AcrH2__H2HuffTable:
         acr_h2__hufftrieacc_syms(tacc)
     )
 
-# Flush all complete 8-bit octets from bit accumulator acc (nbits high-to-low) into out.
+# Drain the up-to-four trailing bytes (lowest byte first) and join output once.
 # local
-def acr_h2__huff_flush_bytes(acc: int, nbits: int, out: list[str]) -> AcrH2__HuffFlushRes:
-    if (nbits < 8):
-        return acr_h2__make_huffflushres(acc, nbits, out)
+def acr_h2__huff_finish(word: int, n: int, out: list[str]) -> str:
+    if al_num_eq(n, 0):
+        return bytes_concat(reverse(out))
     else:
-        rem = al_wrap((nbits - 8))
-        oct = ((acc >> (rem & 63)) & 255)
-        mask = al_wrap((al_wrap((1 << (rem & 63))) - 1))
-        return acr_h2__huff_flush_bytes((acc & mask), rem, cons(bytes_byte(oct), out))
+        return acr_h2__huff_finish((word >> 8), al_wrap((n - 1)), cons(bytes_byte(word), out))
 
-# Encode bytes s[i..n) using the RFC 7541 Huffman table, padding final partial octet with 1-bits.
+# Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
 # local
 def acr_h2__huff_encode_loop(s: str, i: int, n: int, codes: list[int], lens: list[int], acc: int, nbits: int, out: list[str]) -> str:
     if (i >= n):
-        if al_num_eq(nbits, 0):
-            return bytes_concat(reverse(out))
+        pad = (al_wrap((0 - nbits)) & 7)
+        tail_2 = (al_wrap((acc << (pad & 63))) | al_wrap((al_wrap((1 << (pad & 63))) - 1)))
+        bits = al_wrap((nbits + pad))
+        if al_num_eq(bits, 0):
+            return acr_h2__huff_finish(0, 0, out)
         else:
-            pad = al_wrap((8 - nbits))
-            final_oct = (al_wrap((acc << (pad & 63))) | al_wrap((al_wrap((1 << (pad & 63))) - 1)))
-            return bytes_concat(reverse(cons(bytes_byte(final_oct), out)))
+            return acr_h2__huff_finish(acr_h2__swap_u32(al_wrap((tail_2 << (al_wrap((32 - bits)) & 63)))), (bits >> 3), out)
     else:
         b = al_at(s, i)
-        c = al_vec_ref(codes, b)
         bl = al_at(lens, b)
-        acc1 = (al_wrap((acc << (bl & 63))) | c)
+        acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b))
         nb1 = al_wrap((nbits + bl))
-        fl = acr_h2__huff_flush_bytes(acc1, nb1, out)
-        return acr_h2__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acr_h2__huffflushres_acc(fl), acr_h2__huffflushres_nbits(fl), acr_h2__huffflushres_out(fl))
+        if (nb1 < 32):
+            return acr_h2__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
+        else:
+            rem = al_wrap((nb1 - 32))
+            word = ((acc1 >> (rem & 63)) & 4294967295)
+            return acr_h2__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons(acr_h2__u32_be(word), out))
 
 # Encode s using a prebuilt RFC 7541 Appendix B Huffman table.
 # local
@@ -1435,53 +1405,44 @@ def acr_h2__huff_encode_with_table(ht: AcrH2__H2HuffTable, s: str) -> str:
 def acr_h2__acr_h2_huffman_encode(s: str) -> str:
     return acr_h2__huff_encode_with_table(acr_h2__build_huff_table(), s)
 
-# Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
-# as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
+# Traverse the trie within each input byte, carrying scalar state across byte boundaries.
+# Check the output limit before accepting each symbol, even when the word is not yet flushed.
 # local
-def acr_h2__huff_dec_byte_bits(oct: int, bit_idx: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str], count: int, limit: int) -> AcrH2__HuffDecStep:
+def acr_h2__huff_decode_loop(s: str, i: int, n: int, oct: int, bit_idx: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], word: int, out: list[str], count: int, limit: int) -> AcrH2__HpackStrRes:
     if (bit_idx < 0):
-        return acr_h2__make_huffdecstep(True, node, bits_in_sym, all_ones, out, count)
+        if (i >= n):
+            if ((bits_in_sym <= 7) and (al_num_eq(bits_in_sym, 0) or al_truthy(all_ones))):
+                return AcrH2__HpackStrOk(acr_h2__huff_finish(word, (count & 3), out), n)
+            else:
+                return AcrH2__HpackStrErr("invalid HPACK Huffman string")
+        else:
+            return acr_h2__huff_decode_loop(s, al_wrap((i + 1)), n, al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, word, out, count, limit)
     else:
         b = ((oct >> (bit_idx & 63)) & 1)
         next = (al_vec_ref(left, node) if al_num_eq(b, 0) else al_vec_ref(right, node))
+        bit1 = al_wrap((bit_idx - 1))
         if (next < 0):
-            return acr_h2__make_huffdecstep(None, 0, 0, None, None, 0)
+            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
         else:
-            sym_2 = al_vec_ref(syms, next)
-            ao1 = (al_bool(al_num_eq(b, 1)) if al_truthy(all_ones) else None)
-            if al_num_eq(sym_2, 256):
-                return acr_h2__make_huffdecstep(None, 0, 0, None, None, 0)
-            elif (sym_2 >= 0):
-                if (count >= limit):
-                    return acr_h2__make_huffdecstep(None, 0, 0, None, None, -1)
-                else:
-                    return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, True, left, right, syms, cons(bytes_byte(sym_2), out), al_wrap((count + 1)), limit)
+            symbol = al_vec_ref(syms, next)
+            if al_num_eq(symbol, 256):
+                return AcrH2__HpackStrErr("invalid HPACK Huffman string")
+            elif (symbol < 0):
+                return acr_h2__huff_decode_loop(s, i, n, oct, bit1, next, al_wrap((bits_in_sym + 1)), (al_bool(al_num_eq(b, 1)) if al_truthy(all_ones) else None), left, right, syms, word, out, count, limit)
+            elif (count >= limit):
+                return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
             else:
-                return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out, count, limit)
-
-# Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
-# Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
-# so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
-# local
-def acr_h2__huff_decode_loop(s: str, i: int, n: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str], count: int, limit: int) -> AcrH2__HpackStrRes:
-    if (i >= n):
-        if ((bits_in_sym <= 7) and (al_num_eq(bits_in_sym, 0) or al_truthy(all_ones))):
-            return AcrH2__HpackStrOk(bytes_concat(reverse(out)), n)
-        else:
-            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
-    else:
-        st = acr_h2__huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out, count, limit)
-        if al_truthy(acr_h2__huffdecstep_ok(st)):
-            return acr_h2__huff_decode_loop(s, al_wrap((i + 1)), n, acr_h2__huffdecstep_node(st), acr_h2__huffdecstep_bits_in_sym(st), acr_h2__huffdecstep_all_ones(st), left, right, syms, acr_h2__huffdecstep_out(st), acr_h2__huffdecstep_count(st), limit)
-        elif (acr_h2__huffdecstep_count(st) < 0):
-            return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
-        else:
-            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
+                slot = (count & 3)
+                word1 = (word | al_wrap((symbol << (al_wrap((slot << 3)) & 63))))
+                if al_num_eq(slot, 3):
+                    return acr_h2__huff_decode_loop(s, i, n, oct, bit1, 0, 0, True, left, right, syms, 0, cons(bytes_u32(word1), out), al_wrap((count + 1)), limit)
+                else:
+                    return acr_h2__huff_decode_loop(s, i, n, oct, bit1, 0, 0, True, left, right, syms, word1, out, al_wrap((count + 1)), limit)
 
 # Decode directly from a checked input range, allowing at most limit decoded bytes.
 # local
 def acr_h2__huff_decode_bounded(ht: AcrH2__H2HuffTable, s: str, start: int, end: int, limit: int) -> AcrH2__HpackStrRes:
-    return acr_h2__huff_decode_loop(s, start, end, 0, 0, True, acr_h2__h2hufftable_trie_left(ht), acr_h2__h2hufftable_trie_right(ht), acr_h2__h2hufftable_trie_sym(ht), None, 0, limit)
+    return acr_h2__huff_decode_loop(s, start, end, 0, -1, 0, 0, True, acr_h2__h2hufftable_trie_left(ht), acr_h2__h2hufftable_trie_right(ht), acr_h2__h2hufftable_trie_sym(ht), 0, None, 0, limit)
 
 # Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
 # local
@@ -1496,133 +1457,18 @@ def acr_h2__huff_decode_with_table(ht: AcrH2__H2HuffTable, s: str) -> str | None
 def acr_h2__acr_h2_huffman_decode(s: str) -> str | None:
     return acr_h2__huff_decode_with_table(acr_h2__build_huff_table(), s)
 
-# Look up 1-based index idx (1..61) in the RFC 7541 Appendix A static table.
+# RFC 7541 Appendix A in wire-index order; slot zero is not a valid index.
 # local
-def acr_h2__hpack_static_get(idx: int) -> tuple[str, str] | None:
-    if al_num_eq(idx, 1):
-        return cons(":authority", "")
-    elif al_num_eq(idx, 2):
-        return cons(":method", "GET")
-    elif al_num_eq(idx, 3):
-        return cons(":method", "POST")
-    elif al_num_eq(idx, 4):
-        return cons(":path", "/")
-    elif al_num_eq(idx, 5):
-        return cons(":path", "/index.html")
-    elif al_num_eq(idx, 6):
-        return cons(":scheme", "http")
-    elif al_num_eq(idx, 7):
-        return cons(":scheme", "https")
-    elif al_num_eq(idx, 8):
-        return cons(":status", "200")
-    elif al_num_eq(idx, 9):
-        return cons(":status", "204")
-    elif al_num_eq(idx, 10):
-        return cons(":status", "206")
-    elif al_num_eq(idx, 11):
-        return cons(":status", "304")
-    elif al_num_eq(idx, 12):
-        return cons(":status", "400")
-    elif al_num_eq(idx, 13):
-        return cons(":status", "404")
-    elif al_num_eq(idx, 14):
-        return cons(":status", "500")
-    elif al_num_eq(idx, 15):
-        return cons("accept-charset", "")
-    elif al_num_eq(idx, 16):
-        return cons("accept-encoding", "gzip, deflate")
-    elif al_num_eq(idx, 17):
-        return cons("accept-language", "")
-    elif al_num_eq(idx, 18):
-        return cons("accept-ranges", "")
-    elif al_num_eq(idx, 19):
-        return cons("accept", "")
-    elif al_num_eq(idx, 20):
-        return cons("access-control-allow-origin", "")
-    elif al_num_eq(idx, 21):
-        return cons("age", "")
-    elif al_num_eq(idx, 22):
-        return cons("allow", "")
-    elif al_num_eq(idx, 23):
-        return cons("authorization", "")
-    elif al_num_eq(idx, 24):
-        return cons("cache-control", "")
-    elif al_num_eq(idx, 25):
-        return cons("content-disposition", "")
-    elif al_num_eq(idx, 26):
-        return cons("content-encoding", "")
-    elif al_num_eq(idx, 27):
-        return cons("content-language", "")
-    elif al_num_eq(idx, 28):
-        return cons("content-length", "")
-    elif al_num_eq(idx, 29):
-        return cons("content-location", "")
-    elif al_num_eq(idx, 30):
-        return cons("content-range", "")
-    elif al_num_eq(idx, 31):
-        return cons("content-type", "")
-    elif al_num_eq(idx, 32):
-        return cons("cookie", "")
-    elif al_num_eq(idx, 33):
-        return cons("date", "")
-    elif al_num_eq(idx, 34):
-        return cons("etag", "")
-    elif al_num_eq(idx, 35):
-        return cons("expect", "")
-    elif al_num_eq(idx, 36):
-        return cons("expires", "")
-    elif al_num_eq(idx, 37):
-        return cons("from", "")
-    elif al_num_eq(idx, 38):
-        return cons("host", "")
-    elif al_num_eq(idx, 39):
-        return cons("if-match", "")
-    elif al_num_eq(idx, 40):
-        return cons("if-modified-since", "")
-    elif al_num_eq(idx, 41):
-        return cons("if-none-match", "")
-    elif al_num_eq(idx, 42):
-        return cons("if-range", "")
-    elif al_num_eq(idx, 43):
-        return cons("if-unmodified-since", "")
-    elif al_num_eq(idx, 44):
-        return cons("last-modified", "")
-    elif al_num_eq(idx, 45):
-        return cons("link", "")
-    elif al_num_eq(idx, 46):
-        return cons("location", "")
-    elif al_num_eq(idx, 47):
-        return cons("max-forwards", "")
-    elif al_num_eq(idx, 48):
-        return cons("proxy-authenticate", "")
-    elif al_num_eq(idx, 49):
-        return cons("proxy-authorization", "")
-    elif al_num_eq(idx, 50):
-        return cons("range", "")
-    elif al_num_eq(idx, 51):
-        return cons("referer", "")
-    elif al_num_eq(idx, 52):
-        return cons("refresh", "")
-    elif al_num_eq(idx, 53):
-        return cons("retry-after", "")
-    elif al_num_eq(idx, 54):
-        return cons("server", "")
-    elif al_num_eq(idx, 55):
-        return cons("set-cookie", "")
-    elif al_num_eq(idx, 56):
-        return cons("strict-transport-security", "")
-    elif al_num_eq(idx, 57):
-        return cons("transfer-encoding", "")
-    elif al_num_eq(idx, 58):
-        return cons("user-agent", "")
-    elif al_num_eq(idx, 59):
-        return cons("vary", "")
-    elif al_num_eq(idx, 60):
-        return cons("via", "")
-    elif al_num_eq(idx, 61):
-        return cons("www-authenticate", "")
+def acr_h2__hpack_static_entries() -> list[tuple[str, str]]:
+    return [""(""), ":authority"(""), ":method"("GET"), ":method"("POST"), ":path"("/"), ":path"("/index.html"), ":scheme"("http"), ":scheme"("https"), ":status"("200"), ":status"("204"), ":status"("206"), ":status"("304"), ":status"("400"), ":status"("404"), ":status"("500"), "accept-charset"(""), "accept-encoding"("gzip, deflate"), "accept-language"(""), "accept-ranges"(""), "accept"(""), "access-control-allow-origin"(""), "age"(""), "allow"(""), "authorization"(""), "cache-control"(""), "content-disposition"(""), "content-encoding"(""), "content-language"(""), "content-length"(""), "content-location"(""), "content-range"(""), "content-type"(""), "cookie"(""), "date"(""), "etag"(""), "expect"(""), "expires"(""), "from"(""), "host"(""), "if-match"(""), "if-modified-since"(""), "if-none-match"(""), "if-range"(""), "if-unmodified-since"(""), "last-modified"(""), "link"(""), "location"(""), "max-forwards"(""), "proxy-authenticate"(""), "proxy-authorization"(""), "range"(""), "referer"(""), "refresh"(""), "retry-after"(""), "server"(""), "set-cookie"(""), "strict-transport-security"(""), "transfer-encoding"(""), "user-agent"(""), "vary"(""), "via"(""), "www-authenticate"("")]
+
+# Build the name-to-first-index lookup once when creating a context, from the wire table.
+# local
+def acr_h2__hpack_index_names(idx: int, names: dict[str, int]) -> dict[str, int]:
+    if al_num_eq(idx, 0):
+        return names
     else:
-        return None
+        return acr_h2__hpack_index_names(al_wrap((idx - 1)), map_put(names, head(al_at(acr_h2__hpack_static_entries(), idx)), idx))
 
 # Compute the RFC 7541 Section 4.1 size of a dynamic table entry (name + value + 32).
 # local
@@ -1631,7 +1477,15 @@ def acr_h2__hpack_entry_size(name: str, val: str) -> int:
 
 # Construct a fresh HPACK context with the given initial and protocol max dynamic table size.
 def acr_h2__acr_h2_hpack_new(max_table_size: int) -> AcrH2__HpackCtx:
-    return acr_h2__make_hpackctx(None, 0, max_table_size, max_table_size, acr_h2__build_huff_table(), -1)
+    return acr_h2__make_hpackctx(
+        None,
+        0,
+        max_table_size,
+        max_table_size,
+        acr_h2__build_huff_table(),
+        -1,
+        acr_h2__hpack_index_names(61, {})
+    )
 
 # Drop the oldest (last) entry from a non-empty dynamic table entry list.
 # local
@@ -1662,7 +1516,8 @@ def acr_h2__acr_h2_hpack_set_max_size(ctx: AcrH2__HpackCtx, new_max: int) -> Acr
         new_max,
         acr_h2__hpackctx_proto_max_size(ctx),
         acr_h2__hpackctx_huff(ctx),
-        acr_h2__hpackctx_pending_upd(ctx)
+        acr_h2__hpackctx_pending_upd(ctx),
+        acr_h2__hpackctx_static_names(ctx)
     )
 
 # Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context; a shrink evicts entries and
@@ -1672,7 +1527,15 @@ def acr_h2__acr_h2_hpack_set_proto_max(ctx: AcrH2__HpackCtx, proto_max: int) -> 
     eff_max = acr_h2__fx_min(old_max, proto_max)
     ev = acr_h2__hpack_evict(acr_h2__hpackctx_entries(ctx), acr_h2__hpackctx_size(ctx), eff_max)
     pend = (acr_h2__hpackctx_pending_upd(ctx) if al_num_eq(eff_max, old_max) else eff_max)
-    return acr_h2__make_hpackctx(head(ev), tail(ev), eff_max, proto_max, acr_h2__hpackctx_huff(ctx), pend)
+    return acr_h2__make_hpackctx(
+        head(ev),
+        tail(ev),
+        eff_max,
+        proto_max,
+        acr_h2__hpackctx_huff(ctx),
+        pend,
+        acr_h2__hpackctx_static_names(ctx)
+    )
 
 # Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4.
 # local
@@ -1682,7 +1545,15 @@ def acr_h2__hpack_insert(ctx: AcrH2__HpackCtx, name: str, val: str) -> AcrH2__Hp
     pmsz = acr_h2__hpackctx_proto_max_size(ctx)
     ht = acr_h2__hpackctx_huff(ctx)
     if (esz > msz):
-        return acr_h2__make_hpackctx(None, 0, msz, pmsz, ht, acr_h2__hpackctx_pending_upd(ctx))
+        return acr_h2__make_hpackctx(
+            None,
+            0,
+            msz,
+            pmsz,
+            ht,
+            acr_h2__hpackctx_pending_upd(ctx),
+            acr_h2__hpackctx_static_names(ctx)
+        )
     else:
         ev = acr_h2__hpack_evict(acr_h2__hpackctx_entries(ctx), acr_h2__hpackctx_size(ctx), al_wrap((msz - esz)))
         return acr_h2__make_hpackctx(
@@ -1691,7 +1562,8 @@ def acr_h2__hpack_insert(ctx: AcrH2__HpackCtx, name: str, val: str) -> AcrH2__Hp
             msz,
             pmsz,
             ht,
-            acr_h2__hpackctx_pending_upd(ctx)
+            acr_h2__hpackctx_pending_upd(ctx),
+            acr_h2__hpackctx_static_names(ctx)
         )
 
 # Fetch entry at 0-based offset k in a list of (name . val) pairs, or nil if out of range.
@@ -1710,24 +1582,23 @@ def acr_h2__hpack_table_get(ctx: AcrH2__HpackCtx, idx: int) -> tuple[str, str] |
     if (idx <= 0):
         return None
     elif (idx <= 61):
-        return acr_h2__hpack_static_get(idx)
+        return al_at(acr_h2__hpack_static_entries(), idx)
     else:
         return acr_h2__list_nth_entry(acr_h2__hpackctx_entries(ctx), al_wrap((idx - 62)))
 
-# Search static table 1..61 for exact (name, val) match or first name-only match.
+# Check only the selected name's contiguous entries (at most seven, for :status).
 # local
-def acr_h2__hpack_find_static(name: str, val: str, idx: int, name_idx: int) -> tuple[int, bool]:
+def acr_h2__hpack_static_exact(name: str, val: str, idx: int) -> int:
     if (idx > 61):
-        return cons(name_idx, None)
+        return 0
     else:
-        e = acr_h2__hpack_static_get(idx)
-        if ((not (e is None)) and al_equal(head(e), name)):
-            if al_equal(tail(e), val):
-                return cons(idx, True)
-            else:
-                return acr_h2__hpack_find_static(name, val, al_wrap((idx + 1)), (idx if al_num_eq(name_idx, 0) else name_idx))
+        entry = al_at(acr_h2__hpack_static_entries(), idx)
+        if (not al_equal(head(entry), name)):
+            return 0
+        elif al_equal(tail(entry), val):
+            return idx
         else:
-            return acr_h2__hpack_find_static(name, val, al_wrap((idx + 1)), name_idx)
+            return acr_h2__hpack_static_exact(name, val, al_wrap((idx + 1)))
 
 # Search dynamic table entries starting at index idx for exact or name-only match.
 # local
@@ -1747,24 +1618,21 @@ def acr_h2__hpack_find_dynamic(xs: list[tuple[str, str]], name: str, val: str, i
 # Search static then dynamic table for (name . val), returning (cons index exact-match-p).
 # local
 def acr_h2__hpack_find(ctx: AcrH2__HpackCtx, name: str, val: str) -> tuple[int, bool]:
-    st = acr_h2__hpack_find_static(name, val, 1, 0)
-    if al_truthy(tail(st)):
-        return st
+    first = al_map_get_or(acr_h2__hpackctx_static_names(ctx), name, 0)
+    exact = (0 if al_num_eq(first, 0) else acr_h2__hpack_static_exact(name, val, first))
+    if (exact > 0):
+        return cons(exact, True)
     else:
-        dy = acr_h2__hpack_find_dynamic(acr_h2__hpackctx_entries(ctx), name, val, 62, head(st))
-        return dy
+        return acr_h2__hpack_find_dynamic(acr_h2__hpackctx_entries(ctx), name, val, 62, first)
 
-# Encode an HPACK string literal (raw or Huffman-coded when use-huffman is true and shorter).
+# Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
 # local
-def acr_h2__hpack_encode_str(ht: AcrH2__H2HuffTable, s: str, use_huffman: bool) -> str:
-    if (not al_truthy(use_huffman)):
-        return (acr_h2__acr_h2_hpack_int_encode(al_len(s), 0, 7) + s)
+def acr_h2__hpack_encode_str(ht: AcrH2__H2HuffTable, s: str, use_huffman: bool, acc: list[str]) -> list[str]:
+    hs = (acr_h2__huff_encode_with_table(ht, s) if al_truthy(use_huffman) else s)
+    if (al_len(hs) < al_len(s)):
+        return cons(hs, cons(acr_h2__acr_h2_hpack_int_encode(al_len(hs), 128, 7), acc))
     else:
-        hs = acr_h2__huff_encode_with_table(ht, s)
-        if (al_len(hs) < al_len(s)):
-            return (acr_h2__acr_h2_hpack_int_encode(al_len(hs), 128, 7) + hs)
-        else:
-            return (acr_h2__acr_h2_hpack_int_encode(al_len(s), 0, 7) + s)
+        return cons(s, cons(acr_h2__acr_h2_hpack_int_encode(al_len(s), 0, 7), acc))
 
 # Encode header list sequentially, threading updated HpackCtx.
 # local
@@ -1783,13 +1651,14 @@ def acr_h2__hpack_encode_loop(ctx: AcrH2__HpackCtx, hdrs: list[tuple[str, str]],
             wire = acr_h2__acr_h2_hpack_int_encode(idx, 128, 7)
             return acr_h2__hpack_encode_loop(ctx, tail(hdrs), use_huffman, cons(wire, acc))
         elif (idx > 0):
-            wire = (acr_h2__acr_h2_hpack_int_encode(idx, 64, 6) + acr_h2__hpack_encode_str(ht, val, use_huffman))
+            chunks = acr_h2__hpack_encode_str(ht, val, use_huffman, cons(acr_h2__acr_h2_hpack_int_encode(idx, 64, 6), acc))
             ctx1 = acr_h2__hpack_insert(ctx, name, val)
-            return acr_h2__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, cons(wire, acc))
+            return acr_h2__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
         else:
-            wire = (bytes_byte(64) + acr_h2__hpack_encode_str(ht, name, use_huffman) + acr_h2__hpack_encode_str(ht, val, use_huffman))
+            name_chunks = acr_h2__hpack_encode_str(ht, name, use_huffman, cons(bytes_byte(64), acc))
+            chunks = acr_h2__hpack_encode_str(ht, val, use_huffman, name_chunks)
             ctx1 = acr_h2__hpack_insert(ctx, name, val)
-            return acr_h2__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, cons(wire, acc))
+            return acr_h2__hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
 
 # Encode a list of (name . value) header pairs into an HPACK header block, returning (cons wire ctx).
 def acr_h2__acr_h2_hpack_encode(ctx: AcrH2__HpackCtx, headers: list[tuple[str, str]], use_huffman: bool) -> tuple[str, AcrH2__HpackCtx]:
@@ -1803,7 +1672,8 @@ def acr_h2__acr_h2_hpack_encode(ctx: AcrH2__HpackCtx, headers: list[tuple[str, s
             acr_h2__hpackctx_max_size(ctx),
             acr_h2__hpackctx_proto_max_size(ctx),
             acr_h2__hpackctx_huff(ctx),
-            -1
+            -1,
+            acr_h2__hpackctx_static_names(ctx)
         )
         return acr_h2__hpack_encode_loop(ctx1, headers, use_huffman, [acr_h2__acr_h2_hpack_int_encode(pend, 32, 5)])
 
@@ -2071,20 +1941,39 @@ def acr_h2__transport_write_all(tr: AcrH2__H2Transport, data: str, timeout_ms: i
         else:
             return acr_h2__transport_write_all(tr, al_sub(data, wrote, n), timeout_ms)
 
-# Read exact byte count need from tr starting with buffered bytes buf.
+# Gather short transport reads without recopying the accumulated prefix on every read.
+# local
+# !caps: (!io !actors)
+def acr_h2__transport_read_more(tr: AcrH2__H2Transport, rem: int, timeout_ms: int, chunks: list[str]) -> AcrH2__H2ExactRes:
+    chunk = acr_h2__transport_read(tr, acr_h2__fx_max(4096, rem), timeout_ms)
+    if (chunk is None):
+        return AcrH2__H2ExactEof()
+    else:
+        n = al_len(chunk)
+        if al_num_eq(n, 0):
+            return AcrH2__H2ExactEof()
+        elif (n < rem):
+            return acr_h2__transport_read_more(tr, al_wrap((rem - n)), timeout_ms, cons(chunk, chunks))
+        else:
+            last = (chunk if al_num_eq(n, rem) else al_sub(chunk, 0, rem))
+            return AcrH2__H2ExactOk(
+                (last if (chunks is None) else bytes_concat(reverse(cons(last, chunks)))),
+                ("" if al_num_eq(n, rem) else al_sub(chunk, rem, n))
+            )
+
+# Read exactly need bytes, keeping any overread separate from the concatenated payload.
 # local
 # !caps: (!io !actors)
 def acr_h2__transport_read_exact(tr: AcrH2__H2Transport, buf: str, need: int, timeout_ms: int) -> AcrH2__H2ExactRes:
     blen = al_len(buf)
-    if (blen >= need):
-        return AcrH2__H2ExactOk(al_sub(buf, 0, need), ("" if al_num_eq(blen, need) else al_sub(buf, need, blen)))
+    if al_num_eq(need, 0):
+        return AcrH2__H2ExactOk("", buf)
+    elif al_num_eq(blen, need):
+        return AcrH2__H2ExactOk(buf, "")
+    elif (blen > need):
+        return AcrH2__H2ExactOk(al_sub(buf, 0, need), al_sub(buf, need, blen))
     else:
-        ask = acr_h2__fx_max(4096, al_wrap((need - blen)))
-        chunk = acr_h2__transport_read(tr, ask, timeout_ms)
-        if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
-            return AcrH2__H2ExactEof()
-        else:
-            return acr_h2__transport_read_exact(tr, (buf + chunk), need, timeout_ms)
+        return acr_h2__transport_read_more(tr, al_wrap((need - blen)), timeout_ms, (None if al_num_eq(blen, 0) else [buf]))
 
 # Build a typed HTTP/2 response map with :status, :headers, and :body.
 def acr_h2__acr_h2_response(status: int, headers: dict[str, str], body: str) -> AcrH2__H2RespMap:

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 4 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 4 structs | 0 effectful]
 package acr_proto
 
 // Alien semantics helpers used below
@@ -187,23 +187,22 @@ func makeGrpcframe(compressed bool, payload string) GrpcFrame {
 	return GrpcFrame{Compressed: compressed, Payload: payload}
 }
 
+// Encode byte value b (0..255) as a 1-byte string.
+// local
+func byteStr(b int64) string {
+	return bytesByte(b)
+}
+
 // Mask an integer to its unsigned 32-bit representation (0 .. 4294967295).
 // local
 func u32(x int64) int64 {
 	return (x & 4294967295)
 }
 
-// Encode an unsigned 32-bit integer as 4 big-endian bytes.
+// Encode an unsigned 32-bit integer as 4 big-endian bytes in one allocation via bytes-u32.
 // local
 func encodeU32Be(v int64) string {
-	return bytesConcat(
-		[]any{
-			bytesByte((alShr(v, 24) & 255)),
-			bytesByte((alShr(v, 16) & 255)),
-			bytesByte((alShr(v, 8) & 255)),
-			bytesByte((v & 255)),
-		},
-	)
+	return bytesU32(((alShr(v, 24) & 255) | (alWrap(alShl((alShr(v, 16) & 255), 8)) | (alWrap(alShl((alShr(v, 8) & 255), 16)) | alWrap(alShl((v & 255), 24))))))
 }
 
 // Decode an unsigned 32-bit big-endian integer starting at pos (caller ensures pos+4 <= len).
@@ -215,7 +214,7 @@ func decodeU32Be(s string, pos int64) int64 {
 // Decode an unsigned 32-bit little-endian integer starting at pos (caller ensures pos+4 <= len).
 // local
 func decodeU32Le(s string, pos int64) int64 {
-	return (alAt(s, pos) | (alWrap(alShl(alAt(s, alWrap((pos + 1))), 8)) | (alWrap(alShl(alAt(s, alWrap((pos + 2))), 16)) | alWrap(alShl(alAt(s, alWrap((pos + 3))), 24)))))
+	return bytesU32At(s, pos)
 }
 
 // Convert a signed 61-bit Alien i64 into a full 64-bit two's-complement ProtoU64.
@@ -237,31 +236,64 @@ func protoU64ToI64(v ProtoU64) Result[int64, string] {
 	}
 }
 
-// Shift a 64-bit unsigned (hi, lo) right logically by 7 bits.
+// Encode a non-negative 61-bit integer (> 34359738367) into base-128 varint bytes.
 // local
-func u64Shr7(hi int64, lo int64) ProtoU64 {
-	newLo := u32((alShr(lo, 7) | alWrap(alShl((hi & 127), 25))))
-	newHi := alShr(hi, 7)
-	return makeProtou64(newHi, newLo)
+func encodeVarintPosLoop(n int64, acc []string) string {
+	if (n < 128) {
+		return bytesConcat(reverse(alCons(byteStr(n), acc)))
+	} else {
+		return encodeVarintPosLoop(alShr(n, 7), alCons(byteStr(((n & 127) | 128)), acc))
+	}
 }
 
-// Encode a 64-bit unsigned (hi, lo) into reversed base-128 varint byte chunks.
+// Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
+// local
+func encodeVarintPos(n int64) string {
+	if (n < 128) {
+		return bytesByte(n)
+	} else if (n < 16384) {
+		return alSub(bytesU32((((n & 127) | 128) | alWrap(alShl(alShr(n, 7), 8)))), 0, 2)
+	} else if (n < 2097152) {
+		return alSub(bytesU32((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | alWrap(alShl(alShr(n, 14), 16))))), 0, 3)
+	} else if (n < 268435456) {
+		return bytesU32((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | alWrap(alShl(alShr(n, 21), 24))))))
+	} else if (n < 34359738368) {
+		return alSub(bytesU64((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | (alWrap(alShl(((alShr(n, 21) & 127) | 128), 24)) | alWrap(alShl(alShr(n, 28), 32))))))), 0, 5)
+	} else {
+		return encodeVarintPosLoop(n, nil)
+	}
+}
+
+// Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
+// local
+func encodeVarintNeg(n int64) string {
+	w0 := (((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | alWrap(alShl(((alShr(n, 21) & 127) | 128), 24)))))
+	w1 := (((alShr(n, 28) & 127) | 128) | (alWrap(alShl(((alShr(n, 35) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 42) & 127) | 128), 16)) | alWrap(alShl(((alShr(n, 49) & 127) | 128), 24)))))
+	return alCat(bytesU32(w0), bytesU32(w1), bytesByte(((alShr(n, 56) & 127) | 128)), bytesByte(1))
+}
+
+// Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
 // local
 func encodeVarintU64Loop(hi int64, lo int64, acc []string) string {
 	chunk := (lo & 127)
-	next := u64Shr7(hi, lo)
-	nhi := protou64Hi(next)
-	nlo := protou64Lo(next)
+	nlo := u32((alShr(lo, 7) | alWrap(alShl((hi & 127), 25))))
+	nhi := alShr(hi, 7)
 	if ((nhi == 0) && (nlo == 0)) {
-		return bytesConcat(reverse(alCons(bytesByte(chunk), acc)))
+		return bytesConcat(reverse(alCons(byteStr(chunk), acc)))
 	} else {
-		return encodeVarintU64Loop(nhi, nlo, alCons(bytesByte((chunk | 128)), acc))
+		return encodeVarintU64Loop(nhi, nlo, alCons(byteStr((chunk | 128)), acc))
 	}
 }
 
 // Encode a full 64-bit ProtoU64 as a canonical Protobuf base-128 varint (1 to 10 bytes).
 func protoEncodeVarintU64(v ProtoU64) string {
-	return encodeVarintU64Loop(u32(protou64Hi(v)), u32(protou64Lo(v)), nil)
+	hi := u32(protou64Hi(v))
+	lo := u32(protou64Lo(v))
+	if (hi == 0) {
+		return encodeVarintPos(lo)
+	} else {
+		return encodeVarintU64Loop(hi, lo, nil)
+	}
 }
 
 // Decode a base-128 varint into ProtoU64, enforcing the 10-byte and 64-bit overflow bounds.
@@ -274,18 +306,12 @@ func decodeVarintU64Loop(buf string, n int64, pos int64, idx int64, hi int64, lo
 	} else {
 		b := alAt(buf, pos)
 		payload := (b & 127)
-		cont := (!((b & 128) == 0))
+		cont := (b >= 128)
 		if ((idx == 9) && (payload > 1)) {
 			return err("varint: 10th byte overflows 64-bit unsigned range")
 		} else {
 			shift := alWrap((idx * 7))
-			newLo := func() any {
-				if (shift < 32) {
-					return u32((lo | alWrap(alShl(payload, shift))))
-				} else {
-					return lo
-				}
-			}()
+			newLo := func() any { if (shift < 32) { return u32((lo | alWrap(alShl(payload, shift)))) }; return lo }()
 			newHi := func() any {
 				if (shift >= 32) {
 					return u32((hi | alWrap(alShl(payload, alWrap((shift - 32))))))
@@ -306,35 +332,105 @@ func decodeVarintU64Loop(buf string, n int64, pos int64, idx int64, hi int64, lo
 
 // Decode a Protobuf base-128 varint starting at pos into (Ok (cons ProtoU64 next-pos)).
 func protoDecodeVarintU64(buf string, pos int64) Result[struct{ Head ProtoU64; Tail int64 }, string] {
+	n := alLen(buf)
 	if (pos < 0) {
 		return err("varint: negative offset")
+	} else if (pos >= n) {
+		return err("varint: truncated input")
 	} else {
-		return decodeVarintU64Loop(buf, alLen(buf), pos, 0, 0, 0)
+		b0 := alAt(buf, pos)
+		if (b0 < 128) {
+			return ok(alCons(makeProtou64(0, b0), alWrap((pos + 1))))
+		} else {
+			p1 := alWrap((pos + 1))
+			if (p1 >= n) {
+				return err("varint: truncated input")
+			} else {
+				b1 := alAt(buf, p1)
+				if (b1 < 128) {
+					return ok(alCons(makeProtou64(0, ((b0 & 127) | alWrap(alShl(b1, 7)))), alWrap((pos + 2))))
+				} else {
+					return decodeVarintU64Loop(buf, n, pos, 0, 0, 0)
+				}
+			}
+		}
 	}
 }
 
 // Encode a signed 61-bit i64 as a Protobuf varint (negative values use 10-byte two's complement).
 func protoEncodeVarint(n int64) string {
-	return protoEncodeVarintU64(protoI64ToU64(n))
+	if (n >= 0) {
+		return encodeVarintPos(n)
+	} else {
+		return encodeVarintNeg(n)
+	}
 }
 
-// Decode a Protobuf varint starting at pos into a signed 61-bit i64.
-func protoDecodeVarint(buf string, pos int64) Result[struct{ Head int64; Tail int64 }, string] {
-	_ = protoDecodeVarintU64(buf, pos)
-	if false {
-		return err(e)
-	}
-	if false {
-		_ = protoU64ToI64(alHead(p))
+// Fast-path varint decoder for 3..8-byte non-negative values (up to 56 bits), falling back to
+// proto-decode-varint-u64 on 9..10-byte varints.
+// local
+func decodeVarintI64Loop(buf string, n int64, pos int64, shift int64, acc int64, start int64) Result[struct{ Head int64; Tail int64 }, string] {
+	if (pos >= n) {
+		return err("varint: truncated input")
+	} else if (shift >= 56) {
+		_ = protoDecodeVarintU64(buf, start)
 		if false {
 			return err(e)
 		}
 		if false {
-			return ok(alCons(v, alTail(p)))
+			_ = protoU64ToI64(alHead(p))
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCons(v, alTail(p)))
+			}
+			panic("non-exhaustive")
 		}
 		panic("non-exhaustive")
+	} else {
+		b := alAt(buf, pos)
+		val := (acc | alWrap(alShl((b & 127), shift)))
+		if (b < 128) {
+			return ok(alCons(val, alWrap((pos + 1))))
+		} else {
+			return decodeVarintI64Loop(buf, n, alWrap((pos + 1)), alWrap((shift + 7)), val, start)
+		}
 	}
-	panic("non-exhaustive")
+}
+
+// Decode a Protobuf varint starting at pos into a signed 61-bit i64.
+func protoDecodeVarint(buf string, pos int64) Result[struct{ Head int64; Tail int64 }, string] {
+	n := alLen(buf)
+	if (pos < 0) {
+		return err("varint: negative offset")
+	} else if (pos >= n) {
+		return err("varint: truncated input")
+	} else {
+		b0 := alAt(buf, pos)
+		if (b0 < 128) {
+			return ok(alCons(b0, alWrap((pos + 1))))
+		} else {
+			p1 := alWrap((pos + 1))
+			if (p1 >= n) {
+				return err("varint: truncated input")
+			} else {
+				b1 := alAt(buf, p1)
+				if (b1 < 128) {
+					return ok(alCons(((b0 & 127) | alWrap(alShl(b1, 7))), alWrap((pos + 2))))
+				} else {
+					return decodeVarintI64Loop(
+						buf,
+						n,
+						alWrap((pos + 2)),
+						14,
+						((b0 & 127) | alWrap(alShl((b1 & 127), 7))),
+						pos,
+					)
+				}
+			}
+		}
+	}
 }
 
 // Apply Protobuf 64-bit ZigZag encoding to a two's-complement signed ProtoU64.
@@ -359,26 +455,42 @@ func protoZigzagDecodeU64(v ProtoU64) ProtoU64 {
 
 // Encode a signed 61-bit integer using Protobuf sint64 ZigZag varint encoding.
 func protoEncodeSint64(n int64) string {
-	return protoEncodeVarintU64(protoZigzagEncodeU64(protoI64ToU64(n)))
+	if ((n >= -288230376151711744) && (n < 288230376151711744)) {
+		return encodeVarintPos(func() any { if (n < 0) { return alWrap((alWrap((-2 * n)) - 1)) }; return alWrap(alShl(n, 1)) }())
+	} else {
+		return protoEncodeVarintU64(protoZigzagEncodeU64(protoI64ToU64(n)))
+	}
 }
 
 // Decode a Protobuf sint64 ZigZag varint starting at pos into a signed 61-bit i64.
 func protoDecodeSint64(buf string, pos int64) Result[struct{ Head int64; Tail int64 }, string] {
-	_ = protoDecodeVarintU64(buf, pos)
-	if false {
-		return err(e)
-	}
-	if false {
-		_ = protoU64ToI64(protoZigzagDecodeU64(alHead(p)))
-		if false {
-			return err(e)
+	n := alLen(buf)
+	if (pos < 0) {
+		return err("varint: negative offset")
+	} else if (pos >= n) {
+		return err("varint: truncated input")
+	} else {
+		b0 := alAt(buf, pos)
+		if (b0 < 128) {
+			return ok(alCons(func() any { if ((b0 & 1) == 1) { return alWrap((0 - alWrap((alShr(b0, 1) + 1)))) }; return alShr(b0, 1) }(), alWrap((pos + 1))))
+		} else {
+			_ = protoDecodeVarintU64(buf, pos)
+			if false {
+				return err(e)
+			}
+			if false {
+				_ = protoU64ToI64(protoZigzagDecodeU64(alHead(p)))
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(alCons(v, alTail(p)))
+				}
+				panic("non-exhaustive")
+			}
+			panic("non-exhaustive")
 		}
-		if false {
-			return ok(alCons(v, alTail(p)))
-		}
-		panic("non-exhaustive")
 	}
-	panic("non-exhaustive")
 }
 
 // Encode the low 32 bits of v as 4 little-endian bytes (Protobuf fixed32).
@@ -438,7 +550,7 @@ func protoDecodeFixed64U64(buf string, pos int64) Result[struct{ Head ProtoU64; 
 
 // Encode a signed 61-bit i64 as 8 little-endian bytes (Protobuf fixed64/sfixed64).
 func protoEncodeFixed64(v int64) string {
-	return protoEncodeFixed64U64(protoI64ToU64(v))
+	return bytesU64(v)
 }
 
 // Decode 8 little-endian bytes starting at pos into a signed 61-bit i64.
@@ -460,6 +572,12 @@ func protoDecodeFixed64(buf string, pos int64) Result[struct{ Head int64; Tail i
 	panic("non-exhaustive")
 }
 
+// Encode a validated field tag `(field-num << 3) | wire-type` directly without Result wrapping.
+// local
+func encodeTagRaw(fieldNum int64, wireType int64) string {
+	return encodeVarintPos((alWrap(alShl(fieldNum, 3)) | wireType))
+}
+
 // Encode a Protobuf field tag `(field-num << 3) | wire-type` as a varint, failing closed on a field
 // number outside 1..PB-MAX-FIELD-NUM or a wire type other than 0, 1, 2, or 5 (groups are unsupported).
 func protoEncodeTag(fieldNum int64, wireType int64) Result[string, string] {
@@ -468,21 +586,18 @@ func protoEncodeTag(fieldNum int64, wireType int64) Result[string, string] {
 	} else if (!((wireType == 0) || (wireType == 1) || (wireType == 2) || (wireType == 5))) {
 		return err("tag: wire type must be 0, 1, 2, or 5")
 	} else {
-		return ok(protoEncodeVarint((alWrap(alShl(fieldNum, 3)) | wireType)))
+		return ok(encodeTagRaw(fieldNum, wireType))
 	}
 }
 
-// Prefix an encoded field value with a validated tag, propagating any tag error.
+// Prefix an encoded field value with a validated tag without intermediate Result allocation.
 // local
 func tagged(num int64, wireType int64, payload string) Result[string, string] {
-	_ = protoEncodeTag(num, wireType)
-	if false {
-		return err(e)
+	if ((num < 1) || (num > 536870911)) {
+		return err("tag: field number out of valid range 1..536870911")
+	} else {
+		return ok(alCat(encodeTagRaw(num, wireType), payload))
 	}
-	if false {
-		return ok(alCat(tag, payload))
-	}
-	panic("non-exhaustive")
 }
 
 // Concatenate encoded field parts in order, returning the first error if any part failed.
@@ -536,9 +651,23 @@ func protoDecodeTag(buf string, pos int64) Result[struct{ Head struct{ Head int6
 	panic("non-exhaustive")
 }
 
-// Encode a varint field (int32/int64/uint32/uint64/enum) with field number num.
+// Encode a varint field (int32/int64/uint32/uint64/enum) with field number num, packing
+// 1-byte tag + 1..3-byte positive varints into a single bytes-u32 write.
 func protoFieldVarint(num int64, n int64) Result[string, string] {
-	return tagged(num, 0, protoEncodeVarint(n))
+	if ((num < 1) || (num > 536870911)) {
+		return err("tag: field number out of valid range 1..536870911")
+	} else if ((num <= 15) && (n >= 0) && (n < 2097152)) {
+		tag := alWrap(alShl(num, 3))
+		if (n < 128) {
+			return ok(alSub(bytesU32((tag | alWrap(alShl(n, 8)))), 0, 2))
+		} else if (n < 16384) {
+			return ok(alSub(bytesU32((tag | (alWrap(alShl(((n & 127) | 128), 8)) | alWrap(alShl(alShr(n, 7), 16))))), 0, 3))
+		} else {
+			return ok(bytesU32((tag | (alWrap(alShl(((n & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 16)) | alWrap(alShl(alShr(n, 14), 24)))))))
+		}
+	} else {
+		return ok(alCat(encodeTagRaw(num, 0), protoEncodeVarint(n)))
+	}
 }
 
 // Encode a full 64-bit unsigned varint field with field number num.
@@ -553,17 +682,17 @@ func protoFieldSint64(num int64, n int64) Result[string, string] {
 
 // Encode a boolean field with field number num.
 func protoFieldBool(num int64, b bool) Result[string, string] {
-	return tagged(num, 0, protoEncodeVarint(func() any { if alTruthy(b) { return 1 }; return 0 }()))
+	return tagged(num, 0, bytesByte(func() any { if alTruthy(b) { return 1 }; return 0 }()))
 }
 
 // Encode a fixed32/sfixed32 field with field number num.
 func protoFieldFixed32(num int64, n int64) Result[string, string] {
-	return tagged(num, 5, protoEncodeFixed32(n))
+	return tagged(num, 5, bytesU32(u32(n)))
 }
 
 // Encode a fixed64/sfixed64 field from a 61-bit i64 with field number num.
 func protoFieldFixed64(num int64, n int64) Result[string, string] {
-	return tagged(num, 1, protoEncodeFixed64(n))
+	return tagged(num, 1, bytesU64(n))
 }
 
 // Encode a full 64-bit fixed64 field from ProtoU64 with field number num.
@@ -573,10 +702,13 @@ func protoFieldFixed64U64(num int64, v ProtoU64) Result[string, string] {
 
 // Encode a length-delimited bytes field, failing closed above the 16 MiB PB-MAX-LEN decode bound.
 func protoFieldBytes(num int64, data string) Result[string, string] {
-	if (alLen(data) > 16777216) {
+	n := alLen(data)
+	if (n > 16777216) {
 		return err("proto: length-delimited field exceeds 16 MiB bound")
+	} else if ((num < 1) || (num > 536870911)) {
+		return err("tag: field number out of valid range 1..536870911")
 	} else {
-		return tagged(num, 2, alCat(protoEncodeVarint(alLen(data)), data))
+		return ok(alCat(encodeTagRaw(num, 2), encodeVarintPos(n), data))
 	}
 }
 
@@ -590,48 +722,51 @@ func protoFieldSubmsg(num int64, msgBytes string) Result[string, string] {
 	return protoFieldBytes(num, msgBytes)
 }
 
-// Encode a single ProtoField record back to Protobuf wire bytes.
-// local
-func encodeOneField(f ProtoField) Result[string, string] {
-	num := protofieldNum(f)
-	__xar_m := protofieldVal(f)
-	if __xar_v, ok := __xar_m.(PbVarint); ok {
-		u := __xar_v.Val
-		_ = u
-		return protoFieldVarintU64(num, u)
-	}
-	if __xar_v, ok := __xar_m.(PbFixed64); ok {
-		u := __xar_v.Val
-		_ = u
-		return protoFieldFixed64U64(num, u)
-	}
-	if __xar_v, ok := __xar_m.(PbBytes); ok {
-		bs := __xar_v.Val
-		_ = bs
-		return protoFieldBytes(num, bs)
-	}
-	if __xar_v, ok := __xar_m.(PbFixed32); ok {
-		v := __xar_v.Val
-		_ = v
-		return protoFieldFixed32(num, v)
-	}
-	panic("non-exhaustive")
-}
-
-// Encode a list of ProtoField records into a concatenated Protobuf message byte string.
+// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
 // local
 func encodeFieldsLoop(fs []ProtoField, acc []string) Result[string, string] {
 	if (fs == nil) {
 		return ok(bytesConcat(reverse(acc)))
 	} else {
-		_ = encodeOneField(alHead(fs))
-		if false {
-			return err(e)
+		f := alHead(fs)
+		num := protofieldNum(f)
+		if ((num < 1) || (num > 536870911)) {
+			return err("tag: field number out of valid range 1..536870911")
+		} else {
+			__xar_m := protofieldVal(f)
+			if __xar_v, ok := __xar_m.(PbVarint); ok {
+				u := __xar_v.Val
+				_ = u
+				return encodeFieldsLoop(alTail(fs), alCons(protoEncodeVarintU64(u), alCons(encodeTagRaw(num, 0), acc)))
+			}
+			if __xar_v, ok := __xar_m.(PbFixed64); ok {
+				u := __xar_v.Val
+				_ = u
+				return encodeFieldsLoop(
+					alTail(fs),
+					alCons(protoEncodeFixed64U64(u), alCons(encodeTagRaw(num, 1), acc)),
+				)
+			}
+			if __xar_v, ok := __xar_m.(PbBytes); ok {
+				bs := __xar_v.Val
+				_ = bs
+				blen := alLen(bs)
+				if (blen > 16777216) {
+					return err("proto: length-delimited field exceeds 16 MiB bound")
+				} else {
+					return encodeFieldsLoop(
+						alTail(fs),
+						alCons(bs, alCons(encodeVarintPos(blen), alCons(encodeTagRaw(num, 2), acc))),
+					)
+				}
+			}
+			if __xar_v, ok := __xar_m.(PbFixed32); ok {
+				v := __xar_v.Val
+				_ = v
+				return encodeFieldsLoop(alTail(fs), alCons(bytesU32(u32(v)), alCons(encodeTagRaw(num, 5), acc)))
+			}
+			panic("non-exhaustive")
 		}
-		if false {
-			return encodeFieldsLoop(alTail(fs), alCons(s, acc))
-		}
-		panic("non-exhaustive")
 	}
 }
 
@@ -659,7 +794,7 @@ func protoEncodePackedVarint(num int64, xs []int64) Result[string, string] {
 	}
 }
 
-// Decode packed repeated varints from a length-delimited byte slice.
+// Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
 // local
 func unpackVarints(data string, n int64, pos int64, count int64, acc []int64) Result[[]int64, string] {
 	if (pos == n) {
@@ -667,14 +802,35 @@ func unpackVarints(data string, n int64, pos int64, count int64, acc []int64) Re
 	} else if (count >= 1048576) {
 		return err("packed: exceeds maximum element count")
 	} else {
-		_ = protoDecodeVarint(data, pos)
-		if false {
-			return err(e)
+		b0 := alAt(data, pos)
+		if (b0 < 128) {
+			return unpackVarints(data, n, alWrap((pos + 1)), alWrap((count + 1)), alCons(b0, acc))
+		} else {
+			p1 := alWrap((pos + 1))
+			if (p1 >= n) {
+				return err("varint: truncated input")
+			} else {
+				b1 := alAt(data, p1)
+				if (b1 < 128) {
+					return unpackVarints(
+						data,
+						n,
+						alWrap((pos + 2)),
+						alWrap((count + 1)),
+						alCons(((b0 & 127) | alWrap(alShl(b1, 7))), acc),
+					)
+				} else {
+					_ = protoDecodeVarint(data, pos)
+					if false {
+						return err(e)
+					}
+					if false {
+						return unpackVarints(data, n, alTail(p), alWrap((count + 1)), alCons(alHead(p), acc))
+					}
+					panic("non-exhaustive")
+				}
+			}
 		}
-		if false {
-			return unpackVarints(data, n, alTail(p), alWrap((count + 1)), alCons(alHead(p), acc))
-		}
-		panic("non-exhaustive")
 	}
 }
 
@@ -872,62 +1028,135 @@ func protoSkipField(buf string, pos int64, wireType int64) Result[int64, string]
 	}
 }
 
-// Decode one field value given field number and wire type starting at pos.
+// Decode one field value given validated field number and wire type and tail-continue msg loop.
 // local
-func decodeFieldVal(buf string, n int64, pos int64, fnum int64, wtype int64) Result[struct{ Head ProtoField; Tail int64 }, string] {
+func decodeFieldAndContinue(buf string, n int64, pos int64, fnum int64, wtype int64, count int64, acc []ProtoField) Result[[]ProtoField, string] {
 	if (wtype == 0) {
-		_ = protoDecodeVarintU64(buf, pos)
-		if false {
-			return err(e)
-		}
-		if false {
-			return ok(alCons(makeProtofield(fnum, 0, PbVarint{Val: alHead(p)}), alTail(p)))
-		}
-		panic("non-exhaustive")
-	} else if (wtype == 1) {
-		_ = protoDecodeFixed64U64(buf, pos)
-		if false {
-			return err(e)
-		}
-		if false {
-			return ok(alCons(makeProtofield(fnum, 1, PbFixed64{Val: alHead(p)}), alTail(p)))
-		}
-		panic("non-exhaustive")
-	} else if (wtype == 2) {
-		_ = protoDecodeVarintU64(buf, pos)
-		if false {
-			return err(e)
-		}
-		if false {
-			u := alHead(p)
-			start := alTail(p)
-			if ((!(protou64Hi(u) == 0)) || (protou64Lo(u) > 16777216)) {
-				return err("proto: length-delimited field exceeds 16 MiB bound")
+		if (pos >= n) {
+			return err("varint: truncated input")
+		} else {
+			b0 := alAt(buf, pos)
+			if (b0 < 128) {
+				return decodeMsgLoop(
+					buf,
+					n,
+					alWrap((pos + 1)),
+					alWrap((count + 1)),
+					alCons(makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, b0)}), acc),
+				)
 			} else {
-				end := alWrap((start + protou64Lo(u)))
-				if (end > n) {
-					return err("proto: truncated length-delimited field")
+				p1 := alWrap((pos + 1))
+				if (p1 >= n) {
+					return err("varint: truncated input")
 				} else {
-					return ok(alCons(makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), end))
+					b1 := alAt(buf, p1)
+					if (b1 < 128) {
+						return decodeMsgLoop(
+							buf,
+							n,
+							alWrap((pos + 2)),
+							alWrap((count + 1)),
+							alCons(makeProtofield(fnum, 0, PbVarint{Val: makeProtou64(0, ((b0 & 127) | alWrap(alShl(b1, 7))))}), acc),
+						)
+					} else {
+						_ = protoDecodeVarintU64(buf, pos)
+						if false {
+							return err(e)
+						}
+						if false {
+							return decodeMsgLoop(
+								buf,
+								n,
+								alTail(p),
+								alWrap((count + 1)),
+								alCons(makeProtofield(fnum, 0, PbVarint{Val: alHead(p)}), acc),
+							)
+						}
+						panic("non-exhaustive")
+					}
 				}
 			}
 		}
-		panic("non-exhaustive")
+	} else if (wtype == 1) {
+		if (!(alTruthy(spanOk(pos, 8, n)))) {
+			return err("fixed64: truncated input")
+		} else {
+			lo := bytesU32At(buf, pos)
+			hi := bytesU32At(buf, alWrap((pos + 4)))
+			return decodeMsgLoop(
+				buf,
+				n,
+				alWrap((pos + 8)),
+				alWrap((count + 1)),
+				alCons(makeProtofield(fnum, 1, PbFixed64{Val: makeProtou64(hi, lo)}), acc),
+			)
+		}
+	} else if (wtype == 2) {
+		if (pos >= n) {
+			return err("varint: truncated input")
+		} else {
+			b0 := alAt(buf, pos)
+			if (b0 < 128) {
+				start := alWrap((pos + 1))
+				end := alWrap((start + b0))
+				if (end > n) {
+					return err("proto: truncated length-delimited field")
+				} else {
+					return decodeMsgLoop(
+						buf,
+						n,
+						end,
+						alWrap((count + 1)),
+						alCons(makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), acc),
+					)
+				}
+			} else {
+				_ = protoDecodeVarintU64(buf, pos)
+				if false {
+					return err(e)
+				}
+				if false {
+					u := alHead(p)
+					start := alTail(p)
+					if ((!(protou64Hi(u) == 0)) || (protou64Lo(u) > 16777216)) {
+						return err("proto: length-delimited field exceeds 16 MiB bound")
+					} else {
+						end := alWrap((start + protou64Lo(u)))
+						if (end > n) {
+							return err("proto: truncated length-delimited field")
+						} else {
+							return decodeMsgLoop(
+								buf,
+								n,
+								end,
+								alWrap((count + 1)),
+								alCons(makeProtofield(fnum, 2, PbBytes{Val: alSub(buf, start, end)}), acc),
+							)
+						}
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
 	} else if (wtype == 5) {
-		_ = protoDecodeFixed32(buf, pos)
-		if false {
-			return err(e)
+		if (!(alTruthy(spanOk(pos, 4, n)))) {
+			return err("fixed32: truncated input")
+		} else {
+			return decodeMsgLoop(
+				buf,
+				n,
+				alWrap((pos + 4)),
+				alWrap((count + 1)),
+				alCons(makeProtofield(fnum, 5, PbFixed32{Val: bytesU32At(buf, pos)}), acc),
+			)
 		}
-		if false {
-			return ok(alCons(makeProtofield(fnum, 5, PbFixed32{Val: alHead(p)}), alTail(p)))
-		}
-		panic("non-exhaustive")
 	} else {
 		return err("proto: unsupported wire type")
 	}
 }
 
-// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS.
+// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
+// single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
 // local
 func decodeMsgLoop(buf string, n int64, pos int64, count int64, acc []ProtoField) Result[[]ProtoField, string] {
 	if (pos == n) {
@@ -935,24 +1164,29 @@ func decodeMsgLoop(buf string, n int64, pos int64, count int64, acc []ProtoField
 	} else if (count >= 1048576) {
 		return err("proto: exceeds maximum field count")
 	} else {
-		_ = protoDecodeTag(buf, pos)
-		if false {
-			return err(e)
-		}
-		if false {
-			fnum := alHead(alHead(tp))
-			wtype := alTail(alHead(tp))
-			vpos := alTail(tp)
-			_ = decodeFieldVal(buf, n, vpos, fnum, wtype)
+		tb := alAt(buf, pos)
+		if (tb < 128) {
+			fnum := alShr(tb, 3)
+			wtype := (tb & 7)
+			if (fnum < 1) {
+				return err("tag: field number out of valid range 1..536870911")
+			} else if ((wtype == 3) || (wtype == 4)) {
+				return err("tag: deprecated group wire types 3 and 4 are unsupported")
+			} else if ((!(wtype == 0)) && (!(wtype == 1)) && (!(wtype == 2)) && (!(wtype == 5))) {
+				return err("tag: invalid wire type")
+			} else {
+				return decodeFieldAndContinue(buf, n, alWrap((pos + 1)), fnum, wtype, count, acc)
+			}
+		} else {
+			_ = protoDecodeTag(buf, pos)
 			if false {
 				return err(e)
 			}
 			if false {
-				return decodeMsgLoop(buf, n, alTail(fp), alWrap((count + 1)), alCons(alHead(fp), acc))
+				return decodeFieldAndContinue(buf, n, alTail(tp), alHead(alHead(tp)), alTail(alHead(tp)), count, acc)
 			}
 			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 
@@ -1020,15 +1254,7 @@ func grpcEncodeFrame(compressed bool, payload string) Result[string, string] {
 	if (n > 16777216) {
 		return err("grpc: payload exceeds 16 MiB bound")
 	} else {
-		return ok(
-			bytesConcat(
-				[]any{
-					bytesByte(func() any { if alTruthy(compressed) { return 1 }; return 0 }()),
-					encodeU32Be(n),
-					payload,
-				},
-			),
-		)
+		return ok(alCat(bytesByte(func() any { if alTruthy(compressed) { return 1 }; return 0 }()), encodeU32Be(n), payload))
 	}
 }
 

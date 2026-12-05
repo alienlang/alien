@@ -647,6 +647,8 @@
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
                                     "t48_acr_http_fastpath"
+                                    "t55_acr_proto_hotpath"
+                                    "t57_acr_wire_raft_perf"
                                     "t_r15_acr_h2_tls_https_sec"
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"

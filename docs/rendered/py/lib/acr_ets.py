@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 3 structs | 17 effectful]
+# [Alien pure view (python) | 38 fns, 3 structs | 24 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -31,11 +31,14 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_ets
 
-# export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-update-counter, ets-size, ets-keys, ets-delete-table
+# export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
 
 # Reply messages sent from a shard actor back to the calling actor.
 @dataclass(frozen=True)
@@ -63,11 +66,16 @@ class AcrEts__EtsReplyKeys:
     ks: list[str]
 
 @dataclass(frozen=True)
+class AcrEts__EtsReplyMany:
+    ref: int
+    entries: list[tuple[str, str]]
+
+@dataclass(frozen=True)
 class AcrEts__EtsReplyErr:
     ref: int
     reason: str
 
-AcrEts__EtsShardReply = AcrEts__EtsReplyOk | AcrEts__EtsReplyVal | AcrEts__EtsReplyBool | AcrEts__EtsReplyInt | AcrEts__EtsReplyKeys | AcrEts__EtsReplyErr
+AcrEts__EtsShardReply = AcrEts__EtsReplyOk | AcrEts__EtsReplyVal | AcrEts__EtsReplyBool | AcrEts__EtsReplyInt | AcrEts__EtsReplyKeys | AcrEts__EtsReplyMany | AcrEts__EtsReplyErr
 
 # Command messages accepted by each ETS shard actor; deadline is an absolute sys-time-ns (0 = none).
 @dataclass(frozen=True)
@@ -120,10 +128,24 @@ class AcrEts__EtsCmdKeys:
     deadline: int
 
 @dataclass(frozen=True)
+class AcrEts__EtsCmdGetMany:
+    keys: list[str]
+    reply_to: Pid[AcrEts__EtsShardReply]
+    ref: int
+    deadline: int
+
+@dataclass(frozen=True)
+class AcrEts__EtsCmdPutMany:
+    entries: list[tuple[str, str]]
+    reply_to: Pid[AcrEts__EtsShardReply]
+    ref: int
+    deadline: int
+
+@dataclass(frozen=True)
 class AcrEts__EtsCmdStop:
     pass
 
-AcrEts__EtsShardCmd = AcrEts__EtsCmdPut | AcrEts__EtsCmdGet | AcrEts__EtsCmdHas | AcrEts__EtsCmdDel | AcrEts__EtsCmdUpdateCounter | AcrEts__EtsCmdSize | AcrEts__EtsCmdKeys | AcrEts__EtsCmdStop
+AcrEts__EtsShardCmd = AcrEts__EtsCmdPut | AcrEts__EtsCmdGet | AcrEts__EtsCmdHas | AcrEts__EtsCmdDel | AcrEts__EtsCmdUpdateCounter | AcrEts__EtsCmdSize | AcrEts__EtsCmdKeys | AcrEts__EtsCmdGetMany | AcrEts__EtsCmdPutMany | AcrEts__EtsCmdStop
 
 # Sharded ETS table handle holding the list of typed shard actor pids.
 @dataclass(frozen=True)
@@ -211,6 +233,25 @@ def acr_ets__ets_counter_add(cur_text: str | None, delta: int) -> int | str:
 def acr_ets__ets_expired_p(deadline: int) -> bool:
     return (al_bool((deadline > 0)) and al_bool((sys_time_ns() > deadline)))
 
+# Collect only present keys without a separate membership probe.
+# local
+def acr_ets__ets_read_entries(data: dict[str, str], keys: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (keys is None):
+        return acc
+    else:
+        key = head(keys)
+        value = al_map_get_or(data, key, None)
+        return acr_ets__ets_read_entries(data, tail(keys), (acc if (value is None) else cons(cons(key, value), acc)))
+
+# Apply writes in list order so later duplicate keys win.
+# local
+def acr_ets__ets_write_entries(data: dict[str, str], entries: list[tuple[str, str]]) -> dict[str, str]:
+    if (entries is None):
+        return data
+    else:
+        entry = head(entries)
+        return acr_ets__ets_write_entries(map_put(data, head(entry), tail(entry)), tail(entries))
+
 # Shard actor recv-match TCO loop managing one partition of the key-value table.
 # local
 # !caps: (!io !actors)
@@ -227,7 +268,7 @@ def acr_ets__ets_shard_loop(data: dict[str, str]) -> str:
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 None
             else:
-                send(from_, AcrEts__EtsReplyVal(ref, (data.get(key) if (key in data) else None)))
+                send(from_, AcrEts__EtsReplyVal(ref, al_map_get_or(data, key, None)))
             return acr_ets__ets_shard_loop(data)
         case AcrEts__EtsCmdHas(key, from_, ref, dl):
             if al_truthy(acr_ets__ets_expired_p(dl)):
@@ -246,7 +287,7 @@ def acr_ets__ets_shard_loop(data: dict[str, str]) -> str:
             if al_truthy(acr_ets__ets_expired_p(dl)):
                 return acr_ets__ets_shard_loop(data)
             else:
-                res = acr_ets__ets_counter_add((data.get(key) if (key in data) else None), delta)
+                res = acr_ets__ets_counter_add(al_map_get_or(data, key, None), delta)
                 if symbolp(res):
                     send(from_, AcrEts__EtsReplyErr(ref, res))
                     return acr_ets__ets_shard_loop(data)
@@ -266,6 +307,19 @@ def acr_ets__ets_shard_loop(data: dict[str, str]) -> str:
             else:
                 send(from_, AcrEts__EtsReplyKeys(ref, map_keys(data)))
             return acr_ets__ets_shard_loop(data)
+        case AcrEts__EtsCmdGetMany(keys, from_, ref, dl):
+            if al_truthy(acr_ets__ets_expired_p(dl)):
+                None
+            else:
+                send(from_, AcrEts__EtsReplyMany(ref, acr_ets__ets_read_entries(data, keys, None)))
+            return acr_ets__ets_shard_loop(data)
+        case AcrEts__EtsCmdPutMany(entries, from_, ref, dl):
+            if al_truthy(acr_ets__ets_expired_p(dl)):
+                return acr_ets__ets_shard_loop(data)
+            else:
+                data1 = acr_ets__ets_write_entries(data, entries)
+                send(from_, AcrEts__EtsReplyOk(ref))
+                return acr_ets__ets_shard_loop(data1)
         case AcrEts__EtsCmdStop():
             return sym("stopped")
         case _:
@@ -328,6 +382,8 @@ def acr_ets__ets_flush_stale() -> bool:
             case AcrEts__EtsReplyInt(_, _):
                 return acr_ets__ets_flush_stale()
             case AcrEts__EtsReplyKeys(_, _):
+                return acr_ets__ets_flush_stale()
+            case AcrEts__EtsReplyMany(_, _):
                 return acr_ets__ets_flush_stale()
             case AcrEts__EtsReplyErr(_, _):
                 return acr_ets__ets_flush_stale()
@@ -420,6 +476,122 @@ def acr_ets__ets_update_counter(tbl: AcrEts__EtsTable, key: str, delta: int) -> 
                 return val
             case AcrEts__EtsReplyErr(r2, _) if al_num_eq(r2, ref):
                 return None
+
+# Group keys by shard; a read does not need to preserve input order.
+# local
+def acr_ets__ets_group_keys(keys: list[str], n: int, groups: dict[int, list[str]]) -> dict[int, list[str]]:
+    if (keys is None):
+        return groups
+    else:
+        key = head(keys)
+        idx = acr_ets__ets_hash_key(key, n)
+        return acr_ets__ets_group_keys(tail(keys), n, map_put(groups, idx, cons(key, al_map_get_or(groups, idx, None))))
+
+# Accumulate writes in reverse input order. Reverse each group before sending.
+# local
+def acr_ets__ets_group_entries(entries: list[tuple[str, str]], n: int, groups: dict[int, list[tuple[str, str]]]) -> dict[int, list[tuple[str, str]]]:
+    if (entries is None):
+        return groups
+    else:
+        entry = head(entries)
+        idx = acr_ets__ets_hash_key(head(entry), n)
+        return acr_ets__ets_group_entries(tail(entries), n, map_put(groups, idx, cons(entry, al_map_get_or(groups, idx, None))))
+
+# Bound each wait against the same batch deadline with the scalar reply grace period.
+# local
+# !caps: !io
+def acr_ets__ets_batch_wait(deadline: int) -> int:
+    left = al_wrap((al_wrap((deadline + 2000000000)) - sys_time_ns()))
+    if (left <= 0):
+        return 0
+    else:
+        return al_wrap((al_wrap((left // 1000000)) + 1))
+
+# Send one read batch per populated shard before awaiting any responses.
+# local
+# !caps: !actors
+def acr_ets__ets_send_reads(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, groups: dict[int, list[str]], me: Pid[AcrEts__EtsShardReply], ref: int, deadline: int) -> bool:
+    if (shards is None):
+        return True
+    else:
+        keys = al_map_get_or(groups, idx, None)
+        if (keys is None):
+            None
+        else:
+            send(head(shards), AcrEts__EtsCmdGetMany(keys, me, ref, deadline))
+        return acr_ets__ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+
+# Send each populated shard one ordered write batch.
+# local
+# !caps: !actors
+def acr_ets__ets_send_writes(shards: list[Pid[AcrEts__EtsShardCmd]], idx: int, groups: dict[int, list[tuple[str, str]]], me: Pid[AcrEts__EtsShardReply], ref: int, deadline: int) -> bool:
+    if (shards is None):
+        return True
+    else:
+        entries = al_map_get_or(groups, idx, None)
+        if (entries is None):
+            None
+        else:
+            send(head(shards), AcrEts__EtsCmdPutMany(reverse(entries), me, ref, deadline))
+        return acr_ets__ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref, deadline)
+
+# Merge shard replies as they arrive, discarding partial read results on timeout.
+# local
+# !caps: (!io !actors)
+def acr_ets__ets_await_reads(n: int, ref: int, deadline: int, acc: dict[str, str]) -> dict[str, str] | None:
+    if al_num_eq(n, 0):
+        return acc
+    else:
+        __xar_msg = recv_timeout(acr_ets__ets_batch_wait(deadline))  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrEts__EtsReplyMany(r2, entries) if al_num_eq(r2, ref):
+                    return acr_ets__ets_await_reads(al_wrap((n - 1)), ref, deadline, acr_ets__ets_write_entries(acc, entries))
+
+# Acknowledge success only after every destination shard completes its batch.
+# local
+# !caps: (!io !actors)
+def acr_ets__ets_await_writes(n: int, ref: int, deadline: int) -> bool:
+    if al_num_eq(n, 0):
+        return True
+    else:
+        __xar_msg = recv_timeout(acr_ets__ets_batch_wait(deadline))  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrEts__EtsReplyOk(r2) if al_num_eq(r2, ref):
+                    return acr_ets__ets_await_writes(al_wrap((n - 1)), ref, deadline)
+
+# Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+# !caps: (!io !actors)
+def acr_ets__ets_get_many(tbl: AcrEts__EtsTable, keys: list[str]) -> dict[str, str] | None:
+    if (keys is None):
+        return {}
+    else:
+        groups = acr_ets__ets_group_keys(keys, acr_ets__etstable_n_shards(tbl), {})
+        _flushed = acr_ets__ets_flush_stale()
+        ref = sys_time_ns()
+        deadline = al_wrap((ref + al_wrap((acr_ets__ets_timeout_ms() * 1000000))))
+        acr_ets__ets_send_reads(acr_ets__etstable_shards(tbl), 0, groups, self(), ref, deadline)
+        return acr_ets__ets_await_reads(al_len(groups), ref, deadline, {})
+
+# Write independently across shards; last duplicate wins. Failure may leave partial writes.
+# !caps: (!io !actors)
+def acr_ets__ets_put_many(tbl: AcrEts__EtsTable, entries: list[tuple[str, str]]) -> bool:
+    if (entries is None):
+        return True
+    else:
+        groups = acr_ets__ets_group_entries(entries, acr_ets__etstable_n_shards(tbl), {})
+        _flushed = acr_ets__ets_flush_stale()
+        ref = sys_time_ns()
+        deadline = al_wrap((ref + al_wrap((acr_ets__ets_timeout_ms() * 1000000))))
+        acr_ets__ets_send_writes(acr_ets__etstable_shards(tbl), 0, groups, self(), ref, deadline)
+        return acr_ets__ets_await_writes(al_len(groups), ref, deadline)
 
 # Accumulate shard sizes by querying each shard sequentially.
 # local

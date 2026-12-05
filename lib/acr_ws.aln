@@ -575,7 +575,9 @@
     (if (fx>= got want)
       (let* ((joined (bytes-concat (reverse chunks)))
              (jlen (len joined)))
-        (WsExactOk (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
+        (if (fx= jlen want)
+          (WsExactOk joined "")
+          (WsExactOk (sub joined 0 want) (sub joined want jlen))))
       (let* ((rem (fx- want got))
              (ask (cond ((fx< rem 4096) 4096) ((fx> rem 65536) 65536) (t rem)))
              (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
@@ -609,12 +611,13 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
-  (def- xor-mask-tail ((data str) (base i64) (end i64) (stop i64) (mask4 str) (acc (list str))) -> (list str)
+  (def- xor-mask-tail ((data str) (base i64) (end i64) (stop i64) (mask-u32 i64) (acc (list str))) -> (list str)
     (if (fx= end stop)
       acc
-      (let ((i (fx- end 1)))
-        (xor-mask-tail data base i stop mask4
-          (cons (bytes-byte (fxxor (byte data (fx+ base i)) (byte mask4 (fxand i 3)))) acc)))))
+      (let* ((i (fx- end 1))
+             (k (fxand (fxshr mask-u32 (fxshl (fxand i 3) 3)) 255)))
+        (xor-mask-tail data base i stop mask-u32
+          (cons (bytes-byte (fxxor (byte data (fx+ base i)) k)) acc)))))
 
   ;; XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
   ;; without a reversal; returns the chunk list.
@@ -628,18 +631,16 @@
 
   ;; RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
   ;; list (masking is relative to the payload start, so base only selects where the payload lies).
-  (def- ws-xor-mask-chunks ((data str) (base i64) (n i64) (mask4 str)) -> (list str)
+  (def- ws-xor-mask-chunks ((data str) (base i64) (n i64) (mask-u32 i64)) -> (list str)
     (let ((aligned (fxand n -8)))
-      (if (fx= n 0)
-        nil
-        (xor-mask-words data base aligned (bytes-u32-at mask4 0)
-          (xor-mask-tail data base n aligned mask4 nil)))))
+      (xor-mask-words data base aligned mask-u32
+        (xor-mask-tail data base n aligned mask-u32 nil))))
 
-  ;; Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
-  (def- ws-xor-mask ((data str) (mask4 str)) -> str
-    (if (fx= (len data) 0)
+  ;; Unmask the payload directly from its enclosing buffer, with the key at mask-off.
+  (def- ws-unmask ((buf str) (base i64) (n i64) (mask-off i64)) -> str
+    (if (fx= n 0)
       ""
-      (bytes-concat (ws-xor-mask-chunks data 0 (len data) mask4))))
+      (bytes-concat (ws-xor-mask-chunks buf base n (bytes-u32-at buf mask-off)))))
 
   ;; Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
   (def- ws-len-hdr ((plen i64) (mbit i64)) -> str
@@ -662,7 +663,7 @@
         (bytes-concat
           (cons (bytes-byte b0)
             (cons (ws-len-hdr plen 128)
-              (cons mask4 (ws-xor-mask-chunks payload 0 plen mask4)))))
+              (cons mask4 (ws-xor-mask-chunks payload 0 plen (bytes-u32-at mask4 0))))))
         (cat (bytes-byte b0) (ws-len-hdr plen 0) payload))))
 
   ;; Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
@@ -671,10 +672,14 @@
 
   ;; Strictly validate s[i..n) as RFC 3629 UTF-8 (rejects invalid leads, truncations, overlongs, surrogates, >U+10FFFF).
   (def- ws-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b0 (byte s i)))
-        (cond
+    (cond
+      ((fx>= i n) t)
+      ;; Each high bit is clear iff all four bytes are ASCII.
+      ((and (fx>= (fx- n i) 4) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (ws-valid-utf8-loop s (fx+ i 4) n))
+      (t
+       (let ((b0 (byte s i)))
+         (cond
           ((fx<= b0 127)
            (ws-valid-utf8-loop s (fx+ i 1) n))
           ((and (fx>= b0 194) (fx<= b0 223))
@@ -721,7 +726,7 @@
                     (utf8-cont-p (byte s (fx+ i 3))))
              (ws-valid-utf8-loop s (fx+ i 4) n)
              nil))
-          (t nil)))))
+           (t nil))))))
 
   ;; Return t iff byte string s is valid RFC 3629 UTF-8.
   (def- ws-valid-utf8-p ((s str)) -> bool
@@ -762,13 +767,21 @@
   (def- read-frame-payload ((fd i64) (buf str) (fin bool) (rsv i64) (opcode i64)
                             (masked bool) (plen i64) (timeout-ms i64)) -> WsFrameRes !io
     (if masked
-      (match (read-exact-buf fd buf 4 timeout-ms)
-        ((WsExactOk mask4 buf1)
-         (match (read-exact-buf fd buf1 plen timeout-ms)
-           ((WsExactOk raw buf2)
-            (WsFrameOk fin rsv opcode t (ws-xor-mask raw mask4) buf2))
-           (_ (WsFrameEof))))
-        (_ (WsFrameEof)))
+      ;; User-supplied frame limits can reach the fixnum maximum. Avoid adding the
+      ;; key length in that case, as a wrapped count would invalidate the read.
+      (if (fx<= plen 1152921504606846971)
+        (match (read-exact-buf fd buf (fx+ 4 plen) timeout-ms)
+          ((WsExactOk wire rest)
+           (WsFrameOk fin rsv opcode t (ws-unmask wire 4 plen 0) rest))
+          (_ (WsFrameEof)))
+        (match (read-exact-buf fd buf 4 timeout-ms)
+          ((WsExactOk key rest)
+           (match (read-exact-buf fd rest plen timeout-ms)
+             ((WsExactOk wire rest1)
+              (WsFrameOk fin rsv opcode t
+                (bytes-concat (ws-xor-mask-chunks wire 0 plen (bytes-u32-at key 0))) rest1))
+             (_ (WsFrameEof))))
+          (_ (WsFrameEof))))
       (match (read-exact-buf fd buf plen timeout-ms)
         ((WsExactOk raw buf1)
          (WsFrameOk fin rsv opcode nil raw buf1))
@@ -827,7 +840,7 @@
                   (WsFrameOk fin 0 opcode masked
                     (cond
                       ((fx= plen 0) "")
-                      (masked (bytes-concat (ws-xor-mask-chunks buf start plen (sub buf hdr start))))
+                      (masked (ws-unmask buf start plen hdr))
                       (t (sub buf start end)))
                     (if (fx= end blen) "" (sub buf end blen)))))))))))
 
@@ -1716,10 +1729,9 @@
            (total (fx+ (fx+ hlen mlen) plen)))
       (if (fx< n total)
         (WssParseNeed total)
-        (let* ((pstart (fx+ off (fx+ hlen mlen)))
-               (raw (sub buf pstart (fx+ pstart plen))))
+        (let ((pstart (fx+ off (fx+ hlen mlen))))
           (WssParseFrame fin opcode
-            (if masked (ws-xor-mask raw (sub buf (fx+ off hlen) (fx+ off (fx+ hlen 4)))) raw)
+            (if masked (ws-unmask buf pstart plen (fx+ off hlen)) (sub buf pstart (fx+ pstart plen)))
             total)))))
 
   ;; Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,
