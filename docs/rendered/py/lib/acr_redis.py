@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 12 structs | 43 effectful]
+# [Alien pure view (python) | 97 fns, 12 structs | 43 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -476,12 +476,18 @@ def acr_redis__resp_encode_cmd(args: list[str]) -> str:
                     else:
                         return bytes_concat(reverse(acr_redis__push_cmd_args(args, cons("\r\n", cons(acr_redis__int_str(al_len(args)), ["*"])))))
 
-# Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
-# Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+# Find the next CRLF starting at pos within limit bytes, rejecting bare CR or LF inside the line.
+# Returns >= 0 on found, -1 if incomplete, -2 if line exceeds limit, -3 on bare CR or LF.
 # local
 def acr_redis__find_crlf(buf: str, n: int, pos: int, limit: int) -> int:
     cr = bytes_find_byte(buf, pos, 13)
-    if (cr < 0):
+    lf = bytes_find_byte(buf, pos, 10)
+    if ((lf >= 0) and ((cr < 0) or (lf < cr))):
+        if (al_wrap((lf - pos)) > limit):
+            return -2
+        else:
+            return -3
+    elif (cr < 0):
         if (al_wrap((n - pos)) > limit):
             return -2
         else:
@@ -493,29 +499,27 @@ def acr_redis__find_crlf(buf: str, n: int, pos: int, limit: int) -> int:
     elif al_num_eq(al_at(buf, al_wrap((cr + 1))), 10):
         return cr
     else:
-        return acr_redis__find_crlf(buf, n, al_wrap((cr + 1)), al_wrap((limit - al_wrap((al_wrap((cr + 1)) - pos)))))
+        return -3
 
-# Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+# Strictly parse decimal digits in s[pos..end) by accumulating negative values so -2^60 fits exactly.
 # local
 def acr_redis__parse_strict_int_loop(s: str, pos: int, end: int, neg: bool, acc: int) -> Result[int, str]:
     if al_num_eq(pos, end):
-        return ok((al_wrap((0 - acc)) if al_truthy(neg) else acc))
+        return ok((acc if al_truthy(neg) else al_wrap((0 - acc))))
     else:
         c = al_at(s, pos)
         if ((c < 48) or (c > 57)):
             return err("protocol: invalid integer digit in RESP frame")
         else:
             d = al_wrap((c - 48))
-            if (acc > 115292150460684697):
+            max_last = (6 if al_truthy(neg) else 5)
+            if ((acc < -115292150460684697) or (al_num_eq(acc, -115292150460684697) and (d > max_last))):
                 return err("limit: RESP integer overflows 61-bit i64")
             else:
-                next = al_wrap((al_wrap((acc * 10)) + d))
-                if (next < 0):
-                    return err("limit: RESP integer overflows 61-bit i64")
-                else:
-                    return acr_redis__parse_strict_int_loop(s, al_wrap((pos + 1)), end, neg, next)
+                return acr_redis__parse_strict_int_loop(s, al_wrap((pos + 1)), end, neg, al_wrap((al_wrap((acc * 10)) - d)))
 
-# Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
+# Strictly parse an exact signed 61-bit decimal integer from s[start..end) with zero slicing
+# (non-empty, optional leading '-' or '+').
 # local
 def acr_redis__parse_strict_int_range(s: str, start: int, end: int) -> Result[int, str]:
     if (start >= end):
@@ -525,10 +529,33 @@ def acr_redis__parse_strict_int_range(s: str, start: int, end: int) -> Result[in
             return err("protocol: lone minus sign in RESP integer")
         else:
             return acr_redis__parse_strict_int_loop(s, al_wrap((start + 1)), end, True, 0)
+    elif al_num_eq(al_at(s, start), 43):
+        if al_num_eq(al_wrap((start + 1)), end):
+            return err("protocol: lone plus sign in RESP integer")
+        else:
+            return acr_redis__parse_strict_int_loop(s, al_wrap((start + 1)), end, None, 0)
     else:
         return acr_redis__parse_strict_int_loop(s, start, end, None, 0)
 
-# Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+# Parse a non-negative RESP length directly from s[start..end) with zero slicing, rejecting '+'
+# signs, '-0', and negative lengths other than literal "-1" when allow-neg1 is true.
+# local
+def acr_redis__parse_resp_len_range(s: str, start: int, end: int, allow_neg1: bool) -> Result[int, str]:
+    if (start >= end):
+        return err("protocol: empty length in RESP frame")
+    elif (al_truthy(allow_neg1) and
+        al_num_eq(al_wrap((end - start)), 2) and
+        al_num_eq(al_at(s, start), 45) and
+        al_num_eq(al_at(s, al_wrap((start + 1))), 49)):
+        return ok(-1)
+    elif al_num_eq(al_at(s, start), 45):
+        return err("protocol: invalid negative RESP length")
+    elif al_num_eq(al_at(s, start), 43):
+        return err("protocol: invalid signed RESP length")
+    else:
+        return acr_redis__parse_strict_int_loop(s, start, end, None, 0)
+
+# Verify that s is a syntactically valid decimal big number (optional '-' or '+', 1+ ASCII digits).
 # local
 def acr_redis__valid_bignum_loop(s: str, pos: int, n: int) -> bool:
     if al_num_eq(pos, n):
@@ -546,7 +573,7 @@ def acr_redis__valid_bignum_p(s: str) -> bool:
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
-    elif al_num_eq(al_at(s, 0), 45):
+    elif (al_num_eq(al_at(s, 0), 45) or al_num_eq(al_at(s, 0), 43)):
         return (acr_redis__valid_bignum_loop(s, 1, n) if (n > 1) else None)
     else:
         return acr_redis__valid_bignum_loop(s, 0, n)
@@ -576,11 +603,11 @@ def acr_redis__valid_double_exp(s: str, pos: int, n: int) -> bool:
         p3 = acr_redis__skip_digits(s, p2, n)
         return (al_bool((p3 > p2)) and al_bool(al_num_eq(p3, n)))
 
-# Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+# Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
 # local
 def acr_redis__valid_double_p(s: str) -> bool:
     n = al_len(s)
-    p0 = (1 if ((n > 0) and al_num_eq(al_at(s, 0), 45)) else 0)
+    p0 = (1 if ((n > 0) and (al_num_eq(al_at(s, 0), 45) or al_num_eq(al_at(s, 0), 43))) else 0)
     p1 = acr_redis__skip_digits(s, p0, n)
     if al_num_eq(p1, p0):
         return None
@@ -590,10 +617,10 @@ def acr_redis__valid_double_p(s: str) -> bool:
     else:
         return acr_redis__valid_double_exp(s, p1, n)
 
-# Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+# Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
 # local
 def acr_redis__parse_resp_double(s: str) -> Result[float, str]:
-    if al_equal(s, "inf"):
+    if (al_equal(s, "inf") or al_equal(s, "+inf")):
         return ok(f64("inf"))
     elif al_equal(s, "-inf"):
         return ok(f64("-inf"))
@@ -662,8 +689,10 @@ def acr_redis__decode_bulk_slow(buf: str, n: int, lstart: int) -> Result[tuple[A
         return err("incomplete: header line awaiting CRLF")
     elif al_num_eq(cr, -2):
         return err("limit: RESP header line exceeds 64 KiB")
+    elif al_num_eq(cr, -3):
+        return err("protocol: bare CR or LF in RESP header line")
     else:
-        __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+        __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, True)
         if False:
             return err(e)
         elif False:
@@ -734,10 +763,12 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                 return err("incomplete: header line awaiting CRLF")
             elif al_num_eq(cr, -2):
                 return err("limit: RESP header line exceeds 64 KiB")
+            elif al_num_eq(cr, -3):
+                return err("protocol: bare CR or LF in RESP header line")
             else:
                 next = al_wrap((cr + 2))
                 if al_num_eq(prefix, 42):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, True)
                     if False:
                         return err(e)
                     elif False:
@@ -784,7 +815,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return err("protocol: invalid RESP3 boolean (expected t or f)")
                 elif al_num_eq(prefix, 37):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -815,7 +846,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return err("protocol: invalid RESP3 bignum")
                 elif al_num_eq(prefix, 33):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -829,7 +860,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return None
                 elif al_num_eq(prefix, 61):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -850,7 +881,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return None
                 elif al_num_eq(prefix, 126):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -867,7 +898,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return None
                 elif al_num_eq(prefix, 62):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -884,7 +915,7 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
                     else:
                         return None
                 elif al_num_eq(prefix, 124):
-                    __xar_m = acr_redis__parse_strict_int_range(buf, lstart, cr)
+                    __xar_m = acr_redis__parse_resp_len_range(buf, lstart, cr, None)
                     if False:
                         return err(e)
                     elif False:
@@ -960,73 +991,81 @@ def acr_redis__join_chunks(chunks: list[str]) -> str:
     else:
         return bytes_concat(reverse(chunks))
 
-# Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
-# top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+# Lower bound (need . exact-p) on the total bytes buf must reach before its leading frame can decode:
+# exact for a top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
 # local
-def acr_redis__resp_need(buf: str) -> int:
+def acr_redis__resp_need(buf: str) -> tuple[int, bool]:
     n = al_len(buf)
     if al_num_eq(n, 0):
-        return 1
+        return cons(1, None)
     else:
         prefix = al_at(buf, 0)
         if (al_num_eq(prefix, 36) or al_num_eq(prefix, 33) or al_num_eq(prefix, 61)):
             cr = acr_redis__find_crlf(buf, n, 1, 65536)
             if (cr < 0):
-                return al_wrap((n + 1))
+                return cons(al_wrap((n + 1)), None)
             else:
-                __xar_m = acr_redis__parse_strict_int_range(buf, 1, cr)
+                __xar_m = acr_redis__parse_resp_len_range(buf, 1, cr, al_bool(al_num_eq(prefix, 36)))
                 if False:
-                    return al_wrap((n + 1))
+                    return cons(al_wrap((n + 1)), None)
                 elif False:
                     if ((blen < 0) or (blen > 16777216)):
-                        return al_wrap((n + 1))
+                        return cons(al_wrap((n + 1)), None)
                     else:
                         full = al_wrap((al_wrap((cr + 4)) + blen))
                         if (full > n):
-                            return full
+                            return cons(full, True)
                         else:
-                            return al_wrap((n + 1))
+                            return cons(al_wrap((n + 1)), None)
                 else:
                     return None
         else:
-            return al_wrap((n + 1))
+            return cons(al_wrap((n + 1)), None)
 
-# Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
-# is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
-# Success returns the frame plus a (buffer . offset) cursor just past it.
+# Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
+# socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
 # local
 # !caps: !io
-def acr_redis__resp_attempt(fd: int, chunks: list[str], total: int, last: int, need: int, deadline: int, drained: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
-    if ((total >= need) and (al_truthy(drained) or (total >= al_wrap((2 * last))))):
+def acr_redis__resp_attempt(fd: int, chunks: list[str], total: int, last: int, need: int, exact: bool, deadline: int, drained: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
+    if (((total >= need) and (al_truthy(exact) or al_truthy(drained) or (total >= al_wrap((2 * last))))) or
+        (total >= 16842768)):
         joined = acr_redis__join_chunks(chunks)
         __xar_m = acr_redis__resp_decode_at(joined, 0)
         if False:
             return ok(cons(head(p), cons(joined, tail(p))))
         elif False:
             if al_truthy(acr_redis__err_incomplete_p(e)):
-                return acr_redis__resp_fill(fd, [joined], total, total, acr_redis__resp_need(joined), deadline, True)
+                if (total >= 16842768):
+                    return err("limit: RESP frame buffer exceeded 16 MiB")
+                else:
+                    np = acr_redis__resp_need(joined)
+                    return acr_redis__resp_fill(fd, [joined], total, total, head(np), tail(np), deadline, True)
             else:
                 return err(e)
         else:
             return None
     else:
-        return acr_redis__resp_fill(fd, chunks, total, last, need, deadline, drained)
+        return acr_redis__resp_fill(fd, chunks, total, last, need, exact, deadline, drained)
 
-# Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
-# that detects a drained socket so a complete frame is always parsed before the next blocking read.
+# Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
+# frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
 # local
 # !caps: !io
-def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need: int, deadline: int, blocking: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
+def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need: int, exact: bool, deadline: int, blocking: bool) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
     tmo = (acr_redis__remaining_ms(deadline) if al_truthy(blocking) else 0)
+    rem_cap = al_wrap((16842768 - total))
+    rem_exact = (al_wrap((need - total)) if (al_truthy(exact) and (need > total)) else rem_cap)
+    want0 = (rem_exact if (rem_exact < rem_cap) else rem_cap)
+    want = (65536 if (want0 > 65536) else (1 if (want0 < 1) else want0))
     if (al_truthy(blocking) and (tmo <= 0)):
         return err("io: Redis request deadline exceeded")
     else:
-        chunk = net.acr_tcp_read_opt(fd, 65536, tmo)
+        chunk = net.acr_tcp_read_opt(fd, want, tmo)
         if (chunk is None):
             if al_truthy(blocking):
                 return err("io: TCP read timeout or error")
             else:
-                return acr_redis__resp_attempt(fd, chunks, total, last, need, deadline, True)
+                return acr_redis__resp_attempt(fd, chunks, total, last, need, exact, deadline, True)
         elif al_num_eq(al_len(chunk), 0):
             joined = acr_redis__join_chunks(chunks)
             __xar_m = acr_redis__resp_decode_at(joined, 0)
@@ -1041,10 +1080,7 @@ def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need
                 return None
         else:
             nt = al_wrap((total + al_len(chunk)))
-            if (nt > 16842752):
-                return err("limit: RESP frame buffer exceeded 16 MiB")
-            else:
-                return acr_redis__resp_attempt(fd, cons(chunk, chunks), nt, last, need, deadline, None)
+            return acr_redis__resp_attempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None)
 
 # Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
 # place without copying; otherwise the unread tail is compacted once and more bytes are read.
@@ -1059,7 +1095,8 @@ def acr_redis__read_one_resp(fd: int, cur: tuple[str, int], deadline: int) -> Re
     elif False:
         if al_truthy(acr_redis__err_incomplete_p(e)):
             rest = (buf if al_num_eq(pos, 0) else al_sub(buf, pos, al_len(buf)))
-            return acr_redis__resp_fill(fd, [rest], al_len(rest), al_len(rest), acr_redis__resp_need(rest), deadline, True)
+            np = acr_redis__resp_need(rest)
+            return acr_redis__resp_fill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, True)
         else:
             return err(e)
     else:
@@ -1112,6 +1149,25 @@ def acr_redis__cur_rest(cur: tuple[str, int]) -> str:
     else:
         return al_sub(buf, pos, al_len(buf))
 
+# Reject an empty Redis command locally (Redis does not reply to *0, which would otherwise stall
+# until timeout), without capping argument count or argument size below what Redis accepts.
+# local
+def acr_redis__validate_cmd_args(args: list[str]) -> str | None:
+    if (args is None):
+        return "protocol: empty Redis command"
+    else:
+        return None
+
+# Reject any empty command inside a pipelined batch so reply framing stays aligned with cmds.
+# local
+def acr_redis__validate_pipeline_cmds(cmds: list[list[str]]) -> str | None:
+    if (cmds is None):
+        return None
+    elif (head(cmds) is None):
+        return "protocol: empty Redis command"
+    else:
+        return acr_redis__validate_pipeline_cmds(tail(cmds))
+
 # Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
 # local
 def acr_redis__encode_pipeline(cmds: list[list[str]], acc: list[str]) -> str:
@@ -1129,9 +1185,13 @@ def acr_redis__redis_conn_loop(fd: int, buf: str, timeout_ms: int, closed: bool)
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case AcrRedis__RConnCmd(reply, ref, args):
+            verr = acr_redis__validate_cmd_args(args)
             if al_truthy(closed):
                 send(reply, AcrRedis__RConnValReply(ref, err("io: connection closed")))
                 return acr_redis__redis_conn_loop(fd, buf, timeout_ms, True)
+            elif (not (verr is None)):
+                send(reply, AcrRedis__RConnValReply(ref, err(verr)))
+                return acr_redis__redis_conn_loop(fd, buf, timeout_ms, None)
             else:
                 wire = acr_redis__resp_encode_cmd(args)
                 deadline = acr_redis__deadline_after(timeout_ms)
@@ -1151,11 +1211,15 @@ def acr_redis__redis_conn_loop(fd: int, buf: str, timeout_ms: int, closed: bool)
                     else:
                         return None
         case AcrRedis__RConnPipeline(reply, ref, cmds):
+            verr = (None if (cmds is None) else acr_redis__validate_pipeline_cmds(cmds))
             if al_truthy(closed):
                 send(reply, AcrRedis__RConnPipeReply(ref, err("io: connection closed")))
                 return acr_redis__redis_conn_loop(fd, buf, timeout_ms, True)
             elif (cmds is None):
                 send(reply, AcrRedis__RConnPipeReply(ref, ok(None)))
+                return acr_redis__redis_conn_loop(fd, buf, timeout_ms, None)
+            elif (not (verr is None)):
+                send(reply, AcrRedis__RConnPipeReply(ref, err(verr)))
                 return acr_redis__redis_conn_loop(fd, buf, timeout_ms, None)
             else:
                 wire = acr_redis__encode_pipeline(cmds, None)
@@ -1818,29 +1882,32 @@ def acr_redis__drain_pool_replies() -> bool:
 # pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
 # !caps: (!io !actors)
 def acr_redis__redis_pool_checkout(pool: AcrRedis__RedisPool, timeout_ms: int) -> Result[AcrRedis__RedisConn, str]:
-    acr_redis__drain_pool_replies()
-    pactor = acr_redis__redispool_actor(pool)
-    ref = acr_redis__fresh_ref()
-    me = self()
-    send(pactor, AcrRedis__RPoolCheckout(me, ref))
-    __xar_msg = recv_timeout(timeout_ms)  # recv-match
-    if __xar_msg is None:
-        send(pactor, AcrRedis__RPoolCancel(me, ref))
-        __xar_msg_2 = recv_timeout(5000)  # recv-match
-        if __xar_msg_2 is None:
-            None
-        else:
-            __xar_m = __xar_msg_2[1]
-            match __xar_m:
-                case AcrRedis__RPoolCancelAck(r) if al_num_eq(r, ref):
-                    True
-        acr_redis__drain_pool_replies()
-        return err("pool: checkout timeout")
+    if (timeout_ms < 0):
+        return err("pool: checkout timeout-ms must be >= 0")
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrRedis__RPoolConnReply(r, res) if al_num_eq(r, ref):
-                return res
+        acr_redis__drain_pool_replies()
+        pactor = acr_redis__redispool_actor(pool)
+        ref = acr_redis__fresh_ref()
+        me = self()
+        send(pactor, AcrRedis__RPoolCheckout(me, ref))
+        __xar_msg = recv_timeout(timeout_ms)  # recv-match
+        if __xar_msg is None:
+            send(pactor, AcrRedis__RPoolCancel(me, ref))
+            __xar_msg_2 = recv_timeout(5000)  # recv-match
+            if __xar_msg_2 is None:
+                None
+            else:
+                __xar_m = __xar_msg_2[1]
+                match __xar_m:
+                    case AcrRedis__RPoolCancelAck(r) if al_num_eq(r, ref):
+                        True
+            acr_redis__drain_pool_replies()
+            return err("pool: checkout timeout")
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRedis__RPoolConnReply(r, res) if al_num_eq(r, ref):
+                    return res
 
 # Return a healthy checked-out connection to the pool.
 # !caps: !actors

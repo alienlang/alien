@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 16 structs | 16 effectful]
+# [Alien pure view (python) | 91 fns, 16 structs | 16 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -206,6 +206,22 @@ def acr_chaos__timer_insert(item: AcrChaos__SimTimer, q: list[AcrChaos__SimTimer
     else:
         return acr_chaos__timer_insert(item, tail(q), cons(head(q), acc))
 
+# Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+# local
+def acr_chaos__sat_add_nonneg(a: int, b: int) -> int:
+    if (b > al_wrap((1152921504606846975 - a))):
+        return 1152921504606846975
+    else:
+        return al_wrap((a + b))
+
+# Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+# local
+def acr_chaos__sat_add_signed(a: int, b: int) -> int:
+    if (b >= 0):
+        return acr_chaos__sat_add_nonneg(a, b)
+    else:
+        return al_wrap((a + b))
+
 # Start at a nonnegative virtual millisecond timestamp.
 def acr_chaos__sim_clock_new(start: int) -> AcrChaos__SimClock:
     return acr_chaos__make_simclock((0 if (start < 0) else start), 0, None)
@@ -229,9 +245,9 @@ def acr_chaos__sim_clock_schedule_at(clk: AcrChaos__SimClock, at_ms: int, node: 
         acr_chaos__timer_insert(acr_chaos__make_simtimer(fire, seq, node, tag, payload), acr_chaos__simclock_queue(clk), None)
     )
 
-# Schedule relative to now; negative delays are immediate.
+# Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
 def acr_chaos__sim_clock_schedule(clk: AcrChaos__SimClock, delay: int, node: str, tag: str, payload: str) -> AcrChaos__SimClock:
-    return acr_chaos__sim_clock_schedule_at(clk, (acr_chaos__sim_clock_now(clk) + (0 if (delay < 0) else delay)), node, tag, payload)
+    return acr_chaos__sim_clock_schedule_at(clk, acr_chaos__sat_add_nonneg(acr_chaos__sim_clock_now(clk), (0 if (delay < 0) else delay)), node, tag, payload)
 
 # Pop one timer and jump to its deadline; empty queues return nil without changing time.
 def acr_chaos__sim_clock_pop(clk: AcrChaos__SimClock) -> tuple[AcrChaos__SimTimer | None, AcrChaos__SimClock]:
@@ -268,10 +284,10 @@ def acr_chaos__chaos_clock_cancel(clk: AcrChaos__SimClock, seq: int) -> AcrChaos
         acr_chaos__timer_remove_seq(seq, acr_chaos__simclock_queue(clk), None)
     )
 
-# Advance monotonically without discarding overdue timers.
+# Advance monotonically without discarding overdue timers, saturating at i64 max.
 def acr_chaos__sim_clock_advance(clk: AcrChaos__SimClock, delta: int) -> AcrChaos__SimClock:
     return acr_chaos__make_simclock(
-        (acr_chaos__sim_clock_now(clk) + (0 if (delta < 0) else delta)),
+        acr_chaos__sat_add_nonneg(acr_chaos__sim_clock_now(clk), (0 if (delta < 0) else delta)),
         acr_chaos__simclock_next_seq(clk),
         acr_chaos__simclock_queue(clk)
     )
@@ -438,9 +454,9 @@ def acr_chaos__sim_world_set_skew(w: AcrChaos__SimWorld, node: str, skew: int) -
         acr_chaos__simworld_trace_rev(w)
     ), sym("skew"), node, node, str(skew))
 
-# Local perceived time may be negative; only the global clock is monotonic.
+# Local perceived time may be negative; positive overflow saturates at i64 max.
 def acr_chaos__sim_world_node_time(w: AcrChaos__SimWorld, node: str) -> int:
-    return (acr_chaos__sim_world_now(w) + al_map_get_or(acr_chaos__simworld_clock_skew(w), node, 0))
+    return acr_chaos__sat_add_signed(acr_chaos__sim_world_now(w), al_map_get_or(acr_chaos__simworld_clock_skew(w), node, 0))
 
 # Block a directed link, without blocking reverse traffic.
 def acr_chaos__chaos_partition_oneway(w: AcrChaos__SimWorld, a: str, b: str) -> AcrChaos__SimWorld:
@@ -549,15 +565,20 @@ def acr_chaos__set_queue(w: AcrChaos__SimWorld, q: list[AcrChaos__SimEvent], rng
         acr_chaos__simworld_trace_rev(w)
     )
 
-# Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans.
+# Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+# clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
 # local
 def acr_chaos__sample_delay(rng: AcrChaos__ChaosRng, cfg: AcrChaos__FaultConfig) -> tuple[int, AcrChaos__ChaosRng]:
-    p = acr_chaos__chaos_rng_range(rng, acr_chaos__faultconfig_min_delay_ms(cfg), acr_chaos__faultconfig_max_delay_ms(cfg))
+    lo = acr_chaos__faultconfig_min_delay_ms(cfg)
+    hi0 = acr_chaos__faultconfig_max_delay_ms(cfg)
+    hi = (al_wrap((hi0 - 1)) if (al_wrap((hi0 - lo)) >= 1152921504606846975) else hi0)
+    p = acr_chaos__chaos_rng_range(rng, lo, hi)
     r = acr_chaos__chaos_rng_prob(tail(p), acr_chaos__faultconfig_reorder_pct(cfg))
     if al_truthy(head(r)):
-        span = ((acr_chaos__faultconfig_max_delay_ms(cfg) - acr_chaos__faultconfig_min_delay_ms(cfg)) + 1)
-        extra = acr_chaos__chaos_rng_range(tail(r), span, (span * 4))
-        return cons((head(p) + head(extra)), tail(extra))
+        span = al_wrap((al_wrap((hi - lo)) + 1))
+        extra_hi = (1152921504606846975 if (span > 288230376151711743) else al_wrap((span * 4)))
+        extra = acr_chaos__chaos_rng_range(tail(r), span, extra_hi)
+        return cons(acr_chaos__sat_add_nonneg(head(p), head(extra)), tail(extra))
     else:
         return cons(head(p), tail(r))
 
@@ -565,7 +586,14 @@ def acr_chaos__sample_delay(rng: AcrChaos__ChaosRng, cfg: AcrChaos__FaultConfig)
 # local
 def acr_chaos__enqueue_msg(w: AcrChaos__SimWorld, a: str, b: str, payload: str, delay: int, rng: AcrChaos__ChaosRng) -> AcrChaos__SimWorld:
     seq = acr_chaos__simworld_next_seq(w)
-    return acr_chaos__set_queue(w, acr_chaos__event_insert(acr_chaos__make_simevent((acr_chaos__sim_world_now(w) + delay), seq, sym("msg"), a, b, payload), acr_chaos__simworld_queue(w), None), rng, (seq + 1))
+    return acr_chaos__set_queue(w, acr_chaos__event_insert(acr_chaos__make_simevent(
+        acr_chaos__sat_add_nonneg(acr_chaos__sim_world_now(w), (0 if (delay < 0) else delay)),
+        seq,
+        sym("msg"),
+        a,
+        b,
+        payload
+    ), acr_chaos__simworld_queue(w), None), rng, (seq + 1))
 
 # Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
 def acr_chaos__sim_world_send(w: AcrChaos__SimWorld, a: str, b: str, payload: str) -> AcrChaos__SimWorld:
@@ -595,7 +623,7 @@ def acr_chaos__sim_world_schedule_timer(w: AcrChaos__SimWorld, delay: int, node:
     else:
         seq = acr_chaos__simworld_next_seq(w)
         return acr_chaos__set_queue(w, acr_chaos__event_insert(acr_chaos__make_simevent(
-            (acr_chaos__sim_world_now(w) + (0 if (delay < 0) else delay)),
+            acr_chaos__sat_add_nonneg(acr_chaos__sim_world_now(w), (0 if (delay < 0) else delay)),
             seq,
             sym("timer"),
             node,
@@ -682,8 +710,9 @@ def acr_chaos__seeds_loop[S](seed: int, n: int, steps: int, cfg: AcrChaos__Fault
     else:
         p = init(seed, acr_chaos__sim_world_new(seed, cfg))
         fail = acr_chaos__run_seed(seed, steps, head(p), tail(p), step_fn, inv)
+        next_seed = (-1152921504606846976 if al_num_eq(seed, 1152921504606846975) else al_wrap((seed + 1)))
         if (fail is None):
-            return acr_chaos__seeds_loop((seed + 1), (n - 1), steps, cfg, init, step_fn, inv)
+            return acr_chaos__seeds_loop(next_seed, (n - 1), steps, cfg, init, step_fn, inv)
         else:
             return fail
 
@@ -731,7 +760,7 @@ def acr_chaos__fault_queue(q: list[AcrChaos__SimEvent], op: AcrChaos__FaultOp, o
         elif (al_truthy(hit) and al_eq(acr_chaos__faultop_kind(op), sym("delay"))):
             d = acr_chaos__faultop_param(op)
             return acr_chaos__fault_queue(tail(q), op, acr_chaos__event_insert(acr_chaos__make_simevent(
-                (acr_chaos__simevent_deliver_ms(ev) + (0 if (d < 0) else d)),
+                acr_chaos__sat_add_nonneg(acr_chaos__simevent_deliver_ms(ev), (0 if (d < 0) else d)),
                 acr_chaos__simevent_seq(ev),
                 acr_chaos__simevent_kind(ev),
                 acr_chaos__simevent_src(ev),
@@ -1069,7 +1098,10 @@ def acr_chaos__proxy_loop(rng: AcrChaos__ChaosRng, cfg: AcrChaos__FaultConfig, n
     wait = (
         5000
         if (pending is None)
-        else (lambda d: (1 if (d <= 0) else d))((acr_chaos__proxypending_due_ms(head(pending)) - now))
+        else (
+            lambda d:
+                (1 if (d <= 0) else (5000 if (d > 5000) else d))
+        )((acr_chaos__proxypending_due_ms(head(pending)) - now))
     )
     __xar_msg = recv_timeout(wait)  # recv-match
     if __xar_msg is None:
@@ -1133,7 +1165,13 @@ def acr_chaos__proxy_loop(rng: AcrChaos__ChaosRng, cfg: AcrChaos__FaultConfig, n
                         if (head(delay) <= 0):
                             return acr_chaos__proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, pending, seq, acr_chaos__deliver(live_nodes, dead_nodes, parts, st, a, b, payload))
                         else:
-                            return acr_chaos__proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, acr_chaos__pending_insert(acr_chaos__make_proxypending((acr_chaos__wall_ms() + head(delay)), seq, a, b, payload), pending, None), (seq + 1), acr_chaos__make_chaosproxystats(
+                            return acr_chaos__proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, acr_chaos__pending_insert(acr_chaos__make_proxypending(
+                                acr_chaos__sat_add_nonneg(acr_chaos__wall_ms(), head(delay)),
+                                seq,
+                                a,
+                                b,
+                                payload
+                            ), pending, None), (seq + 1), acr_chaos__make_chaosproxystats(
                                 acr_chaos__chaosproxystats_delivered(st),
                                 acr_chaos__chaosproxystats_dropped(st),
                                 acr_chaos__chaosproxystats_partitioned(st),

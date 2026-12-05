@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 29 fns, 12 structs | 20 effectful]
+// [Alien pure view (go) | 34 fns, 13 structs | 24 effectful]
 // effects: spawn=4
 package acr_session
 
@@ -200,6 +200,13 @@ type SessionAck[A any] struct {
 
 func (SessionAck[A]) isSessionWire() {}
 
+type SessionPending[A any] struct {
+	From AlPid[AlSym]
+	Count int64
+}
+
+func (SessionPending[A]) isSessionWire() {}
+
 type SessionPeerDown[A any] struct {
 	From AlPid[AlSym]
 	Reason AlSym
@@ -221,10 +228,12 @@ func makeOffer(right bool) Offer {
 type SessionPeer[Incoming any, Outgoing any] struct {
 	Local AlPid[SessionWire[Incoming]]
 	Remote AlPid[SessionWire[Outgoing]]
+	RemoteId AlPid[AlSym]
+	Capacity int64
 }
 
-func makeSessionpeer[Incoming any, Outgoing any](local AlPid[SessionWire[Incoming]], remote AlPid[SessionWire[Outgoing]]) SessionPeer[Incoming, Outgoing] {
-	return SessionPeer[Incoming, Outgoing]{Local: local, Remote: remote}
+func makeSessionpeer[Incoming any, Outgoing any](local AlPid[SessionWire[Incoming]], remote AlPid[SessionWire[Outgoing]], remoteId AlPid[AlSym], capacity int64) SessionPeer[Incoming, Outgoing] {
+	return SessionPeer[Incoming, Outgoing]{Local: local, Remote: remote, RemoteId: remoteId, Capacity: capacity}
 }
 
 // Start a local typed worker with an explicit per-lane credit window.
@@ -241,7 +250,7 @@ func sessionSpawnBounded[Incoming any, Outgoing any, Ignored any](capacity int64
 				monitor(owner)
 				var local AlPid[SessionWire[Outgoing]] = self()
 				send(local, SessionAck{From: ownerId, Count: capacity})
-				return worker(makeSessionpeer(local, owner))
+				return worker(makeSessionpeer(local, owner, ownerId, capacity))
 			},
 			nil,
 		)
@@ -249,7 +258,7 @@ func sessionSpawnBounded[Incoming any, Outgoing any, Ignored any](capacity int64
 		var peer AlPid[SessionWire[Outgoing]] = rawPeer
 		monitor(peer)
 		send(owner, SessionAck{From: peerId, Count: capacity})
-		return makeSessionpeer(owner, peer)
+		return makeSessionpeer(owner, peer, peerId, capacity)
 	}
 }
 
@@ -340,7 +349,7 @@ func sessionCall[Req any, Res any](handler func(Req) *SessionResult[Res], reques
 	panic("non-exhaustive")
 }
 
-// Drain any queued credit acks from peer without blocking.
+// Drain any queued credit acks and local pending credit counters from peer without blocking.
 // local
 // !caps: !actors
 func sessionDrainAcks[M any](peer AlPid[M]) bool {
@@ -356,7 +365,56 @@ func sessionDrainAcks[M any](peer AlPid[M]) bool {
 				return sessionDrainAcks(peer)
 			}
 		}
+		if __xar_v, ok := __xar_m.(SessionPending); ok {
+			from := __xar_v.From
+			_ = from
+			if alEqual(from, peer) {
+				return sessionDrainAcks(peer)
+			}
+		}
 		panic("non-exhaustive")
+	}
+}
+
+// Pop any local unacknowledged receive count for peer without blocking.
+// local
+// !caps: !actors
+func sessionPopPending[M any](peer AlPid[M]) int64 {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return 0
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(SessionPending); ok {
+			from := __xar_v.From
+			_ = from
+			count := __xar_v.Count
+			_ = count
+			if alEqual(from, peer) {
+				return count
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+// and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+// local
+// !caps: !actors
+func sessionReturnCredit[A any, B any](owner AlPid[SessionWire[A]], peer AlPid[SessionWire[B]], peerId AlPid[AlSym], cap_2 int64) bool {
+	if (cap_2 <= 1) {
+		send(peer, SessionAck{From: self(), Count: 1})
+		return true
+	} else {
+		n := alWrap((sessionPopPending(peer) + 1))
+		if (n >= cap_2) {
+			send(peer, SessionAck{From: self(), Count: n})
+			return true
+		} else {
+			send(owner, SessionPending{From: peerId, Count: n})
+			return true
+		}
 	}
 }
 
@@ -458,12 +516,15 @@ func sessionSend[A any, B any](endpoint SessionPeer[A, B], value B) bool {
 	}
 }
 
-// Receive the next frame from a monitored peer, returning one credit. A choice
+// Receive the next frame from a monitored peer, returning batched credit. A choice
 // in a data step is an error, rather than a message to skip past.
 // !caps: !actors
 func sessionRecv[A any, B any](endpoint SessionPeer[A, B]) SessionResult[A] {
+	owner := sessionpeerLocal(endpoint)
 	peer := sessionpeerRemote(endpoint)
-	if (!(alEqual(self(), sessionpeerLocal(endpoint)))) {
+	peerId := sessionpeerRemoteId(endpoint)
+	cap_2 := sessionpeerCapacity(endpoint)
+	if (!(alEqual(self(), owner))) {
 		return makeSessionclosed(alSym("not-owner"))
 	} else {
 		__xar_msg := alRecv() // recv-match
@@ -473,7 +534,7 @@ func sessionRecv[A any, B any](endpoint SessionPeer[A, B]) SessionResult[A] {
 			value := __xar_v.Value
 			_ = value
 			if alEqual(from, peer) {
-				send(peer, SessionAck{From: self(), Count: 1})
+				sessionReturnCredit(owner, peer, peerId, cap_2)
 				return makeSessionreply(value)
 			}
 		}
@@ -481,7 +542,7 @@ func sessionRecv[A any, B any](endpoint SessionPeer[A, B]) SessionResult[A] {
 			from := __xar_v.From
 			_ = from
 			if alEqual(from, peer) {
-				send(peer, SessionAck{From: self(), Count: 1})
+				sessionReturnCredit(owner, peer, peerId, cap_2)
 				return makeSessionclosed(alSym("protocol"))
 			}
 		}
@@ -523,11 +584,14 @@ func sessionSelect[A any, B any](endpoint SessionPeer[A, B], right bool) bool {
 	}
 }
 
-// Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+// Accept the peer's choice, returning batched credit, or report a wrong step or peer exit.
 // !caps: !actors
 func sessionOffer[A any, B any](endpoint SessionPeer[A, B]) any /* Offer | SessionClosed */ {
+	owner := sessionpeerLocal(endpoint)
 	peer := sessionpeerRemote(endpoint)
-	if (!(alEqual(self(), sessionpeerLocal(endpoint)))) {
+	peerId := sessionpeerRemoteId(endpoint)
+	cap_2 := sessionpeerCapacity(endpoint)
+	if (!(alEqual(self(), owner))) {
 		return makeSessionclosed(alSym("not-owner"))
 	} else {
 		__xar_msg := alRecv() // recv-match
@@ -537,7 +601,7 @@ func sessionOffer[A any, B any](endpoint SessionPeer[A, B]) any /* Offer | Sessi
 			right := __xar_v.Right
 			_ = right
 			if alEqual(from, peer) {
-				send(peer, SessionAck{From: self(), Count: 1})
+				sessionReturnCredit(owner, peer, peerId, cap_2)
 				return makeOffer(right)
 			}
 		}
@@ -545,7 +609,7 @@ func sessionOffer[A any, B any](endpoint SessionPeer[A, B]) any /* Offer | Sessi
 			from := __xar_v.From
 			_ = from
 			if alEqual(from, peer) {
-				send(peer, SessionAck{From: self(), Count: 1})
+				sessionReturnCredit(owner, peer, peerId, cap_2)
 				return makeSessionclosed(alSym("protocol"))
 			}
 		}
@@ -619,6 +683,13 @@ func sessionJoinPeer[M any](peer AlPid[M]) any /* bool | SessionClosed */ {
 			return sessionJoinPeer(peer)
 		}
 	}
+	if __xar_v, ok := __xar_msg.(SessionPending); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, peer) {
+			return sessionJoinPeer(peer)
+		}
+	}
 	if __xar_v, ok := __xar_msg.(SessionData); ok {
 		from := __xar_v.From
 		_ = from
@@ -648,7 +719,7 @@ func sessionClose[A any, B any](endpoint SessionPeer[A, B]) any /* bool | Sessio
 	}
 }
 
-// The private consumer inbox holds only credited data, EOF, and local batch count.
+// The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
 type BoundedFrame[A any] interface {
 	isBoundedFrame()
 }
@@ -662,6 +733,12 @@ func (BoundedItem[A]) isBoundedFrame() {}
 type BoundedEnd[A any] struct{}
 
 func (BoundedEnd[A]) isBoundedFrame() {}
+
+type BoundedAbort[A any] struct {
+	Reason AlSym
+}
+
+func (BoundedAbort[A]) isBoundedFrame() {}
 
 type BoundedPending[A any] struct {
 	Count int64
@@ -681,69 +758,129 @@ type ChanAck struct {
 
 func (ChanAck) isChanReply() {}
 
-// Messages delivered to the per-channel credit and lifecycle coordinator.
-type ChanCtrlMsg interface {
+// Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads).
+type PendingSend[A any] interface {
+	isPendingSend()
+}
+
+type NoPendingSend[A any] struct{}
+
+func (NoPendingSend[A]) isPendingSend() {}
+
+type HasPendingSend[A any] struct {
+	Value A
+}
+
+func (HasPendingSend[A]) isPendingSend() {}
+
+// Messages delivered to the per-channel credit and atomic handoff coordinator.
+type ChanCtrlMsg[A any] interface {
 	isChanCtrlMsg()
 }
 
-type ChanBind struct {
-	Worker AlPid[AlSym]
+type ChanBind[A any] struct {
+	Worker AlPid[BoundedFrame[A]]
 }
 
-func (ChanBind) isChanCtrlMsg() {}
+func (ChanBind[A]) isChanCtrlMsg() {}
 
-type ChanSendReq struct {
+type ChanSendReq[A any] struct {
+	Reply AlPid[ChanReply]
+	Value A
+}
+
+func (ChanSendReq[A]) isChanCtrlMsg() {}
+
+type ChanCloseReq[A any] struct {
 	Reply AlPid[ChanReply]
 }
 
-func (ChanSendReq) isChanCtrlMsg() {}
+func (ChanCloseReq[A]) isChanCtrlMsg() {}
 
-type ChanCloseReq struct {
-	Reply AlPid[ChanReply]
-}
-
-func (ChanCloseReq) isChanCtrlMsg() {}
-
-type ChanJoinReq struct {
-	Reply AlPid[ChanReply]
-}
-
-func (ChanJoinReq) isChanCtrlMsg() {}
-
-type ChanCredit struct {
+type ChanCredit[A any] struct {
 	From AlPid[AlSym]
 	Count int64
 }
 
-func (ChanCredit) isChanCtrlMsg() {}
+func (ChanCredit[A]) isChanCtrlMsg() {}
 
-type ChanDrained struct {
+type ChanDrained[A any] struct {
 	From AlPid[AlSym]
 }
 
-func (ChanDrained) isChanCtrlMsg() {}
+func (ChanDrained[A]) isChanCtrlMsg() {}
 
-// An actor-local SPSC writer backed by a monitored credit coordinator.
+// An actor-local SPSC writer backed by a monitored credit and handoff coordinator.
 type BoundedChan[A any] struct {
 	Owner AlPid[ChanReply]
-	Peer AlPid[BoundedFrame[A]]
-	Ctrl AlPid[ChanCtrlMsg]
+	Ctrl AlPid[ChanCtrlMsg[A]]
 	Capacity int64
 }
 
-func makeBoundedchan[A any](owner AlPid[ChanReply], peer AlPid[BoundedFrame[A]], ctrl AlPid[ChanCtrlMsg], capacity int64) BoundedChan[A] {
-	return BoundedChan[A]{Owner: owner, Peer: peer, Ctrl: ctrl, Capacity: capacity}
+func makeBoundedchan[A any](owner AlPid[ChanReply], ctrl AlPid[ChanCtrlMsg[A]], capacity int64) BoundedChan[A] {
+	return BoundedChan[A]{Owner: owner, Ctrl: ctrl, Capacity: capacity}
 }
 
 // The read capability belongs to the private consumer worker.
 type BoundedReceiver[A any] struct {
 	Reader AlPid[BoundedFrame[A]]
-	Ctrl AlPid[ChanCtrlMsg]
+	Ctrl AlPid[ChanCtrlMsg[A]]
 	Batch int64
 }
 
-func makeBoundedreceiver[A any](reader AlPid[BoundedFrame[A]], ctrl AlPid[ChanCtrlMsg], batch int64) BoundedReceiver[A] {
+func makeBoundedreceiver[A any](reader AlPid[BoundedFrame[A]], ctrl AlPid[ChanCtrlMsg[A]], batch int64) BoundedReceiver[A] {
 	return BoundedReceiver[A]{Reader: reader, Ctrl: ctrl, Batch: batch}
+}
+
+// Return t iff the coordinator holds an unacknowledged producer send waiting for credit.
+// local
+func pendingSendP[A any](ps PendingSend[A]) bool {
+	__xar_m := ps
+	if _, ok := __xar_m.(HasPendingSend[A]); ok {
+		return true
+	}
+	if _, ok := __xar_m.(NoPendingSend[A]); ok {
+		return nil
+	}
+	panic("non-exhaustive")
+}
+
+// After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+// return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+// local
+// !caps: !actors
+func chanCtrlOwnerDead[A any](worker AlPid[BoundedFrame[A]], reason AlSym, sent bool) bool {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(ChanCredit); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, worker) {
+			if alTruthy(sent) {
+				return chanCtrlOwnerDead(worker, reason, true)
+			} else {
+				send(worker, BoundedAbort{Reason: reason})
+				return chanCtrlOwnerDead(worker, reason, true)
+			}
+		}
+	}
+	if __xar_v, ok := __xar_msg.(ChanDrained); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, worker) {
+			return chanCtrlOwnerDead(worker, reason, true)
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		if alEqual(from, worker) {
+			return true
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // After the consumer dies, immediately answer further sends with SessionClosed
@@ -783,136 +920,159 @@ func chanCtrlDead(owner AlPid[ChanReply], reason AlSym) bool {
 	panic("non-exhaustive")
 }
 
-// Wait for both consumer EOF acknowledgement and exit before answering close.
+// Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
+// If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
 // local
 // !caps: !actors
-func chanCtrlJoining(owner AlPid[ChanReply], worker AlPid[AlSym], drained bool, downReason *AlSym, joinWaiting bool) bool {
-	if (alTruthy(joinWaiting) && (!(downReason == nil))) {
-		if (alTruthy(drained) && alEq(downReason, alSym("normal"))) {
-			send(owner, ChanAck{From: self(), Result: true})
-		} else {
-			send(owner, ChanAck{From: self(), Result: makeSessionclosed(downReason)})
+func chanCtrlJoining[A any](owner AlPid[ChanReply], worker AlPid[BoundedFrame[A]], drained bool) bool {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(ChanCredit); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, worker) {
+			return chanCtrlJoining(owner, worker, drained)
 		}
-		return true
-	} else {
-		__xar_msg := alRecv() // recv-match
-		if _, ok := __xar_msg.(ChanJoinReq); ok {
-			return chanCtrlJoining(owner, worker, drained, downReason, true)
-		}
-		if __xar_v, ok := __xar_msg.(ChanCredit); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, worker) {
-				return chanCtrlJoining(owner, worker, drained, downReason, joinWaiting)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(ChanDrained); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, worker) {
-				return chanCtrlJoining(owner, worker, true, downReason, joinWaiting)
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			from := alHead(alTail(__xar_msg))
-			_ = from
-			reason := alHead(alTail(alTail(__xar_msg)))
-			_ = reason
-			if alEqual(from, worker) {
-				return chanCtrlJoining(owner, worker, drained, reason, joinWaiting)
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			from := alHead(alTail(__xar_msg))
-			_ = from
-			if alEqual(from, owner) {
-				return true
-			}
-		}
-		panic("non-exhaustive")
 	}
+	if __xar_v, ok := __xar_msg.(ChanDrained); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, worker) {
+			return chanCtrlJoining(owner, worker, true)
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(from, worker) {
+			if (alTruthy(drained) && alEq(reason, alSym("normal"))) {
+				send(owner, ChanAck{From: self(), Result: true})
+			} else {
+				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
+			}
+			return true
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		if alEqual(from, owner) {
+			return true
+		}
+	}
+	panic("non-exhaustive")
 }
 
-// Coordinate bounded channel credits and consumer failure notifications so the
-// producer mailbox never fills with credit messages and never loses DOWN.
+// Receive the next control or lifecycle event for the bounded channel coordinator.
 // local
 // !caps: !actors
-func chanCtrlLoop(owner AlPid[ChanReply], worker AlPid[AlSym], credits int64, waitingSend bool, waitingClose bool) bool {
-	if (alTruthy(waitingSend) && (credits > 0)) {
-		send(owner, ChanAck{From: self(), Result: true})
-		return chanCtrlLoop(owner, worker, alWrap((credits - 1)), nil, nil)
-	} else if (alTruthy(waitingClose) && (credits > 0)) {
-		send(owner, ChanAck{From: self(), Result: true})
-		return chanCtrlJoining(owner, worker, nil, nil, nil)
-	} else {
-		__xar_msg := alRecv() // recv-match
-		if __xar_v, ok := __xar_msg.(ChanSendReq); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			if (credits > 0) {
-				send(reply, ChanAck{From: self(), Result: true})
-				return chanCtrlLoop(owner, worker, alWrap((credits - 1)), nil, nil)
-			} else {
-				return chanCtrlLoop(owner, worker, credits, true, nil)
-			}
+func chanCtrlRecv[A any](owner AlPid[ChanReply], worker AlPid[BoundedFrame[A]], credits int64, pendingSend PendingSend[A], waitingClose bool) bool {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(ChanSendReq); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		value := __xar_v.Value
+		_ = value
+		if (credits > 0) {
+			send(worker, BoundedItem{Value: value})
+			send(reply, ChanAck{From: self(), Result: true})
+			return chanCtrlLoop(owner, worker, alWrap((credits - 1)), NoPendingSend[A]{}, nil)
+		} else {
+			return chanCtrlLoop(owner, worker, credits, HasPendingSend[A]{Value: value}, nil)
 		}
-		if __xar_v, ok := __xar_msg.(ChanCloseReq); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			if (credits > 0) {
-				send(reply, ChanAck{From: self(), Result: true})
-				return chanCtrlJoining(owner, worker, nil, nil, nil)
-			} else {
-				return chanCtrlLoop(owner, worker, credits, nil, true)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(ChanCredit); ok {
-			from := __xar_v.From
-			_ = from
-			count := __xar_v.Count
-			_ = count
-			if alEqual(from, worker) {
-				return chanCtrlLoop(owner, worker, alWrap((credits + count)), waitingSend, waitingClose)
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			from := alHead(alTail(__xar_msg))
-			_ = from
-			reason := alHead(alTail(alTail(__xar_msg)))
-			_ = reason
-			if alEqual(from, worker) {
-				if alTruthy(waitingClose) {
-					send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-					return true
-				} else if alTruthy(waitingSend) {
-					send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-					return chanCtrlDead(owner, reason)
-				} else {
-					return chanCtrlDead(owner, reason)
-				}
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			from := alHead(alTail(__xar_msg))
-			_ = from
-			if alEqual(from, owner) {
-				return true
-			}
-		}
-		panic("non-exhaustive")
 	}
+	if __xar_v, ok := __xar_msg.(ChanCloseReq); ok {
+		_reply := __xar_v.Reply
+		_ = _reply
+		if (credits > 0) {
+			send(worker, BoundedEnd{})
+			return chanCtrlJoining(owner, worker, nil)
+		} else {
+			return chanCtrlLoop(owner, worker, credits, NoPendingSend[A]{}, true)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(ChanCredit); ok {
+		from := __xar_v.From
+		_ = from
+		count := __xar_v.Count
+		_ = count
+		if alEqual(from, worker) {
+			return chanCtrlLoop(owner, worker, alWrap((credits + count)), pendingSend, waitingClose)
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(from, worker) {
+			if alTruthy(waitingClose) {
+				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
+				return true
+			} else if alTruthy(pendingSendP(pendingSend)) {
+				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
+				return chanCtrlDead(owner, reason)
+			} else {
+				return chanCtrlDead(owner, reason)
+			}
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(from, owner) {
+			if (credits > 0) {
+				send(worker, BoundedAbort{Reason: reason})
+				return chanCtrlOwnerDead(worker, reason, true)
+			} else {
+				return chanCtrlOwnerDead(worker, reason, nil)
+			}
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Coordinate bounded channel credits and atomic frame/EOF handoff so credits never leak when a
+// producer raises or dies, consumer mailboxes never exceed capacity, and neither side is orphaned.
+// local
+// !caps: !actors
+func chanCtrlLoop[A any](owner AlPid[ChanReply], worker AlPid[BoundedFrame[A]], credits int64, pendingSend PendingSend[A], waitingClose bool) bool {
+	__xar_m := pendingSend
+	if __xar_v, ok := __xar_m.(HasPendingSend[A]); ok {
+		value := __xar_v.Value
+		_ = value
+		if (credits > 0) {
+			send(worker, BoundedItem{Value: value})
+			send(owner, ChanAck{From: self(), Result: true})
+			return chanCtrlLoop(owner, worker, alWrap((credits - 1)), NoPendingSend[A]{}, nil)
+		} else {
+			return chanCtrlRecv(owner, worker, credits, pendingSend, nil)
+		}
+	}
+	if _, ok := __xar_m.(NoPendingSend[A]); ok {
+		if (alTruthy(waitingClose) && (credits > 0)) {
+			send(worker, BoundedEnd{})
+			return chanCtrlJoining(owner, worker, nil)
+		} else {
+			return chanCtrlRecv(owner, worker, credits, pendingSend, waitingClose)
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Start a private consumer and credit coordinator. Consumer credit returns are
@@ -925,7 +1085,7 @@ func boundedChanNew[A any, Ignored any](capacity int64, consume func(BoundedRece
 	} else {
 		var owner AlPid[ChanReply] = self()
 		batch := alWrap(alDiv(alWrap((capacity + 1)), 2))
-		var ctrl AlPid[ChanCtrlMsg] = spawn(
+		var ctrl AlPid[ChanCtrlMsg[A]] = spawn(
 			func() any {
 				monitor(owner)
 				__xar_msg := alRecv() // recv-match
@@ -933,7 +1093,7 @@ func boundedChanNew[A any, Ignored any](capacity int64, consume func(BoundedRece
 					worker := __xar_v.Worker
 					_ = worker
 					monitor(worker)
-					return chanCtrlLoop(owner, worker, capacity, nil, nil)
+					return chanCtrlLoop(owner, worker, capacity, NoPendingSend[A]{}, nil)
 				}
 				if (alIsPair(__xar_msg) &&
 					(alHead(__xar_msg) == alSym("down")) &&
@@ -958,13 +1118,13 @@ func boundedChanNew[A any, Ignored any](capacity int64, consume func(BoundedRece
 		)
 		var peer AlPid[BoundedFrame[A]] = worker
 		monitor(ctrl)
-		send(ctrl, ChanBind{Worker: worker})
-		return makeBoundedchan(owner, peer, ctrl, capacity)
+		send(ctrl, ChanBind{Worker: peer})
+		return makeBoundedchan(owner, ctrl, capacity)
 	}
 }
 
-// Enqueue an item, blocking only when no credit is available. Repeated sends
-// after SessionClosed return SessionClosed immediately without blocking.
+// Atomically enqueue an item through the coordinator, blocking only when no credit is available.
+// Repeated sends after SessionClosed return SessionClosed immediately without blocking.
 // !caps: !actors
 func boundedChanSend[A any](ch BoundedChan[A], value A) any /* bool | SessionClosed */ {
 	owner := boundedchanOwner(ch)
@@ -972,38 +1132,30 @@ func boundedChanSend[A any](ch BoundedChan[A], value A) any /* bool | SessionClo
 	if (!(alEqual(self(), owner))) {
 		return makeSessionclosed(alSym("not-owner"))
 	} else {
-		send(ctrl, ChanSendReq{Reply: owner})
-		res := func() any {
-			__xar_msg := alRecv() // recv-match
-			if __xar_v, ok := __xar_msg.(ChanAck); ok {
-				from := __xar_v.From
-				_ = from
-				result := __xar_v.Result
-				_ = result
-				if alEqual(from, ctrl) {
-					return result
-				}
+		send(ctrl, ChanSendReq{Reply: owner, Value: value})
+		__xar_msg := alRecv() // recv-match
+		if __xar_v, ok := __xar_msg.(ChanAck); ok {
+			from := __xar_v.From
+			_ = from
+			result := __xar_v.Result
+			_ = result
+			if alEqual(from, ctrl) {
+				return result
 			}
-			if (alIsPair(__xar_msg) &&
-				(alHead(__xar_msg) == alSym("down")) &&
-				(alIsPair(alTail(__xar_msg)) &&
-					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-				from := alHead(alTail(__xar_msg))
-				_ = from
-				reason := alHead(alTail(alTail(__xar_msg)))
-				_ = reason
-				if alEqual(from, ctrl) {
-					return makeSessionclosed(reason)
-				}
-			}
-			return nil
-		}()
-		if alTruthy(sessionclosedP(res)) {
-			return res
-		} else {
-			send(boundedchanPeer(ch), BoundedItem{Value: value})
-			return true
 		}
+		if (alIsPair(__xar_msg) &&
+			(alHead(__xar_msg) == alSym("down")) &&
+			(alIsPair(alTail(__xar_msg)) &&
+				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+			from := alHead(alTail(__xar_msg))
+			_ = from
+			reason := alHead(alTail(alTail(__xar_msg)))
+			_ = reason
+			if alEqual(from, ctrl) {
+				return makeSessionclosed(reason)
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
@@ -1026,7 +1178,7 @@ func boundedPopPending() int64 {
 }
 
 // Consume the next item in FIFO order, batching credit returns so at most
-// two credit messages can be in flight at once. EOF is final.
+// two credit messages can be in flight at once. EOF and producer abort are final.
 // !caps: !actors
 func boundedChanRecv[A any](receiver BoundedReceiver[A]) SessionResult[A] {
 	reader := boundedreceiverReader(receiver)
@@ -1056,12 +1208,18 @@ func boundedChanRecv[A any](receiver BoundedReceiver[A]) SessionResult[A] {
 			send(ctrl, ChanDrained{From: self()})
 			return makeSessionclosed(alSym("closed"))
 		}
+		if __xar_v, ok := __xar_msg.(BoundedAbort); ok {
+			reason := __xar_v.Reason
+			_ = reason
+			boundedPopPending()
+			return makeSessionclosed(reason)
+		}
 		panic("non-exhaustive")
 	}
 }
 
-// Send credited EOF and join the consumer. Closing after SessionClosed
-// returns SessionClosed immediately without blocking and cleans up the coordinator.
+// Atomically send credited EOF through the coordinator and join the consumer. Closing after
+// SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
 // !caps: !actors
 func boundedChanClose[A any](ch BoundedChan[A]) any /* bool | SessionClosed */ {
 	owner := boundedchanOwner(ch)
@@ -1077,37 +1235,8 @@ func boundedChanClose[A any](ch BoundedChan[A]) any /* bool | SessionClosed */ {
 			res := __xar_v.Result
 			_ = res
 			if alEqual(from, ctrl) {
-				if alTruthy(sessionclosedP(res)) {
-					awaitDown(ctrl)
-					return res
-				} else {
-					send(boundedchanPeer(ch), BoundedEnd{})
-					send(ctrl, ChanJoinReq{Reply: owner})
-					__xar_msg_2 := alRecv() // recv-match
-					if __xar_v_2, ok := __xar_msg_2.(ChanAck); ok {
-						jfrom := __xar_v_2.From
-						_ = jfrom
-						done := __xar_v_2.Result
-						_ = done
-						if alEqual(jfrom, ctrl) {
-							awaitDown(ctrl)
-							return done
-						}
-					}
-					if (alIsPair(__xar_msg_2) &&
-						(alHead(__xar_msg_2) == alSym("down")) &&
-						(alIsPair(alTail(__xar_msg_2)) &&
-							(alIsPair(alTail(alTail(__xar_msg_2))) && (alTail(alTail(alTail(__xar_msg_2))) == nil)))) {
-						jfrom := alHead(alTail(__xar_msg_2))
-						_ = jfrom
-						reason := alHead(alTail(alTail(__xar_msg_2)))
-						_ = reason
-						if alEqual(jfrom, ctrl) {
-							return makeSessionclosed(reason)
-						}
-					}
-					panic("non-exhaustive")
-				}
+				awaitDown(ctrl)
+				return res
 			}
 		}
 		if (alIsPair(__xar_msg) &&
