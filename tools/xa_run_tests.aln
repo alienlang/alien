@@ -1671,7 +1671,7 @@
                        "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/webauth.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
                        "lib/exp/sat.aln"
                        "lib/exp/sql.aln"
-                       "lib/exp/toml.aln" "lib/exp/graph.aln"))
+                       "lib/exp/toml.aln" "lib/exp/graph.aln" "lib/exp/diff.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1708,7 +1708,7 @@
                         "tests/exp_sat_test.aln"
                         "tests/exp_sql_test.aln"
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
-                        "tests/exp_graph_test.aln")))
+                        "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1823,6 +1823,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "toml")) env-s wd nil)
       (xrt-cmd-job "exp-graph-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "graph")) env-s wd nil)
+      (xrt-cmd-job "exp-diff-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "diff")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""
