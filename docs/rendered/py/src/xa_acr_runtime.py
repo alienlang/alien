@@ -1883,6 +1883,7 @@ def xa_acr_rt_core_routines():
                     [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0, -1]
                 ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 123000]], 0, 0],
                 [
                     sym("if"),
                     [
@@ -12258,6 +12259,35 @@ def xa_acr_rt_abi_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_mv_nohuge",
+            [[sym("base"), sym("i64")], [sym("end"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("linux-kernel"),
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("!="), sym("base"), 0],
+                            [sym("u>"), sym("end"), sym("base")],
+                            [
+                                sym("=="),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                                0
+                            ]
+                        ],
+                        [sym("sys-void"), sym("madvise"), sym("base"), [sym("-"), sym("end"), sym("base")], 15]
+                    ]
+                ],
+                [sym("portable"), [sym("ret")]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_mv_old_bump",
             [[sym("sz0"), sym("i64")]],
             sym("->"),
@@ -12310,7 +12340,14 @@ def xa_acr_rt_abi_routines():
                                     [sym("if"), [sym("u<"), sym("base_sz"), sym("need_sz")], sym("need_sz"), sym("base_sz")]
                                 ]
                             ],
-                            [sym("if"), [sym("=="), [sym("call"), "rt_w1s_old_try_init", sym("isz")], 0], [sym("ret"), 0]]
+                            [sym("if"), [sym("=="), [sym("call"), "rt_w1s_old_try_init", sym("isz")], 0], [sym("ret"), 0]],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 123000]],
+                                0,
+                                0
+                            ]
                         ]
                     ]
                 ],
@@ -12462,6 +12499,31 @@ def xa_acr_rt_abi_routines():
                                     [sym("u>"), [sym("+"), sym("ob"), sym("sz")], sym("oe")]
                                 ],
                                 [sym("ret"), 0]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("tc1"), sym("i64"), [sym("tc-load"), sym("base")]],
+                            [sym("cur_os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
+                            [
+                                sym("nohuge_tag"),
+                                sym("i64"),
+                                [sym("xor"), sym("cur_os"), [sym("or"), [sym("shl"), [sym("tc-load"), sym("gc-major-cnt")], 1], 1]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 123000]], 0],
+                                sym("nohuge_tag")
+                            ],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_acr_mv_nohuge", sym("cur_os"), [sym("tc-load"), sym("old-end")]],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 123000]], 0, sym("nohuge_tag")]
                             ]
                         ]
                     ],
@@ -13804,6 +13866,7 @@ def xa_acr_rt_expected_sigs():
             ["rt_acr_mv_detach", ["val"], ["i64"]],
             ["rt_acr_mv_drop", ["i64"], None],
             ["rt_acr_mv_pin_ok", ["i64"], ["i64"]],
+            ["rt_acr_mv_nohuge", ["i64", "i64"], None],
             ["rt_acr_mv_old_bump", ["i64"], ["i64"]],
             ["rt_acr_mv_adopt", ["i64"], ["val"]],
             ["rt_acr_send_move", ["val", "val"], ["val"]],
