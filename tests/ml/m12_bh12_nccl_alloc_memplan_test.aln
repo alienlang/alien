@@ -24,7 +24,9 @@
 (def- fixture-cases () -> (list str)
   (list "paged-ws-side-stream" "paged-ws-sync-error" "paged-ws-side-sync-error" "paged-ws-comm-timeout"
         "stream-free-blas" "shutdown-blas" "alloc-oom-drain" "free-pool-full"
-        "free-pool-full-comm-busy" "free-pool-full-parked-overflow" "free-pool-full-poisoned" "parked-shutdown"
+        "free-pool-full-comm-busy" "free-pool-full-parked-grows" "free-pool-full-event-wait"
+        "alloc-oom-parked" "shutdown-side-sync-error" "shutdown-default-sync-error" "free-pool-full-poisoned"
+        "parked-shutdown"
         "nccl-group-end-drain" "nccl-timeout-huge" "nccl-timeout-erange" "split-init-fail" "split-ok"
         "plan-graph-needs-dtod"))
 
