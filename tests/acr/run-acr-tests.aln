@@ -742,6 +742,7 @@
                                     "t38_acr_quic_h3"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
+                                    "t_r76_h3_conn_budget"
                                     "t39_acr_chaos"
                                     "t40_acr_crdt_swim"
                                     "t41_acr_wire_drivers"
