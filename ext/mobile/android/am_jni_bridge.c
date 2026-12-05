@@ -201,7 +201,11 @@ static const AmAotVTable *lookup_aot_vtable(const char *name) {
     }
     am_mutex_unlock(&g_slots_mu);
 #ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
-    if (found == NULL && (name == NULL || name[0] == '\0' || jni_streq(name, "default"))) {
+    if (found == NULL && (name == NULL || name[0] == '\0' || jni_streq(name, "default")
+#ifdef AM_ANDROID_EMBEDDED_AOT_NAME
+            || jni_streq(name, AM_ANDROID_EMBEDDED_AOT_NAME)
+#endif
+        )) {
         found = &AM_ANDROID_EMBEDDED_AOT_SYMBOL;
     }
 #endif
@@ -1176,6 +1180,17 @@ Java_com_alien_mobile_AlienJniBridge_nativeIsReleaseBuild(JNIEnv *env, jclass cl
     (void)env;
     (void)cls;
 #ifdef ALIEN_MOBILE_RELEASE
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeHasEmbeddedAot(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
     return JNI_TRUE;
 #else
     return JNI_FALSE;

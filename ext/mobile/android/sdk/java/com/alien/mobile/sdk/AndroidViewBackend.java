@@ -3,6 +3,7 @@ package com.alien.mobile.sdk;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Looper;
@@ -70,6 +71,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int lastSurfaceHPx;
         int lastScrollY;
         long lastScrollTimeNs;
+        int pendingPhysicalScrollYPx;
+        boolean hasPendingPhysicalScroll;
 
         AlienScrollView(Context ctx, long nodeId, boolean isLazyList, long bindIncarnation) {
             super(ctx);
@@ -84,12 +87,44 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
+        /**
+         * Deterministically abort any active OverScroller fling across Android API 29-35.
+         * Calling smoothScrollBy(0, 0) twice guarantees the second call hits
+         * duration <= ANIMATED_SCROLL_GAP and executes mScroller.abortAnimation().
+         */
+        private void abortActiveFlingLocked() {
+            if (getChildCount() > 0) {
+                smoothScrollBy(0, 0);
+                smoothScrollBy(0, 0);
+            }
+        }
+
+        private void applyPhysicalScrollLocked(int physYPx) {
+            int clamped = Math.max(0, physYPx);
+            int surfH = surface.getHeight();
+            int vpH = getHeight();
+            if (surfH > 0 && vpH > 0) {
+                int maxPhysY = Math.max(0, surfH - vpH);
+                if (clamped <= maxPhysY) {
+                    hasPendingPhysicalScroll = false;
+                    scrollTo(0, clamped);
+                    lastScrollY = getScrollY();
+                    return;
+                }
+            }
+            /* Surface not yet laid out (or expanding on next layout pass): defer until onLayout. */
+            pendingPhysicalScrollYPx = clamped;
+            hasPendingPhysicalScroll = true;
+            if (surfH > 0) {
+                scrollTo(0, clamped);
+                lastScrollY = getScrollY();
+            }
+        }
+
         /** Cancel active OverScroller fling and position scroll offset (caller holds suppress flag). */
         void cancelFlingAndScrollToPhysicalLocked(int physYPx) {
-            int clamped = Math.max(0, physYPx);
-            smoothScrollBy(0, 0);
-            scrollTo(0, clamped);
-            lastScrollY = clamped;
+            abortActiveFlingLocked();
+            applyPhysicalScrollLocked(physYPx);
         }
 
         void scrollToPhysicalSuppressed(int physYPx) {
@@ -101,9 +136,40 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
 
+        void syncPhysicalSuppressed(int physYPx) {
+            suppressScrollCallback = true;
+            try {
+                applyPhysicalScrollLocked(physYPx);
+            } finally {
+                suppressScrollCallback = false;
+            }
+        }
+
         void cancelFlingForDestroy() {
             suppressScrollCallback = true;
-            smoothScrollBy(0, 0);
+            hasPendingPhysicalScroll = false;
+            abortActiveFlingLocked();
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            super.onLayout(changed, l, t, r, b);
+            if (hasPendingPhysicalScroll && surface.getHeight() > 0) {
+                int vpH = Math.max(0, b - t);
+                int maxPhysY = Math.max(0, surface.getHeight() - vpH);
+                int target = Math.min(pendingPhysicalScrollYPx, maxPhysY);
+                if (pendingPhysicalScrollYPx <= maxPhysY || surface.getHeight() >= lastSurfaceHPx) {
+                    hasPendingPhysicalScroll = false;
+                }
+                boolean prevSuppress = suppressScrollCallback;
+                suppressScrollCallback = true;
+                try {
+                    super.scrollTo(0, target);
+                    lastScrollY = getScrollY();
+                } finally {
+                    suppressScrollCallback = prevSuppress;
+                }
+            }
         }
 
         @Override
@@ -113,6 +179,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 lastScrollY = t;
                 return;
             }
+            hasPendingPhysicalScroll = false;
             long nowNs = System.nanoTime();
             int velocityQ4 = 0;
             if (lastScrollTimeNs != 0L && nowNs > lastScrollTimeNs) {
@@ -174,6 +241,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         float radiusPx;
         long dismissHandlerId;
         long dismissViewEpoch = 1L;
+        boolean hasSyntheticChild;
 
         NodeRecord(View view, int kind) {
             this.view = view;
@@ -182,12 +250,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
+    private static final int MAX_VIEW_POOL = 64;
 
     private final Context context;
     private final FrameLayout rootContainer;
     private final FrameLayout mainLayer;
     private final FrameLayout modalLayer;
     private final TextPaint measurePaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
+    private final Paint.FontMetricsInt cachedFm = new Paint.FontMetricsInt();
+    private int cachedFmFontSizeQ4 = -1;
+    private boolean cachedFmBold = false;
+    private float cachedFmScaledDensity = -1f;
+    private int cachedSingleLineHeightPx = 0;
+
+    private final TextView[] textViewPool = new TextView[MAX_VIEW_POOL];
+    private int textViewPoolCount = 0;
+    private final AlienLayoutViewGroup[] boxPool = new AlienLayoutViewGroup[MAX_VIEW_POOL];
+    private int boxPoolCount = 0;
+
     private float density;
     private float fontScale;
     private float scaledDensity;
@@ -411,6 +491,76 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    private TextView obtainTextView() {
+        if (textViewPoolCount > 0) {
+            TextView tv = textViewPool[--textViewPoolCount];
+            textViewPool[textViewPoolCount] = null;
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
+            return tv;
+        }
+        TextView tv = new TextView(context);
+        tv.setTextColor(Color.BLACK);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
+        tv.setIncludeFontPadding(true);
+        return tv;
+    }
+
+    private void recycleTextView(TextView tv) {
+        if (textViewPoolCount >= MAX_VIEW_POOL || tv.getParent() != null) {
+            return;
+        }
+        tv.setOnClickListener(null);
+        tv.setClickable(false);
+        tv.setText("");
+        tv.setTextColor(Color.BLACK);
+        tv.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
+        tv.setMaxLines(Integer.MAX_VALUE);
+        tv.setGravity(Gravity.TOP | Gravity.START);
+        tv.setBackground(null);
+        tv.setAlpha(1.0f);
+        tv.setZ(0f);
+        tv.setEnabled(true);
+        tv.setContentDescription(null);
+        tv.setTag(null);
+        textViewPool[textViewPoolCount++] = tv;
+    }
+
+    private AlienLayoutViewGroup obtainLayoutGroup() {
+        if (boxPoolCount > 0) {
+            AlienLayoutViewGroup vg = boxPool[--boxPoolCount];
+            boxPool[boxPoolCount] = null;
+            return vg;
+        }
+        return new AlienLayoutViewGroup(context);
+    }
+
+    private void recycleLayoutGroup(AlienLayoutViewGroup vg) {
+        if (boxPoolCount >= MAX_VIEW_POOL || vg.getParent() != null || vg.getChildCount() != 0) {
+            return;
+        }
+        vg.resetForPool();
+        vg.setOnClickListener(null);
+        vg.setClickable(false);
+        vg.setBackground(null);
+        vg.setAlpha(1.0f);
+        vg.setZ(0f);
+        vg.setEnabled(true);
+        vg.setContentDescription(null);
+        vg.setTag(null);
+        boxPool[boxPoolCount++] = vg;
+    }
+
+    private void clearViewPools() {
+        for (int i = 0; i < textViewPoolCount; i++) {
+            textViewPool[i] = null;
+        }
+        textViewPoolCount = 0;
+        for (int i = 0; i < boxPoolCount; i++) {
+            boxPool[i] = null;
+        }
+        boxPoolCount = 0;
+    }
+
     @Override
     public void createView(final long id, int kind) {
         checkUiThread();
@@ -424,16 +574,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 Button b = new Button(context);
                 b.setAllCaps(false);
                 b.setPadding(0, 0, 0, 0);
+                b.setMinWidth(0);
+                b.setMinHeight(0);
+                b.setMinimumWidth(0);
+                b.setMinimumHeight(0);
                 b.setGravity(Gravity.CENTER);
                 b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
+                b.setIncludeFontPadding(true);
                 v = b;
                 break;
             }
             case AmProtocol.VIEW_TEXT: {
-                TextView tv = new TextView(context);
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-                tv.setIncludeFontPadding(true);
-                v = tv;
+                v = obtainTextView();
                 break;
             }
             case AmProtocol.VIEW_TEXT_FIELD: {
@@ -521,7 +673,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.VIEW_HSTACK:
             case AmProtocol.VIEW_ZSTACK:
             default: {
-                v = new AlienLayoutViewGroup(context);
+                v = obtainLayoutGroup();
                 break;
             }
         }
@@ -557,6 +709,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (rec.view.getParent() instanceof ViewGroup) {
             ((ViewGroup) rec.view.getParent()).removeView(rec.view);
+        }
+        if (rec.kind == AmProtocol.VIEW_TEXT && rec.view instanceof TextView) {
+            recycleTextView((TextView) rec.view);
+        } else if (!rec.hasSyntheticChild && rec.view instanceof AlienLayoutViewGroup
+                && (rec.kind == AmProtocol.VIEW_BOX || rec.kind == AmProtocol.VIEW_VSTACK
+                    || rec.kind == AmProtocol.VIEW_HSTACK || rec.kind == AmProtocol.VIEW_ZSTACK)) {
+            recycleLayoutGroup((AlienLayoutViewGroup) rec.view);
         }
     }
 
@@ -706,17 +865,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
             ViewGroup.LayoutParams existing = v.getLayoutParams();
             if (existing instanceof FrameLayout.LayoutParams) {
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) existing;
+                int targetGravity = Gravity.TOP | Gravity.LEFT;
                 if (lp.width == wPx && lp.height == hPx
-                        && lp.leftMargin == xPx && lp.topMargin == yPx) {
+                        && lp.leftMargin == xPx && lp.topMargin == yPx
+                        && lp.gravity == targetGravity) {
                     return;
                 }
                 lp.width = wPx;
                 lp.height = hPx;
                 lp.leftMargin = xPx;
                 lp.topMargin = yPx;
+                lp.gravity = targetGravity;
                 v.setLayoutParams(lp);
             } else {
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(wPx, hPx);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(wPx, hPx, Gravity.TOP | Gravity.LEFT);
                 lp.leftMargin = xPx;
                 lp.topMargin = yPx;
                 v.setLayoutParams(lp);
@@ -836,7 +998,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             return false;
         }
         long physQ4 = Math.max(0L, logicalYQ4 - sv.logicalBaseYQ4);
-        sv.scrollToPhysicalSuppressed(q4ToPxLong(physQ4));
+        sv.syncPhysicalSuppressed(q4ToPxLong(physQ4));
         return true;
     }
 
@@ -1088,7 +1250,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     if (box.getChildCount() == 0) {
                         ProgressBar pb = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
                         pb.setIndeterminate(true);
-                        box.addView(pb);
+                        box.addView(pb, new ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+                        rec.hasSyntheticChild = true;
                     }
                 }
                 break;
@@ -1194,6 +1359,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    private static boolean isSimplePrintableAscii(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c >= 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Measures text using Android StaticLayout + TextPaint metrics scaled by
      * Configuration.fontScale / scaledDensity matching TextView/Button rendering.
@@ -1205,11 +1381,38 @@ public final class AndroidViewBackend implements AlienViewBackend {
         checkUiThread();
         TextPaint paint = measurePaint;
         int fs = (fontSizeQ4 > 0) ? fontSizeQ4 : 224;
-        paint.setTextSize(fontQ4ToPx(fs));
-        paint.setTypeface(fontWeight >= 600 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        boolean bold = (fontWeight >= 600);
+        if (fs != cachedFmFontSizeQ4 || bold != cachedFmBold
+                || Float.compare(scaledDensity, cachedFmScaledDensity) != 0) {
+            paint.setTextSize(fontQ4ToPx(fs));
+            paint.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            paint.getFontMetricsInt(cachedFm);
+            cachedSingleLineHeightPx = Math.max(0, cachedFm.bottom - cachedFm.top);
+            cachedFmFontSizeQ4 = fs;
+            cachedFmBold = bold;
+            cachedFmScaledDensity = scaledDensity;
+        }
         String s = (text != null) ? text : "";
         int maxPx = (maxWidthQ4 > 0) ? Math.max(1, q4ToPx(maxWidthQ4)) : Integer.MAX_VALUE;
-        int desiredPx = s.isEmpty() ? 0 : (int) Math.ceil(Layout.getDesiredWidth(s, paint));
+        if (s.isEmpty()) {
+            int measuredH = Math.min(Math.max(0, pxToQ4(cachedSingleLineHeightPx)), AmProtocol.AM_Q4_COORD_MAX);
+            return new MeasuredSize(0, measuredH);
+        }
+        if (isSimplePrintableAscii(s)) {
+            int desiredPx = (int) Math.ceil(paint.measureText(s));
+            if (desiredPx <= maxPx) {
+                int layoutWidthPx = Math.max(1, desiredPx);
+                int measuredW = pxToQ4(layoutWidthPx);
+                if (maxWidthQ4 > 0 && measuredW > maxWidthQ4) {
+                    measuredW = maxWidthQ4;
+                }
+                int measuredH = pxToQ4(cachedSingleLineHeightPx);
+                measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
+                measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
+                return new MeasuredSize(measuredW, measuredH);
+            }
+        }
+        int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
         int layoutWidthPx = Math.min(maxPx, Math.max(1, desiredPx));
         StaticLayout layout = StaticLayout.Builder
             .obtain(s, 0, s.length(), paint, layoutWidthPx)
@@ -1217,7 +1420,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             .setIncludePad(true)
             .setMaxLines(maxLines == 0 ? Integer.MAX_VALUE : maxLines)
             .build();
-        int measuredW = s.isEmpty() ? 0 : pxToQ4(layoutWidthPx);
+        int measuredW = pxToQ4(layoutWidthPx);
         if (maxWidthQ4 > 0 && measuredW > maxWidthQ4) {
             measuredW = maxWidthQ4;
         }
@@ -1254,6 +1457,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         detachModalLayer();
         modalLayer.setVisibility(View.GONE);
         nodes.clear();
+        clearViewPools();
         activePresentations = EMPTY_PRESENTATIONS;
         activeRootId = 0L;
         currentModalDepth = 0;
