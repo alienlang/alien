@@ -1191,61 +1191,29 @@ pub mod acr_crdt {
         (crdt_tag_rank(a) == crdt_tag_rank(b))
     }
 
+    /// Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+    // macro
+    pub fn crdt_join_variants(a: Val, b: Val, variants: Val) -> Val {
+        let arms = (|self_, xs| {
+            if xs.is_none() {
+                None
+            } else {
+                let row = head(xs);
+                let tag = head(row);
+                let join = head(tail(row));
+                cons(
+                    vec![vec![tag, sym("left")], vec![sym("match"), b, vec![vec![tag, sym("right")], vec![tag, vec![join, sym("left"), sym("right")]]], vec![sym("_"), a]]],
+                    self_(self_, tail(xs))
+                )
+            }
+        });
+        vec![sym("match"), a, unquote_splicing(arms(arms, variants))]
+    }
+
     /// Merge two states of the same variant with that variant's semilattice join.
     // local
     fn crdt_merge_same(a: CrdtVal, b: CrdtVal) -> CrdtVal {
-        match a {
-            acr_crdt::CrdtVal::CrdtGCounter(ga) => {
-                match b {
-                    acr_crdt::CrdtVal::CrdtGCounter(gb) => {
-                        acr_crdt::CrdtVal::CrdtGCounter(gcounter_merge(ga, gb))
-                    }
-                    _ => {
-                        a
-                    }
-                }
-            }
-            acr_crdt::CrdtVal::CrdtPNCounter(pa) => {
-                match b {
-                    acr_crdt::CrdtVal::CrdtPNCounter(pb) => {
-                        acr_crdt::CrdtVal::CrdtPNCounter(pncounter_merge(pa, pb))
-                    }
-                    _ => {
-                        a
-                    }
-                }
-            }
-            acr_crdt::CrdtVal::CrdtLWW(la) => {
-                match b {
-                    acr_crdt::CrdtVal::CrdtLWW(lb) => {
-                        acr_crdt::CrdtVal::CrdtLWW(lww_merge(la, lb))
-                    }
-                    _ => {
-                        a
-                    }
-                }
-            }
-            acr_crdt::CrdtVal::CrdtORSet(oa) => {
-                match b {
-                    acr_crdt::CrdtVal::CrdtORSet(ob) => {
-                        acr_crdt::CrdtVal::CrdtORSet(orset_merge(oa, ob))
-                    }
-                    _ => {
-                        a
-                    }
-                }
-            }
-            acr_crdt::CrdtVal::CrdtMVReg(ma) => {
-                match b {
-                    acr_crdt::CrdtVal::CrdtMVReg(mb) => {
-                        acr_crdt::CrdtVal::CrdtMVReg(mvreg_merge(ma, mb))
-                    }
-                    _ => {
-                        a
-                    }
-                }
-            }
-        }
+        crdt_join_variants(a, b, acr_crdt::CrdtVal::CrdtGCounter(gcounter_merge), acr_crdt::CrdtVal::CrdtPNCounter(pncounter_merge), acr_crdt::CrdtVal::CrdtLWW(lww_merge), acr_crdt::CrdtVal::CrdtORSet(orset_merge), acr_crdt::CrdtVal::CrdtMVReg(mvreg_merge))
     }
 
     /// Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher

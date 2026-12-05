@@ -326,6 +326,32 @@
           (take-lru-leaf (cdr leaves) ent (cons best rest))
           (take-lru-leaf (cdr leaves) best (cons ent rest))))))
 
+  ;; Rebuild one state, substituting field overrides in constructor order without intermediate copies.
+  (defmacro pager-state-with (st changes)
+    (let ((go (lambda (self fields pending acc)
+                (if (null fields)
+                  (if (null pending)
+                    (cons (car `(make-kvpagerstate)) (reverse acc))
+                    (error "pager-state-with: unknown, duplicate, or out-of-order field"))
+                  (let* ((field (car (car fields)))
+                         (accessor (nth 1 (car fields))))
+                    (if (and (not (null pending)) (eq field (car (car pending))))
+                      (self self (cdr fields) (cdr pending) (cons (nth 1 (car pending)) acc))
+                      (self self (cdr fields) pending (cons (list accessor st) acc))))))))
+      (go go `((cfg kvpagerstate-cfg)
+               (free-list kvpagerstate-free-list)
+               (seq-refs kvpagerstate-seq-refs)
+               (radix-ref kvpagerstate-radix-ref)
+               (seq-tables kvpagerstate-seq-tables)
+               (radix-nodes kvpagerstate-radix-nodes)
+               (radix-by-id kvpagerstate-radix-by-id)
+               (next-entry-id kvpagerstate-next-entry-id)
+               (tick kvpagerstate-tick)
+               (seq-rev-tokens kvpagerstate-seq-rev-tokens)
+               (pending-writes kvpagerstate-pending-writes)
+               (hash-override-key kvpagerstate-hash-override-key))
+          changes nil)))
+
   ;; Remove the selected leaf, decrement its parent's child count, and recycle the block.
   (def- evict-leaf ((st KvPagerState) (victim RadixEntry)) -> KvPagerState
     (let* ((rby (kvpagerstate-radix-by-id st))
@@ -355,19 +381,8 @@
                                   (radixentry-last-tick pent)))))))
                (rref1 (del (kvpagerstate-radix-ref st) phys))
                (fl1 (cons phys (kvpagerstate-free-list st))))
-          (make-kvpagerstate
-            (kvpagerstate-cfg st)
-            fl1
-            refs
-            rref1
-            (kvpagerstate-seq-tables st)
-            rnodes1
-            rby2
-            (kvpagerstate-next-entry-id st)
-            (kvpagerstate-tick st)
-            (kvpagerstate-seq-rev-tokens st)
-            (kvpagerstate-pending-writes st)
-            (kvpagerstate-hash-override-key st))))
+          (pager-state-with st ((free-list fl1) (seq-refs refs) (radix-ref rref1)
+                                (radix-nodes rnodes1) (radix-by-id rby2)))))
 
   ;; Drain the LRU frontier, adding only the parent newly exposed by each removal.
   (def- evict-leaves ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
@@ -410,19 +425,7 @@
                (fl-rest (cdr fl))
                (refs1 (seq-ref-inc (kvpagerstate-seq-refs st1) blk)))
           (cons
-            (make-kvpagerstate
-              (kvpagerstate-cfg st1)
-              fl-rest
-              refs1
-              (kvpagerstate-radix-ref st1)
-              (kvpagerstate-seq-tables st1)
-              (kvpagerstate-radix-nodes st1)
-              (kvpagerstate-radix-by-id st1)
-              (kvpagerstate-next-entry-id st1)
-              (kvpagerstate-tick st1)
-              (kvpagerstate-seq-rev-tokens st1)
-              (kvpagerstate-pending-writes st1)
-              (kvpagerstate-hash-override-key st1))
+            (pager-state-with st1 ((free-list fl-rest) (seq-refs refs1)))
             blk)))))
 
   ;; Rebuild radix-nodes collision buckets from radix-by-id under override key mode.
@@ -466,19 +469,8 @@
   (def pager-test-force-bucket-collision ((st KvPagerState) (forced-key (? str))) -> KvPagerState
     (let* ((rby (kvpagerstate-radix-by-id st))
            (rnodes1 (rebuild-radix-nodes-loop (map-keys rby) rby forced-key (map))))
-      (make-kvpagerstate
-        (kvpagerstate-cfg st)
-        (kvpagerstate-free-list st)
-        (kvpagerstate-seq-refs st)
-        (kvpagerstate-radix-ref st)
-        (kvpagerstate-seq-tables st)
-        rnodes1
-        rby
-        (kvpagerstate-next-entry-id st)
-        (kvpagerstate-tick st)
-        (kvpagerstate-seq-rev-tokens st)
-        (kvpagerstate-pending-writes st)
-        forced-key)))
+      (pager-state-with st ((radix-nodes rnodes1) (radix-by-id rby)
+                            (hash-override-key forced-key)))))
 
   ;; Walk full block-size chunks matching Radix ancestry, updating LRU ticks without mutating seq-refs.
   (def- match-prefix-loop ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
@@ -499,19 +491,7 @@
                (tick1 (next-counter (kvpagerstate-tick st)))
                (hit1 (make-radixentry eid (radixentry-parent-id hit) (radixentry-child-count hit)
                                       (radixentry-ns hit) (radixentry-exact-tokens hit) phys tick1))
-               (st1 (make-kvpagerstate
-                      (kvpagerstate-cfg st)
-                      (kvpagerstate-free-list st)
-                      (kvpagerstate-seq-refs st)
-                      (kvpagerstate-radix-ref st)
-                      (kvpagerstate-seq-tables st)
-                      (kvpagerstate-radix-nodes st)
-                      (put rby eid hit1)
-                      (kvpagerstate-next-entry-id st)
-                      tick1
-                      (kvpagerstate-seq-rev-tokens st)
-                      (kvpagerstate-pending-writes st)
-                      (kvpagerstate-hash-override-key st))))
+               (st1 (pager-state-with st ((radix-by-id (put rby eid hit1)) (tick tick1)))))
           (match-prefix-loop st1 ns seed (drop-ints rem-toks bsz) (fx- rem-blocks 1)
                              bsz eid (cons phys acc-blks) (cons eid acc-eids))))))
 
@@ -558,37 +538,16 @@
                 (needed (fx- prompt-blocks (fx/ matched-toks bsz)))
                 ;; Increment seq_refs on matched blocks first so eviction cannot touch them.
                 (refs-attached (seq-refs-inc-list (kvpagerstate-seq-refs st1) matched-blks))
-                (st2 (make-kvpagerstate
-                       cfg
-                       (kvpagerstate-free-list st1)
-                       refs-attached
-                       (kvpagerstate-radix-ref st1)
-                       (kvpagerstate-seq-tables st1)
-                       (kvpagerstate-radix-nodes st1)
-                       (kvpagerstate-radix-by-id st1)
-                       (kvpagerstate-next-entry-id st1)
-                       (kvpagerstate-tick st1)
-                       (kvpagerstate-seq-rev-tokens st1)
-                       (kvpagerstate-pending-writes st1)
-                       (kvpagerstate-hash-override-key st1)))
+                (st2 (pager-state-with st1 ((cfg cfg) (seq-refs refs-attached))))
                 (st3 (ensure-free-blocks st2 needed (map))))
            (if (null st3)
              (cons 'err "OOM")
              (let* ((entry (make-seqkventry ns matched-blks matched-toks matched-eids t))
                     (rev-matched (take-ints-rev-loop prompt-ids matched-toks '()))
-                    (st4 (make-kvpagerstate
-                           cfg
-                           (kvpagerstate-free-list st3)
-                           (kvpagerstate-seq-refs st3)
-                           (kvpagerstate-radix-ref st3)
-                           (put (kvpagerstate-seq-tables st3) seq-id entry)
-                           (kvpagerstate-radix-nodes st3)
-                           (kvpagerstate-radix-by-id st3)
-                           (kvpagerstate-next-entry-id st3)
-                           (kvpagerstate-tick st3)
-                           (put (kvpagerstate-seq-rev-tokens st3) seq-id rev-matched)
-                           (kvpagerstate-pending-writes st3)
-                           (kvpagerstate-hash-override-key st3))))
+                    (st4 (pager-state-with st3
+                           ((cfg cfg)
+                            (seq-tables (put (kvpagerstate-seq-tables st3) seq-id entry))
+                            (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st3) seq-id rev-matched))))))
                (cons 'ok st4))))))))
 
   ;; Clone an active sequence (including partial tail block) into dst-seq-id, incrementing seq_refs on all blocks.
@@ -604,19 +563,10 @@
        (let* ((src (get (kvpagerstate-seq-tables st) src-seq-id))
               (refs1 (seq-refs-inc-list (kvpagerstate-seq-refs st) (seqkventry-blocks src)))
               (rev-src (get-or (kvpagerstate-seq-rev-tokens st) src-seq-id '()))
-              (st1 (make-kvpagerstate
-                     (kvpagerstate-cfg st)
-                     (kvpagerstate-free-list st)
-                     refs1
-                     (kvpagerstate-radix-ref st)
-                     (put (kvpagerstate-seq-tables st) dst-seq-id src)
-                     (kvpagerstate-radix-nodes st)
-                     (kvpagerstate-radix-by-id st)
-                     (kvpagerstate-next-entry-id st)
-                     (kvpagerstate-tick st)
-                     (put (kvpagerstate-seq-rev-tokens st) dst-seq-id rev-src)
-                     (kvpagerstate-pending-writes st)
-                     (kvpagerstate-hash-override-key st))))
+              (st1 (pager-state-with st
+                     ((seq-refs refs1)
+                      (seq-tables (put (kvpagerstate-seq-tables st) dst-seq-id src))
+                      (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) dst-seq-id rev-src))))))
          (cons 'ok st1)))))
 
   ;; Emit the contiguous offsets of one block in reverse plan order.
@@ -634,12 +584,7 @@
                                     (if (null new-blks) blks (append-ints blks (rev-ints new-blks)))
                                     (seqkventry-written-len seq) (seqkventry-block-entry-ids seq)
                                     (seqkventry-radix-eligible seq))))
-        (make-kvpagerstate (kvpagerstate-cfg st) (kvpagerstate-free-list st) (kvpagerstate-seq-refs st)
-                           (kvpagerstate-radix-ref st) (put (kvpagerstate-seq-tables st) seq-id entry)
-                           (kvpagerstate-radix-nodes st) (kvpagerstate-radix-by-id st)
-                           (kvpagerstate-next-entry-id st) (kvpagerstate-tick st)
-                           (kvpagerstate-seq-rev-tokens st) (kvpagerstate-pending-writes st)
-                           (kvpagerstate-hash-override-key st)))))
+        (pager-state-with st ((seq-tables (put (kvpagerstate-seq-tables st) seq-id entry)))))))
 
   ;; Allocate new blocks in physical allocation order and emit their slot runs.
   (def- prepare-new-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks (list i64))
@@ -682,13 +627,7 @@
                 (let* ((st1 (car ar))
                        (dst (cdr ar))
                        (refs1 (seq-ref-dec (kvpagerstate-seq-refs st1) tail count))
-                       (st2 (make-kvpagerstate
-                              (kvpagerstate-cfg st1) (kvpagerstate-free-list st1) refs1
-                              (kvpagerstate-radix-ref st1) (kvpagerstate-seq-tables st1)
-                              (kvpagerstate-radix-nodes st1) (kvpagerstate-radix-by-id st1)
-                              (kvpagerstate-next-entry-id st1) (kvpagerstate-tick st1)
-                              (kvpagerstate-seq-rev-tokens st1) (kvpagerstate-pending-writes st1)
-                              (kvpagerstate-hash-override-key st1))))
+                       (st2 (pager-state-with st1 ((seq-refs refs1)))))
                   (prepare-new-blocks st2 seq-id seq (replace-last-int blks dst) rem1 bsz
                                       (put pinned tail t) (cons (make-copyblockop tail dst off) rev-copies)
                                       (emit-slot-run dst off end-off rev-slots) '() t)))))))))
@@ -701,19 +640,7 @@
                              (rev-slots (list WriteSlotOp)))
       -> (pair sym any)
     (if (null reqs)
-      (let* ((st-final (make-kvpagerstate
-                         (kvpagerstate-cfg st)
-                         (kvpagerstate-free-list st)
-                         (kvpagerstate-seq-refs st)
-                         (kvpagerstate-radix-ref st)
-                         (kvpagerstate-seq-tables st)
-                         (kvpagerstate-radix-nodes st)
-                         (kvpagerstate-radix-by-id st)
-                         (kvpagerstate-next-entry-id st)
-                         (kvpagerstate-tick st)
-                         (kvpagerstate-seq-rev-tokens st)
-                         pending
-                         (kvpagerstate-hash-override-key st)))
+      (let* ((st-final (pager-state-with st ((pending-writes pending))))
              (plan (make-kvapplyplan
                      (rev-copy-ops-loop rev-copies '())
                      (rev-write-slots-loop rev-slots '()))))
@@ -843,12 +770,7 @@
            (suffix (at res 2))
            (blks1 (if (null suffix) blks (rev-ints-into (take-ints-rev-loop blks old-full '()) suffix)))
            (entry (make-seqkventry ns blks1 (seqkventry-written-len seq) (at res 1) eligible)))
-      (make-kvpagerstate (kvpagerstate-cfg st1) (kvpagerstate-free-list st1) (kvpagerstate-seq-refs st1)
-                         (kvpagerstate-radix-ref st1) (put (kvpagerstate-seq-tables st1) seq-id entry)
-                         (kvpagerstate-radix-nodes st1) (kvpagerstate-radix-by-id st1)
-                         (kvpagerstate-next-entry-id st1) (kvpagerstate-tick st1)
-                         (kvpagerstate-seq-rev-tokens st1) (kvpagerstate-pending-writes st1)
-                         (kvpagerstate-hash-override-key st1))))
+      (pager-state-with st1 ((seq-tables (put (kvpagerstate-seq-tables st1) seq-id entry))))))
 
   ;; Commit token lists for each prepared sequence and register newly completed full blocks.
   (def- commit-batch-loop ((st KvPagerState) (items (list (pair i64 (list i64))))
@@ -857,19 +779,7 @@
       (if (not (fx= (len rem-pending) 0))
         (cons 'err "missing prepared sequences in commit")
         (cons 'ok
-              (make-kvpagerstate
-                (kvpagerstate-cfg st)
-                (kvpagerstate-free-list st)
-                (kvpagerstate-seq-refs st)
-                (kvpagerstate-radix-ref st)
-                (kvpagerstate-seq-tables st)
-                (kvpagerstate-radix-nodes st)
-                (kvpagerstate-radix-by-id st)
-                (kvpagerstate-next-entry-id st)
-                (kvpagerstate-tick st)
-                (kvpagerstate-seq-rev-tokens st)
-                (map)
-                (kvpagerstate-hash-override-key st))))
+              (pager-state-with st ((pending-writes (map))))))
       (let* ((item (car items))
              (seq-id (car item))
              (toks (cdr item))
@@ -898,19 +808,10 @@
                           (seqkventry-block-entry-ids seq)
                           (seqkventry-radix-eligible seq)))
                   (rem-pending1 (del rem-pending seq-id))
-                  (st1 (make-kvpagerstate
-                         (kvpagerstate-cfg st)
-                         (kvpagerstate-free-list st)
-                         (kvpagerstate-seq-refs st)
-                         (kvpagerstate-radix-ref st)
-                         (put (kvpagerstate-seq-tables st) seq-id seq1)
-                         (kvpagerstate-radix-nodes st)
-                         (kvpagerstate-radix-by-id st)
-                         (kvpagerstate-next-entry-id st)
-                         (kvpagerstate-tick st)
-                         (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev)
-                         rem-pending1
-                         (kvpagerstate-hash-override-key st)))
+                  (st1 (pager-state-with st
+                         ((seq-tables (put (kvpagerstate-seq-tables st) seq-id seq1))
+                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))
+                          (pending-writes rem-pending1))))
                   (st2 (if (fx> new-full old-full)
                          (let* ((tail-rem (fxmod new-len bsz))
                                 (full-span (fx* (fx- new-full old-full) bsz))
@@ -951,19 +852,10 @@
                                          (seqkventry-radix-eligible seq)))
                   (old-rev (get-or (kvpagerstate-seq-rev-tokens st) seq-id '()))
                   (new-rev (drop-ints old-rev (fx- old-len new-len)))
-                  (st1 (make-kvpagerstate
-                         (kvpagerstate-cfg st)
-                         fl1
-                         refs1
-                         (kvpagerstate-radix-ref st)
-                         (put (kvpagerstate-seq-tables st) seq-id seq1)
-                         (kvpagerstate-radix-nodes st)
-                         (kvpagerstate-radix-by-id st)
-                         (kvpagerstate-next-entry-id st)
-                         (kvpagerstate-tick st)
-                         (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev)
-                         (kvpagerstate-pending-writes st)
-                         (kvpagerstate-hash-override-key st))))
+                  (st1 (pager-state-with st
+                         ((free-list fl1) (seq-refs refs1)
+                          (seq-tables (put (kvpagerstate-seq-tables st) seq-id seq1))
+                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))))))
              (cons 'ok st1)))))))
 
   ;; Release a sequence, decrementing seq_refs and returning non-radix zero-ref blocks to free-list.

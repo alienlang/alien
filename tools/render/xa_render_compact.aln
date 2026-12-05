@@ -7,6 +7,15 @@
 ;;; Section 8b: Compact Alien Mechanical Rerenderer (--lang compact / alien)
 ;;; ============================================================================
 
+;; Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
+(defmacro xar-cs-m-sym-in (x &rest syms)
+  (let ((go (lambda (self v xs acc)
+              (if (null xs)
+                (reverse acc)
+                (funcall self self v (cdr xs) (cons `(eq ,v ',(car xs)) acc))))))
+    `(let ((x# ,x))
+       (or ,@(funcall go go `x# syms nil)))))
+
 ;; Only aliases whose behaviour is identical for EVERY input (including ill-typed ones and
 ;; error messages) may be canonicalized: verified against the compiler.  The polymorphic
 ;; 1-token forms len/at/put/str/sym/int are NOT equivalent to the typed builtins
@@ -14,14 +23,10 @@
 ;; ones raise on wrong types or differ on valid input (f64->str 5 = "5.0"), the polymorphic
 ;; ones silently accept, so rewriting one into the other would change behaviour.
 (def xar-compact-rename-builtin (hn)
-  (cond
-    ((equal hn "string-append") 'cat)
-    ((equal hn "substring") 'sub)
-    ((equal hn "map-get") 'get)
-    ((equal hn "map-get-or") 'get-or)
-    ((equal hn "map-has") 'has)
-    ((equal hn "map-del") 'del)
-    (t nil)))
+  (xar-pjtr-m-str-case hn
+    ("string-append" 'cat) ("substring" 'sub) ("map-get" 'get)
+    ("map-get-or" 'get-or) ("map-has" 'has) ("map-del" 'del)
+    (else nil)))
 
 ;; Record a non-wildcard bound symbol in the compact rewriter's lexical shadow set.
 (def xar-compact-bind-sym (sym bound)
@@ -59,11 +64,6 @@
            (cons (list sym ty (xar-compact-expr-ctx pred bound stbl mod-ctx)) acc))
          (xar-compact-params-list-ctx (cdr ps) bound stbl mod-ctx (cons (car ps) acc)))))
     (t (reverse (xar-rev-append acc ps)))))
-
-;; Convenience wrapper compacting parameter refinement predicates without symbol-table or module
-;; context.
-(def xar-compact-params-list (ps bound acc)
-  (xar-compact-params-list-ctx ps bound nil nil acc))
 
 ;; Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
 ;; set.
@@ -106,10 +106,6 @@
     (reverse acc)
     (xar-compact-expr-list-ctx (cdr xs) bound stbl mod-ctx
       (cons (xar-compact-expr-ctx (car xs) bound stbl mod-ctx) acc))))
-
-;; Convenience wrapper compacting a list of expressions without symbol-table or module context.
-(def xar-compact-expr-list (xs bound acc)
-  (xar-compact-expr-list-ctx xs bound nil nil acc))
 
 ;; Compact parallel `let`/`par-let` binding RHS expressions under the outer shadow set while
 ;; accumulating newly bound names.
@@ -230,10 +226,6 @@
 (def xar-compact-ret-rest-ctx (rest bound stbl mod-ctx)
   (xar-compact-ret-rest-tp rest bound stbl nil mod-ctx))
 
-;; Convenience wrapper compacting a function/lambda tail without symbol-table or module context.
-(def xar-compact-ret-rest (rest bound)
-  (xar-compact-ret-rest-ctx rest bound nil nil))
-
 ;; Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
 ;; never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
 (def xar-compact-qq-ctx (expr depth bound stbl mod-ctx)
@@ -316,11 +308,6 @@
                            hd)))
                (cons nhd (xar-compact-expr-list-ctx args bound stbl mod-ctx nil))))))))))
 
-;; Convenience wrapper running AST-level compact canonicalization with no symbol-table or module
-;; context.
-(def xar-compact-expr (expr bound)
-  (xar-compact-expr-ctx expr bound nil nil))
-
 ;; Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
 ;; with top-level shadow bindings seeded in `top-bound`.
 (def xar-compact-top-form-ctx-b (f top-bound stbl mod-ctx)
@@ -377,10 +364,6 @@
 (def xar-compact-top-form-ctx (f stbl mod-ctx)
   (xar-compact-top-form-ctx-b f (map) stbl mod-ctx))
 
-;; Convenience wrapper canonicalizing a single top-level form without symbol-table or module context.
-(def xar-compact-top-form (f)
-  (xar-compact-top-form-ctx f nil nil))
-
 ;; Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms.
 (def xar-compact-forms-ctx-loop (forms top-bound stbl mod-ctx acc)
   (if (null forms)
@@ -396,10 +379,6 @@
 ;; top-level user definitions (`def`/`defmacro`/`data`/`struct`) for shadow-safe renaming.
 (def xar-compact-forms-ctx (forms stbl mod-ctx acc)
   (xar-compact-forms-ctx-loop forms (xar-cs-collect-topfns forms) stbl mod-ctx acc))
-
-;; Convenience wrapper canonicalizing a form list without symbol-table or module context.
-(def xar-compact-forms (forms acc)
-  (xar-compact-forms-ctx forms nil nil acc))
 
 ;; Tail-recursive flat formatter (handles strings with escapes, 'quote, #(vec), dotted pairs)
 ;; Split a cons chain into its reversed proper elements and dotted tail, stopping before
@@ -1019,8 +998,7 @@
                (par (car rem))
                (pk (at par 0)))
           (if (and (eq pk 'expr) (fx>= (at par 1) 1) (null (at par 5))
-                   (not (or (eq fk 'params) (eq fk 'param-pair) (eq fk 'bnd)
-                            (eq fk 'bnds) (eq fk 'bnds-star) (eq fk 'pat))))
+                   (not (xar-cs-m-sym-in fk params param-pair bnd bnds bnds-star pat)))
             rem
             (let* ((fextra (at fr 4))
                    (pidx (fx+ (at par 1) 1))
@@ -1029,31 +1007,19 @@
                    (pextra (at par 4))
                    (pctx (if (eq (at par 5) 'ret-ty) nil (at par 5)))
                    (pqq (at par 6))
-                   (npar (cond
-                           ((eq fk 'params)
-                            (if (eq pk 'bind)
-                              (vec pk pidx pq pbound fextra pctx pqq)
-                              (vec pk pidx pq fextra pextra pctx pqq)))
-                           ((eq fk 'param-pair)
-                            (if (or (eq pk 'params) (eq pk 'bnd))
-                              (vec pk pidx pq pbound fextra pctx pqq)
-                              (vec pk pidx pq pbound pextra pctx pqq)))
-                           ((eq fk 'bnd)
-                            (cond
-                              ((eq pk 'bnds) (vec pk pidx pq pbound fextra pctx pqq))
-                              ((eq pk 'bnds-star) (vec pk pidx pq fextra fextra pctx pqq))
-                              (t (vec pk pidx pq pbound pextra pctx pqq))))
-                           ((or (eq fk 'bnds) (eq fk 'bnds-star))
-                            (if (or (eq pk 'let) (eq pk 'par-let) (eq pk 'let*))
-                              (vec pk pidx pq fextra pextra pctx pqq)
-                              (vec pk pidx pq pbound pextra pctx pqq)))
-                           ((eq fk 'pat)
-                            (cond
-                              ((eq pk 'match-cl) (vec pk pidx pq fextra pextra pctx pqq))
-                              ((eq pk 'pat) (vec pk pidx pq pbound fextra pctx pqq))
-                              (t (vec pk pidx pq pbound pextra pctx pqq))))
-                           (t (vec pk pidx pq pbound pextra pctx pqq)))))
-              (cons npar (cdr rem)))))))))
+                   (nb (cond
+                         ((and (eq fk 'params) (not (eq pk 'bind))) fextra)
+                         ((and (eq fk 'bnd) (eq pk 'bnds-star)) fextra)
+                         ((and (xar-cs-m-sym-in fk bnds bnds-star) (xar-cs-m-sym-in pk let par-let let*)) fextra)
+                         ((and (eq fk 'pat) (eq pk 'match-cl)) fextra)
+                         (t pbound)))
+                   (ne (cond
+                         ((and (eq fk 'params) (eq pk 'bind)) fextra)
+                         ((and (eq fk 'param-pair) (xar-cs-m-sym-in pk params bnd)) fextra)
+                         ((and (eq fk 'bnd) (xar-cs-m-sym-in pk bnds bnds-star)) fextra)
+                         ((and (eq fk 'pat) (eq pk 'pat)) fextra)
+                         (t pextra))))
+              (cons (vec pk pidx pq nb ne pctx pqq) (cdr rem)))))))))
 
 ;; Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 ;; scope and quote nesting.
@@ -1201,69 +1167,48 @@
            (let ((hn (xar-cs-decode-sym src i end))
                  (is-bar (xar-cs-bar-tok-p src i end)))
              (cond
-               ((or (equal hn "quote") (equal hn "export") (equal hn "import"))
+               ((xar-pjtr-m-str-in hn "quote" "export" "import")
                 (values (cons (vec fk 1 1 fbound fextra nil 0) rem) span-start out))
                ((equal hn "quasiquote")
                 (values (cons (vec 'qq 1 0 fbound fextra nil 1) rem) span-start out))
-               ((xar-str-eq2 hn "defun" "def")
-                (let ((nfr (vec 'defun 1 0 fbound fextra nil 0)))
-                  (if (and (not is-bar) (equal hn "defun"))
-                    (values (cons nfr rem) end (xar-cs-emit src span-start i "def" out))
-                    (values (cons nfr rem) span-start out))))
-               ((xar-str-eq2 hn "defun-local" "def-")
-                (let ((nfr (vec 'defun 1 0 fbound fextra nil 0)))
-                  (if (and (not is-bar) (equal hn "defun-local"))
-                    (values (cons nfr rem) end (xar-cs-emit src span-start i "def-" out))
-                    (values (cons nfr rem) span-start out))))
-               ((equal hn "defmacro")
-                (values (cons (vec 'defun 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "lambda")
-                (values (cons (vec 'lambda 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "let")
-                (values (cons (vec 'let 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "par-let")
-                (values (cons (vec 'par-let 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "let*")
-                (values (cons (vec 'let* 1 0 fbound fextra nil 0) rem) span-start out))
-               ((xar-str-eq2 hn "mv-let" "bind")
-                (let ((nfr (vec 'bind 1 0 fbound fbound nil 0)))
-                  (if (and (not is-bar) (equal hn "mv-let"))
-                    (values (cons nfr rem) end (xar-cs-emit src span-start i "bind" out))
-                    (values (cons nfr rem) span-start out))))
-               ((equal hn "case")
-                (values (cons (vec 'case 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "match")
-                (values (cons (vec 'match 1 0 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "recv-match")
-                (values (cons (vec 'recv-match 1 0 fbound fextra nil 0) rem) span-start out))
-               ((xar-str-eq2 hn "defstruct" "struct")
-                (let ((nfr (vec 'struct 1 1 fbound fextra nil 0)))
-                  (if (and (not is-bar) (equal hn "defstruct"))
-                    (values (cons nfr rem) end (xar-cs-emit src span-start i "struct" out))
-                    (values (cons nfr rem) span-start out))))
-               ((equal hn "data")
-                (values (cons (vec 'struct 1 1 fbound fextra nil 0) rem) span-start out))
-               ((equal hn "type")
-                (values (cons (vec 'struct 1 1 fbound fextra nil 0) rem) span-start out))
                ((equal hn "make-map")
                 (let ((nfr (vec 'expr 1 0 fbound fextra nil 0)))
                   (if (and (not is-bar)
-                           (not (has fbound "make-map"))
-                           (not (has topfns "make-map"))
-                           (not (has fbound "map"))
-                           (not (has topfns "map"))
+                           (not (has fbound "make-map")) (not (has topfns "make-map"))
+                           (not (has fbound "map")) (not (has topfns "map"))
                            (let ((nxt (xar-skip-ws src end n)))
                              (and (fx< nxt n) (fx= (at src nxt) 41))))
                     (values (cons nfr rem) end (xar-cs-emit src span-start i "map" out))
                     (values (cons nfr rem) span-start out))))
+               ((xar-pjtr-m-str-in hn "defun" "def" "defun-local" "def-" "defmacro"
+                  "lambda" "let" "par-let" "let*" "mv-let" "bind"
+                  "case" "match" "recv-match" "defstruct" "struct" "data" "type")
+                (let* ((nfr (xar-pjtr-m-str-case hn
+                              (("defun" "def" "defun-local" "def-" "defmacro") (vec 'defun 1 0 fbound fextra nil 0))
+                              ("lambda" (vec 'lambda 1 0 fbound fextra nil 0))
+                              ("let" (vec 'let 1 0 fbound fextra nil 0))
+                              ("par-let" (vec 'par-let 1 0 fbound fextra nil 0))
+                              ("let*" (vec 'let* 1 0 fbound fextra nil 0))
+                              (("mv-let" "bind") (vec 'bind 1 0 fbound fbound nil 0))
+                              ("case" (vec 'case 1 0 fbound fextra nil 0))
+                              ("match" (vec 'match 1 0 fbound fextra nil 0))
+                              ("recv-match" (vec 'recv-match 1 0 fbound fextra nil 0))
+                              (else (vec 'struct 1 1 fbound fextra nil 0))))
+                       (rep (if is-bar
+                              nil
+                              (xar-pjtr-m-str-case hn
+                                ("defun" "def") ("defun-local" "def-")
+                                ("mv-let" "bind") ("defstruct" "struct")
+                                (else nil)))))
+                  (if (null rep)
+                    (values (cons nfr rem) span-start out)
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i rep out)))))
                (t
                 (let ((nfr (vec 'expr 1 0 fbound fextra nil 0))
                       (rep (if is-bar nil (xar-cs-rename-builtin hn))))
                   (if (and (not (null rep))
-                           (not (has fbound hn))
-                           (not (has topfns hn))
-                           (not (has fbound rep))
-                           (not (has topfns rep)))
+                           (not (has fbound hn)) (not (has topfns hn))
+                           (not (has fbound rep)) (not (has topfns rep)))
                     (values (cons nfr rem) end (xar-cs-emit src span-start i rep out))
                     (values (cons nfr rem) span-start out)))))))
           (t
@@ -1307,11 +1252,6 @@
              (bind (nstk nspan nout)
                  (xar-cs-handle-atom src i end n topfns stk pending span0 out0)
                (xar-cs-loop-ann src end n topfns nstk nil nspan nout annotate rem0)))))))))
-
-;; Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
-;; canonicalizing exact aliases (without annotations).
-(def xar-cs-loop (src idx n topfns stk pending span-start out)
-  (xar-cs-loop-ann src idx n topfns stk pending span-start out nil nil))
 
 ;; Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 ;; canonicalization and optional `; Alien:` top-level form annotations.
