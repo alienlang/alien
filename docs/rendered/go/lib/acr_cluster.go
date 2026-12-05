@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 3 structs | 46 effectful]
+// [Alien pure view (go) | 61 fns, 3 structs | 45 effectful]
 // effects: spawn=4
 package acr_cluster
 
@@ -124,6 +124,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -152,6 +153,8 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_cluster
 
@@ -298,33 +301,18 @@ func broadcastPeers[M any](peers map[int64]RegistryPid, msg M) bool {
 	return broadcastPeersLoop(mapKeys(peers), peers, msg)
 }
 
-// Demonitor every remote monitor ref stored in a string->ref map.
+// Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs.
 // local
 // !caps: !actors
-func demonitorStrRefs(ks []string, m map[string]int64) bool {
-	if (ks == nil) {
+func demonitorMapRefs[K any](keys []K, refs map[K]int64) bool {
+	if (keys == nil) {
 		return true
 	} else {
-		k := alHead(ks)
-		if alHas(m, k) {
-			demonitor(alGet(m, k))
+		key := alHead(keys)
+		if alHas(refs, key) {
+			demonitor(alGet(refs, key))
 		}
-		return demonitorStrRefs(alTail(ks), m)
-	}
-}
-
-// Demonitor every remote monitor ref stored in an i64->ref map.
-// local
-// !caps: !actors
-func demonitorI64Refs(ks []int64, m map[int64]int64) bool {
-	if (ks == nil) {
-		return true
-	} else {
-		k := alHead(ks)
-		if alHas(m, k) {
-			demonitor(alGet(m, k))
-		}
-		return demonitorI64Refs(alTail(ks), m)
+		return demonitorMapRefs(alTail(keys), refs)
 	}
 }
 
@@ -774,13 +762,24 @@ func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]Reg
 		replyTo := alHead(alTail(__xar_m))
 		_ = replyTo
 		if alTruthy(pidp(replyTo)) {
-			demonitorStrRefs(mapKeys(alAt(state, 2)), alAt(state, 2))
-			demonitorI64Refs(mapKeys(nodeRmons), nodeRmons)
+			demonitorMapRefs(mapKeys(alAt(state, 2)), alAt(state, 2))
+			demonitorMapRefs(mapKeys(nodeRmons), nodeRmons)
 			regSend(replyTo, []any{alSym("stopped"), true})
 			return alSym("stopped")
 		}
 	}
 	return regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending)
+}
+
+// Emit a registry request followed by a selective receive with the common five-second timeout.
+// The caller supplies the reply pattern, guard, and timeout fallback.
+// macro
+func clusterRegRpc(cluster any, msgForm any, clause any, fallback any) any {
+	return []any{
+		alSym("progn"),
+		[]any{alSym("send-wire"), []any{alSym("clusternode-reg-pid"), cluster}, msgForm},
+		[]any{alSym("recv-match"), clause, []any{[]any{alSym(":after"), 5000}, fallback}},
+	}
 }
 
 // Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
@@ -906,120 +905,60 @@ func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort
 // Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 // !caps: !actors
 func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]) bool {
-	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("reg-ok")) &&
-			(alIsPair(alTail(__xar_m)) &&
-				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			nm := alHead(alTail(__xar_m))
-			_ = nm
-			ok := alHead(alTail(alTail(__xar_m)))
-			_ = ok
-			if alEqual(nm, name) {
-				return (!(ok == nil))
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return clusterRegRpc(
+		cluster,
+		[]any{alSym("cmd-register"), self(), name, targetPid},
+		([]any{alSym("reg-ok"), nm, ok})(_when, alEqual(nm, name), (!(ok == nil))),
+		nil,
+	)
 }
 
 // Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 // !caps: !actors
 func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
-	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("whereis-reply")) &&
-			(alIsPair(alTail(__xar_m)) &&
-				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			nm := alHead(alTail(__xar_m))
-			_ = nm
-			res := alHead(alTail(alTail(__xar_m)))
-			_ = res
-			if alEqual(nm, name) {
-				if alTruthy(pidp(res)) {
-					return res
-				} else {
-					panic("non-exhaustive")
-				}
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return clusterRegRpc(
+		cluster,
+		[]any{alSym("cmd-whereis"), self(), name},
+		([]any{alSym("whereis-reply"), nm, res})(
+			_when,
+			alEqual(nm, name),
+			func() any { if alTruthy(pidp(res)) { return res }; return nil }(),
+		),
+		nil,
+	)
 }
 
 // Remove name from the cluster registry and propagate unregistration to connected peers.
 // !caps: !actors
 func clusterUnregister(cluster ClusterNode, name string) bool {
-	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-unregister"), self(), name})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("unreg-ok")) &&
-			(alIsPair(alTail(__xar_m)) &&
-				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			nm := alHead(alTail(__xar_m))
-			_ = nm
-			ok := alHead(alTail(alTail(__xar_m)))
-			_ = ok
-			if alEqual(nm, name) {
-				return (!(ok == nil))
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return clusterRegRpc(
+		cluster,
+		[]any{alSym("cmd-unregister"), self(), name},
+		([]any{alSym("unreg-ok"), nm, ok})(_when, alEqual(nm, name), (!(ok == nil))),
+		nil,
+	)
 }
 
 // Return the list of currently connected live cluster node IDs (including this node).
 // !caps: !actors
 func clusterNodes(cluster ClusterNode) []int64 {
-	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-nodes"), self()})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return []any{clusternodeNodeId(cluster)}
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("nodes-reply")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			ns := alHead(alTail(__xar_m))
-			_ = ns
-			return ns
-		}
-		panic("non-exhaustive")
-	}
+	return clusterRegRpc(
+		cluster,
+		[]any{alSym("cmd-nodes"), self()},
+		([]any{alSym("nodes-reply"), ns})(ns),
+		[]any{clusternodeNodeId(cluster)},
+	)
 }
 
 // Cleanly stop the local cluster registry actor and cancel its active remote monitors.
 // !caps: !actors
 func clusterStop(cluster ClusterNode) bool {
-	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-stop"), self()})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("stopped")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			ok := alHead(alTail(__xar_m))
-			_ = ok
-			return (!(ok == nil))
-		}
-		panic("non-exhaustive")
-	}
+	return clusterRegRpc(
+		cluster,
+		[]any{alSym("cmd-stop"), self()},
+		([]any{alSym("stopped"), ok})((!(ok == nil))),
+		nil,
+	)
 }
 
 // Reverse the low four bytes for big-endian frame lengths using one word read or write.
@@ -1174,6 +1113,12 @@ func tlsReadFrame(conn tls.Tlsconnection, timeoutMs int64, cursor TlsCursor) *Tl
 	return tlsFrameInBuffer(conn, tlsFrameDeadline(timeoutMs), alHead(cursor), alTail(cursor), 16)
 }
 
+// Close a TLS connection and yield nil on terminal frame or RPC failures.
+// macro
+func tlsCloseNil(conn any) any {
+	return alQuasiquote(alList(alSym("progn"), alList(alSym("tls/acr-tls-close"), alUnquote(conn)), nil))
+}
+
 // Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
 // Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 // Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -1182,8 +1127,7 @@ func tlsReadFrame(conn tls.Tlsconnection, timeoutMs int64, cursor TlsCursor) *Tl
 func tlsWriteFrame(conn tls.Tlsconnection, payload string) *tls.Tlsconnection {
 	plen := alLen(payload)
 	if ((plen < 0) || (plen > 4194304)) {
-		tls.acrTlsClose(conn)
-		return nil
+		return tlsCloseNil(conn)
 	} else {
 		return tls.acrTlsWrite(conn, alCat(bytesU32(tlsSwapU32(plen)), payload))
 	}
@@ -1207,8 +1151,7 @@ func tlsConnLoop(conn tls.Tlsconnection, handler func(string) string, cursor Tls
 			},
 		)
 		if (!(vecp(hr) && alEq(alAt(hr, 0), alSym("ok")) && stringp(alAt(hr, 1)))) {
-			tls.acrTlsClose(conn1)
-			return nil
+			return tlsCloseNil(conn1)
 		} else {
 			var resp string = alAt(hr, 1)
 			conn2 := tlsWriteFrame(conn1, resp)
@@ -1607,16 +1550,14 @@ func clusterTlsSend(conn tls.Tlsconnection, payload string, timeoutMs int64) P {
 		} else {
 			fr := tlsReadFrame(conn1, timeoutMs, alCons("", 0))
 			if (fr == nil) {
-				tls.acrTlsClose(conn1)
-				return nil
+				return tlsCloseNil(conn1)
 			} else {
 				data := alTail(fr)
 				cursor := alTail(data)
 				if alEqual(alHead(cursor), "") {
 					return alCons(alHead(fr), alHead(data))
 				} else {
-					tls.acrTlsClose(alHead(fr))
-					return nil
+					return tlsCloseNil(alHead(fr))
 				}
 			}
 		}

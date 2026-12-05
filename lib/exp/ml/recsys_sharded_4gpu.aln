@@ -109,28 +109,35 @@
   ;; Small pure & fast vector helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; Unwrap an RPC result or raise with the failing sharded phase's context.
   (def- must ((r (pair sym any)) (ctx str)) -> any !io
     (if (eq (car r) 'ok)
       (cdr r)
       (error (cat "recsys_sharded_4gpu FATAL [" ctx "]: " (str (cdr r))))))
 
+  ;; Convert the runtime clock to milliseconds for per-phase measurements.
   (def- now-ms () -> f64 !io
     (f64/ (f64 (sys-time-ns)) 1000000.0))
 
+  ;; Prefix a list with n copies when constructing repeated shard dimensions.
   (def make-rep-i64 ((n i64) (v i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) acc (make-rep-i64 (fx- n 1) v (cons v acc))))
 
+  ;; Skip the tables assigned to earlier ranks, stopping at the list end.
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
     (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
 
+  ;; Materialize this rank's table prefix in the original table order.
   (def- take-i64-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (or (fx<= n 0) (null xs))
       (reverse acc)
       (take-i64-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
+  ;; Double the hash table capacity until it covers the requested extent.
   (def- next-pow2-go ((p i64) (x i64)) -> i64
     (if (fx>= p x) p (next-pow2-go (fx* p 2) x)))
 
+  ;; Start hash capacity growth at the minimum bucket count of 64.
   (def- next-pow2 ((x i64)) -> i64 (next-pow2-go 64 x))
 
   ;; Deterministic stateless hash -> [-scale, scale] (safe within 50 bits, identical across ranks).
@@ -171,6 +178,7 @@
              ((b1 !u8-vec) (put-u32-le! buf (fx* i 4) u)))
         (pack-i32v-loop iv b1 (fx+ i 1) n))))
 
+  ;; Assemble a wire string in four-byte chunks, finishing any byte tail.
   (def- u8-vec->bytes-loop ((v u8-vec) (i i64) (n i64) (acc (list str))) -> str
     (cond
       ((fx>= i n) (bytes-concat (reverse acc)))
@@ -184,32 +192,38 @@
       (t
        (u8-vec->bytes-loop v (fx+ i 1) n (cons (bytes-byte (fxand (u8-vec-ref v i) 255)) acc)))))
 
+  ;; Expose packed vector bytes as a string for checkpoint output.
   (def- u8-vec->bytes ((v u8-vec)) -> str
     (u8-vec->bytes-loop v 0 (u8-vec-len v) nil))
 
+  ;; Copy checkpoint bytes into an affine vector without an intermediate list.
   (def- bytes->u8-vec-loop ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       out
       (let (((out1 !u8-vec) (put out i (byte raw i))))
         (bytes->u8-vec-loop raw out1 (fx+ i 1) n))))
 
+  ;; Allocate the exact byte extent expected by the checkpoint decoder.
   (def- bytes->u8-vec ((raw str)) -> u8-vec
     (let* ((n (len raw))
            ((out !u8-vec) (u8-vec-make n 0)))
       (bytes->u8-vec-loop raw out 0 n)))
 
+  ;; Upload packed i32 CSR data and surface any failure with its input label.
   (def- upload-i32-fast! ((sess rt/RtSession) (iv i32-vec) (ctx str)) -> i64 (!io !fs !net !try)
     (let* ((n (i32-vec-len iv))
            ((buf !u8-vec) (u8-vec-make (fx* n 4) 0))
            (packed (pack-i32v-loop iv buf 0 n)))
       (must (rt/rt-upload-bytes sess "i32" n packed) ctx)))
 
+  ;; Pack i64 table offsets directly into the affine upload buffer.
   (def- pack-i64v-loop ((iv i64-vec) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       buf
       (let (((b1 !u8-vec) (put-u64-le! buf (fx* i 8) (i64-vec-ref iv i))))
         (pack-i64v-loop iv b1 (fx+ i 1) n))))
 
+  ;; Upload packed i64 offsets without building a per-element string list.
   (def- upload-i64-fast! ((sess rt/RtSession) (iv i64-vec) (ctx str)) -> i64 (!io !fs !net !try)
     (let* ((n (i64-vec-len iv))
            ((buf !u8-vec) (u8-vec-make (fx* n 8) 0))
@@ -223,6 +237,7 @@
       (let (((v1 !f32-vec) (put v i (hash-f32 (fx+ seed-base i) scale))))
         (fill-seeded-f32-loop v1 (fx+ i 1) n seed-base scale))))
 
+  ;; Allocate deterministic dense layer weights without an intermediate list.
   (def- make-seeded-f32-vec ((n i64) (seed-base i64) (scale f64)) -> f32-vec
     (let (((v !f32-vec) (f32-vec-make n 0.0)))
       (fill-seeded-f32-loop v 0 n seed-base scale)))
@@ -235,12 +250,14 @@
              ((v1 !f32-vec) (put v (fx+ off d) (hash-f32 key 0.05))))
         (fill-table-d-loop v1 off t-g r (fx+ d 1) emb-dim))))
 
+  ;; Write a shard table row by row with consecutive output ranges.
   (def- fill-table-r-loop ((v !f32-vec) (off i64) (t-g i64) (r i64) (rows i64) (emb-dim i64)) -> !f32-vec
     (if (fx>= r rows)
       v
       (let (((v1 !f32-vec) (fill-table-d-loop v off t-g r 0 emb-dim)))
         (fill-table-r-loop v1 (fx+ off emb-dim) t-g (fx+ r 1) rows emb-dim))))
 
+  ;; Concatenate local tables while preserving their global seed indices.
   (def- fill-tables-t-loop ((v !f32-vec) (off i64) (t-g i64) (ts (list i64)) (emb-dim i64)) -> !f32-vec
     (if (null ts)
       v
@@ -248,6 +265,7 @@
              ((v1 !f32-vec) (fill-table-r-loop v off t-g 0 rows emb-dim)))
         (fill-tables-t-loop v1 (fx+ off (fx* rows emb-dim)) (fx+ t-g 1) (cdr ts) emb-dim))))
 
+  ;; Allocate and initialize the contiguous local table shard.
   (def- make-seeded-tables-vec ((t-start i64) (local-ts (list i64)) (total-rows i64) (emb-dim i64)) -> f32-vec
     (let (((v !f32-vec) (f32-vec-make (fx* total-rows emb-dim) 0.0)))
       (fill-tables-t-loop v 0 t-start local-ts emb-dim)))
@@ -260,12 +278,14 @@
              ((v1 !f32-vec) (put v (fx+ off c) (hash-f32 key 0.5))))
         (fill-dense-c-loop v1 off b-g (fx+ c 1) num-dense))))
 
+  ;; Write local dense rows using their offsets in the global batch.
   (def- fill-dense-b-loop ((v !f32-vec) (b-l i64) (b-local i64) (b-start i64) (num-dense i64)) -> !f32-vec
     (if (fx>= b-l b-local)
       v
       (let (((v1 !f32-vec) (fill-dense-c-loop v (fx* b-l num-dense) (fx+ b-start b-l) 0 num-dense)))
         (fill-dense-b-loop v1 (fx+ b-l 1) b-local b-start num-dense))))
 
+  ;; Build this rank's deterministic dense input buffer.
   (def- make-dense-slice-vec ((b-start i64) (b-local i64) (num-dense i64)) -> f32-vec
     (let (((v !f32-vec) (f32-vec-make (fx* b-local num-dense) 0.0)))
       (fill-dense-b-loop v 0 b-local b-start num-dense)))
@@ -279,6 +299,7 @@
              ((v1 !f32-vec) (put v b-l y)))
         (fill-labels-loop v1 (fx+ b-l 1) b-local b-start))))
 
+  ;; Build training labels for this rank's contiguous batch slice.
   (def- make-labels-slice-vec ((b-start i64) (b-local i64)) -> f32-vec
     (let (((v !f32-vec) (f32-vec-make b-local 0.0)))
       (fill-labels-loop v 0 b-local b-start)))
@@ -290,6 +311,7 @@
       (let (((v1 !i64-vec) (put v i cur)))
         (fill-row-offs-loop (cdr ts) v1 (fx+ i 1) (fx+ cur (car ts))))))
 
+  ;; Return the packed shard row count and one start offset per local table.
   (def- make-row-offs-vec ((local-ts (list i64))) -> (pair i64 i64-vec)
     (let (((v !i64-vec) (i64-vec-make (length local-ts) 0)))
       (fill-row-offs-loop local-ts v 0 0)))
@@ -301,6 +323,7 @@
       (let (((v1 !i32-vec) (put v k (fx* k pool))))
         (fill-offsets-loop v1 (fx+ k 1) total-bags pool))))
 
+  ;; Allocate the uniform CSR offsets including the terminal sentinel.
   (def- make-offsets-vec ((total-bags i64) (pool i64)) -> i32-vec
     (let (((v !i32-vec) (i32-vec-make (fx+ total-bags 1) 0)))
       (fill-offsets-loop v 0 total-bags pool)))
@@ -312,12 +335,14 @@
       (let (((v1 !i32-vec) (put v (fx+ off p) (hash-bag-idx t-g b-g p rows))))
         (fill-indices-p-loop v1 off (fx+ p 1) pool t-g b-g rows))))
 
+  ;; Fill every sample's bag for one local table in global batch order.
   (def- fill-indices-b-loop ((v !i32-vec) (off i64) (b-g i64) (b-global i64) (pool i64) (t-g i64) (rows i64)) -> !i32-vec
     (if (fx>= b-g b-global)
       v
       (let (((v1 !i32-vec) (fill-indices-p-loop v off 0 pool t-g b-g rows)))
         (fill-indices-b-loop v1 (fx+ off pool) (fx+ b-g 1) b-global pool t-g rows))))
 
+  ;; Advance the packed index range and seed as each local table is filled.
   (def- fill-indices-t-loop ((v !i32-vec) (off i64) (t-g i64) (ts (list i64)) (b-global i64) (pool i64)) -> !i32-vec
     (if (null ts)
       v
@@ -325,6 +350,7 @@
              ((v1 !i32-vec) (fill-indices-b-loop v off 0 b-global pool t-g rows)))
         (fill-indices-t-loop v1 (fx+ off (fx* b-global pool)) (fx+ t-g 1) (cdr ts) b-global pool))))
 
+  ;; Build local table indices against the full batch for the forward exchange.
   (def- make-indices-vec ((t-start i64) (local-ts (list i64)) (b-global i64) (pool i64)) -> i32-vec
     (let* ((nnz (fx* (fx* (length local-ts) b-global) pool))
            ((v !i32-vec) (i32-vec-make nnz 0)))
@@ -337,6 +363,7 @@
       (let (((v1 !i32-vec) (put v idx (if want-j j i))))
         (fill-triu-j-one v1 (fx+ idx 1) i (fx+ j 1) f-cnt want-j))))
 
+  ;; Emit one coordinate of each upper-triangle interaction pair in row order.
   (def- fill-triu-i-one ((v !i32-vec) (idx i64) (i i64) (f-cnt i64) (want-j bool)) -> !i32-vec
     (if (fx>= i f-cnt)
       v
@@ -344,6 +371,7 @@
              (cnt (fx- (fx- f-cnt 1) i)))
         (fill-triu-i-one v1 (fx+ idx cnt) (fx+ i 1) f-cnt want-j))))
 
+  ;; Build matching coordinate vectors for the DLRM dot interactions.
   (def- make-triu-pair-vecs ((f-cnt i64)) -> (pair i32-vec i32-vec)
     (let* ((p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
            ((pi0 !i32-vec) (i32-vec-make p-cnt 0))
@@ -356,6 +384,7 @@
   ;; MLP allocation, forward, backward, gradient bucket pack/unpack, Adam
   ;; ---------------------------------------------------------------------------
 
+  ;; Allocate weights, optimizer slots, and reusable graph buffers for one layer.
   (def- alloc-lin! ((sess rt/RtSession) (batch i64) (in-d i64) (out-d i64)
                     (do-relu bool) (seed i64)) -> LinLayer (!io !fs !net !try)
     (let* ((wn (fx* out-d in-d))
@@ -373,6 +402,7 @@
            (din (must (cg/cg-alloc! sess "f32" (fx* batch in-d)) "alloc din")))
       (make-linlayer in-d out-d do-relu w b mw vw mb vb dw db pre act dpre din)))
 
+  ;; Allocate the layer sequence with deterministic seeds and the specified final activation.
   (def- alloc-mlp! ((sess rt/RtSession) (batch i64) (dims (list i64)) (in-d i64)
                     (last-relu bool) (sd i64) (acc (list LinLayer))) -> (list LinLayer) (!io !fs !net !try)
     (if (null dims)
@@ -383,6 +413,7 @@
              (l (alloc-lin! sess batch in-d out-d do-relu sd)))
         (alloc-mlp! sess batch (cdr dims) out-d last-relu (fx+ sd 100003) (cons l acc)))))
 
+  ;; Size the collective gradient bucket for all weights and biases.
   (def- mlp-param-count ((ls (list LinLayer)) (acc i64)) -> i64
     (if (null ls)
       acc
@@ -391,6 +422,7 @@
              (bn (linlayer-out-d l)))
         (mlp-param-count (cdr ls) (fx+ acc (fx+ wn bn))))))
 
+  ;; Emit the layer's GEMM and bias/activation into preallocated graph buffers.
   (def- lin-fwd! ((sess rt/RtSession) (l LinLayer) (x-h i64) (b i64)) -> i64 (!io !fs !net !try)
     (must (cg/cg-gemm-into! sess x-h (linlayer-w l) (linlayer-pre l)
                             b (linlayer-out-d l) (linlayer-in-d l) nil t) "lin fwd gemm")
@@ -398,12 +430,15 @@
                                 b (linlayer-out-d l) (linlayer-do-relu l)) "lin fwd bias+relu")
     (linlayer-act l))
 
+  ;; Feed each layer's output buffer into the next and return the final handle.
   (def- mlp-fwd! ((sess rt/RtSession) (ls (list LinLayer)) (x i64) (b i64)) -> i64 (!io !fs !net !try)
     (if (null ls) x (mlp-fwd! sess (cdr ls) (lin-fwd! sess (car ls) x b) b)))
 
+  ;; Record the forward input handles that the reverse pass must revisit.
   (def- mlp-inputs-go ((ls (list LinLayer)) (cur i64) (acc (list i64))) -> (list i64)
     (if (null ls) (reverse acc) (mlp-inputs-go (cdr ls) (linlayer-act (car ls)) (cons cur acc))))
 
+  ;; Emit weight and bias gradients, skipping the input gradient when it is unused.
   (def- lin-bwd! ((sess rt/RtSession) (l LinLayer) (x-h i64) (dy-h i64) (b i64) (need-din bool)) -> i64 (!io !fs !net !try)
     (must (cg/cg-relu-bias-bwd! sess (linlayer-act l) dy-h (linlayer-dpre l) (linlayer-db l)
                                 b (linlayer-out-d l) (linlayer-do-relu l)) "lin bwd relu+db")
@@ -415,6 +450,7 @@
       nil)
     (linlayer-din l))
 
+  ;; Backpropagate in reverse layer order with each corresponding forward input.
   (def- mlp-bwd! ((sess rt/RtSession) (rls (list LinLayer)) (rins (list i64)) (dy i64)
                   (b i64) (need-first-din bool)) -> i64 (!io !fs !net !try)
     (if (null rls)
@@ -424,30 +460,35 @@
              (next-dy (lin-bwd! sess (car rls) (car rins) dy b need-din)))
         (mlp-bwd! sess (cdr rls) (cdr rins) next-dy b need-first-din))))
 
+  ;; Share the layer walk and offsets, specializing the copy direction without a runtime branch.
+  (defmacro mlp-grad-copy-body (again sess ls bucket-h total off pack-p)
+    (let* ((bias-off `(fx+ ,off wn))
+           (weight `(linlayer-dw l))
+           (bias `(linlayer-db l))
+           (dw (if pack-p `(,weight ,bucket-h 1 wn 0 ,total ,off wn)
+                            `(,bucket-h ,weight 1 ,total ,off wn 0 wn)))
+           (db (if pack-p `(,bias ,bucket-h 1 bn 0 ,total ,bias-off bn)
+                            `(,bucket-h ,bias 1 ,total ,bias-off bn 0 bn))))
+      `(if (null ,ls)
+         ,off
+         (let* ((l (car ,ls))
+                (wn (fx* (linlayer-out-d l) (linlayer-in-d l)))
+                (bn (linlayer-out-d l)))
+           (must (cg/cg-copy-2d-slice! ,sess ,@dw) ,(if pack-p "pack dw" "unpack dw"))
+           (must (cg/cg-copy-2d-slice! ,sess ,@db) ,(if pack-p "pack db" "unpack db"))
+           (,again ,sess (cdr ,ls) ,bucket-h ,total (fx+ ,off (fx+ wn bn)))))))
+
   ;; Pack all layer dw and db into flat grad-bucket (CUDA-Graph-capturable).
   (def- pack-mlp-grads! ((sess rt/RtSession) (ls (list LinLayer)) (bucket-h i64)
                          (total i64) (off i64)) -> i64 (!io !fs !net !try)
-    (if (null ls)
-      off
-      (let* ((l (car ls))
-             (wn (fx* (linlayer-out-d l) (linlayer-in-d l)))
-             (bn (linlayer-out-d l)))
-        (must (cg/cg-copy-2d-slice! sess (linlayer-dw l) bucket-h 1 wn 0 total off wn) "pack dw")
-        (must (cg/cg-copy-2d-slice! sess (linlayer-db l) bucket-h 1 bn 0 total (fx+ off wn) bn) "pack db")
-        (pack-mlp-grads! sess (cdr ls) bucket-h total (fx+ off (fx+ wn bn))))))
+    (mlp-grad-copy-body pack-mlp-grads! sess ls bucket-h total off t))
 
   ;; Unpack flat synced grad-bucket back into each layer's dw and db (CUDA-Graph-capturable).
   (def- unpack-mlp-grads! ((sess rt/RtSession) (ls (list LinLayer)) (bucket-h i64)
                            (total i64) (off i64)) -> i64 (!io !fs !net !try)
-    (if (null ls)
-      off
-      (let* ((l (car ls))
-             (wn (fx* (linlayer-out-d l) (linlayer-in-d l)))
-             (bn (linlayer-out-d l)))
-        (must (cg/cg-copy-2d-slice! sess bucket-h (linlayer-dw l) 1 total off wn 0 wn) "unpack dw")
-        (must (cg/cg-copy-2d-slice! sess bucket-h (linlayer-db l) 1 total (fx+ off wn) bn 0 bn) "unpack db")
-        (unpack-mlp-grads! sess (cdr ls) bucket-h total (fx+ off (fx+ wn bn))))))
+    (mlp-grad-copy-body unpack-mlp-grads! sess ls bucket-h total off nil))
 
+  ;; Apply the shared-step Adam update to one layer's weight and bias slots.
   (def- lin-adam! ((sess rt/RtSession) (l LinLayer) (step-buf i64)
                    (lr f64) (wd f64) (coupled bool)) -> any (!io !fs !net !try)
     (must (cg/cg-adam-step! sess (linlayer-w l) (linlayer-dw l) (linlayer-mw l) (linlayer-vw l)
@@ -455,6 +496,7 @@
     (must (cg/cg-adam-step! sess (linlayer-b l) (linlayer-db l) (linlayer-mb l) (linlayer-vb l)
                             step-buf lr 0.9 0.999 0.00000001 wd coupled) "adam b"))
 
+  ;; Emit the Adam update for each layer in model order.
   (def- mlp-adam! ((sess rt/RtSession) (ls (list LinLayer)) (step-buf i64)
                    (lr f64) (wd f64) (coupled bool)) -> any (!io !fs !net !try)
     (if (null ls)
@@ -499,6 +541,12 @@
   ;; ---------------------------------------------------------------------------
   ;; Initialization & CUDA Graph Capture
   ;; ---------------------------------------------------------------------------
+
+  ;; Allocates an n-element f32 graph buffer (labelled for errors) when world-size > 1, else yields handle 0.
+  (defmacro mgpu-alloc (sess world-size n label)
+    `(if (fx> ,world-size 1)
+       (must (cg/cg-alloc! ,sess "f32" ,n) ,label)
+       0))
 
   ;; Emits the local TBE forward pass into all-f-h (1 GPU) or tbe-local-out-h (multi-GPU).
   (def- emit-sharded-tbe-fwd! ((sess rt/RtSession) (world-size i64) (tables-h i64) (row-offs-h i64)
@@ -705,26 +753,16 @@
                            (batch-off (if alltoall 0 b-start))
                            (exchange-numel (fx* world-size (fx* peer-batch-stride (fx* t-local emb-dim))))
                            (emb-grad-scale (if alltoall (f64/ 1.0 (f64 world-size)) 1.0))
-                           (tbe-local-out-h (if (fx> world-size 1)
-                                              (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_local_out")
-                                              0))
-                           (emb-fwd-recv-h (if (fx> world-size 1)
-                                             (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_fwd_recv")
-                                             0))
+                           (tbe-local-out-h (mgpu-alloc sess world-size tbe-local-numel "tbe_local_out"))
+                           (emb-fwd-recv-h (mgpu-alloc sess world-size exchange-numel "emb_fwd_recv"))
                            ;; For ReduceScatter, each peer block has zero-filled slices for other sample ranks.
                            (emb-grad-send-h (cond
                                              ((fx= world-size 1) 0)
                                              (alltoall (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_grad_send"))
                                              (t (must (rt/rt-fill sess 'f32 exchange-numel 0.0) "emb_grad_send"))))
-                           (tbe-dout-in-h (if (fx> world-size 1)
-                                            (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_dout_in")
-                                            0))
-                           (grad-bucket-h (if (fx> world-size 1)
-                                            (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket")
-                                            0))
-                           (grad-bucket-synced-h (if (fx> world-size 1)
-                                                   (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket_synced")
-                                                   0)))
+                           (tbe-dout-in-h (mgpu-alloc sess world-size tbe-local-numel "tbe_dout_in"))
+                           (grad-bucket-h (mgpu-alloc sess world-size total-dense-params "grad_bucket"))
+                           (grad-bucket-synced-h (mgpu-alloc sess world-size total-dense-params "grad_bucket_synced")))
                       ;; Warm up PTX module + cuBLAS GEMMs WITHOUT mutating any weights or optimizer state!
                       (emit-sharded-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h all-f-h
                                              tbe-local-out-h b-global t-local emb-dim f-cnt)
@@ -781,6 +819,7 @@
           (let ((_pop (rt/rt-epoch-pop sess nil)))
             (error (str (at tr 1))))))))
 
+  ;; Release captured graphs before popping the epoch that owns their buffers.
   (def sharded-dlrm-free! ((m ShardedDlrm)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)))
       (must (cg/cg-free! sess (shardeddlrm-gid-tbe-fwd m)) "free gid_tbe_fwd")
@@ -790,17 +829,22 @@
       (must (cg/cg-free! sess (shardeddlrm-gid-tbe-bwd m)) "free gid_tbe_bwd")
       (must (rt/rt-epoch-pop sess nil) "epoch pop")))
 
+  ;; Copies collective output h into the fixed graph buffer dst and frees h; both always run before
+  ;; either failure raises (copy first).
+  (def- copy-and-free! ((sess rt/RtSession) (h i64) (dst i64) (copy-ctx str) (free-ctx str)) -> any (!io !net !try)
+    (let* ((rc (cg/cg-copy-into! sess h dst))
+           (rf (rt/rt-free sess h)))
+      (must rc copy-ctx)
+      (must rf free-ctx)))
+
   ;; Exchange pooled embeddings into the fixed input of the dense CUDA Graph.
   (def- exchange-embs! ((m ShardedDlrm) (seq i64)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)) (pg (shardeddlrm-pg-id m))
           (send (shardeddlrm-tbe-local-out-h m)) (recv (shardeddlrm-emb-fwd-recv-h m)))
       (if (shardeddlrm-alltoall m)
         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl pooled AllToAll")
-        (let* ((h (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather"))
-               (rc (cg/cg-copy-into! sess h recv))
-               (rf (rt/rt-free sess h)))
-          (must rc "copy pooled embeddings")
-          (must rf "free gathered embeddings")))))
+        (copy-and-free! sess (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather") recv
+                        "copy pooled embeddings" "free gathered embeddings"))))
 
   ;; Exchange packed gradients into the fixed TBE input in global sample order.
   (def- exchange-emb-grads! ((m ShardedDlrm) (seq i64)) -> any (!io !fs !net !try)
@@ -808,11 +852,8 @@
           (send (shardeddlrm-emb-grad-send-h m)) (recv (shardeddlrm-tbe-dout-in-h m)))
       (if (shardeddlrm-alltoall m)
         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl gradient AllToAll")
-        (let* ((h (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter"))
-               (rc (cg/cg-copy-into! sess h recv))
-               (rf (rt/rt-free sess h)))
-          (must rc "copy pooled embedding gradients")
-          (must rf "free scattered gradients")))))
+        (copy-and-free! sess (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter")
+                        recv "copy pooled embedding gradients" "free scattered gradients"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Steady-State Execution (Uninstrumented Fast Path)
@@ -853,12 +894,9 @@
           (must (cg/cg-run! sess (shardeddlrm-gid-dense-fwd-bwd m) nil 1) "4gpu tr dense_fb")
           (exchange-emb-grads! m (fx+ seq 1))
           ;; 5. NCCL AllReduce(mean) bucketed dense + over gradients
-          (let* ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
-                                                   (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce"))
-                 (rc (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)))
-                 (rf (rt/rt-free sess h-ar)))
-            (must rc "copy ar")
-            (must rf "free ar"))
+          (copy-and-free! sess (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
+                                                   (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce")
+                          (shardeddlrm-grad-bucket-synced-h m) "copy ar" "free ar")
           ;; 6. Fused Dense Adam + Sparse TBE Backward & RowWiseAdagrad (CUDA Graphs)
           (must (cg/cg-run! sess (shardeddlrm-gid-dense-adam m) nil 1) "4gpu tr adam")
           (must (cg/cg-run! sess (shardeddlrm-gid-tbe-bwd m) t 1) "4gpu tr tbe_bwd")
@@ -955,6 +993,7 @@
       (let (((d1 !f32-vec) (put dst (fx+ dst-off i) (f32-vec-ref src i))))
         (copy-f32v-into src d1 (fx+ i 1) n dst-off))))
 
+  ;; Download each layer and append its weights then biases to the flat snapshot.
   (def- dump-layers-loop! ((sess rt/RtSession) (ls (list LinLayer)) (dst !f32-vec) (off i64))
     -> !f32-vec (!io !fs-ro !net !try)
     (if (null ls)
@@ -968,11 +1007,13 @@
              ((d2 !f32-vec) (copy-f32v-into bv d1 0 bn (fx+ off wn))))
         (dump-layers-loop! sess (cdr ls) d2 (fx+ off (fx+ wn bn))))))
 
+  ;; Snapshot both replicated MLP stacks in gradient-bucket order.
   (def sharded-dlrm-dump-dense-weights! ((m ShardedDlrm)) -> f32-vec (!io !fs-ro !net !try)
     (let* ((all-ls (append (shardeddlrm-dense-ls m) (shardeddlrm-over-ls m)))
            ((dst !f32-vec) (f32-vec-make (shardeddlrm-total-dense-params m) 0.0)))
       (dump-layers-loop! (shardeddlrm-sess m) all-ls dst 0)))
 
+  ;; Snapshot the packed embedding tables owned by this rank.
   (def sharded-dlrm-dump-tables! ((m ShardedDlrm)) -> f32-vec (!io !fs-ro !net !try)
     (must (rt/rt-download-f32 (shardeddlrm-sess m) (shardeddlrm-tables-h m)) "dl tables"))
 
@@ -986,6 +1027,7 @@
           (max-diff-loop a b a-off b-off (fx+ i 1) n (if (f64> ad mx) ad mx))
           (error "cannot compare non-finite weights")))))
 
+  ;; Compare equal-length snapshots, rejecting non-finite differences.
   (def f32-vec-max-abs-diff ((a f32-vec) (b f32-vec)) -> f64
     (let ((na (f32-vec-len a))
           (nb (f32-vec-len b)))
@@ -1002,10 +1044,12 @@
                     ") out of bounds for length " (str nf)))
         (max-diff-loop full shard full-off 0 0 ns 0.0))))
 
+  ;; Persist a flat weight snapshot in the little-endian interchange format.
   (def write-f32-vec-file! ((path str) (fv f32-vec)) -> any (!io !fs)
     (let ((raw (u8-vec->bytes (bc/pack-f32-vec-le fv))))
       (write-file path raw)))
 
+  ;; Restore a flat snapshot from its little-endian float32 bytes.
   (def read-f32-vec-file! ((path str)) -> f32-vec (!io !fs-ro)
     (let ((raw (read-file path)))
       (bc/unpack-f32-vec-le (bytes->u8-vec raw)))))

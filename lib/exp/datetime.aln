@@ -375,9 +375,9 @@
   (def- (duration-value a) ((sgn i64) (raw a) (nanos i64)) -> (res/Result (Duration i64) str)
     (let ((whole (int raw)))
       (if (> whole (int (max-whole)))
-      (res/Err "datetime: duration overflow")
-      (res/Ok (make-duration (if (and (= whole 0) (fx= nanos 0)) 1 sgn)
-                             (/ whole 86400) (mod whole 86400) nanos)))))
+        (res/Err "datetime: duration overflow")
+        (res/Ok (make-duration (if (and (= whole 0) (fx= nanos 0)) 1 sgn)
+                               (/ whole 86400) (mod whole 86400) nanos)))))
 
   ;; Locates the end of a fractional run without accepting a tenth digit.
   (def- frac-end ((s str) (i i64) (left i64)) -> i64
@@ -387,22 +387,22 @@
   (def- (duration-clock a) ((s str) (i i64) (sgn i64) (rank i64) (raw a)) -> (res/Result (Duration i64) str)
     (let ((whole (int raw)))
       (cond
-      ((> whole (int (max-whole))) (res/Err "datetime: duration overflow"))
-      ((and (fx= i (len s)) (fx> rank 0)) (duration-value sgn whole 0))
-      (t
-       (let* ((num (scan-nat s i (max-whole)))
-              (n (int (scannat-val num))) (end (scannat-end num)) (unit (peek s end)))
-         (cond
-           ((< n 0) (res/Err "datetime: missing or oversized duration component"))
-           ((and (fx= unit 72) (fx< rank 1)) (duration-clock s (fx+ end 1) sgn 1 (+ whole (* n 3600))))
-           ((and (fx= unit 77) (fx< rank 2)) (duration-clock s (fx+ end 1) sgn 2 (+ whole (* n 60))))
-           ((and (fx= unit 83) (fx= (fx+ end 1) (len s))) (duration-value sgn (+ whole n) 0))
-           ((fx= unit 46)
-            (let* ((start (fx+ end 1)) (stop (frac-end s start 9)) (ns (read-nanos s start stop)))
-              (if (and (fx>= ns 0) (fx= (peek s stop) 83) (fx= (fx+ stop 1) (len s)))
-                (duration-value sgn (+ whole n) ns)
-                (res/Err "datetime: invalid fractional seconds in duration"))))
-           (t (res/Err "datetime: invalid duration component order or unit"))))))))
+        ((> whole (int (max-whole))) (res/Err "datetime: duration overflow"))
+        ((and (fx= i (len s)) (fx> rank 0)) (duration-value sgn whole 0))
+        (t
+         (let* ((num (scan-nat s i (max-whole)))
+                (n (int (scannat-val num))) (end (scannat-end num)) (unit (peek s end)))
+           (cond
+             ((< n 0) (res/Err "datetime: missing or oversized duration component"))
+             ((and (fx= unit 72) (fx< rank 1)) (duration-clock s (fx+ end 1) sgn 1 (+ whole (* n 3600))))
+             ((and (fx= unit 77) (fx< rank 2)) (duration-clock s (fx+ end 1) sgn 2 (+ whole (* n 60))))
+             ((and (fx= unit 83) (fx= (fx+ end 1) (len s))) (duration-value sgn (+ whole n) 0))
+             ((fx= unit 46)
+              (let* ((start (fx+ end 1)) (stop (frac-end s start 9)) (ns (read-nanos s start stop)))
+                (if (and (fx>= ns 0) (fx= (peek s stop) 83) (fx= (fx+ stop 1) (len s)))
+                  (duration-value sgn (+ whole n) ns)
+                  (res/Err "datetime: invalid fractional seconds in duration"))))
+             (t (res/Err "datetime: invalid duration component order or unit"))))))))
 
   ;; Parses fixed-length ISO durations, deliberately excluding calendar months, years, and weeks.
   (def duration-parse ((s str)) -> (res/Result (Duration i64) str)
@@ -432,14 +432,14 @@
                (in-range? secs 0 86399) (in-range? ns 0 999999999) (<= (+ (* (int days) 86400) (int secs)) (int (max-whole))))
         (let ((days (int days)) (secs (int secs)) (ns (int ns)))
           (if (and (equal days 0) (fx= secs 0) (fx= ns 0))
-          (res/Ok "PT0S")
-          (let ((s (fxmod secs 60)))
-            (res/Ok (cat (if (equal sgn -1) "-P" "P")
-                         (duration-field days "D")
-                         (if (and (fx= secs 0) (fx= ns 0)) ""
-                           (cat "T" (duration-field (fx/ secs 3600) "H")
-                                (duration-field (fxmod (fx/ secs 60) 60) "M")
-                                (if (and (fx= s 0) (fx= ns 0)) "" (cat (str s) (fraction-text ns) "S")))))))))
+            (res/Ok "PT0S")
+            (let ((s (fxmod secs 60)))
+              (res/Ok (cat (if (equal sgn -1) "-P" "P")
+                           (duration-field days "D")
+                           (if (and (fx= secs 0) (fx= ns 0)) ""
+                             (cat "T" (duration-field (fx/ secs 3600) "H")
+                                  (duration-field (fxmod (fx/ secs 60) 60) "M")
+                                  (if (and (fx= s 0) (fx= ns 0)) "" (cat (str s) (fraction-text ns) "S")))))))))
         (res/Err "datetime: invalid or overflowing duration"))))
 
   ;; Stores clock/day masks and, only when needed, eligible years in one Gregorian cycle.
@@ -548,16 +548,18 @@
                                (fieldscan-mask mo) (fieldscan-mask dow)
                                (and (not (fx= (peek s p-dom) 42)) (not (fx= (peek s p-dow) 42)))))))))
 
+  ;; True when s holds exactly the macro name at i, followed only by horizontal space.
+  (def- cron-alias? ((s str) (i i64) (name str)) -> bool
+    (and (string-eq-at s i name) (fx= (cron-skip-space s (fx+ i (len name))) (len s))))
+
   ;; Expands calendar macros only; @reboot requires a scheduler with process state.
   (def- cron-macro ((s str) (i i64)) -> str
     (cond
-      ((and (string-eq-at s i "@yearly") (fx= (cron-skip-space s (fx+ i 7)) (len s))) "0 0 1 1 *")
-      ((and (string-eq-at s i "@annually") (fx= (cron-skip-space s (fx+ i 9)) (len s))) "0 0 1 1 *")
-      ((and (string-eq-at s i "@monthly") (fx= (cron-skip-space s (fx+ i 8)) (len s))) "0 0 1 * *")
-      ((and (string-eq-at s i "@weekly") (fx= (cron-skip-space s (fx+ i 7)) (len s))) "0 0 * * 0")
-      ((and (string-eq-at s i "@daily") (fx= (cron-skip-space s (fx+ i 6)) (len s))) "0 0 * * *")
-      ((and (string-eq-at s i "@midnight") (fx= (cron-skip-space s (fx+ i 9)) (len s))) "0 0 * * *")
-      ((and (string-eq-at s i "@hourly") (fx= (cron-skip-space s (fx+ i 7)) (len s))) "0 * * * *")
+      ((or (cron-alias? s i "@yearly") (cron-alias? s i "@annually")) "0 0 1 1 *")
+      ((cron-alias? s i "@monthly") "0 0 1 * *")
+      ((cron-alias? s i "@weekly") "0 0 * * 0")
+      ((or (cron-alias? s i "@daily") (cron-alias? s i "@midnight")) "0 0 * * *")
+      ((cron-alias? s i "@hourly") "0 * * * *")
       (t "")))
 
   ;; Parses one Vixie schedule; a grammatical but impossible calendar is represented by an empty month mask.

@@ -27,6 +27,29 @@
   (def- ok-p ((r (pair sym any))) -> bool
     (and (pairp r) (eq (car r) 'ok)))
 
+  ;; Binds one lowering result and returns it unchanged unless it is ok, so dependent steps read flat.
+  (defmacro with-ok (binding body)
+    `(let (,binding)
+       (if (not (ok-p ,(car binding)))
+         ,(car binding)
+         ,body)))
+
+  ;; Like with-ok, then binds names to the successive list fields of the ok payload.
+  (defmacro with-ok-fields (binding names body)
+    (let* ((r (car binding))
+           (go (lambda (self xs i acc)
+                 (if (null xs)
+                   (reverse acc)
+                   (self self (cdr xs) (fx+ i 1) (cons `(,(car xs) (nth ,i (cdr ,r))) acc))))))
+      `(let (,binding)
+         (if (not (ok-p ,r))
+           ,r
+           (let* ,(go go names 0 nil) ,body)))))
+
+  ;; Builds the shared operand type mismatch diagnostic for operator op.
+  (def- mismatch-err ((op any) (at any) (bt any)) -> (pair sym any)
+    (err (cat "air_ptx: " (str op) " operand type mismatch: " (str at) " vs " (str bt))))
+
   ;; Returns t iff xs is a proper nil-terminated list.
   (def- proper-list-p ((xs any)) -> bool
     (cond
@@ -77,31 +100,16 @@
           ((ir/scalar-ty-p ptype)
            (ok (list (list pname ptype) (str pname) (cons 'param ptype))))
           ((and (proper-list-p ptype) (pairp ptype) (eq (car ptype) 'slice))
-           (let ((plen (length ptype)))
+           (let* ((plen (length ptype))
+                  (ety (if (fx>= plen 2) (nth 1 ptype) nil)))
              (cond
-               ((and (fx= plen 2) (ir/scalar-ty-p (nth 1 ptype)))
-                (let ((ety (nth 1 ptype)))
-                  (ok (list (list pname (list 'slice ety 'global))
-                            (str pname)
-                            (cons 'slice-ro ety)))))
-               ((and (fx= plen 3) (ir/scalar-ty-p (nth 1 ptype)) (eq (nth 2 ptype) 'mut))
-                (let ((ety (nth 1 ptype)))
-                  (ok (list (list pname (list 'slice ety 'global 'mut))
-                            (str pname)
-                            (cons 'slice-mut ety)))))
-               ((and (fx= plen 3) (ir/scalar-ty-p (nth 1 ptype)) (eq (nth 2 ptype) 'global))
-                (let ((ety (nth 1 ptype)))
-                  (ok (list (list pname (list 'slice ety 'global))
-                            (str pname)
-                            (cons 'slice-ro ety)))))
-               ((and (fx= plen 4)
-                     (ir/scalar-ty-p (nth 1 ptype))
-                     (eq (nth 2 ptype) 'global)
-                     (eq (nth 3 ptype) 'mut))
-                (let ((ety (nth 1 ptype)))
-                  (ok (list (list pname (list 'slice ety 'global 'mut))
-                            (str pname)
-                            (cons 'slice-mut ety)))))
+               ((not (and (fx>= plen 2) (ir/scalar-ty-p ety)))
+                (err (cat "air_ptx: invalid slice parameter type: " (format-sexp ptype))))
+               ((or (fx= plen 2) (and (fx= plen 3) (eq (nth 2 ptype) 'global)))
+                (ok (list (list pname (list 'slice ety 'global)) (str pname) (cons 'slice-ro ety))))
+               ((or (and (fx= plen 3) (eq (nth 2 ptype) 'mut))
+                    (and (fx= plen 4) (eq (nth 2 ptype) 'global) (eq (nth 3 ptype) 'mut)))
+                (ok (list (list pname (list 'slice ety 'global 'mut)) (str pname) (cons 'slice-mut ety))))
                (t (err (cat "air_ptx: invalid slice parameter type: " (format-sexp ptype)))))))
           (t (err (cat "air_ptx: unsupported parameter type: " (format-sexp ptype))))))))
 
@@ -109,16 +117,10 @@
   (def- lower-params-loop ((specs any) (tenv any) (acc (list any))) -> (pair sym any)
     (if (null specs)
       (ok (cons (reverse acc) tenv))
-      (let ((r (lower-one-param (car specs))))
-        (if (not (ok-p r))
-          r
-          (let* ((info (cdr r))
-                 (gparam (nth 0 info))
-                 (pname (nth 1 info))
-                 (entry (nth 2 info)))
-            (if (has tenv pname)
-              (err (cat "air_ptx: duplicate parameter name: " pname))
-              (lower-params-loop (cdr specs) (put tenv pname entry) (cons gparam acc))))))))
+      (with-ok-fields (r (lower-one-param (car specs))) (gparam pname entry)
+        (if (has tenv pname)
+          (err (cat "air_ptx: duplicate parameter name: " pname))
+          (lower-params-loop (cdr specs) (put tenv pname entry) (cons gparam acc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Expression lowering with bidirectional type inference and i32->i64 index coercion
@@ -134,119 +136,82 @@
   ;; Lowers a pair of expressions with bidirectional literal type propagation.
   (def- lower-pair-exprs ((tenv any) (a-f any) (b-f any) (op-exp any)) -> (pair sym any)
     (if (and (null op-exp) (num-lit-p a-f) (not (num-lit-p b-f)))
-      (let ((rb (lower-expr tenv b-f nil)))
-        (if (not (ok-p rb))
-          rb
-          (let* ((be (car (cdr rb)))
-                 (bt (cdr (cdr rb)))
-                 (ra (lower-expr tenv a-f bt)))
-            (if (not (ok-p ra))
-              ra
-              (ok (list (car (cdr ra)) (cdr (cdr ra)) be bt))))))
-      (let ((ra (lower-expr tenv a-f op-exp)))
-        (if (not (ok-p ra))
-          ra
-          (let* ((ae (car (cdr ra)))
-                 (at (cdr (cdr ra)))
-                 (b-exp (if (null op-exp) at op-exp))
-                 (rb (lower-expr tenv b-f b-exp)))
-            (if (not (ok-p rb))
-              rb
-              (ok (list ae at (car (cdr rb)) (cdr (cdr rb))))))))))
+      (with-ok (rb (lower-expr tenv b-f nil))
+        (let ((be (car (cdr rb)))
+              (bt (cdr (cdr rb))))
+          (with-ok (ra (lower-expr tenv a-f bt))
+            (ok (list (car (cdr ra)) (cdr (cdr ra)) be bt)))))
+      (with-ok (ra (lower-expr tenv a-f op-exp))
+        (let* ((ae (car (cdr ra)))
+               (at (cdr (cdr ra))))
+          (with-ok (rb (lower-expr tenv b-f (if (null op-exp) at op-exp)))
+            (ok (list ae at (car (cdr rb)) (cdr (cdr rb)))))))))
 
   ;; Lowers remaining operands of an n-ary + or * expression under expected type ty.
   (def- lower-nary-rest ((tenv any) (op sym) (ty sym) (args any) (acc (list any))) -> (pair sym any)
     (if (null args)
       (ok (cons (cons op (reverse acc)) ty))
-      (let ((r (lower-expr tenv (car args) ty)))
-        (if (not (ok-p r))
-          r
-          (let ((e (car (cdr r)))
-                (et (cdr (cdr r))))
-            (if (not (eq et ty))
-              (err (cat "air_ptx: " (str op) " operand type mismatch: " (str ty) " vs " (str et)))
-              (lower-nary-rest tenv op ty (cdr args) (cons e acc))))))))
+      (with-ok (r (lower-expr tenv (car args) ty))
+        (let ((e (car (cdr r)))
+              (et (cdr (cdr r))))
+          (if (not (eq et ty))
+            (mismatch-err op ty et)
+            (lower-nary-rest tenv op ty (cdr args) (cons e acc)))))))
 
   ;; Lowers n-ary + or * (at least 2 operands) with bidirectional numeric type inference.
   (def- lower-nary-arith ((tenv any) (op sym) (args any) (exp-ty any)) -> (pair sym any)
     (if (fx< (length args) 2)
       (err (cat "air_ptx: " (str op) " requires at least 2 arguments"))
-      (let* ((op-exp (if (and (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty nil))
-             (pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) op-exp)))
-        (if (not (ok-p pr))
-          pr
-          (let* ((p (cdr pr))
-                 (ae (nth 0 p))
-                 (at (nth 1 p))
-                 (be (nth 2 p))
-                 (bt (nth 3 p)))
-            (cond
-              ((not (numeric-ty-p at))
-               (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
-              ((not (eq at bt))
-               (err (cat "air_ptx: " (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (lower-nary-rest tenv op at (cddr args) (list be ae)))))))))
+      (let ((op-exp (if (and (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty nil)))
+        (with-ok-fields (pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) op-exp)) (ae at be bt)
+          (cond
+            ((not (numeric-ty-p at))
+             (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
+            ((not (eq at bt)) (mismatch-err op at bt))
+            (t (lower-nary-rest tenv op at (cddr args) (list be ae))))))))
 
   ;; Lowers a binary numeric or integer-only operator expression.
   (def- lower-binop ((tenv any) (op sym) (int-only bool) (args any) (exp-ty any)) -> (pair sym any)
     (if (not (fx= (length args) 2))
       (err (cat "air_ptx: " (str op) " requires 2 arguments"))
-      (let* ((op-exp (cond
-                       ((and int-only (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty)
-                       ((and (not int-only) (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty)
-                       (t nil)))
-             (pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) op-exp)))
-        (if (not (ok-p pr))
-          pr
-          (let* ((p (cdr pr))
-                 (ae (nth 0 p))
-                 (at (nth 1 p))
-                 (be (nth 2 p))
-                 (bt (nth 3 p)))
-            (cond
-              ((and int-only (not (ir/int-ty-p at)))
-               (err (cat "air_ptx: " (str op) " requires integer operands, got " (str at))))
-              ((and (not int-only) (not (numeric-ty-p at)))
-               (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
-              ((not (eq at bt))
-               (err (cat "air_ptx: " (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (ok (cons (list op ae be) at)))))))))
+      (let ((op-exp (cond
+                      ((and int-only (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty)
+                      ((and (not int-only) (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty)
+                      (t nil))))
+        (with-ok-fields (pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) op-exp)) (ae at be bt)
+          (cond
+            ((and int-only (not (ir/int-ty-p at)))
+             (err (cat "air_ptx: " (str op) " requires integer operands, got " (str at))))
+            ((and (not int-only) (not (numeric-ty-p at)))
+             (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
+            ((not (eq at bt)) (mismatch-err op at bt))
+            (t (ok (cons (list op ae be) at))))))))
 
   ;; Lowers a comparison operator (=, !=, <, <=, >, >=) returning bool.
   (def- lower-cmp ((tenv any) (op sym) (allow-bool bool) (args any)) -> (pair sym any)
     (if (not (fx= (length args) 2))
       (err (cat "air_ptx: " (str op) " requires 2 arguments"))
-      (let ((pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) nil)))
-        (if (not (ok-p pr))
-          pr
-          (let* ((p (cdr pr))
-                 (ae (nth 0 p))
-                 (at (nth 1 p))
-                 (be (nth 2 p))
-                 (bt (nth 3 p)))
-            (cond
-              ((and (not allow-bool) (not (numeric-ty-p at)))
-               (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
-              ((not (eq at bt))
-               (err (cat "air_ptx: " (str op) " operand type mismatch: " (str at) " vs " (str bt))))
-              (t (ok (cons (list op ae be) 'bool)))))))))
+      (with-ok-fields (pr (lower-pair-exprs tenv (nth 0 args) (nth 1 args) nil)) (ae at be bt)
+        (cond
+          ((and (not allow-bool) (not (numeric-ty-p at)))
+           (err (cat "air_ptx: " (str op) " requires numeric operands, got " (str at))))
+          ((not (eq at bt)) (mismatch-err op at bt))
+          (t (ok (cons (list op ae be) 'bool)))))))
 
   ;; Lowers a unary operator expression according to operand category kind.
   (def- lower-unop ((tenv any) (op sym) (kind sym) (args any) (exp-ty any)) -> (pair sym any)
     (if (not (fx= (length args) 1))
       (err (cat "air_ptx: " (str op) " requires 1 argument"))
-      (let* ((arg-exp (cond
-                        ((eq kind 'bool) 'bool)
-                        ((and (eq kind 'float) (symbolp exp-ty) (ir/float-ty-p exp-ty)) exp-ty)
-                        ((and (eq kind 'int) (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty)
-                        ((and (eq kind 'signed-or-float)
-                              (symbolp exp-ty)
-                              (or (ir/signed-int-ty-p exp-ty) (ir/float-ty-p exp-ty)))
-                         exp-ty)
-                        (t nil)))
-             (r (lower-expr tenv (nth 0 args) arg-exp)))
-        (if (not (ok-p r))
-          r
+      (let ((arg-exp (cond
+                       ((eq kind 'bool) 'bool)
+                       ((and (eq kind 'float) (symbolp exp-ty) (ir/float-ty-p exp-ty)) exp-ty)
+                       ((and (eq kind 'int) (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty)
+                       ((and (eq kind 'signed-or-float)
+                             (symbolp exp-ty)
+                             (or (ir/signed-int-ty-p exp-ty) (ir/float-ty-p exp-ty)))
+                        exp-ty)
+                       (t nil))))
+        (with-ok (r (lower-expr tenv (nth 0 args) arg-exp))
           (let* ((ae (car (cdr r)))
                  (at (cdr (cdr r)))
                  (valid (cond
@@ -268,43 +233,31 @@
              (c-f (nth 2 args))
              (f-exp (if (and (symbolp exp-ty) (ir/float-ty-p exp-ty)) exp-ty nil)))
         (if (and (null f-exp) (num-lit-p a-f) (num-lit-p b-f) (not (num-lit-p c-f)))
-          (let ((rc (lower-expr tenv c-f nil)))
-            (if (not (ok-p rc))
-              rc
-              (let* ((ce (car (cdr rc)))
-                     (ct (cdr (cdr rc)))
-                     (ra (lower-expr tenv a-f ct)))
-                (if (not (ok-p ra))
-                  ra
-                  (let ((rb (lower-expr tenv b-f ct)))
-                    (cond
-                      ((not (ok-p rb)) rb)
-                      ((or (not (ir/float-ty-p ct))
-                           (not (eq (cdr (cdr ra)) ct))
-                           (not (eq (cdr (cdr rb)) ct)))
-                       (err "air_ptx: fma requires matching float operands"))
-                      (t
-                       (ok (cons (list 'fma (car (cdr ra)) (car (cdr rb)) ce) ct)))))))))
-          (let ((pr (lower-pair-exprs tenv a-f b-f f-exp)))
-            (if (not (ok-p pr))
-              pr
-              (let* ((p (cdr pr))
-                     (ae (nth 0 p))
-                     (at (nth 1 p))
-                     (be (nth 2 p))
-                     (bt (nth 3 p)))
-                (cond
-                  ((not (ir/float-ty-p at))
-                   (err (cat "air_ptx: fma requires float operands, got " (str at))))
-                  ((not (eq at bt))
-                   (err (cat "air_ptx: fma operand type mismatch: " (str at) " vs " (str bt))))
-                  (t
-                   (let ((rc (lower-expr tenv c-f at)))
-                     (cond
-                       ((not (ok-p rc)) rc)
-                       ((not (eq (cdr (cdr rc)) at))
-                        (err (cat "air_ptx: fma third operand mismatch: " (str at) " vs " (str (cdr (cdr rc))))))
-                       (t (ok (cons (list 'fma ae be (car (cdr rc))) at))))))))))))))
+          (with-ok (rc (lower-expr tenv c-f nil))
+            (let ((ce (car (cdr rc)))
+                  (ct (cdr (cdr rc))))
+              (with-ok (ra (lower-expr tenv a-f ct))
+                (let ((rb (lower-expr tenv b-f ct)))
+                  (cond
+                    ((not (ok-p rb)) rb)
+                    ((or (not (ir/float-ty-p ct))
+                         (not (eq (cdr (cdr ra)) ct))
+                         (not (eq (cdr (cdr rb)) ct)))
+                     (err "air_ptx: fma requires matching float operands"))
+                    (t
+                     (ok (cons (list 'fma (car (cdr ra)) (car (cdr rb)) ce) ct))))))))
+          (with-ok-fields (pr (lower-pair-exprs tenv a-f b-f f-exp)) (ae at be bt)
+            (cond
+              ((not (ir/float-ty-p at))
+               (err (cat "air_ptx: fma requires float operands, got " (str at))))
+              ((not (eq at bt)) (mismatch-err 'fma at bt))
+              (t
+               (let ((rc (lower-expr tenv c-f at)))
+                 (cond
+                   ((not (ok-p rc)) rc)
+                   ((not (eq (cdr (cdr rc)) at))
+                    (err (cat "air_ptx: fma third operand mismatch: " (str at) " vs " (str (cdr (cdr rc))))))
+                   (t (ok (cons (list 'fma ae be (car (cdr rc))) at))))))))))))
 
   ;; Lowers boolean (and ...) or (or ...) operands, checking every operand is bool.
   (def- lower-bool-list ((tenv any) (op sym) (args any) (acc (list any))) -> (pair sym any)
@@ -367,19 +320,16 @@
                    ((has seen (str vsym))
                     (err (cat "air_ptx: duplicate binding in let: " (str vsym))))
                    (t
-                    (let* ((eval-env (if is-seq next-env init-env))
-                           (ri (lower-expr eval-env vinit nil)))
-                      (if (not (ok-p ri))
-                        ri
-                        ;; The binding below states the type, so a bare literal init stays bare.
-                        (let ((ie (if (numberp vinit) vinit (car (cdr ri))))
-                              (ity (cdr (cdr ri))))
-                          (lower-let-binds-loop init-env
-                                                (put next-env (str vsym) (cons 'local ity))
-                                                (cdr bnds)
-                                                is-seq
-                                                (put seen (str vsym) t)
-                                                (cons (list vsym ity ie) acc)))))))))
+                    (with-ok (ri (lower-expr (if is-seq next-env init-env) vinit nil))
+                      ;; The binding below states the type, so a bare literal init stays bare.
+                      (let ((ie (if (numberp vinit) vinit (car (cdr ri))))
+                            (ity (cdr (cdr ri))))
+                        (lower-let-binds-loop init-env
+                                              (put next-env (str vsym) (cons 'local ity))
+                                              (cdr bnds)
+                                              is-seq
+                                              (put seen (str vsym) t)
+                                              (cons (list vsym ity ie) acc))))))))
               (t (err (cat "air_ptx: binding must be (var ty init) or (var init): " (format-sexp b))))))))))
 
   ;; Lowers an expression-position let/let* body sequence, returning (ok (cons lowered-forms final-ty)).
@@ -387,16 +337,11 @@
     (cond
       ((null forms) (err "air_ptx: empty expression body"))
       ((null (cdr forms))
-       (let ((r (lower-expr tenv (car forms) exp-ty)))
-         (if (not (ok-p r))
-           r
-           (ok (cons (reverse (cons (car (cdr r)) acc)) (cdr (cdr r)))))))
+       (with-ok (r (lower-expr tenv (car forms) exp-ty))
+         (ok (cons (reverse (cons (car (cdr r)) acc)) (cdr (cdr r))))))
       (t
-       (let ((sr (lower-stmt tenv (car forms) t 0)))
-         (if (not (ok-p sr))
-           sr
-           (let ((stmts (nth 0 (cdr sr))))
-             (lower-expr-body-loop tenv (cdr forms) exp-ty (append (reverse stmts) acc))))))))
+       (with-ok-fields (sr (lower-stmt tenv (car forms) t 0)) (stmts)
+         (lower-expr-body-loop tenv (cdr forms) exp-ty (append (reverse stmts) acc))))))
 
   ;; Lowers a Typed Alien-S / AIR-L expression into (ok (cons gpu-expr-form inferred-ty)).
   (def- lower-expr ((tenv any) (form any) (exp-ty any)) -> (pair sym any)
@@ -455,23 +400,17 @@
                              (ety (cdr entry)))
                         (if (not (or (eq kind 'slice-ro) (eq kind 'slice-mut)))
                           (err (cat "air_ptx: at expects slice, got scalar: " sname))
-                          (let ((ri (lower-expr tenv (nth 1 args) 'i64)))
-                            (if (not (ok-p ri))
-                              ri
-                              (let ((ci (coerce-idx-i64 (car (cdr ri)) (cdr (cdr ri)) "at")))
-                                (if (not (ok-p ci))
-                                  ci
-                                  (ok (cons (list 'at s (cdr ci)) ety))))))))))))))
+                          (with-ok (ri (lower-expr tenv (nth 1 args) 'i64))
+                            (with-ok (ci (coerce-idx-i64 (car (cdr ri)) (cdr (cdr ri)) "at"))
+                              (ok (cons (list 'at s (cdr ci)) ety))))))))))))
            ((eq hd 'cast)
             (if (not (fx= (length args) 2))
               (err "air_ptx: cast requires 2 arguments: (cast T expr)")
               (let ((dst-ty (nth 0 args)))
                 (if (not (ir/scalar-ty-p dst-ty))
                   (err (cat "air_ptx: invalid cast target type: " (format-sexp dst-ty)))
-                  (let ((r (lower-expr tenv (nth 1 args) nil)))
-                    (if (not (ok-p r))
-                      r
-                      (ok (cons (list 'cast dst-ty (car (cdr r))) dst-ty))))))))
+                  (with-ok (r (lower-expr tenv (nth 1 args) nil))
+                    (ok (cons (list 'cast dst-ty (car (cdr r))) dst-ty)))))))
            ((eq hd '+) (lower-nary-arith tenv '+ args exp-ty))
            ((eq hd '*) (lower-nary-arith tenv '* args exp-ty))
            ((eq hd '-)
@@ -515,29 +454,17 @@
                   ((not (eq (cdr (cdr rc)) 'bool))
                    (err "air_ptx: if condition must be bool"))
                   (t
-                   (let ((pr (lower-pair-exprs tenv (nth 1 args) (nth 2 args) exp-ty)))
-                     (if (not (ok-p pr))
-                       pr
-                       (let* ((p (cdr pr))
-                              (te (nth 0 p))
-                              (tt (nth 1 p))
-                              (fe (nth 2 p))
-                              (ft (nth 3 p)))
-                         (if (not (eq tt ft))
-                           (err (cat "air_ptx: if branch type mismatch: " (str tt) " vs " (str ft)))
-                           (ok (cons (list 'if (car (cdr rc)) te fe) tt)))))))))))
+                   (with-ok-fields (pr (lower-pair-exprs tenv (nth 1 args) (nth 2 args) exp-ty)) (te tt fe ft)
+                     (if (not (eq tt ft))
+                       (err (cat "air_ptx: if branch type mismatch: " (str tt) " vs " (str ft)))
+                       (ok (cons (list 'if (car (cdr rc)) te fe) tt)))))))))
            ((or (eq hd 'let) (eq hd 'let*))
             (if (fx< (length args) 2)
               (err (cat "air_ptx: expression " (str hd) " requires bindings and body"))
-              (let ((br (lower-let-binds tenv (car args) (eq hd 'let*) (map) nil)))
-                (if (not (ok-p br))
-                  br
-                  (let* ((gbnds (car (cdr br)))
-                         (env1 (cdr (cdr br)))
-                         (er (lower-expr-body-loop env1 (cdr args) exp-ty nil)))
-                    (if (not (ok-p er))
-                      er
-                      (ok (cons (cons hd (cons gbnds (car (cdr er)))) (cdr (cdr er))))))))))
+              (with-ok (br (lower-let-binds tenv (car args) (eq hd 'let*) (map) nil))
+                (let ((gbnds (car (cdr br))))
+                  (with-ok (er (lower-expr-body-loop (cdr (cdr br)) (cdr args) exp-ty nil))
+                    (ok (cons (cons hd (cons gbnds (car (cdr er)))) (cdr (cdr er)))))))))
            (t (err (cat "air_ptx: unsupported expression form: " (str hd)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -548,14 +475,8 @@
   (def- lower-stmt-list ((tenv any) (forms any) (in-pf bool) (nid i64) (saw-pf bool) (acc (list any))) -> (pair sym any)
     (if (null forms)
       (ok (list (reverse acc) saw-pf nid))
-      (let ((r (lower-stmt tenv (car forms) in-pf nid)))
-        (if (not (ok-p r))
-          r
-          (let* ((info (cdr r))
-                 (stmts (nth 0 info))
-                 (spf (or saw-pf (nth 1 info)))
-                 (nid1 (nth 2 info)))
-            (lower-stmt-list tenv (cdr forms) in-pf nid1 spf (append (reverse stmts) acc)))))))
+      (with-ok-fields (r (lower-stmt tenv (car forms) in-pf nid)) (stmts spf1 nid1)
+        (lower-stmt-list tenv (cdr forms) in-pf nid1 (or saw-pf spf1) (append (reverse stmts) acc)))))
 
   ;; Lowers (par-for (iv start end) body...) into a coalesced SIMT grid-stride loop.
   (def- lower-par-for ((tenv any) (args any) (in-pf bool) (nid i64)) -> (pair sym any)
@@ -579,71 +500,61 @@
                        (or (eq k 'slice-ro) (eq k 'slice-mut))))
                 (err (cat "air_ptx: par-for variable collides with slice parameter: " (str iv))))
                (t
-                (let ((rs (lower-expr tenv start-f 'i64)))
-                  (if (not (ok-p rs))
-                    rs
-                    (let ((cs (coerce-idx-i64 (car (cdr rs)) (cdr (cdr rs)) "par-for start")))
-                      (if (not (ok-p cs))
-                        cs
-                        (let ((re (lower-expr tenv end-f 'i64)))
-                          (if (not (ok-p re))
-                            re
-                            (let ((ce (coerce-idx-i64 (car (cdr re)) (cdr (cdr re)) "par-for end")))
-                              (if (not (ok-p ce))
-                                ce
-                                (let* ((tenv1 (put tenv (str iv) (cons 'pf-var 'i64)))
-                                       (f-end (fresh-sym tenv1 "pf_end" nid))
-                                       (end-sym (car f-end))
-                                       (f-str (fresh-sym tenv1 "pf_stride" (cdr f-end)))
-                                       (stride-sym (car f-str))
-                                       (f-st (fresh-sym tenv1 "pf_start" (cdr f-str)))
-                                       (start-sym (car f-st))
-                                       (f-cnt (fresh-sym tenv1 "pf_count" (cdr f-st)))
-                                       (count-sym (car f-cnt))
-                                       (f-off (fresh-sym tenv1 "pf_off" (cdr f-cnt)))
-                                       (off-sym (car f-off))
-                                       (f-more (fresh-sym tenv1 "pf_more" (cdr f-off)))
-                                       (more-sym (car f-more))
-                                       (nid1 (cdr f-more))
-                                       (rb (lower-stmt-list tenv1 pf-body t nid1 nil nil)))
-                                  (if (not (ok-p rb))
-                                    rb
-                                    (let* ((body-stmts (nth 0 (cdr rb)))
-                                           (nid2 (nth 2 (cdr rb)))
-                                           (gid-expr '(+ (* (cast u64 (cast u32 (bid-x)))
-                                                            (cast u64 (cast u32 (bdim-x))))
-                                                         (cast u64 (cast u32 (tid-x)))))
-                                           (stride-expr '(* (cast u64 (cast u32 (gdim-x)))
-                                                            (cast u64 (cast u32 (bdim-x)))))
-                                           (zero-start (and (numberp start-f) (fx= start-f 0)))
-                                           (head-bnds (if zero-start
-                                                        (list (list end-sym 'i64 (cdr ce)))
-                                                        (list (list start-sym 'i64 (cdr cs))
-                                                              (list end-sym 'i64 (cdr ce)))))
-                                           (nonempty-cond (if zero-start
-                                                            (list '< 0 end-sym)
-                                                            (list '< start-sym end-sym)))
-                                           (count-expr (if zero-start
-                                                         (list 'cast 'u64 end-sym)
-                                                         (list '- (list 'cast 'u64 end-sym)
-                                                               (list 'cast 'u64 start-sym))))
-                                           (iv-expr (if zero-start
-                                                      (list 'cast 'i64 off-sym)
-                                                      (list '+ start-sym (list 'cast 'i64 off-sym))))
-                                           (step-stmt (list 'if
-                                                            (list '<= (list '- count-sym off-sym) stride-sym)
-                                                            (list 'set! more-sym 'false)
-                                                            (list 'set! off-sym (list '+ off-sym stride-sym))))
-                                           (w-body (list (cons 'let (cons (list (list iv 'i64 iv-expr)) body-stmts))
-                                                         step-stmt))
-                                           (inner-let (list 'let*
-                                                            (list (list count-sym 'u64 count-expr)
-                                                                  (list stride-sym 'u64 stride-expr)
-                                                                  (list off-sym 'u64 gid-expr)
-                                                                  (list more-sym 'bool (list '< off-sym count-sym)))
-                                                            (cons 'while (cons more-sym w-body))))
-                                           (loop-form (list 'let* head-bnds (list 'if nonempty-cond inner-let))))
-                                      (ok (list (list loop-form) t nid2)))))))))))))))))))))
+                (with-ok (rs (lower-expr tenv start-f 'i64))
+                  (with-ok (cs (coerce-idx-i64 (car (cdr rs)) (cdr (cdr rs)) "par-for start"))
+                    (with-ok (re (lower-expr tenv end-f 'i64))
+                      (with-ok (ce (coerce-idx-i64 (car (cdr re)) (cdr (cdr re)) "par-for end"))
+                        (let* ((tenv1 (put tenv (str iv) (cons 'pf-var 'i64)))
+                               (f-end (fresh-sym tenv1 "pf_end" nid))
+                               (end-sym (car f-end))
+                               (f-str (fresh-sym tenv1 "pf_stride" (cdr f-end)))
+                               (stride-sym (car f-str))
+                               (f-st (fresh-sym tenv1 "pf_start" (cdr f-str)))
+                               (start-sym (car f-st))
+                               (f-cnt (fresh-sym tenv1 "pf_count" (cdr f-st)))
+                               (count-sym (car f-cnt))
+                               (f-off (fresh-sym tenv1 "pf_off" (cdr f-cnt)))
+                               (off-sym (car f-off))
+                               (f-more (fresh-sym tenv1 "pf_more" (cdr f-off)))
+                               (more-sym (car f-more))
+                               (nid1 (cdr f-more)))
+                          (with-ok (rb (lower-stmt-list tenv1 pf-body t nid1 nil nil))
+                            (let* ((body-stmts (nth 0 (cdr rb)))
+                                   (nid2 (nth 2 (cdr rb)))
+                                   (gid-expr '(+ (* (cast u64 (cast u32 (bid-x)))
+                                                    (cast u64 (cast u32 (bdim-x))))
+                                                 (cast u64 (cast u32 (tid-x)))))
+                                   (stride-expr '(* (cast u64 (cast u32 (gdim-x)))
+                                                    (cast u64 (cast u32 (bdim-x)))))
+                                   (zero-start (and (numberp start-f) (fx= start-f 0)))
+                                   (head-bnds (if zero-start
+                                                (list (list end-sym 'i64 (cdr ce)))
+                                                (list (list start-sym 'i64 (cdr cs))
+                                                      (list end-sym 'i64 (cdr ce)))))
+                                   (nonempty-cond (if zero-start
+                                                    (list '< 0 end-sym)
+                                                    (list '< start-sym end-sym)))
+                                   (count-expr (if zero-start
+                                                 (list 'cast 'u64 end-sym)
+                                                 (list '- (list 'cast 'u64 end-sym)
+                                                       (list 'cast 'u64 start-sym))))
+                                   (iv-expr (if zero-start
+                                              (list 'cast 'i64 off-sym)
+                                              (list '+ start-sym (list 'cast 'i64 off-sym))))
+                                   (step-stmt (list 'if
+                                                    (list '<= (list '- count-sym off-sym) stride-sym)
+                                                    (list 'set! more-sym 'false)
+                                                    (list 'set! off-sym (list '+ off-sym stride-sym))))
+                                   (w-body (list (cons 'let (cons (list (list iv 'i64 iv-expr)) body-stmts))
+                                                 step-stmt))
+                                   (inner-let (list 'let*
+                                                    (list (list count-sym 'u64 count-expr)
+                                                          (list stride-sym 'u64 stride-expr)
+                                                          (list off-sym 'u64 gid-expr)
+                                                          (list more-sym 'bool (list '< off-sym count-sym)))
+                                                    (cons 'while (cons more-sym w-body))))
+                                   (loop-form (list 'let* head-bnds (list 'if nonempty-cond inner-let))))
+                              (ok (list (list loop-form) t nid2)))))))))))))))))
 
   ;; Lowers one Typed Alien-S / AIR-L statement into (ok (list gpu-stmts saw-par-for next-id)).
   (def- lower-stmt ((tenv any) (form any) (in-pf bool) (nid i64)) -> (pair sym any)
@@ -657,18 +568,10 @@
           ((or (eq hd 'let) (eq hd 'let*))
            (if (null args)
              (err (cat "air_ptx: " (str hd) " requires a bindings list"))
-             (let ((br (lower-let-binds tenv (car args) (eq hd 'let*) (map) nil)))
-               (if (not (ok-p br))
-                 br
-                 (let* ((gbnds (car (cdr br)))
-                        (env1 (cdr (cdr br)))
-                        (rb (lower-stmt-list env1 (cdr args) in-pf nid nil nil)))
-                   (if (not (ok-p rb))
-                     rb
-                     (let ((info (cdr rb)))
-                       (ok (list (list (cons hd (cons gbnds (nth 0 info))))
-                                 (nth 1 info)
-                                 (nth 2 info))))))))))
+             (with-ok (br (lower-let-binds tenv (car args) (eq hd 'let*) (map) nil))
+               (let ((gbnds (car (cdr br))))
+                 (with-ok-fields (rb (lower-stmt-list (cdr (cdr br)) (cdr args) in-pf nid nil nil)) (body spf nid1)
+                   (ok (list (list (cons hd (cons gbnds body))) spf nid1)))))))
           ((eq hd 'set!)
            (if (not (fx= (length args) 2))
              (err "air_ptx: set! requires 2 arguments: (set! var expr)")
@@ -713,20 +616,16 @@
                          ((not (eq kind 'slice-mut))
                           (err (cat "air_ptx: " (str hd) " expects mutable slice, got scalar: " sname)))
                          (t
-                          (let ((ri (lower-expr tenv (nth 1 args) 'i64)))
-                            (if (not (ok-p ri))
-                              ri
-                              (let ((ci (coerce-idx-i64 (car (cdr ri)) (cdr (cdr ri)) (str hd))))
-                                (if (not (ok-p ci))
-                                  ci
-                                  (let ((rv (lower-expr tenv (nth 2 args) ety)))
-                                    (cond
-                                      ((not (ok-p rv)) rv)
-                                      ((not (eq (cdr (cdr rv)) ety))
-                                       (err (cat "air_ptx: " (str hd) " value type mismatch: expected "
-                                                 (str ety) ", got " (str (cdr (cdr rv))))))
-                                      (t
-                                       (ok (list (list (list hd s (cdr ci) (car (cdr rv)))) nil nid))))))))))))))))))
+                          (with-ok (ri (lower-expr tenv (nth 1 args) 'i64))
+                            (with-ok (ci (coerce-idx-i64 (car (cdr ri)) (cdr (cdr ri)) (str hd)))
+                              (let ((rv (lower-expr tenv (nth 2 args) ety)))
+                                (cond
+                                  ((not (ok-p rv)) rv)
+                                  ((not (eq (cdr (cdr rv)) ety))
+                                   (err (cat "air_ptx: " (str hd) " value type mismatch: expected "
+                                             (str ety) ", got " (str (cdr (cdr rv))))))
+                                  (t
+                                   (ok (list (list (list hd s (cdr ci) (car (cdr rv)))) nil nid))))))))))))))))
           ((eq hd 'if)
            (let ((alen (length args)))
              (if (and (not (fx= alen 2)) (not (fx= alen 3)))
@@ -737,25 +636,13 @@
                    ((not (eq (cdr (cdr rc)) 'bool))
                     (err "air_ptx: if condition must be bool"))
                    (t
-                    (let ((rt (lower-stmt tenv (nth 1 args) in-pf nid)))
-                      (if (not (ok-p rt))
-                        rt
-                        (let* ((t-info (cdr rt))
-                               (t-stmts (nth 0 t-info))
-                               (t-form (if (fx= (length t-stmts) 1) (car t-stmts) (cons 'progn t-stmts)))
-                               (spf1 (nth 1 t-info))
-                               (nid1 (nth 2 t-info)))
-                          (if (fx= alen 2)
-                            (ok (list (list (list 'if (car (cdr rc)) t-form)) spf1 nid1))
-                            (let ((re (lower-stmt tenv (nth 2 args) in-pf nid1)))
-                              (if (not (ok-p re))
-                                re
-                                (let* ((e-info (cdr re))
-                                       (e-stmts (nth 0 e-info))
-                                       (e-form (if (fx= (length e-stmts) 1) (car e-stmts) (cons 'progn e-stmts)))
-                                       (spf2 (or spf1 (nth 1 e-info)))
-                                       (nid2 (nth 2 e-info)))
-                                  (ok (list (list (list 'if (car (cdr rc)) t-form e-form)) spf2 nid2)))))))))))))))
+                    (with-ok-fields (rt (lower-stmt tenv (nth 1 args) in-pf nid)) (t-stmts spf1 nid1)
+                      (let ((t-form (if (fx= (length t-stmts) 1) (car t-stmts) (cons 'progn t-stmts))))
+                        (if (fx= alen 2)
+                          (ok (list (list (list 'if (car (cdr rc)) t-form)) spf1 nid1))
+                          (with-ok-fields (re (lower-stmt tenv (nth 2 args) in-pf nid1)) (e-stmts e-spf nid2)
+                            (let ((e-form (if (fx= (length e-stmts) 1) (car e-stmts) (cons 'progn e-stmts))))
+                              (ok (list (list (list 'if (car (cdr rc)) t-form e-form)) (or spf1 e-spf) nid2)))))))))))))
           ((eq hd 'while)
            (if (null args)
              (err "air_ptx: while requires a condition expression")
@@ -765,21 +652,11 @@
                  ((not (eq (cdr (cdr rc)) 'bool))
                   (err "air_ptx: while condition must be bool"))
                  (t
-                  (let ((rb (lower-stmt-list tenv (cdr args) in-pf nid nil nil)))
-                    (if (not (ok-p rb))
-                      rb
-                      (let ((info (cdr rb)))
-                        (ok (list (list (cons 'while (cons (car (cdr rc)) (nth 0 info))))
-                                  (nth 1 info)
-                                  (nth 2 info)))))))))))
+                  (with-ok-fields (rb (lower-stmt-list tenv (cdr args) in-pf nid nil nil)) (body spf nid1)
+                    (ok (list (list (cons 'while (cons (car (cdr rc)) body))) spf nid1))))))))
           ((eq hd 'progn)
-           (let ((rb (lower-stmt-list tenv args in-pf nid nil nil)))
-             (if (not (ok-p rb))
-               rb
-               (let ((info (cdr rb)))
-                 (ok (list (list (cons 'progn (nth 0 info)))
-                           (nth 1 info)
-                           (nth 2 info)))))))
+           (with-ok-fields (rb (lower-stmt-list tenv args in-pf nid nil nil)) (body spf nid1)
+             (ok (list (list (cons 'progn body)) spf nid1))))
           ((eq hd 'return)
            (if (null args)
              (ok (list (list '(return)) nil nid))
@@ -927,45 +804,36 @@
       ((not (proper-list-p (nth 2 form)))
        (err "air_ptx: routine parameter list must be a proper list"))
       (t
-       (let ((pr (lower-params-loop (nth 2 form) (map) nil)))
-         (if (not (ok-p pr))
-           pr
-           (let* ((gparams (car (cdr pr)))
-                  (tenv (cdr (cdr pr)))
-                  (body-forms (cddr (cdr form)))
-                  (pc (pf-composition-check body-forms))
-                  (br (if (ok-p pc) (lower-stmt-list tenv body-forms nil 0 nil nil) pc)))
-             (if (not (ok-p br))
-               br
-               (let* ((binfo (cdr br))
-                      (lowered-body (nth 0 binfo))
-                      (has-pf (nth 1 binfo))
-                      (final-body (list (list 'if
-                                              (if has-pf
-                                                '(and (= (bid-y) 0) (= (bid-z) 0))
-                                                '(and (= (bid-x) 0) (= (bid-y) 0) (= (bid-z) 0) (= (tid-x) 0)))
-                                              (cons 'progn lowered-body))))
-                      (opts (list ':block (list block-size 1 1)))
-                      (kernel-ast (cons 'def-kernel
-                                        (cons (nth 1 form)
-                                              (cons gparams
-                                                    (cons opts final-body)))))
-                      (kr (fe/parse-kernel kernel-ast)))
-                 (if (not (ok-p kr))
-                   (err (cat "air_ptx: gpu_fe lowering failed: " (str (cdr kr))))
-                   (let ((vr (gv/verify-kernel (cdr kr))))
-                     (if (not (ok-p vr))
-                       (err (cat "air_ptx: gpu_verify failed: " (str (cdr vr))))
-                       vr)))))))))))
+       (with-ok (pr (lower-params-loop (nth 2 form) (map) nil))
+         (let* ((gparams (car (cdr pr)))
+                (tenv (cdr (cdr pr)))
+                (body-forms (cddr (cdr form)))
+                (pc (pf-composition-check body-forms)))
+           (with-ok-fields (br (if (ok-p pc) (lower-stmt-list tenv body-forms nil 0 nil nil) pc)) (lowered-body has-pf)
+             (let* ((final-body (list (list 'if
+                                            (if has-pf
+                                              '(and (= (bid-y) 0) (= (bid-z) 0))
+                                              '(and (= (bid-x) 0) (= (bid-y) 0) (= (bid-z) 0) (= (tid-x) 0)))
+                                            (cons 'progn lowered-body))))
+                    (opts (list ':block (list block-size 1 1)))
+                    (kernel-ast (cons 'def-kernel
+                                      (cons (nth 1 form)
+                                            (cons gparams
+                                                  (cons opts final-body)))))
+                    (kr (fe/parse-kernel kernel-ast)))
+               (if (not (ok-p kr))
+                 (err (cat "air_ptx: gpu_fe lowering failed: " (str (cdr kr))))
+                 (let ((vr (gv/verify-kernel (cdr kr))))
+                   (if (not (ok-p vr))
+                     (err (cat "air_ptx: gpu_verify failed: " (str (cdr vr))))
+                     vr))))))))))
 
   ;; Lowers a Typed Alien-S / AIR-L leaf routine end-to-end into (ok . (cons GirKernel ptx-str))
   ;; for target arch ('sm_80 or 'sm_90).
   (def air-routine->ptx ((form any) (block-size i64) (arch sym)) -> (pair sym any)
-    (let ((gr (air-routine->gir form block-size)))
-      (if (not (ok-p gr))
-        gr
-        (let* ((k (cdr gr))
-               (er (ptx/emit-ptx k arch)))
-          (if (not (ok-p er))
-            (err (cat "air_ptx: ptx_emit failed: " (str (cdr er))))
-            (ok (cons k (cdr er)))))))))
+    (with-ok (gr (air-routine->gir form block-size))
+      (let* ((k (cdr gr))
+             (er (ptx/emit-ptx k arch)))
+        (if (not (ok-p er))
+          (err (cat "air_ptx: ptx_emit failed: " (str (cdr er))))
+          (ok (cons k (cdr er))))))))

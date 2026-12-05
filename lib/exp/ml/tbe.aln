@@ -204,30 +204,43 @@
       (reverse acc)
       (quant-row-int8-loop (cdr xs) prm (cons (quant-code (to-f64 (car xs)) prm 255) acc))))
 
-  ;; Quantizes rows x d f32-rounded weights row-by-row into reversed INT8 codes and (scale, bias) params.
+  ;; Share row framing and (scale, bias) accumulation while specializing the pack loop by bit width.
+  (defmacro quant-rows-body (again pack-row qmax who rem rows-left d q-rev p-rev)
+    `(if (fx<= ,rows-left 0)
+       (cons (reverse ,q-rev) (reverse ,p-rev))
+       (let* ((sp (take-split-loop ,rem ,d '()))
+              (row (car sp))
+              (rest (cdr sp))
+              (prm (quant-row-params row ,qmax ,who))
+              (qrow (,pack-row row prm '())))
+         (,again rest (fx- ,rows-left 1) ,d
+                 (rev-append qrow ,q-rev)
+                 (cons (nth 0 prm) (cons (nth 2 prm) ,p-rev))))))
+
+  ;; Raise the same extent error from either quantizer without embedding the error special form in a macro.
+  (def- tbe-quant-extent-error ((msg str)) -> any
+    (error msg))
+
+  ;; Validates rows, d and the weights length of a quantize entry point before packing.
+  (defmacro quantize-ref-body (who body weights rows d)
+    `(cond
+       ((or (fx< ,rows 0) (fx<= ,d 0))
+        (tbe-quant-extent-error ,(cat who ": rows must be >= 0 and d > 0")))
+       ((not (fx= (length ,weights) (fx* ,rows ,d)))
+        (tbe-quant-extent-error ,(cat who ": weights length must equal rows * d")))
+       (t ,body)))
+
+  ;; Quantizes INT8 rows into reversed codes and (scale, bias) params.
   (def- quant-int8-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
                               (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
-    (if (fx<= rows-left 0)
-      (cons (reverse q-rev) (reverse p-rev))
-      (let* ((sp (take-split-loop rem d '()))
-             (row (car sp))
-             (rest (cdr sp))
-             (prm (quant-row-params row 255.0 "tbe-quantize-int8-ref"))
-             (qrow (quant-row-int8-loop row prm '())))
-        (quant-int8-rows-loop rest (fx- rows-left 1) d
-                              (rev-append qrow q-rev)
-                              (cons (nth 0 prm) (cons (nth 2 prm) p-rev))))))
+    (quant-rows-body quant-int8-rows-loop quant-row-int8-loop 255.0
+      "tbe-quantize-int8-ref" rem rows-left d q-rev p-rev))
 
   ;; Pure reference row-wise affine INT8 quantization, bit-exact with TBE_QUANT_PACK (f32 inputs and
   ;; stored scale, f64 range and codes, same rejections): returns (pair u8-codes params-scale-bias).
   (def tbe-quantize-int8-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
-    (cond
-      ((or (fx< rows 0) (fx<= d 0))
-       (error "tbe-quantize-int8-ref: rows must be >= 0 and d > 0"))
-      ((not (fx= (length weights) (fx* rows d)))
-       (error "tbe-quantize-int8-ref: weights length must equal rows * d"))
-      (t
-       (quant-int8-rows-loop (round-f32-loop weights '()) rows d '() '()))))
+    (quantize-ref-body "tbe-quantize-int8-ref"
+      (quant-int8-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
 
   ;; Returns t iff every element of xs is a byte value in [0, 255].
   (def- all-u8-p ((xs (list i64))) -> bool
@@ -286,27 +299,14 @@
   ;; Quantizes rows x d f32-rounded weights row-by-row into packed INT4 bytes and (scale, bias) params.
   (def- quant-int4-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
                               (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
-    (if (fx<= rows-left 0)
-      (cons (reverse q-rev) (reverse p-rev))
-      (let* ((sp (take-split-loop rem d '()))
-             (row (car sp))
-             (rest (cdr sp))
-             (prm (quant-row-params row 15.0 "tbe-quantize-int4-ref"))
-             (qrow (quant-row-int4-loop row prm '())))
-        (quant-int4-rows-loop rest (fx- rows-left 1) d
-                              (rev-append qrow q-rev)
-                              (cons (nth 0 prm) (cons (nth 2 prm) p-rev))))))
+    (quant-rows-body quant-int4-rows-loop quant-row-int4-loop 15.0
+      "tbe-quantize-int4-ref" rem rows-left d q-rev p-rev))
 
   ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte), bit-exact with TBE_QUANT_PACK
   ;; like tbe-quantize-int8-ref: returns (pair u8-bytes params).
   (def tbe-quantize-int4-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
-    (cond
-      ((or (fx< rows 0) (fx<= d 0))
-       (error "tbe-quantize-int4-ref: rows must be >= 0 and d > 0"))
-      ((not (fx= (length weights) (fx* rows d)))
-       (error "tbe-quantize-int4-ref: weights length must equal rows * d"))
-      (t
-       (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()))))
+    (quantize-ref-body "tbe-quantize-int4-ref"
+      (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()) weights rows d))
 
   ;; Unpacks and dequantizes one row of packed INT4 bytes into exactly d-left f64 elements.
   (def- dequant-row-int4-loop ((qs (list i64)) (d-left i64) (scale f64) (bias f64)
@@ -394,35 +394,37 @@
       ((fx= target-idx 0) (cons (fx+ (car loads) delta) (cdr loads)))
       (t (cons (car loads) (add-load-at (cdr loads) (fx- target-idx 1) delta)))))
 
+  ;; Specialize contiguous partitioning by axis, charging each rank only for nonempty placements.
+  (defmacro emit-shards-body (again name v d r w loads acc rows-p)
+    (let ((extent (if rows-p v d))
+          (strategy (if rows-p 'row-wise 'column-wise))
+          (r0 (if rows-p 's0 0)) (rc (if rows-p 'sc v))
+          (c0 (if rows-p 0 's0)) (cc (if rows-p d 'sc)))
+      `(if (fx>= ,r ,w)
+         (cons ,acc ,loads)
+         (let* ((b (shard-bounds ,extent ,r ,w))
+                (s0 (car b))
+                (sc (fx- (cdr b) s0)))
+           (if (fx<= sc 0)
+             (,again ,name ,v ,d (fx+ ,r 1) ,w ,loads ,acc)
+             (let ((p (make-shardplacement ,name ',strategy ,r ,r0 ,rc ,c0 ,cc))
+                   (next-loads (add-load-at ,loads ,r (fx* (fx* ,rc ,cc) 4))))
+               (,again ,name ,v ,d (fx+ ,r 1) ,w next-loads (cons p ,acc))))))))
+
   ;; Emits row-wise ShardPlacements across all ranks [r, w) and updates per-rank loads.
   (def- emit-row-shards-loop ((name str) (v i64) (d i64) (r i64) (w i64)
-                              (loads (list i64))
-                              (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
-    (if (fx>= r w)
-      (cons acc loads)
-      (let* ((b (shard-bounds v r w))
-             (r0 (car b))
-             (rc (fx- (cdr b) r0)))
-        (if (fx<= rc 0)
-          (emit-row-shards-loop name v d (fx+ r 1) w loads acc)
-          (let ((p (make-shardplacement name 'row-wise r r0 rc 0 d))
-                (next-loads (add-load-at loads r (fx* (fx* rc d) 4))))
-            (emit-row-shards-loop name v d (fx+ r 1) w next-loads (cons p acc)))))))
+                              (loads (list i64)) (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
+    (emit-shards-body emit-row-shards-loop name v d r w loads acc t))
 
   ;; Emits column-wise ShardPlacements across all ranks [r, w) and updates per-rank loads.
   (def- emit-col-shards-loop ((name str) (v i64) (d i64) (r i64) (w i64)
-                              (loads (list i64))
-                              (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
-    (if (fx>= r w)
-      (cons acc loads)
-      (let* ((b (shard-bounds d r w))
-             (c0 (car b))
-             (cc (fx- (cdr b) c0)))
-        (if (fx<= cc 0)
-          (emit-col-shards-loop name v d (fx+ r 1) w loads acc)
-          (let ((p (make-shardplacement name 'column-wise r 0 v c0 cc))
-                (next-loads (add-load-at loads r (fx* (fx* v cc) 4))))
-            (emit-col-shards-loop name v d (fx+ r 1) w next-loads (cons p acc)))))))
+                              (loads (list i64)) (acc (list ShardPlacement))) -> (pair (list ShardPlacement) (list i64))
+    (emit-shards-body emit-col-shards-loop name v d r w loads acc nil))
+
+  ;; Places one table with emit and continues planning the remaining specs with its (acc . loads).
+  (defmacro plan-next-with (emit specs world-size max-mem-per-rank)
+    `(let ((res ,emit))
+       (plan-shards-loop (cdr ,specs) ,world-size ,max-mem-per-rank (cdr res) (car res))))
 
   ;; Greedily assigns table-wise, row-wise, or column-wise placements for sorted table specs.
   (def- plan-shards-loop ((specs (list TbeTableSpec))
@@ -445,20 +447,17 @@
                 (fx> bytes max-mem-per-rank)
                 (fx>= d (fx* 2 world-size))
                 (fx<= v (fx* d 8)))
-           (let ((res (emit-col-shards-loop name v d 0 world-size loads acc)))
-             (plan-shards-loop (cdr specs) world-size max-mem-per-rank (cdr res) (car res))))
+           (plan-next-with (emit-col-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
           ;; Huge tall tables exceeding per-rank memory threshold -> row-wise sharding.
           ((and (fx> world-size 1)
                 (fx> bytes max-mem-per-rank)
                 (fx>= v world-size))
-           (let ((res (emit-row-shards-loop name v d 0 world-size loads acc)))
-             (plan-shards-loop (cdr specs) world-size max-mem-per-rank (cdr res) (car res))))
+           (plan-next-with (emit-row-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
           ;; Fallback column-wise if tall split was impossible (v < world-size) but d >= world-size.
           ((and (fx> world-size 1)
                 (fx> bytes max-mem-per-rank)
                 (fx>= d world-size))
-           (let ((res (emit-col-shards-loop name v d 0 world-size loads acc)))
-             (plan-shards-loop (cdr specs) world-size max-mem-per-rank (cdr res) (car res))))
+           (plan-next-with (emit-col-shards-loop name v d 0 world-size loads acc) specs world-size max-mem-per-rank))
           ;; Standard tables -> greedy min-load table-wise placement.
           (t
            (let* ((best-r (argmin-load-loop (cdr loads) 1 0 (car loads)))
@@ -564,31 +563,28 @@
           (verify-exact-tiling (cdr ivs) (fx+ cur c) target)
           nil))))
 
+  ;; Collect intervals only when each placement spans the entire other axis.
+  (defmacro collect-intervals-body (ps full acc placement strategy full-start full-count start count again)
+    `(if (null ,ps)
+       ,acc
+       (let ((,placement (car ,ps)))
+         (if (and (eq (shardplacement-strategy ,placement) ',strategy)
+                  (fx= ,full-start 0)
+                  (fx= ,full-count ,full))
+           (,again (cdr ,ps) ,full (cons (cons ,start ,count) ,acc))
+           nil))))
+
   ;; Collects row intervals for row-wise placements, returning nil if any placement violates full cols.
   (def- collect-row-intervals ((ps (list ShardPlacement)) (d i64)
                                (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
-    (if (null ps)
-      acc
-      (let ((p (car ps)))
-        (if (and (eq (shardplacement-strategy p) 'row-wise)
-                 (fx= (shardplacement-col-start p) 0)
-                 (fx= (shardplacement-col-count p) d))
-          (collect-row-intervals (cdr ps) d
-                                 (cons (cons (shardplacement-row-start p) (shardplacement-row-count p)) acc))
-          nil))))
+    (collect-intervals-body ps d acc p row-wise (shardplacement-col-start p) (shardplacement-col-count p)
+      (shardplacement-row-start p) (shardplacement-row-count p) collect-row-intervals))
 
   ;; Collects column intervals for column-wise placements, returning nil if any violates full rows.
   (def- collect-col-intervals ((ps (list ShardPlacement)) (v i64)
                                (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
-    (if (null ps)
-      acc
-      (let ((p (car ps)))
-        (if (and (eq (shardplacement-strategy p) 'column-wise)
-                 (fx= (shardplacement-row-start p) 0)
-                 (fx= (shardplacement-row-count p) v))
-          (collect-col-intervals (cdr ps) v
-                                 (cons (cons (shardplacement-col-start p) (shardplacement-col-count p)) acc))
-          nil))))
+    (collect-intervals-body ps v acc p column-wise (shardplacement-row-start p) (shardplacement-row-count p)
+      (shardplacement-col-start p) (shardplacement-col-count p) collect-col-intervals))
 
   ;; Verifies exact non-overlapping full coverage for one table spec.
   (def- verify-table-coverage ((sp TbeTableSpec) (plan (list ShardPlacement))) -> bool

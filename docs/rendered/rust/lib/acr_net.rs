@@ -25,17 +25,36 @@ pub mod acr_net {
     /// Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
     pub type DnsParsedResp = (Symbol, Vec<String>);
 
+    /// Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.
+    // macro
+    pub fn acr_net_compat(call: Val) -> Val {
+        vec![sym("let"), vec![vec![sym("v#"), vec![sym("if"), vec![sym("fx="), 0, 1], vec![sym("quote"), sym("compat")], call]]], sym("v#")]
+    }
+
+    /// Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+    /// Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+    // macro
+    pub fn acr_net_hook_if(extra: Val, success: Val) -> Val {
+        if extra.is_none() {
+            vec![sym("let"), vec![vec![sym("_t#"), vec![string_to_symbol("sys-time-ns")]]], vec![sym("if"), vec![sym("fx="), sym("_t#"), 0], None, success]]
+        } else {
+            vec![sym("let"), vec![vec![sym("_t#"), vec![string_to_symbol("sys-time-ns")]]], vec![sym("if"), vec![sym("or"), vec![sym("fx="), sym("_t#"), 0], extra], None, success]]
+        }
+    }
+
+    /// Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+    /// Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+    // macro
+    pub fn acr_net_hook_cond(guard: Val, success: Val, failure: Val) -> Val {
+        vec![sym("let"), vec![vec![sym("_t#"), vec![string_to_symbol("sys-time-ns")]]], vec![sym("cond"), vec![vec![sym("fx="), sym("_t#"), 0], None], vec![guard, success], vec![true, failure]]]
+    }
+
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
     // !caps: !io
     fn __acr_rt_tcp_listen(port: i64) -> Option<FdPort> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            cons(port, 0)
-        }
+        acr_net_hook_if(None, cons(port, 0))
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_accept) lfd timeout-ms).
@@ -43,14 +62,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_accept(lfd: i64, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if (timeout_ms < 0) {
-            lfd
-        } else {
-            0
-        }
+        acr_net_hook_cond((timeout_ms < 0), lfd, 0)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_connect) host port timeout-ms).
@@ -58,14 +70,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_connect(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if (stringp(host) && (timeout_ms >= -1)) {
-            port
-        } else {
-            0
-        }
+        acr_net_hook_cond((stringp(host) && (timeout_ms >= -1)), port, 0)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
@@ -73,14 +78,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_read(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<String> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if ((fd >= 0) && (max_bytes >= 0) && (timeout_ms >= -1)) {
-            ""
-        } else {
-            None
-        }
+        acr_net_hook_cond(((fd >= 0) && ((max_bytes >= 0) && (timeout_ms >= -1))), "", None)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
@@ -88,14 +86,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_write(fd: i64, data: AlienVal<(String, XferSpec)>, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if ((fd >= 0) && stringp(data) && (timeout_ms >= -1)) {
-            0
-        } else {
-            None
-        }
+        acr_net_hook_cond(((fd >= 0) && (stringp(data) && (timeout_ms >= -1))), 0, None)
     }
 
     /// Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
@@ -103,14 +94,7 @@ pub mod acr_net {
     // local
     // !caps: (!io !fs-ro)
     fn __acr_rt_tcp_sendfile(fd: i64, spec: XferSpec, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if ((fd >= 0) && (al_at(spec, 0) == 1) && (timeout_ms >= -1)) {
-            0
-        } else {
-            None
-        }
+        acr_net_hook_cond(((fd >= 0) && ((al_at(spec, 0) == 1) && (timeout_ms >= -1))), 0, None)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
@@ -118,12 +102,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_close(fd: i64) -> bool {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            (fd >= 0)
-        }
+        acr_net_hook_if(None, (fd >= 0))
     }
 
     /// Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
@@ -143,12 +122,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp_listen_reuseport(port: i64) -> Option<FdPort> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            cons(port, 0)
-        }
+        acr_net_hook_if(None, cons(port, 0))
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
@@ -156,24 +130,14 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp6_listen(port: i64) -> Option<FdPort> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            cons(port, 0)
-        }
+        acr_net_hook_if(None, cons(port, 0))
     }
 
     /// Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
     // local
     // !caps: !io
     fn __acr_rt_tcp6_listen_reuseport(port: i64) -> Option<FdPort> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            cons(port, 0)
-        }
+        acr_net_hook_if(None, cons(port, 0))
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
@@ -181,14 +145,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_tcp6_connect(host: String, port: i64, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if (stringp(host) && (timeout_ms >= -1)) {
-            port
-        } else {
-            0
-        }
+        acr_net_hook_cond((stringp(host) && (timeout_ms >= -1)), port, 0)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
@@ -196,12 +153,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_udp_bind(host: String, port: i64) -> Option<FdPort> {
-        let _t = sys_time_ns();
-        if ((_t == 0) || (!stringp(host))) {
-            None
-        } else {
-            cons(port, 0)
-        }
+        acr_net_hook_if((!stringp(host)), cons(port, 0))
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
@@ -209,14 +161,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_udp_send_to(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> Option<i64> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if ((fd >= 0) && stringp(host) && (port > 0) && stringp(data) && (timeout_ms >= -1)) {
-            0
-        } else {
-            None
-        }
+        acr_net_hook_cond(((fd >= 0) && (stringp(host) && ((port > 0) && (stringp(data) && (timeout_ms >= -1))))), 0, None)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
@@ -224,14 +169,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_udp_recv_from(fd: i64, max_bytes: i64, timeout_ms: i64) -> Option<UdpDatagram> {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else if ((fd >= 0) && (max_bytes >= 0) && (timeout_ms >= -1)) {
-            cons("", cons("", cons(0, None)))
-        } else {
-            None
-        }
+        acr_net_hook_cond(((fd >= 0) && ((max_bytes >= 0) && (timeout_ms >= -1))), cons("", cons("", cons(0, None))), None)
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
@@ -239,12 +177,7 @@ pub mod acr_net {
     // local
     // !caps: !io
     fn __acr_rt_udp_close(fd: i64) -> bool {
-        let _t = sys_time_ns();
-        if (_t == 0) {
-            None
-        } else {
-            (fd >= 0)
-        }
+        acr_net_hook_if(None, (fd >= 0))
     }
 
     /// Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
@@ -292,8 +225,7 @@ pub mod acr_net {
     /// Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
     // !caps: !io
     pub fn acr_tcp_listen_reuseport<R>(port: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_listen_reuseport(port) });
-        v
+        acr_net_compat(__acr_rt_tcp_listen_reuseport(port))
     }
 
     /// Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
@@ -320,8 +252,7 @@ pub mod acr_net {
     /// Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
     // !caps: !io
     pub fn acr_tcp6_listen_reuseport<R>(port: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp6_listen_reuseport(port) });
-        v
+        acr_net_compat(__acr_rt_tcp6_listen_reuseport(port))
     }
 
     /// Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
@@ -349,40 +280,35 @@ pub mod acr_net {
     /// Returns (cons listener-fd bound-port) on success, or nil on error.
     // !caps: !io
     pub fn acr_tcp_listen<R>(port: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_listen(port) });
-        v
+        acr_net_compat(__acr_rt_tcp_listen(port))
     }
 
     /// Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
     /// Returns client fd on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_tcp_accept<R>(lfd: i64, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_accept(lfd, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_tcp_accept(lfd, timeout_ms))
     }
 
     /// Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
     /// Returns connected client fd on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_tcp_connect<R>(host: String, port: i64, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_connect(host, port, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_tcp_connect(host, port, timeout_ms))
     }
 
     /// Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
     /// Returns a string ("" on EOF), or nil on timeout/error.
     // !caps: !io
     pub fn acr_tcp_read<R>(fd: i64, max_bytes: i64, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_read(fd, max_bytes, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_tcp_read(fd, max_bytes, timeout_ms))
     }
 
     /// Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
     /// Returns total bytes written on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_tcp_write<R>(fd: i64, data: String, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp_write(fd, data, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_tcp_write(fd, data, timeout_ms))
     }
 
     /// Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
@@ -395,40 +321,35 @@ pub mod acr_net {
     /// Returns (cons listener-fd bound-port) on success, or nil on error.
     // !caps: !io
     pub fn acr_tcp6_listen<R>(port: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp6_listen(port) });
-        v
+        acr_net_compat(__acr_rt_tcp6_listen(port))
     }
 
     /// Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
     /// Returns connected client fd on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_tcp6_connect<R>(host: String, port: i64, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_tcp6_connect(host, port, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_tcp6_connect(host, port, timeout_ms))
     }
 
     /// Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
     /// Returns (cons fd bound-port) on success, or nil on error.
     // !caps: !io
     pub fn acr_udp_bind<R>(host: String, port: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_bind(host, port) });
-        v
+        acr_net_compat(__acr_rt_udp_bind(host, port))
     }
 
     /// Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
     /// Returns bytes sent on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_udp_send_to<R>(fd: i64, host: String, port: i64, data: String, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_send_to(fd, host, port, data, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_udp_send_to(fd, host, port, data, timeout_ms))
     }
 
     /// Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
     /// Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
     // !caps: !io
     pub fn acr_udp_recv_from<R>(fd: i64, max_bytes: i64, timeout_ms: i64) -> R {
-        let v = (if (0 == 1) { sym("compat") } else { __acr_rt_udp_recv_from(fd, max_bytes, timeout_ms) });
-        v
+        acr_net_compat(__acr_rt_udp_recv_from(fd, max_bytes, timeout_ms))
     }
 
     /// Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
