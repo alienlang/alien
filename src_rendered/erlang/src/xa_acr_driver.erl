@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 65 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_check_asm_calls/2, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0]).
+-export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0]).
 
 %% Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
 %% bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
@@ -681,15 +681,11 @@ xa_acr_filter_bridged_lfuncs(Lfuncs, BridgeMapByUser, Acc) ->
             )
     end.
 
-%% Resolve a statically named ASM root to its full signature.
-% local
-xa_acr_asm_root(Roots, Name) ->
+%% Index handwritten ASM root signatures into a map (name -> root-entry) for O(1) call-site lookup.
+xa_acr_index_asm_roots(Roots, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
-        true -> nil;
-        false -> case (Name =:= al_car(al_car(Roots))) of
-            true -> al_car(Roots);
-            false -> xa_acr_asm_root(al_cdr(Roots), Name)
-        end
+        true -> Acc;
+        false -> xa_acr_index_asm_roots(al_cdr(Roots), xa_sb_put(al_car(al_car(Roots)), al_car(Roots), Acc))
     end.
 
 %% Check explicit native ABI argument types, including the exact count.
@@ -708,8 +704,8 @@ xa_acr_asm_args_match(Args, Types, Table) ->
 
 %% AIR's built-in verifier does not enforce handwritten call.rt signatures.
 % local
-xa_acr_asm_signature_ok(Args, Rets, Table, Roots) ->
-    Root = xa_acr_asm_root(Roots, xa_air_v_callee_name(Args)),
+xa_acr_asm_signature_ok(Args, Rets, Table, RootsM) ->
+    Root = xa_sb_get_val(xa_air_v_callee_name(Args), RootsM),
     case (Root =:= nil orelse Root =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -720,9 +716,9 @@ xa_acr_asm_signature_ok(Args, Rets, Table, Roots) ->
             end
     end.
 
-%% Walk lowered calls, not source syntax, so type checks see actual SSA arguments.
+%% Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 % local
-xa_acr_check_asm_insts(Is, I, N, Table, Roots) ->
+xa_acr_check_asm_insts(Is, I, N, Table, RootsM, Pfx) ->
     case (I >= N) of
         true -> true;
         false ->
@@ -733,16 +729,16 @@ xa_acr_check_asm_insts(Is, I, N, Table, Roots) ->
                     xa_air_inst_args(Ins),
                     xa_acr_param_types(xa_air_inst_dsts(Ins), nil),
                     Table,
-                    Roots
+                    RootsM
                 )))) of
-                true -> error(("acr-adapter: ASM call signature mismatch: " ++ xa_air_v_callee_name(xa_air_inst_args(Ins))));
-                false -> xa_acr_check_asm_insts(Is, al_wrap((I + 1)), N, Table, Roots)
+                true -> error((Pfx ++ (": ASM call signature mismatch: " ++ xa_air_v_callee_name(xa_air_inst_args(Ins)))));
+                false -> xa_acr_check_asm_insts(Is, al_wrap((I + 1)), N, Table, RootsM, Pfx)
             end
     end.
 
 %% Tail calls use the enclosing ABI return type instead of lowered destinations.
 % local
-xa_acr_check_asm_blocks(Bs, I, N, Table, Rets, Roots) ->
+xa_acr_check_asm_blocks(Bs, I, N, Table, Rets, RootsM, Pfx) ->
     case (I >= N) of
         true -> true;
         false ->
@@ -750,24 +746,303 @@ xa_acr_check_asm_blocks(Bs, I, N, Table, Rets, Roots) ->
             Is = xa_air_blk_insts(B),
             Term = xa_air_blk_term(B),
             Op = xa_air_term_op(Term),
-            xa_acr_check_asm_insts(Is, 0, xa_air_v_ninsts(Is), Table, Roots),
+            xa_acr_check_asm_insts(Is, 0, xa_air_v_ninsts(Is), Table, RootsM, Pfx),
             case (((Op =:= "tailcall.rt") orelse (Op =:= "tailcall") orelse (Op =:= "tailcall.u")) andalso
-                (not al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(Term), Rets, Table, Roots)))) of
-                true -> error(("acr-adapter: ASM tailcall signature mismatch: " ++ xa_air_v_callee_name(xa_air_term_args(Term))));
-                false -> xa_acr_check_asm_blocks(Bs, al_wrap((I + 1)), N, Table, Rets, Roots)
+                (not al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(Term), Rets, Table, RootsM)))) of
+                true -> error((Pfx ++ (": ASM tailcall signature mismatch: " ++ xa_air_v_callee_name(xa_air_term_args(Term)))));
+                false -> xa_acr_check_asm_blocks(Bs, al_wrap((I + 1)), N, Table, Rets, RootsM, Pfx)
             end
     end.
 
-%% Check all handwritten call boundaries before emitting native code.
-xa_acr_check_asm_calls(Fs, Roots) ->
+%% Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx.
+xa_acr_check_asm_calls_m(Fs, RootsM, Pfx) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
         false ->
             F = al_car(Fs),
             Bs = xa_air_fn_blocks(F),
-            xa_acr_check_asm_blocks(Bs, 0, xa_air_v_nblks(Bs), xa_air_fn_valtbl(F), xa_air_fn_rets(F), Roots),
-            xa_acr_check_asm_calls(al_cdr(Fs), Roots)
+            xa_acr_check_asm_blocks(
+                Bs,
+                0,
+                xa_air_v_nblks(Bs),
+                xa_air_fn_valtbl(F),
+                xa_air_fn_rets(F),
+                RootsM,
+                Pfx
+            ),
+            xa_acr_check_asm_calls_m(al_cdr(Fs), RootsM, Pfx)
     end.
+
+%% Check all handwritten call boundaries before emitting native code.
+xa_acr_check_asm_calls(Fs, Roots) ->
+    xa_acr_check_asm_calls_m(Fs, xa_acr_index_asm_roots(Roots, #{}), "acr-adapter").
+
+%% Match one normalized 6-instruction xa-rt-data-bclo record at the head of xs; returns (list clbl flbl tail) or nil.
+% local
+xa_acr_data_bclo_at_p(Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs)) orelse al_null(al_cdr(al_cdr(Xs)))) of
+        true -> nil;
+        false ->
+            I0 = al_car(Xs),
+            Xs1 = al_cdr(Xs),
+            I1 = al_car(Xs1),
+            Xs2 = al_cdr(Xs1),
+            I2 = al_car(Xs2),
+            Xs3 = al_cdr(Xs2),
+            case ((is_list(I0) andalso I0 =/= []) andalso
+                (al_car(I0) =:= 0) andalso
+                is_list(al_nth(1, I0)) andalso
+                (is_list(I1) andalso I1 =/= []) andalso
+                (al_car(I1) =:= 46) andalso
+                (al_nth(1, I1) =:= 10272) andalso
+                (is_list(I2) andalso I2 =/= []) andalso
+                (al_car(I2) =:= 47) andalso
+                is_list(al_nth(1, I2)) andalso
+                (is_list(Xs3) andalso Xs3 =/= []) andalso
+                al_pairp(al_cdr(Xs3)) andalso
+                al_pairp(al_cdr(al_cdr(Xs3)))) of
+                true ->
+                    I3 = al_car(Xs3),
+                    Xs4 = al_cdr(Xs3),
+                    I4 = al_car(Xs4),
+                    Xs5 = al_cdr(Xs4),
+                    I5 = al_car(Xs5),
+                    case ((is_list(I3) andalso I3 =/= []) andalso
+                        (al_car(I3) =:= 46) andalso
+                        (is_list(I4) andalso I4 =/= []) andalso
+                        (al_car(I4) =:= 46) andalso
+                        (al_nth(1, I4) =:= 0) andalso
+                        (is_list(I5) andalso I5 =/= []) andalso
+                        (al_car(I5) =:= 46) andalso
+                        (al_nth(1, I5) =:= 7)) of
+                        true -> [al_nth(1, I0), al_nth(1, I2), al_cdr(Xs5)];
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Scan normalized static .data IR into (cons bclo-target-map non-bclo-relocs) for optional runtime shaking.
+% local
+xa_acr_scan_data_bclos(Xs, BcloM, ExtraRelocs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(BcloM, ExtraRelocs);
+        false ->
+            Hit = xa_acr_data_bclo_at_p(Xs),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true ->
+                    xa_acr_scan_data_bclos(
+                        al_nth(2, Hit),
+                        xa_sb_put(al_nth(0, Hit), al_nth(1, Hit), BcloM),
+                        ExtraRelocs
+                    );
+                false ->
+                    Ins = al_car(Xs),
+                    xa_acr_scan_data_bclos(
+                        al_cdr(Xs),
+                        BcloM,
+                        case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 47) andalso is_list(al_nth(1, Ins))) of
+                            true -> al_cons(al_nth(1, Ins), ExtraRelocs);
+                            false -> ExtraRelocs
+                        end
+                    )
+            end
+    end.
+
+%% Keep all non-bclo static .data items and only bclo records whose target routine survived tree-shaking.
+% local
+xa_acr_shake_data_norm(Xs, Visited, AliasM0, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Hit = xa_acr_data_bclo_at_p(Xs),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true ->
+                    Flbl = al_nth(1, Hit),
+                    Canon = xa_sb_get_val(Flbl, AliasM0),
+                    Keep = case (Canon =:= nil orelse Canon =:= []) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_sb_has_p(Canon, Visited)
+                    end,
+                    case al_truthy(Keep) of
+                        true ->
+                            Xs1 = al_cdr(Xs),
+                            Xs2 = al_cdr(Xs1),
+                            Xs3 = al_cdr(Xs2),
+                            Xs4 = al_cdr(Xs3),
+                            Xs5 = al_cdr(Xs4),
+                            xa_acr_shake_data_norm(
+                                al_nth(2, Hit),
+                                Visited,
+                                AliasM0,
+                                [al_car(Xs5) | [al_car(Xs4) | [al_car(Xs3) | [al_car(Xs2) | [al_car(Xs1) | al_cons(al_car(Xs), Acc)]]]]]
+                            );
+                        false -> xa_acr_shake_data_norm(al_nth(2, Hit), Visited, AliasM0, Acc)
+                    end;
+                false -> xa_acr_shake_data_norm(al_cdr(Xs), Visited, AliasM0, al_cons(al_car(Xs), Acc))
+            end
+    end.
+
+%% Map each bclo label clbl in bclo-m to the canonical optional routine name of its target flbl.
+% local
+xa_acr_add_bclo_aliases(Ks, BcloM, AliasM0, AliasM) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> AliasM;
+        false ->
+            Clbl = al_car(Ks),
+            Flbl = xa_sb_get_val(Clbl, BcloM),
+            Canon = case is_list(Flbl) of
+                true -> xa_sb_get_val(Flbl, AliasM0);
+                false -> nil
+            end,
+            xa_acr_add_bclo_aliases(
+                al_cdr(Ks),
+                BcloM,
+                AliasM0,
+                case (Canon =:= nil orelse Canon =:= []) of
+                    true -> AliasM;
+                    false -> xa_sb_put(Clbl, Canon, AliasM)
+                end
+            )
+    end.
+
+%% Map every fn-lbl-map key (e.g. __acr_b_*) whose target routine is in alias-m0 to that canonical routine name.
+% local
+xa_acr_add_fnlbl_aliases(Ks, FnLblMap, AliasM0, AliasM) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> AliasM;
+        false ->
+            K = al_car(Ks),
+            Ent = xa_sb_get_val(K, FnLblMap),
+            Rtgt = case (is_list(Ent) andalso Ent =/= []) of
+                true -> al_nth(0, Ent);
+                false -> nil
+            end,
+            Canon = case is_list(Rtgt) of
+                true -> xa_sb_get_val(Rtgt, AliasM0);
+                false -> nil
+            end,
+            xa_acr_add_fnlbl_aliases(
+                al_cdr(Ks),
+                FnLblMap,
+                AliasM0,
+                case (Canon =:= nil orelse Canon =:= []) of
+                    true -> AliasM;
+                    false -> xa_sb_put(K, Canon, AliasM)
+                end
+            )
+    end.
+
+%% Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+xa_acr_scan_x64_asm_refs(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case ((Op =:= 5) orelse (Op =:= 15) orelse (Op =:= 16)) of
+                true -> T2 = al_nth(2, Ins),
+                xa_acr_scan_x64_asm_refs(
+                    al_cdr(Insts),
+                    case is_list(T2) of
+                        true -> al_cons(T2, Acc);
+                        false -> Acc
+                    end
+                );
+                false -> case ((Op =:= 7) orelse (Op =:= 9) orelse (Op =:= 17) orelse (Op =:= 47)) of
+                    true -> T1 = al_nth(1, Ins),
+                    xa_acr_scan_x64_asm_refs(
+                        al_cdr(Insts),
+                        case is_list(T1) of
+                            true -> al_cons(T1, Acc);
+                            false -> Acc
+                        end
+                    );
+                    false -> xa_acr_scan_x64_asm_refs(al_cdr(Insts), Acc)
+                end
+            end
+    end.
+
+%% Collect all string label references from AArch64 handwritten ASM IR (branches, calls, adr, reloc words).
+xa_acr_scan_a64_asm_refs(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case ((Op =:= b) orelse
+                (Op =:= 'b-far') orelse
+                (Op =:= bl) orelse
+                (Op =:= 'u64-lbl') orelse
+                (Op =:= addr)) of
+                true -> T1 = al_nth(1, Ins),
+                xa_acr_scan_a64_asm_refs(
+                    al_cdr(Insts),
+                    case is_list(T1) of
+                        true -> al_cons(T1, Acc);
+                        false -> Acc
+                    end
+                );
+                false -> case ((Op =:= bcond) orelse
+                    (Op =:= 'bcond-far') orelse
+                    (Op =:= cbz) orelse
+                    (Op =:= cbnz) orelse
+                    (Op =:= 'cbz-far') orelse
+                    (Op =:= 'cbnz-far') orelse
+                    (Op =:= 'adr-lbl') orelse
+                    (Op =:= 'adr-lbl-add') orelse
+                    (Op =:= 'adr-ldr-x')) of
+                    true -> T2 = al_nth(2, Ins),
+                    xa_acr_scan_a64_asm_refs(
+                        al_cdr(Insts),
+                        case is_list(T2) of
+                            true -> al_cons(T2, Acc);
+                            false -> Acc
+                        end
+                    );
+                    false -> case ((Op =:= tbz) orelse
+                        (Op =:= tbnz) orelse
+                        (Op =:= 'tbz-far') orelse
+                        (Op =:= 'tbnz-far') orelse
+                        (Op =:= 'adr-str-x')) of
+                        true -> T3 = al_nth(3, Ins),
+                        xa_acr_scan_a64_asm_refs(
+                            al_cdr(Insts),
+                            case is_list(T3) of
+                                true -> al_cons(T3, Acc);
+                                false -> Acc
+                            end
+                        );
+                        false -> xa_acr_scan_a64_asm_refs(al_cdr(Insts), Acc)
+                    end
+                end
+            end
+    end.
+
+%% Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+%% Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+%% bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+xa_acr_shake_opt_bundle(OptRforms, DataNorm, AsmRefs, UserRefs, FnLblMap, Target) ->
+    Ds = xa_acr_scan_data_bclos(DataNorm, #{}, nil),
+    BcloM = al_car(Ds),
+    ExtraRelocs = al_cdr(Ds),
+    Maps = xa_air_rt_raw_build_maps_and_lbls(OptRforms, #{}, #{}, #{}, nil, #{}),
+    BodyM = al_nth(0, Maps),
+    AliasM0 = al_nth(1, Maps),
+    AliasM1 = xa_acr_add_bclo_aliases(maps:keys(BcloM), BcloM, AliasM0, AliasM0),
+    AliasM = xa_acr_add_fnlbl_aliases(maps:keys(FnLblMap), FnLblMap, AliasM0, AliasM1),
+    Wl0 = xa_rev_prepend(AsmRefs, xa_rev_prepend(ExtraRelocs, UserRefs)),
+    Visited = xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, #{}),
+    KeptRforms = xa_air_rt_raw_filter_forms(OptRforms, Visited, nil),
+    KeptData = xa_acr_shake_data_norm(DataNorm, Visited, AliasM0, nil),
+    [KeptRforms, KeptData, Visited].
 
 %% Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 %% live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.
@@ -1263,6 +1538,9 @@ al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

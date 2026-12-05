@@ -468,12 +468,11 @@
       (xa-acr-filter-bridged-lfuncs (cdr lfuncs) bridge-map-by-user
         (if (not (null (xa-sb-get nm bridge-map-by-user))) acc (cons fn acc))))))
 
-;; Resolve a statically named ASM root to its full signature.
-(def- xa-acr-asm-root (roots name)
-  (cond
-    ((null roots) nil)
-    ((equal name (car (car roots))) (car roots))
-    (t (xa-acr-asm-root (cdr roots) name))))
+;; Index handwritten ASM root signatures into a map (name -> root-entry) for O(1) call-site lookup.
+(def xa-acr-index-asm-roots (roots acc)
+  (if (null roots)
+    acc
+    (xa-acr-index-asm-roots (cdr roots) (xa-sb-put (car (car roots)) (car roots) acc))))
 
 ;; Check explicit native ABI argument types, including the exact count.
 (def- xa-acr-asm-args-match (args types table)
@@ -485,41 +484,184 @@
     (t nil)))
 
 ;; AIR's built-in verifier does not enforce handwritten call.rt signatures.
-(def- xa-acr-asm-signature-ok (args rets table roots)
-  (let ((root (xa-acr-asm-root roots (xa-air-v-callee-name args))))
+(def- xa-acr-asm-signature-ok (args rets table roots-m)
+  (let ((root (xa-sb-get-val (xa-air-v-callee-name args) roots-m)))
     (or (null root)
         (and (equal (nth 2 root) rets) (xa-acr-asm-args-match (cdr args) (nth 1 root) table)))))
 
-;; Walk lowered calls, not source syntax, so type checks see actual SSA arguments.
-(def- xa-acr-check-asm-insts (is i n table roots)
+;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
+(def- xa-acr-check-asm-insts (is i n table roots-m pfx)
   (if (fx>= i n)
     t
     (let* ((ins (xa-air-v-inst-at is i)) (op (xa-air-inst-op ins)))
       (if (and (xa-air-v-any-call-op-p op)
                (not (xa-acr-asm-signature-ok (xa-air-inst-args ins)
-                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots)))
-        (error (cat "acr-adapter: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
-        (xa-acr-check-asm-insts is (fx+ i 1) n table roots)))))
+                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots-m)))
+        (error (cat pfx (cat ": ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins)))))
+        (xa-acr-check-asm-insts is (fx+ i 1) n table roots-m pfx)))))
 
 ;; Tail calls use the enclosing ABI return type instead of lowered destinations.
-(def- xa-acr-check-asm-blocks (bs i n table rets roots)
+(def- xa-acr-check-asm-blocks (bs i n table rets roots-m pfx)
   (if (fx>= i n)
     t
     (let* ((b (xa-air-v-blk-at bs i)) (is (xa-air-blk-insts b)) (term (xa-air-blk-term b))
            (op (xa-air-term-op term)))
-      (xa-acr-check-asm-insts is 0 (xa-air-v-ninsts is) table roots)
+      (xa-acr-check-asm-insts is 0 (xa-air-v-ninsts is) table roots-m pfx)
       (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
-               (not (xa-acr-asm-signature-ok (xa-air-term-args term) rets table roots)))
-        (error (cat "acr-adapter: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
-        (xa-acr-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
+               (not (xa-acr-asm-signature-ok (xa-air-term-args term) rets table roots-m)))
+        (error (cat pfx (cat ": ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term)))))
+        (xa-acr-check-asm-blocks bs (fx+ i 1) n table rets roots-m pfx)))))
 
-;; Check all handwritten call boundaries before emitting native code.
-(def xa-acr-check-asm-calls (fs roots)
+;; Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx.
+(def xa-acr-check-asm-calls-m (fs roots-m pfx)
   (if (null fs)
     t
     (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))
-      (xa-acr-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots)
-      (xa-acr-check-asm-calls (cdr fs) roots))))
+      (xa-acr-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots-m pfx)
+      (xa-acr-check-asm-calls-m (cdr fs) roots-m pfx))))
+
+;; Check all handwritten call boundaries before emitting native code.
+(def xa-acr-check-asm-calls (fs roots)
+  (xa-acr-check-asm-calls-m fs (xa-acr-index-asm-roots roots (map)) "acr-adapter"))
+
+;;; ============================================================================
+;;; 4b. Pre-Lowering Tree-Shaking & Parallel Lowering/Verification for ACR RT
+;;; ============================================================================
+
+;; Match one normalized 6-instruction xa-rt-data-bclo record at the head of xs; returns (list clbl flbl tail) or nil.
+(def- xa-acr-data-bclo-at-p (xs)
+  (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs))))
+    nil
+    (let* ((i0 (car xs))
+           (xs1 (cdr xs))
+           (i1 (car xs1))
+           (xs2 (cdr xs1))
+           (i2 (car xs2))
+           (xs3 (cdr xs2)))
+      (if (and (pairp i0) (fx= (car i0) 0) (stringp (nth 1 i0))
+               (pairp i1) (fx= (car i1) 46) (equal (nth 1 i1) 10272)
+               (pairp i2) (fx= (car i2) 47) (stringp (nth 1 i2))
+               (pairp xs3) (pairp (cdr xs3)) (pairp (cdr (cdr xs3))))
+        (let* ((i3 (car xs3))
+               (xs4 (cdr xs3))
+               (i4 (car xs4))
+               (xs5 (cdr xs4))
+               (i5 (car xs5)))
+          (if (and (pairp i3) (fx= (car i3) 46)
+                   (pairp i4) (fx= (car i4) 46) (equal (nth 1 i4) 0)
+                   (pairp i5) (fx= (car i5) 46) (equal (nth 1 i5) 7))
+            (list (nth 1 i0) (nth 1 i2) (cdr xs5))
+            nil))
+        nil))))
+
+;; Scan normalized static .data IR into (cons bclo-target-map non-bclo-relocs) for optional runtime shaking.
+(def- xa-acr-scan-data-bclos (xs bclo-m extra-relocs)
+  (if (null xs)
+    (cons bclo-m extra-relocs)
+    (let ((hit (xa-acr-data-bclo-at-p xs)))
+      (if (not (null hit))
+        (xa-acr-scan-data-bclos (nth 2 hit)
+          (xa-sb-put (nth 0 hit) (nth 1 hit) bclo-m)
+          extra-relocs)
+        (let ((ins (car xs)))
+          (xa-acr-scan-data-bclos (cdr xs) bclo-m
+            (if (and (pairp ins) (fx= (car ins) 47) (stringp (nth 1 ins)))
+              (cons (nth 1 ins) extra-relocs)
+              extra-relocs)))))))
+
+;; Keep all non-bclo static .data items and only bclo records whose target routine survived tree-shaking.
+(def- xa-acr-shake-data-norm (xs visited alias-m0 acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((hit (xa-acr-data-bclo-at-p xs)))
+      (if (not (null hit))
+        (let* ((flbl (nth 1 hit))
+               (canon (xa-sb-get-val flbl alias-m0))
+               (keep (or (null canon) (xa-sb-has-p canon visited))))
+          (if keep
+            (let* ((xs1 (cdr xs))
+                   (xs2 (cdr xs1))
+                   (xs3 (cdr xs2))
+                   (xs4 (cdr xs3))
+                   (xs5 (cdr xs4)))
+              (xa-acr-shake-data-norm (nth 2 hit) visited alias-m0
+                (cons (car xs5) (cons (car xs4) (cons (car xs3)
+                  (cons (car xs2) (cons (car xs1) (cons (car xs) acc))))))))
+            (xa-acr-shake-data-norm (nth 2 hit) visited alias-m0 acc)))
+        (xa-acr-shake-data-norm (cdr xs) visited alias-m0 (cons (car xs) acc))))))
+
+;; Map each bclo label clbl in bclo-m to the canonical optional routine name of its target flbl.
+(def- xa-acr-add-bclo-aliases (ks bclo-m alias-m0 alias-m)
+  (if (null ks)
+    alias-m
+    (let* ((clbl (car ks))
+           (flbl (xa-sb-get-val clbl bclo-m))
+           (canon (if (stringp flbl) (xa-sb-get-val flbl alias-m0) nil)))
+      (xa-acr-add-bclo-aliases (cdr ks) bclo-m alias-m0
+        (if (null canon) alias-m (xa-sb-put clbl canon alias-m))))))
+
+;; Map every fn-lbl-map key (e.g. __acr_b_*) whose target routine is in alias-m0 to that canonical routine name.
+(def- xa-acr-add-fnlbl-aliases (ks fn-lbl-map alias-m0 alias-m)
+  (if (null ks)
+    alias-m
+    (let* ((k (car ks))
+           (ent (xa-sb-get-val k fn-lbl-map))
+           (rtgt (if (pairp ent) (nth 0 ent) nil))
+           (canon (if (stringp rtgt) (xa-sb-get-val rtgt alias-m0) nil)))
+      (xa-acr-add-fnlbl-aliases (cdr ks) fn-lbl-map alias-m0
+        (if (null canon) alias-m (xa-sb-put k canon alias-m))))))
+
+;; Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+(def xa-acr-scan-x64-asm-refs (insts acc)
+  (if (null insts)
+    acc
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((or (fx= op 5) (fx= op 15) (fx= op 16))
+         (let ((t2 (nth 2 ins)))
+           (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t2) (cons t2 acc) acc))))
+        ((or (fx= op 7) (fx= op 9) (fx= op 17) (fx= op 47))
+         (let ((t1 (nth 1 ins)))
+           (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t1) (cons t1 acc) acc))))
+        (t (xa-acr-scan-x64-asm-refs (cdr insts) acc))))))
+
+;; Collect all string label references from AArch64 handwritten ASM IR (branches, calls, adr, reloc words).
+(def xa-acr-scan-a64-asm-refs (insts acc)
+  (if (null insts)
+    acc
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (eq op 'b) (eq op 'b-far) (eq op 'bl) (eq op 'u64-lbl) (eq op 'addr))
+         (let ((t1 (nth 1 ins)))
+           (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t1) (cons t1 acc) acc))))
+        ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz)
+             (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+         (let ((t2 (nth 2 ins)))
+           (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t2) (cons t2 acc) acc))))
+        ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far) (eq op 'adr-str-x))
+         (let ((t3 (nth 3 ins)))
+           (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t3) (cons t3 acc) acc))))
+        (t (xa-acr-scan-a64-asm-refs (cdr insts) acc))))))
+
+;; Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+;; Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+;; bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+(def xa-acr-shake-opt-bundle (opt-rforms data-norm asm-refs user-refs fn-lbl-map target)
+  (let* ((ds (xa-acr-scan-data-bclos data-norm (map) nil))
+         (bclo-m (car ds))
+         (extra-relocs (cdr ds))
+         (maps (xa-air-rt-raw-build-maps-and-lbls opt-rforms (map) (map) (map) nil (map)))
+         (body-m (nth 0 maps))
+         (alias-m0 (nth 1 maps))
+         (alias-m1 (xa-acr-add-bclo-aliases (map-keys bclo-m) bclo-m alias-m0 alias-m0))
+         (alias-m (xa-acr-add-fnlbl-aliases (map-keys fn-lbl-map) fn-lbl-map alias-m0 alias-m1))
+         (wl0 (xa-rev-prepend asm-refs (xa-rev-prepend extra-relocs user-refs)))
+         (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target (map)))
+         (kept-rforms (xa-air-rt-raw-filter-forms opt-rforms visited nil))
+         (kept-data (xa-acr-shake-data-norm data-norm visited alias-m0 nil)))
+    (list kept-rforms kept-data visited)))
 
 ;; Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 ;; live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.

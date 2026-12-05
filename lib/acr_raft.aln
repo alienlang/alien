@@ -1,0 +1,1348 @@
+;;; lib/acr_raft.aln -- Pure-Alien Raft consensus and replicated key/value store
+;;; Every replica is an autonomous ACR actor that owns its Raft state and exchanges real
+;;; RequestVote, AppendEntries and InstallSnapshot RPCs asynchronously through a partitionable,
+;;; chaos-capable transport router actor (drop, duplicate, reorder). Provides Figure 8 commit
+;;; safety, current-term leader no-op entries, ReadIndex linearizable reads (Raft section 6.4),
+;;; request-correlated client RPCs, restarts, and automatic O(1)-amortized log compaction.
+
+(module acr_raft
+  (export
+    RaftCommand RaftLogEntry RaftNodeState RaftCluster
+    make-raftlogentry make-raftnodestate
+    raftlogentry-term raftlogentry-index raftlogentry-cmd
+    raftnodestate-id raftnodestate-term raftnodestate-role raftnodestate-voted-for
+    raftnodestate-log raftnodestate-last-index raftnodestate-last-term
+    raftnodestate-commit-index raftnodestate-last-applied
+    raftnodestate-snapshot-index raftnodestate-snapshot-term raftnodestate-snapshot-kv
+    raftnodestate-kv raftnodestate-next-index raftnodestate-match-index raftnodestate-alive
+    raft-majority raft-log-up-to-date raft-term-at raft-log-length raft-log-entries
+    raft-make-node raft-request-vote raft-handle-vote-reply raft-become-leader
+    raft-client-append raft-append-entries raft-handle-append-reply raft-advance-commit
+    raft-install-snapshot raft-handle-snapshot-reply
+    raft-compact-log raft-apply-committed raft-read-ready
+    raft-cluster-start raft-kv-put raft-kv-get raft-kv-del raft-kv-cas
+    raft-kv-put-on raft-kv-get-on raft-kv-del-on raft-kv-cas-on
+    raft-partition raft-heal raft-kill-node raft-restart-node
+    raft-set-chaos raft-chaos-stats
+    raft-leader raft-await-leader raft-node-state raft-snapshot raft-cluster-stop)
+
+  ;; Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
+  (type RaftCommand (tuple sym str str str))
+
+  ;; A Raft log record carrying its originating term, absolute index, and state-machine command.
+  (struct RaftLogEntry
+    (term i64)
+    (index i64)
+    (cmd RaftCommand))
+
+  ;; Complete persistent and volatile state for one Raft replica. The log is an absolute-index
+  ;; map holding entries in (snapshot-index, last-index], with the tail term cached for O(1) access.
+  (struct RaftNodeState
+    (id i64)
+    (term i64)
+    (role sym)
+    (voted-for (? i64))
+    (log (map i64 RaftLogEntry))
+    (last-index i64)
+    (last-term i64)
+    (commit-index i64)
+    (last-applied i64)
+    (snapshot-index i64)
+    (snapshot-term i64)
+    (snapshot-kv (map str str))
+    (kv (map str str))
+    (next-index (map i64 i64))
+    (match-index (map i64 i64))
+    (alive bool))
+
+  ;; Typed result payload returned to a client for one correlated request reference.
+  (data RaftResult
+    (ResBool (ok bool))
+    (ResVal (val (? str)))
+    (ResNotLeader (hint i64))
+    (ResLeader (leader-id i64))
+    (ResState (st (? RaftNodeState)))
+    (ResStats (forwarded i64) (dropped i64) (duplicated i64) (reordered i64)))
+
+  ;; Reply messages delivered to client actors; every RaftReply carries its request reference.
+  (data RaftReplyMsg
+    (RaftRefReply (ref i64))
+    (RaftReply (ref i64) (res RaftResult)))
+
+  ;; Raft peer-to-peer RPCs and replies; rounds let a leader confirm ReadIndex heartbeat quorums.
+  (data RaftRpc
+    (RpcVoteReq (term i64) (last-index i64) (last-term i64))
+    (RpcVoteResp (term i64) (granted bool))
+    (RpcAppendReq (term i64) (prev-index i64) (prev-term i64)
+      (entries (list RaftLogEntry)) (leader-commit i64) (round i64))
+    (RpcAppendResp (term i64) (success bool) (match-idx i64) (round i64))
+    (RpcSnapReq (term i64) (last-index i64) (last-term i64) (kv (map str str)) (round i64))
+    (RpcSnapResp (term i64) (success bool) (last-index i64) (round i64)))
+
+  ;; Client commands accepted by a leader replica.
+  (data RaftClientReq
+    (ClientWrite (cmd RaftCommand))
+    (ClientRead (key str)))
+
+  ;; Messages accepted by each autonomous replica actor.
+  (data RaftNodeMsg
+    (NodeRpc (from i64) (rpc RaftRpc))
+    (NodeClient (reply-to (pid RaftReplyMsg)) (ref i64) (req RaftClientReq))
+    (NodeInspect (reply-to (pid RaftReplyMsg)) (ref i64))
+    (NodeCompact (reply-to (pid RaftReplyMsg)) (ref i64))
+    (NodeTick)
+    (NodeCrash)
+    (NodeRestart)
+    (NodeStop))
+
+  ;; Messages accepted by a replica's private heartbeat ticker actor.
+  (data RaftTickMsg
+    (TickStop))
+
+  ;; Messages accepted by the transport router (peer RPC forwarding, discovery, and test controls).
+  (data RaftRouterMsg
+    (RouterAttach (nodes (map i64 (pid RaftNodeMsg))))
+    (RouterRpc (from i64) (to i64) (rpc RaftRpc))
+    (RouterRole (id i64) (term i64) (role sym))
+    (RouterNewRef (reply-to (pid RaftReplyMsg)))
+    (RouterClient (reply-to (pid RaftReplyMsg)) (ref i64) (target i64) (req RaftClientReq))
+    (RouterInspect (reply-to (pid RaftReplyMsg)) (ref i64) (id i64))
+    (RouterLeader (reply-to (pid RaftReplyMsg)) (ref i64))
+    (RouterPartition (reply-to (pid RaftReplyMsg)) (ref i64) (group-a (list i64)) (group-b (list i64)))
+    (RouterHeal (reply-to (pid RaftReplyMsg)) (ref i64))
+    (RouterAlive (reply-to (pid RaftReplyMsg)) (ref i64) (id i64) (alive bool))
+    (RouterSnapshot (reply-to (pid RaftReplyMsg)) (ref i64))
+    (RouterChaos (reply-to (pid RaftReplyMsg)) (ref i64)
+      (drop-every i64) (dup-every i64) (reorder-every i64))
+    (RouterStats (reply-to (pid RaftReplyMsg)) (ref i64))
+    (RouterStop (reply-to (pid RaftReplyMsg)) (ref i64)))
+
+  ;; Opaque handle to a running Raft transport router and its replica actors.
+  (struct RaftCluster
+    (size i64)
+    (router (pid RaftRouterMsg)))
+
+  ;; A leader-side client write waiting for its log index to commit in the recorded term.
+  (struct RaftPendWrite
+    (term i64)
+    (reply-to (pid RaftReplyMsg))
+    (ref i64))
+
+  ;; A leader-side ReadIndex read waiting for a heartbeat quorum acknowledging round or later.
+  (struct RaftPendRead
+    (round i64)
+    (reply-to (pid RaftReplyMsg))
+    (ref i64)
+    (key str))
+
+  ;; Actor-private runtime of one replica: Raft state plus votes, rounds, and pending client calls.
+  (struct RaftNodeRt
+    (st RaftNodeState)
+    (n i64)
+    (router (pid RaftRouterMsg))
+    (votes (map i64 bool))
+    (leader-hint i64)
+    (round i64)
+    (acked (map i64 i64))
+    (pend-w (map i64 RaftPendWrite))
+    (pend-r (list RaftPendRead))
+    (down bool)
+    (idle i64)
+    (ticker (? (pid RaftTickMsg))))
+
+  ;; Transport router state: replica pids, partition labels, liveness, discovery table, and chaos.
+  (struct RaftRouterSt
+    (n i64)
+    (nodes (map i64 (pid RaftNodeMsg)))
+    (groups (map i64 i64))
+    (alive (map i64 bool))
+    (terms (map i64 i64))
+    (roles (map i64 sym))
+    (next-ref i64)
+    (drop-every i64)
+    (dup-every i64)
+    (reorder-every i64)
+    (counter i64)
+    (held-from i64)
+    (held-to i64)
+    (held (? RaftRpc))
+    (stats (map i64 i64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tunables
+  ;; ---------------------------------------------------------------------------
+
+  ;; Logical clock period in milliseconds: one heartbeat per tick on leaders.
+  (def- tick-ms () -> i64 25)
+
+  ;; Maximum number of entries shipped in one AppendEntries RPC.
+  (def- max-batch () -> i64 128)
+
+  ;; Applied entries retained past the snapshot before automatic compaction triggers.
+  (def- compact-threshold () -> i64 256)
+
+  ;; Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+  ;; so replicas rarely split votes.
+  (def- election-ticks ((st RaftNodeState) (n i64)) -> i64
+    (let ((slots (if (fx> n 0) n 1)))
+      (fx+ 6 (fx* 2 (fxmod (fx+ (raftnodestate-id st) (fx* 3 (raftnodestate-term st))) slots)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Raft Core: Quorum, Log Ordering, Indexed Log, State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return true when votes form a strict majority of total replicas.
+  (def raft-majority ((votes i64) (total i64)) -> bool
+    (and (fx> total 0) (fx> (fx* votes 2) total)))
+
+  ;; Compare candidate and voter log tails using Raft's term-first ordering.
+  (def raft-log-up-to-date ((candidate-term i64) (candidate-index i64)
+                            (voter-term i64) (voter-index i64)) -> bool
+    (or (fx> candidate-term voter-term)
+        (and (fx= candidate-term voter-term)
+             (fx>= candidate-index voter-index))))
+
+  ;; Return the term at an absolute index honoring the snapshot boundary, or -1 when absent.
+  (def raft-term-at ((st RaftNodeState) (index i64)) -> i64
+    (let ((snap (raftnodestate-snapshot-index st)))
+      (cond
+        ((fx< index snap) -1)
+        ((fx= index snap) (raftnodestate-snapshot-term st))
+        ((fx> index (raftnodestate-last-index st)) -1)
+        ((fx= index (raftnodestate-last-index st)) (raftnodestate-last-term st))
+        (t
+         (let ((m (raftnodestate-log st)))
+           (if (has m index) (raftlogentry-term (get m index)) -1))))))
+
+  ;; Count entries retained after the snapshot boundary.
+  (def raft-log-length ((st RaftNodeState)) -> i64
+    (fx- (raftnodestate-last-index st) (raftnodestate-snapshot-index st)))
+
+  ;; Collect retained entries with indices in [from, to] into a chronological list.
+  (def- log-range ((m (map i64 RaftLogEntry)) (from i64) (to i64)
+                   (acc (list RaftLogEntry))) -> (list RaftLogEntry)
+    (if (fx< to from)
+      acc
+      (log-range m from (fx- to 1) (if (has m to) (cons (get m to) acc) acc))))
+
+  ;; Return every retained entry of a replica as a chronological list (tests and inspection).
+  (def raft-log-entries ((st RaftNodeState)) -> (list RaftLogEntry)
+    (log-range (raftnodestate-log st) (fx+ (raftnodestate-snapshot-index st) 1)
+      (raftnodestate-last-index st) nil))
+
+  ;; Remove every entry with index in [from, to] from the indexed log.
+  (def- log-drop-range ((m (map i64 RaftLogEntry)) (from i64) (to i64)) -> (map i64 RaftLogEntry)
+    (if (fx> from to)
+      m
+      (log-drop-range (if (has m from) (del m from) m) (fx+ from 1) to)))
+
+  ;; Append one entry at last-index + 1 in O(log n), updating the cached tail index and term.
+  (def- st-append ((st RaftNodeState) (e RaftLogEntry)) -> RaftNodeState
+    (raftnodestate-with-last-term
+      (raftnodestate-with-last-index
+        (raftnodestate-with-log st (put (raftnodestate-log st) (raftlogentry-index e) e))
+        (raftlogentry-index e))
+      (raftlogentry-term e)))
+
+  ;; Drop every entry after keep-index (conflict truncation), recomputing the cached tail.
+  (def- st-truncate-after ((st RaftNodeState) (keep-index i64)) -> RaftNodeState
+    (let ((keep-term (raft-term-at st keep-index)))
+      (raftnodestate-with-last-term
+        (raftnodestate-with-last-index
+          (raftnodestate-with-log st
+            (log-drop-range (raftnodestate-log st) (fx+ keep-index 1) (raftnodestate-last-index st)))
+          keep-index)
+        keep-term)))
+
+  ;; Insert chronological entries into an indexed log map.
+  (def- log-index-list ((entries (list RaftLogEntry))
+                        (acc (map i64 RaftLogEntry))) -> (map i64 RaftLogEntry)
+    (if (null entries)
+      acc
+      (log-index-list (cdr entries) (put acc (raftlogentry-index (car entries)) (car entries)))))
+
+  ;; Return the last entry of a chronological list, or nil when empty.
+  (def- list-last-entry ((entries (list RaftLogEntry))) -> (? RaftLogEntry)
+    (cond
+      ((null entries) nil)
+      ((null (cdr entries)) (car entries))
+      (t (list-last-entry (cdr entries)))))
+
+  ;; Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
+  (def raft-make-node ((id i64) (term i64) (role sym) (voted-for (? i64))
+                       (entries (list RaftLogEntry)) (commit-index i64)
+                       (snap-idx i64) (snap-term i64)) -> RaftNodeState
+    (let* ((last (list-last-entry entries))
+           (last-index (if (null last) snap-idx (raftlogentry-index last)))
+           (last-term (if (null last) snap-term (raftlogentry-term last))))
+      (make-raftnodestate id term role voted-for (log-index-list entries (make-map))
+        last-index last-term commit-index snap-idx snap-idx snap-term
+        (make-map) (make-map) (make-map) (make-map) t)))
+
+  ;; Update term, step down to follower, and clear voted-for when rpc-term exceeds current term.
+  (def- step-down-if-higher ((st RaftNodeState) (rpc-term i64)) -> RaftNodeState
+    (if (fx> rpc-term (raftnodestate-term st))
+      (raftnodestate-with-voted-for
+        (raftnodestate-with-role (raftnodestate-with-term st rpc-term) 'follower)
+        nil)
+      st))
+
+  ;; Transition a replica to follower in its current term without clearing voted-for.
+  (def- become-follower ((st RaftNodeState)) -> RaftNodeState
+    (if (eq (raftnodestate-role st) 'follower)
+      st
+      (raftnodestate-with-role st 'follower)))
+
+  ;; Apply one replicated key/value command atomically, returning updated map and CAS status.
+  (def- apply-command-res ((kv (map str str)) (cmd RaftCommand)) -> (pair (map str str) bool)
+    (let ((tag (at cmd 0))
+          (key (at cmd 1)))
+      (cond
+        ((eq tag 'put) (cons (put kv key (at cmd 2)) t))
+        ((eq tag 'del) (cons (if (has kv key) (del kv key) kv) t))
+        ((eq tag 'cas)
+         (if (and (has kv key) (equal (get kv key) (at cmd 2)))
+           (cons (put kv key (at cmd 3)) t)
+           (cons kv nil)))
+        (t (cons kv t)))))
+
+  ;; Apply entries in (last-applied, commit-index] one at a time, collecting (index . result) pairs.
+  (def- apply-collect ((st RaftNodeState)
+                       (results (list (pair i64 bool)))) -> (pair RaftNodeState (list (pair i64 bool)))
+    (let ((idx (fx+ (raftnodestate-last-applied st) 1))
+          (m (raftnodestate-log st)))
+      (if (or (fx> idx (raftnodestate-commit-index st)) (not (has m idx)))
+        (cons st results)
+        (let ((res (apply-command-res (raftnodestate-kv st) (raftlogentry-cmd (get m idx)))))
+          (apply-collect
+            (raftnodestate-with-last-applied (raftnodestate-with-kv st (car res)) idx)
+            (cons (cons idx (cdr res)) results))))))
+
+  ;; Advance last-applied up to commit-index, applying newly committed entries to kv.
+  (def raft-apply-committed ((st RaftNodeState)) -> RaftNodeState
+    (car (apply-collect st nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Raft RPC Handlers (Every RPC and Reply Enforces Term Monotonicity)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluate RequestVote without effects, enforcing term, single-vote, and log freshness rules.
+  (def raft-request-vote ((st RaftNodeState) (candidate i64) (term i64)
+                          (last-term i64) (last-index i64)) -> (pair RaftNodeState bool)
+    (if (fx< term (raftnodestate-term st))
+      (cons st nil)
+      (let* ((st1 (step-down-if-higher st term))
+             (vf (raftnodestate-voted-for st1))
+             (vote-ok (or (null vf) (fx= vf candidate)))
+             (log-ok (raft-log-up-to-date last-term last-index
+                       (raftnodestate-last-term st1) (raftnodestate-last-index st1)))
+             (grant (and vote-ok log-ok)))
+        (if grant
+          (let ((voted (raftnodestate-with-voted-for st1 candidate)))
+            (cons (if (fx= candidate (raftnodestate-id st1)) voted (become-follower voted)) t))
+          (cons st1 nil)))))
+
+  ;; Process RequestVoteReply: step down on higher term, else report whether the vote counts now.
+  (def raft-handle-vote-reply ((st RaftNodeState) (reply-term i64)
+                               (granted bool)) -> (pair RaftNodeState bool)
+    (if (fx> reply-term (raftnodestate-term st))
+      (cons (step-down-if-higher st reply-term) nil)
+      (cons st (and granted
+                    (eq (raftnodestate-role st) 'candidate)
+                    (fx= reply-term (raftnodestate-term st))))))
+
+  ;; Initialize leader next-index and match-index maps for all peers.
+  (def- init-leader-maps ((id i64) (n i64) (next-val i64)
+                          (ni (map i64 i64)) (mi (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (fx>= id n)
+      (cons ni mi)
+      (init-leader-maps (fx+ id 1) n next-val (put ni id next-val) (put mi id 0))))
+
+  ;; Append a client command at last-index + 1 in the leader's current term (O(log n)).
+  (def raft-client-append ((st RaftNodeState) (cmd RaftCommand)) -> RaftNodeState
+    (let* ((idx (fx+ (raftnodestate-last-index st) 1))
+           (id (raftnodestate-id st))
+           (st1 (st-append st (make-raftlogentry (raftnodestate-term st) idx cmd))))
+      (raftnodestate-with-match-index
+        (raftnodestate-with-next-index st1 (put (raftnodestate-next-index st1) id (fx+ idx 1)))
+        (put (raftnodestate-match-index st1) id idx))))
+
+  ;; Promote a candidate: reset peer progress and append the current-term no-op entry so the
+  ;; new leader commits an entry of its own term (Raft section 8; required by ReadIndex).
+  (def raft-become-leader ((st RaftNodeState) (n i64)) -> RaftNodeState
+    (let* ((maps (init-leader-maps 0 n (fx+ (raftnodestate-last-index st) 1) (make-map) (make-map)))
+           (st1 (raftnodestate-with-match-index
+                  (raftnodestate-with-next-index (raftnodestate-with-role st 'leader) (car maps))
+                  (cdr maps))))
+      (raft-client-append st1 (vec 'noop "" "" ""))))
+
+  ;; Merge AppendEntries entries: skip snapshot-covered or matching entries, truncate only at the
+  ;; first term conflict, and refuse (nil) to overwrite a committed index or open a gap.
+  (def- merge-entries ((st RaftNodeState) (entries (list RaftLogEntry))) -> (? RaftNodeState)
+    (if (null entries)
+      st
+      (let* ((e (car entries))
+             (i (raftlogentry-index e))
+             (snap (raftnodestate-snapshot-index st))
+             (last (raftnodestate-last-index st)))
+        (cond
+          ((fx< i snap) (merge-entries st (cdr entries)))
+          ((fx= i snap)
+           (if (fx= (raftlogentry-term e) (raftnodestate-snapshot-term st))
+             (merge-entries st (cdr entries))
+             nil))
+          ((fx> i (fx+ last 1)) nil)
+          ((fx= i (fx+ last 1)) (merge-entries (st-append st e) (cdr entries)))
+          ((fx= (raft-term-at st i) (raftlogentry-term e)) (merge-entries st (cdr entries)))
+          ((fx<= i (raftnodestate-commit-index st)) nil)
+          (t (merge-entries (st-append (st-truncate-after st (fx- i 1)) e) (cdr entries)))))))
+
+  ;; Verify incoming entries are strictly consecutive starting at expected-index.
+  (def- entries-contiguous ((entries (list RaftLogEntry)) (expected-index i64)) -> bool
+    (cond
+      ((null entries) t)
+      ((fx= (raftlogentry-index (car entries)) expected-index)
+       (entries-contiguous (cdr entries) (fx+ expected-index 1)))
+      (t nil)))
+
+  ;; Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
+  ;; truncation, and a monotonic commit-index bounded by the last new entry, then apply.
+  (def raft-append-entries ((st RaftNodeState) (term i64) (prev-index i64)
+                            (prev-term i64) (entries (list RaftLogEntry))
+                            (leader-commit i64)) -> (pair RaftNodeState bool)
+    (if (fx< term (raftnodestate-term st))
+      (cons st nil)
+      (let ((st1 (become-follower (step-down-if-higher st term))))
+        (cond
+          ((or (fx< prev-index 0)
+               (not (entries-contiguous entries (fx+ prev-index 1))))
+           (cons st1 nil))
+          ((and (fx>= prev-index (raftnodestate-snapshot-index st1))
+                (not (fx= (raft-term-at st1 prev-index) prev-term)))
+           (cons st1 nil))
+          (t
+           (let ((merged (merge-entries st1 entries)))
+             (if (null merged)
+               (cons st1 nil)
+               (let* ((last-new (fx+ prev-index (len entries)))
+                      (old-commit (raftnodestate-commit-index merged))
+                      (cand (if (fx< leader-commit last-new) leader-commit last-new))
+                      (new-commit (if (fx> cand old-commit) cand old-commit)))
+                 (cons (raft-apply-committed (raftnodestate-with-commit-index merged new-commit))
+                       t)))))))))
+
+  ;; Count replicas in [0, n) whose match-index is at least idx (the leader counts its tail).
+  (def- count-replicated ((id i64) (n i64) (idx i64) (leader-id i64)
+                          (leader-last i64) (match-map (map i64 i64)) (acc i64)) -> i64
+    (if (fx>= id n)
+      acc
+      (let ((mi (if (fx= id leader-id) leader-last (get-or match-map id 0))))
+        (count-replicated (fx+ id 1) n idx leader-id leader-last match-map
+          (if (fx>= mi idx) (fx+ acc 1) acc)))))
+
+  ;; Scan current-term entries downward for the highest majority-replicated index (Figure 8);
+  ;; entries from older terms are never committed by counting replicas.
+  (def- find-figure8-commit ((st RaftNodeState) (n i64) (cur-term i64)
+                             (cur-commit i64) (idx i64)) -> i64
+    (cond
+      ((fx<= idx cur-commit) cur-commit)
+      ((not (fx= (raft-term-at st idx) cur-term)) cur-commit)
+      ((raft-majority
+         (count-replicated 0 n idx (raftnodestate-id st)
+           (raftnodestate-last-index st) (raftnodestate-match-index st) 0)
+         n)
+       idx)
+      (t (find-figure8-commit st n cur-term cur-commit (fx- idx 1)))))
+
+  ;; Raise a leader's commit-index under the Figure 8 rule without applying entries.
+  (def- advance-commit-index ((st RaftNodeState) (n i64)) -> RaftNodeState
+    (if (not (eq (raftnodestate-role st) 'leader))
+      st
+      (let* ((cur-commit (raftnodestate-commit-index st))
+             (best (find-figure8-commit st n (raftnodestate-term st) cur-commit
+                     (raftnodestate-last-index st))))
+        (if (fx> best cur-commit) (raftnodestate-with-commit-index st best) st))))
+
+  ;; Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
+  (def raft-advance-commit ((st RaftNodeState) (n i64)) -> RaftNodeState
+    (raft-apply-committed (advance-commit-index st n)))
+
+  ;; AppendEntriesReply core: step down on higher term, raise match-index monotonically, back off
+  ;; next-index on rejection (match-idx then carries the follower's last-index hint), commit.
+  (def- append-reply-core ((st RaftNodeState) (peer i64) (reply-term i64)
+                           (success bool) (match-idx i64) (n i64)) -> RaftNodeState
+    (cond
+      ((fx> reply-term (raftnodestate-term st))
+       (step-down-if-higher st reply-term))
+      ((or (not (eq (raftnodestate-role st) 'leader))
+           (fx< reply-term (raftnodestate-term st)))
+       st)
+      (success
+       (let* ((old-match (get-or (raftnodestate-match-index st) peer 0))
+              (new-match (if (fx> match-idx old-match) match-idx old-match))
+              (capped (if (fx> new-match (raftnodestate-last-index st))
+                        (raftnodestate-last-index st) new-match)))
+         (advance-commit-index
+           (raftnodestate-with-match-index
+             (raftnodestate-with-next-index st
+               (put (raftnodestate-next-index st) peer (fx+ capped 1)))
+             (put (raftnodestate-match-index st) peer capped))
+           n)))
+      (t
+       (let* ((old-next (get-or (raftnodestate-next-index st) peer
+                          (fx+ (raftnodestate-last-index st) 1)))
+              (floor (fx+ (get-or (raftnodestate-match-index st) peer 0) 1))
+              (hinted (fx+ match-idx 1))
+              (dec (if (fx< hinted (fx- old-next 1)) hinted (fx- old-next 1)))
+              (next (if (fx> dec floor) dec floor)))
+         (raftnodestate-with-next-index st
+           (put (raftnodestate-next-index st) peer (if (fx> next 1) next 1)))))))
+
+  ;; Handle AppendEntriesReply on a leader and apply any newly committed entries.
+  (def raft-handle-append-reply ((st RaftNodeState) (peer i64) (reply-term i64)
+                                 (success bool) (match-idx i64)
+                                 (cluster-size i64)) -> RaftNodeState
+    (raft-apply-committed (append-reply-core st peer reply-term success match-idx cluster-size)))
+
+  ;; Evaluate InstallSnapshot: enforce term monotonicity and bounds, ignore stale snapshots, and
+  ;; retain the log suffix only when the snapshot's last entry matches the local log.
+  (def raft-install-snapshot ((st RaftNodeState) (term i64)
+                              (last-included-index i64) (last-included-term i64)
+                              (snap-kv (map str str))) -> (pair RaftNodeState bool)
+    (if (or (fx< term (raftnodestate-term st))
+            (fx<= last-included-index 0)
+            (fx< last-included-term 0))
+      (cons st nil)
+      (let ((st1 (become-follower (step-down-if-higher st term))))
+        (if (or (fx<= last-included-index (raftnodestate-commit-index st1))
+                (fx<= last-included-index (raftnodestate-snapshot-index st1)))
+          (cons st1 t)
+          (let* ((same-entry (fx= (raft-term-at st1 last-included-index) last-included-term))
+                 (new-log (if same-entry
+                            (log-drop-range (raftnodestate-log st1)
+                              (fx+ (raftnodestate-snapshot-index st1) 1) last-included-index)
+                            (make-map)))
+                 (last-index (if same-entry (raftnodestate-last-index st1) last-included-index))
+                 (last-term (if same-entry (raftnodestate-last-term st1) last-included-term)))
+            (cons (make-raftnodestate
+                    (raftnodestate-id st1) (raftnodestate-term st1) 'follower
+                    (raftnodestate-voted-for st1) new-log last-index last-term
+                    last-included-index last-included-index
+                    last-included-index last-included-term snap-kv snap-kv
+                    (raftnodestate-next-index st1) (raftnodestate-match-index st1)
+                    (raftnodestate-alive st1))
+                  t))))))
+
+  ;; InstallSnapshotReply core: step down on higher term; only a successful install advances
+  ;; the peer's match-index and next-index.
+  (def- snapshot-reply-core ((st RaftNodeState) (peer i64) (reply-term i64)
+                             (success bool) (snap-index i64) (n i64)) -> RaftNodeState
+    (cond
+      ((fx> reply-term (raftnodestate-term st))
+       (step-down-if-higher st reply-term))
+      ((or (not (eq (raftnodestate-role st) 'leader))
+           (fx< reply-term (raftnodestate-term st))
+           (not success))
+       st)
+      (t
+       (let* ((old-match (get-or (raftnodestate-match-index st) peer 0))
+              (new-match (if (fx> snap-index old-match) snap-index old-match)))
+         (advance-commit-index
+           (raftnodestate-with-match-index
+             (raftnodestate-with-next-index st
+               (put (raftnodestate-next-index st) peer (fx+ new-match 1)))
+             (put (raftnodestate-match-index st) peer new-match))
+           n)))))
+
+  ;; Handle InstallSnapshotReply on a leader, ignoring failed installs, and apply commits.
+  (def raft-handle-snapshot-reply ((st RaftNodeState) (peer i64) (reply-term i64)
+                                   (success bool) (snap-index i64)
+                                   (cluster-size i64)) -> RaftNodeState
+    (raft-apply-committed (snapshot-reply-core st peer reply-term success snap-index cluster-size)))
+
+  ;; Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
+  (def raft-compact-log ((st RaftNodeState)) -> RaftNodeState
+    (let* ((st1 (raft-apply-committed st))
+           (idx (raftnodestate-last-applied st1))
+           (snap (raftnodestate-snapshot-index st1))
+           (tm (raft-term-at st1 idx)))
+      (if (or (fx<= idx snap) (fx< tm 0))
+        st1
+        (raftnodestate-with-snapshot-kv
+          (raftnodestate-with-snapshot-term
+            (raftnodestate-with-snapshot-index
+              (raftnodestate-with-log st1
+                (log-drop-range (raftnodestate-log st1) (fx+ snap 1) idx))
+              idx)
+            tm)
+          (raftnodestate-kv st1)))))
+
+  ;; ReadIndex gate (Raft section 6.4): a leader may serve reads only after committing an entry
+  ;; from its current term, so its commit-index covers every previously committed write.
+  (def raft-read-ready ((st RaftNodeState)) -> bool
+    (and (eq (raftnodestate-role st) 'leader)
+         (fx= (raft-term-at st (raftnodestate-commit-index st)) (raftnodestate-term st))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Autonomous Replica Actors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build the initial follower state for one replica.
+  (def- initial-state ((id i64)) -> RaftNodeState
+    (make-raftnodestate id 0 'follower nil (make-map) 0 0 0 0 0 0
+      (make-map) (make-map) (make-map) (make-map) t))
+
+  ;; Send one peer RPC through the transport router.
+  (def- rt-send ((rt RaftNodeRt) (to i64) (rpc RaftRpc)) -> bool !actors
+    (send (raftnodert-router rt) (RouterRpc (raftnodestate-id (raftnodert-st rt)) to rpc))
+    t)
+
+  ;; Build the AppendEntries (or InstallSnapshot when behind the snapshot) a leader owes a peer.
+  (def- replicate-rpc ((st RaftNodeState) (peer i64) (round i64)) -> RaftRpc
+    (let* ((last (raftnodestate-last-index st))
+           (raw-ni (get-or (raftnodestate-next-index st) peer (fx+ last 1)))
+           (ni (if (fx> raw-ni (fx+ last 1)) (fx+ last 1) raw-ni))
+           (snap (raftnodestate-snapshot-index st)))
+      (if (fx<= ni snap)
+        (RpcSnapReq (raftnodestate-term st) snap (raftnodestate-snapshot-term st)
+          (raftnodestate-snapshot-kv st) round)
+        (let* ((prev (fx- ni 1))
+               (cap (fx+ prev (max-batch)))
+               (hi (if (fx< cap last) cap last)))
+          (RpcAppendReq (raftnodestate-term st) prev (raft-term-at st prev)
+            (log-range (raftnodestate-log st) ni hi nil)
+            (raftnodestate-commit-index st) round)))))
+
+  ;; Send every peer the replication RPC it is owed in the current round.
+  (def- broadcast-append ((rt RaftNodeRt) (peer i64)) -> bool !actors
+    (let ((st (raftnodert-st rt)))
+      (cond
+        ((fx>= peer (raftnodert-n rt)) t)
+        ((fx= peer (raftnodestate-id st)) (broadcast-append rt (fx+ peer 1)))
+        (t
+         (rt-send rt peer (replicate-rpc st peer (raftnodert-round rt)))
+         (broadcast-append rt (fx+ peer 1))))))
+
+  ;; Send RequestVote for the candidate's current term to every peer.
+  (def- broadcast-vote ((rt RaftNodeRt) (peer i64)) -> bool !actors
+    (let ((st (raftnodert-st rt)))
+      (cond
+        ((fx>= peer (raftnodert-n rt)) t)
+        ((fx= peer (raftnodestate-id st)) (broadcast-vote rt (fx+ peer 1)))
+        (t
+         (rt-send rt peer (RpcVoteReq (raftnodestate-term st) (raftnodestate-last-index st)
+                            (raftnodestate-last-term st)))
+         (broadcast-vote rt (fx+ peer 1))))))
+
+  ;; Start a new heartbeat/replication round (used by ticks and ReadIndex confirmation).
+  (def- leader-round ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let ((rt1 (raftnodert-with-round rt (fx+ (raftnodert-round rt) 1))))
+      (broadcast-append rt1 0)
+      rt1))
+
+  ;; Become leader once a strict majority granted votes: append the no-op and replicate it.
+  (def- maybe-win ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let ((st (raftnodert-st rt))
+          (n (raftnodert-n rt)))
+      (if (and (eq (raftnodestate-role st) 'candidate)
+               (raft-majority (len (raftnodert-votes rt)) n))
+        (let ((rt1 (raftnodert-with-acked
+                     (raftnodert-with-leader-hint
+                       (raftnodert-with-st rt (raft-become-leader st n))
+                       (raftnodestate-id st))
+                     (make-map))))
+          (leader-round rt1))
+        rt)))
+
+  ;; Election timeout: increment term, vote for self, and request votes from every peer.
+  (def- start-election ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let* ((st (raftnodert-st rt))
+           (id (raftnodestate-id st))
+           (st1 (raftnodestate-with-voted-for
+                  (raftnodestate-with-role
+                    (raftnodestate-with-term st (fx+ (raftnodestate-term st) 1))
+                    'candidate)
+                  id))
+           (rt1 (raftnodert-with-leader-hint
+                  (raftnodert-with-votes (raftnodert-with-st rt st1) (put (make-map) id t))
+                  -1)))
+      (broadcast-vote rt1 0)
+      (maybe-win rt1)))
+
+  ;; Record that a peer acknowledged leadership for a heartbeat round in the current term.
+  (def- note-ack ((rt RaftNodeRt) (peer i64) (round i64)) -> RaftNodeRt
+    (let ((old (get-or (raftnodert-acked rt) peer 0)))
+      (if (fx> round old)
+        (raftnodert-with-acked rt (put (raftnodert-acked rt) peer round))
+        rt)))
+
+  ;; Handle one peer RPC or reply asynchronously, replying through the router where required.
+  (def- node-handle-rpc ((rt RaftNodeRt) (from i64) (rpc RaftRpc)) -> RaftNodeRt !actors
+    (let* ((st (raftnodert-st rt))
+           (cur (raftnodestate-term st))
+           (n (raftnodert-n rt)))
+      (match rpc
+        ((RpcVoteReq term last-index last-term)
+         (let ((r (raft-request-vote st from term last-term last-index)))
+           (rt-send rt from (RpcVoteResp (raftnodestate-term (car r)) (cdr r)))
+           (let ((rt1 (raftnodert-with-st rt (car r))))
+             (if (cdr r) (raftnodert-with-idle rt1 0) rt1))))
+        ((RpcVoteResp term granted)
+         (let* ((r (raft-handle-vote-reply st term granted))
+                (rt1 (raftnodert-with-st rt (car r))))
+           (if (cdr r)
+             (maybe-win (raftnodert-with-votes rt1 (put (raftnodert-votes rt1) from t)))
+             rt1)))
+        ((RpcAppendReq term prev-index prev-term entries leader-commit round)
+         (let* ((r (raft-append-entries st term prev-index prev-term entries leader-commit))
+                (st1 (car r))
+                (ok (cdr r))
+                (match-idx (if ok (fx+ prev-index (len entries)) (raftnodestate-last-index st1)))
+                (rt1 (raftnodert-with-st rt st1)))
+           (rt-send rt from (RpcAppendResp (raftnodestate-term st1) ok match-idx round))
+           (if (fx>= term cur) (raftnodert-with-idle (raftnodert-with-leader-hint rt1 from) 0) rt1)))
+        ((RpcAppendResp term success match-idx round)
+         (let* ((st1 (append-reply-core st from term success match-idx n))
+                (rt1 (raftnodert-with-st rt st1))
+                (current (and (fx= term cur) (eq (raftnodestate-role st1) 'leader))))
+           (if (not current)
+             rt1
+             (let ((rt2 (note-ack rt1 from round)))
+               (if (or (not success)
+                       (fx< (get-or (raftnodestate-match-index st1) from 0)
+                            (raftnodestate-last-index st1)))
+                 (rt-send rt2 from (replicate-rpc st1 from (raftnodert-round rt2)))
+                 t)
+               rt2))))
+        ((RpcSnapReq term last-index last-term kv round)
+         (let* ((r (raft-install-snapshot st term last-index last-term kv))
+                (st1 (car r))
+                (rt1 (raftnodert-with-st rt st1)))
+           (rt-send rt from (RpcSnapResp (raftnodestate-term st1) (cdr r) last-index round))
+           (if (fx>= term cur) (raftnodert-with-idle (raftnodert-with-leader-hint rt1 from) 0) rt1)))
+        ((RpcSnapResp term success last-index round)
+         (let* ((st1 (snapshot-reply-core st from term success last-index n))
+                (rt1 (raftnodert-with-st rt st1))
+                (current (and (fx= term cur) (eq (raftnodestate-role st1) 'leader))))
+           (if (not current)
+             rt1
+             (let ((rt2 (note-ack rt1 from round)))
+               (if (fx< (get-or (raftnodestate-match-index st1) from 0)
+                        (raftnodestate-last-index st1))
+                 (rt-send rt2 from (replicate-rpc st1 from (raftnodert-round rt2)))
+                 t)
+               rt2)))))))
+
+  ;; Accept a client write or ReadIndex read on the leader, or redirect with the leader hint.
+  (def- node-handle-client ((rt RaftNodeRt) (reply-to (pid RaftReplyMsg)) (ref i64)
+                            (req RaftClientReq)) -> RaftNodeRt !actors
+    (let ((st (raftnodert-st rt)))
+      (if (not (eq (raftnodestate-role st) 'leader))
+        (progn
+          (send reply-to (RaftReply ref (ResNotLeader (raftnodert-leader-hint rt))))
+          rt)
+        (match req
+          ((ClientWrite cmd)
+           (let* ((st1 (raft-client-append st cmd))
+                  (idx (raftnodestate-last-index st1))
+                  (pw (make-raftpendwrite (raftnodestate-term st1) reply-to ref))
+                  (rt1 (raftnodert-with-pend-w (raftnodert-with-st rt st1)
+                         (put (raftnodert-pend-w rt) idx pw))))
+             (broadcast-append rt1 0)
+             rt1))
+          ((ClientRead key)
+           (let* ((round (fx+ (raftnodert-round rt) 1))
+                  (pr (make-raftpendread round reply-to ref key)))
+             (leader-round
+               (raftnodert-with-pend-r rt (cons pr (raftnodert-pend-r rt))))))))))
+
+  ;; Reply to pending writes whose indices were just applied, confirming only entries whose
+  ;; committed term matches the term in which the client's command was appended.
+  (def- answer-writes ((rt RaftNodeRt) (results (list (pair i64 bool)))) -> RaftNodeRt !actors
+    (if (null results)
+      rt
+      (let* ((idx (car (car results)))
+             (ok (cdr (car results)))
+             (pend (raftnodert-pend-w rt)))
+        (if (not (has pend idx))
+          (answer-writes rt (cdr results))
+          (let ((pw (get pend idx)))
+            (send (raftpendwrite-reply-to pw)
+              (RaftReply (raftpendwrite-ref pw)
+                (ResBool (and ok (fx= (raft-term-at (raftnodert-st rt) idx)
+                                      (raftpendwrite-term pw))))))
+            (answer-writes (raftnodert-with-pend-w rt (del pend idx)) (cdr results)))))))
+
+  ;; Report every pending write in keys as not acknowledged (leadership lost or replica crashed).
+  (def- fail-writes ((keys (list i64)) (pend (map i64 RaftPendWrite))) -> bool !actors
+    (if (null keys)
+      t
+      (let ((pw (get pend (car keys))))
+        (send (raftpendwrite-reply-to pw) (RaftReply (raftpendwrite-ref pw) (ResBool nil)))
+        (fail-writes (cdr keys) pend))))
+
+  ;; Report every pending read as unavailable after leadership loss.
+  (def- fail-reads ((reads (list RaftPendRead))) -> bool !actors
+    (if (null reads)
+      t
+      (let ((pr (car reads)))
+        (send (raftpendread-reply-to pr) (RaftReply (raftpendread-ref pr) (ResVal nil)))
+        (fail-reads (cdr reads)))))
+
+  ;; Count replicas (self included) that acknowledged a heartbeat round at least round.
+  (def- count-acked ((id i64) (n i64) (self-id i64) (acked (map i64 i64))
+                     (round i64) (acc i64)) -> i64
+    (if (fx>= id n)
+      acc
+      (count-acked (fx+ id 1) n self-id acked round
+        (if (or (fx= id self-id) (fx>= (get-or acked id 0) round)) (fx+ acc 1) acc))))
+
+  ;; Serve every pending read whose heartbeat round reached a quorum once the ReadIndex gate holds.
+  (def- answer-reads ((rt RaftNodeRt) (reads (list RaftPendRead))
+                      (keep (list RaftPendRead))) -> RaftNodeRt !actors
+    (if (null reads)
+      (raftnodert-with-pend-r rt keep)
+      (let* ((pr (car reads))
+             (st (raftnodert-st rt))
+             (ready (and (raft-read-ready st)
+                         (raft-majority
+                           (count-acked 0 (raftnodert-n rt) (raftnodestate-id st)
+                             (raftnodert-acked rt) (raftpendread-round pr) 0)
+                           (raftnodert-n rt)))))
+        (if ready
+          (let ((kv (raftnodestate-kv st))
+                (key (raftpendread-key pr)))
+            (send (raftpendread-reply-to pr)
+              (RaftReply (raftpendread-ref pr) (ResVal (if (has kv key) (get kv key) nil))))
+            (answer-reads rt (cdr reads) keep))
+          (answer-reads rt (cdr reads) (cons pr keep))))))
+
+  ;; Announce a term or role change to the router's discovery table.
+  (def- announce ((rt RaftNodeRt)) -> bool !actors
+    (let ((st (raftnodert-st rt)))
+      (send (raftnodert-router rt)
+        (RouterRole (raftnodestate-id st) (raftnodestate-term st) (raftnodestate-role st)))
+      t))
+
+  ;; After each event: commit and apply, answer or fail pending client calls, auto-compact, and
+  ;; announce term/role changes.
+  (def- node-progress ((old RaftNodeState) (rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let* ((st (advance-commit-index (raftnodert-st rt) (raftnodert-n rt)))
+           (ap (apply-collect st nil))
+           (rt1 (answer-writes (raftnodert-with-st rt (car ap)) (cdr ap)))
+           (leader (eq (raftnodestate-role (raftnodert-st rt1)) 'leader))
+           (rt2 (if leader
+                  (answer-reads rt1 (raftnodert-pend-r rt1) nil)
+                  (progn
+                    (fail-writes (map-keys (raftnodert-pend-w rt1)) (raftnodert-pend-w rt1))
+                    (fail-reads (raftnodert-pend-r rt1))
+                    (raftnodert-with-pend-r (raftnodert-with-pend-w rt1 (make-map)) nil))))
+           (st2 (raftnodert-st rt2))
+           (rt3 (if (fx>= (fx- (raftnodestate-last-applied st2) (raftnodestate-snapshot-index st2))
+                          (compact-threshold))
+                  (raftnodert-with-st rt2 (raft-compact-log st2))
+                  rt2)))
+      (if (or (not (fx= (raftnodestate-term old) (raftnodestate-term st2)))
+              (not (eq (raftnodestate-role old) (raftnodestate-role st2))))
+        (announce rt3)
+        t)
+      rt3))
+
+  ;; Crash: drop volatile leader/candidate state and pending calls while keeping persistent state.
+  (def- node-crash ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let* ((st (raftnodert-st rt))
+           (st1 (raftnodestate-with-alive (raftnodestate-with-role st 'follower) nil))
+           (rt1 (raftnodert-with-down
+                  (raftnodert-with-pend-r
+                    (raftnodert-with-pend-w (raftnodert-with-votes (raftnodert-with-st rt st1) (make-map))
+                      (make-map))
+                    nil)
+                  t)))
+      (announce rt1)
+      rt1))
+
+  ;; Restart: recover term, vote, log and snapshot; rebuild kv from the snapshot and relearn commits.
+  (def- node-restart ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let* ((st (raftnodert-st rt))
+           (snap (raftnodestate-snapshot-index st))
+           (st1 (make-raftnodestate
+                  (raftnodestate-id st) (raftnodestate-term st) 'follower
+                  (raftnodestate-voted-for st) (raftnodestate-log st)
+                  (raftnodestate-last-index st) (raftnodestate-last-term st)
+                  snap snap snap (raftnodestate-snapshot-term st)
+                  (raftnodestate-snapshot-kv st) (raftnodestate-snapshot-kv st)
+                  (make-map) (make-map) t))
+           (rt1 (raftnodert-with-idle
+                  (raftnodert-with-leader-hint
+                    (raftnodert-with-acked (raftnodert-with-down (raftnodert-with-st rt st1) nil)
+                      (make-map))
+                    -1)
+                  0)))
+      (announce rt1)
+      rt1))
+
+  ;; Logical clock tick: leaders heartbeat; followers and candidates count ticks without leader
+  ;; contact and start an election once the staggered timeout elapses.
+  (def- node-tick ((rt RaftNodeRt)) -> RaftNodeRt !actors
+    (let ((st (raftnodert-st rt))
+          (idle (fx+ (raftnodert-idle rt) 1)))
+      (cond
+        ((eq (raftnodestate-role st) 'leader) (leader-round rt))
+        ((fx>= idle (election-ticks st (raftnodert-n rt)))
+         (start-election (raftnodert-with-idle rt 0)))
+        (t (raftnodert-with-idle rt idle)))))
+
+  ;; Stop the private ticker actor, if one was started.
+  (def- stop-ticker ((rt RaftNodeRt)) -> sym !actors
+    (let ((tk (raftnodert-ticker rt)))
+      (if (null tk) 'stopped (progn (send tk (TickStop)) 'stopped))))
+
+  ;; Private ticker actor: sends one NodeTick per period until told to stop.
+  (def- tick-loop ((node (pid RaftNodeMsg))) -> sym !actors
+    (recv-match
+      ((TickStop) 'stopped)
+      ((:after (tick-ms))
+       (send node (NodeTick))
+       (tick-loop node))))
+
+  ;; Crashed replica loop: no timers; drops RPCs and client calls until restarted or stopped.
+  (def- node-down-loop ((rt RaftNodeRt)) -> sym !actors
+    (recv-match
+      ((NodeRestart) (node-loop (node-restart rt)))
+      ((NodeInspect reply-to ref)
+       (send reply-to (RaftReply ref (ResState (raftnodert-st rt))))
+       (node-down-loop rt))
+      ((NodeCompact reply-to ref)
+       (send reply-to (RaftReply ref (ResBool nil)))
+       (node-down-loop rt))
+      ((NodeRpc _ _) (node-down-loop rt))
+      ((NodeClient _ _ _) (node-down-loop rt))
+      ((NodeTick) (node-down-loop rt))
+      ((NodeCrash) (node-down-loop rt))
+      ((NodeStop) (stop-ticker rt))))
+
+  ;; Autonomous replica actor loop handling RPCs, client calls, timers, and fault injection.
+  (def- node-loop ((rt RaftNodeRt)) -> sym !actors
+    (let ((old (raftnodert-st rt)))
+      (recv-match
+        ((NodeRpc from rpc)
+         (node-loop (node-progress old (node-handle-rpc rt from rpc))))
+        ((NodeClient reply-to ref req)
+         (node-loop (node-progress old (node-handle-client rt reply-to ref req))))
+        ((NodeInspect reply-to ref)
+         (send reply-to (RaftReply ref (ResState (raftnodert-st rt))))
+         (node-loop rt))
+        ((NodeCompact reply-to ref)
+         (let ((st1 (raft-compact-log (raftnodert-st rt))))
+           (send reply-to (RaftReply ref (ResBool (fx> (raftnodestate-snapshot-index st1) 0))))
+           (node-loop (raftnodert-with-st rt st1))))
+        ((NodeCrash) (node-down-loop (node-crash rt)))
+        ((NodeRestart) (node-loop rt))
+        ((NodeTick) (node-loop (node-progress old (node-tick rt))))
+        ((NodeStop) (stop-ticker rt)))))
+
+  ;; Replica actor entry: start the private ticker, then run the event loop (no idle :after timers).
+  (def- node-start ((rt RaftNodeRt)) -> sym !actors
+    (node-loop (raftnodert-with-ticker rt (spawn tick-loop (list (self))))))
+
+  ;; Spawn every replica actor bound to the router and return the id -> pid map.
+  (def- spawn-nodes ((id i64) (n i64) (router (pid RaftRouterMsg))
+                     (nodes (map i64 (pid RaftNodeMsg)))) -> (map i64 (pid RaftNodeMsg)) !actors
+    (if (fx>= id n)
+      nodes
+      (let* ((rt (make-raftnodert (initial-state id) n router (make-map) -1 0 (make-map)
+                   (make-map) nil nil 0 nil))
+             (p (spawn node-start (list rt))))
+        (spawn-nodes (fx+ id 1) n router (put nodes id p)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Partitionable, Chaos-Capable Transport Router
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the partition label of one node id (default 0).
+  (def- node-group ((groups (map i64 i64)) (id i64)) -> i64
+    (get-or groups id 0))
+
+  ;; Return true when a node id is in range and currently alive.
+  (def- router-alive-p ((rs RaftRouterSt) (id i64)) -> bool
+    (and (fx>= id 0) (fx< id (raftrouterst-n rs)) (get-or (raftrouterst-alive rs) id nil)))
+
+  ;; Return true when two live nodes share a partition component.
+  (def- router-link-p ((rs RaftRouterSt) (a i64) (b i64)) -> bool
+    (and (router-alive-p rs a)
+         (router-alive-p rs b)
+         (fx= (node-group (raftrouterst-groups rs) a) (node-group (raftrouterst-groups rs) b))))
+
+  ;; Count live nodes carrying one partition label.
+  (def- live-in-group ((rs RaftRouterSt) (id i64) (group i64) (acc i64)) -> i64
+    (if (fx>= id (raftrouterst-n rs))
+      acc
+      (live-in-group rs (fx+ id 1) group
+        (if (and (router-alive-p rs id) (fx= (node-group (raftrouterst-groups rs) id) group))
+          (fx+ acc 1)
+          acc))))
+
+  ;; Discovery: the highest-term live self-announced leader whose component holds a majority.
+  (def- router-best-leader ((rs RaftRouterSt) (id i64) (best i64) (best-term i64)) -> i64
+    (if (fx>= id (raftrouterst-n rs))
+      best
+      (let ((term (get-or (raftrouterst-terms rs) id 0)))
+        (if (and (router-alive-p rs id)
+                 (eq (get-or (raftrouterst-roles rs) id 'follower) 'leader)
+                 (raft-majority
+                   (live-in-group rs 0 (node-group (raftrouterst-groups rs) id) 0)
+                   (raftrouterst-n rs))
+                 (fx> term best-term))
+          (router-best-leader rs (fx+ id 1) id term)
+          (router-best-leader rs (fx+ id 1) best best-term)))))
+
+  ;; Deliver one RPC to a node when the link is currently up.
+  (def- router-deliver ((rs RaftRouterSt) (from i64) (to i64) (rpc RaftRpc)) -> bool !actors
+    (if (router-link-p rs from to)
+      (progn
+        (send (get (raftrouterst-nodes rs) to) (NodeRpc from rpc))
+        t)
+      nil))
+
+  ;; Bump one chaos statistic slot (0 forwarded, 1 dropped, 2 duplicated, 3 reordered).
+  (def- bump-stat ((rs RaftRouterSt) (slot i64)) -> RaftRouterSt
+    (let ((s (raftrouterst-stats rs)))
+      (raftrouterst-with-stats rs (put s slot (fx+ (get-or s slot 0) 1)))))
+
+  ;; Return true when a chaos period is enabled and divides the message counter.
+  (def- chaos-hit ((every i64) (counter i64)) -> bool
+    (and (fx> every 0) (fx= (fxmod counter every) 0)))
+
+  ;; Release a message held back for reordering (it is now delivered after a later message).
+  (def- release-held ((rs RaftRouterSt)) -> RaftRouterSt !actors
+    (let ((held (raftrouterst-held rs)))
+      (if (null held)
+        rs
+        (progn
+          (router-deliver rs (raftrouterst-held-from rs) (raftrouterst-held-to rs) held)
+          (raftrouterst-with-held rs nil)))))
+
+  ;; Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos.
+  (def- router-forward ((rs RaftRouterSt) (from i64) (to i64) (rpc RaftRpc)) -> RaftRouterSt !actors
+    (if (not (router-link-p rs from to))
+      (bump-stat rs 1)
+      (let* ((c (fx+ (raftrouterst-counter rs) 1))
+             (rs1 (raftrouterst-with-counter rs c)))
+        (cond
+          ((chaos-hit (raftrouterst-drop-every rs1) c)
+           (bump-stat rs1 1))
+          ((chaos-hit (raftrouterst-dup-every rs1) c)
+           (router-deliver rs1 from to rpc)
+           (router-deliver rs1 from to rpc)
+           (release-held (bump-stat (bump-stat rs1 0) 2)))
+          ((and (chaos-hit (raftrouterst-reorder-every rs1) c) (null (raftrouterst-held rs1)))
+           (raftrouterst-with-held
+             (raftrouterst-with-held-to (raftrouterst-with-held-from (bump-stat rs1 3) from) to)
+             rpc))
+          (t
+           (router-deliver rs1 from to rpc)
+           (release-held (bump-stat rs1 0)))))))
+
+  ;; Replace each listed in-range node's partition label.
+  (def- label-group ((ids (list i64)) (label i64) (groups (map i64 i64))
+                     (n i64)) -> (map i64 i64)
+    (if (null ids)
+      groups
+      (let ((id (car ids)))
+        (label-group (cdr ids) label
+          (if (and (fx>= id 0) (fx< id n)) (put groups id label) groups) n))))
+
+  ;; Set every node's partition label to one value.
+  (def- fill-groups ((id i64) (n i64) (label i64) (groups (map i64 i64))) -> (map i64 i64)
+    (if (fx>= id n)
+      groups
+      (fill-groups (fx+ id 1) n label (put groups id label))))
+
+  ;; Stop every replica actor in an id list.
+  (def- stop-nodes ((ids (list i64)) (nodes (map i64 (pid RaftNodeMsg)))) -> bool !actors
+    (if (null ids)
+      t
+      (progn
+        (send (get nodes (car ids)) (NodeStop))
+        (stop-nodes (cdr ids) nodes))))
+
+  ;; Forward a request to a node actor, or reply with the fallback result when it is absent.
+  (def- router-to-node ((rs RaftRouterSt) (id i64) (msg RaftNodeMsg)
+                        (reply-to (pid RaftReplyMsg)) (ref i64) (fallback RaftResult)) -> bool !actors
+    (if (and (fx>= id 0) (fx< id (raftrouterst-n rs)) (has (raftrouterst-nodes rs) id))
+      (send (get (raftrouterst-nodes rs) id) msg)
+      (send reply-to (RaftReply ref fallback)))
+    t)
+
+  ;; Transport router loop: blocks without timers, forwarding peer RPCs and serving controls.
+  (def- router-loop ((rs RaftRouterSt)) -> sym !actors
+    (recv-match
+      ((RouterRpc from to rpc) (router-loop (router-forward rs from to rpc)))
+      ((RouterRole id term role)
+       (router-loop
+         (raftrouterst-with-roles
+           (raftrouterst-with-terms rs (put (raftrouterst-terms rs) id term))
+           (put (raftrouterst-roles rs) id role))))
+      ((RouterAttach nodes) (router-loop (raftrouterst-with-nodes rs nodes)))
+      ((RouterNewRef reply-to)
+       (send reply-to (RaftRefReply (raftrouterst-next-ref rs)))
+       (router-loop (raftrouterst-with-next-ref rs (fx+ (raftrouterst-next-ref rs) 1))))
+      ((RouterClient reply-to ref target req)
+       (let ((tgt (if (fx>= target 0) target (router-best-leader rs 0 -1 -1))))
+         (if (router-alive-p rs tgt)
+           (router-to-node rs tgt (NodeClient reply-to ref req) reply-to ref (ResNotLeader -1))
+           (progn
+             (send reply-to (RaftReply ref (ResNotLeader -1)))
+             t))
+         (router-loop rs)))
+      ((RouterInspect reply-to ref id)
+       (router-to-node rs id (NodeInspect reply-to ref) reply-to ref (ResState nil))
+       (router-loop rs))
+      ((RouterLeader reply-to ref)
+       (send reply-to (RaftReply ref (ResLeader (router-best-leader rs 0 -1 -1))))
+       (router-loop rs))
+      ((RouterPartition reply-to ref a b)
+       (let* ((n (raftrouterst-n rs))
+              (g (label-group b 1 (label-group a 0 (fill-groups 0 n 2 (make-map)) n) n)))
+         (send reply-to (RaftReply ref (ResBool t)))
+         (router-loop (raftrouterst-with-groups rs g))))
+      ((RouterHeal reply-to ref)
+       (send reply-to (RaftReply ref (ResBool t)))
+       (router-loop (raftrouterst-with-groups rs (fill-groups 0 (raftrouterst-n rs) 0 (make-map)))))
+      ((RouterAlive reply-to ref id alive)
+       (if (and (fx>= id 0) (fx< id (raftrouterst-n rs)) (has (raftrouterst-nodes rs) id))
+         (progn
+           (send (get (raftrouterst-nodes rs) id) (if alive (NodeRestart) (NodeCrash)))
+           (send reply-to (RaftReply ref (ResBool t)))
+           (router-loop (raftrouterst-with-alive rs (put (raftrouterst-alive rs) id alive))))
+         (progn
+           (send reply-to (RaftReply ref (ResBool nil)))
+           (router-loop rs))))
+      ((RouterSnapshot reply-to ref)
+       (let ((lid (router-best-leader rs 0 -1 -1)))
+         (router-to-node rs lid (NodeCompact reply-to ref) reply-to ref (ResBool nil))
+         (router-loop rs)))
+      ((RouterChaos reply-to ref drop-every dup-every reorder-every)
+       (let* ((rs1 (raftrouterst-with-reorder-every
+                     (raftrouterst-with-dup-every
+                       (raftrouterst-with-drop-every rs drop-every)
+                       dup-every)
+                     reorder-every))
+              (rs2 (if (fx> reorder-every 0) rs1 (release-held rs1))))
+         (send reply-to (RaftReply ref (ResBool t)))
+         (router-loop rs2)))
+      ((RouterStats reply-to ref)
+       (let ((s (raftrouterst-stats rs)))
+         (send reply-to (RaftReply ref (ResStats (get-or s 0 0) (get-or s 1 0) (get-or s 2 0) (get-or s 3 0))))
+         (router-loop rs)))
+      ((RouterStop reply-to ref)
+       (stop-nodes (map-keys (raftrouterst-nodes rs)) (raftrouterst-nodes rs))
+       (send reply-to (RaftReply ref (ResBool t)))
+       'stopped)))
+
+  ;; Build the initial router state with every node alive in one component.
+  (def- initial-router-st ((n i64)) -> RaftRouterSt
+    (make-raftrouterst n (make-map) (fill-groups 0 n 0 (make-map))
+      (alive-all 0 n (make-map)) (make-map) (make-map) 1 0 0 0 0 -1 -1 nil (make-map)))
+
+  ;; Mark node ids [id, n) alive.
+  (def- alive-all ((id i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= id n) acc (alive-all (fx+ id 1) n (put acc id t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request-Correlated Client RPCs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocate a fresh cluster-unique request reference (-1 when the router is unreachable).
+  ;; A late RaftRefReply from an earlier timed-out allocation is still unique, so it is safe to use.
+  (def- new-ref ((cluster RaftCluster)) -> i64 !actors
+    (send (raftcluster-router cluster) (RouterNewRef (self)))
+    (recv-match
+      ((RaftRefReply r) r)
+      ((:after 2000) -1)))
+
+  ;; Discard queued replies to older (timed-out) requests so they never answer a later call.
+  (def- drain-stale ((ref i64)) -> bool !actors
+    (recv-match
+      ((RaftReply r _) :when (fx< r ref) (drain-stale ref))
+      ((:after 0) t)))
+
+  ;; Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+  (def- await-reply ((ref i64) (timeout-ms i64)) -> (? RaftResult) !actors
+    (let ((ms (if (fx> timeout-ms 0) timeout-ms 0)))
+      (recv-match
+        ((RaftReply r res) :when (fx= r ref) res)
+        ((:after ms) nil))))
+
+  ;; Send one correlated control request to the router and await its typed result.
+  (def- router-call ((cluster RaftCluster) (ref i64) (msg RaftRouterMsg)
+                     (timeout-ms i64)) -> (? RaftResult) !actors
+    (if (fx< ref 0)
+      nil
+      (progn
+        (drain-stale ref)
+        (send (raftcluster-router cluster) msg)
+        (await-reply ref timeout-ms))))
+
+  ;; Sleep for ms milliseconds without consuming any mailbox message.
+  (def- sleep-ms ((ms i64)) -> bool !actors
+    (recv-match
+      ((:after ms) t)))
+
+  ;; Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
+  ;; untargeted calls retry redirects while budget remains.
+  (def- client-call ((cluster RaftCluster) (target i64) (req RaftClientReq)
+                     (budget i64)) -> (? RaftResult) !actors
+    (let ((ref (new-ref cluster)))
+      (if (fx< ref 0)
+        nil
+        (progn
+          (drain-stale ref)
+          (send (raftcluster-router cluster) (RouterClient (self) ref target req))
+          (let ((res (await-reply ref budget)))
+            (cond
+              ((null res) nil)
+              ((and (fx< target 0) (fx> budget 20)
+                    (match res
+                      ((ResNotLeader _) t)
+                      (_ nil)))
+               (sleep-ms 15)
+               (client-call cluster target req (fx- budget 20)))
+              (t res)))))))
+
+  ;; Extract a boolean outcome; any other result or a timeout is nil (not acknowledged).
+  (def- result-bool ((res (? RaftResult))) -> bool
+    (if (null res)
+      nil
+      (match res
+        ((ResBool ok) ok)
+        (_ nil))))
+
+  ;; Extract a read value; redirects, timeouts and other results are nil.
+  (def- result-val ((res (? RaftResult))) -> (? str)
+    (if (null res)
+      nil
+      (match res
+        ((ResVal v) v)
+        (_ nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public Cluster & Linearizable KV API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Start n autonomous replicas plus the router and wait (up to 3 s) for an elected leader.
+  (def raft-cluster-start ((n i64)) -> RaftCluster !actors
+    (if (fx<= n 0)
+      (error "raft-cluster-start: n must be positive")
+      (let* ((router (spawn router-loop (list (initial-router-st n))))
+             (nodes (spawn-nodes 0 n router (make-map)))
+             (cluster (make-raftcluster n router)))
+        (send router (RouterAttach nodes))
+        (raft-await-leader cluster 3000)
+        cluster)))
+
+  ;; Linearizable put via the discovered leader; nil means not acknowledged within timeout-ms.
+  (def raft-kv-put ((cluster RaftCluster) (key str) (val str) (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster -1 (ClientWrite (vec 'put key val "")) timeout-ms)))
+
+  ;; Put submitted directly to one replica (fails on followers, stale or minority leaders).
+  (def raft-kv-put-on ((cluster RaftCluster) (node-id i64) (key str) (val str)
+                       (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster node-id (ClientWrite (vec 'put key val "")) timeout-ms)))
+
+  ;; Linearizable ReadIndex get via the discovered leader (nil when absent or unavailable).
+  (def raft-kv-get ((cluster RaftCluster) (key str) (timeout-ms i64)) -> (? str) !actors
+    (result-val (client-call cluster -1 (ClientRead key) timeout-ms)))
+
+  ;; ReadIndex get on one replica (nil on followers, partitioned or not-yet-ready leaders).
+  (def raft-kv-get-on ((cluster RaftCluster) (node-id i64) (key str)
+                       (timeout-ms i64)) -> (? str) !actors
+    (result-val (client-call cluster node-id (ClientRead key) timeout-ms)))
+
+  ;; Replicated delete via the discovered leader.
+  (def raft-kv-del ((cluster RaftCluster) (key str) (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster -1 (ClientWrite (vec 'del key "" "")) timeout-ms)))
+
+  ;; Replicated delete submitted directly to one replica.
+  (def raft-kv-del-on ((cluster RaftCluster) (node-id i64) (key str)
+                       (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster node-id (ClientWrite (vec 'del key "" "")) timeout-ms)))
+
+  ;; Atomic compare-and-set through the replicated log (t only when committed and matched).
+  (def raft-kv-cas ((cluster RaftCluster) (key str) (expected str) (new-val str)
+                    (timeout-ms i64)) -> bool !actors
+    (result-bool (client-call cluster -1 (ClientWrite (vec 'cas key expected new-val)) timeout-ms)))
+
+  ;; Atomic compare-and-set submitted directly to one replica.
+  (def raft-kv-cas-on ((cluster RaftCluster) (node-id i64) (key str) (expected str)
+                       (new-val str) (timeout-ms i64)) -> bool !actors
+    (result-bool
+      (client-call cluster node-id (ClientWrite (vec 'cas key expected new-val)) timeout-ms)))
+
+  ;; Split the transport into group-a, group-b, and a third group of all unlisted nodes.
+  (def raft-partition ((cluster RaftCluster) (group-a (list i64))
+                       (group-b (list i64))) -> bool !actors
+    (result-bool
+      (let ((ref (new-ref cluster))) (router-call cluster ref (RouterPartition (self) ref group-a group-b) 2000))))
+
+  ;; Restore full transport connectivity.
+  (def raft-heal ((cluster RaftCluster)) -> bool !actors
+    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterHeal (self) ref) 2000))))
+
+  ;; Crash one replica: it stops participating but keeps persistent state for restart.
+  (def raft-kill-node ((cluster RaftCluster) (id i64)) -> bool !actors
+    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterAlive (self) ref id nil) 2000))))
+
+  ;; Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
+  (def raft-restart-node ((cluster RaftCluster) (id i64)) -> bool !actors
+    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterAlive (self) ref id t) 2000))))
+
+  ;; Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
+  (def raft-set-chaos ((cluster RaftCluster) (drop-every i64) (dup-every i64)
+                       (reorder-every i64)) -> bool !actors
+    (result-bool
+      (let ((ref (new-ref cluster))) (router-call cluster ref (RouterChaos (self) ref drop-every dup-every reorder-every) 2000))))
+
+  ;; Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
+  (def raft-chaos-stats ((cluster RaftCluster)) -> (? (tuple i64 i64 i64 i64)) !actors
+    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterStats (self) ref) 2000))))
+      (if (null res)
+        nil
+        (match res
+          ((ResStats f d u r) (vec f d u r))
+          (_ nil)))))
+
+  ;; Return the discovered majority-backed leader id, or -1 while none is known.
+  (def raft-leader ((cluster RaftCluster)) -> i64 !actors
+    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterLeader (self) ref) 2000))))
+      (if (null res)
+        -1
+        (match res
+          ((ResLeader id) id)
+          (_ -1)))))
+
+  ;; Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+  (def raft-await-leader ((cluster RaftCluster) (timeout-ms i64)) -> i64 !actors
+    (let ((lid (raft-leader cluster)))
+      (if (or (fx>= lid 0) (fx<= timeout-ms 0))
+        lid
+        (progn
+          (sleep-ms 10)
+          (raft-await-leader cluster (fx- timeout-ms 10))))))
+
+  ;; Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
+  (def raft-node-state ((cluster RaftCluster) (id i64)) -> (? RaftNodeState) !actors
+    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterInspect (self) ref id) 2000))))
+      (if (null res)
+        nil
+        (match res
+          ((ResState st) st)
+          (_ nil)))))
+
+  ;; Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
+  (def raft-snapshot ((cluster RaftCluster)) -> bool !actors
+    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterSnapshot (self) ref) 2000))))
+
+  ;; Stop the router and every replica actor.
+  (def raft-cluster-stop ((cluster RaftCluster)) -> bool !actors
+    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterStop (self) ref) 2000)))))

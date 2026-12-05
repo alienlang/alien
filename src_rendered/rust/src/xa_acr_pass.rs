@@ -57,8 +57,12 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_exit_signal", "actors", 2]
         } else if (b == "__acr_rt_demonitor") {
             vec!["rt_acr_demonitor", "actors", 1]
+        } else if (b == "__acr_rt_monotonic_ns") {
+            vec!["rt_acr_monotonic_ns", "io", 1]
         } else if (b == "__acr_rt_tcp_listen") {
             vec!["rt_acr_tcp_listen", "io", 1]
+        } else if (b == "__acr_rt_tcp_listen_reuseport") {
+            vec!["rt_acr_tcp_listen_reuseport", "io", 1]
         } else if (b == "__acr_rt_tcp_accept") {
             vec!["rt_acr_tcp_accept", "io", 2]
         } else if (b == "__acr_rt_tcp_connect") {
@@ -71,6 +75,8 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_tcp_close", "io", 1]
         } else if (b == "__acr_rt_tcp6_listen") {
             vec!["rt_acr_tcp6_listen", "io", 1]
+        } else if (b == "__acr_rt_tcp6_listen_reuseport") {
+            vec!["rt_acr_tcp6_listen_reuseport", "io", 1]
         } else if (b == "__acr_rt_tcp6_connect") {
             vec!["rt_acr_tcp6_connect", "io", 3]
         } else if (b == "__acr_rt_udp_bind") {
