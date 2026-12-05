@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 184 fns, 9 structs | 100 effectful]
+% [Alien pure view (erlang) | 188 fns, 9 structs | 104 effectful]
 % effects: spawn=10
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, wirecache/0, httppoolidle/0, httppoolpending/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, wirecache/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -52,14 +52,16 @@
 %% -type httpstracked() :: httpconnmsg() | tlsstreamcmd().
 
 %% Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-%% (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
-%% socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
--type httpsreapermsg() :: list(atom() | integer() | pid()).
+%% (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+%% The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+%% the reaper spawns.
+%% -type httpsreapermsg() :: list(atom() | integer() | pid() | acr_supervisor:suppid()).
 
 %% Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
-%% list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
-%% build those commands with cons so the wire list keeps one closed-union element type.
--type httpreapermsg() :: integer() | list(atom() | integer() | pid()).
+%% list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
+%% and (list 'stop reply-to). Typed senders build those commands with cons so the wire list keeps one
+%% closed-union element type.
+%% -type httpreapermsg() :: integer() | list(atom() | integer() | pid() | acr_supervisor:suppid()).
 
 %% The manager transfers idle sockets; callers perform all connect/write/read operations.
 %% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
@@ -2806,11 +2808,12 @@ acr_http_router_typed(Routes) ->
             Method = route_method(R),
             Path = route_path(R),
             Action = route_handler(R),
+            AnyMethod = (Method =:= "*"),
             fun(Req) -> Rq = case (0 =:= 1) of
                     true -> req;
                     false -> Req
                 end,
-                case (al_truthy(route_method_ok_p(Method, maps:get(':method', Rq, nil))) andalso
+                case ((al_truthy(AnyMethod) orelse (Method =:= maps:get(':method', Rq, nil))) andalso
                     (Path =:= maps:get(':path', Rq, nil))) of
                     true -> Action(Req);
                     false -> acr_http_text(404, "Not Found")
@@ -3385,6 +3388,99 @@ reaper_await_downs(Active, DeadlineNs) ->
             end
     end.
 
+%% Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
+%% that a concurrent stop's own drain request is answered at once (this drain has just covered it).
+% local
+% !caps: !actors
+% -spec reaper_drain_finish(list(H)) -> boolean().
+reaper_drain_finish(Held) ->
+    case (Held =:= nil orelse Held =:= []) of
+        true -> true;
+        false ->
+            Msg = case (0 =:= 1) of
+                true -> held;
+                false -> al_car(Held)
+            end,
+            case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
+                true -> (al_nth(2, Msg) ! ['reaper-drained', self()]);
+                false -> (self() ! Msg)
+            end,
+            reaper_drain_finish(al_cdr(Held))
+    end.
+
+%% Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
+%% 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
+%% twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
+%% exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+%% Returns the updated active map.
+% local
+% !caps: (!io !actors)
+% -spec reaper_drain(#{pid() => integer()}, integer(), list(A), integer(), list(H)) -> #{pid() => integer()}.
+reaper_drain(Active, Pending, Acked, DeadlineNs, Held) ->
+    RemMs = al_div((DeadlineNs - sys_time_ns()), 1000000),
+    case ((Pending =< 0) orelse (RemMs =< 0)) of
+        true ->
+            reaper_drain_finish(lists:reverse(Held)),
+            Active;
+        false ->
+            Got = receive AlMsg_1 -> AlMsg_1 after RemMs -> nil end,
+            case (Got =:= nil orelse Got =:= []) of
+                true ->
+                    reaper_drain_finish(lists:reverse(Held)),
+                    Active;
+                false ->
+                    Msg = al_cdr(Got),
+                    case (is_number(Msg) andalso (not is_float(Msg))) of
+                        true -> acr_net:acr_tcp_close(Msg),
+                        reaper_drain(Active, Pending, Acked, DeadlineNs, Held);
+                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso
+                            ((al_car(Msg) =:= accept) orelse (al_car(Msg) =:= 'accept-fd'))) of
+                            true -> acr_net:acr_tcp_close(al_nth(1, Msg)),
+                            reaper_drain(Active, Pending, Acked, DeadlineNs, Held);
+                            false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drained)) of
+                                true -> From = al_nth(1, Msg),
+                                case al_truthy(member(From, Acked)) of
+                                    true -> reaper_drain(Active, Pending, Acked, DeadlineNs, Held);
+                                    false -> reaper_drain(Active, al_wrap((Pending - 1)), al_cons(From, Acked), DeadlineNs, Held)
+                                end;
+                                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
+                                    true -> Cpid = al_nth(1, Msg),
+                                    reaper_drain(
+                                        case maps:is_key(Cpid, Active) of
+                                            true -> maps:remove(Cpid, Active);
+                                            false -> Active
+                                        end,
+                                        Pending,
+                                        Acked,
+                                        DeadlineNs,
+                                        Held
+                                    );
+                                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
+                                        true -> Cpid_1 = al_nth(1, Msg),
+                                        case maps:is_key(Cpid_1, Active) of
+                                            true ->
+                                                Cfd = maps:get(Cpid_1, Active, nil),
+                                                case ((not (al_nth(2, Msg) =:= normal)) andalso (Cfd >= 0)) of
+                                                    true -> acr_net:acr_tcp_close(Cfd);
+                                                    false -> nil
+                                                end,
+                                                reaper_drain(maps:remove(Cpid_1, Active), Pending, Acked, DeadlineNs, Held);
+                                            false -> reaper_drain(Active, Pending, Acked, DeadlineNs, Held)
+                                        end;
+                                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'track-writer')) of
+                                            true -> Wpid = al_nth(1, Msg),
+                                            erlang:monitor(process, Wpid),
+                                            reaper_drain(al_put(Active, Wpid, -1), Pending, Acked, DeadlineNs, Held);
+                                            false -> reaper_drain(Active, Pending, Acked, DeadlineNs, al_cons(Msg, Held))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 %% and immediately closes any client fd whose connection actor crashed before normal cleanup.
 % local
@@ -3421,29 +3517,56 @@ conn_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
                             conn_reaper_loop(Handler, Cfg, ReaperSelf, maps:remove(Cpid_3, Active));
                         false -> conn_reaper_loop(Handler, Cfg, ReaperSelf, Active)
                     end;
-                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
-                        true -> reaper_kill_all(Active, maps:keys(Active)),
-                        reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
-                        (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
-                        stopped;
-                        false -> conn_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
+                        true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
+                        (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
+                        conn_reaper_loop(Handler, Cfg, ReaperSelf, NextActive_1);
+                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
+                            true -> reaper_kill_all(Active, maps:keys(Active)),
+                            reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
+                            (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
+                            stopped;
+                            false -> conn_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                        end
                     end
                 end
             end
         end
     end.
 
-%% Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+%% True once listener handle lfd has been closed (acr-http-stop closes every listener before its acceptors drain).
+%% A zero-byte read only borrows the handle, never touching the socket: "" while it is open, nil once closed.
+% local
+% !caps: !io
+% -spec listener_closed_p(integer()) -> boolean().
+listener_closed_p(Lfd) ->
+    al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)).
+
+%% A drained acceptor holds no socket and only waits for the supervisor to terminate it.
+% local
+% !caps: !actors
+% -spec acceptor_park() -> atom().
+acceptor_park() ->
+    _M = receive AlMsg_1 -> AlMsg_1 end,
+    acceptor_park().
+
+%% Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. It drains on its own
+%% once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
+%% the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
 % local
 % !caps: (!io !actors)
 % -spec accept_loop_actor(integer(), pid(), integer()) -> atom().
 accept_loop_actor(Lfd, Reaper, PollMs) ->
     Cfd = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
     case (not (Cfd =:= nil orelse Cfd =:= [])) of
-        true -> (Reaper ! Cfd);
-        false -> nil
-    end,
-    accept_loop_actor(Lfd, Reaper, PollMs).
+        true -> (Reaper ! Cfd),
+        accept_loop_actor(Lfd, Reaper, PollMs);
+        false -> case al_truthy(listener_closed_p(Lfd)) of
+            true -> (Reaper ! [drained | [self()]]),
+            acceptor_park();
+            false -> accept_loop_actor(Lfd, Reaper, PollMs)
+        end
+    end.
 
 %% Closes every listener acquired by this server, including partial groups on bind failure.
 % local
@@ -3539,7 +3662,7 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
                     Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
                     Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, 0),
                     SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
-                    Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper}),
+                    Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => al_len(AcceptListeners)}),
                     receive
                         ['sup-ready', P, _] when (P =:= SupPid) -> Handle
                     after 5000 ->
@@ -3606,7 +3729,10 @@ acr_http_port(Handle) ->
     end,
     maps:get(':port', H, nil).
 
-%% Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+%% Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+%% Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
+%% learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
+%% accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
 % !caps: (!io !actors)
 % -spec acr_http_stop(#{atom() => V}) -> boolean().
 acr_http_stop(Handle0) ->
@@ -3618,19 +3744,32 @@ acr_http_stop(Handle0) ->
     Lfd = maps:get(':lfd', Handle, nil),
     Reaper = maps:get(':reaper', Handle, nil),
     Me = self(),
-    (SupPid ! [stop, Me]),
+    (Reaper ! [
+    drain,
+    case maps:is_key(':acceptors', Handle) of
+        true -> maps:get(':acceptors', Handle, nil);
+        false -> 1
+    end,
+    Me
+]),
     case maps:is_key(':listeners', Handle) of
         true -> close_http_listeners(maps:get(':listeners', Handle, nil));
         false -> acr_net:acr_tcp_close(Lfd)
     end,
+    receive
+        ['reaper-drained', P] when (P =:= Reaper) -> true
+    after 5000 ->
+        nil
+    end,
+    (SupPid ! [stop, Me]),
     AcceptorsStopped = receive
-        ['sup-stopped', P] when (P =:= SupPid) -> true
+        ['sup-stopped', P_1] when (P_1 =:= SupPid) -> true
     after 5000 ->
         nil
     end,
     (Reaper ! [stop, Me]),
     ReaperStopped = receive
-        ['reaper-stopped', P_1] when (P_1 =:= Reaper) -> true
+        ['reaper-stopped', P_2] when (P_2 =:= Reaper) -> true
     after 5000 ->
         nil
     end,
@@ -3951,12 +4090,17 @@ https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
                             https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
                         false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
                     end;
-                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
-                        true -> reaper_kill_all(Active, maps:keys(Active)),
-                        https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
-                        (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
-                        stopped;
-                        false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
+                        true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
+                        (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
+                        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive_1);
+                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
+                            true -> reaper_kill_all(Active, maps:keys(Active)),
+                            https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
+                            (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
+                            stopped;
+                            false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                        end
                     end
                 end
             end
@@ -3965,17 +4109,21 @@ https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
 
 %% Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
 %% happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
-%% cannot hold up every other connection for the handshake timeout.
+%% cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
 % local
 % !caps: (!io !actors)
 % -spec https_accept_loop_actor(integer(), pid(), integer()) -> atom().
 https_accept_loop_actor(Lfd, Reaper, PollMs) ->
     Cfd = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
     case (not (Cfd =:= nil orelse Cfd =:= [])) of
-        true -> (Reaper ! ['accept-fd' | [Cfd]]);
-        false -> nil
-    end,
-    https_accept_loop_actor(Lfd, Reaper, PollMs).
+        true -> (Reaper ! ['accept-fd' | [Cfd]]),
+        https_accept_loop_actor(Lfd, Reaper, PollMs);
+        false -> case al_truthy(listener_closed_p(Lfd)) of
+            true -> (Reaper ! [drained | [self()]]),
+            acceptor_park();
+            false -> https_accept_loop_actor(Lfd, Reaper, PollMs)
+        end
+    end.
 
 %% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 % local
@@ -4004,7 +4152,7 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             after 5000 ->
                 timeout
             end,
-            hrec(#{':lfd' => Lfd, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper})
+            hrec(#{':lfd' => Lfd, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => 1})
     end.
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.

@@ -101,15 +101,17 @@
   (type HttpsTracked (or HttpConnMsg TlsStreamCmd))
 
   ;; Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-  ;; (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
-  ;; socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
+  ;; (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+  ;; The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+  ;; the reaper spawns.
   (type HttpsReaperMsg
-    (list (or sym i64 (pid HttpsTracked) (pid TlsStreamCmd) (pid sup/SupNotice))))
+    (list (or sym i64 (pid HttpsTracked) (pid TlsStreamCmd) (pid sup/SupNotice) sup/SupPid)))
 
   ;; Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
-  ;; list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
-  ;; build those commands with cons so the wire list keeps one closed-union element type.
-  (type HttpReaperMsg (or i64 (list (or sym i64 (pid HttpConnMsg) (pid sup/SupNotice)))))
+  ;; list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
+  ;; and (list 'stop reply-to). Typed senders build those commands with cons so the wire list keeps one
+  ;; closed-union element type.
+  (type HttpReaperMsg (or i64 (list (or sym i64 (pid HttpConnMsg) (pid sup/SupNotice) sup/SupPid))))
 
   ;; The manager transfers idle sockets; callers perform all connect/write/read operations.
   (data HttpPoolCmd
@@ -1647,11 +1649,12 @@
   (def (acr-http-router-typed v w !e) ((routes (list (Route v w !e))))
                                       -> (fn ((map sym v)) (map sym w) !e) (!io !actors !e)
     (if (and (not (null routes)) (null (cdr routes)) (not (Route-prefix (car routes))))
-      ;; A one-entry exact table needs no hashing or route index indirection.
-      (let* ((r (car routes)) (method (Route-method r)) (path (Route-path r)) (action (Route-handler r)))
+      ;; A one-entry exact table needs no hashing or route index indirection; its wildcard test is decided once.
+      (let* ((r (car routes)) (method (Route-method r)) (path (Route-path r)) (action (Route-handler r))
+             (any-method (equal method "*")))
         (lambda ((req (map sym v))) -> (map sym w)
           (let ((rq (if (fx= 0 1) 'req req)))
-            (if (and (route-method-ok-p method (get rq ':method)) (equal path (get rq ':path)))
+            (if (and (or any-method (equal method (get rq ':method))) (equal path (get rq ':path)))
               (funcall action req)
               (acr-http-text 404 "Not Found")))))
       (let* ((table (index-routes routes 0 (map) nil)) (exact (car table)) (dynamic (cdr table))
@@ -1936,6 +1939,60 @@
                   (t
                    (reaper-await-downs active deadline-ns))))))))))
 
+  ;; Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
+  ;; that a concurrent stop's own drain request is answered at once (this drain has just covered it).
+  (def- (reaper-drain-finish h) ((held (list h))) -> bool !actors
+    (if (null held)
+      t
+      (let ((msg (if (fx= 0 1) 'held (car held))))
+        (if (and (pairp msg) (eq (car msg) 'drain))
+          (send (nth 2 msg) (list 'reaper-drained (self)))
+          (send (self) msg))
+        (reaper-drain-finish (cdr held)))))
+
+  ;; Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
+  ;; 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
+  ;; twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
+  ;; exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+  ;; Returns the updated active map.
+  (def- (reaper-drain m a h) ((active (map (pid m) i64)) (pending i64) (acked (list a)) (deadline-ns i64)
+                              (held (list h))) -> (map (pid m) i64) (!io !actors)
+    (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+      (if (or (fx<= pending 0) (fx<= rem-ms 0))
+        (progn (reaper-drain-finish (reverse held)) active)
+        (let ((got (recv-timeout rem-ms)))
+          (if (null got)
+            (progn (reaper-drain-finish (reverse held)) active)
+            (let ((msg (cdr got)))
+              (cond
+                ((and (numberp msg) (not (f64p msg)))
+                 (net/acr-tcp-close msg)
+                 (reaper-drain active pending acked deadline-ns held))
+                ((and (pairp msg) (or (eq (car msg) 'accept) (eq (car msg) 'accept-fd)))
+                 (net/acr-tcp-close (nth 1 msg))
+                 (reaper-drain active pending acked deadline-ns held))
+                ((and (pairp msg) (eq (car msg) 'drained))
+                 (let ((from (nth 1 msg)))
+                   (if (member from acked)
+                     (reaper-drain active pending acked deadline-ns held)
+                     (reaper-drain active (fx- pending 1) (cons from acked) deadline-ns held))))
+                ((and (pairp msg) (eq (car msg) 'closed))
+                 (let ((cpid (nth 1 msg)))
+                   (reaper-drain (if (has active cpid) (del active cpid) active) pending acked deadline-ns held)))
+                ((and (pairp msg) (eq (car msg) 'down))
+                 (let ((cpid (nth 1 msg)))
+                   (if (has active cpid)
+                     (let ((cfd (get active cpid)))
+                       (if (and (not (eq (nth 2 msg) 'normal)) (fx>= cfd 0)) (net/acr-tcp-close cfd) nil)
+                       (reaper-drain (del active cpid) pending acked deadline-ns held))
+                     (reaper-drain active pending acked deadline-ns held))))
+                ((and (pairp msg) (eq (car msg) 'track-writer))
+                 (let ((wpid (nth 1 msg)))
+                   (monitor wpid)
+                   (reaper-drain (put active wpid -1) pending acked deadline-ns held)))
+                (t
+                 (reaper-drain active pending acked deadline-ns (cons msg held))))))))))
+
   ;; Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
   ;; and immediately closes any client fd whose connection actor crashed before normal cleanup.
   (def- (conn-reaper-loop v w !e) ((handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
@@ -1967,6 +2024,10 @@
                  nil)
                (conn-reaper-loop handler cfg reaper-self (del active cpid)))
              (conn-reaper-loop handler cfg reaper-self active))))
+        ((and (pairp msg) (eq (car msg) 'drain))
+         (let ((next-active (reaper-drain active (nth 1 msg) nil (+ (sys-time-ns) 3000000000) nil)))
+           (send (nth 2 msg) (list 'reaper-drained reaper-self))
+           (conn-reaper-loop handler cfg reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'stop))
          (reaper-kill-all active (map-keys active))
          (reaper-await-downs active (+ (sys-time-ns) 2000000000))
@@ -1975,13 +2036,29 @@
         (t
          (conn-reaper-loop handler cfg reaper-self active)))))
 
-  ;; Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+  ;; True once listener handle lfd has been closed (acr-http-stop closes every listener before its acceptors drain).
+  ;; A zero-byte read only borrows the handle, never touching the socket: "" while it is open, nil once closed.
+  (def- listener-closed-p ((lfd i64)) -> bool !io
+    (null (net/acr-tcp-read-opt lfd 0 0)))
+
+  ;; A drained acceptor holds no socket and only waits for the supervisor to terminate it.
+  (def- acceptor-park () -> sym !actors
+    (let ((_m (recv)))
+      (acceptor-park)))
+
+  ;; Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. It drains on its own
+  ;; once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
+  ;; the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
   (def- accept-loop-actor ((lfd i64) (reaper (pid HttpReaperMsg)) (poll-ms i64)) -> sym (!io !actors)
     (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
-      (if (not (null cfd))
-        (send reaper cfd)
-        nil)
-      (accept-loop-actor lfd reaper poll-ms)))
+      (cond
+        ((not (null cfd))
+         (send reaper cfd)
+         (accept-loop-actor lfd reaper poll-ms))
+        ((listener-closed-p lfd)
+         (send reaper (cons 'drained (cons (self) nil)))
+         (acceptor-park))
+        (t (accept-loop-actor lfd reaper poll-ms)))))
 
   ;; Closes every listener acquired by this server, including partial groups on bind failure.
   (def- close-http-listeners ((listeners (list i64))) -> bool !io
@@ -2037,7 +2114,8 @@
                (reaper (spawn (lambda () (conn-reaper-loop handler cfg (self) (map))) nil))
                    (specs (http-listener-specs accept-listeners reaper poll-ms 0))
                    (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
-                   (handle (hrec (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper))))
+                   (handle (hrec (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper
+                                      ':acceptors (len accept-listeners)))))
               (recv-match
                 ((list 'sup-ready p _) :when (equal p sup-pid) handle)
                 ((:after 5000) (progn (acr-http-stop handle) nil)))))))))
@@ -2068,17 +2146,24 @@
     (let ((h (if (fx= 0 1) 'handle handle)))
       (get h ':port)))
 
-  ;; Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+  ;; Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+  ;; Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
+  ;; learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
+  ;; accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
   (def (acr-http-stop v) ((handle0 (map sym v))) -> bool (!io !actors)
     (let* ((handle (if (fx= 0 1) 'handle handle0))
            (sup-pid (get handle ':sup))
            (lfd (get handle ':lfd))
            (reaper (get handle ':reaper))
            (me (self)))
-      (send sup-pid (list 'stop me))
+      (send reaper (list 'drain (if (has handle ':acceptors) (get handle ':acceptors) 1) me))
       (if (has handle ':listeners)
         (close-http-listeners (get handle ':listeners))
         (net/acr-tcp-close lfd))
+      (recv-match
+        ((list 'reaper-drained p) :when (equal p reaper) t)
+        ((:after 5000) nil))
+      (send sup-pid (list 'stop me))
       (let ((acceptors-stopped (recv-match
                                 ((list 'sup-stopped p) :when (equal p sup-pid) t)
                                 ((:after 5000) nil))))
@@ -2317,6 +2402,10 @@
                  nil)
                (https-reaper-loop cert-der priv-seed handler cfg reaper-self (del active cpid)))
              (https-reaper-loop cert-der priv-seed handler cfg reaper-self active))))
+        ((and (pairp msg) (eq (car msg) 'drain))
+         (let ((next-active (reaper-drain active (nth 1 msg) nil (+ (sys-time-ns) 3000000000) nil)))
+           (send (nth 2 msg) (list 'reaper-drained reaper-self))
+           (https-reaper-loop cert-der priv-seed handler cfg reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'stop))
          (reaper-kill-all active (map-keys active))
          (https-reaper-await-downs active (+ (sys-time-ns) 2000000000))
@@ -2327,13 +2416,17 @@
 
   ;; Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
   ;; happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
-  ;; cannot hold up every other connection for the handshake timeout.
+  ;; cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
   (def- https-accept-loop-actor ((lfd i64) (reaper (pid HttpsReaperMsg)) (poll-ms i64)) -> sym (!io !actors)
     (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
-      (if (not (null cfd))
-        (send reaper (cons 'accept-fd (cons cfd nil)))
-        nil)
-      (https-accept-loop-actor lfd reaper poll-ms)))
+      (cond
+        ((not (null cfd))
+         (send reaper (cons 'accept-fd (cons cfd nil)))
+         (https-accept-loop-actor lfd reaper poll-ms))
+        ((listener-closed-p lfd)
+         (send reaper (cons 'drained (cons (self) nil)))
+         (acceptor-park))
+        (t (https-accept-loop-actor lfd reaper poll-ms)))))
 
   ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
   (def- (https-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
@@ -2359,7 +2452,7 @@
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
-          (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper))))))
+          (hrec (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper ':acceptors 1))))))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
   ;; Returned server handle works with acr-http-port and acr-http-stop.
