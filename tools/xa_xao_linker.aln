@@ -2644,9 +2644,7 @@
                                              um0)))
                                  (put (put mst-tr 7 um1) 8 (fx+ ptok 1))))
                               ((and (fx= depth (fx+ bdepth 4)) is-sym
-                                    (or (equal tok "!unique") (equal tok "!vec") (equal tok "!map")
-                                        (equal tok "!i64-vec") (equal tok "!f64-vec") (equal tok "!f32-vec")
-                                        (equal tok "!i32-vec") (equal tok "!u8-vec"))
+                                    (or (equal tok "!unique") (equal tok "!vec") (equal tok "!map"))
                                     (fx= (at mst-tr 8) 2))
                                (let* ((k (fx- pc 1))
                                       (um0 (at mst-tr 7))
@@ -5950,9 +5948,6 @@
     (t nil)))
 
 ;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
-;; A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
-;; 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
-;; reaching the compiler's own interface validation.
 (def xal-xif-valid-meta-p ((m str)) -> bool
   (let ((r (try-parse-lisp m)))
     (if (not (eq (at r 0) 'ok))
@@ -5982,9 +5977,7 @@
                         ((equal h "__xa_type_meta")
                          (and (fx= (xal-list-len f) 5)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
-                              (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)
-                              (xal-xif-str-list-p (nth 3 f))
-                              (fx= (xal-list-len (nth 3 f)) (nth 2 f))))
+                              (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -9158,7 +9151,7 @@
          (stub-bare "(def bare-rest (a &rest xs) nil)")
          (stub-pid "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)")
          (stub-union "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)")
-         (meta-union "(__xa_type_meta \"u\" 0 nil (or i64 str))")
+         (meta-union "(__xa_type_meta \"u\" 0 (or i64 str) nil)")
          (src-rest "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n")
          (src-rest2 "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n")
          (src-rest3 "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n")
@@ -9221,85 +9214,7 @@
                               "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change")
                              ((or (not mp1) (not mp2) (equal kp1 kp2))
                               "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change")
-                             (t (xal-run-self-test-t9b-types)))))))))))))))))
-
-;; Verify XIF1 stub validation/serialization, XSG8 arity and uniqueness scanning, and header-key invalidation for the
-;; Wave-T9B surface types: effect-parameterized struct/data/type headers and length-indexed vectors, plus a
-;; real cross-unit `(type (Handler !e) ...)` alias pulled through the XIF closure by a sibling stub.
-(def xal-run-self-test-t9b-types ()
-  (let* ((stub-eff "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) nil)")
-         (stub-vecn "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> (u8-vec 2) nil)")
-         (stub-uvecn "(def mut ((v (!f64-vec 4)) (w (!vec i64 3))) -> (!u8-vec 2) nil)")
-         (meta-eff "(__xa_type_meta \"handler\" 1 (\"!e\") (fn (i64) i64 !e))")
-         (meta-eff-bad "(__xa_type_meta \"handler\" 1 (fn (i64) i64 !e) nil)")
-         (meta-struct "(__xa_struct_meta \"router\" 1 ((h (fn (i64) i64 !e))))")
-         (src-eff "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) !e r)\n")
-         (src-eff2 "(def (route !e) ((r (Router !io)) (x i64)) -> (Router !e) !e r)\n")
-         (src-vecn "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n")
-         (src-vecn2 "(def lanes ((v (f64-vec 8)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n")
-         (src-vecn3 "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (fx+ 1 (f64-vec-len v)))\n")
-         (src-uvecn "(def mut ((v (!f64-vec 4)) (x i64)) -> i64 (f64-vec-len v))\n")
-         (src-struct "(struct (Router !e) (h (fn (i64) i64 !e)))\n")
-         (src-struct2 "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))\n")
-         (xif-txt (cat "XIF1\nT route lanes mut\n"
-                       "M " meta-eff "\n"
-                       "M " meta-struct "\n"
-                       "S route 2 " stub-eff "\n"
-                       "S lanes 2 " stub-vecn "\n"
-                       "S mut 2 " stub-uvecn "\n"))
-         (df-eff (at (xal-scan-sigs src-eff) 0))
-         (df-vecn (at (xal-scan-sigs src-vecn) 0))
-         (imap-h (put (put (put (map)
-                                0 (vec (list "handler") (list meta-eff) nil))
-                           1 (vec nil nil (list (vec "use-h" 2 "(def (use-h !e) ((f (Handler !e)) (x i64)) -> i64 !e nil)"))))
-                      2 (vec nil nil nil)))
-         (ictx-h (xal-xif-context imap-h 3 (map)))
-         (txt-h (xal-xif-text-for 2 (bytes-concat (list (bytes-u32 5) "use-h")) "" "" ictx-h))
-         (uq-uvecn (at (xal-scan-sigs src-uvecn) 8)))
-    (bind (rec perr) (xal-xif-parse xif-txt)
-      (cond
-        (perr (cat "Self-test failed: T9B interface parse: " perr))
-        ((not (and (xal-xif-valid-stub-p "route" stub-eff)
-                   (xal-xif-valid-stub-p "lanes" stub-vecn)
-                   (xal-xif-valid-stub-p "mut" stub-uvecn)
-                   (xal-xif-valid-meta-p meta-eff)
-                   (xal-xif-valid-meta-p meta-struct)))
-         "Self-test failed: XIF1 rejected a T9B effect-parameterized / length-indexed stub or meta")
-        ((xal-xif-valid-meta-p meta-eff-bad)
-         "Self-test failed: XIF1 accepted a __xa_type_meta with tparams and target swapped")
-        ((or (fx< (string-find txt-h (cat "(xif-meta " (cat meta-eff ")")) 0) 0)
-             (fx< (string-find txt-h "(xif-sig \"use-h\" 2 " 0) 0))
-         "Self-test failed: XIF closure did not pull the cross-unit (type (Handler !e) ...) alias meta")
-        ((not (and (fx= (xal-list-len (at rec 2)) 3)
-                   (equal (at (car (at rec 2)) 0) "route")
-                   (fx= (at (car (at rec 2)) 1) 2)
-                   (equal (at (car (at rec 2)) 2) stub-eff)))
-         "Self-test failed: XIF1 did not round-trip the T9B effect-parameterized stub")
-        ((not (and (fx= (map-get-or df-eff "route" -1) 2)
-                   (fx= (map-get-or df-vecn "lanes" -1) 2)))
-         "Self-test failed: XSG8 sig scan miscounted (Router !e) / (f64-vec N) parameters")
-        ((not (fx= (map-get-or uq-uvecn "mut" -1) 1))
-         "Self-test failed: XSG8 sig scan lost the unique mask of a (!f64-vec N) parameter")
-        (t
-         (bind (ke1 me1) (xal-iface-header-key src-eff "e1")
-           (bind (ke2 me2) (xal-iface-header-key src-eff2 "e2")
-             (bind (kv1 mv1) (xal-iface-header-key src-vecn "v1")
-               (bind (kv2 mv2) (xal-iface-header-key src-vecn2 "v2")
-                 (bind (kv3 mv3) (xal-iface-header-key src-vecn3 "v3")
-                   (bind (ks1 ms1) (xal-iface-header-key src-struct "s1")
-                     (bind (ks2 ms2) (xal-iface-header-key src-struct2 "s2")
-                       (cond
-                         ((or (not me1) (not me2) (equal ke1 ke2))
-                          "Self-test failed: xal-iface-header-key missed (Router !e) -> (Router !io) change")
-                         ((or (not mv1) (not mv2) (equal kv1 kv2))
-                          "Self-test failed: xal-iface-header-key missed (f64-vec 4) -> (f64-vec 8) change")
-                         ((not (and mv3 (equal kv1 kv3) (not (equal kv1 "v1"))))
-                          "Self-test failed: xal-iface-header-key changed on a length-indexed body-only edit")
-                         ((not ms1)
-                          "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free")
-                         ((or (not ms2) (equal ks1 ks2))
-                          "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change")
-                         (t nil))))))))))))))
+                             (t nil))))))))))))))))
 
 ;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 ;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips

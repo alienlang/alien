@@ -33,6 +33,31 @@
       ((pairp x) (proper-list-p (cdr x)))
       (t nil)))
 
+  ;; Returns t iff xs is a proper 1-element list.
+  (def- len1-p ((xs any)) -> bool
+    (and (pairp xs) (null (cdr xs))))
+
+  ;; Returns t iff xs is a proper 2-element list.
+  (def- len2-p ((xs any)) -> bool
+    (and (pairp xs) (pairp (cdr xs)) (null (cddr xs))))
+
+  ;; Returns t iff xs is a proper 3-element list.
+  (def- len3-p ((xs any)) -> bool
+    (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs)) (null (cdr (cddr xs)))))
+
+  ;; Pushes all elements of xs onto reversed accumulator acc-rev in O(|xs|).
+  (def- push-rev-onto ((xs any) (acc-rev any)) -> any
+    (if (null xs)
+      acc-rev
+      (push-rev-onto (cdr xs) (cons (car xs) acc-rev))))
+
+  ;; Appends two lists with zero allocation when either side is nil.
+  (def- fast-append ((a any) (b any)) -> any
+    (cond
+      ((null a) b)
+      ((null b) a)
+      (t (append a b))))
+
   ;; Returns t iff sym is a reserved boolean literal name.
   (def- reserved-name-p ((s any)) -> bool
     (or (null s) (eq s t) (eq s 'true) (eq s 'false)))
@@ -155,10 +180,10 @@
         (if (not (ok-p r))
           r
           (let* ((p (cdr r))
-                 (pname (ir/girparam-name p)))
-            (if (has seen pname)
-              (err (cat "duplicate parameter name: " pname))
-              (parse-params-loop (cdr specs) (put seen pname p) (cons p acc))))))))
+                 (psym (car (car specs))))
+            (if (has seen psym)
+              (err (cat "duplicate parameter name: " (ir/girparam-name p)))
+              (parse-params-loop (cdr specs) (put seen psym p) (cons p acc))))))))
 
   ;; Parses a single shared memory declaration (name T count) into a GirSmem.
   (def- parse-one-smem ((spec any)) -> (pair sym any)
@@ -184,13 +209,14 @@
         (if (not (ok-p r))
           r
           (let* ((s (cdr r))
+                 (ssym (car (car specs)))
                  (sname (ir/girsmem-name s)))
             (cond
-              ((has pmap sname)
+              ((has pmap ssym)
                (err (cat "duplicate name between parameter and :smem: " sname)))
-              ((has smap sname)
+              ((has smap ssym)
                (err (cat "duplicate :smem name: " sname)))
-              (t (parse-smem-loop (cdr specs) pmap (put smap sname s) (cons s acc)))))))))
+              (t (parse-smem-loop (cdr specs) pmap (put smap ssym s) (cons s acc)))))))))
 
   ;; Parses the :alias list of (ro mut) pairs into a list of (str . str).
   (def- parse-alias-loop ((specs any) (acc any)) -> (pair sym any)
@@ -284,7 +310,7 @@
               (t (err (cat ":checked option must be boolean: " (format-sexp v))))))
            (t (err (cat "unknown kernel option: " (format-sexp k)))))))))
 
-  ;; Builds initial lexical environment containing all scalar parameters.
+  ;; Builds initial symbol-keyed lexical environment containing all scalar parameters.
   (def- init-env-from-params ((params any) (env any)) -> any
     (if (null params)
       env
@@ -293,24 +319,36 @@
              (pkind (ir/girparam-kind p))
              (pty (ir/girparam-elem-ty p)))
         (if (eq pkind 'scalar)
-          (init-env-from-params (cdr params) (put env pname (list 'param pname pty)))
+          (init-env-from-params (cdr params) (put env (sym pname) (list 'param pname pty)))
           (init-env-from-params (cdr params) env)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Context and lookup helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the parameter map from parser context.
+  ;; Returns the symbol-keyed parameter map from parser context.
   (def- ctx-pmap ((ctx any)) -> any
     (car ctx))
 
-  ;; Returns the shared memory map from parser context.
+  ;; Returns the symbol-keyed shared memory map from parser context.
   (def- ctx-smap ((ctx any)) -> any
-    (cdr ctx))
+    (cadr ctx))
+
+  ;; Returns the string-keyed reserved declaration set from parser context.
+  (def- ctx-rset ((ctx any)) -> any
+    (car (cddr ctx)))
+
+  ;; Builds string-keyed reserved set of all parameter and smem names for fresh-name hygiene.
+  (def- build-rset-params ((ps any) (m any)) -> any
+    (if (null ps) m (build-rset-params (cdr ps) (put m (ir/girparam-name (car ps)) t))))
+
+  ;; Adds all smem names into string-keyed reserved set.
+  (def- build-rset-smems ((ss any) (m any)) -> any
+    (if (null ss) m (build-rset-smems (cdr ss) (put m (ir/girsmem-name (car ss)) t))))
 
   ;; Returns t iff name is reserved by a declared parameter or shared memory array.
   (def- reserved-decl-p ((ctx any) (name str)) -> bool
-    (or (has (ctx-pmap ctx) name) (has (ctx-smap ctx) name)))
+    (has (ctx-rset ctx) name))
 
   ;; Allocates a fresh alpha-renamed local name "<base>__<nid>" not colliding with any param/smem.
   (def- fresh-local-name ((ctx any) (base str) (nid i64)) -> (pair str i64)
@@ -334,7 +372,7 @@
              (tmp (car ft))
              (nid1 (cdr ft))
              (ety (ir/expr-ty e)))
-        (list (append pre (list (ir/s-let tmp ety e)))
+        (list (fast-append pre (list (ir/s-let tmp ety e)))
               (ir/e-var ety tmp)
               nid1))))
 
@@ -343,23 +381,21 @@
     (if (null later-pre)
       (list e-pre e nid)
       (let ((b (bind-if-non-lit ctx nid e-pre e)))
-        (list (append (nth 0 b) later-pre) (nth 1 b) (nth 2 b)))))
+        (list (fast-append (nth 0 b) later-pre) (nth 1 b) (nth 2 b)))))
 
   ;; Looks up a declared global slice parameter (RO or mut), rejecting smem or scalars.
   (def- lookup-global-slice ((ctx any) (sym-name any) (op-name str)) -> (pair sym any)
     (if (not (ident-sym-p sym-name))
       (err (cat op-name ": expected slice name, got " (format-sexp sym-name)))
-      (let ((sname (str sym-name)))
+      (let ((p (map-get-or (ctx-pmap ctx) sym-name nil)))
         (cond
-          ((has (ctx-smap ctx) sname)
-           (err (cat "address-space error in " op-name ": expected global slice, got shared memory " sname)))
-          ((not (has (ctx-pmap ctx) sname))
-           (err (cat op-name ": undeclared global slice " sname)))
-          (t
-            (let ((p (get (ctx-pmap ctx) sname)))
-              (if (eq (ir/girparam-kind p) 'scalar)
-                (err (cat op-name ": expected global slice, got scalar parameter " sname))
-                (ok p))))))))
+          ((not (null p))
+           (if (eq (ir/girparam-kind p) 'scalar)
+             (err (cat op-name ": expected global slice, got scalar parameter " (str sym-name)))
+             (ok p)))
+          ((has (ctx-smap ctx) sym-name)
+           (err (cat "address-space error in " op-name ": expected global slice, got shared memory " (str sym-name))))
+          (t (err (cat op-name ": undeclared global slice " (str sym-name))))))))
 
   ;; Looks up a declared mutable global slice parameter, rejecting RO slices and smem.
   (def- lookup-mut-global-slice ((ctx any) (sym-name any) (op-name str)) -> (pair sym any)
@@ -375,13 +411,12 @@
   (def- lookup-smem ((ctx any) (sym-name any) (op-name str)) -> (pair sym any)
     (if (not (ident-sym-p sym-name))
       (err (cat op-name ": expected shared memory name, got " (format-sexp sym-name)))
-      (let ((aname (str sym-name)))
+      (let ((s (map-get-or (ctx-smap ctx) sym-name nil)))
         (cond
-          ((has (ctx-smap ctx) aname)
-           (ok (get (ctx-smap ctx) aname)))
-          ((has (ctx-pmap ctx) aname)
-           (err (cat "address-space error in " op-name ": expected shared memory, got global parameter " aname)))
-          (t (err (cat op-name ": undeclared shared memory " aname)))))))
+          ((not (null s)) (ok s))
+          ((has (ctx-pmap ctx) sym-name)
+           (err (cat "address-space error in " op-name ": expected shared memory, got global parameter " (str sym-name))))
+          (t (err (cat op-name ": undeclared shared memory " (str sym-name))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Expression lowering helpers
@@ -422,10 +457,10 @@
 
   ;; Lowers a numeric binary operation (add, sub, mul, div, min, max).
   (def- lower-num-binop ((ctx any) (env any) (nid i64) (op sym) (args any) (exp-ty any)) -> (pair sym any)
-    (if (not (fx= (length args) 2))
+    (if (not (len2-p args))
       (err (cat (str op) " requires 2 arguments"))
       (let* ((op-exp (if (and (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty nil))
-             (pr (lower-pair-exprs ctx env nid (nth 0 args) (nth 1 args) op-exp)))
+             (pr (lower-pair-exprs ctx env nid (car args) (cadr args) op-exp)))
         (if (not (ok-p pr))
           pr
           (let* ((pre (nth 0 (cdr pr)))
@@ -466,22 +501,26 @@
 
   ;; Lowers n-ary + or * (requiring at least 2 operands) via left-folding.
   (def- lower-nary-binop ((ctx any) (env any) (nid i64) (op sym) (args any) (exp-ty any)) -> (pair sym any)
-    (if (fx< (length args) 2)
-      (err (cat (str op) " requires at least 2 arguments"))
-      (let ((r0 (lower-num-binop ctx env nid op (list (nth 0 args) (nth 1 args)) exp-ty)))
-        (if (not (ok-p r0))
-          r0
-          (let* ((pre0 (nth 0 (cdr r0)))
-                 (e0 (nth 1 (cdr r0)))
-                 (nid1 (nth 2 (cdr r0))))
-            (lower-nary-fold-rest ctx env nid1 op pre0 e0 (ir/expr-ty e0) (cddr args)))))))
+    (cond
+      ((or (null args) (null (cdr args)))
+       (err (cat (str op) " requires at least 2 arguments")))
+      ((null (cddr args))
+       (lower-num-binop ctx env nid op args exp-ty))
+      (t
+       (let ((r0 (lower-num-binop ctx env nid op (list (car args) (cadr args)) exp-ty)))
+         (if (not (ok-p r0))
+           r0
+           (let* ((pre0 (nth 0 (cdr r0)))
+                  (e0 (nth 1 (cdr r0)))
+                  (nid1 (nth 2 (cdr r0))))
+             (lower-nary-fold-rest ctx env nid1 op pre0 e0 (ir/expr-ty e0) (cddr args))))))))
 
   ;; Lowers an integer-only binary operation (rem, div-ceil, bit-and, bit-or, bit-xor, shl, shr).
   (def- lower-int-binop ((ctx any) (env any) (nid i64) (op sym) (args any) (exp-ty any)) -> (pair sym any)
-    (if (not (fx= (length args) 2))
+    (if (not (len2-p args))
       (err (cat (str op) " requires 2 arguments"))
       (let* ((op-exp (if (and (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty nil))
-             (pr (lower-pair-exprs ctx env nid (nth 0 args) (nth 1 args) op-exp)))
+             (pr (lower-pair-exprs ctx env nid (car args) (cadr args) op-exp)))
         (if (not (ok-p pr))
           pr
           (let* ((pre (nth 0 (cdr pr)))
@@ -499,9 +538,9 @@
 
   ;; Lowers a comparison binary operation (=, !=, <, <=, >, >=) returning bool.
   (def- lower-cmp-binop ((ctx any) (env any) (nid i64) (op sym) (allow-bool bool) (args any)) -> (pair sym any)
-    (if (not (fx= (length args) 2))
+    (if (not (len2-p args))
       (err (cat (str op) " requires 2 arguments"))
-      (let ((pr (lower-pair-exprs ctx env nid (nth 0 args) (nth 1 args) nil)))
+      (let ((pr (lower-pair-exprs ctx env nid (car args) (cadr args) nil)))
         (if (not (ok-p pr))
           pr
           (let* ((pre (nth 0 (cdr pr)))
@@ -519,7 +558,7 @@
 
   ;; Lowers a unary operation with kind 'num, 'signed-or-float, 'int, 'float, 'f32, or 'bool.
   (def- lower-unop ((ctx any) (env any) (nid i64) (op sym) (kind sym) (args any) (exp-ty any)) -> (pair sym any)
-    (if (not (fx= (length args) 1))
+    (if (not (len1-p args))
       (err (cat (str op) " requires 1 argument"))
       (let* ((arg-exp (cond
                         ((eq kind 'bool) 'bool)
@@ -532,7 +571,7 @@
                               (or (ir/signed-int-ty-p exp-ty) (ir/float-ty-p exp-ty)))
                          exp-ty)
                         (t nil)))
-             (r (lower-expr ctx env nid (nth 0 args) arg-exp)))
+             (r (lower-expr ctx env nid (car args) arg-exp)))
         (if (not (ok-p r))
           r
           (let* ((pre (nth 0 (cdr r)))
@@ -553,9 +592,9 @@
 
   ;; Lowers a unary conversion operator requiring exact operand type src-ty and producing dst-ty.
   (def- lower-cvt-unop ((ctx any) (env any) (nid i64) (op sym) (src-ty sym) (dst-ty sym) (args any)) -> (pair sym any)
-    (if (not (fx= (length args) 1))
+    (if (not (len1-p args))
       (err (cat (str op) " requires 1 argument"))
-      (let ((r (lower-expr ctx env nid (nth 0 args) src-ty)))
+      (let ((r (lower-expr ctx env nid (car args) src-ty)))
         (if (not (ok-p r))
           r
           (let* ((pre (nth 0 (cdr r)))
@@ -844,15 +883,17 @@
                               (let ((sb (seq-bind-before ctx nid2 i-pre i-e v-pre)))
                                 (ok (list (nth 0 sb) sname ety (nth 1 sb) v-e (nth 2 sb))))))))))))))))))
 
-  ;; Lowers an expression-position body sequence (stmts..., final-expr).
-  (def- lower-expr-body ((ctx any) (env any) (nid i64) (forms any) (exp-ty any) (acc-pre any)) -> (pair sym any)
+  ;; Lowers an expression-position body sequence (stmts..., final-expr) in O(N) via reversed accumulator.
+  (def- lower-expr-body ((ctx any) (env any) (nid i64) (forms any) (exp-ty any) (acc-pre-rev any)) -> (pair sym any)
     (cond
       ((null forms) (err "empty expression body"))
       ((null (cdr forms))
        (let ((r (lower-expr ctx env nid (car forms) exp-ty)))
          (if (not (ok-p r))
            r
-           (ok (list (append acc-pre (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
+           (ok (list (reverse (push-rev-onto (nth 0 (cdr r)) acc-pre-rev))
+                     (nth 1 (cdr r))
+                     (nth 2 (cdr r)))))))
       (t
         (let ((sr (lower-stmt ctx env nid (car forms))))
           (if (not (ok-p sr))
@@ -862,7 +903,7 @@
                              (nth 1 (cdr sr))
                              (cdr forms)
                              exp-ty
-                             (append acc-pre (nth 0 (cdr sr)))))))))
+                             (push-rev-onto (nth 0 (cdr sr)) acc-pre-rev)))))))
 
   ;; Lowers a single DSL expression into (ok (list pre-stmts gir-expr next-id)).
   (def- lower-expr ((ctx any) (env any) (nid i64) (form any) (exp-ty any)) -> (pair sym any)
@@ -871,147 +912,72 @@
        (ok (list nil (ir/e-lit 'bool 0) nid)))
       ((or (eq form t) (eq form 'true))
        (ok (list nil (ir/e-lit 'bool 1) nid)))
-      ((numberp form)
-       (let ((r (parse-int-lit form exp-ty)))
-         (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
+      ((symbolp form)
+       (let ((entry (map-get-or env form nil)))
+         (cond
+           ((not (null entry))
+            (ok (list nil (ir/e-var (nth 2 entry) (nth 1 entry)) nid)))
+           ((has (ctx-pmap ctx) form)
+            (err (cat "cannot use slice parameter as scalar value: " (str form))))
+           ((has (ctx-smap ctx) form)
+            (err (cat "cannot use shared memory array as scalar value: " (str form))))
+           (t (err (cat "undeclared variable: " (str form)))))))
       ((f64p form)
        (let ((r (parse-float-lit form exp-ty)))
          (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
-      ((symbolp form)
-       (let ((name (str form)))
-         (cond
-           ((has env name)
-            (let ((entry (get env name)))
-              (ok (list nil (ir/e-var (nth 2 entry) (nth 1 entry)) nid))))
-           ((has (ctx-pmap ctx) name)
-            (err (cat "cannot use slice parameter as scalar value: " name)))
-           ((has (ctx-smap ctx) name)
-            (err (cat "cannot use shared memory array as scalar value: " name)))
-           (t (err (cat "undeclared variable: " name))))))
-      ((not (proper-list-p form))
+      ((numberp form)
+       (let ((r (parse-int-lit form exp-ty)))
+         (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
+      ((not (pairp form))
        (err (cat "malformed expression: " (format-sexp form))))
-      ((null form)
-       (ok (list nil (ir/e-lit 'bool 0) nid)))
       ((not (symbolp (car form)))
        (err (cat "expression head must be a symbol: " (format-sexp form))))
       (t
-        (let ((hd (car form))
-              (args (cdr form)))
-          (cond
-            ((eq hd 'ptx-raw)
-             (err "ptx-raw is not permitted in the verified portable profile"))
-            ((ir/coord-valid-p hd)
-             (if (null args)
-               (ok (list nil (ir/e-coord hd) nid))
-               (err (cat (str hd) " takes 0 arguments"))))
-            ((eq hd 'len)
-             (if (not (fx= (length args) 1))
-               (err "len requires 1 argument")
-               (let ((pr (lookup-global-slice ctx (nth 0 args) "len")))
-                 (if (not (ok-p pr))
-                   pr
-                   (ok (list nil (ir/e-slice-len (ir/girparam-name (cdr pr))) nid))))))
-            ((eq hd 'at)
-             (if (not (fx= (length args) 2))
-               (err "at requires 2 arguments: (at slice idx)")
-               (let ((pr (lookup-global-slice ctx (nth 0 args) "at")))
-                 (if (not (ok-p pr))
-                   pr
-                   (let* ((p (cdr pr))
-                          (ri (lower-expr ctx env nid (nth 1 args) 'i64)))
-                     (if (not (ok-p ri))
-                       ri
-                       (let* ((i-pre (nth 0 (cdr ri)))
-                              (i-e (nth 1 (cdr ri)))
-                              (nid1 (nth 2 (cdr ri))))
-                         (if (not (eq (ir/expr-ty i-e) 'i64))
-                           (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e))))
-                           (ok (list i-pre
-                                     (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
-                                     nid1))))))))))
-            ((eq hd 'shared-at)
-             (if (not (fx= (length args) 2))
-               (err "shared-at requires 2 arguments: (shared-at smem idx)")
-               (let ((sr (lookup-smem ctx (nth 0 args) "shared-at")))
-                 (if (not (ok-p sr))
-                   sr
-                   (let* ((s (cdr sr))
-                          (ri (lower-expr ctx env nid (nth 1 args) 'i32)))
-                     (if (not (ok-p ri))
-                       ri
-                       (let* ((i-pre (nth 0 (cdr ri)))
-                              (i-e (nth 1 (cdr ri)))
-                              (nid1 (nth 2 (cdr ri))))
-                         (if (not (eq (ir/expr-ty i-e) 'i32))
-                           (err (cat "shared-at index must be i32, got " (str (ir/expr-ty i-e))))
-                           (ok (list i-pre
-                                     (ir/e-load-shared (ir/girsmem-elem-ty s) (ir/girsmem-name s) i-e)
-                                     nid1))))))))))
-            ((eq hd 'atomic-add)
-             (let ((ar (lower-atomic-parts ctx env nid args)))
-               (if (not (ok-p ar))
-                 ar
-                 (let ((parts (cdr ar)))
-                   (ok (list (nth 0 parts)
-                             (ir/e-atomic-add (nth 2 parts) (nth 1 parts) (nth 3 parts) (nth 4 parts))
-                             (nth 5 parts)))))))
-            ((eq hd 'warp-shfl-down) (lower-shfl ctx env nid t args exp-ty))
-            ((eq hd 'warp-shfl-xor) (lower-shfl ctx env nid nil args exp-ty))
-            ((eq hd '+) (lower-nary-binop ctx env nid 'add args exp-ty))
-            ((eq hd '*) (lower-nary-binop ctx env nid 'mul args exp-ty))
-            ((eq hd '-)
-             (cond
-               ((fx= (length args) 1) (lower-unop ctx env nid 'neg 'signed-or-float args exp-ty))
-               ((fx= (length args) 2) (lower-num-binop ctx env nid 'sub args exp-ty))
-               (t (err "- requires 1 or 2 arguments"))))
-            ((eq hd '/) (lower-num-binop ctx env nid 'div args exp-ty))
-            ((eq hd '%) (lower-int-binop ctx env nid 'rem args exp-ty))
-            ((eq hd 'div-ceil) (lower-int-binop ctx env nid 'div-ceil args exp-ty))
-            ((eq hd 'min) (lower-num-binop ctx env nid 'min args exp-ty))
-            ((eq hd 'max) (lower-num-binop ctx env nid 'max args exp-ty))
-            ((eq hd 'bit-and) (lower-int-binop ctx env nid 'bit-and args exp-ty))
-            ((eq hd 'bit-or) (lower-int-binop ctx env nid 'bit-or args exp-ty))
-            ((eq hd 'bit-xor) (lower-int-binop ctx env nid 'bit-xor args exp-ty))
-            ((eq hd 'shl) (lower-int-binop ctx env nid 'shl args exp-ty))
-            ((eq hd 'shr) (lower-int-binop ctx env nid 'shr args exp-ty))
-            ((eq hd 'neg) (lower-unop ctx env nid 'neg 'signed-or-float args exp-ty))
-            ((eq hd 'abs) (lower-unop ctx env nid 'abs 'signed-or-float args exp-ty))
-            ((eq hd 'bit-not) (lower-unop ctx env nid 'bit-not 'int args exp-ty))
-            ((eq hd 'not) (lower-unop ctx env nid 'not 'bool args exp-ty))
-            ((eq hd 'sqrt) (lower-unop ctx env nid 'sqrt 'float args exp-ty))
-            ((eq hd 'rsqrt-approx) (lower-unop ctx env nid 'rsqrt-approx 'f32 args exp-ty))
-            ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'f32 args exp-ty))
-            ((eq hd 'log2-approx) (lower-unop ctx env nid 'log2-approx 'f32 args exp-ty))
-            ((eq hd 'f32-to-bf16-u32) (lower-cvt-unop ctx env nid 'f32-to-bf16-u32 'f32 'u32 args))
-            ((eq hd 'bf16-u32-to-f32) (lower-cvt-unop ctx env nid 'bf16-u32-to-f32 'u32 'f32 args))
-            ((eq hd 'f32-to-f16-u32) (lower-cvt-unop ctx env nid 'f32-to-f16-u32 'f32 'u32 args))
-            ((eq hd 'f16-u32-to-f32) (lower-cvt-unop ctx env nid 'f16-u32-to-f32 'u32 'f32 args))
-            ((eq hd 'fma) (lower-fma ctx env nid args exp-ty))
-            ((eq hd '=) (lower-cmp-binop ctx env nid 'eq t args))
-            ((eq hd '!=) (lower-cmp-binop ctx env nid 'ne t args))
-            ((eq hd '<) (lower-cmp-binop ctx env nid 'lt nil args))
-            ((eq hd '<=) (lower-cmp-binop ctx env nid 'le nil args))
-            ((eq hd '>) (lower-cmp-binop ctx env nid 'gt nil args))
-            ((eq hd '>=) (lower-cmp-binop ctx env nid 'ge nil args))
-            ((eq hd 'cast) (lower-cast ctx env nid args))
-            ((eq hd 'and) (lower-and ctx env nid args))
-            ((eq hd 'or) (lower-or ctx env nid args))
-            ((eq hd 'if) (lower-value-if ctx env nid args exp-ty))
-            ((eq hd 'let)
-             (if (fx< (length args) 2)
-               (err "expression let requires bindings and body")
-               (let ((br (lower-let-parallel-binds ctx env nid (car args) (map) nil nil)))
-                 (if (not (ok-p br))
-                   br
-                   (lower-expr-body ctx
-                                    (nth 1 (cdr br))
-                                    (nth 2 (cdr br))
-                                    (cdr args)
-                                    exp-ty
-                                    (nth 0 (cdr br)))))))
-            ((eq hd 'let*)
-             (if (fx< (length args) 2)
-               (err "expression let* requires bindings and body")
+       (let ((hd (car form))
+             (args (cdr form)))
+         (cond
+           ((eq hd '+)
+            (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+              (lower-nary-binop ctx env nid 'add args exp-ty)))
+           ((eq hd '*)
+            (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+              (lower-nary-binop ctx env nid 'mul args exp-ty)))
+           ((eq hd '-)
+            (cond
+              ((len1-p args) (lower-unop ctx env nid 'neg 'signed-or-float args exp-ty))
+              ((len2-p args) (lower-num-binop ctx env nid 'sub args exp-ty))
+              ((not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form))))
+              (t (err "- requires 1 or 2 arguments"))))
+           ((eq hd '/) (lower-num-binop ctx env nid 'div args exp-ty))
+           ((eq hd 'at)
+            (if (not (len2-p args))
+              (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+                (err "at requires 2 arguments: (at slice idx)"))
+              (let ((pr (lookup-global-slice ctx (car args) "at")))
+                (if (not (ok-p pr))
+                  pr
+                  (let* ((p (cdr pr))
+                         (ri (lower-expr ctx env nid (cadr args) 'i64)))
+                    (if (not (ok-p ri))
+                      ri
+                      (let* ((i-pre (nth 0 (cdr ri)))
+                             (i-e (nth 1 (cdr ri)))
+                             (nid1 (nth 2 (cdr ri))))
+                        (if (not (eq (ir/expr-ty i-e) 'i64))
+                          (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e))))
+                          (ok (list i-pre
+                                    (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
+                                    nid1))))))))))
+           ((eq hd 'cast) (lower-cast ctx env nid args))
+           ((eq hd '<) (lower-cmp-binop ctx env nid 'lt nil args))
+           ((eq hd 'if) (lower-value-if ctx env nid args exp-ty))
+           ((eq hd 'let*)
+            (cond
+              ((not (proper-list-p args))
+               (err (cat "malformed expression: " (format-sexp form))))
+              ((or (null args) (null (cdr args)))
+               (err "expression let* requires bindings and body"))
+              (t
                (let ((br (lower-let-seq-binds ctx env nid (car args) (map) nil)))
                  (if (not (ok-p br))
                    br
@@ -1020,40 +986,132 @@
                                     (nth 2 (cdr br))
                                     (cdr args)
                                     exp-ty
-                                    (nth 0 (cdr br)))))))
-            ((eq hd 'progn)
-             (lower-expr-body ctx env nid args exp-ty nil))
-            (t (err (cat "unknown expression form: " (str hd)))))))))
+                                    (reverse (nth 0 (cdr br)))))))))
+           ((eq hd 'let)
+            (cond
+              ((not (proper-list-p args))
+               (err (cat "malformed expression: " (format-sexp form))))
+              ((or (null args) (null (cdr args)))
+               (err "expression let requires bindings and body"))
+              (t
+               (let ((br (lower-let-parallel-binds ctx env nid (car args) (map) nil nil)))
+                 (if (not (ok-p br))
+                   br
+                   (lower-expr-body ctx
+                                    (nth 1 (cdr br))
+                                    (nth 2 (cdr br))
+                                    (cdr args)
+                                    exp-ty
+                                    (reverse (nth 0 (cdr br)))))))))
+           ((eq hd 'max) (lower-num-binop ctx env nid 'max args exp-ty))
+           ((eq hd 'min) (lower-num-binop ctx env nid 'min args exp-ty))
+           ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'f32 args exp-ty))
+           ((eq hd 'abs) (lower-unop ctx env nid 'abs 'signed-or-float args exp-ty))
+           ((eq hd 'neg) (lower-unop ctx env nid 'neg 'signed-or-float args exp-ty))
+           ((eq hd 'sqrt) (lower-unop ctx env nid 'sqrt 'float args exp-ty))
+           ((eq hd '=) (lower-cmp-binop ctx env nid 'eq t args))
+           ((eq hd '>=) (lower-cmp-binop ctx env nid 'ge nil args))
+           ((eq hd '<=) (lower-cmp-binop ctx env nid 'le nil args))
+           ((eq hd '>) (lower-cmp-binop ctx env nid 'gt nil args))
+           ((eq hd '!=) (lower-cmp-binop ctx env nid 'ne t args))
+           ((eq hd 'warp-shfl-down) (lower-shfl ctx env nid t args exp-ty))
+           ((eq hd 'warp-shfl-xor) (lower-shfl ctx env nid nil args exp-ty))
+           ((eq hd 'shared-at)
+            (if (not (len2-p args))
+              (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+                (err "shared-at requires 2 arguments: (shared-at smem idx)"))
+              (let ((sr (lookup-smem ctx (car args) "shared-at")))
+                (if (not (ok-p sr))
+                  sr
+                  (let* ((s (cdr sr))
+                         (ri (lower-expr ctx env nid (cadr args) 'i32)))
+                    (if (not (ok-p ri))
+                      ri
+                      (let* ((i-pre (nth 0 (cdr ri)))
+                             (i-e (nth 1 (cdr ri)))
+                             (nid1 (nth 2 (cdr ri))))
+                        (if (not (eq (ir/expr-ty i-e) 'i32))
+                          (err (cat "shared-at index must be i32, got " (str (ir/expr-ty i-e))))
+                          (ok (list i-pre
+                                    (ir/e-load-shared (ir/girsmem-elem-ty s) (ir/girsmem-name s) i-e)
+                                    nid1))))))))))
+           ((eq hd '%) (lower-int-binop ctx env nid 'rem args exp-ty))
+           ((eq hd 'fma) (lower-fma ctx env nid args exp-ty))
+           ((ir/coord-valid-p hd)
+            (if (null args)
+              (ok (list nil (ir/e-coord hd) nid))
+              (err (cat (str hd) " takes 0 arguments"))))
+           ((eq hd 'ptx-raw)
+            (err "ptx-raw is not permitted in the verified portable profile"))
+           ((eq hd 'len)
+            (if (not (len1-p args))
+              (err "len requires 1 argument")
+              (let ((pr (lookup-global-slice ctx (car args) "len")))
+                (if (not (ok-p pr))
+                  pr
+                  (ok (list nil (ir/e-slice-len (ir/girparam-name (cdr pr))) nid))))))
+           ((eq hd 'atomic-add)
+            (let ((ar (lower-atomic-parts ctx env nid args)))
+              (if (not (ok-p ar))
+                ar
+                (let ((parts (cdr ar)))
+                  (ok (list (nth 0 parts)
+                            (ir/e-atomic-add (nth 2 parts) (nth 1 parts) (nth 3 parts) (nth 4 parts))
+                            (nth 5 parts)))))))
+           ((eq hd 'div-ceil) (lower-int-binop ctx env nid 'div-ceil args exp-ty))
+           ((eq hd 'bit-and) (lower-int-binop ctx env nid 'bit-and args exp-ty))
+           ((eq hd 'bit-or) (lower-int-binop ctx env nid 'bit-or args exp-ty))
+           ((eq hd 'bit-xor) (lower-int-binop ctx env nid 'bit-xor args exp-ty))
+           ((eq hd 'shl) (lower-int-binop ctx env nid 'shl args exp-ty))
+           ((eq hd 'shr) (lower-int-binop ctx env nid 'shr args exp-ty))
+           ((eq hd 'bit-not) (lower-unop ctx env nid 'bit-not 'int args exp-ty))
+           ((eq hd 'not) (lower-unop ctx env nid 'not 'bool args exp-ty))
+           ((eq hd 'rsqrt-approx) (lower-unop ctx env nid 'rsqrt-approx 'f32 args exp-ty))
+           ((eq hd 'log2-approx) (lower-unop ctx env nid 'log2-approx 'f32 args exp-ty))
+           ((eq hd 'f32-to-bf16-u32) (lower-cvt-unop ctx env nid 'f32-to-bf16-u32 'f32 'u32 args))
+           ((eq hd 'bf16-u32-to-f32) (lower-cvt-unop ctx env nid 'bf16-u32-to-f32 'u32 'f32 args))
+           ((eq hd 'f32-to-f16-u32) (lower-cvt-unop ctx env nid 'f32-to-f16-u32 'f32 'u32 args))
+           ((eq hd 'f16-u32-to-f32) (lower-cvt-unop ctx env nid 'f16-u32-to-f32 'u32 'f32 args))
+           ((eq hd 'and)
+            (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+              (lower-and ctx env nid args)))
+           ((eq hd 'or)
+            (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+              (lower-or ctx env nid args)))
+           ((eq hd 'progn)
+            (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+              (lower-expr-body ctx env nid args exp-ty nil)))
+           (t (err (cat "unknown expression form: " (str hd)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Statement lowering
   ;; ---------------------------------------------------------------------------
 
-  ;; Lowers parallel let bindings, alpha-renaming each local and rejecting duplicates.
+  ;; Lowers parallel let bindings in O(N) via reversed accumulator, alpha-renaming each local.
   (def- lower-let-parallel-binds ((ctx any)
                                    (outer-env any)
                                    (nid i64)
                                    (binds any)
                                    (seen any)
                                    (new-entries any)
-                                   (acc-stmts any)) -> (pair sym any)
+                                   (acc-stmts-rev any)) -> (pair sym any)
     (cond
-      ((not (proper-list-p binds)) (err "let bindings must be a proper list"))
       ((null binds)
-       (ok (list acc-stmts (apply-env-entries outer-env new-entries) nid)))
+       (ok (list (reverse acc-stmts-rev) (apply-env-entries outer-env new-entries) nid)))
+      ((not (pairp binds)) (err "let bindings must be a proper list"))
       (t
        (let ((b (car binds)))
-         (if (or (not (proper-list-p b)) (not (fx= (length b) 3)))
+         (if (not (len3-p b))
            (err (cat "invalid let binding (expected (name T init)): " (format-sexp b)))
-           (let ((vsym (nth 0 b))
-                 (vty (nth 1 b))
-                 (vinit (nth 2 b)))
+           (let ((vsym (car b))
+                 (vty (cadr b))
+                 (vinit (car (cddr b))))
              (cond
                ((not (ident-sym-p vsym))
                 (err (cat "invalid let variable name: " (format-sexp vsym))))
                ((not (ir/scalar-ty-p vty))
                 (err (cat "invalid let variable type: " (format-sexp vty))))
-               ((has seen (str vsym))
+               ((has seen vsym)
                 (err (cat "duplicate variable in let: " (str vsym))))
                (t
                  (let ((ri (lower-expr ctx outer-env nid vinit vty)))
@@ -1077,40 +1135,40 @@
                                                      outer-env
                                                      (cdr fl)
                                                      (cdr binds)
-                                                     (put seen vname t)
-                                                     (cons (cons vname (list 'local uname vty)) new-entries)
-                                                     (append acc-stmts (append pre (list s)))))))))))))))))
+                                                     (put seen vsym t)
+                                                     (cons (cons vsym (list 'local uname vty)) new-entries)
+                                                     (cons s (push-rev-onto pre acc-stmts-rev))))))))))))))))
 
-  ;; Applies a list of (name . entry) pairs onto env.
+  ;; Applies a list of (sym . entry) pairs onto env.
   (def- apply-env-entries ((env any) (entries any)) -> any
     (if (null entries)
       env
       (apply-env-entries (put env (caar entries) (cdar entries)) (cdr entries))))
 
-  ;; Lowers sequential let* bindings, alpha-renaming each local and rejecting duplicates.
+  ;; Lowers sequential let* bindings in O(N) via reversed accumulator, alpha-renaming each local.
   (def- lower-let-seq-binds ((ctx any)
                               (env any)
                               (nid i64)
                               (binds any)
                               (seen any)
-                              (acc-stmts any)) -> (pair sym any)
+                              (acc-stmts-rev any)) -> (pair sym any)
     (cond
-      ((not (proper-list-p binds))
+      ((null binds) (ok (list (reverse acc-stmts-rev) env nid)))
+      ((not (pairp binds))
        (err "let* bindings must be a proper list"))
-      ((null binds) (ok (list acc-stmts env nid)))
       (t
        (let ((b (car binds)))
-         (if (or (not (proper-list-p b)) (not (fx= (length b) 3)))
+         (if (not (len3-p b))
            (err (cat "invalid let* binding (expected (name T init)): " (format-sexp b)))
-           (let ((vsym (nth 0 b))
-                 (vty (nth 1 b))
-                 (vinit (nth 2 b)))
+           (let ((vsym (car b))
+                 (vty (cadr b))
+                 (vinit (car (cddr b))))
              (cond
                ((not (ident-sym-p vsym))
                 (err (cat "invalid let* variable name: " (format-sexp vsym))))
                ((not (ir/scalar-ty-p vty))
                 (err (cat "invalid let* variable type: " (format-sexp vty))))
-               ((has seen (str vsym))
+               ((has seen vsym)
                 (err (cat "duplicate variable in let*: " (str vsym))))
                (t
                  (let ((ri (lower-expr ctx env nid vinit vty)))
@@ -1131,11 +1189,11 @@
                                 (uname (car fl))
                                 (s (ir/s-let uname vty ie)))
                            (lower-let-seq-binds ctx
-                                                (put env vname (list 'local uname vty))
+                                                (put env vsym (list 'local uname vty))
                                                 (cdr fl)
                                                 (cdr binds)
-                                                (put seen vname t)
-                                                (append acc-stmts (append pre (list s)))))))))))))))))
+                                                (put seen vsym t)
+                                                (cons s (push-rev-onto pre acc-stmts-rev))))))))))))))))
 
   ;; Binds every non-literal expression in es into a fresh __seq_N temp appended to pre.
   (def- bind-exprs-non-lit ((ctx any) (nid i64) (pre any) (es any) (acc any)) -> (list any)
@@ -1175,21 +1233,20 @@
       (let ((vsym (car syms)))
         (if (not (ident-sym-p vsym))
           (err (cat "mma-bf16-m16n8k16! output must be a variable name: " (format-sexp vsym)))
-          (let ((vname (str vsym)))
-            (if (not (has env vname))
-              (err (cat "mma-bf16-m16n8k16! output variable is undeclared: " vname))
-              (let ((entry (get env vname)))
-                (cond
-                  ((not (eq (nth 0 entry) 'local))
-                   (err (cat "mma-bf16-m16n8k16! cannot write to immutable parameter: " vname)))
-                  ((not (eq (nth 2 entry) 'f32))
-                   (err (cat "mma-bf16-m16n8k16! output variable must have type f32: " vname)))
-                  ((has seen (nth 1 entry))
-                   (err (cat "mma-bf16-m16n8k16! output variables must be distinct: " vname)))
-                  (t
-                   (resolve-mma-out-vars env (cdr syms)
-                                         (put seen (nth 1 entry) t)
-                                         (cons (nth 1 entry) acc)))))))))))
+          (let ((entry (map-get-or env vsym nil)))
+            (cond
+              ((null entry)
+               (err (cat "mma-bf16-m16n8k16! output variable is undeclared: " (str vsym))))
+              ((not (eq (nth 0 entry) 'local))
+               (err (cat "mma-bf16-m16n8k16! cannot write to immutable parameter: " (str vsym))))
+              ((not (eq (nth 2 entry) 'f32))
+               (err (cat "mma-bf16-m16n8k16! output variable must have type f32: " (str vsym))))
+              ((has seen (nth 1 entry))
+               (err (cat "mma-bf16-m16n8k16! output variables must be distinct: " (str vsym))))
+              (t
+               (resolve-mma-out-vars env (cdr syms)
+                                     (put seen (nth 1 entry) t)
+                                     (cons (nth 1 entry) acc)))))))))
 
   ;; Lowers (mma-bf16-m16n8k16! a0 a1 a2 a3 b0 b1 c0 c1 c2 c3 d0 d1 d2 d3).
   (def- lower-mma-m16n8k16 ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
@@ -1260,10 +1317,10 @@
                                                                             gi-e)))
                                                (nth 2 sb)))))))))))))))))))))
 
-  ;; Lowers a list of statements in sequence into (ok (list stmts next-id)).
-  (def- lower-stmt-list ((ctx any) (env any) (nid i64) (forms any) (acc any)) -> (pair sym any)
+  ;; Lowers a list of statements in sequence in O(N) via reversed accumulator into (ok (list stmts next-id)).
+  (def- lower-stmt-list ((ctx any) (env any) (nid i64) (forms any) (acc-rev any)) -> (pair sym any)
     (if (null forms)
-      (ok (list acc nid))
+      (ok (list (reverse acc-rev) nid))
       (let ((r (lower-stmt ctx env nid (car forms))))
         (if (not (ok-p r))
           r
@@ -1271,7 +1328,7 @@
                            env
                            (nth 1 (cdr r))
                            (cdr forms)
-                           (append acc (nth 0 (cdr r))))))))
+                           (push-rev-onto (nth 0 (cdr r)) acc-rev))))))
 
   ;; Lowers a single DSL statement into (ok (list stmts next-id)).
   (def- lower-stmt ((ctx any) (env any) (nid i64) (form any)) -> (pair sym any)
@@ -1294,7 +1351,7 @@
                         (bodyr (lower-stmt-list ctx env1 nid1 (cdr args) nil)))
                    (if (not (ok-p bodyr))
                      bodyr
-                     (ok (list (append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
+                     (ok (list (fast-append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
           ((eq hd 'let*)
            (if (null args)
              (err "let* requires a bindings list")
@@ -1307,45 +1364,46 @@
                         (bodyr (lower-stmt-list ctx env1 nid1 (cdr args) nil)))
                    (if (not (ok-p bodyr))
                      bodyr
-                     (ok (list (append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
+                     (ok (list (fast-append b-stmts (nth 0 (cdr bodyr))) (nth 1 (cdr bodyr))))))))))
           ((eq hd 'set!)
-           (if (not (fx= (length args) 2))
+           (if (not (len2-p args))
              (err "set! requires 2 arguments: (set! var expr)")
-             (let ((vsym (nth 0 args)))
+             (let ((vsym (car args)))
                (if (not (ident-sym-p vsym))
                  (err (cat "set! target must be a variable name: " (format-sexp vsym)))
-                 (let ((vname (str vsym)))
-                   (if (not (has env vname))
-                     (err (cat "set! target is undeclared: " vname))
-                     (let ((entry (get env vname)))
-                       (if (not (eq (nth 0 entry) 'local))
-                         (err (cat "cannot assign to immutable parameter: " vname))
-                         (let* ((uname (nth 1 entry))
-                                (vty (nth 2 entry))
-                                (rv (lower-expr ctx env nid (nth 1 args) vty)))
-                           (if (not (ok-p rv))
-                             rv
-                             (let* ((pre (nth 0 (cdr rv)))
-                                    (ve (nth 1 (cdr rv)))
-                                    (nid1 (nth 2 (cdr rv))))
-                               (if (not (eq (ir/expr-ty ve) vty))
-                                 (err (cat "set! type mismatch for "
-                                           vname
-                                           ": expected "
-                                           (str vty)
-                                           ", got "
-                                           (str (ir/expr-ty ve))))
-                                 (ok (list (append pre (list (ir/s-set uname vty ve))) nid1))))))))))))))
+                 (let ((entry (map-get-or env vsym nil)))
+                   (cond
+                     ((null entry)
+                      (err (cat "set! target is undeclared: " (str vsym))))
+                     ((not (eq (nth 0 entry) 'local))
+                      (err (cat "cannot assign to immutable parameter: " (str vsym))))
+                     (t
+                      (let* ((uname (nth 1 entry))
+                             (vty (nth 2 entry))
+                             (rv (lower-expr ctx env nid (cadr args) vty)))
+                        (if (not (ok-p rv))
+                          rv
+                          (let* ((pre (nth 0 (cdr rv)))
+                                 (ve (nth 1 (cdr rv)))
+                                 (nid1 (nth 2 (cdr rv))))
+                            (if (not (eq (ir/expr-ty ve) vty))
+                              (err (cat "set! type mismatch for "
+                                        (str vsym)
+                                        ": expected "
+                                        (str vty)
+                                        ", got "
+                                        (str (ir/expr-ty ve))))
+                              (ok (list (fast-append pre (list (ir/s-set uname vty ve))) nid1)))))))))))))
           ((eq hd 'put!)
-           (if (not (fx= (length args) 3))
+           (if (not (len3-p args))
              (err "put! requires 3 arguments: (put! slice idx val)")
-             (let ((pr (lookup-mut-global-slice ctx (nth 0 args) "put!")))
+             (let ((pr (lookup-mut-global-slice ctx (car args) "put!")))
                (if (not (ok-p pr))
                  pr
                  (let* ((p (cdr pr))
                         (sname (ir/girparam-name p))
                         (ety (ir/girparam-elem-ty p))
-                        (ri (lower-expr ctx env nid (nth 1 args) 'i64)))
+                        (ri (lower-expr ctx env nid (cadr args) 'i64)))
                    (if (not (ok-p ri))
                      ri
                      (let* ((i-pre (nth 0 (cdr ri)))
@@ -1353,7 +1411,7 @@
                             (nid1 (nth 2 (cdr ri))))
                        (if (not (eq (ir/expr-ty i-e) 'i64))
                          (err (cat "put! global slice index must be i64, got " (str (ir/expr-ty i-e))))
-                         (let ((rv (lower-expr ctx env nid1 (nth 2 args) ety)))
+                         (let ((rv (lower-expr ctx env nid1 (car (cddr args)) ety)))
                            (if (not (ok-p rv))
                              rv
                              (let* ((v-pre (nth 0 (cdr rv)))
@@ -1365,18 +1423,18 @@
                                            ", got "
                                            (str (ir/expr-ty v-e))))
                                  (let ((sb (seq-bind-before ctx nid2 i-pre i-e v-pre)))
-                                   (ok (list (append (nth 0 sb) (list (ir/s-store-global sname ety (nth 1 sb) v-e)))
+                                   (ok (list (fast-append (nth 0 sb) (list (ir/s-store-global sname ety (nth 1 sb) v-e)))
                                              (nth 2 sb))))))))))))))))
           ((eq hd 'shared-put!)
-           (if (not (fx= (length args) 3))
+           (if (not (len3-p args))
              (err "shared-put! requires 3 arguments: (shared-put! smem idx val)")
-             (let ((sr (lookup-smem ctx (nth 0 args) "shared-put!")))
+             (let ((sr (lookup-smem ctx (car args) "shared-put!")))
                (if (not (ok-p sr))
                  sr
                  (let* ((s (cdr sr))
                         (aname (ir/girsmem-name s))
                         (ety (ir/girsmem-elem-ty s))
-                        (ri (lower-expr ctx env nid (nth 1 args) 'i32)))
+                        (ri (lower-expr ctx env nid (cadr args) 'i32)))
                    (if (not (ok-p ri))
                      ri
                      (let* ((i-pre (nth 0 (cdr ri)))
@@ -1384,7 +1442,7 @@
                             (nid1 (nth 2 (cdr ri))))
                        (if (not (eq (ir/expr-ty i-e) 'i32))
                          (err (cat "shared-put! index must be i32, got " (str (ir/expr-ty i-e))))
-                         (let ((rv (lower-expr ctx env nid1 (nth 2 args) ety)))
+                         (let ((rv (lower-expr ctx env nid1 (car (cddr args)) ety)))
                            (if (not (ok-p rv))
                              rv
                              (let* ((v-pre (nth 0 (cdr rv)))
@@ -1396,7 +1454,7 @@
                                            ", got "
                                            (str (ir/expr-ty v-e))))
                                  (let ((sb (seq-bind-before ctx nid2 i-pre i-e v-pre)))
-                                   (ok (list (append (nth 0 sb) (list (ir/s-store-shared aname ety (nth 1 sb) v-e)))
+                                   (ok (list (fast-append (nth 0 sb) (list (ir/s-store-shared aname ety (nth 1 sb) v-e)))
                                              (nth 2 sb))))))))))))))))
           ((eq hd 'atomic-add)
            (let ((ar (lower-atomic-parts ctx env nid args)))
@@ -1527,7 +1585,8 @@
                        (smap (nth 2 opts))
                        (aliases (nth 3 opts))
                        (checked (nth 4 opts))
-                       (ctx (cons pmap smap))
+                       (rset (build-rset-smems smems (build-rset-params params (map))))
+                       (ctx (list pmap smap rset))
                        (env0 (init-env-from-params params (map)))
                        (body-forms (cddr (cddr form)))
                        (br (lower-stmt-list ctx env0 0 body-forms nil)))

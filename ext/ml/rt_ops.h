@@ -3934,30 +3934,29 @@ static bool rt_op_quant_pack(RtState *st, bool pack_weights, const char *scheme_
 }
 
 /* 13b. QGEMM (q8_0, q8_vnni, q4_g32/g64/g128) */
+#if defined(__AVX512F__)
+/* Widens 16 int8 weights at w to f32 lanes for the q8_0 AVX-512 kernels. */
+static inline __m512 rt_q8_w16_ps(const int8_t *w) {
+    return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)w)));
+}
+#endif
+
+/* Canonical q8_0 dot product of one f32 activation row with one int8 weight row. The AVX-512
+ * tier fixes one reduction tree for every q8_0 AVX-512 path (the 4x4 register microkernel,
+ * the leftover-row kernel, and leftover columns): a single 16-lane accumulator summed over
+ * the 16-wide K blocks in order, rt_avx512_hsum_ps, then the scalar tail in order. Each output
+ * is therefore bit-identical regardless of its row or column position, the batch size m, or
+ * how columns are split across threads. */
 static inline float rt_dot_q8_f32_row(const float *a, const int8_t *w, int64_t k, RtQgemmImpl impl) {
     int64_t j = 0;
     float acc = 0.0f;
 #if defined(__AVX512F__)
     if (impl == RT_QGEMM_IMPL_AVX512) {
-        __m512 vsum0 = _mm512_setzero_ps();
-        __m512 vsum1 = _mm512_setzero_ps();
-        for (; j + 32 <= k; j += 32) {
-            __m128i w0_8 = _mm_loadu_si128((const __m128i *)(const void *)(w + j));
-            __m128i w1_8 = _mm_loadu_si128((const __m128i *)(const void *)(w + j + 16));
-            __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w0_8));
-            __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w1_8));
-            __m512 a0 = _mm512_loadu_ps(a + j);
-            __m512 a1 = _mm512_loadu_ps(a + j + 16);
-            vsum0 = _mm512_add_ps(vsum0, _mm512_mul_ps(a0, w0));
-            vsum1 = _mm512_add_ps(vsum1, _mm512_mul_ps(a1, w1));
-        }
+        __m512 vsum = _mm512_setzero_ps();
         for (; j + 16 <= k; j += 16) {
-            __m128i w0_8 = _mm_loadu_si128((const __m128i *)(const void *)(w + j));
-            __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w0_8));
-            __m512 a0 = _mm512_loadu_ps(a + j);
-            vsum0 = _mm512_add_ps(vsum0, _mm512_mul_ps(a0, w0));
+            vsum = _mm512_add_ps(vsum, _mm512_mul_ps(_mm512_loadu_ps(a + j), rt_q8_w16_ps(w + j)));
         }
-        acc = rt_avx512_hsum_ps(_mm512_add_ps(vsum0, vsum1));
+        acc = rt_avx512_hsum_ps(vsum);
         for (; j < k; ++j) acc += a[j] * (float)w[j];
         return acc;
     }
@@ -4312,40 +4311,30 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                     o3[3] = rt_scale_q8_dot(r33, sw3, ar3, w3, k);
                 }
                 for (; mi < m; ++mi) {
+                    /* Leftover rows use the same single-accumulator tree as the 4x4 microkernel
+                     * above and rt_dot_q8_f32_row, so a row's bits never depend on m % 4. */
                     const float *arow = t->a + mi * k;
                     float *crow = t->out + mi * n + ni;
-                    __m512 s0a = _mm512_setzero_ps(), s0b = _mm512_setzero_ps();
-                    __m512 s1a = _mm512_setzero_ps(), s1b = _mm512_setzero_ps();
-                    __m512 s2a = _mm512_setzero_ps(), s2b = _mm512_setzero_ps();
-                    __m512 s3a = _mm512_setzero_ps(), s3b = _mm512_setzero_ps();
+                    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+                    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
                     int64_t j = 0;
-                    for (; j + 32 <= k; j += 32) {
-                        _mm_prefetch((const char *)(w0 + j + 256), _MM_HINT_T0);
-                        _mm_prefetch((const char *)(w1 + j + 256), _MM_HINT_T0);
-                        _mm_prefetch((const char *)(w2 + j + 256), _MM_HINT_T0);
-                        _mm_prefetch((const char *)(w3 + j + 256), _MM_HINT_T0);
-                        __m512 va0 = _mm512_loadu_ps(arow + j);
-                        __m512 va1 = _mm512_loadu_ps(arow + j + 16);
-                        s0a = _mm512_add_ps(s0a, _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + j))))));
-                        s0b = _mm512_add_ps(s0b, _mm512_mul_ps(va1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + j + 16))))));
-                        s1a = _mm512_add_ps(s1a, _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + j))))));
-                        s1b = _mm512_add_ps(s1b, _mm512_mul_ps(va1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + j + 16))))));
-                        s2a = _mm512_add_ps(s2a, _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w2 + j))))));
-                        s2b = _mm512_add_ps(s2b, _mm512_mul_ps(va1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w2 + j + 16))))));
-                        s3a = _mm512_add_ps(s3a, _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w3 + j))))));
-                        s3b = _mm512_add_ps(s3b, _mm512_mul_ps(va1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w3 + j + 16))))));
-                    }
                     for (; j + 16 <= k; j += 16) {
+                        if ((j & 31) == 0) {
+                            _mm_prefetch((const char *)(w0 + j + 256), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(w1 + j + 256), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(w2 + j + 256), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(w3 + j + 256), _MM_HINT_T0);
+                        }
                         __m512 va = _mm512_loadu_ps(arow + j);
-                        s0a = _mm512_add_ps(s0a, _mm512_mul_ps(va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + j))))));
-                        s1a = _mm512_add_ps(s1a, _mm512_mul_ps(va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + j))))));
-                        s2a = _mm512_add_ps(s2a, _mm512_mul_ps(va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w2 + j))))));
-                        s3a = _mm512_add_ps(s3a, _mm512_mul_ps(va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w3 + j))))));
+                        s0 = _mm512_add_ps(s0, _mm512_mul_ps(va, rt_q8_w16_ps(w0 + j)));
+                        s1 = _mm512_add_ps(s1, _mm512_mul_ps(va, rt_q8_w16_ps(w1 + j)));
+                        s2 = _mm512_add_ps(s2, _mm512_mul_ps(va, rt_q8_w16_ps(w2 + j)));
+                        s3 = _mm512_add_ps(s3, _mm512_mul_ps(va, rt_q8_w16_ps(w3 + j)));
                     }
-                    float a0 = rt_avx512_hsum_ps(_mm512_add_ps(s0a, s0b));
-                    float a1 = rt_avx512_hsum_ps(_mm512_add_ps(s1a, s1b));
-                    float a2 = rt_avx512_hsum_ps(_mm512_add_ps(s2a, s2b));
-                    float a3 = rt_avx512_hsum_ps(_mm512_add_ps(s3a, s3b));
+                    float a0 = rt_avx512_hsum_ps(s0);
+                    float a1 = rt_avx512_hsum_ps(s1);
+                    float a2 = rt_avx512_hsum_ps(s2);
+                    float a3 = rt_avx512_hsum_ps(s3);
                     for (; j < k; ++j) {
                         float av = arow[j];
                         a0 += av * (float)w0[j];
@@ -4970,6 +4959,16 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
     if (mode == RT_QUANT_Q8_0 || mode == RT_QUANT_Q8_VNNI) {
         if (qw->numel != nk || sc->numel != n)
             return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "QGEMM q8 qw/scale shape mismatch");
+        if (mode == RT_QUANT_Q8_VNNI) {
+            /* q8_vnni already requires finite activations; all-zero activation rows are written
+             * as exact 0.0f without reading the weight scale, so a NaN or Inf scale would be
+             * swallowed there while poisoning every other row. Reject it up front instead. */
+            const float *swp = (const float *)sc->host_ptr;
+            for (int64_t ni = 0; ni < n; ++ni) {
+                if (!isfinite(swp[ni]))
+                    return rt_op_err(errcode, errbuf, errsz, "NON_FINITE", "NaN or Inf in QGEMM q8_vnni weight scale");
+            }
+        }
     } else {
         if ((k % gsz) != 0)
             return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "QGEMM q4 k not divisible by group_size");
@@ -5116,6 +5115,25 @@ static bool rt_op_kv_pool_alloc(RtState *st, RtDtype dt,
 }
 
 /* 15. KV_POOL_APPLY (Atomic 2-phase pre-validation + parallel commit) */
+
+/* SplitMix64 finalizer: a bijection on 64-bit keys whose low output bits depend on every
+ * input bit. Masking a raw Fibonacci product kept only the key's low bits, so structured
+ * slot maps (one fixed offset per power-of-two block) collapsed onto a few home buckets and
+ * turned linear probing quadratic. */
+static inline uint64_t rt_mix64(uint64_t z) {
+    z ^= z >> 30;
+    z *= UINT64_C(0xbf58476d1ce4e5b9);
+    z ^= z >> 27;
+    z *= UINT64_C(0x94d049bb133111eb);
+    z ^= z >> 31;
+    return z;
+}
+
+/* Home bucket of flat slot index `flat` in the power-of-two open-addressed table (mask = cap - 1). */
+static inline size_t rt_kv_slot_hash(int64_t flat, size_t mask) {
+    return (size_t)(rt_mix64((uint64_t)flat) & (uint64_t)mask);
+}
+
 typedef struct {
     float *k_pool;
     float *v_pool;
@@ -5332,7 +5350,7 @@ static bool rt_op_kv_pool_apply(RtState *st,
                     return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
                 }
                 int64_t flat = phys * S + off;
-                size_t idx = ((uint64_t)flat * UINT64_C(11400714819323198485)) & mask;
+                size_t idx = rt_kv_slot_hash(flat, mask);
                 while (ht[idx] != -1) {
                     if (ht[idx] == flat) {
                         free(ht);
@@ -5585,7 +5603,7 @@ static void rt_paged_attn_head_f64(const float *q_row, const float *k_pool, cons
         int64_t kv_off = (((phys * n_kv_heads + kv_h) * S + kp % S) * D);
         double s = rt_paged_score(q_row, k_pool + kv_off, D, scale);
         if (s == -INFINITY) continue;
-        if (isnan(s)) {
+        if (!isfinite(s)) {
             l = NAN;
             break;
         }

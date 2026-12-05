@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B review C5: the same union-to-union shape is accepted once the caller declares the effect.
-(struct (Router !e) (routes (list (fn (i64) i64 !e))))
-
-(def (pick !e) ((u (or (Router !e) i64))) -> i64 !e (if (Router-p u) 1 0))
-
-(def go ((u (or (Router !io) i64))) -> i64 !io (pick u))
-
-(def main () -> i64 0)

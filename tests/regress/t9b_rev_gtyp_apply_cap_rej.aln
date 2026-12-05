@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B review C6: apply must demand the callback capability exactly like funcall; routing it through
-;; the shared callee-type path stops an !io handler escaping out of a container unchecked.
-(struct (Router !e) (routes (list (fn (i64) i64 !e))))
-
-(def pure-apply ((r (Router !io)) (x i64)) -> i64 (apply (car (at r 1)) (list x)))
-
-(def main () -> i64 0)
