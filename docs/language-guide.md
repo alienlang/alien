@@ -720,8 +720,9 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
 `(pid M)` types an actor handle that accepts messages of type `M`, for example `(def notify ((p (pid Msg)) (m Msg)) !actors (send p m))`.
 
 - **Checked sends**: `(send p msg)` requires `msg` to match `M` when `p` is typed `(pid M)`.
+- **Invariant protocols & joins**: `(pid M)` is invariant, so a `(pid i64)` is not a `(pid (or i64 str))` (only the gradual `(pid any)` meets every protocol). A branch or container-literal join of two typed pids with different protocols is their closed union `(or (pid A) (pid B))`, and `send` through it must match every member.
 - **Predicate & narrowing**: `(pidp x)` is the runtime predicate for both `pid` and `(pid M)`, narrowing `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **Gradual interop**: Bare `pid` remains the untyped actor handle type.
+- **Gradual interop**: Bare `pid` (the type of `(self)`, `spawn`, and `make-pid` results) remains the untyped actor handle type. `--strict-types` rejects bare `pid` annotations: write `(pid M)`, or a type parameter for a lifecycle-only handle (`(def (watch m) ((p (pid m))) -> i64 !actors (progn (monitor p) 0))`). Under `--strict-types` a typed pid joined with a bare one, in a branch, a `(list ...)`/`(vec ...)` literal, or a `cons`, keeps its protocol. A `get`/`map-get` lookup in a `(map K (pid M))` registry returns an untyped value; read it with `get-or`/`map-get-or` and a typed default to keep the protocol.
 
 ### Typed Variadic Rest Parameters (`&rest`)
 
@@ -805,7 +806,7 @@ When `--strict-types` is passed, the compiler enforces complete static annotatio
 - **Explicit user signatures**: Rejects any unannotated parameter or missing `-> RetType` on user `def`/`def-`/`defun`/`defun-local` definitions.
 - **Macro expansion**: Macro bodies and helpers used only at expansion time run in a capability-free scratch compile without `--strict-types`. Definitions that remain in the expanded program, including definitions emitted by macros, still have to pass strict typing. Source names cannot opt a program out of strict checking.
 - **No `any` escape hatch**: Rejects explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
-- **No unparameterized containers or generics**: Rejects bare `vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, and unparameterized generic user types (requiring e.g. `(vec i64)`, `(map str i64)`, `(fn (i64) i64 !pure)`, `(future i64)`, `(Option i64)`).
+- **No unparameterized containers or generics**: Rejects bare `vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, `pid`, and unparameterized generic user types (requiring e.g. `(vec i64)`, `(map str i64)`, `(fn (i64) i64 !pure)`, `(future i64)`, `(pid Msg)`, `(Option i64)`).
 - **No unconstrained untyped lambdas**: Requires explicit parameter types on `lambda` unless every parameter type is constrained by a concrete expected `(fn (E ...) R)` context.
 - **CLI compatibility**: Conflicts with `--no-typecheck`. Supported across `alien` (`-O1`, `-O2`, both targets), `alien-run` (separate `strict` cache key), warm daemon RPC (`--fast`, `--eval-fast`), `--jit-aln`, `--sandbox`, `--safe-jit`, `--emit-air`/`--emit-air-l`, `--verify`, and `--verify-native`. See [CLI & Tooling: `--strict-types` Reference & Compatibility](cli-and-tooling.md#--strict-types-reference--compatibility).
 

@@ -1,0 +1,50 @@
+;; regress: modes=o1,noa64
+;; Wave-T9A follow-up, `--strict-types` only (the harness cannot pass the flag, so this driver compiles each program
+;; with `./build/alien-compiler --strict-types`). A container literal or `cons` mixing a typed pid with a bare
+;; lifecycle-only pid (`self`, `spawn`, `make-pid`) used to take the type of whichever element came last, so
+;; `(list p (self))` typed its elements as bare `pid` and let "hello" reach the `(pid i64)` actor `p`, while
+;; `(list (self) p)` and the branch join `(if c p (self))` kept the protocol. The typed protocol now survives in
+;; either order; `send` through an element must match it, and a message the protocol accepts still compiles.
+
+;; Programs compiled one per process: five laundering attempts (rejected), then two well-typed sends (accepted).
+(def- pid-strict-srcs ()
+  (list
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((xs (list p (self)))) (progn (send (car xs) \"hello\") 0)))\n(def main () -> i64 0)\n"
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((v (vec p (self)))) (progn (send (at v 0) \"hello\") 0)))\n(def main () -> i64 0)\n"
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((xs (cons p (list (self))))) (progn (send (car xs) \"hello\") 0)))\n(def main () -> i64 0)\n"
+    "(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (let ((xs (list p q (self)))) (progn (send (car xs) 5) 0)))\n(def main () -> i64 0)\n"
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((x (car (list nil (self) p)))) (if (pidp x) (progn (send x \"hello\") 0) 1)))\n(def main () -> i64 0)\n"
+    "(def ok1 ((p (pid i64))) -> i64 !actors (let ((xs (list p (self)))) (progn (send (car xs) 5) 0)))\n(def main () -> i64 0)\n"
+    "(def ok2 ((p (pid i64))) -> i64 !actors (let ((xs (cons (self) (list p)))) (progn (send (cadr xs) 7) 0)))\n(def main () -> i64 0)\n"))
+
+;; The `Type error in <fn>: ...` diagnostic of a failed compile with the function prefix dropped, or `ok`.
+(def- pid-strict-verdict (out)
+  (let ((i (string-find out "argument to send" 0)))
+    (if (fx< i 0)
+      "ok"
+      (let ((nl (string-find out "\n" i)))
+        (sub out i (if (fx< nl 0) (len out) nl))))))
+
+;; Compiles one program under `--strict-types`, returning its first send diagnostic or `ok`.
+(def- pid-strict-run (src p b) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (r (sys-exec (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" p "--out-elf" b)
+                      ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (pid-strict-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Compiles every program in order, each from its own temp file.
+(def- pid-strict-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let ((base (cat "/tmp/alien_opus_r26_pid_strict_" ts "_" (str i))))
+      (pid-strict-loop (cdr srcs) (fx+ i 1) ts
+        (cons (pid-strict-run (car srcs) (cat base ".aln") (cat base ".bin")) acc)))))
+
+;; Collects the strict verdict of every program.
+(def main () (!io !fs !exec)
+  (pid-strict-loop (pid-strict-srcs) 0 (str (sys-time-ns)) nil))
