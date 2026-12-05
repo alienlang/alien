@@ -1,0 +1,914 @@
+/*
+ * ext/mobile/android/am_jni_bridge.c -- Full EXP-MOBILE §5.2 bounded JNI bridge
+ * for Alien-Mobile Android Host.
+ *
+ * Exposes all 12 core JNI methods to JVM/ART:
+ *   1.  nativeCreate
+ *   2.  nativeLoadBytecode
+ *   3.  nativeRegisterAot
+ *   4.  nativeHotReload          (omitted completely under -DALIEN_MOBILE_RELEASE)
+ *   5.  nativeStep
+ *   6.  nativeProvideMeasures
+ *   7.  nativeEmitRecoveryReset
+ *   8.  nativeCommit             (returns jint only: zero JNI allocation)
+ *   9.  nativeReadEffects        (retryable copy of committed AMEF bytes)
+ *   10. nativeAckEffects         (acknowledges committed effects, unblocking step)
+ *   11. nativeAbort
+ *   12. nativeDestroy
+ *
+ * Security & JNI discipline:
+ *   - Stable generation-checked handle table AmJniSlot[64] (no raw C pointers in Java).
+ *   - Strictly bounded GetByteArrayRegion / NewByteArray + SetByteArrayRegion copies
+ *     (ZERO GetPrimitiveArrayCritical, jsize overflow checks, <= 16 local refs).
+ *   - Owner-thread enforcement + busy/apply_in_progress/deferred_destroy lifetime guard.
+ *   - Universal staged-response rollback: any JNI allocation, copy, or envelope failure
+ *     while returning a staged MEASURE_PENDING or PATCH_PENDING response unconditionally
+ *     calls am_app_abort(app, token, AM_ABORT_VALIDATION) before throwing/returning.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(ALIEN_MOBILE_ANDROID_SHIM)
+/* Compile-only shim for off-NDK cross-object checks. Not ABI-compatible with ART. */
+void *malloc(size_t len);
+void  free(void *ptr);
+typedef int8_t   jbyte;
+typedef int32_t  jint;
+typedef int64_t  jlong;
+typedef int32_t  jsize;
+typedef uint8_t  jboolean;
+typedef void    *jobject;
+typedef void    *jclass;
+typedef void    *jstring;
+typedef void    *jbyteArray;
+typedef void    *jintArray;
+typedef void    *jlongArray;
+#define JNIEXPORT __attribute__((visibility("default")))
+#define JNICALL
+#define JNI_TRUE  1
+#define JNI_FALSE 0
+struct JNINativeInterface_ {
+    jclass     (*FindClass)(void *env, const char *name);
+    jint       (*ThrowNew)(void *env, jclass clazz, const char *msg);
+    jboolean   (*ExceptionCheck)(void *env);
+    void       (*DeleteLocalRef)(void *env, jobject ref);
+    jsize      (*GetStringLength)(void *env, jstring str);
+    jsize      (*GetStringUTFLength)(void *env, jstring str);
+    void       (*GetStringUTFRegion)(void *env, jstring str, jsize start, jsize len, char *buf);
+    jsize      (*GetArrayLength)(void *env, void *arr);
+    void       (*GetByteArrayRegion)(void *env, jbyteArray arr, jsize start, jsize len, jbyte *buf);
+    jbyteArray (*NewByteArray)(void *env, jsize len);
+    void       (*SetByteArrayRegion)(void *env, jbyteArray arr, jsize start, jsize len, const jbyte *buf);
+    void       (*SetIntArrayRegion)(void *env, jintArray arr, jsize start, jsize len, const jint *buf);
+    void       (*SetLongArrayRegion)(void *env, jlongArray arr, jsize start, jsize len, const jlong *buf);
+};
+typedef const struct JNINativeInterface_ *JNIEnv;
+typedef int am_mutex_t;
+#define AM_MUTEX_INIT 0
+static inline void am_mutex_lock(am_mutex_t *m)   { (void)m; }
+static inline void am_mutex_unlock(am_mutex_t *m) { (void)m; }
+static inline uint64_t am_jni_current_tid(void)   { return 1ULL; }
+#else
+#include <jni.h>
+#include <pthread.h>
+#include <stdlib.h>
+typedef pthread_mutex_t am_mutex_t;
+#define AM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void am_mutex_lock(am_mutex_t *m)   { (void)pthread_mutex_lock(m); }
+static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m); }
+static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)pthread_self(); }
+#endif
+
+#include "am_aot_rt.h"
+
+/* ========================================================================= */
+/* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
+/* ========================================================================= */
+
+#define AM_JNI_MAX_SLOTS       64U
+#define AM_JNI_MAX_GEN         0x7FFFFFFFU
+#define AM_JNI_MAX_AOT_ENTRIES 16U
+#define AM_JNI_AOT_NAME_MAX    128U
+
+/* Step/measure/reload/recovery metadata slots written into Java long[9] outMeta. */
+#define AM_META_STATUS           0
+#define AM_META_TOKEN            1
+#define AM_META_CODE_EPOCH       2
+#define AM_META_MEASURE_ENV_GEN  3
+#define AM_META_ROUND            4
+#define AM_META_VIEW_EPOCH       5
+#define AM_META_CONSUMED_COUNT   6
+#define AM_META_TEXT_REV_COUNT   7
+#define AM_META_SCROLL_ACK_COUNT 8
+#define AM_META_LEN              9
+
+typedef struct {
+    bool     in_use;
+    bool     busy;
+    bool     apply_in_progress;
+    bool     deferred_destroy;
+    uint32_t gen;
+    uint64_t owner_tid;
+    AmApp   *app;
+} AmJniSlot;
+
+typedef struct {
+    bool               in_use;
+    char               name[AM_JNI_AOT_NAME_MAX];
+    const AmAotVTable *vtable;
+} AmJniAotEntry;
+
+static am_mutex_t    g_slots_mu = AM_MUTEX_INIT;
+static AmJniSlot     g_slots[AM_JNI_MAX_SLOTS];
+static AmJniAotEntry g_aot_entries[AM_JNI_MAX_AOT_ENTRIES];
+
+#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
+#ifndef AM_ANDROID_EMBEDDED_AOT_SYMBOL
+#define AM_ANDROID_EMBEDDED_AOT_SYMBOL am_aot_vtable
+#endif
+extern const AmAotVTable AM_ANDROID_EMBEDDED_AOT_SYMBOL;
+#endif
+
+static bool jni_streq(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+static bool jni_strcopy(char *dst, size_t cap, const char *src) {
+    if (dst == NULL || src == NULL || cap == 0U) return false;
+    size_t i = 0;
+    while (src[i] != '\0') {
+        if (i + 1U >= cap) return false;
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return true;
+}
+
+/* Native C registration helper for embedding/linking named AmAotVTable instances. */
+JNIEXPORT int JNICALL
+am_jni_register_aot_vtable(const char *name, const AmAotVTable *vtable) {
+    if (name == NULL || name[0] == '\0' || vtable == NULL) {
+        return AM_ERR_INVALID;
+    }
+    int rc = AM_ERR_OOM;
+    am_mutex_lock(&g_slots_mu);
+    for (uint32_t i = 0; i < AM_JNI_MAX_AOT_ENTRIES; ++i) {
+        if (g_aot_entries[i].in_use && jni_streq(g_aot_entries[i].name, name)) {
+            g_aot_entries[i].vtable = vtable;
+            rc = AM_OK;
+            break;
+        }
+    }
+    if (rc != AM_OK) {
+        for (uint32_t i = 0; i < AM_JNI_MAX_AOT_ENTRIES; ++i) {
+            if (!g_aot_entries[i].in_use) {
+                if (jni_strcopy(g_aot_entries[i].name, AM_JNI_AOT_NAME_MAX, name)) {
+                    g_aot_entries[i].vtable = vtable;
+                    g_aot_entries[i].in_use = true;
+                    rc = AM_OK;
+                } else {
+                    rc = AM_ERR_INVALID;
+                }
+                break;
+            }
+        }
+    }
+    am_mutex_unlock(&g_slots_mu);
+    return rc;
+}
+
+static const AmAotVTable *lookup_aot_vtable(const char *name) {
+    const AmAotVTable *found = NULL;
+    am_mutex_lock(&g_slots_mu);
+    if (name != NULL && name[0] != '\0') {
+        for (uint32_t i = 0; i < AM_JNI_MAX_AOT_ENTRIES; ++i) {
+            if (g_aot_entries[i].in_use && jni_streq(g_aot_entries[i].name, name)) {
+                found = g_aot_entries[i].vtable;
+                break;
+            }
+        }
+    }
+    am_mutex_unlock(&g_slots_mu);
+#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
+    if (found == NULL && (name == NULL || name[0] == '\0' || jni_streq(name, "default"))) {
+        found = &AM_ANDROID_EMBEDDED_AOT_SYMBOL;
+    }
+#endif
+    return found;
+}
+
+static inline jlong encode_handle(uint32_t gen, uint32_t idx) {
+    return (jlong)((((uint64_t)gen) << 32) | (uint64_t)idx);
+}
+
+static inline bool decode_handle(jlong handle, uint32_t *out_gen, uint32_t *out_idx) {
+    if (handle == 0) {
+        return false;
+    }
+    uint64_t u = (uint64_t)handle;
+    uint32_t idx = (uint32_t)(u & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)(u >> 32);
+    if (idx >= AM_JNI_MAX_SLOTS || gen == 0U || gen > AM_JNI_MAX_GEN) {
+        return false;
+    }
+    *out_gen = gen;
+    *out_idx = idx;
+    return true;
+}
+
+/* Acquire exclusive access to slot on its owner thread. */
+static int slot_acquire(jlong handle, AmApp **out_app, uint32_t *out_idx) {
+    uint32_t gen = 0U, idx = 0U;
+    if (!decode_handle(handle, &gen, &idx)) {
+        return AM_ERR_INVALID;
+    }
+    uint64_t tid = am_jni_current_tid();
+    int rc = AM_OK;
+    AmApp *app = NULL;
+
+    am_mutex_lock(&g_slots_mu);
+    AmJniSlot *s = &g_slots[idx];
+    if (!s->in_use || s->gen != gen || s->app == NULL) {
+        rc = AM_ERR_INVALID;
+    } else if (s->owner_tid != tid) {
+        rc = AM_ERR_WRONG_THREAD;
+    } else if (s->busy) {
+        rc = AM_ERR_BUSY;
+    } else {
+        s->busy = true;
+        app = s->app;
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (rc == AM_OK) {
+        *out_app = app;
+        *out_idx = idx;
+    }
+    return rc;
+}
+
+static void slot_release(uint32_t idx) {
+    AmApp *to_destroy = NULL;
+    am_mutex_lock(&g_slots_mu);
+    AmJniSlot *s = &g_slots[idx];
+    s->busy = false;
+    if (s->deferred_destroy && !s->apply_in_progress) {
+        to_destroy = s->app;
+        s->app = NULL;
+        s->in_use = false;
+        s->deferred_destroy = false;
+        s->owner_tid = 0ULL;
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (to_destroy != NULL) {
+        am_app_destroy(to_destroy);
+    }
+}
+
+/* ========================================================================= */
+/* Bounded JNI Copy & Exception Helpers (Zero GetPrimitiveArrayCritical)     */
+/* ========================================================================= */
+
+static void throw_java_exception(JNIEnv *env, const char *cls_name, const char *msg) {
+    if ((*env)->ExceptionCheck(env)) {
+        return; /* Preserve already-pending exception (e.g., OutOfMemoryError). */
+    }
+    jclass cls = (*env)->FindClass(env, cls_name);
+    if (cls != NULL) {
+        if (!(*env)->ExceptionCheck(env)) {
+            (*env)->ThrowNew(env, cls, msg);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+    }
+}
+
+static int copy_in_bytes(JNIEnv *env, jbyteArray arr, size_t max_bytes,
+                         uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (arr == NULL) {
+        return AM_ERR_INVALID;
+    }
+    jsize len = (*env)->GetArrayLength(env, arr);
+    if ((*env)->ExceptionCheck(env)) {
+        return AM_ERR_INVALID;
+    }
+    if (len < 0 || (size_t)len > max_bytes) {
+        return AM_ERR_PAYLOAD_TOO_LARGE;
+    }
+    if (len == 0) {
+        return AM_OK;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (buf == NULL) {
+        return AM_ERR_OOM;
+    }
+    (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+        free(buf);
+        return AM_ERR_INVALID;
+    }
+    *out_buf = buf;
+    *out_len = (size_t)len;
+    return AM_OK;
+}
+
+static bool write_meta(JNIEnv *env, jlongArray out_meta, const jlong vals[AM_META_LEN],
+                       bool require_full) {
+    if (out_meta == NULL) {
+        return false;
+    }
+    jsize len = (*env)->GetArrayLength(env, out_meta);
+    if ((*env)->ExceptionCheck(env)) {
+        return false;
+    }
+    if (require_full && len < AM_META_LEN) {
+        return false;
+    }
+    jsize count = (len < AM_META_LEN) ? len : AM_META_LEN;
+    if (count <= 0) {
+        return false;
+    }
+    (*env)->SetLongArrayRegion(env, out_meta, 0, count, vals);
+    return !(*env)->ExceptionCheck(env);
+}
+
+static bool write_receipts(JNIEnv *env, jintArray out_receipts, const AmPatchEnvelope *patch) {
+    if (patch == NULL) {
+        return true;
+    }
+    uint64_t total_words = (uint64_t)patch->consumed_count * 2ULL
+                         + (uint64_t)patch->committed_text_rev_count * 2ULL
+                         + (uint64_t)patch->committed_scroll_ack_count * 3ULL;
+    if (total_words == 0ULL || out_receipts == NULL) {
+        return true;
+    }
+    if (total_words > (uint64_t)INT32_MAX) {
+        return false;
+    }
+    jsize cap = (*env)->GetArrayLength(env, out_receipts);
+    if ((*env)->ExceptionCheck(env) || cap < (jsize)total_words) {
+        return false;
+    }
+    jint stack_buf[128];
+    jint *buf = stack_buf;
+    if (total_words > 128ULL) {
+        buf = (jint *)malloc((size_t)total_words * sizeof(jint));
+        if (buf == NULL) {
+            return false;
+        }
+    }
+    size_t pos = 0;
+    for (uint32_t i = 0; i < patch->consumed_count; ++i) {
+        buf[pos++] = (jint)(uint32_t)patch->consumed_async[i].kind;
+        buf[pos++] = (jint)patch->consumed_async[i].id;
+    }
+    for (uint32_t i = 0; i < patch->committed_text_rev_count; ++i) {
+        buf[pos++] = (jint)patch->committed_text_revs[i].field_id;
+        buf[pos++] = (jint)patch->committed_text_revs[i].rev;
+    }
+    for (uint32_t i = 0; i < patch->committed_scroll_ack_count; ++i) {
+        buf[pos++] = (jint)patch->committed_scroll_acks[i].list_id;
+        buf[pos++] = (jint)patch->committed_scroll_acks[i].origin_scroll_gen;
+        buf[pos++] = (jint)patch->committed_scroll_acks[i].sample_seq;
+    }
+    (*env)->SetIntArrayRegion(env, out_receipts, 0, (jsize)total_words, buf);
+    bool ok = !(*env)->ExceptionCheck(env);
+    if (buf != stack_buf) {
+        free(buf);
+    }
+    return ok;
+}
+
+static jbyteArray copy_out_bytes(JNIEnv *env, const uint8_t *src, uint32_t len, size_t max_bytes) {
+    if ((size_t)len > max_bytes || len > (uint32_t)INT32_MAX) {
+        return NULL;
+    }
+    if (len > 0U && src == NULL) {
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+    if (out == NULL || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    if (len > 0U) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)src);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->DeleteLocalRef(env, out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+/*
+ * Universal staged-response materializer & rollback guard (EXP-MOBILE §5.2).
+ * If ANY JNI allocation, copy, or envelope-construction failure occurs while
+ * returning a staged MEASURE_PENDING or PATCH_PENDING token, unconditionally
+ * aborts the staged token in core BEFORE throwing the Java exception so no
+ * pending token is ever stranded.
+ */
+static jbyteArray finish_staged_response(JNIEnv *env, AmApp *app, int rc,
+                                         const AmPatchEnvelope *patch,
+                                         const AmMeasureEnvelope *measure,
+                                         jlongArray out_meta,
+                                         jintArray out_receipts) {
+    jlong meta[AM_META_LEN];
+    for (int i = 0; i < AM_META_LEN; ++i) meta[i] = 0;
+    meta[AM_META_STATUS] = (jlong)rc;
+
+    if (rc == AM_STATUS_PATCH_PENDING && patch != NULL) {
+        meta[AM_META_TOKEN]            = (jlong)patch->pending_token;
+        meta[AM_META_CODE_EPOCH]       = (jlong)patch->code_epoch;
+        meta[AM_META_MEASURE_ENV_GEN]  = (jlong)patch->measure_env_gen;
+        meta[AM_META_ROUND]            = 0;
+        meta[AM_META_VIEW_EPOCH]       = (jlong)am_app_committed_view_epoch(app);
+        meta[AM_META_CONSUMED_COUNT]   = (jlong)patch->consumed_count;
+        meta[AM_META_TEXT_REV_COUNT]   = (jlong)patch->committed_text_rev_count;
+        meta[AM_META_SCROLL_ACK_COUNT] = (jlong)patch->committed_scroll_ack_count;
+
+        if (!write_meta(env, out_meta, meta, true)) {
+            (void)am_app_abort(app, patch->pending_token, AM_ABORT_VALIDATION);
+            throw_java_exception(env, "java/lang/IllegalArgumentException",
+                                 "Invalid outMeta buffer for staged PATCH_PENDING response");
+            return NULL;
+        }
+        if (!write_receipts(env, out_receipts, patch)) {
+            (void)am_app_abort(app, patch->pending_token, AM_ABORT_VALIDATION);
+            throw_java_exception(env, "java/lang/IllegalArgumentException",
+                                 "Invalid outReceipts buffer for staged PATCH_PENDING response");
+            return NULL;
+        }
+        jbyteArray out = copy_out_bytes(env, patch->patch_bytes, patch->patch_len, AM_PATCH_BUF_BYTES);
+        if (out == NULL) {
+            (void)am_app_abort(app, patch->pending_token, AM_ABORT_VALIDATION);
+            throw_java_exception(env, "java/lang/OutOfMemoryError",
+                                 "Failed to allocate byte[] for staged PATCH_PENDING response");
+            return NULL;
+        }
+        return out;
+    }
+
+    if (rc == AM_STATUS_MEASURE_PENDING && measure != NULL) {
+        meta[AM_META_TOKEN]           = (jlong)measure->pending_token;
+        meta[AM_META_CODE_EPOCH]      = (jlong)am_app_committed_code_epoch(app);
+        meta[AM_META_MEASURE_ENV_GEN] = (jlong)measure->measure_env_gen;
+        meta[AM_META_ROUND]           = (jlong)measure->round;
+        meta[AM_META_VIEW_EPOCH]      = (jlong)am_app_committed_view_epoch(app);
+
+        if (!write_meta(env, out_meta, meta, true)) {
+            (void)am_app_abort(app, measure->pending_token, AM_ABORT_VALIDATION);
+            throw_java_exception(env, "java/lang/IllegalArgumentException",
+                                 "Invalid outMeta buffer for staged MEASURE_PENDING response");
+            return NULL;
+        }
+        jbyteArray out = copy_out_bytes(env, measure->ammq_bytes, measure->ammq_len, AM_PATCH_BUF_BYTES);
+        if (out == NULL) {
+            (void)am_app_abort(app, measure->pending_token, AM_ABORT_VALIDATION);
+            throw_java_exception(env, "java/lang/OutOfMemoryError",
+                                 "Failed to allocate byte[] for staged MEASURE_PENDING response");
+            return NULL;
+        }
+        return out;
+    }
+
+    if (!(*env)->ExceptionCheck(env) && out_meta != NULL) {
+        (void)write_meta(env, out_meta, meta, false);
+    }
+    return NULL;
+}
+
+/* ========================================================================= */
+/* JNI Exports: com.alien.mobile.AlienJniBridge (All 12 §5.2 Methods)        */
+/* ========================================================================= */
+
+/* 1. nativeCreate */
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCreate(JNIEnv *env, jclass cls, jint hostPolicyMask) {
+    (void)env;
+    (void)cls;
+    AmApp *app = am_app_create((uint32_t)hostPolicyMask);
+    if (app == NULL) {
+        return 0;
+    }
+    uint64_t tid = am_jni_current_tid();
+    jlong handle = 0;
+
+    am_mutex_lock(&g_slots_mu);
+    for (uint32_t i = 0; i < AM_JNI_MAX_SLOTS; ++i) {
+        if (!g_slots[i].in_use && g_slots[i].gen < AM_JNI_MAX_GEN) {
+            uint32_t next_gen = g_slots[i].gen + 1U;
+            g_slots[i].in_use = true;
+            g_slots[i].busy = false;
+            g_slots[i].apply_in_progress = false;
+            g_slots[i].deferred_destroy = false;
+            g_slots[i].gen = next_gen;
+            g_slots[i].owner_tid = tid;
+            g_slots[i].app = app;
+            handle = encode_handle(next_gen, i);
+            break;
+        }
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (handle == 0) {
+        am_app_destroy(app);
+    }
+    return handle;
+}
+
+/* 2. nativeLoadBytecode */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeLoadBytecode(JNIEnv *env, jclass cls,
+                                                        jlong handle, jbyteArray ambc) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    rc = copy_in_bytes(env, ambc, AM_BC_MAX_BYTES, &buf, &len);
+    if (rc == AM_OK) {
+        rc = am_app_load_bytecode(app, buf, len);
+    }
+    free(buf);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 3. nativeRegisterAot */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeRegisterAot(JNIEnv *env, jclass cls,
+                                                       jlong handle, jstring moduleName) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+
+    char name_buf[AM_JNI_AOT_NAME_MAX];
+    name_buf[0] = '\0';
+    if (moduleName != NULL) {
+        jsize char_len = (*env)->GetStringLength(env, moduleName);
+        jsize utf_len = (*env)->GetStringUTFLength(env, moduleName);
+        if ((*env)->ExceptionCheck(env) || char_len < 0 || utf_len < 0 ||
+            (size_t)utf_len >= AM_JNI_AOT_NAME_MAX) {
+            slot_release(idx);
+            return (jint)AM_ERR_INVALID;
+        }
+        if (char_len > 0) {
+            (*env)->GetStringUTFRegion(env, moduleName, 0, char_len, name_buf);
+            if ((*env)->ExceptionCheck(env)) {
+                slot_release(idx);
+                return (jint)AM_ERR_INVALID;
+            }
+        }
+        name_buf[utf_len] = '\0';
+    }
+
+    const AmAotVTable *vt = lookup_aot_vtable(name_buf);
+    if (vt == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    rc = am_app_register_aot(app, vt);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 4. nativeHotReload -- completely omitted in -DALIEN_MOBILE_RELEASE builds! */
+#ifndef ALIEN_MOBILE_RELEASE
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
+                                                     jlong handle, jbyteArray ambc,
+                                                     jbyteArray optViewportAmev,
+                                                     jlongArray outMeta,
+                                                     jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0U;
+    uint8_t *vp_buf = NULL;
+    size_t vp_len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytes(env, ambc, AM_BC_MAX_BYTES, &bc_buf, &bc_len);
+    if (rc == AM_OK && optViewportAmev != NULL) {
+        rc = copy_in_bytes(env, optViewportAmev, AM_EVENT_BUF_MAX_BYTES, &vp_buf, &vp_len);
+    }
+    if (rc == AM_OK) {
+        rc = am_app_hot_reload(app, bc_buf, bc_len, vp_buf, vp_len, &patch, &measure);
+    }
+    free(vp_buf);
+    free(bc_buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+#endif /* !ALIEN_MOBILE_RELEASE */
+
+/* 5. nativeStep */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeStep(JNIEnv *env, jclass cls,
+                                                jlong handle, jbyteArray amev,
+                                                jlongArray outMeta, jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytes(env, amev, AM_EVENT_BUF_MAX_BYTES, &buf, &len);
+    if (rc == AM_OK) {
+        rc = am_app_step(app, buf, len, &patch, &measure);
+    }
+    free(buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 6. nativeProvideMeasures */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeProvideMeasures(JNIEnv *env, jclass cls,
+                                                           jlong handle, jlong token,
+                                                           jbyteArray ammr, jlongArray outMeta,
+                                                           jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytes(env, ammr, AM_EVENT_BUF_MAX_BYTES, &buf, &len);
+    if (rc == AM_OK) {
+        rc = am_app_provide_measures(app, (uint64_t)token, buf, len, &patch, &measure);
+    }
+    free(buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 7. nativeEmitRecoveryReset */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeEmitRecoveryReset(JNIEnv *env, jclass cls,
+                                                             jlong handle, jlongArray outMeta,
+                                                             jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+
+    AmPatchEnvelope patch;
+    rc = am_app_emit_recovery_reset(app, &patch);
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, NULL, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 8. nativeCommit -- returns jint ONLY (zero JNI allocation, zero failure ambiguity). */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCommit(JNIEnv *env, jclass cls,
+                                                  jlong handle, jlong token) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+    rc = am_app_commit(app, (uint64_t)token);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 9. nativeReadEffects -- retryable copy of committed frame's AMEF bytes. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeReadEffects(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return NULL;
+    }
+    const uint8_t *buf = NULL;
+    uint32_t len = 0U;
+    rc = am_app_read_effects(app, &buf, &len);
+    jbyteArray out = NULL;
+    if (rc == AM_OK) {
+        out = copy_out_bytes(env, buf, len, AM_EFFECT_BUF_BYTES);
+    }
+    slot_release(idx);
+    return out;
+}
+
+/* 10. nativeAckEffects -- acknowledges committed effects, unblocking next step. */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeAckEffects(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+    rc = am_app_ack_effects(app);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 11. nativeAbort */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeAbort(JNIEnv *env, jclass cls,
+                                                 jlong handle, jlong token, jint reason) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+    AmAbortReason r = (reason == (jint)AM_ABORT_HOST_RESET)
+        ? AM_ABORT_HOST_RESET
+        : AM_ABORT_VALIDATION;
+    rc = am_app_abort(app, (uint64_t)token, r);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 12. nativeDestroy -- honors apply_in_progress / busy deferred-destroy guard. */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeDestroy(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    uint32_t gen = 0U, idx = 0U;
+    if (!decode_handle(handle, &gen, &idx)) {
+        return (jint)AM_ERR_INVALID;
+    }
+    uint64_t tid = am_jni_current_tid();
+    int rc = AM_OK;
+    AmApp *to_destroy = NULL;
+
+    am_mutex_lock(&g_slots_mu);
+    AmJniSlot *s = &g_slots[idx];
+    if (!s->in_use || s->gen != gen || s->app == NULL) {
+        rc = AM_ERR_INVALID;
+    } else if (s->owner_tid != tid) {
+        rc = AM_ERR_WRONG_THREAD;
+    } else if (s->busy || s->apply_in_progress) {
+        s->deferred_destroy = true;
+    } else {
+        to_destroy = s->app;
+        s->app = NULL;
+        s->in_use = false;
+        s->deferred_destroy = false;
+        s->owner_tid = 0ULL;
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (to_destroy != NULL) {
+        am_app_destroy(to_destroy);
+    }
+    return (jint)rc;
+}
+
+/* ========================================================================= */
+/* Auxiliary Guard & Epoch Queries                                           */
+/* ========================================================================= */
+
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeSetApplyInProgress(JNIEnv *env, jclass cls,
+                                                              jlong handle, jboolean inProgress) {
+    (void)env;
+    (void)cls;
+    uint32_t gen = 0U, idx = 0U;
+    if (!decode_handle(handle, &gen, &idx)) {
+        return (jint)AM_ERR_INVALID;
+    }
+    uint64_t tid = am_jni_current_tid();
+    int rc = AM_OK;
+    AmApp *to_destroy = NULL;
+
+    am_mutex_lock(&g_slots_mu);
+    AmJniSlot *s = &g_slots[idx];
+    if (!s->in_use || s->gen != gen || s->app == NULL) {
+        rc = AM_ERR_INVALID;
+    } else if (s->owner_tid != tid) {
+        rc = AM_ERR_WRONG_THREAD;
+    } else {
+        s->apply_in_progress = (inProgress == JNI_TRUE);
+        if (!s->apply_in_progress && !s->busy && s->deferred_destroy) {
+            to_destroy = s->app;
+            s->app = NULL;
+            s->in_use = false;
+            s->deferred_destroy = false;
+            s->owner_tid = 0ULL;
+        }
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (to_destroy != NULL) {
+        am_app_destroy(to_destroy);
+    }
+    return (jint)rc;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCommittedViewEpoch(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return -1;
+    }
+    uint32_t epoch = am_app_committed_view_epoch(app);
+    slot_release(idx);
+    return (jlong)epoch;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCommittedFrameSeq(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return -1;
+    }
+    uint32_t seq = am_app_committed_frame_seq(app);
+    slot_release(idx);
+    return (jlong)seq;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCommittedCodeEpoch(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return -1;
+    }
+    uint32_t epoch = am_app_committed_code_epoch(app);
+    slot_release(idx);
+    return (jlong)epoch;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeIsReleaseBuild(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+#ifdef ALIEN_MOBILE_RELEASE
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}

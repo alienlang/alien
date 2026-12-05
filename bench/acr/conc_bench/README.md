@@ -17,7 +17,7 @@ All 6 implementations build and run with **zero external packages** (pure langua
    - Alien ACR: `ALIEN_ACR_WORKERS=4`
    - Go: `GOMAXPROCS=4`
    - Erlang: `erl +S 4:4 +P 1048576`
-   - Node.js: single-threaded V8 event loop for async actor workloads (`pingpong`, `ring`, `fanout`, `churn`, with every `spawnActor` and `Mailbox.recv()` yielding asynchronously via the microtask queue), and `node:cluster` with `W=4` worker processes (`SCHED_RR` sharing one bound port) for `http_ka` (compared with ~34.8k req/s single-process at `WORKERS=1`, 4-worker `node:cluster` reaches 93.5k req/s).
+   - Node.js: single-threaded V8 event loop for async actor workloads (`pingpong`, `ring`, `fanout`, `churn`, with every `spawnActor` and `Mailbox.recv()` yielding asynchronously via the microtask queue), and `node:cluster` with `W=4` worker processes (`SCHED_RR` sharing one bound port) for `http_ka` (compared with ~34.8k req/s single-process at `WORKERS=1`, 4-worker `node:cluster` reaches 98.1k req/s).
    - C `http_server`: `4` `SO_REUSEPORT` `epoll` worker threads.
    - Rust `http_server`: multi-threaded `std::net` (1 OS thread per accepted connection, since Rust `std` has no built-in M:N runtime or `epoll` wrapper without external crates).
 3. **Single shared HTTP/1.1 keep-alive load generator (`http_loadgen.go`)**:
