@@ -878,6 +878,7 @@
               (store i64 dp 0 d)))
           (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 -1))
         (store i64 (i64->ptr (+ tc 122992)) 0 0)
+        (store i64 (i64->ptr (+ tc 123000)) 0 0)
         (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0) 16)
           ;; Under low ALIEN_ACR_POOL_CAP (<= 16), drop cold physical pages of retired pooled TCs [0..122880).
           (call "rt_acr_madvise" tc 122880 4))
@@ -4566,6 +4567,17 @@
       (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0) 0) (ret 0))
       (ret (if (> (xadd i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0 -1) 0) 1 0)))
 
+    ;; Clear MADV_HUGEPAGE (MADV_NOHUGEPAGE = 15) on an old generation used by rt_acr_mv_adopt: its gap/head/tail
+    ;; fillers write 8-byte headers around the mremap destination, which on a THP-hinted VMA faults 2 MiB pages
+    ;; (split immediately by mremap) and inflates peak RSS. Linux-kernel only; skipped in --sandbox-worker.
+    (routine "rt_acr_mv_nohuge" ((base i64) (end i64)) -> ()
+      (attrs noguard)
+      (impl
+        (linux-kernel
+          (if (and (!= base 0) (u> end base) (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+            (sys-void madvise base (- end base) 15)))
+        (portable (ret))))
+
     ;; Reserve sz bytes of this heap's old generation without the ring-region zero fill (the caller writes every
     ;; word it exposes). A full old generation first takes the same sized major collection rt_old_alloc uses.
     (routine "rt_acr_mv_old_bump" ((sz0 i64)) -> (i64)
@@ -4588,7 +4600,8 @@
                    (need_sz i64 (and (+ sz 4095) -4096))
                    (isz i64 (if (u< base_sz need_sz) need_sz base_sz)))
               (if (== (call "rt_w1s_old_try_init" isz) 0)
-                (ret 0)))))
+                (ret 0))
+              (store i64 (i64->ptr (+ (tc-load base) 123000)) 0 0))))
         (let ((ob i64 (tc-load old-bump))
               (oe i64 (tc-load old-end)))
           (if (u> (+ ob sz) oe)
@@ -4637,6 +4650,13 @@
               (set! oe (tc-load old-end))
               (if (or (== (tc-load old-start) 0) (u> (+ ob sz) oe))
                 (ret 0))))
+          (let* ((tc1 i64 (tc-load base))
+                 (cur_os i64 (tc-load old-start))
+                 (nohuge_tag i64 (xor cur_os (or (shl (tc-load gc-major-cnt) 1) 1))))
+            (if (!= (load i64 (i64->ptr (+ tc1 123000)) 0) nohuge_tag)
+              (progn
+                (call-void "rt_acr_mv_nohuge" cur_os (tc-load old-end))
+                (store i64 (i64->ptr (+ tc1 123000)) 0 nohuge_tag))))
           (tc-store old-bump (+ ob sz))
           (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
           (ret ob))))
@@ -5138,6 +5158,7 @@
       (list "rt_acr_mv_detach" (list "val") (list "i64"))
       (list "rt_acr_mv_drop" (list "i64") nil)
       (list "rt_acr_mv_pin_ok" (list "i64") (list "i64"))
+      (list "rt_acr_mv_nohuge" (list "i64" "i64") nil)
       (list "rt_acr_mv_old_bump" (list "i64") (list "i64"))
       (list "rt_acr_mv_adopt" (list "i64") (list "val"))
       (list "rt_acr_send_move" (list "val" "val") (list "val"))

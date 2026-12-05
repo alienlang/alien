@@ -1829,20 +1829,34 @@ func xaAcrSelftestA64() any {
 						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
 					},
 				)
-				badAnd := xaTry(
+				okAnd := xaTry(
 					func() any {
 						return xaAcrA64CheckObjTarget("aarch64-linux-android")
 					},
 				)
-				badAnd2 := xaTry(
+				okAnd2 := xaTry(
 					func() any {
 						return xaAcrA64CheckObjTarget("arm64-android")
 					},
 				)
-				if (vecp(badAnd) && alEq(alAt(badAnd, 0), alSym("ok"))) {
-					panic("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target")
-				} else if (vecp(badAnd2) && alEq(alAt(badAnd2, 0), alSym("ok"))) {
-					panic("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target")
+				badX64 := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("x86-64-linux")
+					},
+				)
+				badWasm := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("wasm32-wasi")
+					},
+				)
+				if (!(vecp(okAnd) && alEq(alAt(okAnd, 0), alSym("ok")) && alTruthy(xaTgtAndroidP(alAt(okAnd, 1))))) {
+					panic("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target")
+				} else if (!(vecp(okAnd2) && alEq(alAt(okAnd2, 0), alSym("ok")) && alTruthy(xaTgtAndroidP(alAt(okAnd2, 1))))) {
+					panic("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target")
+				} else if (vecp(badX64) && alEq(alAt(badX64, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target")
+				} else if (vecp(badWasm) && alEq(alAt(badWasm, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target")
 				} else if (!(alEqual(fb, expectedFb))) {
 					panic(alCat("acr-a64-selftest: frame bytes ", alCat(alStr(fb), alCat(" != ", alStr(expectedFb)))))
 				} else if (!(alEqual(mf, expectedFb))) {

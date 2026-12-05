@@ -213,11 +213,14 @@
               question bad-aaaa))))))
 
 ;; Send n spoofed UDP datagrams from a separate local socket to target-ip:target-port.
-(def- send-udp-spoof-loop ((fd i64) (ip str) (port i64) (rem i64)) -> bool !io
+(def- send-udp-spoof-loop ((fd i64) (ip str) (port i64) (rem i64)) -> bool (!io !actors)
   (if (fx<= rem 0)
     t
     (progn
       (net/acr-udp-send-to-opt fd ip port "spoofed-unrelated-port-pkt" 1000)
+      ;; Pause briefly every 64 datagrams (and after the last) so stock Linux UDP rmem_default (~212 KiB)
+      ;; drains instead of tail-dropping the real DNS reply that follows the 300-packet spoof flood.
+      (if (fx= (fxand rem 63) 1) (progn (recv-timeout 2) t) t)
       (send-udp-spoof-loop fd ip port (fx- rem 1)))))
 
 ;; Run one mock DNS server transaction for mode (optionally prepending stray or unrelated-port flood packets).
