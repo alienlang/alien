@@ -25,13 +25,37 @@
     ((equal acc val) acc)
     (t 0)))
 
-;; Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
+;; Tests whether a mono-pass descriptor is one of the four numeric scalars (`1` is `i64`).
+(def xa-typ-num-base-mono-p (d)
+  (or (equal d 1) (equal d "int") (equal d "num") (equal d "f64")))
+
+;; Mono-pass result type of a 2-argument `+`/`-`/`*`/`/`: keeps the legacy `f64 x f64 -> f64` and
+;; `otherwise gradual` rules untouched, and adds the exact lattice once an `int` or `num` operand appears
+;; (`i64 x int -> int`, `int x f64 -> num`, `num x anything-numeric -> num`), so an inexact result never
+;; reaches an `i64`, `int` or `f64` slot unchecked.
+(def xa-typ-num-res-mono (a b)
+  (cond
+    ((and (equal a "f64") (equal b "f64")) "f64")
+    ((null (and (xa-typ-num-base-mono-p a) (xa-typ-num-base-mono-p b))) 0)
+    ((and (null (xa-str-in a "int" "num")) (null (xa-str-in b "int" "num"))) 0)
+    ((and (or (equal a 1) (equal a "int")) (or (equal b 1) (equal b "int"))) "int")
+    (t "num")))
+;; Mono descriptor of an integer literal in Pass A, matching the generic checker's `xa-gtyp-int-lit-type`: a
+;; 61-bit fixnum is `i64` (`1`); a BigInt still inside the signed 64-bit range stays gradual (`0`), because raw
+;; `i64` struct fields, `i64-vec` slots and the 64-bit builtins legitimately take one (the `allowbig` codegen
+;; path); anything wider is the exact `int`, whose `"int"` runtime guards AIR lowering now emits.
+(def xa-typ-int-lit-type (x)
+  (cond
+    ((xa-fixnum-fits x) 1)
+    ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) 0)
+    (t "int")))
+
 (def xa-typ-quote-type (qv)
   (cond
     ((null qv) 0)
     ((eq qv t) "bool")
     ((f64p qv) "f64")
-    ((numberp qv) (if (xa-fixnum-fits qv) 1 0))
+    ((numberp qv) (xa-typ-int-lit-type qv))
     ((stringp qv) "str")
     ((symbolp qv) "sym")
     ((pairp qv)
@@ -45,7 +69,16 @@
     (xa-typ-f64-push-tests (cdr tests) truth (cons (cons (car tests) truth) stk))
     stk))
 
-;; Collects immutable local types proved by unshadowed `f64p` calls along a test path.
+;; Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
+;; builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
+(def xa-typ-scalar-pred-target (name)
+  (cond
+    ((equal name "f64p") "f64")
+    ((equal name "integerp") "int")
+    ((equal name "fixnump") "i64")
+    (t nil)))
+
+;; Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test path.
 (def xa-typ-f64-test-vars (stk env funs mset acc)
   (if (null stk)
     acc
@@ -61,9 +94,9 @@
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
-                    (isf64 (and truth (equal name "f64p") (symbolp (car args)))))
+                    (tgt (if (and truth (symbolp (car args))) (xa-typ-scalar-pred-target name) nil)))
                (cond
-                 ((not (or isnot isf64)) (xa-typ-f64-test-vars rem env funs mset acc))
+                 ((not (or isnot tgt)) (xa-typ-f64-test-vars rem env funs mset acc))
                  ((and (not (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs)))
                   (xa-typ-f64-test-vars rem env funs mset acc))
                  (isnot
@@ -71,18 +104,50 @@
                  (t
                   (let ((vn (str (car args))))
                     (xa-typ-f64-test-vars rem env funs mset
-                      (if (and (xa-sb-has-p vn env) (null (xa-sb-has-p vn mset))) (cons vn acc) acc)))))))
+                      (if (and (xa-sb-has-p vn env) (null (xa-sb-has-p vn mset)))
+                        (cons (cons vn tgt) acc)
+                        acc)))))))
             (t (xa-typ-f64-test-vars rem env funs mset acc))))
         (xa-typ-f64-test-vars rem env funs mset acc)))))
 
-;; Refines immutable locals and returns nil when a checked type makes the path unreachable.
+;; Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
+;; or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
+;; `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+;; A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
+;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+(def xa-typ-pred-refine-one (tp tgt)
+  (cond
+    ((equal tgt "f64")
+     (if (or (equal tp 1)
+           (and (stringp tp) (not (xa-str-in tp "f64" "opt:f64" "float" "any" "__err__" "num" "opt:num"))))
+       'dead
+       "f64"))
+    ((equal tgt "int")
+     (cond
+       ((equal tp 1) 1)
+       ((or (null tp) (equal tp 0)) "int")
+       ((null (stringp tp)) "int")
+       ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") "int")
+       (t 'dead)))
+    (t
+     (cond
+       ((equal tp 1) 1)
+       ((or (null tp) (equal tp 0)) 1)
+       ((null (stringp tp)) 1)
+       ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") 1)
+       (t 'dead)))))
+
+;; Refines immutable locals through `(local . proved-type)` facts and returns nil when one of them makes the
+;; path unreachable.
 (def xa-typ-f64-refine (vars env)
   (if (null vars)
     (cons t env)
-    (let ((tp (xa-sb-get-val (car vars) env)))
-      (if (or (equal tp 1) (and (stringp tp) (not (xa-str-in tp "f64" "opt:f64" "float" "any" "__err__"))))
+    (let* ((vn (car (car vars)))
+           (tgt (cdr (car vars)))
+           (nt (xa-typ-pred-refine-one (xa-sb-get-val vn env) tgt)))
+      (if (eq nt 'dead)
         nil
-        (xa-typ-f64-refine (cdr vars) (xa-avl-put (car vars) "f64" env))))))
+        (xa-typ-f64-refine (cdr vars) (xa-avl-put vn nt env))))))
 
 ;; Extracts `(vnm . struct-name)` from a `match`-generated boxed or raw struct predicate expression, or `nil`.
 (def xa-struct-match-test-pair (test)
@@ -157,9 +222,12 @@
 (def xa-gtyp-f64-refine (vars env subst)
   (if (null vars)
     (cons t env)
-    (let* ((vn (car vars))
+    (let* ((vn (car (car vars)))
+           (tgt (cdr (car vars)))
            (tp (xa-gtyp-deref (xa-sb-get-val vn (car env)) subst)))
       (cond
+        ;; `integerp` / `fixnump` facts are applied by the richer `xa-gtyp-narrow-pred-type` path.
+        ((not (equal tgt "f64")) (xa-gtyp-f64-refine (cdr vars) env subst))
         ((and (pairp tp) (equal (car tp) "?"))
          (let ((in (xa-gtyp-deref (nth 1 tp) subst)))
            (cond
@@ -172,7 +240,7 @@
          (if (or (equal (car tp) "g") (equal (car tp) "fn") (equal (car tp) "h") (equal (car tp) "values"))
            nil
            (xa-gtyp-f64-refine (cdr vars) env subst)))
-        ((or (null tp) (equal tp 0) (xa-str-in tp "f64" "float" "any" "__err__"))
+        ((or (null tp) (equal tp 0) (xa-str-in tp "f64" "float" "any" "__err__" "num"))
          (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
         (t nil)))))
 
@@ -604,6 +672,30 @@
               (xa-typ-cont bt kstk state)
               (xa-typ-eval-fn-ret hn0 kstk state)))))))))
 
+;; Lowercase numeric-tower name the `(quote <T>)` tag of a typed `let`/`let*` binder declares, or nil for every
+;; other tag. Only `int` and `num` are read here, and only when the module declares no struct or ADT shadowing
+;; that name: they are the two annotations the generic pass reads back wider than a literal initializer's own
+;; `i64` or `f64`, so Pass A must honour them or the two passes disagree about the binding's type.
+(def xa-typ-ann-num-name (tag state)
+  (if (and (pairp tag) (symbolp (car tag)) (equal (str (car tag)) "quote") (pairp (cdr tag))
+        (null (cdr (cdr tag))) (symbolp (nth 1 tag)) (not (null (nth 1 tag))))
+    (let ((s (string-downcase (str (nth 1 tag)))))
+      (cond
+        ((not (null (xa-typ-stypes-rec s (nth 2 state)))) nil)
+        ((equal s "int") "int")
+        ((or (equal s "num") (equal s "number")) "num")
+        (t nil)))
+    nil))
+
+;; Widens a typed binder's initializer type to the `int` or `num` the binder declares, leaving every other
+;; inferred type exactly as it was: `(let (((x int) 5)) x)` infers `int`, not the literal's `i64`.
+(def xa-typ-ann-widen (d val)
+  (cond
+    ((equal d "int") (if (or (equal val 1) (equal val "int")) "int" val))
+    ((equal d "num")
+     (if (or (equal val 1) (and (stringp val) (xa-str-in val "int" "num" "f64" "float"))) "num" val))
+    (t val)))
+
 ;; Type-inference step for `let`/`let*`, threading inferred initializer types into the body environment.
 (def xa-typ-eval-let (isstar args env kstk state)
   (let* ((bnds (car args))
@@ -625,7 +717,7 @@
   (cond
     ((null expr) (xa-typ-cont "nil" kstk state))
     ((f64p expr) (xa-typ-cont "f64" kstk state))
-    ((numberp expr) (xa-typ-cont (if (xa-fixnum-fits expr) 1 0) kstk state))
+    ((numberp expr) (xa-typ-cont (xa-typ-int-lit-type expr) kstk state))
     ((stringp expr) (xa-typ-cont "str" kstk state))
     ((symbolp expr)
      (let* ((nm (str expr))
@@ -655,7 +747,8 @@
                 ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
                  (xa-typ-eval (nth 1 (nth 2 args)) env kstk state))
                 ((pairp (cdr args))
-                 (xa-typ-eval (nth 1 args) env kstk state))
+                 (let ((d (if (pairp (cdr (cdr args))) (xa-typ-ann-num-name (nth 2 args) state) nil)))
+                   (xa-typ-eval (nth 1 args) env (if (null d) kstk (cons (list 14 d) kstk)) state)))
                 (t (xa-typ-cont 0 kstk state))))
              ((equal hn "let") (xa-typ-eval-let nil args env kstk state))
              ((equal hn "let*") (xa-typ-eval-let t args env kstk state))
@@ -796,13 +889,19 @@
            ((xa-typ-is-struct-p val)
             (xa-typ-vecset-struct val (nth 1 fr) (nth 2 fr) rem state))
            (t (xa-typ-cont 0 rem state))))
-        ((equal kind 8) (xa-typ-cont (if (equal val 1) 1 0) rem state))
+        ((equal kind 8)
+         (xa-typ-cont
+           (cond
+             ((equal val 1) 1)
+             ((or (equal val "int") (equal val "num")) "int")
+             (t 0))
+           rem state))
         ((equal kind 9)
-         (if (equal val "f64")
-           (xa-typ-eval (nth 1 fr) (nth 2 fr) (cons (list 10) rem) state)
+         (if (xa-typ-num-base-mono-p val)
+           (xa-typ-eval (nth 1 fr) (nth 2 fr) (cons (list 10 val) rem) state)
            (xa-typ-cont 0 rem state)))
         ((equal kind 10)
-         (xa-typ-cont (if (equal val "f64") "f64" 0) rem state))
+         (xa-typ-cont (xa-typ-num-res-mono (nth 1 fr) val) rem state))
         ((equal kind 12)
          (if (equal val (nth 6 fr))
            (xa-typ-vec-chk-step (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) rem state)
@@ -811,6 +910,8 @@
          (if (equal val "__err__")
            (xa-typ-cont "__err__" rem state)
            (xa-typ-cont (if (equal val (nth 2 fr)) (nth 1 fr) "vec") rem state)))
+        ((equal kind 14)
+         (xa-typ-cont (xa-typ-ann-widen (nth 1 fr) val) rem state))
         (t (xa-typ-cont 0 rem state))))))
 
 ;; Evaluates `xa-typ-eval` and maps unreachable `"__err__"` bottom results back to `0` (`any`).
@@ -994,14 +1095,14 @@
          ((or (and (equal argc 2) (xa-str-in hn "string-ref" "char-code-at" "byte"))
               (and (equal argc 3) (xa-str-in hn "substring" "sub"))) (if (equal idx 0) "str" 1))
          ((and (equal argc 1) (equal hn "symbol-to-string")) "sym")
-         ((and (equal argc 1) (equal hn "number-to-string")) 1)
+         ((and (equal argc 1) (equal hn "number-to-string")) "num")
          ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
          ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
          (t 0)))
       ((100 103 109)
        (cond
          ((and (equal argc 1) (equal hn "monitor")) "pid")
-         ((and (equal argc 2) (equal hn "mod")) 1)
+         ((and (equal argc 2) (equal hn "mod")) "int")
          ((or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
             (and (equal argc 2)
               (or (equal hn "map-merge")
@@ -1170,6 +1271,8 @@
       (t
        (and (not (equal ta 0))
          (not (equal ta 1))
+         (not (equal ta "int"))
+         (not (equal ta "num"))
          (not (equal ta "f64"))
          (not (equal ta "__err__")))))))
 
@@ -1506,7 +1609,9 @@
     ((stringp t0)
      (cond
        ((equal t0 "any") nil)
-       ((or (equal t0 "i64") (equal t0 "int") (equal t0 "fixnum")) "i64")
+       ((or (equal t0 "i64") (equal t0 "fixnum")) "i64")
+       ((equal t0 "int") "int")
+       ((or (equal t0 "num") (equal t0 "number")) "num")
        ((equal t0 "float") "f64")
        ((equal t0 "boolean") "bool")
        ((equal t0 "string") "str")
@@ -1526,6 +1631,37 @@
     ((and (pairp t0) (eq (car t0) 'opt) (xa-norm-or-desc-p (cdr t0)))
      (xa-gtyp-mk-opt (xa-gtyp-mk-or (xa-gtyp-norm-list (cdr (cdr t0)) nil))))
     (t nil)))
+
+;; Static type of an integer literal in the generic checker: a 61-bit fixnum is `i64`; a BigInt still inside
+;; the signed 64-bit range stays gradual, because raw `i64` struct fields, `i64-vec` slots and the 64-bit
+;; builtins legitimately take one (the `allowbig` codegen path); anything wider is the exact `int`.
+(def xa-gtyp-int-lit-type (x)
+  (cond
+    ((xa-fixnum-fits x) "i64")
+    ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) nil)
+    (t "int")))
+
+;; Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+;; joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+;; `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+(def xa-gtyp-num-widen-ok-p (t1 t2)
+  (cond
+    ((equal t2 "num") (xa-str-in t1 "i64" "int" "f64" "num"))
+    ((equal t2 "int") (xa-str-in t1 "i64" "int"))
+    (t nil)))
+
+;; Tests whether a normalized base name is one of the four numeric scalars.
+(def xa-gtyp-num-base-p (s)
+  (xa-str-in s "i64" "int" "f64" "num"))
+
+;; Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+;; legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+(def xa-gtyp-num-join-base (s1 s2)
+  (cond
+    ((null (and (xa-gtyp-num-base-p s1) (xa-gtyp-num-base-p s2))) nil)
+    ((and (null (xa-str-in s1 "int" "num")) (null (xa-str-in s2 "int" "num"))) nil)
+    ((and (xa-str-in s1 "i64" "int") (xa-str-in s2 "i64" "int")) "int")
+    (t "num")))
 
 ;; Constructs a normalized nullable generic type `("?" t0)` (or `("?" t0 'inf)` when `inf` is non-nil for
 ;; inferred branch-join nullability), collapsing `any`, `bool`, `list`, `(list T)`, heterogeneous lists, `nil`, and nested `(? ...)`.
@@ -1783,6 +1919,13 @@
          (xa-gtyp-kind-err hs (if (equal pstr "") "this position" pstr) (car args) nil))
         (t (xa-gtyp-chk-targ-kinds hs (if (pairp params) (cdr params) nil) (cdr args)))))))
 
+;; Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
+;; declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
+(def xa-gtyp-sym-type (low st0)
+  (if (and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0))
+    (cat "struct:" low)
+    (xa-norm-sym-type low)))
+
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 ;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
 (def xa-gtyp-raw-eval (rawt tmap st0 kstk)
@@ -1816,7 +1959,7 @@
          (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
            (if (xa-sb-has-p low alltp)
              (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk)
-             (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-norm-sym-type low)) tmap st0 kstk))))))
+             (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))
     ((and (pairp rawt) (symbolp (car rawt)))
      (let* ((hs (string-downcase (str (car rawt))))
             (tm (xa-sb-get-val (cat " ?typmeta:" hs) st0)))
@@ -3456,6 +3599,10 @@
          (cons nil subst))
         ((xa-gtyp-bot-rebind-p (car pr) t2 t1 subst)
          (xa-gtyp-unify-loop-n (cons (cons t1 t2) (xa-gtyp-bot-rebind-push pr t1 t2 subst rem)) subst n))
+        ;; Wave-T11: a covariant effect parameter of an immutable nominal accepts a narrower effect set
+        ;; (`(Route !pure)` into `(Route !io)`) while the reverse direction still fails.
+        ((eq t1 'xa-gtyp-eff-cov)
+         (xa-gtyp-unify-eff-cov t2 rem subst n))
         ;; Effects are erased at runtime: an unknown value never satisfies a definite effect claim, and a definite
         ;; nominal effect argument never collapses into the unconstrained `nil` one (which any later claim accepts).
         ((and (null t1) (not (null t2)) (not (and (pairp t2) (equal (car t2) "eff")))
@@ -3536,6 +3683,7 @@
         ((and (stringp t1) (stringp t2))
          (cond
            ((equal t1 t2) (xa-gtyp-unify-loop-n rem subst n))
+           ((xa-gtyp-num-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
            ;; A bare vector carries no proof of the claims a struct's declared fields make (`xa-gtyp-nom-claim-p`).
            ((and (equal t1 "vec") (xa-typ-is-struct-p t2) (xa-gtyp-nom-claim-p t2 subst)) (cons nil subst))
            ((or (and (xa-typ-is-struct-p t1) (equal t2 "vec"))
@@ -3652,6 +3800,17 @@
               subst n))
            (t (cons nil subst))))
         (t (cons nil subst))))))
+
+;; Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
+;; subset of the expected one, and anything else falls back to the invariant unify path.
+(def xa-gtyp-unify-eff-cov (t2 rem subst n)
+  (let ((ea (xa-gtyp-deref (car t2) subst))
+        (eb (xa-gtyp-deref (cdr t2) subst)))
+    (if (and (pairp ea) (equal (car ea) "eff") (pairp eb) (equal (car eb) "eff"))
+      (if (xa-gtyp-eff-sub-p ea eb) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst))
+      ;; Anything that is not a pair of definite effect sets (an unconstrained `nil`, an open
+      ;; variable, a call-site placeholder) keeps the invariant, fail-closed path.
+      (xa-gtyp-unify-loop-n (cons (cons ea eb) rem) subst n))))
 
 ;; Unifies an actual vector whose literal slot types are `ls1` (nil when unknown) against the heterogeneous vector
 ;; literal type `t2`, whose recorded slots a tuple check reads as exact claims: equal-length slots pair up, other
@@ -3795,10 +3954,12 @@
       (let* ((cl (xa-sb-get-val " ?eclaims" st0))
              (tv (xa-sb-get-val " ?tvar" st0))
              (mk (xa-sb-get-val " ?efftp" st0))
+             (ec (xa-sb-get-val " ?effcov" st0))
              (s1 (xa-avl-put " ?st0" st0 nil))
              (s2 (if (null cl) s1 (xa-avl-put " ?eclaims" cl s1)))
-             (s3 (if (null tv) s2 (xa-avl-put " ?tvar" tv s2))))
-        (cons (if (null mk) s3 (xa-avl-put " ?efftp" mk s3)) gid)))))
+             (s3 (if (null tv) s2 (xa-avl-put " ?tvar" tv s2)))
+             (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3))))
+        (cons (if (null mk) s4 (xa-avl-put " ?efftp" mk s4)) gid)))))
 
 ;; True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 ;; compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -4003,6 +4164,176 @@
         ((equal a b) (xa-gtyp-inv-eq-loop rem subst))
         (t nil)))))
 
+;;; Wave-T11 Feature 2: covariant effect-parameter variance for immutable data.
+;;; Each `(struct (Name ... !e) ...)` / `(data (Name ... !e) ...)` declaration is classified per effect
+;;; parameter: covariant when `!e` occurs only in positive positions (a stored `(fn ...)` effect slot, the
+;;; covariant containers, or a covariant `!e` slot of another nominal), invariant as soon as it occurs in a
+;;; stored function's parameter types, a `(map K V)` key, a `(pid M)` protocol, a unique container, or an
+;;; invariant slot of another nominal. The fixpoint starts optimistic and only demotes, so a cyclic or
+;;; unanalyzable declaration settles on invariant.
+
+;; True when `tps` declares at least one effect parameter (a `"!e"` entry).
+(def xa-gtyp-has-effparam-p (tps)
+  (cond
+    ((null (pairp tps)) nil)
+    ((and (stringp (car tps)) (fx> (len (car tps)) 1) (fx= (at (car tps) 0) 33)) t)
+    (t (xa-gtyp-has-effparam-p (cdr tps)))))
+
+;; `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
+;; variant field types flattened, forming the input of the variance fixpoint.
+(def xa-gtyp-effvar-decls (keys st0 acc)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (and (stringp k) (fx> (len k) 10) (string-eq-at k 0 " ?typmeta:"))
+        (let ((tm (get st0 k)))
+          (xa-gtyp-effvar-decls (cdr keys) st0
+            (if (xa-gtyp-has-effparam-p (nth 1 tm))
+              (cons
+                (list (sub k 10 (len k)) (nth 1 tm)
+                  (if (xa-nth-safe 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)))
+                acc)
+              acc)))
+        (xa-gtyp-effvar-decls (cdr keys) st0 acc)))))
+
+;; Flips the polarity of a stored function's parameter position; an invariant position stays invariant.
+(def xa-gtyp-ev-flip (pol)
+  (cond
+    ((eq pol 'pos) 'neg)
+    ((eq pol 'neg) 'pos)
+    (t 'inv)))
+
+;; Pushes every member of `xs` onto the variance walk stack at polarity `pol`.
+(def xa-gtyp-ev-push (xs pol rem)
+  (if (null (pairp xs))
+    rem
+    (xa-gtyp-ev-push (cdr xs) pol (cons (cons (car xs) pol) rem))))
+
+;; Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
+;; effect slot keeps `pol`, every other slot is invariant.
+(def xa-gtyp-ev-push-nom (args flags pol rem)
+  (if (null (pairp args))
+    rem
+    (xa-gtyp-ev-push-nom (cdr args) (if (pairp flags) (cdr flags) nil) pol
+      (cons (cons (car args) (if (and (pairp flags) (car flags)) pol 'inv)) rem))))
+
+;; Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
+;; parameter occurring at a non-covariant position.
+(def xa-gtyp-ev-scan (stk tbl bad n)
+  (if (null stk)
+    bad
+    (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
+           (it (car stk))
+           (x (car it))
+           (pol (cdr it))
+           (rem (cdr stk))
+           (n1 (+ n 1)))
+      (cond
+        ((symbolp x)
+         (let ((sy (if (null x) "" (string-downcase (str x)))))
+           (xa-gtyp-ev-scan rem tbl
+             (if (and (fx> (len sy) 1) (fx= (at sy 0) 33) (null (eq pol 'pos)))
+               (xa-sb-put sy t bad)
+               bad)
+             n1)))
+        ((or (null (pairp x)) (null (xa-proper-list-p x)))
+         (xa-gtyp-ev-scan rem tbl bad n1))
+        ((null (symbolp (car x)))
+         (xa-gtyp-ev-scan (xa-gtyp-ev-push x 'inv rem) tbl bad n1))
+        (t
+         (let ((hs (string-downcase (str (car x))))
+               (hit (xa-avl-get (string-downcase (str (car x))) tbl)))
+           (cond
+             ((equal hs "fn")
+              (let ((ps (xa-nth-safe 1 x)))
+                (xa-gtyp-ev-scan
+                  (xa-gtyp-ev-push (cdr (cdr x)) pol
+                    (if (xa-proper-list-p ps) (xa-gtyp-ev-push ps (xa-gtyp-ev-flip pol) rem) rem))
+                  tbl bad n1)))
+             ((xa-str-in hs "list" "vec" "pvec" "pair" "tuple" "?" "or" "values" "future")
+              (xa-gtyp-ev-scan (xa-gtyp-ev-push (cdr x) pol rem) tbl bad n1))
+             ((equal hs "map")
+              (xa-gtyp-ev-scan
+                (xa-gtyp-ev-push (cdr (cdr x)) pol (xa-gtyp-ev-push (list (xa-nth-safe 1 x)) 'inv rem))
+                tbl bad n1))
+             ((not (null hit))
+              (xa-gtyp-ev-scan (xa-gtyp-ev-push-nom (cdr x) (cdr hit) pol rem) tbl bad n1))
+             (t (xa-gtyp-ev-scan (xa-gtyp-ev-push (cdr x) 'inv rem) tbl bad n1)))))))))
+
+;; Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
+;; and every value type parameter stays invariant (`nil`).
+(def xa-gtyp-ev-flags (tps bad acc)
+  (if (null (pairp tps))
+    (reverse acc)
+    (xa-gtyp-ev-flags (cdr tps) bad
+      (cons
+        (and (stringp (car tps)) (fx> (len (car tps)) 1) (fx= (at (car tps) 0) 33)
+          (null (xa-sb-has-p (string-downcase (car tps)) bad)))
+        acc))))
+
+;; One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`.
+(def xa-gtyp-ev-pass (decls tbl changed)
+  (if (null decls)
+    (cons changed tbl)
+    (let* ((d (car decls))
+           (nm (nth 0 d))
+           (nf (xa-gtyp-ev-flags (nth 1 d)
+                 (xa-gtyp-ev-scan (xa-gtyp-ev-push (nth 2 d) 'pos nil) tbl nil 0) nil))
+           (old (xa-avl-get nm tbl)))
+      (if (equal (cdr old) nf)
+        (xa-gtyp-ev-pass (cdr decls) tbl changed)
+        (xa-gtyp-ev-pass (cdr decls) (xa-avl-put nm nf tbl) t)))))
+
+;; Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
+;; reaches a stable table.
+(def xa-gtyp-ev-fix (decls tbl rounds)
+  (if (fx<= rounds 0)
+    tbl
+    (let ((r (xa-gtyp-ev-pass decls tbl nil)))
+      (if (car r) (xa-gtyp-ev-fix decls (cdr r) (fx- rounds 1)) (cdr r)))))
+
+;; Seeds every declaration's effect parameters as covariant before the fixpoint demotes them.
+(def xa-gtyp-ev-seed (decls tbl)
+  (if (null decls)
+    tbl
+    (xa-gtyp-ev-seed (cdr decls)
+      (xa-avl-put (nth 0 (car decls)) (xa-gtyp-ev-flags (nth 1 (car decls)) nil nil) tbl))))
+
+;; Effect-parameter variance table for every user nominal in `st0`, keyed by the lowercase declaration name
+;; and holding one flag per declared type parameter (`t` marks a covariant effect parameter).
+(def xa-gtyp-effvar-tbl (keys st0)
+  (if (null st0)
+    nil
+    (let ((decls (xa-gtyp-effvar-decls keys st0 nil)))
+      (if (null decls)
+        nil
+        (xa-gtyp-ev-fix decls (xa-gtyp-ev-seed decls nil) (+ (xa-list-len decls) 1))))))
+
+;; True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
+;; narrower effect set may flow into it and two branches may union there.
+(def xa-gtyp-eff-cov-at-p (nm idx subst)
+  (let ((tbl (xa-sb-get-val " ?effcov" subst)))
+    (if (null tbl)
+      nil
+      (let ((hit (xa-avl-get nm tbl)))
+        (and (not (null hit)) (not (null (xa-nth-safe idx (cdr hit)))))))))
+
+;; Replaces each covariant effect argument of nominal `name` with the union of both branches' effects, so the
+;; element-wise branch join widens `(Route !pure)` and `(Route !io)` to `(Route !io)`; every other position
+;; keeps the value from `xs`.
+(def xa-gtyp-join-ev-args (name xs ys idx subst acc)
+  (if (or (null xs) (null ys))
+    (reverse acc)
+    (let ((da (xa-gtyp-deref (car xs) subst))
+          (db (xa-gtyp-deref (car ys) subst)))
+      (xa-gtyp-join-ev-args name (cdr xs) (cdr ys) (+ idx 1) subst
+        (cons
+          (if (and (xa-gtyp-eff-cov-at-p name idx subst)
+                (pairp da) (equal (car da) "eff") (pairp db) (equal (car db) "eff"))
+            (xa-gtyp-join-eff da db)
+            (car xs))
+          acc)))))
+
 ;; Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 ;; `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 (def xa-gtyp-inv-mode (name)
@@ -4067,7 +4398,9 @@
            (bd (xa-gtyp-deref b subst))
            (effp (or (and (pairp ad) (equal (car ad) "eff")) (and (pairp bd) (equal (car bd) "eff"))))
            (rem1 (cond
-                   (effp (cons (cons a b) rem))
+                   (effp (if (xa-gtyp-eff-cov-at-p name idx subst)
+                           (cons (cons 'xa-gtyp-eff-cov (cons a b)) rem)
+                           (cons (cons a b) rem)))
                    ((eq m 'strict) (cons (cons a b) (cons (cons b a) rem)))
                    ((eq m 'contra) (cons (cons b a) rem))
                    (t (cons (cons a b) rem)))))
@@ -4653,6 +4986,7 @@
          (xa-gtyp-join-cont
            (cond
              ((equal s1 s2) s1)
+             ((not (null (xa-gtyp-num-join-base s1 s2))) (xa-gtyp-num-join-base s1 s2))
              ((or (and (equal s1 "pair") (equal s2 "list"))
                   (and (equal s2 "pair") (equal s1 "list"))) "list")
              ((or (and (equal s1 "vec") (xa-typ-is-struct-p s2))
@@ -4675,8 +5009,8 @@
             (equal (nth 1 d1) (nth 1 d2))
             (equal (xa-list-len (nth 2 d1)) (xa-list-len (nth 2 d2)))
             (pairp (nth 2 d1)))
-       (let ((a1 (nth 2 d1))
-             (a2 (nth 2 d2)))
+       (let ((a1 (xa-gtyp-join-ev-args (nth 1 d1) (nth 2 d1) (nth 2 d2) 0 subst nil))
+             (a2 (xa-gtyp-join-ev-args (nth 1 d1) (nth 2 d2) (nth 2 d1) 0 subst nil)))
          (xa-gtyp-join-eval (car a1) (car a2) (cons (list 0 (nth 1 d1) nil (cdr a1) (cdr a2)) kstk) dyn n1 strict-p)))
       ((and (pairp d1) (pairp d2) (equal (car d1) "g") (equal (car d2) "g")
             (equal (nth 1 d1) "list") (equal (xa-list-len (nth 2 d1)) 1)
@@ -4994,7 +5328,9 @@
     ((null k) nil)
     ((equal bn "stringp") (equal k "str"))
     ((equal bn "f64p") (equal k "f64"))
-    ((equal bn "numberp") (equal k "i64"))
+    ((equal bn "numberp") (or (equal k "i64") (equal k "int")))
+    ((equal bn "integerp") (or (equal k "i64") (equal k "int")))
+    ((equal bn "fixnump") (equal k "i64"))
     ((equal bn "symbolp") (equal k "sym"))
     ((equal bn "slicep") (equal k "slice"))
     ((equal bn "strbufp") (equal k "strbuf"))
@@ -5014,7 +5350,10 @@
 (def xa-gtyp-pred-kind-may-p (bn k)
   (cond
     ((null k) t)
-    ((equal bn "numberp") (or (equal k "i64") (equal k "f64")))
+    ((equal bn "numberp") (xa-str-in k "i64" "int" "num" "f64"))
+    ((equal bn "integerp") (xa-str-in k "i64" "int" "num"))
+    ((equal bn "fixnump") (xa-str-in k "i64" "int" "num"))
+    ((equal bn "f64p") (or (equal k "f64") (equal k "num")))
     ((equal bn "symbolp") (or (equal k "sym") (equal k "bool")))
     ((equal bn "pairp") (or (equal k "pair") (equal k "list")))
     ((or (equal bn "vecp") (equal bn "__xa_plain_vec_p")) (xa-str-in k "vec" "tuple" "struct" "pvec"))
@@ -5144,7 +5483,7 @@
 ;; the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 (def xa-gtyp-narrow-pred-bn-p (bn)
   (or (equal bn "strbufp")
-      (xa-str-in bn "stringp" "f64p" "numberp" "symbolp" "slicep" "pidp")
+      (xa-str-in bn "stringp" "f64p" "numberp" "integerp" "fixnump" "symbolp" "slicep" "pidp")
     (xa-str-in bn "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp")
     (xa-str-in bn "pvecp" "mapp" "pairp" "functionp" "futurep")
     (xa-str-in bn "vecp" "__xa_plain_vec_p")))
@@ -5164,7 +5503,9 @@
        (if (and isopt
              (or (and (equal bn "stringp") (equal inner "str"))
                  (and (equal bn "f64p") (equal inner "f64"))
-                 (and (equal bn "numberp") (equal inner "i64"))
+                 (and (equal bn "numberp") (or (equal inner "i64") (equal inner "int")))
+                 (and (equal bn "integerp") (or (equal inner "i64") (equal inner "int")))
+                 (and (equal bn "fixnump") (equal inner "i64"))
                  (and (equal bn "symbolp") (equal inner "sym"))
                  (and (equal bn "slicep") (equal inner "slice"))
                  (and (equal bn "strbufp") (equal inner "strbuf"))
@@ -5189,9 +5530,24 @@
       ((xa-gtyp-vn-p inner)
        (if (xa-gtyp-vn-pred-match-p bn inner) (cons t inner) (cons t "__err__")))
       ((equal bn "stringp") (if (xa-gtyp-narrow-scalar-ok-p inner "str") (cons t "str") (cons t "__err__")))
-      ((equal bn "f64p") (if (xa-gtyp-narrow-scalar-ok-p inner "f64") (cons t "f64") (cons t "__err__")))
+      ((equal bn "f64p")
+       (if (or (equal inner "num") (xa-gtyp-narrow-scalar-ok-p inner "f64"))
+         (cons t "f64")
+         (cons t "__err__")))
       ((equal bn "numberp")
-       (if (equal inner "i64") (cons t "i64") nil))
+       (cond
+         ((xa-str-in inner "i64" "int" "num" "f64") (cons t inner))
+         (t nil)))
+      ((equal bn "integerp")
+       (cond
+         ((equal inner "i64") (cons t "i64"))
+         ((or (equal inner "int") (equal inner "num")) (cons t "int"))
+         ((xa-gtyp-narrow-scalar-ok-p inner "int") (cons t "int"))
+         (t (cons t "__err__"))))
+      ((equal bn "fixnump")
+       (if (or (xa-str-in inner "i64" "int" "num") (xa-gtyp-narrow-scalar-ok-p inner "i64"))
+         (cons t "i64")
+         (cons t "__err__")))
       ((equal bn "symbolp")
        (cond
          ((or (equal inner "bool") (equal inner "nil")) nil)
@@ -6531,7 +6887,7 @@
     ((null x) "nil")
     ((eq x t) "bool")
     ((f64p x) "f64")
-    ((numberp x) (if (xa-fixnum-fits x) "i64" nil))
+    ((numberp x) (xa-gtyp-int-lit-type x))
     ((stringp x) "str")
     ((symbolp x) "sym")
     (t nil)))
@@ -6637,7 +6993,7 @@
     ((eq qv t) (xa-gtyp-quote-cont "bool" kstk dyn))
     ((f64p qv) (xa-gtyp-quote-cont "f64" kstk dyn))
     ((numberp qv)
-     (xa-gtyp-quote-cont (if (xa-fixnum-fits qv) "i64" nil) kstk dyn))
+     (xa-gtyp-quote-cont (xa-gtyp-int-lit-type qv) kstk dyn))
     ((stringp qv) (xa-gtyp-quote-cont "str" kstk dyn))
     ((symbolp qv) (xa-gtyp-quote-cont "sym" kstk dyn))
     ((pairp qv)
@@ -6864,7 +7220,8 @@
     (let ((t0 (car stk))
           (rem (cdr stk)))
       (cond
-        ((or (null t0) (equal t0 "__err__") (equal t0 "i64") (equal t0 "f64"))
+        ((or (null t0) (equal t0 "__err__") (equal t0 "i64") (equal t0 "f64")
+             (equal t0 "int") (equal t0 "num"))
          (xa-gtyp-non-num-loop rem))
         ((and (pairp t0) (equal (car t0) "uv"))
          (xa-gtyp-non-num-loop rem))
@@ -6901,15 +7258,25 @@
                     (xa-gtyp-fmt-eval t0 (car dyn) nil)))))))
         (xa-gtyp-chk-num-args hn (cdr args) state dyn)))))
 
-;; Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`).
-(def xa-gtyp-num-res-type (args subst hasf)
+;; Least upper bound of two numeric scalar result types; `i64` and `f64` keep their legacy `f64` join (f64
+;; wins on `+`/`-`/`*`/`/`), while any `int`/`num` operand mixed with `f64` widens to the exact-or-float `num`.
+(def xa-gtyp-num-res-join (a b)
+  (cond
+    ((equal a b) a)
+    ((xa-gtyp-num-widen-ok-p a b) b)
+    ((xa-gtyp-num-widen-ok-p b a) a)
+    ((or (and (equal a "i64") (equal b "f64")) (and (equal a "f64") (equal b "i64"))) "f64")
+    (t "num")))
+
+;; Infers the numeric result type by folding `xa-gtyp-num-res-join` over the argument types, starting from the
+;; carried accumulator (`"i64"` for an empty argument list); any non-numeric argument makes the result gradual.
+(def xa-gtyp-num-res-type (args subst acc)
   (if (null args)
-    (if hasf "f64" "i64")
+    acc
     (let ((t0 (xa-gtyp-deref (car args) subst)))
-      (cond
-        ((equal t0 "i64") (xa-gtyp-num-res-type (cdr args) subst hasf))
-        ((equal t0 "f64") (xa-gtyp-num-res-type (cdr args) subst t))
-        (t nil)))))
+      (if (xa-gtyp-num-base-p t0)
+        (xa-gtyp-num-res-type (cdr args) subst (xa-gtyp-num-res-join acc t0))
+        nil))))
 
 ;; Identifies stdlib helpers with built-in polymorphic signatures, avoiding unrelated name comparisons.
 (def xa-gtyp-std-poly-p (hn)
@@ -8222,7 +8589,10 @@
   (if (or (null (pairp pts)) (null (pairp ats)))
     acc
     (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
-           (ninv (or invp (eq m 'strict) (eq m 'contra))))
+           (ninv (cond
+                   ((and (null invp) (xa-gtyp-eff-cov-at-p name idx subst)) 'cov)
+                   ((or invp (eq m 'strict) (eq m 'contra)) t)
+                   (t nil))))
       (xa-gtyp-push-eff-g-pairs name mode (cdr pts) (cdr ats) invp (+ idx 1) subst
         (cons (list (car pts) (car ats) ninv) acc)))))
 
@@ -8461,6 +8831,20 @@
             ;; A `nil` effect argument is the unconstrained effect an unbound variable leaves (`(make-Phantom 7)`,
             ;; `(NoBox 5)`): no callback carries it, so it binds nothing. An effect still holding a call-site
             ;; placeholder, or anything else, is unknown.
+            ;; Wave-T11: a DEFINITE covariant effect argument collects a lower bound in `emap`, so several
+            ;; occurrences at one call site union (`!pure` with `!io` is `!io`) instead of pinning one exact
+            ;; effect. An actual whose effect the checker cannot pin still goes to `imap` as unknown, exactly
+            ;; as an invariant occurrence does, so an untyped router keeps demanding `!dyn` from its caller.
+            ((and (equal tg "eff") (eq invp 'cov))
+             (let ((defp (and (pairp at) (equal (car at) "eff")
+                           (null (xa-gtyp-evars-has-euv-p (nth 2 at)))))
+                   (inp (xa-gtyp-evars-any-in-p (nth 2 pt) fneff)))
+               (xa-gtyp-bind-eff-work rem fneff subst
+                 (if (and defp inp) (xa-gtyp-bind-eff-evars (nth 2 pt) at fneff emap) emap)
+                 (cond
+                   ((or (null at) (null inp)) imap)
+                   (defp imap)
+                   (t (xa-gtyp-bind-eff-inv-unk (nth 2 pt) fneff imap))))))
             ((equal tg "eff")
              (xa-gtyp-bind-eff-work rem fneff subst emap
                (cond
@@ -10421,10 +10805,14 @@
                                (cond
                                  ((and (equal hn "int") (equal argc 1))
                                   (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn1))))
-                                    (cons (if (or (equal t0 "f64") (equal t0 "i64")) "i64" nil) dyn1)))
+                                    (cons (cond
+                                            ((or (equal t0 "f64") (equal t0 "i64")) "i64")
+                                            ((or (equal t0 "int") (equal t0 "num")) "int")
+                                            (t nil))
+                                      dyn1)))
                                  ((xa-str-in hn "+" "-" "*" "/")
                                   (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
-                                    (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) nil) "i64") dyn2)))
+                                    (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) "i64") "i64") dyn2)))
                                  ((xa-str-in hn "<" "<=" ">" ">=")
                                   (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
                                     (cons "bool" dyn2)))
@@ -10650,7 +11038,7 @@
   (cond
     ((null e) (cons 'ok "nil"))
     ((f64p e) (cons 'ok "f64"))
-    ((numberp e) (cons 'ok (if (xa-fixnum-fits e) "i64" nil)))
+    ((numberp e) (cons 'ok (xa-gtyp-int-lit-type e)))
     ((stringp e) (cons 'ok "str"))
     ((symbolp e)
      (let* ((nm (str e))
@@ -10673,7 +11061,7 @@
     ((null expr) (xa-gtyp-cont "nil" env kstk state dyn))
     ((f64p expr) (xa-gtyp-cont "f64" env kstk state dyn))
     ((numberp expr)
-     (xa-gtyp-cont (if (xa-fixnum-fits expr) "i64" nil) env kstk state dyn))
+     (xa-gtyp-cont (xa-gtyp-int-lit-type expr) env kstk state dyn))
     ((stringp expr) (xa-gtyp-cont "str" env kstk state dyn))
     ((symbolp expr)
      (let* ((nm (str expr))
@@ -11860,7 +12248,9 @@
          (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
          (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
-         (st0 (if has-gen (xa-gtyp-with-claim-noms keys (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets))) st0a))
+         (st0b (if has-gen (xa-gtyp-with-claim-noms keys (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets))) st0a))
+         (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
+         (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
          (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
          (f1 (if (null c1) (cons nil 1) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
@@ -11994,6 +12384,14 @@
        (list '__xa_b_>= vsym -1152921504606846976)
        (list '__xa_b_<= vsym 1152921504606846975)))
     ((equal pt "f64") (list '__xa_b_f64p vsym))
+    ((equal pt "int")
+     (list 'and
+       (list '__xa_b_numberp vsym)
+       (list '__xa_b_not (list '__xa_b_f64p vsym))))
+    ((equal pt "num")
+     (list 'or
+       (list '__xa_b_numberp vsym)
+       (list '__xa_b_f64p vsym)))
     ((equal pt "str") (list '__xa_b_stringp vsym))
     ((equal pt "sym") (list '__xa_b_symbolp vsym))
     ((equal pt "pair") (list '__xa_b_pairp vsym))

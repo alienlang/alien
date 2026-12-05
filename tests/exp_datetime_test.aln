@@ -60,7 +60,7 @@
             (cat "Gregorian/ISO cycle failed at day " (str day)))))))))
 
 ;; Checks epoch, nanoseconds, and canonical text for a decoded timestamp.
-(def- stamp-case ((src str) (want str) (epoch int) (off int) (ns int)) -> bool
+(def- stamp-case ((src str) (want str) (epoch i64) (off i64) (ns i64)) -> bool
   (match (dt/datetime-parse src)
     ((res/Err _) nil)
     ((res/Ok v)
@@ -119,25 +119,28 @@
                        "PT9223372036854775807H" "P106751991167300DT55808S" "P9999999999999999999999999D")))) "malformed codecs")
     (t "")))
 
-;; Uses oversized exact integers at API boundaries to catch premature fixnum guards and wraparound.
+;; Uses oversized exact integers at API boundaries to catch premature fixnum guards and wraparound. A struct
+;; whose fields share one type parameter takes all of them at the same width under Wave-T11, so the small
+;; companions of an oversized field are declared `int` rather than inferred `i64` from their literal.
 (def- overflow-cases () -> str
   (let* ((huge 123456789012345678901234567890) (d (dt/make-civildate 1970 1 1))
-         (clock (dt/make-civiltime 0 0 0 0)) (bad (dt/make-civildate 1970 huge 1)))
+         ((zero int) 0) ((one int) 1) ((yr int) 1970)
+         (clock (dt/make-civiltime 0 0 0 0)) (bad (dt/make-civildate yr huge one)))
     (check (and (err? (dt/leap-year? huge)) (err? (dt/days-in-month 1970 huge))
                 (err? (dt/days-to-civil 1.0)) (err? (dt/date-add-days d "1"))
                 (err? (dt/date-format (dt/make-civildate "2000" "02" "29")))
                 (err? (dt/days-to-civil huge)) (err? (dt/days-to-civil -719529)) (err? (dt/days-to-civil 2932897))
                 (err? (dt/date-add-days d huge)) (err? (dt/date-add-months d -123456789012345678901234567890))
                 (err? (dt/date-format bad)) (err? (dt/civil-to-days bad))
-                (err? (dt/iso-week-to-date (dt/make-isoweek huge 1 1)))
-                (err? (dt/time-format (dt/make-civiltime 0 0 0 huge)))
+                (err? (dt/iso-week-to-date (dt/make-isoweek huge one one)))
+                (err? (dt/time-format (dt/make-civiltime zero zero zero huge)))
                 (err? (dt/datetime-to-epoch-secs (dt/make-datetime d clock huge)))
                 (err? (dt/datetime-format (dt/make-datetime d clock 1)))
                 (ok= (dt/datetime-to-epoch-secs (dt/make-datetime d clock 1)) -1)
                 (err? (dt/epoch-secs-to-datetime huge 0)) (err? (dt/epoch-secs-to-datetime 0 huge))
                 (err? (dt/epoch-secs-to-datetime -62167219201 0)) (err? (dt/epoch-secs-to-datetime 253402300800 0))
                 (err? (dt/duration-format (dt/make-duration 0 0 0 0)))
-                (err? (dt/duration-format (dt/make-duration 1 huge 0 0)))
+                (err? (dt/duration-format (dt/make-duration one huge zero zero)))
                 (err? (dt/duration-format (dt/make-duration 1 0 86400 0)))) "integer bounds")))
 
 ;; Compares one fire with canonical text, treating an empty expectation as no fire.
