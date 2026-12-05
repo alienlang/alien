@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 922 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 918 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4467,244 +4467,6 @@ pub fn xa_air_l_step_cond_clause(cls: Val, env: Val, in_tail: Val, want_mv: Val,
     }
 }
 
-/// Return t when `rt-name` is one of the 5 scalar FFI builtins lowered inline to AIR-L.
-pub fn xa_air_l_ffi_inline_p(rt_name: Val) -> Val {
-    (
-        (rt_name == "rt_ffi_ptr_add") ||
-        (
-            (rt_name == "rt_ffi_read_i64") ||
-            (
-                (rt_name == "rt_ffi_write_i64") ||
-                ((rt_name == "rt_ffi_read_u8") || (rt_name == "rt_ffi_write_u8"))
-            )
-        )
-    )
-}
-
-/// Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-/// `b-cold` on any edge case and leave the fast block open returning `(sum . st)`.
-pub fn xa_air_l_emit_ffi_addr_guard(pv: Val, offv: Val, allow_zero_sum_p: Val, b_cold: Val, st: Val) -> Val {
-    let wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", vec![vec![sym("var"), pv]], st);
-    let wp = head(wpr);
-    let ptg = xa_air_l_emit1("fpt", "i64", "l.and", vec![vec![sym("var"), wp], vec![sym("imm-i"), 7]], tail(wpr));
-    let pfix = xa_air_l_emit1("fpf", "b1", "l.eq", vec![vec![sym("var"), head(ptg)], vec![sym("imm-i"), 0]], tail(ptg));
-    let bp1 = xa_air_l_fresh_blk("ffp_", tail(pfix));
-    let st1 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        vec![
-            vec![sym("var"), head(pfix)],
-            vec![sym("blk-ref"), head(bp1), None],
-            vec![sym("blk-ref"), b_cold, None]
-        ],
-        None,
-        None
-    ), tail(bp1));
-    let st1o = xa_air_l_open_blk(head(bp1), None, None, st1);
-    let ppos = xa_air_l_emit1("fpp", "b1", "l.gt", vec![vec![sym("var"), wp], vec![sym("imm-i"), 0]], st1o);
-    let bp2 = xa_air_l_fresh_blk("ffo_", tail(ppos));
-    let st2 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        vec![
-            vec![sym("var"), head(ppos)],
-            vec![sym("blk-ref"), head(bp2), None],
-            vec![sym("blk-ref"), b_cold, None]
-        ],
-        None,
-        None
-    ), tail(bp2));
-    let st2o = xa_air_l_open_blk(head(bp2), None, None, st2);
-    let wor = xa_air_l_emit1("fow", "i64", "l.val.bits", vec![vec![sym("var"), offv]], st2o);
-    let wo = head(wor);
-    let otg = xa_air_l_emit1("fot", "i64", "l.and", vec![vec![sym("var"), wo], vec![sym("imm-i"), 7]], tail(wor));
-    let ofix = xa_air_l_emit1("fof", "b1", "l.eq", vec![vec![sym("var"), head(otg)], vec![sym("imm-i"), 0]], tail(otg));
-    let bp3 = xa_air_l_fresh_blk("ffs_", tail(ofix));
-    let st3 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        vec![
-            vec![sym("var"), head(ofix)],
-            vec![sym("blk-ref"), head(bp3), None],
-            vec![sym("blk-ref"), b_cold, None]
-        ],
-        None,
-        None
-    ), tail(bp3));
-    let st3o = xa_air_l_open_blk(head(bp3), None, None, st3);
-    let sumr = xa_air_l_emit1("fsu", "i64", "l.add", vec![vec![sym("var"), wp], vec![sym("var"), wo]], st3o);
-    let sum_2 = head(sumr);
-    let sok = xa_air_l_emit1("fsk", "b1", (if al_truthy(allow_zero_sum_p) { "l.ge" } else { "l.gt" }), vec![vec![sym("var"), sum_2], vec![sym("imm-i"), 0]], tail(sumr));
-    let bfast = xa_air_l_fresh_blk("fff_", tail(sok));
-    let st4 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        vec![
-            vec![sym("var"), head(sok)],
-            vec![sym("blk-ref"), head(bfast), None],
-            vec![sym("blk-ref"), b_cold, None]
-        ],
-        None,
-        None
-    ), tail(bfast));
-    cons(sum_2, xa_air_l_open_blk(head(bfast), None, None, st4))
-}
-
-/// Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
-/// `b-cold` on failure and returning `(wv . st)` in the open fast block.
-pub fn xa_air_l_emit_ffi_val_guard(vv: Val, u8_p: Val, b_cold: Val, st: Val) -> Val {
-    let wvr = xa_air_l_emit1("fvw", "i64", "l.val.bits", vec![vec![sym("var"), vv]], st);
-    let wv = head(wvr);
-    let vtg = xa_air_l_emit1("fvt", "i64", "l.and", vec![vec![sym("var"), wv], vec![sym("imm-i"), 7]], tail(wvr));
-    let vfix = xa_air_l_emit1("fvf", "b1", "l.eq", vec![vec![sym("var"), head(vtg)], vec![sym("imm-i"), 0]], tail(vtg));
-    let bv1 = xa_air_l_fresh_blk("ffv_", tail(vfix));
-    let st1 = xa_air_l_close_blk(xa_air_mk_term(
-        "br",
-        vec![
-            vec![sym("var"), head(vfix)],
-            vec![sym("blk-ref"), head(bv1), None],
-            vec![sym("blk-ref"), b_cold, None]
-        ],
-        None,
-        None
-    ), tail(bv1));
-    let st1o = xa_air_l_open_blk(head(bv1), None, None, st1);
-    if u8_p.is_none() {
-        cons(wv, st1o)
-    } else {
-        let vok = xa_air_l_emit1("fvu", "b1", "l.ule", vec![vec![sym("var"), wv], vec![sym("imm-i"), 2040]], st1o);
-        let bv2 = xa_air_l_fresh_blk("ffb_", tail(vok));
-        let st2 = xa_air_l_close_blk(xa_air_mk_term(
-            "br",
-            vec![
-                vec![sym("var"), head(vok)],
-                vec![sym("blk-ref"), head(bv2), None],
-                vec![sym("blk-ref"), b_cold, None]
-            ],
-            None,
-            None
-        ), tail(bv2));
-        cons(wv, xa_air_l_open_blk(head(bv2), None, None, st2))
-    }
-}
-
-/// Emit the cold `call.rt` fallback block for an inline scalar FFI op and open `b-join` with its `val` result.
-pub fn xa_air_l_emit_ffi_cold_join(rt_name: Val, vnames: Val, b_cold: Val, b_join: Val, st: Val) -> Val {
-    let stc = xa_air_l_open_blk(b_cold, None, vec!["cold"], st);
-    let cargs = cons(vec![sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None));
-    let cr = xa_air_l_emit1_attrs("ffc", "val", "call.rt", cargs, vec![vec!["cap", "ffi"]], stc);
-    let st1 = xa_air_l_close_blk(xa_air_mk_term(
-        "jump",
-        vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(cr)]]]],
-        None,
-        None
-    ), tail(cr));
-    let resr = xa_air_l_fresh_val("ffr_", st1);
-    cons(head(resr), xa_air_l_open_blk(b_join, vec![vec![head(resr), "val", None]], None, tail(resr)))
-}
-
-/// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
-/// fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
-pub fn xa_air_l_emit_ffi_scalar(rt_name: Val, vnames: Val, st: Val) -> Val {
-    let bc = xa_air_l_fresh_blk("ffcl_", st);
-    let bj = xa_air_l_fresh_blk("ffjn_", tail(bc));
-    let b_cold = head(bc);
-    let b_join = head(bj);
-    let st0 = tail(bj);
-    let pv = nth(0, vnames);
-    let offv = nth(1, vnames);
-    if (rt_name == "rt_ffi_ptr_add") {
-        let gr = xa_air_l_emit_ffi_addr_guard(pv, offv, true, b_cold, st0);
-        let fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", vec![vec![sym("var"), head(gr)]], vec![vec!["tag0", true]], tail(gr));
-        let stf = xa_air_l_close_blk(xa_air_mk_term(
-            "jump",
-            vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(fwr)]]]],
-            None,
-            None
-        ), tail(fwr));
-        xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    } else if (rt_name == "rt_ffi_read_i64") {
-        let gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0);
-        let addr = xa_air_l_emit1("ffa", "i64", "l.shr", vec![vec![sym("var"), head(gr)], vec![sym("imm-i"), 3]], tail(gr));
-        let ptr = xa_air_l_emit1_attrs("ffp", "ptr", "l.i64.to.ptr", vec![vec![sym("var"), head(addr)]], vec![vec!["cap", "ffi"]], tail(addr));
-        let raw = xa_air_l_emit1("ffv", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(ptr)], vec![sym("imm-i"), 0]], tail(ptr));
-        let sh = xa_air_l_emit1("ffh", "i64", "l.shl", vec![vec![sym("var"), head(raw)], vec![sym("imm-i"), 3]], tail(raw));
-        let chk = xa_air_l_emit1("ffk", "i64", "l.sar", vec![vec![sym("var"), head(sh)], vec![sym("imm-i"), 3]], tail(sh));
-        let fits = xa_air_l_emit1("ffq", "b1", "l.eq", vec![vec![sym("var"), head(chk)], vec![sym("var"), head(raw)]], tail(chk));
-        let bok = xa_air_l_fresh_blk("ffok_", tail(fits));
-        let st1 = xa_air_l_close_blk(xa_air_mk_term(
-            "br",
-            vec![
-                vec![sym("var"), head(fits)],
-                vec![sym("blk-ref"), head(bok), None],
-                vec![sym("blk-ref"), b_cold, None]
-            ],
-            None,
-            None
-        ), tail(bok));
-        let fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", vec![vec![sym("var"), head(sh)]], vec![vec!["tag0", true]], xa_air_l_open_blk(head(bok), None, None, st1));
-        let stf = xa_air_l_close_blk(xa_air_mk_term(
-            "jump",
-            vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(fwr)]]]],
-            None,
-            None
-        ), tail(fwr));
-        xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    } else if (rt_name == "rt_ffi_write_i64") {
-        let gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0);
-        let vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, tail(gr));
-        let addr = xa_air_l_emit1("ffa", "i64", "l.shr", vec![vec![sym("var"), head(gr)], vec![sym("imm-i"), 3]], tail(vr));
-        let ptr = xa_air_l_emit1_attrs("ffp", "ptr", "l.i64.to.ptr", vec![vec![sym("var"), head(addr)]], vec![vec!["cap", "ffi"]], tail(addr));
-        let iv = xa_air_l_emit1("ffi", "i64", "l.sar", vec![vec![sym("var"), head(vr)], vec![sym("imm-i"), 3]], tail(ptr));
-        let sts = xa_air_l_emit_0("l.store", vec![
-            vec![sym("imm-type"), "i64"],
-            vec![sym("var"), head(ptr)],
-            vec![sym("imm-i"), 0],
-            vec![sym("var"), head(iv)]
-        ], tail(iv));
-        let nr = xa_air_l_emit_nil(sts);
-        let stf = xa_air_l_close_blk(xa_air_mk_term(
-            "jump",
-            vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(nr)]]]],
-            None,
-            None
-        ), tail(nr));
-        xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    } else if (rt_name == "rt_ffi_read_u8") {
-        let gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0);
-        let addr = xa_air_l_emit1("ffa", "i64", "l.shr", vec![vec![sym("var"), head(gr)], vec![sym("imm-i"), 3]], tail(gr));
-        let ptr = xa_air_l_emit1_attrs("ffp", "ptr", "l.i64.to.ptr", vec![vec![sym("var"), head(addr)]], vec![vec!["cap", "ffi"]], tail(addr));
-        let br = xa_air_l_emit1("ffb", "i8", "l.load", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), head(ptr)], vec![sym("imm-i"), 0]], tail(ptr));
-        let zr = xa_air_l_emit1("ffz", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(br)]], tail(br));
-        let sh = xa_air_l_emit1("ffh", "i64", "l.shl", vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 3]], tail(zr));
-        let fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", vec![vec![sym("var"), head(sh)]], vec![vec!["tag0", true]], tail(sh));
-        let stf = xa_air_l_close_blk(xa_air_mk_term(
-            "jump",
-            vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(fwr)]]]],
-            None,
-            None
-        ), tail(fwr));
-        xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    } else {
-        let gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0);
-        let vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), true, b_cold, tail(gr));
-        let addr = xa_air_l_emit1("ffa", "i64", "l.shr", vec![vec![sym("var"), head(gr)], vec![sym("imm-i"), 3]], tail(vr));
-        let ptr = xa_air_l_emit1_attrs("ffp", "ptr", "l.i64.to.ptr", vec![vec![sym("var"), head(addr)]], vec![vec!["cap", "ffi"]], tail(addr));
-        let iv = xa_air_l_emit1("ffi", "i64", "l.shr", vec![vec![sym("var"), head(vr)], vec![sym("imm-i"), 3]], tail(ptr));
-        let bv = xa_air_l_emit1("ffb", "i8", "l.trunc", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), head(iv)]], tail(iv));
-        let sts = xa_air_l_emit_0("l.store", vec![
-            vec![sym("imm-type"), "i8"],
-            vec![sym("var"), head(ptr)],
-            vec![sym("imm-i"), 0],
-            vec![sym("var"), head(bv)]
-        ], tail(bv));
-        let nr = xa_air_l_emit_nil(sts);
-        let stf = xa_air_l_close_blk(xa_air_mk_term(
-            "jump",
-            vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(nr)]]]],
-            None,
-            None
-        ), tail(nr));
-        xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    }
-}
-
 /// Emit the AIR-H instruction or terminator for a planned primitive, raw-struct op, direct call, runtime
 /// call, or closure call after all arguments are evaluated.
 pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Val, st: Val) -> Val {
@@ -4844,9 +4606,6 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         } else if (al_truthy(mv_rt_p) && (eff_mv > 1)) {
             let r = xa_air_l_emit_mv("r", eff_mv, "call.rt", call_args, attrs, st1);
             xa_air_l_return(vec![sym("mv"), head(r), None, "call"], in_tail, want_mv, kstk, tail(r))
-        } else if al_truthy(xa_air_l_ffi_inline_p(rt_name)) {
-            let r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1);
-            xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else {
             let r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1);
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
@@ -16812,6 +16571,47 @@ fn xa_air_h2l_emit_packed_set(rtn: Val, args: Val, dst: Val, st: Val) -> Val {
     xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s10)
 }
 
+/// Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
+/// Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+// local
+fn xa_air_h2l_emit_strbuf_push_byte(args: Val, kf: Val, dst: Val, st: Val) -> Val {
+    let sb_op = nth(1, args);
+    let b_op = nth(2, args);
+    let src = xa_air_h2l_st_src(st);
+    let slow = xa_air_h2l_fresh_blk(st);
+    let fail = head(slow);
+    let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sbm = xa_air_h2l_emit_fresh("i64", "l.tc.load", vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]], tail(join));
+    let s0 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]], fail, src, tail(sbm));
+    let s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0);
+    let s2 = (if al_truthy(kf) { s1 } else { xa_air_h2l_emit_fix_guard(b_op, fail, src, s1) });
+    let vw = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![sb_op], s2);
+    let obj = xa_air_h2l_emit_fresh("i64", "l.sub", vec![vec![sym("var"), head(vw)], vec![sym("imm-i"), 5]], tail(vw));
+    let owner = xa_air_h2l_emit_fresh("i64", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_in_nursery"], vec![sym("var"), head(obj)]], tail(obj));
+    let s3 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(owner)], vec![sym("imm-i"), 0]], fail, src, tail(owner));
+    let nr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3]], s3);
+    let capr = xa_air_h2l_emit_fresh("i64", "l.load", vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 11]], tail(nr));
+    let s4 = xa_air_h2l_guard("l.ult", vec![vec![sym("var"), head(nr)], vec![sym("var"), head(capr)]], fail, src, tail(capr));
+    let bw = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![b_op], s4);
+    let raw = xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), head(bw)], vec![sym("imm-i"), 3]], tail(bw));
+    let b8 = xa_air_h2l_emit_fresh("i8", "l.trunc", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), head(raw)]], tail(raw));
+    let s5 = xa_air_h2l_emit_facts(None, "l.storex", vec![
+        vec![sym("imm-type"), "i8"],
+        sb_op,
+        vec![sym("var"), head(nr)],
+        vec![sym("imm-i"), 1],
+        vec![sym("imm-i"), 19],
+        vec![sym("var"), head(b8)]
+    ], None, None, tail(b8));
+    let n1 = xa_air_h2l_emit_fresh("i64", "l.add", vec![vec![sym("var"), head(nr)], vec![sym("imm-i"), 1]], s5);
+    let s6 = xa_air_h2l_emit_facts(None, "l.store", vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3], vec![sym("var"), head(n1)]], None, None, tail(n1));
+    let s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![xa_air_v_op_arg1(sb_op)], src), s6);
+    let s8 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s7);
+    let ret = xa_air_h2l_emit_fresh("val", "call.rt", args, s8);
+    let s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
+    xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s9)
+}
+
 /// Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
 /// `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
 /// length, so the fact holds for every later read of the same value.
@@ -18721,6 +18521,22 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
             (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
             (xa_air_v_op_type(nth(3, args), valtbl) == "val")) {
             xa_air_h2l_emit_packed_set(cname, args, dst, st0)
+        } else if ((cname == "rt_fbip_strbuf_push_byte") &&
+            (!dst.is_none()) &&
+            (xa_list_len(args) == 3) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+            (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+            (xa_air_v_op_type(nth(2, args), valtbl) == "val")) {
+            let b_op = nth(2, args);
+            let kf = if (ak2 == "fix") {
+                true
+            } else {
+                al_or(
+                    xa_air_h2l_op_is_kind_p(b_op, kmap, "fix"),
+                    || xa_air_h2l_op_known_fix_p(b_op, valtbl, blocks)
+                )
+            };
+            xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st0)
         } else if ((cname == "rt_b_bytes_u32_at") &&
             (xa_list_len(args) == 3) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
