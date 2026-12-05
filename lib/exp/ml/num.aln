@@ -341,7 +341,7 @@
     (cons (u32-mask x) (u32-mask (fxshr x 32))))
 
   ;; Converts a 64-bit limb pair to (cons t fixnum) if it fits signed 61-bit, else nil.
-  (def u64-to-fixnum-opt ((x U64)) -> any
+  (def u64-to-fixnum-opt ((x U64)) -> (? (pair bool i64))
     (let ((lo (car x))
           (hi (cdr x)))
       (cond

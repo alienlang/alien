@@ -310,10 +310,57 @@
       ((and (> (car shape) 1) (= (car strides) 0)) t)
       (t (shape-has-zero-stride-p (cdr shape) (cdr strides)))))
 
+  (type ShapeElem (or (list i64) i64))
+  (type IntListRes (pair sym (or (list i64) str)))
+  (type ShapeInfoRes (pair sym (or (list ShapeElem) str)))
+  (type ReshapeScanRes (pair sym (or (pair bool i64) str)))
+
+  ;; Prepend a ShapeElem onto a typed ShapeElem list.
+  (def- push-se ((x ShapeElem) (xs (list ShapeElem))) -> (list ShapeElem)
+    (cons x xs))
+
+  ;; Widen an integer list to a ShapeElem union value.
+  (def- se-ints ((xs (list i64))) -> ShapeElem
+    xs)
+
+  ;; Widen an integer scalar to a ShapeElem union value.
+  (def- se-i64 ((n i64)) -> ShapeElem
+    n)
+
+  ;; Wrap an (list i64) payload into a typed ok result pair.
+  (def- ok-ints ((xs (list i64))) -> IntListRes
+    (let (((v (or (list i64) str)) xs))
+      (cons 'ok v)))
+
+  ;; Wrap an error message into a typed IntListRes error pair.
+  (def- err-ints ((msg str)) -> IntListRes
+    (let (((v (or (list i64) str)) msg))
+      (cons 'err v)))
+
+  ;; Wrap a heterogeneous shape info list into a typed ok result pair.
+  (def- ok-shape-info ((xs (list ShapeElem))) -> ShapeInfoRes
+    (let (((v (or (list ShapeElem) str)) xs))
+      (cons 'ok v)))
+
+  ;; Wrap an error message into a typed ShapeInfoRes error pair.
+  (def- err-shape-info ((msg str)) -> ShapeInfoRes
+    (let (((v (or (list ShapeElem) str)) msg))
+      (cons 'err v)))
+
+  ;; Wrap a reshape scan pair (infer . prod) into a typed ok result pair.
+  (def- ok-scan ((p (pair bool i64))) -> ReshapeScanRes
+    (let (((v (or (pair bool i64) str)) p))
+      (cons 'ok v)))
+
+  ;; Wrap an error message into a typed ReshapeScanRes error pair.
+  (def- err-scan ((msg str)) -> ReshapeScanRes
+    (let (((v (or (pair bool i64) str)) msg))
+      (cons 'err v)))
+
   ;; Broadcast two reversed shapes right-aligned into an accumulator.
-  (def- broadcast-rev ((ra (list i64)) (rb (list i64)) (acc (list i64))) -> (pair sym any)
+  (def- broadcast-rev ((ra (list i64)) (rb (list i64)) (acc (list i64))) -> IntListRes
     (cond
-      ((and (null ra) (null rb)) (cons 'ok acc))
+      ((and (null ra) (null rb)) (ok-ints acc))
       ((null ra) (broadcast-rev ra (cdr rb) (cons (car rb) acc)))
       ((null rb) (broadcast-rev (cdr ra) rb (cons (car ra) acc)))
       (t
@@ -321,31 +368,32 @@
              (db (car rb)))
          (cond
            ((or (< da 0) (< db 0))
-            (cons 'err "broadcast: negative dimension"))
+            (err-ints "broadcast: negative dimension"))
            ((= da db) (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))
            ((= da 1) (broadcast-rev (cdr ra) (cdr rb) (cons db acc)))
            ((= db 1) (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))
-           (t (cons 'err "broadcast: incompatible dimensions")))))))
+           (t (err-ints "broadcast: incompatible dimensions")))))))
 
   ;; Compute the right-aligned broadcasted output shape for two shapes.
-  (def shape-broadcast ((a (list i64)) (b (list i64))) -> (pair sym any)
+  (def shape-broadcast ((a (list i64)) (b (list i64))) -> IntListRes
     (cond
       ((or (not (shape-valid-p a)) (not (shape-valid-p b)))
-       (cons 'err "broadcast: invalid input shape"))
+       (err-ints "broadcast: invalid input shape"))
       (t
-       (let ((res (broadcast-rev (rev-ints a '()) (rev-ints b '()) '())))
+       (let* (((res IntListRes) (broadcast-rev (rev-ints a '()) (rev-ints b '()) '()))
+              (val (cdr res)))
          (cond
            ((eq (car res) 'err) res)
-           ((shape-valid-p (cdr res)) res)
-           (t (cons 'err "broadcast: output shape overflow")))))))
+           ((and (not (stringp val)) (shape-valid-p val)) res)
+           (t (err-ints "broadcast: output shape overflow")))))))
 
   ;; Expand reversed source shape and strides to match reversed target shape.
-  (def- broadcast-strides-rev ((rs (list i64)) (rst (list i64)) (rt (list i64)) (acc (list i64))) -> (pair sym any)
+  (def- broadcast-strides-rev ((rs (list i64)) (rst (list i64)) (rt (list i64)) (acc (list i64))) -> IntListRes
     (cond
       ((null rt)
        (if (null rs)
-         (cons 'ok acc)
-         (cons 'err "broadcast-strides: source rank exceeds target rank")))
+         (ok-ints acc)
+         (err-ints "broadcast-strides: source rank exceeds target rank")))
       ((null rs) (broadcast-strides-rev rs rst (cdr rt) (cons 0 acc)))
       (t
        (let ((sd (car rs))
@@ -353,22 +401,22 @@
              (td (car rt)))
          (cond
            ((or (< ss 0) (> ss 1152921504606846975))
-            (cons 'err "broadcast-strides: invalid stride"))
+            (err-ints "broadcast-strides: invalid stride"))
            ((= sd td)
             (broadcast-strides-rev (cdr rs) (cdr rst) (cdr rt) (cons ss acc)))
            ((= sd 1)
             (broadcast-strides-rev (cdr rs) (cdr rst) (cdr rt) (cons 0 acc)))
-           (t (cons 'err "broadcast-strides: incompatible dimension")))))))
+           (t (err-ints "broadcast-strides: incompatible dimension")))))))
 
   ;; Expand valid source layout to target-shape with stride 0 on broadcast dims.
   (def shape-broadcast-strides ((src-shape (list i64))
                                 (src-strides (list i64))
-                                (target-shape (list i64))) -> (pair sym any)
+                                (target-shape (list i64))) -> IntListRes
     (cond
       ((not (= (length src-shape) (length src-strides)))
-       (cons 'err "broadcast-strides: shape and strides rank mismatch"))
+       (err-ints "broadcast-strides: shape and strides rank mismatch"))
       ((or (not (shape-valid-p src-shape)) (not (shape-valid-p target-shape)))
-       (cons 'err "broadcast-strides: invalid shape"))
+       (err-ints "broadcast-strides: invalid shape"))
       (t
        (broadcast-strides-rev (rev-ints src-shape '())
                               (rev-ints src-strides '())
@@ -376,14 +424,14 @@
                               '()))))
 
   ;; Validate and compute output shape and dimensions for 2D or batched ND matmul.
-  (def shape-matmul ((a-shape (list i64)) (b-shape (list i64))) -> (pair sym any)
+  (def shape-matmul ((a-shape (list i64)) (b-shape (list i64))) -> ShapeInfoRes
     (let ((ra (length a-shape))
           (rb (length b-shape)))
       (cond
         ((or (< ra 2) (< rb 2))
-         (cons 'err "matmul: inputs must have rank >= 2"))
+         (err-shape-info "matmul: inputs must have rank >= 2"))
         ((or (not (shape-valid-p a-shape)) (not (shape-valid-p b-shape)))
-         (cons 'err "matmul: invalid input shape"))
+         (err-shape-info "matmul: invalid input shape"))
         (t
          (let ((a-batch (take-ints a-shape (- ra 2)))
                (b-batch (take-ints b-shape (- rb 2)))
@@ -392,53 +440,63 @@
                (kb (nth-int b-shape (- rb 2)))
                (n (nth-int b-shape (- rb 1))))
            (if (not (= ka kb))
-             (cons 'err "matmul: inner dimension mismatch")
-             (let ((br (shape-broadcast a-batch b-batch)))
-               (if (eq (car br) 'err)
-                 br
-                 (let* ((batch-shape (cdr br))
-                        (out-shape (append-ints batch-shape (list m n))))
+             (err-shape-info "matmul: inner dimension mismatch")
+             (let* (((br IntListRes) (shape-broadcast a-batch b-batch))
+                    (bval (cdr br)))
+               (if (or (eq (car br) 'err) (stringp bval))
+                 (err-shape-info (if (stringp bval) bval "matmul: broadcast failed"))
+                 (let ((out-shape (append-ints bval (list m n))))
                    ;; Valid inputs can still multiply out past the 2^50 element bound.
                    (if (shape-valid-p out-shape)
-                     (cons 'ok (list out-shape batch-shape m ka n))
-                     (cons 'err "matmul: output shape overflow")))))))))))
+                     (ok-shape-info
+                       (push-se (se-ints out-shape)
+                         (push-se (se-ints bval)
+                           (push-se (se-i64 m)
+                             (push-se (se-i64 ka)
+                               (push-se (se-i64 n) '()))))))
+                     (err-shape-info "matmul: output shape overflow")))))))))))
 
   ;; Validate and compute output shape and loop extents for an axis reduction.
-  (def shape-reduce ((shape (list i64)) (axis i64) (keepdim bool)) -> (pair sym any)
+  (def shape-reduce ((shape (list i64)) (axis i64) (keepdim bool)) -> ShapeInfoRes
     (let ((rank (length shape)))
       (cond
         ((= rank 0)
-         (cons 'err "reduce: cannot reduce rank-0 shape along axis"))
+         (err-shape-info "reduce: cannot reduce rank-0 shape along axis"))
         ((not (shape-valid-p shape))
-         (cons 'err "reduce: invalid input shape"))
+         (err-shape-info "reduce: invalid input shape"))
         (t
          (let ((norm-axis (if (< axis 0) (+ axis rank) axis)))
            (if (or (< norm-axis 0) (>= norm-axis rank))
-             (cons 'err "reduce: axis out of range")
-             (let ((outer (shape-numel (take-ints shape norm-axis)))
-                   (axis-len (nth-int shape norm-axis))
-                   (inner (shape-numel (drop-ints shape (+ norm-axis 1))))
-                   (out-shape (if keepdim
-                                (set-nth-int shape norm-axis 1)
-                                (remove-nth-int shape norm-axis))))
-               (cons 'ok (list out-shape norm-axis outer axis-len inner)))))))))
+             (err-shape-info "reduce: axis out of range")
+             (let* ((outer (shape-numel (take-ints shape norm-axis)))
+                    (axis-len (nth-int shape norm-axis))
+                    (inner (shape-numel (drop-ints shape (+ norm-axis 1))))
+                    (out-shape (if keepdim
+                                 (set-nth-int shape norm-axis 1)
+                                 (remove-nth-int shape norm-axis))))
+               (ok-shape-info
+                 (push-se (se-ints out-shape)
+                   (push-se (se-i64 norm-axis)
+                     (push-se (se-i64 outer)
+                       (push-se (se-i64 axis-len)
+                         (push-se (se-i64 inner) '())))))))))))))
 
   ;; Swap two axes (supporting negative indices) in shape and strides.
-  (def shape-transpose ((shape (list i64)) (strides (list i64)) (d0 i64) (d1 i64)) -> (pair sym any)
+  (def shape-transpose ((shape (list i64)) (strides (list i64)) (d0 i64) (d1 i64)) -> ShapeInfoRes
     (let ((rank (length shape)))
       (if (not (= rank (length strides)))
-        (cons 'err "transpose: shape and strides rank mismatch")
+        (err-shape-info "transpose: shape and strides rank mismatch")
         (let ((a0 (if (< d0 0) (+ d0 rank) d0))
               (a1 (if (< d1 0) (+ d1 rank) d1)))
           (if (or (< a0 0) (>= a0 rank) (< a1 0) (>= a1 rank))
-            (cons 'err "transpose: axis out of range")
+            (err-shape-info "transpose: axis out of range")
             (let* ((s0 (nth-int shape a0))
                    (s1 (nth-int shape a1))
                    (st0 (nth-int strides a0))
                    (st1 (nth-int strides a1))
                    (ns (set-nth-int (set-nth-int shape a0 s1) a1 s0))
                    (nst (set-nth-int (set-nth-int strides a0 st1) a1 st0)))
-              (cons 'ok (list ns nst))))))))
+              (ok-shape-info (push-se (se-ints ns) (push-se (se-ints nst) '())))))))))
 
   ;; Check that dims is a valid permutation of 0..rank-1 with no duplicates.
   (def- valid-perm-p ((dims (list i64)) (rank i64) (seen (list i64))) -> bool
@@ -456,15 +514,16 @@
       (cons (nth-int xs (car dims)) (gather-by-dims xs (cdr dims)))))
 
   ;; Permute shape and strides according to a validated permutation of 0..rank-1.
-  (def shape-permute ((shape (list i64)) (strides (list i64)) (dims (list i64))) -> (pair sym any)
+  (def shape-permute ((shape (list i64)) (strides (list i64)) (dims (list i64))) -> ShapeInfoRes
     (let ((rank (length shape)))
       (cond
         ((not (= rank (length strides)))
-         (cons 'err "permute: shape and strides rank mismatch"))
+         (err-shape-info "permute: shape and strides rank mismatch"))
         ((or (not (= (length dims) rank)) (not (valid-perm-p dims rank '())))
-         (cons 'err "permute: invalid permutation"))
+         (err-shape-info "permute: invalid permutation"))
         (t
-         (cons 'ok (list (gather-by-dims shape dims) (gather-by-dims strides dims)))))))
+         (ok-shape-info (push-se (se-ints (gather-by-dims shape dims))
+                          (push-se (se-ints (gather-by-dims strides dims)) '())))))))
 
   ;; Slice a tensor view along an axis (supporting negative axis), returning new shape, strides, and offset.
   (def shape-slice ((shape (list i64))
@@ -472,47 +531,48 @@
                     (offset i64)
                     (axis i64)
                     (start i64)
-                    (end i64)) -> (pair sym any)
+                    (end i64)) -> ShapeInfoRes
     (let ((rank (length shape)))
       (if (not (= rank (length strides)))
-        (cons 'err "slice: shape and strides rank mismatch")
+        (err-shape-info "slice: shape and strides rank mismatch")
         (let ((norm-axis (if (< axis 0) (+ axis rank) axis)))
           (if (or (< norm-axis 0) (>= norm-axis rank))
-            (cons 'err "slice: axis out of range")
+            (err-shape-info "slice: axis out of range")
             (let ((dim (nth-int shape norm-axis))
                   (st (nth-int strides norm-axis)))
               (cond
                 ((or (< dim 0) (< start 0) (< end start) (> end dim))
-                 (cons 'err "slice: bounds out of range"))
+                 (err-shape-info "slice: bounds out of range"))
                 ((or (< offset 0) (< st 0))
-                 (cons 'err "slice: negative offset or stride"))
+                 (err-shape-info "slice: negative offset or stride"))
                 (t
                  ;; The bounds above also establish the standalone slice-len-valid contract.
                  (let* ((new-len (- end start))
                         (new-offset (+ offset (* start st))))
                    (if (> new-offset 1152921504606846975)
-                     (cons 'err "slice: offset overflow")
-                     (cons 'ok (list (set-nth-int shape norm-axis new-len)
-                                     strides
-                                     new-offset))))))))))))
+                     (err-shape-info "slice: offset overflow")
+                     (ok-shape-info
+                       (push-se (se-ints (set-nth-int shape norm-axis new-len))
+                         (push-se (se-ints strides)
+                           (push-se (se-i64 new-offset) '()))))))))))))))
 
   ;; Validate the dimensions and bound their positive product even when a zero dimension is present.
-  (def- reshape-scan ((dims (list i64)) (infer bool) (zero bool) (prod i64)) -> (pair sym any)
+  (def- reshape-scan ((dims (list i64)) (infer bool) (zero bool) (prod i64)) -> ReshapeScanRes
     (if (null dims)
-      (cons 'ok (list infer (if zero 0 prod)))
+      (ok-scan (cons infer (if zero 0 prod)))
       (let ((d (car dims)))
         (cond
-          ((< d -1) (cons 'err "reshape: dimension must be >= -1"))
-          ((> d 1125899906842623) (cons 'err "reshape: invalid target shape"))
+          ((< d -1) (err-scan "reshape: dimension must be >= -1"))
+          ((> d 1125899906842623) (err-scan "reshape: invalid target shape"))
           ((= d -1)
            (if infer
-             (cons 'err "reshape: at most one -1 dimension allowed")
+             (err-scan "reshape: at most one -1 dimension allowed")
              (reshape-scan (cdr dims) t zero prod)))
           ((= d 0) (reshape-scan (cdr dims) infer t prod))
           (t
            (let ((next (bounded-dim-prod prod d)))
              (if (= next 0)
-               (cons 'err "reshape: invalid target shape")
+               (err-scan "reshape: invalid target shape")
                (reshape-scan (cdr dims) infer zero next))))))))
 
   ;; Replace -1 in a reshape target list with the inferred dimension.
@@ -523,37 +583,39 @@
             (reshape-fill-inferred (cdr dims) inferred))))
 
   ;; Validate and resolve a reshape target shape, supporting at most one -1 inferred dimension.
-  (def shape-reshape ((shape (list i64)) (new-dims (list i64))) -> (pair sym any)
+  (def shape-reshape ((shape (list i64)) (new-dims (list i64))) -> IntListRes
     (if (not (shape-valid-p shape))
-      (cons 'err "reshape: invalid input shape")
-      (let ((numel (shape-numel shape))
-            (scan (reshape-scan new-dims nil nil 1)))
-        (if (eq (car scan) 'err)
-          scan
-          (let ((infer (car (cdr scan)))
-                (known-prod (car (cdr (cdr scan)))))
+      (err-ints "reshape: invalid input shape")
+      (let* ((numel (shape-numel shape))
+             ((scan ReshapeScanRes) (reshape-scan new-dims nil nil 1))
+             (sval (cdr scan)))
+        (if (or (eq (car scan) 'err) (stringp sval))
+          (err-ints (if (stringp sval) sval "reshape: scan failed"))
+          (let ((infer (car sval))
+                (known-prod (cdr sval)))
             (cond
               ((not infer)
                (if (= known-prod numel)
-                 (cons 'ok new-dims)
-                 (cons 'err "reshape: element count mismatch")))
+                 (ok-ints new-dims)
+                 (err-ints "reshape: element count mismatch")))
               ((= known-prod 0)
-               (cons 'err "reshape: cannot infer dimension with zero known product"))
+               (err-ints "reshape: cannot infer dimension with zero known product"))
               ((not (= (mod numel known-prod) 0))
-               (cons 'err "reshape: element count not divisible by known dimensions"))
+               (err-ints "reshape: element count not divisible by known dimensions"))
               (t
                (let ((resolved (reshape-fill-inferred new-dims (/ numel known-prod))))
                  (if (shape-valid-p resolved)
-                   (cons 'ok resolved)
-                   (cons 'err "reshape: resolved shape invalid"))))))))))
+                   (ok-ints resolved)
+                   (err-ints "reshape: resolved shape invalid"))))))))))
 
   ;; Expand a source shape and strides to target-shape, returning (target-shape new-strides).
   (def shape-expand ((src-shape (list i64))
                      (src-strides (list i64))
-                     (target-shape (list i64))) -> (pair sym any)
+                     (target-shape (list i64))) -> ShapeInfoRes
     (if (not (shape-valid-p target-shape))
-      (cons 'err "expand: invalid target shape")
-      (let ((res (shape-broadcast-strides src-shape src-strides target-shape)))
-        (if (eq (car res) 'err)
-          res
-          (cons 'ok (list target-shape (cdr res))))))))
+      (err-shape-info "expand: invalid target shape")
+      (let* (((res IntListRes) (shape-broadcast-strides src-shape src-strides target-shape))
+             (rval (cdr res)))
+        (if (or (eq (car res) 'err) (stringp rval))
+          (err-shape-info (if (stringp rval) rval "expand: broadcast-strides failed"))
+          (ok-shape-info (push-se (se-ints target-shape) (push-se (se-ints rval) '()))))))))

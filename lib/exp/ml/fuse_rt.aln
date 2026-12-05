@@ -247,6 +247,10 @@
               (let ((kid (cdr rl)))
                 (cons 'ok (cons (put step-kids key kid) (cons kid kids-acc))))))))))
 
+  ;; Widens a typed shape result pair for gradual-mode lowering dispatch.
+  (def- unwrap-sh-res ((r any)) -> (pair sym any)
+    r)
+
   ;; Returns true if a matmul operand requires batch-dimension broadcasting.
   (def- matmul-op-needs-bcast-p ((src-shape (list i64)) (batch-shape (list i64))) -> bool
     (let* ((rank (sh/shape-rank src-shape))
@@ -293,7 +297,7 @@
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a-sh (gr/mlnode-shape (get node-map (car in-idxs))))
                 (b-sh (gr/mlnode-shape (get node-map (car (cdr in-idxs)))))
-                (mr (sh/shape-matmul a-sh b-sh)))
+                (mr (unwrap-sh-res (sh/shape-matmul a-sh b-sh))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cat "ml-compile-plan: matmul shape error: " (cdr mr)))
              (let* ((bsh (car (cdr (cdr mr))))
@@ -993,7 +997,7 @@
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (sh/shape-expand src-shape src-cstrides target-shape)))
+               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-exec-compiled!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -1112,11 +1116,12 @@
                            (src-sh (gr/mlnode-shape src))
                            (src-st (sh/shape-contiguous-strides src-sh))
                            (vr
-                             (cond
-                               ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
-                               ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
-                               ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                               (t (sh/shape-expand src-sh src-st (car attrs))))))
+                             (unwrap-sh-res
+                               (cond
+                                 ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
+                                 ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
+                                 ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
+                                 (t (sh/shape-expand src-sh src-st (car attrs)))))))
                       (if (not (eq (car vr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: view op failed: " (cdr vr)) st))
                         (let* ((info (cdr vr))
@@ -1142,7 +1147,7 @@
                    ((or (eq op 'matmul) (eq op 'bmm))
                     (let* ((a (car ins))
                            (b (car (cdr ins)))
-                           (mr (sh/shape-matmul (gr/mlnode-shape a) (gr/mlnode-shape b))))
+                           (mr (unwrap-sh-res (sh/shape-matmul (gr/mlnode-shape a) (gr/mlnode-shape b)))))
                       (if (not (eq (car mr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: matmul shape error: " (cdr mr)) st))
                         (let* ((info (cdr mr))
@@ -1170,7 +1175,7 @@
                            (rop (if (eq op 'sum) "sum" "max")))
                       (if (null axis)
                         (cons 'ok (emit-op st (cat "REDUCE_AXIS " rop " " (car in-refs) " 1 " (str (sh/shape-numel (gr/mlnode-shape src))) " 1")))
-                        (let ((rr (sh/shape-reduce (gr/mlnode-shape src) axis keepdim)))
+                        (let ((rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape src) axis keepdim))))
                           (if (not (eq (car rr) 'ok))
                             (cons 'err (cons (cat "ml-exec-compiled!: reduce shape error: " (cdr rr)) st))
                             (let* ((info (cdr rr))
@@ -1264,7 +1269,7 @@
                     (let* ((a (car ins))
                            (ax (car attrs))
                            (desc-p (car (cdr attrs)))
-                           (rr (sh/shape-reduce (gr/mlnode-shape a) ax nil)))
+                           (rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape a) ax nil))))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: argsort shape error: " (cdr rr)) st))
                         (cons 'ok (emit-op st (cat "ARGSORT " (car in-refs) " "
@@ -1279,7 +1284,7 @@
                            (first-sh (gr/mlnode-shape (car ins)))
                            (r (sh/shape-rank first-sh))
                            (ax (if (fx< axis 0) (fx+ r axis) axis))
-                           (rr (sh/shape-reduce first-sh ax nil)))
+                           (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
                         (let ((inner (at rr 5)))
@@ -1600,7 +1605,7 @@
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (sh/shape-expand src-shape src-cstrides target-shape)))
+               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-exec-compiled!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -1665,11 +1670,12 @@
                            (src-sh (gr/mlnode-shape src))
                            (src-st (sh/shape-contiguous-strides src-sh))
                            (vr
-                             (cond
-                               ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
-                               ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
-                               ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                               (t (sh/shape-expand src-sh src-st (car attrs))))))
+                             (unwrap-sh-res
+                               (cond
+                                 ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
+                                 ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
+                                 ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
+                                 (t (sh/shape-expand src-sh src-st (car attrs)))))))
                       (if (not (eq (car vr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: view op failed: " (cdr vr)) st))
                         (let* ((info (cdr vr))
@@ -1694,7 +1700,7 @@
                    ((or (eq op 'matmul) (eq op 'bmm))
                     (let* ((a (car ins))
                            (b (car (cdr ins)))
-                           (mr (sh/shape-matmul (gr/mlnode-shape a) (gr/mlnode-shape b))))
+                           (mr (unwrap-sh-res (sh/shape-matmul (gr/mlnode-shape a) (gr/mlnode-shape b)))))
                       (if (not (eq (car mr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: matmul shape error: " (cdr mr)) st))
                         (let* ((info (cdr mr))
@@ -1776,7 +1782,7 @@
                            (dims-res
                              (if (null axis)
                                (cons 'ok (list 1 (sh/shape-numel (gr/mlnode-shape src)) 1))
-                               (let ((rr (sh/shape-reduce (gr/mlnode-shape src) axis keepdim)))
+                               (let ((rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape src) axis keepdim))))
                                  (if (not (eq (car rr) 'ok))
                                    (cons 'err (cat "ml-exec-compiled!: reduce shape error: " (cdr rr)))
                                    (let ((info (cdr rr)))
@@ -1890,7 +1896,7 @@
                            (first-sh (gr/mlnode-shape (car ins)))
                            (r (sh/shape-rank first-sh))
                            (ax (if (fx< axis 0) (fx+ r axis) axis))
-                           (rr (sh/shape-reduce first-sh ax nil)))
+                           (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
                         (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))

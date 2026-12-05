@@ -524,6 +524,10 @@
           r
           (lower-tensor-list! sess (cdr ts) (cdr (cdr r)) (cons (car (cdr r)) acc))))))
 
+  ;; Widens a typed shape result pair for gradual-mode lowering dispatch.
+  (def- unwrap-sh-res ((r any)) -> (pair sym any)
+    r)
+
   ;; Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
   (def- maybe-bcast-matmul-op ((ref str) (src-shape (list i64)) (batch-shape (list i64)) (rows i64) (cols i64) (st LowerState)) -> (pair sym any)
     (let* ((rank (sh/shape-rank src-shape))
@@ -532,7 +536,7 @@
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (sh/shape-expand src-shape src-cstrides target-shape)))
+               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-run!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -628,11 +632,12 @@
                 (src-sh (ten/tensor-shape src))
                 (src-st (sh/shape-contiguous-strides src-sh))
                 (res
-                  (cond
-                    ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
-                    ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
-                    ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                    (t (sh/shape-expand src-sh src-st (car attrs))))))
+                  (unwrap-sh-res
+                    (cond
+                      ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
+                      ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
+                      ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
+                      (t (sh/shape-expand src-sh src-st (car attrs)))))))
            (if (not (eq (car res) 'ok))
              (cons 'err (cons (cat "ml-run!: view op failed: " (cdr res)) st))
              (let* ((info (cdr res))
@@ -658,7 +663,7 @@
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a (car ins))
                 (b (car (cdr ins)))
-                (mr (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+                (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
              (let* ((info (cdr mr))
@@ -686,7 +691,7 @@
                 (rop (if (eq op 'sum) "sum" "max")))
            (if (null axis)
              (cons 'ok (emit-op st (cat "REDUCE_AXIS " rop " " (car in-refs) " 1 " (str (ten/tensor-numel src)) " 1")))
-             (let ((rr (sh/shape-reduce (ten/tensor-shape src) axis keepdim)))
+             (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
                (if (not (eq (car rr) 'ok))
                  (cons 'err (cons (cat "ml-run!: reduce shape error: " (cdr rr)) st))
                  (let* ((info (cdr rr))
@@ -781,7 +786,7 @@
          (let* ((a (car ins))
                 (ax (car attrs))
                 (desc-p (car (cdr attrs)))
-                (rr (sh/shape-reduce (ten/tensor-shape a) ax nil)))
+                (rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape a) ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: argsort shape error: " (cdr rr)) st))
              (cons 'ok (emit-op st (cat "ARGSORT " (car in-refs) " "
@@ -843,7 +848,7 @@
                 (first-sh (ten/tensor-shape (car ins)))
                 (r (sh/shape-rank first-sh))
                 (ax (if (fx< axis 0) (fx+ r axis) axis))
-                (rr (sh/shape-reduce first-sh ax nil)))
+                (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let ((inner (at rr 5)))
@@ -1419,7 +1424,7 @@
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (sh/shape-expand src-shape src-cstrides target-shape)))
+               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-run!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -1492,11 +1497,12 @@
                 (src-sh (ten/tensor-shape src))
                 (src-st (sh/shape-contiguous-strides src-sh))
                 (res
-                  (cond
-                    ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
-                    ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
-                    ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                    (t (sh/shape-expand src-sh src-st (car attrs))))))
+                  (unwrap-sh-res
+                    (cond
+                      ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
+                      ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
+                      ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
+                      (t (sh/shape-expand src-sh src-st (car attrs)))))))
            (if (not (eq (car res) 'ok))
              (cons 'err (cons (cat "ml-run!: view op failed: " (cdr res)) st))
              (let* ((info (cdr res))
@@ -1524,7 +1530,7 @@
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a (car ins))
                 (b (car (cdr ins)))
-                (mr (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+                (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
              (let* ((info (cdr mr))
@@ -1626,7 +1632,7 @@
                 (dims-res
                   (if (null axis)
                     (cons 'ok (list 1 (ten/tensor-numel src) 1))
-                    (let ((rr (sh/shape-reduce (ten/tensor-shape src) axis keepdim)))
+                    (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cat "ml-run!: reduce shape error: " (cdr rr)))
                         (let ((info (cdr rr)))
@@ -1781,7 +1787,7 @@
                 (first-sh (ten/tensor-shape (car ins)))
                 (r (sh/shape-rank first-sh))
                 (ax (if (fx< axis 0) (fx+ r axis) axis))
-                (rr (sh/shape-reduce first-sh ax nil)))
+                (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
@@ -1919,7 +1925,7 @@
                                    (b ten/Tensor)
                                    (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((dt (ten/tensor-dtype tn))
-           (mr (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+           (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
@@ -2066,7 +2072,7 @@
   ;; Emits GEMM with transpose flags, avoiding a full weight copy for x @ W^T each decode step.
   ;; The transpose kernel may accumulate in a different order than GEMM on a materialized transpose.
   (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
-    (let ((mr (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape (car (cdr inputs))))))
+    (let ((mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape (car (cdr inputs)))))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
