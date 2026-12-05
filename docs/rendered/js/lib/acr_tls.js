@@ -768,35 +768,35 @@ function acr_tls__zeroBytes(n) {
 
 /** Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19. */
 // local
-/** @param {bigint[]} v @param {bigint} i @param {bigint} c @unique v: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint[]} v @param {bigint} i @param {bigint} c @returns {bigint[]} */
 function acr_tls__fpCarry(v, i, c) {
   if ((i === 15n)) {
     return mapPut(v, 0n, al_wrap((al_vec_ref(v, 0n) + al_wrap((c * 19n)))));
   } else {
     const x = al_wrap((al_vec_ref(v, i) + c));
-    const v_2 = mapPut(v, i, (x & 131071n)); // !unique
+    const v_2 = mapPut(v, i, (x & 131071n));
     return acr_tls__fpCarry(v_2, al_wrap((i + 1n)), (x >> 17n));
   }
 }
 
 /** Normalize a convolution without any secret-dependent carry termination. */
 // local
-/** @param {bigint[]} v @unique v: !i64-vec @returns {bigint[]} */
+/** @param {bigint[]} v @returns {AcrTls__Field} */
 function acr_tls__fpNormalize(v) {
-  const v_2 = acr_tls__fpCarry(v, 0n, 0n); // !unique
-  const v_3 = acr_tls__fpCarry(v_2, 0n, 0n); // !unique
+  const v_2 = acr_tls__fpCarry(v, 0n, 0n);
+  const v_3 = acr_tls__fpCarry(v_2, 0n, 0n);
   return acr_tls__fpCarry(v_3, 0n, 0n);
 }
 
 /** Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds. */
 // local
-/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} sign @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} sign @param {bigint[]} v @param {bigint} i @returns {AcrTls__Field} */
 function acr_tls__fpAddsub(a, b, sign, v, i) {
   if ((i === 15n)) {
     return acr_tls__fpNormalize(v);
   } else {
     const x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))));
-    const v_2 = mapPut(v, i, x); // !unique
+    const v_2 = mapPut(v, i, x);
     return acr_tls__fpAddsub(a, b, sign, v_2, al_wrap((i + 1n)));
   }
 }
@@ -868,18 +868,18 @@ function acr_tls__fpMul(a, b) {
     al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
     al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19n * al_wrap((a14 * b14)))))),
     al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
-  ]]; // !unique
+  ]];
   return acr_tls__fpNormalize(v);
 }
 
 /** Multiply by the public Montgomery coefficient without a full convolution. */
 // local
-/** @param {AcrTls__Field} a @param {bigint} k @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+/** @param {AcrTls__Field} a @param {bigint} k @param {bigint[]} v @param {bigint} i @returns {AcrTls__Field} */
 function acr_tls__fpScaleLoop(a, k, v, i) {
   if ((i === 15n)) {
     return acr_tls__fpNormalize(v);
   } else {
-    const v_2 = mapPut(v, i, al_wrap((k * al_vec_ref(a, i)))); // !unique
+    const v_2 = mapPut(v, i, al_wrap((k * al_vec_ref(a, i))));
     return acr_tls__fpScaleLoop(a, k, v_2, al_wrap((i + 1n)));
   }
 }
@@ -893,7 +893,7 @@ function acr_tls__fpSmall(x) {
 
 /** Load successive 17-bit little-endian digits, ignoring bit 255. */
 // local
-/** @param {string} s @param {bigint} i @param {bigint[]} v @unique v: !i64-vec @returns {AcrTls__Field} */
+/** @param {string} s @param {bigint} i @param {bigint[]} v @returns {AcrTls__Field} */
 function acr_tls__fpLoad(s, i, v) {
   if ((i === 15n)) {
     return v;
@@ -901,7 +901,7 @@ function acr_tls__fpLoad(s, i, v) {
     const bit = al_wrap((i * 17n));
     const off = (bit >> 3n);
     const x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 8n)) | al_wrap((al_at(s, al_wrap((off + 2n))) << 16n))));
-    const v_2 = mapPut(v, i, ((x >> ((bit & 7n) & 63n)) & 131071n)); // !unique
+    const v_2 = mapPut(v, i, ((x >> ((bit & 7n) & 63n)) & 131071n));
     return acr_tls__fpLoad(s, al_wrap((i + 1n)), v_2);
   }
 }
@@ -953,14 +953,14 @@ function acr_tls__fpEq(a, b) {
 
 /** Select complete field coordinates with a mask, not a branch on an X25519 scalar bit. */
 // local
-/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} mask @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} mask @param {bigint[]} v @param {bigint} i @returns {AcrTls__Field} */
 function acr_tls__fpSelectLoop(a, b, mask, v, i) {
   if ((i === 15n)) {
     return v;
   } else {
     const x = al_vec_ref(a, i);
     const y = al_vec_ref(b, i);
-    const v_2 = mapPut(v, i, (x ^ (mask & (x ^ y)))); // !unique
+    const v_2 = mapPut(v, i, (x ^ (mask & (x ^ y))));
     return acr_tls__fpSelectLoop(a, b, mask, v_2, al_wrap((i + 1n)));
   }
 }
@@ -1010,7 +1010,7 @@ function acr_tls__fpSquare(a) {
     al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38n * al_wrap((a13 * a14)))))))),
     al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19n * al_wrap((a14 * a14)))))),
     al_wrap((al_wrap((a7 * a7)) + al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
-  ]]; // !unique
+  ]];
   return acr_tls__fpNormalize(v);
 }
 
@@ -1119,7 +1119,7 @@ function acr_tls__x25519Base(k) {
 
 /** Update one ChaCha20 quarter-round in a uniquely owned, packed state. */
 // local
-/** @param {bigint[]} s @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d @unique s: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint[]} s @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d @returns {bigint[]} */
 function acr_tls__qrState(s, a, b, c, d) {
   const x = al_vec_ref(s, a);
   const y = al_vec_ref(s, b);
@@ -1138,7 +1138,7 @@ function acr_tls__qrState(s, a, b, c, d) {
 
 /** Pack constants, key, counter and nonce into the RFC 8439 layout. */
 // local
-/** @param {string} key @param {bigint} counter @param {string} nonce @unique -> !i64-vec @returns {bigint[]} */
+/** @param {string} key @param {bigint} counter @param {string} nonce @returns {bigint[]} */
 function acr_tls__chacha20InitState(key, counter, nonce) {
   return [...[
     1634760805n,
@@ -1162,19 +1162,19 @@ function acr_tls__chacha20InitState(key, counter, nonce) {
 
 /** Apply ten column/diagonal double rounds without allocating intermediate states. */
 // local
-/** @param {bigint} r @param {bigint[]} s @unique s: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint} r @param {bigint[]} s @returns {bigint[]} */
 function acr_tls__chacha20Rounds(r, s) {
   if ((r === 10n)) {
     return s;
   } else {
-    const s_2 = acr_tls__qrState(s, 0n, 4n, 8n, 12n); // !unique
-    const s_3 = acr_tls__qrState(s_2, 1n, 5n, 9n, 13n); // !unique
-    const s_4 = acr_tls__qrState(s_3, 2n, 6n, 10n, 14n); // !unique
-    const s_5 = acr_tls__qrState(s_4, 3n, 7n, 11n, 15n); // !unique
-    const s_6 = acr_tls__qrState(s_5, 0n, 5n, 10n, 15n); // !unique
-    const s_7 = acr_tls__qrState(s_6, 1n, 6n, 11n, 12n); // !unique
-    const s_8 = acr_tls__qrState(s_7, 2n, 7n, 8n, 13n); // !unique
-    const s_9 = acr_tls__qrState(s_8, 3n, 4n, 9n, 14n); // !unique
+    const s_2 = acr_tls__qrState(s, 0n, 4n, 8n, 12n);
+    const s_3 = acr_tls__qrState(s_2, 1n, 5n, 9n, 13n);
+    const s_4 = acr_tls__qrState(s_3, 2n, 6n, 10n, 14n);
+    const s_5 = acr_tls__qrState(s_4, 3n, 7n, 11n, 15n);
+    const s_6 = acr_tls__qrState(s_5, 0n, 5n, 10n, 15n);
+    const s_7 = acr_tls__qrState(s_6, 1n, 6n, 11n, 12n);
+    const s_8 = acr_tls__qrState(s_7, 2n, 7n, 8n, 13n);
+    const s_9 = acr_tls__qrState(s_8, 3n, 4n, 9n, 14n);
     return acr_tls__chacha20Rounds(al_wrap((r + 1n)), s_9);
   }
 }
@@ -1913,7 +1913,7 @@ function acr_tls__getU64Be(s, i) {
 
 /** SHA-512 round constants. */
 // local
-/** @returns {readonly AcrTls__Word64[]} */
+/** @returns {Array<AcrTls__Word64>} */
 function acr_tls__sha512K() {
   return [
     acr_tls__makeWord64(1116352408n, 3609767458n),
@@ -2001,7 +2001,7 @@ function acr_tls__sha512K() {
 
 /** SHA-512 initial hash values. */
 // local
-/** @returns {readonly AcrTls__Word64[]} */
+/** @returns {Array<AcrTls__Word64>} */
 function acr_tls__sha512H0() {
   return [
     acr_tls__makeWord64(1779033703n, 4089235720n),
@@ -2032,7 +2032,7 @@ function acr_tls__sha512Pad(msg) {
 
 /** Fill the 80-word message schedule, with the first 16 words loaded from the block. */
 // local
-/** @param {string} msg @param {bigint} off @param {bigint} i @param {readonly AcrTls__Word64[]} w @returns {readonly AcrTls__Word64[]} */
+/** @param {string} msg @param {bigint} off @param {bigint} i @param {Array<AcrTls__Word64>} w @returns {Array<AcrTls__Word64>} */
 function acr_tls__sha512Schedule(msg, off, i, w) {
   if ((i === 80n)) {
     return w;
@@ -2048,7 +2048,7 @@ function acr_tls__sha512Schedule(msg, off, i, w) {
 
 /** Compress 80 rounds, then add the chaining state modulo 2^64. */
 // local
-/** @param {readonly AcrTls__Word64[]} k @param {readonly AcrTls__Word64[]} w @param {readonly AcrTls__Word64[]} h @param {bigint} i @param {AcrTls__Word64} a @param {AcrTls__Word64} b @param {AcrTls__Word64} c @param {AcrTls__Word64} d @param {AcrTls__Word64} e @param {AcrTls__Word64} f @param {AcrTls__Word64} g @param {AcrTls__Word64} hh @returns {readonly AcrTls__Word64[]} */
+/** @param {Array<AcrTls__Word64>} k @param {Array<AcrTls__Word64>} w @param {Array<AcrTls__Word64>} h @param {bigint} i @param {AcrTls__Word64} a @param {AcrTls__Word64} b @param {AcrTls__Word64} c @param {AcrTls__Word64} d @param {AcrTls__Word64} e @param {AcrTls__Word64} f @param {AcrTls__Word64} g @param {AcrTls__Word64} hh @returns {Array<AcrTls__Word64>} */
 function acr_tls__sha512Rounds(k, w, h, i, a, b, c, d, e, f, g, hh) {
   if ((i === 80n)) {
     return [
@@ -2070,7 +2070,7 @@ function acr_tls__sha512Rounds(k, w, h, i, a, b, c, d, e, f, g, hh) {
 
 /** Walk SHA-512 blocks without copying a block or rebuilding round constants. */
 // local
-/** @param {string} msg @param {bigint} off @param {readonly AcrTls__Word64[]} k @param {readonly AcrTls__Word64[]} h @returns {string} */
+/** @param {string} msg @param {bigint} off @param {Array<AcrTls__Word64>} k @param {Array<AcrTls__Word64>} h @returns {string} */
 function acr_tls__sha512Loop(msg, off, k, h) {
   if ((off >= al_len(msg))) {
     return (acr_tls__word64Be(al_at(h, 0n)) + acr_tls__word64Be(al_at(h, 1n)) + acr_tls__word64Be(al_at(h, 2n)) + acr_tls__word64Be(al_at(h, 3n)) + acr_tls__word64Be(al_at(h, 4n)) + acr_tls__word64Be(al_at(h, 5n)) + acr_tls__word64Be(al_at(h, 6n)) + acr_tls__word64Be(al_at(h, 7n)));
@@ -2364,25 +2364,25 @@ function acr_tls__edPointDouble(p) {
 
 /** Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table. */
 // local
-/** @param {bigint[]} tbl @param {readonly AcrTls__Field[]} pt @param {bigint} base @param {bigint} i @unique tbl: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint[]} tbl @param {readonly AcrTls__Field[]} pt @param {bigint} base @param {bigint} i @returns {bigint[]} */
 function acr_tls__edTableStore(tbl, pt, base, i) {
   if ((i === 60n)) {
     return tbl;
   } else {
-    const tbl_2 = mapPut(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15n)), pt), al_mod(i, 15n))); // !unique
+    const tbl_2 = mapPut(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15n)), pt), al_mod(i, 15n)));
     return acr_tls__edTableStore(tbl_2, pt, base, al_wrap((i + 1n)));
   }
 }
 
 /** Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry. */
 // local
-/** @param {bigint[]} tbl @param {readonly AcrTls__Field[]} p @param {readonly AcrTls__Field[]} prev @param {bigint} j @unique tbl: !i64-vec @returns {bigint[]} */
+/** @param {bigint[]} tbl @param {readonly AcrTls__Field[]} p @param {readonly AcrTls__Field[]} prev @param {bigint} j @returns {bigint[]} */
 function acr_tls__edTableFill(tbl, p, prev, j) {
   if ((j === 16n)) {
     return tbl;
   } else {
     const cur = ((j === 2n) ? acr_tls__edPointDouble(p) : acr_tls__edPointAdd(prev, p));
-    const tbl_2 = acr_tls__edTableStore(tbl, cur, al_wrap((j * 60n)), 0n); // !unique
+    const tbl_2 = acr_tls__edTableStore(tbl, cur, al_wrap((j * 60n)), 0n);
     return acr_tls__edTableFill(tbl_2, p, cur, al_wrap((j + 1n)));
   }
 }
@@ -2391,19 +2391,19 @@ function acr_tls__edTableFill(tbl, p, prev, j) {
 // local
 /** @param {readonly AcrTls__Field[]} p @returns {bigint[]} */
 function acr_tls__edTable(p) {
-  const tbl = acr_tls__edTableStore(new Array(al_idx(960n)).fill(0n), acr_tls__edIdentity(), 0n, 0n); // !unique
-  const tbl_2 = acr_tls__edTableStore(tbl, p, 60n, 0n); // !unique
+  const tbl = acr_tls__edTableStore(new Array(al_idx(960n)).fill(0n), acr_tls__edIdentity(), 0n, 0n);
+  const tbl_2 = acr_tls__edTableStore(tbl, p, 60n, 0n);
   return acr_tls__edTableFill(tbl_2, p, p, 2n);
 }
 
 /** Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches. */
 // local
-/** @param {bigint} digit @param {bigint[]} m @param {bigint} j @unique m: !i64-vec @returns {bigint[]} */
+/** @param {bigint} digit @param {bigint[]} m @param {bigint} j @returns {bigint[]} */
 function acr_tls__edDigitMasks(digit, m, j) {
   if ((j === 16n)) {
     return m;
   } else {
-    const m_2 = mapPut(m, j, al_wrap((0n - ((al_wrap(((j ^ digit) - 1n)) >> 8n) & 1n)))); // !unique
+    const m_2 = mapPut(m, j, al_wrap((0n - ((al_wrap(((j ^ digit) - 1n)) >> 8n) & 1n))));
     return acr_tls__edDigitMasks(digit, m_2, al_wrap((j + 1n)));
   }
 }
@@ -2421,7 +2421,7 @@ function acr_tls__edTableLimb(tbl, masks, off, j, acc) {
 
 /** Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index. */
 // local
-/** @param {bigint[]} tbl @param {(bigint[] | null)} masks @param {bigint} digit @param {bigint} c @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+/** @param {bigint[]} tbl @param {(bigint[] | null)} masks @param {bigint} digit @param {bigint} c @param {bigint[]} v @param {bigint} i @returns {AcrTls__Field} */
 function acr_tls__edTableCoord(tbl, masks, digit, c, v, i) {
   if ((i === 15n)) {
     return v;
@@ -2432,7 +2432,7 @@ function acr_tls__edTableCoord(tbl, masks, digit, c, v, i) {
         ? al_vec_ref(tbl, al_wrap((al_wrap((digit * 60n)) + off)))
         : acr_tls__edTableLimb(tbl, masks, off, 0n, 0n)
     );
-    const v_2 = mapPut(v, i, x); // !unique
+    const v_2 = mapPut(v, i, x);
     return acr_tls__edTableCoord(tbl, masks, digit, c, v_2, al_wrap((i + 1n)));
   }
 }
@@ -7221,7 +7221,7 @@ function AcrTls__HttpsWorkerUnused() { return { tag: "AcrTls__HttpsWorkerUnused"
 
 /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
 // local
-/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid<AcrTls__TlsHttpsReaperMsg>} reaper @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid<AcrTls__TlsHttpsReaperMsg>} reaper @caps (!io !fs-ro !actors !e) @returns {boolean} */
 function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
   acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler);
   {
@@ -7237,7 +7237,7 @@ function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
  * After 'stop it exits once every worker has finished.
  */
 // local
-/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid<AcrTls__HttpsWorkerMsg>, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid<AcrTls__HttpsWorkerMsg>, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !e) @returns {boolean} */
 function acr_tls__httpsReaper(certDer, privSeed, handler, active, stopping) {
   if ((al_truthy(stopping) && (al_len(active) === 0n))) {
     return true;
@@ -7300,7 +7300,7 @@ function acr_tls__acrHttpsAcceptLoop(lfd, reaper) {
  * Start HTTPS with a handler receiving :method, :path, :query and :body strings.
  * The returned listener handle supplies the bound port and supports stop.
  */
-/** @template R @param {bigint} port @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) @returns {ReadonlyMap<string, bigint>} */
+/** @template R @param {bigint} port @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !e) @returns {ReadonlyMap<string, bigint>} */
 function acr_tls__acrHttpsStart(port, handler, certDer, privSeed) {
   const lr = acrTcpListen(port);
   if ((lr === null)) {
@@ -7491,7 +7491,7 @@ function acr_tls__acrHttpsReadReqLoop(conn, deadline, acc, maxLen, remEmpty) {
 
 /** Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response. */
 // local
-/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @caps (!io !fs-ro !actors !e) @returns {boolean} */
 function acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler) {
   const conn = acr_tls__tlsServerHs(fd, acr_tls__tlsServerCfg(certDer, privSeed), acr_tls__tlsDeadline(10000n));
   if ((conn === null)) {
@@ -7515,7 +7515,7 @@ function acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler) {
 
 /** Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile. */
 // local
-/** @template R @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} data @caps !dyn @returns {ReadonlyMap<string, R>} */
+/** @template R @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} data @caps !e @returns {ReadonlyMap<string, R>} */
 function acr_tls__callHttpHandler(handler, data) {
   const nl = stringFind(data, "\r\n", 0n);
   const line = ((nl < 0n) ? "" : al_sub(data, 0n, nl));
