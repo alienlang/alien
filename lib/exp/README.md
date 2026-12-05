@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (31 top-level modules: 25 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (32 top-level modules: 26 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -281,6 +281,17 @@ Zero-dependency, strict RFC 9110 / RFC 9112 Sans-I/O HTTP/1.1 parser, chunked co
 - **Chunked Codec & CRLF-Safe Serializer (`http-decode-chunked`, `http-encode-chunked`, `http-encode-chunked-trailers`, `http-format-request`, `http-format-response`, `http-format-*-obj`)**: Strict hex chunk-size parsing (<= 16 hex digits, overflow-safe, rejecting signs/`0x`/whitespace), RFC 9112 chunk-extension validation budgeted with trailers against `max-header-bytes`, exact post-data `\r\n`, and validated trailers. Serializers validate methods, targets, statuses (`100..599`), reasons, header names/values (immune to CRLF response-splitting), and pre-compute exact output size against the `64 MiB` cap before allocating.
 - **Structured Headers & Resource Caps (`HttpOpts`)**: `http-header-get`, `http-header-get-all`, `http-parse-cookies`, `http-parse-media-type`, `http-parse-cache-control`, `http-parse-byte-range`, and `http-resolve-byte-range`. `HttpOpts` defaults (`max-header-bytes` 64 KiB, `max-headers` 100, `max-body-bytes` 16 MiB clamped `<= 64 MiB`, `max-line-bytes` 8 KiB, `max-chunks` 65,536) clamp arbitrary signed 64-bit integers (including `+-2^62`/`+-2^63` BigInts) safely without raising.
 - **Tests**: `./tests/run_exp_pkg_test.aln http1` runs the zero-caps compile check and `tests/exp_http1_test.aln` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`).
+
+### `exp.csv` ([`csv.aln`](csv.aln))
+
+Pure, zero-dependency RFC 4180 framing and table queries (`--caps none --strict-types`). Fallible operations return `Ok` or `Err "csv: ..."`.
+
+- **Read**: `csv-parse`, `tsv-parse`, and `csv-parse-opts text opts` produce vectors of string vectors. Quotes must open at field start, double inside quoted fields, and close at a field or record boundary. CRLF, LF and CR end records outside quotes; quoted bytes are preserved. Blank records contain one empty field; empty input contains no records. A final terminator does not create an extra record.
+- **Write**: `csv-format`, `csv-format-opts rows opts`, and `csv-format-table[-opts]` preflight the entire encoded size and emit minimal quoting and CRLF by default. `quote-all` and LF output are optional. `escape-formulas` (off by default) applies `csv-escape-formula` to leading `=`, `+`, `-`, `@`, tab or CR before quoting, including headers. This changes cell data and is not a guarantee about every spreadsheet's import or re-save behavior.
+- **Options**: Start with `(csv/default-csv-opts)` after `(import exp.csv :as csv)` and apply `csvopts-with-*` setters. Delimiter and quote are distinct single bytes other than CR/LF. BOM stripping is on by default; turn it off to preserve a literal BOM at byte zero. Limits clamp at zero and their hard maxima, even for oversized integers: 64 MiB total bytes (default 16 MiB), 500,000 rows, 4,096 columns, 5,000,000 cells and 1 MiB per decoded field. The writer also counts any formula prefix against the field limit.
+- **Tables**: `csv-parse-records[-opts]` requires a header with unique names and rectangular data. `csv-col`, `csv-select`, `csv-filter-rows`, and `csv-group-count` use the table's name index and preserve row order where applicable. `csv-sum-col` and `csv-stats-col` skip empty cells, reject nonnumeric values and overflow, and keep integer-only results exact over signed i64. Mixed numerics use finite f64. `csv-infer-schema` yields `int`, `float`, `bool` (`true`/`false`), `str`, or `empty` per column.
+
+Run `./tests/run_exp_pkg_test.aln csv` for native, GC64K and AArch64 conformance and the 100,000-row timing gate.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
