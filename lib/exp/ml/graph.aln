@@ -116,6 +116,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Builds symbolic input Tensors, initial 'input MlNodes, and id->idx map from input-specs.
+  ;; Symbolic IDs hash (name, dtype, shape), so a repeated spec would alias an earlier input;
+  ;; it returns (dup <name>) instead of silently dropping that input from the graph.
   (def- init-inputs-loop ((specs (list any)) (i i64) (syms-rev (list ten/Tensor))
                           (nodes-rev (list MlNode)) (id->idx any)) -> (list any)
     (if (null specs)
@@ -129,10 +131,12 @@
              (node (make-mlnode i (car tid) (cdr tid) 'input 'input dt shape
                                 (ten/tensor-strides sym-t) (ten/tensor-offset sym-t)
                                 '() i nil)))
-        (init-inputs-loop (cdr specs) (fx+ i 1)
-                          (cons sym-t syms-rev)
-                          (cons node nodes-rev)
-                          (put id->idx tid i)))))
+        (if (has id->idx tid)
+          (list 'dup nm)
+          (init-inputs-loop (cdr specs) (fx+ i 1)
+                            (cons sym-t syms-rev)
+                            (cons node nodes-rev)
+                            (put id->idx tid i))))))
 
   ;; Visits a list of input Tensors during capture DFS, collecting their node indices.
   (def- capture-visit-list ((ts (list ten/Tensor)) (nodes-rev (list MlNode))
@@ -196,8 +200,15 @@
 
   ;; Captures a function over symbolic input specs into an MlGraph, propagating its effects.
   (def (ml-capture !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) !e
-    (let* ((init-res (init-inputs-loop input-specs 0 '() '() (map)))
-           (sym-tensors (car init-res))
+    (let ((init-res (init-inputs-loop input-specs 0 '() '() (map))))
+      (if (eq (car init-res) 'dup)
+        (cons 'err (cat "ml-capture: duplicate input spec " (car (cdr init-res))))
+        (ml-capture-inputs name version f input-specs fast-math-p init-res))))
+
+  ;; Runs f over the symbolic inputs built by init-inputs-loop and captures its output DAG.
+  (def- (ml-capture-inputs !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any))
+                                (fast-math-p bool) (init-res (list any))) -> (pair sym any) !e
+    (let* ((sym-tensors (car init-res))
            (nodes-rev0 (car (cdr init-res)))
            (id->idx0 (car (cdr (cdr init-res))))
            (next-idx0 (car (cdr (cdr (cdr init-res)))))

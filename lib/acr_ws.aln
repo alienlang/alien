@@ -78,18 +78,12 @@
   (struct WsServer
     (lfd i64)
     (port i64)
-    (sup (pid WsSupCmd))
+    (sup (pid sup/SupCtl))
     (reaper (pid WsReaperMsg)))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal Actor Protocol ADTs & Helper Types
   ;; ---------------------------------------------------------------------------
-
-  ;; Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
-  (type WsSupCmd sup/SupCtl)
-
-  ;; Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-  (type WsSupNotice sup/SupNotice)
 
   ;; Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
   (type WsConnReply (or WsWriterReply WsReaderReply))
@@ -1187,6 +1181,73 @@
            (equal trimmed host)
            (wire-atom-p trimmed))))
 
+  ;; Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
+  ;; framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
+  (defmacro ws-with-req-head (block path hdrs body)
+    `(let* ((blen (len ,block))
+            (first-crlf (string-find ,block "\r\n" 0))
+            (rline (if (fx>= first-crlf 0) (sub ,block 0 first-crlf) ,block))
+            (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+            (,path (if (head-framing-ok-p ,block) (parse-ws-req-line rline) nil))
+            (,hdrs (if (null ,path) nil (parse-headers-loop ,block hdr-start blen (map)))))
+       ,body))
+
+  ;; Bind hdrs from a parsed HTTP/1.1 101 response head (nil unless status line and framing are valid), then
+  ;; evaluate body. Shared by the plain-TCP and TLS clients.
+  (defmacro ws-with-resp-head (block hdrs body)
+    `(let* ((blen (len ,block))
+            (first-crlf (string-find ,block "\r\n" 0))
+            (sline (if (fx>= first-crlf 0) (sub ,block 0 first-crlf) ,block))
+            (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+            (,hdrs (if (and (head-framing-ok-p ,block) (ws-status-101-p sline))
+                     (parse-headers-loop ,block hdr-start blen (map))
+                     nil)))
+       ,body))
+
+  ;; Validate the Upgrade request in order: request line, version, then headers.
+  ;; Run the matching rejection and return nil, or run the success form.
+  (defmacro ws-upgrade-dispatch (path hdrs bad-req bad-ver bad-hdrs ok)
+    `(cond
+       ((or (null ,path) (null ,hdrs))
+        ,bad-req
+        nil)
+       ((not (equal (get-or ,hdrs "sec-websocket-version" "") "13"))
+        ,bad-ver
+        nil)
+       ((not (and (ws-valid-host-p (get-or ,hdrs "host" ""))
+                  (header-has-token-ci (get-or ,hdrs "upgrade" "") "websocket")
+                  (header-has-token-ci (get-or ,hdrs "connection" "") "upgrade")
+                  (ws-valid-client-key-p (get-or ,hdrs "sec-websocket-key" ""))))
+        ,bad-hdrs
+        nil)
+       (t ,ok)))
+
+  ;; The 101 Switching Protocols response wire text carrying the computed accept value.
+  (defmacro ws-101-wire (accept)
+    `(cat "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " ,accept "\r\n\r\n"))
+
+  ;; The client Upgrade request for host:port at req-path with key ws-key.
+  (defmacro ws-client-req-wire (req-path host port ws-key)
+    `(cat "GET " ,req-path " HTTP/1.1\r\n"
+          "Host: " ,host ":" (str ,port) "\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Key: " ,ws-key "\r\n"
+          "Sec-WebSocket-Version: 13\r\n\r\n"))
+
+  ;; t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
+  ;; an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+  (defmacro ws-client-resp-ok-p (hdrs expected-accept)
+    `(and (not (null ,hdrs))
+          (header-has-token-ci (get-or ,hdrs "upgrade" "") "websocket")
+          (header-has-token-ci (get-or ,hdrs "connection" "") "upgrade")
+          (not (has ,hdrs "sec-websocket-protocol"))
+          (not (has ,hdrs "sec-websocket-extensions"))
+          (bytes-ct-eq (get-or ,hdrs "sec-websocket-accept" "") ,expected-accept)))
+
   ;; Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
   (def- ws-upgrade-impl ((fd i64) (opts WsOpts) (owner (? (pid WsConnReply)))) -> (? WsConn) (!io !fs-ro !actors)
     (let ((rd-tmo (wsopts-read-timeout-ms opts))
@@ -1194,35 +1255,17 @@
       (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
         ((WsHdrErr _ _) nil)
         ((WsHdrOk block rest)
-         (let* ((blen (len block))
-                (first-crlf (string-find block "\r\n" 0))
-                (rline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
-                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
-                (path (if (head-framing-ok-p block) (parse-ws-req-line rline) nil))
-                (hdrs (if (null path) nil (parse-headers-loop block hdr-start blen (map)))))
-           (cond
-             ((or (null path) (null hdrs))
-              (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Bad WebSocket Upgrade Request" wr-tmo)
-              nil)
-             ((not (equal (get-or hdrs "sec-websocket-version" "") "13"))
-              (send-upgrade-reject fd "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
-                "Unsupported WebSocket Version" wr-tmo)
-              nil)
-             ((not (and (ws-valid-host-p (get-or hdrs "host" ""))
-                        (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
-                        (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
-                        (ws-valid-client-key-p (get-or hdrs "sec-websocket-key" ""))))
-              (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Missing or Invalid WebSocket Headers" wr-tmo)
-              nil)
-             (t
-              (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
-                     (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
-                                "Upgrade: websocket\r\n"
-                                "Connection: Upgrade\r\n"
-                                "Sec-WebSocket-Accept: " accept "\r\n\r\n")))
-                (if (not (tcp-write-all fd resp wr-tmo))
-                  nil
-                  (ws-make-conn fd nil opts rest path hdrs owner))))))))))
+         (ws-with-req-head block path hdrs
+           (ws-upgrade-dispatch path hdrs
+             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Bad WebSocket Upgrade Request" wr-tmo)
+             (send-upgrade-reject fd "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+               "Unsupported WebSocket Version" wr-tmo)
+             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Missing or Invalid WebSocket Headers" wr-tmo)
+             (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
+                    (resp (ws-101-wire accept)))
+               (if (not (tcp-write-all fd resp wr-tmo))
+                 nil
+                 (ws-make-conn fd nil opts rest path hdrs owner)))))))))
 
   ;; Upgrade an already-accepted TCP socket fd via RFC 6455 HTTP/1.1 Upgrade handshake.
   ;; Returns WsConn on success, or sends 400/426 and returns nil on invalid handshake.
@@ -1255,12 +1298,7 @@
             (let* ((nonce16 (acr-ws-rand-bytes 16))
                    (ws-key (acr-ws-base64-encode nonce16))
                    (expected-accept (acr-ws-accept-key ws-key))
-                   (req (cat "GET " req-path " HTTP/1.1\r\n"
-                             "Host: " host ":" (str port) "\r\n"
-                             "Upgrade: websocket\r\n"
-                             "Connection: Upgrade\r\n"
-                             "Sec-WebSocket-Key: " ws-key "\r\n"
-                             "Sec-WebSocket-Version: 13\r\n\r\n")))
+                   (req (ws-client-req-wire req-path host port ws-key)))
               (if (not (tcp-write-all fd req wr-tmo))
                 (progn (net/acr-tcp-close fd) nil)
                 (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
@@ -1268,20 +1306,8 @@
                    (net/acr-tcp-close fd)
                    nil)
                   ((WsHdrOk block rest)
-                   (let* ((blen (len block))
-                          (first-crlf (string-find block "\r\n" 0))
-                          (sline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
-                          (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
-                          (hdrs (if (and (head-framing-ok-p block) (ws-status-101-p sline))
-                                  (parse-headers-loop block hdr-start blen (map))
-                                  nil)))
-                     (if (and (not (null hdrs))
-                              (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
-                              (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
-                              ;; The client offered neither a subprotocol nor an extension.
-                              (not (has hdrs "sec-websocket-protocol"))
-                              (not (has hdrs "sec-websocket-extensions"))
-                              (bytes-ct-eq (get-or hdrs "sec-websocket-accept" "") expected-accept))
+                   (ws-with-resp-head block hdrs
+                     (if (ws-client-resp-ok-p hdrs expected-accept)
                        (ws-make-conn fd t opts rest req-path hdrs nil)
                        (progn (net/acr-tcp-close fd) nil))))))))))))
 
@@ -1561,22 +1587,28 @@
         nil)
       (ws-accept-loop lfd reaper poll-ms)))
 
+  ;; Open the shared WS/WSS TCP listener and supervise the accept loop feeding its reaper.
+  ;; Return the server handle, or nil if the port cannot be bound.
+  (defmacro ws-serve-listener (port opts child reaper-expr)
+    `(let ((lp (net/acr-tcp-listen-opt ,port)))
+       (if (null lp)
+         nil
+         (let* ((lfd (car lp))
+                (bound-port (cdr lp))
+                (poll-ms (wsopts-accept-poll-ms ,opts))
+                (reaper ,reaper-expr)
+                (specs (list (sup/acr-child-spec ,child
+                               (lambda () (ws-accept-loop lfd reaper poll-ms)))))
+                ((sup-pid (pid sup/SupCtl)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
+                (_ready (recv-match
+                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
+                          ((:after 5000) 'timeout))))
+           (make-wsserver lfd bound-port sup-pid reaper)))))
+
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
   (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
-    (let ((lp (net/acr-tcp-listen-opt port)))
-      (if (null lp)
-        nil
-        (let* ((lfd (car lp))
-               (bound-port (cdr lp))
-               (poll-ms (wsopts-accept-poll-ms opts))
-               (reaper (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil))
-               (specs (list (sup/acr-child-spec 'ws-listener
-                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
-               (_ready (recv-match
-                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
-                         ((:after 5000) 'timeout))))
-          (make-wsserver lfd bound-port sup-pid reaper)))))
+    (ws-serve-listener port opts 'ws-listener
+      (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil)))
 
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
   (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !e)
@@ -1793,11 +1825,31 @@
   (def- wss-rd-init ((leftover str)) -> WssRd
     (make-wssrd leftover 0 nil 0 2 0 0 nil 0 nil nil nil nil))
 
+  ;; Copy a WssRd, replacing the named fields: (wssrd-copy st buf expr off expr ...). Every other field is
+  ;; read from st through its accessor, in declaration order.
+  (defmacro wssrd-copy (st &rest kvs)
+    (let* ((defaults (list (cons 'buf `(wssrd-buf ,st)) (cons 'off `(wssrd-off ,st))
+                           (cons 'pend `(wssrd-pend ,st)) (cons 'pend-len `(wssrd-pend-len ,st))
+                           (cons 'need `(wssrd-need ,st)) (cons 'frag-op `(wssrd-frag-op ,st))
+                           (cons 'frag-len `(wssrd-frag-len ,st)) (cons 'frag-parts `(wssrd-frag-parts ,st))
+                           (cons 'frag-count `(wssrd-frag-count ,st)) (cons 'eof `(wssrd-eof ,st))
+                           (cons 'closed `(wssrd-closed ,st)) (cons 'pong-out `(wssrd-pong-out ,st))
+                           (cons 'pong-pend `(wssrd-pong-pend ,st))))
+           (find (lambda (self k xs)
+                   (if (null xs) nil (if (eq (car xs) k) xs (self self k (cdr (cdr xs)))))))
+           (fill (lambda (self fields)
+                   (if (null fields) nil
+                     (let* ((field (car fields))
+                            (hit (find find (car field) kvs)))
+                       (cons (if (null hit) (cdr field) (car (cdr hit)))
+                             (self self (cdr fields))))))))
+      `(make-wssrd ,@(fill fill defaults))))
+
   ;; Copy a reader state with new buffer position, need, and fragment state.
   (def- wss-rd-with ((st WssRd) (buf str) (off i64) (need i64) (frag-op i64) (frag-len i64)
                      (frag-parts (list str)) (frag-count i64)) -> WssRd
-    (make-wssrd buf off (wssrd-pend st) (wssrd-pend-len st) need frag-op frag-len frag-parts frag-count
-      (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st)))
+    (wssrd-copy st buf buf off off need need frag-op frag-op frag-len frag-len
+      frag-parts frag-parts frag-count frag-count))
 
   ;; Terminal reader state: every buffer released and further reads answered with nil.
   (def- wss-rd-closed ((st WssRd)) -> WssRd
@@ -1807,27 +1859,19 @@
   (def- wss-rd-compact ((st WssRd)) -> WssRd
     (let* ((buf (wssrd-buf st))
            (tail (sub buf (wssrd-off st) (len buf))))
-      (make-wssrd (bytes-concat (cons tail (reverse (wssrd-pend st)))) 0 nil 0 (wssrd-need st)
-        (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
-        (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st))))
+      (wssrd-copy st buf (bytes-concat (cons tail (reverse (wssrd-pend st)))) off 0 pend nil pend-len 0)))
 
   ;; Queue one plaintext chunk from the pump without copying the buffer.
   (def- wss-rd-add-chunk ((st WssRd) (chunk str)) -> WssRd
-    (make-wssrd (wssrd-buf st) (wssrd-off st) (cons chunk (wssrd-pend st)) (fx+ (wssrd-pend-len st) (len chunk))
-      (wssrd-need st) (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
-      (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st)))
+    (wssrd-copy st pend (cons chunk (wssrd-pend st)) pend-len (fx+ (wssrd-pend-len st) (len chunk))))
 
   ;; Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
   (def- wss-rd-set-eof ((st WssRd)) -> WssRd
-    (make-wssrd (wssrd-buf st) (wssrd-off st) (wssrd-pend st) (wssrd-pend-len st) (wssrd-need st)
-      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st) t (wssrd-closed st)
-      (wssrd-pong-out st) (wssrd-pong-pend st)))
+    (wssrd-copy st eof t))
 
   ;; Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
   (def- wss-rd-pong ((st WssRd) (out bool) (pending (? str))) -> WssRd
-    (make-wssrd (wssrd-buf st) (wssrd-off st) (wssrd-pend st) (wssrd-pend-len st) (wssrd-need st)
-      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
-      (wssrd-eof st) (wssrd-closed st) out pending))
+    (wssrd-copy st pong-out out pong-pend pending))
 
   ;; Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
   ;; stretch a receive past its deadline; the acknowledgement comes back to this reader.
@@ -2191,36 +2235,18 @@
          (tls/acr-tls-close c1)
          nil)
         ((WssTlsHdrOk c1 block rest)
-         (let* ((blen (len block))
-                (first-crlf (string-find block "\r\n" 0))
-                (rline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
-                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
-                (path (if (head-framing-ok-p block) (parse-ws-req-line rline) nil))
-                (hdrs (if (null path) nil (parse-headers-loop block hdr-start blen (map)))))
-           (cond
-             ((or (null path) (null hdrs))
-              (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-              nil)
-             ((not (equal (get-or hdrs "sec-websocket-version" "") "13"))
-              (wss-reject c1 (cat "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
-                                  "Content-Length: 0\r\nConnection: close\r\n\r\n"))
-              nil)
-             ((not (and (ws-valid-host-p (get-or hdrs "host" ""))
-                        (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
-                        (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
-                        (ws-valid-client-key-p (get-or hdrs "sec-websocket-key" ""))))
-              (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-              nil)
-             (t
-              (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
-                     (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
-                                "Upgrade: websocket\r\n"
-                                "Connection: Upgrade\r\n"
-                                "Sec-WebSocket-Accept: " accept "\r\n\r\n"))
-                     (c2 (wss-tls-write-all c1 resp)))
-                (if (null c2)
-                  nil
-                  (wss-make-conn c2 nil opts rest path hdrs owner))))))))))
+         (ws-with-req-head block path hdrs
+           (ws-upgrade-dispatch path hdrs
+             (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+             (wss-reject c1 (cat "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n"))
+             (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+             (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
+                    (resp (ws-101-wire accept))
+                    (c2 (wss-tls-write-all c1 resp)))
+               (if (null c2)
+                 nil
+                 (wss-make-conn c2 nil opts rest path hdrs owner)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 11g. WSS Client: TLS Connect + WS Upgrade
@@ -2234,12 +2260,7 @@
            (nonce16 (acr-ws-rand-bytes 16))
            (ws-key (acr-ws-base64-encode nonce16))
            (expected-accept (acr-ws-accept-key ws-key))
-           (req (cat "GET " req-path " HTTP/1.1\r\n"
-                     "Host: " host ":" (str port) "\r\n"
-                     "Upgrade: websocket\r\n"
-                     "Connection: Upgrade\r\n"
-                     "Sec-WebSocket-Key: " ws-key "\r\n"
-                     "Sec-WebSocket-Version: 13\r\n\r\n"))
+           (req (ws-client-req-wire req-path host port ws-key))
            (c1 (wss-tls-write-all tls-conn req)))
       (if (null c1)
         nil
@@ -2248,19 +2269,8 @@
            (tls/acr-tls-close c2)
            nil)
           ((WssTlsHdrOk c2 block rest)
-           (let* ((blen (len block))
-                  (first-crlf (string-find block "\r\n" 0))
-                  (sline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
-                  (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
-                  (hdrs (if (and (head-framing-ok-p block) (ws-status-101-p sline))
-                          (parse-headers-loop block hdr-start blen (map))
-                          nil)))
-             (if (and (not (null hdrs))
-                      (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
-                      (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
-                      (not (has hdrs "sec-websocket-protocol"))
-                      (not (has hdrs "sec-websocket-extensions"))
-                      (bytes-ct-eq (get-or hdrs "sec-websocket-accept" "") expected-accept))
+           (ws-with-resp-head block hdrs
+             (if (ws-client-resp-ok-p hdrs expected-accept)
                (wss-make-conn c2 t opts rest req-path hdrs nil)
                (progn (tls/acr-tls-close c2) nil))))))))
 
@@ -2358,22 +2368,8 @@
   (def (acr-wss-serve-opts r !e) ((port i64) (cert-der str) (priv-seed str)
                                   (handler (fn (WsConn) r !e))
                                   (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
-    (let ((lp (net/acr-tcp-listen-opt port)))
-      (if (null lp)
-        nil
-        (let* ((lfd (car lp))
-               (bound-port (cdr lp))
-               (poll-ms (wsopts-accept-poll-ms opts))
-               (reaper (spawn (lambda ()
-                         (wss-reaper-loop cert-der priv-seed handler opts (self) (map)))
-                         nil))
-               (specs (list (sup/acr-child-spec 'wss-listener
-                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
-               (_ready (recv-match
-                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
-                         ((:after 5000) 'timeout))))
-          (make-wsserver lfd bound-port sup-pid reaper)))))
+    (ws-serve-listener port opts 'wss-listener
+      (spawn (lambda () (wss-reaper-loop cert-der priv-seed handler opts (self) (map))) nil)))
 
   ;; Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
   (def (acr-wss-serve r !e) ((port i64) (cert-der str) (priv-seed str)

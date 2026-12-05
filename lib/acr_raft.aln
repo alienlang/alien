@@ -176,6 +176,26 @@
   ;; Tunables
   ;; ---------------------------------------------------------------------------
 
+  ;; Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
+  (defmacro set-st (st &rest updates)
+    (let ((go (lambda (self acc us)
+                (if (null us)
+                  acc
+                  (self self (list (car (car us)) acc (car (cdr (car us)))) (cdr us))))))
+      (go go st updates)))
+
+  ;; Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms.
+  (defmacro rcall (cluster msg-ctor &rest args)
+    (list 'let (list (list '__ref (list 'new-ref cluster)))
+      (list 'router-call cluster '__ref (cons msg-ctor (cons '(self) (cons '__ref args))) 2000)))
+
+  ;; Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch.
+  (defmacro rcall-as (cluster msg-ctor args default pat expr)
+    (list 'let (list (list '__res (cons 'rcall (cons cluster (cons msg-ctor args)))))
+      (list 'if '(null __res)
+        default
+        (list 'match '__res (list pat expr) (list '_ default)))))
+
   ;; Logical clock period in milliseconds: one heartbeat per tick on leaders.
   (def- tick-ms () -> i64 25)
 
@@ -250,21 +270,19 @@
 
   ;; Append one entry at last-index + 1 in O(log n), updating the cached tail index and term.
   (def- st-append ((st RaftNodeState) (e RaftLogEntry)) -> RaftNodeState
-    (raftnodestate-with-last-term
-      (raftnodestate-with-last-index
-        (raftnodestate-with-log st (put (raftnodestate-log st) (raftlogentry-index e) e))
-        (raftlogentry-index e))
-      (raftlogentry-term e)))
+    (set-st st
+      (raftnodestate-with-log (put (raftnodestate-log st) (raftlogentry-index e) e))
+      (raftnodestate-with-last-index (raftlogentry-index e))
+      (raftnodestate-with-last-term (raftlogentry-term e))))
 
   ;; Drop every entry after keep-index (conflict truncation), recomputing the cached tail.
   (def- st-truncate-after ((st RaftNodeState) (keep-index i64)) -> RaftNodeState
     (let ((keep-term (raft-term-at st keep-index)))
-      (raftnodestate-with-last-term
-        (raftnodestate-with-last-index
-          (raftnodestate-with-log st
-            (log-drop-range (raftnodestate-log st) (fx+ keep-index 1) (raftnodestate-last-index st)))
-          keep-index)
-        keep-term)))
+      (set-st st
+        (raftnodestate-with-log
+          (log-drop-range (raftnodestate-log st) (fx+ keep-index 1) (raftnodestate-last-index st)))
+        (raftnodestate-with-last-index keep-index)
+        (raftnodestate-with-last-term keep-term))))
 
   ;; Insert chronological entries into an indexed log map.
   (def- log-index-list ((entries (list RaftLogEntry))
@@ -294,9 +312,10 @@
   ;; Update term, step down to follower, and clear voted-for when rpc-term exceeds current term.
   (def- step-down-if-higher ((st RaftNodeState) (rpc-term i64)) -> RaftNodeState
     (if (fx> rpc-term (raftnodestate-term st))
-      (raftnodestate-with-voted-for
-        (raftnodestate-with-role (raftnodestate-with-term st rpc-term) 'follower)
-        nil)
+      (set-st st
+        (raftnodestate-with-term rpc-term)
+        (raftnodestate-with-role 'follower)
+        (raftnodestate-with-voted-for nil))
       st))
 
   ;; Transition a replica to follower in its current term without clearing voted-for.
@@ -1126,13 +1145,11 @@
                 (raftrouterst-with-stat-fwd rs1 (fx+ (raftrouterst-stat-fwd rs1) 1))
                 (fx+ (raftrouterst-stat-dup rs1) 1))))
            ((and (chaos-hit (raftrouterst-reorder-every rs1) c) (null (raftrouterst-held rs1)))
-            (raftrouterst-with-held
-              (raftrouterst-with-held-to
-                (raftrouterst-with-held-from
-                  (raftrouterst-with-stat-reord rs1 (fx+ (raftrouterst-stat-reord rs1) 1))
-                  from)
-                to)
-              rpc))
+            (set-st rs1
+              (raftrouterst-with-stat-reord (fx+ (raftrouterst-stat-reord rs1) 1))
+              (raftrouterst-with-held-from from)
+              (raftrouterst-with-held-to to)
+              (raftrouterst-with-held rpc)))
            (t
             (router-deliver rs1 from to rpc)
             (release-held (raftrouterst-with-stat-fwd rs1 (fx+ (raftrouterst-stat-fwd rs1) 1)))))))))
@@ -1222,11 +1239,10 @@
          (router-to-node rs lid (NodeCompact reply-to ref) reply-to ref (ResBool nil))
          (router-loop rs)))
       ((RouterChaos reply-to ref drop-every dup-every reorder-every)
-       (let* ((rs1 (raftrouterst-with-reorder-every
-                     (raftrouterst-with-dup-every
-                       (raftrouterst-with-drop-every rs drop-every)
-                       dup-every)
-                     reorder-every))
+       (let* ((rs1 (set-st rs
+                     (raftrouterst-with-drop-every drop-every)
+                     (raftrouterst-with-dup-every dup-every)
+                     (raftrouterst-with-reorder-every reorder-every)))
               (rs2 (if (fx> reorder-every 0) rs1 (release-held rs1))))
          (send reply-to (RaftReply ref (ResBool t)))
          (router-loop rs2)))
@@ -1383,44 +1399,32 @@
   ;; Split the transport into group-a, group-b, and a third group of all unlisted nodes.
   (def raft-partition ((cluster RaftCluster) (group-a (list i64))
                        (group-b (list i64))) -> bool !actors
-    (result-bool
-      (let ((ref (new-ref cluster))) (router-call cluster ref (RouterPartition (self) ref group-a group-b) 2000))))
+    (result-bool (rcall cluster RouterPartition group-a group-b)))
 
   ;; Restore full transport connectivity.
   (def raft-heal ((cluster RaftCluster)) -> bool !actors
-    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterHeal (self) ref) 2000))))
+    (result-bool (rcall cluster RouterHeal)))
 
   ;; Crash one replica: it stops participating but keeps persistent state for restart.
   (def raft-kill-node ((cluster RaftCluster) (id i64)) -> bool !actors
-    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterAlive (self) ref id nil) 2000))))
+    (result-bool (rcall cluster RouterAlive id nil)))
 
   ;; Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
   (def raft-restart-node ((cluster RaftCluster) (id i64)) -> bool !actors
-    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterAlive (self) ref id t) 2000))))
+    (result-bool (rcall cluster RouterAlive id t)))
 
   ;; Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
   (def raft-set-chaos ((cluster RaftCluster) (drop-every i64) (dup-every i64)
                        (reorder-every i64)) -> bool !actors
-    (result-bool
-      (let ((ref (new-ref cluster))) (router-call cluster ref (RouterChaos (self) ref drop-every dup-every reorder-every) 2000))))
+    (result-bool (rcall cluster RouterChaos drop-every dup-every reorder-every)))
 
   ;; Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
   (def raft-chaos-stats ((cluster RaftCluster)) -> (? (tuple i64 i64 i64 i64)) !actors
-    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterStats (self) ref) 2000))))
-      (if (null res)
-        nil
-        (match res
-          ((ResStats f d u r) (vec f d u r))
-          (_ nil)))))
+    (rcall-as cluster RouterStats () nil (ResStats f d u r) (vec f d u r)))
 
   ;; Return the discovered majority-backed leader id, or -1 while none is known.
   (def raft-leader ((cluster RaftCluster)) -> i64 !actors
-    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterLeader (self) ref) 2000))))
-      (if (null res)
-        -1
-        (match res
-          ((ResLeader id) id)
-          (_ -1)))))
+    (rcall-as cluster RouterLeader () -1 (ResLeader id) id))
 
   ;; Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
   (def raft-await-leader ((cluster RaftCluster) (timeout-ms i64)) -> i64 !actors
@@ -1433,17 +1437,12 @@
 
   ;; Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
   (def raft-node-state ((cluster RaftCluster) (id i64)) -> (? RaftNodeState) !actors
-    (let ((res (let ((ref (new-ref cluster))) (router-call cluster ref (RouterInspect (self) ref id) 2000))))
-      (if (null res)
-        nil
-        (match res
-          ((ResState st) st)
-          (_ nil)))))
+    (rcall-as cluster RouterInspect (id) nil (ResState st) st))
 
   ;; Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
   (def raft-snapshot ((cluster RaftCluster)) -> bool !actors
-    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterSnapshot (self) ref) 2000))))
+    (result-bool (rcall cluster RouterSnapshot)))
 
   ;; Stop the router and every replica actor.
   (def raft-cluster-stop ((cluster RaftCluster)) -> bool !actors
-    (result-bool (let ((ref (new-ref cluster))) (router-call cluster ref (RouterStop (self) ref) 2000)))))
+    (result-bool (rcall cluster RouterStop))))

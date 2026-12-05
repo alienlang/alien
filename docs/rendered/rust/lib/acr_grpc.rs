@@ -498,16 +498,30 @@ pub mod acr_grpc {
         }
     }
 
+    /// Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
+    // macro
+    pub fn grpc_be_bytes(value: Val, width: Val) -> Val {
+        let octets = (|self_, i, acc| {
+            if (i == width) {
+                acc
+            } else {
+                let v = (if (i == 0) { value } else { vec![sym("fxshr"), value, (i * 8)] });
+                self_(self_, (i + 1), cons(vec![sym("bytes-byte"), vec![sym("fxand"), v, 255]], acc))
+            }
+        });
+        cons(sym("cat"), octets(octets, 0, None))
+    }
+
     /// Encode v as 4 big-endian bytes.
     // local
     fn u32_be(v: i64) -> String {
-        concat(bytes_byte(((v >> 24) & 255)), bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
+        grpc_be_bytes(v, 4)
     }
 
     /// Encode v as 2 big-endian bytes.
     // local
     fn u16_be(v: i64) -> String {
-        concat(bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
+        grpc_be_bytes(v, 2)
     }
 
     /// Read a big-endian 16-bit integer at off.
@@ -4167,6 +4181,12 @@ pub mod acr_grpc {
         }
     }
 
+    /// Build a failed response for paths that have neither messages nor response metadata.
+    // macro
+    pub fn grpc_stream_error(code: Val, detail: Val) -> Val {
+        vec![sym("make-grpcstreamresponse"), code, detail, None, vec![sym("map")], vec![sym("map")]]
+    }
+
     /// Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
     /// fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
     // local
@@ -4206,26 +4226,14 @@ pub mod acr_grpc {
                 }
             }
         } else if false {
-            make_grpcstreamresponse(
-                (if (code == 8) { 1 } else { (if (code == 7) { 14 } else { 13 }) }),
-                concat("stream reset (HTTP/2 error ", code.to_string(), ")"),
-                None,
-                HashMap::new(),
-                HashMap::new()
-            )
+            grpc_stream_error((if (code == 8) { 1 } else { (if (code == 7) { 14 } else { 13 }) }), concat("stream reset (HTTP/2 error ", code.to_string(), ")"))
         } else if false {
-            make_grpcstreamresponse(
-                14,
-                concat("connection GOAWAY (HTTP/2 error ", code.to_string(), ")"),
-                None,
-                HashMap::new(),
-                HashMap::new()
-            )
+            grpc_stream_error(14, concat("connection GOAWAY (HTTP/2 error ", code.to_string(), ")"))
         } else if false {
             if (detail == "request timeout") {
-                make_grpcstreamresponse(4, "deadline exceeded", None, HashMap::new(), HashMap::new())
+                grpc_stream_error(4, "deadline exceeded")
             } else {
-                make_grpcstreamresponse(14, detail, None, HashMap::new(), HashMap::new())
+                grpc_stream_error(14, detail)
             }
         } else {
             None
@@ -4422,7 +4430,7 @@ pub mod acr_grpc {
     // !caps: (!io !actors)
     pub fn grpc_call_raw(c: GrpcClient, path: String, body: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcStreamResponse {
         if (!al_truthy(grpc_path_ok(path))) {
-            make_grpcstreamresponse(3, "invalid grpc request path", None, HashMap::new(), HashMap::new())
+            grpc_stream_error(3, "invalid grpc request path")
         } else {
             let wait = (if (timeout_ms > 0) { imin(timeout_ms, 86400000) } else { 3600000 });
             let until = al_wrap((net::acr_monotonic_ns() + al_wrap((wait * 1000000))));
@@ -4447,7 +4455,7 @@ pub mod acr_grpc {
     pub fn grpc_call_stream(c: GrpcClient, service: String, method: String, req: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcStreamResponse {
         let __xar_m = pb::grpc_encode_frame(None, req);
         if false {
-            make_grpcstreamresponse(8, e, None, HashMap::new(), HashMap::new())
+            grpc_stream_error(8, e)
         } else if false {
             grpc_call_raw(c, concat("/", service, "/", method), wire, md, timeout_ms)
         } else {
