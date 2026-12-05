@@ -28,7 +28,7 @@ Each network case checks the status and exact body of every response and sums th
 
 ## Results
 
-Median of three on `devvm53963`, Linux x86-64, AMD EPYC Genoa (192 logical CPUs), at base revision `199b4b14`. Build plus all samples took 34.2 seconds. See [results.json](results.json) for raw measurements, counters, checksums, and exact benchmark source fingerprints.
+Median of three on Linux x86-64, AMD EPYC Genoa (192 logical CPUs), at base revision `199b4b14`. Build plus all samples took 34.2 seconds. See [results.json](results.json) for raw measurements, counters, checksums, and exact benchmark source fingerprints.
 
 | Live green actors | Spawn to ready (ms) | Release to sum (ms) | VmHWM (KiB) | KiB/actor | Checksum |
 | ---: | ---: | ---: | ---: | ---: | ---: |

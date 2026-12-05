@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-H7: the type annotations inside an inherited default method body are substituted from the
+;; trait's type parameter to the impl's target type. The `(u a)` / `(v a)` lambda parameters and the typed
+;; `let` binder below reached Pass B still naming `a`, which no impl declares, so every impl of a trait whose
+;; default body annotated a local failed to compile. Binder names are never substituted, so the local `a`
+;; keeps its own name.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64)
+  (def le ((x a) (y a)) -> bool
+    (let (((a i64) 1)
+          (f (lambda ((u a) (v a)) -> i64 (cmp u v))))
+      (< (funcall f x y) a))))
+
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))
+
+(def main () -> (list bool)
+  (list (le 1 2) (le 2 1) (le 1 1) (le "a" "bb") (le "bb" "a")))

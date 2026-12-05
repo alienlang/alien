@@ -26,6 +26,8 @@
       (bind (nm ps rt) (xar-trait-method-sig d env stbl-tp lang kw)
         (let ((line
                 (cond
+                  ((and (xar-str-eq2 lang "py" "rust") (xar-trait-dflt-of d stbl-tp))
+                   (xar-trait-default-method-code d (xar-trait-dflt-of d stbl-tp) nm ps rt env stbl-tp lang kw))
                   ((equal lang "py")
                    (cat "    def " nm "(self" (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
                      (if (null rt) "" (cat " -> " rt)) ": ...\n"))
@@ -1265,6 +1267,18 @@
 
 ;; Render a `def`/`defun`/`def-`/`defun-local`/`defmacro` form with optional generic type parameters,
 ;; effect parameters, gradual types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+;; Extend a declaration's own type-parameter map with the enclosing scope's parameters (a
+;; parameterized impl's `A`, or a trait's type variable spelled `Self`), own parameters winning.
+(def xar-outer-tpset (otps onames kw tpset)
+  (if (null otps)
+    tpset
+    (let* ((nm (car otps))
+           (base (if (null tpset) (map) tpset)))
+      (xar-outer-tpset (cdr otps) onames kw
+        (if (has base nm) base (put base nm (map-get-or (if (null onames) (map) onames) nm (xar-pascal-ident nm kw))))))))
+
+;; Render one definition. A symbol table carrying `__outer_tparams` (and optional `__outer_tp_names`)
+;; scopes and bounds those enclosing type parameters without declaring them on this definition.
 (def xar-render-defun-env-ex (form is-local is-macro env0 stbl lang)
   (bind (_fn-sym fn-raw tparams0) (xar-split-fn-hdr (cadr form))
     (bind (tparams evars) (xar-partition-tparams tparams0)
@@ -1281,14 +1295,22 @@
                  (xar-fix-ident-head (cat (xar-mod-flat-pfx cm lang kw) "__" base-fn) kw)
                  base-fn))
              (mod-ctx (xar-env-to-mod-ctx env0)))
-        (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
-          (let* ((evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+        (bind (tvars tpset0) (xar-disambig-tparams tparams kw nil)
+          (let* ((outer (if (null stbl) nil (get stbl "__outer_tparams")))
+                 (otps (xar-tparam-strs outer nil))
+                 (onames (if (null stbl) nil (get stbl "__outer_tp_names")))
+                 (tpset (xar-outer-tpset otps onames kw tpset0))
+                 (stbl-in (if (null outer) stbl (del (del stbl "__outer_tparams") "__outer_tp_names")))
+                 (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (bounds (xar-tparam-bounds tparams cmap nil))
                  (has-bounds (xar-any-bounds-p bounds))
+                 (all-tps (xar-append-fast otps tparams))
+                 (all-bounds (xar-tparam-bounds all-tps (xar-hdr-constraints-loop outer cmap) nil))
+                 (has-all-bounds (xar-any-bounds-p all-bounds))
                  (bnote (if has-bounds (xar-bounds-note-in tvars bounds env0 stbl kw lang nil) ""))
-                 (stbl-tp0 (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
-                 (stbl-tp1 (if has-bounds (xar-stbl-with-bounds-in stbl-tp0 env0 tparams bounds tpset) stbl-tp0))
-                 (stbl-tp (if (and (equal lang "rust") has-bounds)
+                 (stbl-tp0 (xar-stbl-with-evset (xar-stbl-with-tpset stbl-in tpset) evset))
+                 (stbl-tp1 (if has-all-bounds (xar-stbl-with-bounds-in stbl-tp0 env0 all-tps all-bounds tpset) stbl-tp0))
+                 (stbl-tp (if (and (equal lang "rust") has-all-bounds)
                             (xar-stbl-with-param-tys stbl-tp1 params)
                             stbl-tp1))
                  (tgen-py (xar-py-tgen tvars bounds env0 stbl kw nil))
@@ -1603,7 +1625,7 @@
           acc)))))
 
 ;; Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
-;; TypeScript interface or a Rust trait.
+;; TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 (def xar-render-trait-env (f env stbl lang)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
@@ -1611,19 +1633,25 @@
            (tkey (xar-resolve-trait-key-env traw env stbl))
            (tname (xar-trait-pascal-in traw env stbl kw lang))
            (ms (xar-trait-methods f))
-           (note (xar-sanitize-comment (xar-trait-note tname) t)))
-      (bind (stbl-tp tv) (xar-trait-tp-stbl tyvar lang kw stbl)
-        (let ((body (xar-pjtr-m-trait-methods ms tyvar env stbl-tp lang kw nil)))
+           (note (xar-sanitize-comment (xar-trait-note tname) t))
+           (sups (xar-map-list (xar-trait-super-raws f) (lambda (r) (xar-trait-pascal-in r env stbl kw lang)))))
+      (bind (stbl-tp0 tv) (xar-trait-tp-stbl tyvar lang kw stbl)
+        (let* ((stbl-tp (put (if (null stbl-tp0) (map) stbl-tp0) "__cur_trait_form" f))
+               (body (xar-pjtr-m-trait-methods ms tyvar env stbl-tp lang kw nil))
+               (sup-app (lambda (s) (if (equal tv "") s (cat s (if (equal lang "py") "[" "<") tv (if (equal lang "py") "]" ">")))))
+               (dcomp (xar-trait-defaults-companion f tname env stbl lang kw)))
           (cond
             ((equal lang "py")
              (cat "# " note "\n"
-               "class " tname (if (equal tv "") "" (cat "[" tv "]")) "(Protocol):\n"
+               "class " tname (if (equal tv "") "" (cat "[" tv "]")) "("
+               (if (null sups) "" (cat (string-join (xar-map-list sups sup-app) ", ") ", ")) "Protocol):\n"
                (if (fx= (len body) 0) "    pass\n" body) "\n"))
             ((equal lang "js")
              (cat "/**\n * " note "\n"
                (if (equal tv "") "" (cat " * @template " tv "\n"))
                " * @typedef {Object} " tname "\n"
-               body " */\n\n"))
+               (bytes-concat (xar-map-list sups (lambda (s) (cat " * @see " s " supertrait: every " tname " impl also implements " (funcall sup-app s) "\n"))))
+               body " */\n\n" dcomp))
             ((equal lang "ts")
              (let* ((recs (xar-trait-impl-recs tkey stbl))
                     (lmod (if (null recs) nil (xar-impl-rec-mod (xar-list-last recs))))
@@ -1632,8 +1660,9 @@
                                    tkey stbl kw nil)
                                  "")))
                (cat "/** " note " */\n"
-                 "export interface " tname (if (equal tv "") "" (cat "<" tv " = unknown>")) " {\n"
-                 body "}\n\n"
+                 "export interface " tname (if (equal tv "") "" (cat "<" tv " = unknown>"))
+                 (if (null sups) "" (cat " extends " (string-join (xar-map-list sups sup-app) ", "))) " {\n"
+                 body "}\n\n" dcomp
                  (if (fx= (len ext-decls) 0) "" (cat ext-decls "\n")))))
             (t
              (let* ((recs (xar-trait-impl-recs tkey stbl))
@@ -1641,12 +1670,80 @@
                            (xar-rust-trait-forwarders tkey env stbl)
                            "")))
                (cat "// " note "\n"
-                 "pub trait " tname " {\n" body "}\n\n" fwd)))))))))
+                 "pub trait " tname (if (null sups) "" (cat ": " (string-join sups " + "))) " {\n"
+                 body "}\n\n" fwd)))))))))
 
 ;; Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
 ;; keeping impl-record labels distinct across modules that implement one trait for same-named types.
 (def xar-impl-ty-label-in (ty env stbl) -> str
   (xar-label-ident (xar-ty-expr-label-in ty env stbl)))
+
+;; Default method definition of trait method header `d` in the trait being rendered, or `nil`.
+(def xar-trait-dflt-of (d stbl)
+  (let ((tf (if (null stbl) nil (get stbl "__cur_trait_form"))))
+    (if (null tf)
+      nil
+      (let ((mlow (string-downcase (str (car d)))))
+        (car (xar-filter (xar-trait-defaults tf) (lambda (x) (equal (string-downcase (str (cadr x))) mlow))))))))
+
+;; Render a default method inside its trait: a Rust default trait method carrying the real body, or a
+;; concrete Python `Protocol` method delegating to the shared default function.
+(def xar-trait-default-method-code (d dd (nm str) (ps str) rt env stbl (lang str) kw) -> str
+  (let* ((tf (get stbl "__cur_trait_form"))
+         (params (cadr d))
+         (args (string-join (xar-map-list (xar-param-syms (xar-strip-rest-marker params nil) nil)
+                              (lambda (p) (xar-sanitize-ident (str p) lang kw))) ", ")))
+    (bind (traw _tv) (xar-trait-hdr tf)
+      (if (equal lang "py")
+        (cat "    def " nm "(self" (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
+          (if (null rt) "" (cat " -> " rt)) ":\n"
+          "        return " (xar-render-expr (xar-trait-default-ref tf (string-downcase (str (cadr dd)))) env stbl lang)
+          "(" args ")\n")
+        (cat "    fn " nm "(" ps ") -> " (if (null rt) "Val" rt) " where Self: Sized + Clone {\n"
+          (xar-rust-default-body tf dd env stbl) "    }\n")))))
+
+;; Real body of a Rust default trait method: render the default itself with the trait's type
+;; variable scoped as `Self`, bounded by the trait and its transitive supertraits, so every trait call
+;; resolves through `Self::`; only the generated header line is dropped, the body is kept verbatim.
+(def xar-rust-default-body (tf dd env stbl) -> str
+  (bind (_traw tyvar) (xar-trait-hdr tf)
+    (let* ((lookup (lambda (tl) (xar-trait-form-of tl stbl)))
+           (st0 (del (del stbl "__cur_trait_form") "__cur_tpset"))
+           (st1 (if (equal tyvar "")
+                  (put st0 "__in_trait_impl" t)
+                  (put (put (put st0 "__outer_tparams" (list (xar-trait-self-bound tf (cadr (cadr tf)) lookup)))
+                            "__outer_tp_names" (put (map) tyvar "Self"))
+                       "__in_trait_impl" t)))
+           (code (xar-render-defun-env (cons 'def (cdr dd)) nil env st1 "rust"))
+           (open (string-find code " {\n" 0))
+           (inner (if (fx< open 0) "" (xar-trim-trailing-blank (sub code (fx+ open 3) (len code)))))
+           (n (len inner))
+           (inner2 (if (and (fx>= n 2) (equal (sub inner (fx- n 2) n) "}\n")) (sub inner 0 (fx- n 2)) inner)))
+      (xar-indent-block inner2 "    "))))
+
+;; Companion object listing a trait's default methods in JavaScript and TypeScript, the base an impl
+;; that omits a method reaches through its stub (TypeScript lists only defaults homed in the trait's own
+;; namespace, since a module-private function in another namespace is not visible there).
+(def xar-trait-defaults-companion (f (tname str) env stbl (lang str) kw) -> str
+  (let ((ds (xar-filter (xar-trait-defaults f)
+              (lambda (d) (not (and (equal lang "ts")
+                                    (fx>= (string-find (str (xar-trait-default-ref f (string-downcase (str (cadr d))))) "/" 0) 0)))))))
+    (if (null ds)
+      ""
+      (bind (traw _tv) (xar-trait-hdr f)
+        (let* ((tlow (string-downcase traw))
+               (ents (string-join
+                       (xar-map-list ds
+                         (lambda (d)
+                           (let ((ml (string-downcase (str (cadr d)))))
+                             (cat (xar-sanitize-ident ml lang kw) ": "
+                               (xar-render-expr (xar-trait-default-ref f ml) env stbl lang)))))
+                       ", ")))
+          (if (equal lang "ts")
+            (cat "/** Default methods of " tname ": an impl omitting one forwards here. */\n"
+              "export const " (xar-t11-fresh (cat tname "Defaults") stbl) " = { " ents " } as const;\n\n")
+            (cat "/** Default methods of " tname ": an impl omitting one forwards here. */\n"
+              "const " (xar-t11-fresh (cat tname "Defaults") stbl) " = Object.freeze({ " ents " });\n\n")))))))
 
 ;; Identifier-safe label of an impl's concrete type (`i64`, `point`, `list_i64`), the stem that keeps
 ;; several impls of one trait distinct in every target namespace.
@@ -1662,11 +1759,38 @@
                         (pbase (xar-fix-ident-head (if (null hit) (xar-pascal-loop tbase 0 (len tbase) t nil) hit) kw)))
                    (xar-fix-ident-head (cat (xar-mod-pascal-pfx tmod kw) "__" pbase) kw))
                  tname)))
-    (cat stem "_" (xar-impl-ty-label-in ty env stbl))))
+    (xar-t11-fresh (cat stem "_" (xar-impl-ty-label-in ty env stbl)) stbl)))
 
-;; Name of the object, class or dictionary one impl renders to without module context (`Ord_i64`).
-(def xar-impl-label ((tname str) ty) -> str
-  (cat tname "_" (xar-impl-ty-label ty)))
+;; TypeScript getters exposing the supertrait methods an impl object owes its declared `extends`
+;; interface: each reads the same type's supertrait impl object (or factory call) lazily, so the object
+;; type-checks against `Sub<T>` regardless of declaration order.
+(def xar-ts-super-getters (f tf ty tpset env stbl kw) -> xar-StrList
+  (let* ((lab (xar-ty-expr-label ty))
+         (lookup (lambda (tl) (xar-trait-form-of tl stbl))))
+    (xar-ts-super-getters-loop (xar-trait-super-closure tf lookup) lab tpset env stbl kw nil)))
+
+;; Accumulate getters per supertrait of `xar-ts-super-getters`, resolving each supertrait and its
+;; impl through `env` so a module-scoped supertrait is found under its canonical key.
+(def- xar-ts-super-getters-loop (raws (lab str) tpset env stbl kw acc)
+  (if (null raws)
+    (reverse acc)
+    (let* ((r (car raws))
+           (skey (xar-resolve-trait-key-env r env stbl))
+           (sf (xar-trait-form-of skey stbl))
+           (hit (car (xar-filter (xar-trait-impls skey stbl)
+                       (lambda (i) (bind (_t ity) (xar-impl-hdr i) (equal (xar-ty-expr-label ity) lab)))))))
+      (if (or (null sf) (null hit))
+        (xar-ts-super-getters-loop (cdr raws) lab tpset env stbl kw acc)
+        (bind (_t ity) (xar-impl-hdr hit)
+          (let* ((cs (xar-impl-cons hit))
+                 (obj0 (xar-impl-label-in skey (xar-trait-pascal-in r env stbl kw "ts") ity env stbl kw "ts"))
+                 (obj (if (null cs)
+                        obj0
+                        (cat obj0 "<" (string-join (xar-map-list cs (lambda (c) (let ((v (string-downcase (str (car c))))) (map-get-or tpset v (xar-pascal-ident v kw))))) ", ") ">()")))
+                 (gets (xar-map-list (xar-trait-methods sf)
+                         (lambda (d) (let ((m (xar-sanitize-ident (string-downcase (str (car d))) "ts" kw)))
+                                       (cat "get " m "() { return " obj "." m "; }"))))))
+            (xar-ts-super-getters-loop (cdr raws) lab tpset env stbl kw (xar-rev-append gets acc))))))))
 
 ;; Render the member definitions of an impl as ordinary top-level functions under their per-impl
 ;; names, which every target without overloading calls through.
@@ -1694,6 +1818,42 @@
       ((and (equal lang "ts") (not (null imod)) (not (equal imod emit-mod)))
        (cat (xar-fmt-mod-path imod "ts" kw) "." base))
       (t base))))
+
+;; Rust items of one impl: user members only (an inherited default is reached through the trait's
+;; own default method); a parameterized impl's type parameters are scoped and bounded around each
+;; member without being redeclared on it, since the `impl<...>` line declares them.
+(def xar-render-impl-rust-items-of (f env stbl) -> str
+  (let* ((cs (xar-impl-cons f))
+         (ds (xar-filter (xar-impl-members f) (lambda (d) (not (xar-impl-member-stub-p f d)))))
+         (st (if (null cs) stbl (put (if (null stbl) (map) stbl) "__outer_tparams" cs))))
+    (xar-render-impl-rust-items ds env st nil)))
+
+;; Entries of a TypeScript impl object: lazy supertrait getters, then the impl's own members.
+(def xar-ts-impl-entries (f ty tbl tpset env stbl kw) -> str
+  (bind (traw _ty) (xar-impl-hdr f)
+    (let* ((tf (xar-trait-form-of (xar-resolve-trait-key-env traw env stbl) stbl))
+           (gets (if (null tf) nil (xar-ts-super-getters f tf ty tpset env stbl kw)))
+           (own (if (null tbl) nil (list (xar-impl-obj-entries tbl nil)))))
+      (string-join (xar-append-fast gets own) ", "))))
+
+;; Lowercased type-parameter names of a parameterized impl mapped to their rendered names.
+(def xar-impl-tpset-of (tvars f)
+  (xar-impl-tpset-loop (xar-impl-cons f) tvars (map)))
+
+;; Rendered type-parameter names and constraint lists of a parameterized impl, plus the symbol table
+;; that resolves those parameters while its type and members render.
+(def xar-impl-tparams (f stbl (lang str) kw)
+  (let* ((cs (xar-impl-cons f))
+         (tvars (xar-map-list cs (lambda (c) (xar-pascal-ident (string-downcase (str (car c))) kw))))
+         (bounds (xar-map-list cs (lambda (c) (xar-map-list (cdr c) (lambda (b) (string-downcase (str b)))))))
+         (tpset (xar-impl-tpset-loop cs tvars (map))))
+    (values tvars bounds (if (null cs) stbl (xar-stbl-with-tpset stbl tpset)))))
+
+;; Map each lowercased impl type parameter to its rendered name.
+(def- xar-impl-tpset-loop (cs tvars m)
+  (if (or (null cs) (null tvars))
+    m
+    (xar-impl-tpset-loop (cdr cs) (cdr tvars) (put m (string-downcase (str (car (car cs)))) (car tvars)))))
 
 ;; Rendered name of one per-impl function in a target, resolved through the active scope so a trait
 ;; inside an inline module gets the same flattened module prefix its definitions carry.
@@ -1966,6 +2126,10 @@
     (cond
       ((equal lang "py")
        (cond
+         ((xar-pjtr-m-str-in tlab "int" "num" "number")
+          (if (xar-str-eq2 tlab "num" "number")
+            (cat "isinstance(" vn ", (int, float)) and not isinstance(" vn ", bool)")
+            (cat "isinstance(" vn ", int) and not isinstance(" vn ", bool)")))
          ((xar-pjtr-m-str-in tlab "bool" "i64" "f64" "str" "sym" "map")
           (xar-pjtr-m-str-case tlab
             ("bool" (cat "(" vn " is None or isinstance(" vn ", bool))"))
@@ -1989,6 +2153,10 @@
               (t (cat "isinstance(" vn ", (" (string-join cls ", ") "))")))))
          ((xar-ident-like-p tystr) (cat "isinstance(" vn ", " tystr ")"))
          (t "")))
+      ((xar-pjtr-m-str-in tlab "int" "num" "number")
+       (if (xar-str-eq2 tlab "num" "number")
+         (cat "(typeof " vn " === \"bigint\" || typeof " vn " === \"number\")")
+         (cat "typeof " vn " === \"bigint\"")))
       ((xar-pjtr-m-str-in tlab "bool" "i64" "f64" "str" "sym" "map")
        (xar-pjtr-m-str-case tlab
          ("bool" (cat "(" vn " === null || typeof " vn " === \"boolean\")"))
@@ -2039,12 +2207,14 @@
         (xar-split-testable (cdr entries) lang vn env stbl (cons e acc-t) acc-u)))))
 
 ;; Order dispatcher entries so every testable impl is checked before the single untestable impl that
-;; becomes the catch-all clause: a catch-all must never shadow a guarded one.
+;; becomes the catch-all clause (a catch-all must never shadow a guarded one), with a `num` impl tested
+;; after the `int`/`i64`/`f64` impls whose values it also accepts.
 (def xar-order-entries (entries (lang str) (vn str) env stbl)
-  (bind (tst unt) (xar-split-testable entries lang vn env stbl nil nil)
-    (if (null unt)
-      tst
-      (xar-append-fast tst (list (car unt))))))
+  (bind (tst0 unt) (xar-split-testable entries lang vn env stbl nil nil)
+    (let ((tst (xar-num-impls-last tst0 (lambda (e) (at e 1)))))
+      (if (null unt)
+        tst
+        (xar-append-fast tst (list (car unt)))))))
 
 ;; Check whether an impl defines a given trait method.
 (def xar-impl-has-member-p (f (mlow str)) -> bool
@@ -2251,7 +2421,8 @@
 
 ;; Render the Rust forwarders of a trait: a generic free function per declared method, bounded by the
 ;; trait so a bare trait-method call resolves for every impl, and a concrete forwarder when only an
-;; impl is in scope.
+;; impl is in scope or a single impl provides a method no argument dispatches on (nothing could infer
+;; the generic's type parameter at a call).
 (def xar-rust-trait-fwd-loop (mlows (tkey str) tf recs env stbl kw (acc xar-StrList)) -> str
   (if (null mlows)
     (bytes-concat (reverse acc))
@@ -2264,6 +2435,8 @@
       (xar-rust-trait-fwd-loop (cdr mlows) tkey tf recs env stbl kw
         (cond
           ((or (null defs) (not (xar-trait-owns-method-p tkey mlow stbl))) acc)
+          ((and (not (null decls)) (null (cdr defs)) (null (xar-trait-dispatch-idxs mlow tf)))
+           (cons (xar-rust-concrete-forwarder mlow tkey (car defs) env stbl kw) acc))
           ((not (null decls))
            (cons (xar-rust-generic-forwarder mlow (car decls) tf tkey env stbl kw) acc))
           ((not (null (cdr defs))) acc)
@@ -2283,7 +2456,8 @@
           (cat "// " (xar-sanitize-comment
                        (cat "Alien resolves trait method " mlow
                          " statically; this view forwards through the trait bound.") t) "\n"
-            "pub fn " nm "<" tv ": " tname ">(" (xar-pjtr-m-fmt-fields pn pt "Val" "" "" ", " nil) ") -> "
+            "pub fn " nm "<" tv ": " tname (if (xar-str-in-list-p mlow (xar-trait-default-lows tf)) " + Clone" "")
+            ">(" (xar-pjtr-m-fmt-fields pn pt "Val" "" "" ", " nil) ") -> "
             (if has-ret (xar-render-type-in ret "rust" kw env stbl-tp) "Val")
             " {\n    " tv "::" nm "(" (string-join pn ", ") ")\n}\n\n"))))))
 
@@ -2329,7 +2503,8 @@
 ;; Render a Wave-T9C `(impl (Ord i64) ...)` declaration: the member bodies plus the idiomatic impl
 ;; bundle each target uses (Python class, frozen JS object, typed TS dictionary, Rust impl block).
 ;; When a trait was never declared in this unit, Rust emits plain functions instead of inventing an
-;; `impl` block and TypeScript omits the undeclared interface annotation.
+;; `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
+;; constrained generic classes, factories or `impl<...>` blocks.
 (def xar-render-impl-env (f env stbl lang)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
@@ -2343,7 +2518,6 @@
            (renamed (xar-impl-renamed-members-in f tkey cm))
            (nms (xar-impl-member-names-in f tkey env lang kw))
            (tbl (xar-impl-member-table ds nms lang kw nil))
-           (tystr (xar-render-type-in ty lang kw env (xar-stbl-rust-dyn stbl lang)))
            (note (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") t))
            (recs (xar-trait-impl-recs tkey stbl))
            (is-last (xar-impl-is-last-rec-p f cm recs))
@@ -2354,27 +2528,39 @@
                   ((equal lang "rust") (if rs-emit-fwd (xar-rust-trait-forwarders tkey env stbl) ""))
                   ((not is-last) "")
                   (t (xar-render-trait-forwarders tkey env stbl lang)))))
-      (cond
-        ((equal lang "py")
-         (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
-           (cat bodies "# " note "\nclass " label ":\n"
-             (if (null tbl) "    pass\n" (xar-impl-py-binds tbl nil)) "\n" fwd)))
-        ((equal lang "js")
-         (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
-           (cat bodies "/** " note " @type {" tname "<" tystr ">} */\n"
-             "const " label " = Object.freeze({" (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "});\n\n" fwd)))
-        ((equal lang "ts")
-         (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil))
-               (tann (if has-trait (cat ": " tname "<" tystr ">") "")))
-           (cat bodies "/** " note " */\n"
-             "const " label tann " = {"
-             (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "};\n\n" fwd)))
-        (has-trait
-         (cat "// " note "\nimpl " tname " for " tystr " {\n"
-           (xar-trim-trailing-blank (xar-render-impl-rust-items ds env stbl nil)) "}\n\n" fwd))
-        (t
-         (cat "// " note " (trait " tname " not declared in this unit)\n"
-           (xar-render-impl-bodies renamed env stbl "rust" nil) fwd))))))
+      (bind (tvars bounds stbl-ip) (xar-impl-tparams f stbl lang kw)
+        (let ((tystr (xar-render-type-in ty lang kw env (xar-stbl-rust-dyn stbl-ip lang)))
+              (cnote (if (null tvars) "" (cat " requires " (xar-bounds-note-in tvars bounds env stbl kw lang nil)))))
+          (cond
+            ((equal lang "py")
+             (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
+               (cat bodies "# " note cnote "\nclass " label (xar-py-tgen tvars bounds env stbl kw nil) ":\n"
+                 (if (null tbl) "    pass\n" (xar-impl-py-binds tbl nil)) "\n" fwd)))
+            ((equal lang "js")
+             (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
+               (cat bodies "/** " note cnote (if (null tvars) "" (cat " @template " (string-join tvars ", ")))
+                 " @type {" tname "<" tystr ">} */\n"
+                 "const " label " = Object.freeze({" (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "});\n\n" fwd)))
+            ((and (equal lang "ts") (not (null tvars)))
+             (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil))
+                   (ents (xar-ts-impl-entries f ty tbl (xar-impl-tpset-of tvars f) env stbl kw)))
+               (cat bodies "/** " note " */\n"
+                 "const " label " = " (xar-br-tgen tvars bounds env stbl kw "ts" nil) "()"
+                 (if has-trait (cat ": " tname "<" tystr ">") "") " => ({"
+                 (if (fx= (len ents) 0) "" (cat " " ents " ")) "});\n\n" fwd)))
+            ((equal lang "ts")
+             (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil))
+                   (tann (if has-trait (cat ": " tname "<" tystr ">") ""))
+                   (ents (xar-ts-impl-entries f ty tbl (map) env stbl kw)))
+               (cat bodies "/** " note " */\n"
+                 "const " label tann " = {"
+                 (if (fx= (len ents) 0) "" (cat " " ents " ")) "};\n\n" fwd)))
+            (has-trait
+             (cat "// " note "\nimpl" (xar-br-tgen tvars bounds env stbl kw "rust" nil) " " tname " for " tystr " {\n"
+               (xar-trim-trailing-blank (xar-render-impl-rust-items-of f env stbl)) "}\n\n" fwd))
+            (t
+             (cat "// " note " (trait " tname " not declared in this unit)\n"
+               (xar-render-impl-bodies renamed env stbl "rust" nil) fwd))))))))
 
 ;; Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 (def xar-js-struct-assigns (fs acc)

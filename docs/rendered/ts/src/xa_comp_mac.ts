@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 874 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 889 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1199,6 +1199,14 @@ export function xaBuiltinInfoF(name: unknown): unknown {
           return null;
         }
       }
+      case 105n:
+      {
+        if (al_equal(name, "fixnump")) {
+          return [1n, "rt_b_fixnump", "rt_clo_fixnump"];
+        } else {
+          return null;
+        }
+      }
       case 111n:
       {
         if (al_equal(name, "format-sexp")) {
@@ -1550,10 +1558,12 @@ export function xaBuiltinInfoI32(name: unknown): unknown {
   }
 }
 
-/** Builtin table partition (`i*`): `int` conversion, unboxed `i64-vec*`, and fallback to `i32-vec*`. */
+/** Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`. */
 export function xaBuiltinInfoI(name: unknown): unknown {
   if (al_equal(name, "int")) {
     return [1n, "rt_b_int", "rt_clo_int"];
+  } else if (al_equal(name, "integerp")) {
+    return [1n, "rt_b_numberp", "rt_clo_numberp"];
   } else if (al_equal(name, "i64-vec-make")) {
     return [2n, "rt_b_i64_vec_make", "rt_clo_i64_vec_make"];
   } else if (al_equal(name, "i64-vec-from-list")) {
@@ -2157,9 +2167,78 @@ export function xaBuiltinTypeCtorP(s: unknown): unknown {
   );
 }
 
+/**
+ * Recognizes the Wave-T11 numeric type names `num` / `number`. They are ordinary built-in types that any
+ * declaration may still shadow (a pre-existing `(trait (Num a) ...)` or `(type num i64)` keeps working), so
+ * they stay out of the reserved-name list and are recognized as atomic type arguments here instead.
+ */
+export function xaNumericTypeNameP(s: unknown): unknown {
+  return (al_equal(s, "num") || al_equal(s, "number"));
+}
+
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 export function xaBuiltinTypeNameP(s: unknown): unknown {
   return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+}
+
+/**
+ * True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
+ * user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
+ * of `xa-builtin-type-name-p`, which is what guards declaration names.
+ */
+export function xaNumPrimNameP(s: unknown): unknown {
+  return (al_equal(s, "num") || al_equal(s, "number"));
+}
+
+/**
+ * True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
+ * `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
+ * `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
+ * `alien-verify` refuse them.
+ */
+export function xaPrimTypeNameP(s: unknown): unknown {
+  return al_or(xaBuiltinTypeNameP(s), () => xaNumPrimNameP(s));
+}
+
+/**
+ * True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
+ * of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
+ * ` ?typmeta:` keys of the struct-type table the later passes carry. Only `num` and `number` ever need this
+ * question asked, so both shapes are consulted rather than threading a flag through every caller.
+ */
+export function xaTdeclAnyP(s: unknown, stbl: unknown): unknown {
+  return (
+    al_bool((!(stbl === null))) &&
+    (
+      al_bool((!(xaAvlGet(("__typ_decl:" + s), stbl) === null))) ||
+      (
+        al_bool((!(xaSbGetVal((" ?typmeta:" + s), stbl) === null))) ||
+        (
+          al_bool((!(xaSbHasP(("data:" + s), stbl) === null))) ||
+          al_bool((!(xaSbHasP(("struct:" + s), stbl) === null)))
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `num` or `number` the
+ * program declares a struct, ADT or alias for resolves to that declaration instead. Recognition sites ask
+ * this one so a user `(struct Num (v i64))` shadows the primitive cleanly.
+ */
+export function xaPrimTypeNameInP(s: unknown, stbl: unknown, isstypes: unknown): unknown {
+  return al_or(
+    xaBuiltinTypeNameP(s),
+    () => (
+      al_truthy(xaNumPrimNameP(s))
+        ? (
+          al_bool((xaLookupTdeclInfo(s, stbl, isstypes) === null)) &&
+          al_bool((xaTdeclAnyP(s, stbl) === null))
+        )
+        : null
+    )
+  );
 }
 
 /** Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name. */
@@ -2214,7 +2293,7 @@ export function xaParseTparamsLoop(ps: unknown, nstr: unknown, seen: unknown, ac
       if ((al_equal(al_len(raw), 0n) ||
         al_equal(al_at(raw, 0n), 33n) ||
         (stringFind(raw, "/", 0n) >= 0n) ||
-        al_truthy(xaBuiltinTypeNameP(low)))) {
+        al_truthy(xaPrimTypeNameP(low)))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
       } else if ((!(xaSbHasP(low, seen) === null))) {
         throw new Error(("Type error: duplicate type parameter " + (low + (" in " + nstr))));
@@ -2255,7 +2334,7 @@ export function xaParseTparamsOrdLoop(ps: unknown, nstr: unknown, seen_tp: unkno
         } else {
           return xaParseTparamsOrdLoop(tail(ps), nstr, seen_tp, xaAvlPut(ename, true, seen_eff), cons(low, acc));
         }
-      } else if (al_truthy(xaBuiltinTypeNameP(low))) {
+      } else if (al_truthy(xaPrimTypeNameP(low))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
       } else if ((!(xaSbHasP(low, seen_tp) === null))) {
         throw new Error(("Type error: duplicate type parameter " + (low + (" in " + nstr))));
@@ -2369,7 +2448,7 @@ export function xaParseFnTparamsLoop(ps: unknown, nstr: unknown, seen_tp: unknow
         } else {
           return xaParseFnTparamsLoop(tail(ps), nstr, seen_tp, xaAvlPut(ename, true, seen_eff), tp_acc, cons(ename, eff_acc));
         }
-      } else if (al_truthy(xaBuiltinTypeNameP(low))) {
+      } else if (al_truthy(xaPrimTypeNameP(low))) {
         throw new Error(("Type error: invalid type parameter " + (raw + (" in " + nstr))));
       } else if ((!(xaSbHasP(low, seen_tp) === null))) {
         throw new Error(("Type error: duplicate type parameter " + (low + (" in " + nstr))));
@@ -2693,7 +2772,7 @@ export function xaIsTypeExprLoop(stk: unknown, stbl: unknown, isstypes: unknown,
         } else {
           return null;
         }
-      } else if (al_truthy(xaBuiltinTypeNameP(s))) {
+      } else if (al_truthy(xaPrimTypeNameInP(s, stbl, isstypes))) {
         if ((al_equal(s, "values") ||
           al_equal(s, "struct") ||
           al_equal(s, "data") ||
@@ -2855,7 +2934,7 @@ export function xaNormTypeValidateCore(stk: unknown, stbl: unknown, isstypes: un
           const _ub = xaTypeUniqueBase(s);
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
-      } else if (al_truthy(xaBuiltinTypeNameP(s))) {
+      } else if (al_truthy(xaPrimTypeNameInP(s, stbl, isstypes))) {
         if (al_equal(s, "?")) {
           throw new Error("Type error: Type ? expects 1 type argument, got 0");
         } else if (al_equal(s, "or")) {
@@ -2884,6 +2963,8 @@ export function xaNormTypeValidateCore(stk: unknown, stbl: unknown, isstypes: un
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
         if (((!(td === null)) && (nth(1n, td) > 0n))) {
           throw new Error(("Type error: Type " + (s + (" expects " + (al_str(nth(1n, td)) + ((al_equal(nth(1n, td), 1n) ? " type argument" : " type arguments") + ", got 0"))))));
+        } else if (((td === null) && al_truthy(intarg) && al_truthy(xaNumericTypeNameP(s)))) {
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         } else if (((td === null) && al_truthy(intarg))) {
           if (al_truthy(partial)) {
             return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, true);
@@ -2983,7 +3064,7 @@ export function xaNormTypeValidateCore(stk: unknown, stbl: unknown, isstypes: un
           throw new Error(("Type error: invalid type expression " + al_str(expr)));
         }
       } else if ((td === null)) {
-        if (al_truthy(xaBuiltinTypeNameP(hs))) {
+        if (al_truthy(xaPrimTypeNameP(hs))) {
           throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + al_str(got)))));
         } else if (al_truthy(partial)) {
           return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true);
@@ -3157,8 +3238,12 @@ export function xaNormTypeIn(typ: unknown, stbl: unknown, isstypes: unknown, tps
   } else if (stringp(typ)) {
     if (al_equal(typ, "any")) {
       return 0n;
-    } else if ((al_equal(typ, "i64") || al_equal(typ, "int") || al_equal(typ, "fixnum"))) {
+    } else if ((al_equal(typ, "i64") || al_equal(typ, "fixnum"))) {
       return 1n;
+    } else if (al_equal(typ, "int")) {
+      return "int";
+    } else if ((al_equal(typ, "num") || al_equal(typ, "number"))) {
+      return "num";
     } else {
       return typ;
     }
@@ -3167,6 +3252,9 @@ export function xaNormTypeIn(typ: unknown, stbl: unknown, isstypes: unknown, tps
     if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
       (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
       return 0n;
+    } else if ((al_truthy(xaNumPrimNameP(s)) &&
+      ((!(xaLookupTdeclInfo(s, stbl, isstypes) === null)) || al_truthy(xaTdeclAnyP(s, stbl))))) {
+      return ("struct:" + s);
     } else {
       return xaNormSymType(s);
     }
@@ -3213,8 +3301,12 @@ export function xaNormTypeIn(typ: unknown, stbl: unknown, isstypes: unknown, tps
 export function xaNormSymType(s: unknown): unknown {
   if ((al_equal(s, "any") || al_equal(s, "t") || al_equal(s, "nil"))) {
     return 0n;
-  } else if ((al_equal(s, "i64") || al_equal(s, "int") || al_equal(s, "fixnum"))) {
+  } else if ((al_equal(s, "i64") || al_equal(s, "fixnum"))) {
     return 1n;
+  } else if (al_equal(s, "int")) {
+    return "int";
+  } else if ((al_equal(s, "num") || al_equal(s, "number"))) {
+    return "num";
   } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
     return "f64";
   } else if ((al_equal(s, "bool") || al_equal(s, "boolean"))) {
@@ -3339,11 +3431,28 @@ export function xaTypVecnCompatP(t1: unknown, t2: unknown): unknown {
   }
 }
 
+/**
+ * Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
+ * hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
+ * predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
+ */
+export function xaTypNumWidenOkP(t1: unknown, t2: unknown): unknown {
+  if (al_equal(t2, "num")) {
+    return (al_equal(t1, 1n) || (al_equal(t1, "int") || (al_equal(t1, "f64") || al_equal(t1, "num"))));
+  } else if (al_equal(t2, "int")) {
+    return (al_equal(t1, 1n) || al_equal(t1, "int"));
+  } else {
+    return null;
+  }
+}
+
 /** Gradual type compatibility predicate for non-optional base types: `any` matches all, structs/tuples match `vec`, and `list`/`pair` interoperate. */
 export function xaTypCompatCoreP(t1: unknown, t2: unknown): unknown {
   if ((al_equal(t1, 0n) || al_equal(t2, 0n))) {
     return true;
   } else if (al_equal(t1, t2)) {
+    return true;
+  } else if (al_truthy(xaTypNumWidenOkP(t1, t2))) {
     return true;
   } else if ((al_truthy(xaTypIsVecnP(t1)) || al_truthy(xaTypIsVecnP(t2)))) {
     return xaTypVecnCompatP(t1, t2);
@@ -3390,7 +3499,7 @@ export function xaTypCompatP(t1: unknown, t2: unknown): unknown {
   } else if ((al_equal(t1, "nil") && al_truthy(xaNormOrDescP(t2)))) {
     return xaTypNilOkSomeP(tail(t2));
   } else if (al_truthy(xaNormOrDescP(t2))) {
-    return xaTypCompatSomeP(tail(t2), t1);
+    return xaTypCompatIntoSomeP(tail(t2), t1);
   } else if (al_truthy(xaNormOrDescP(t1))) {
     return xaTypCompatSomeP(tail(t1), t2);
   } else if ((pairp(t2) && al_eq(head(t2), sym("opt")))) {
@@ -3411,6 +3520,20 @@ export function xaTypCompatP(t1: unknown, t2: unknown): unknown {
     return xaTypCompatCoreP((al_truthy(xaTypIsOptP(t1)) ? xaTypOptInner(t1) : t1), (al_truthy(xaTypIsOptP(t2)) ? xaTypOptInner(t2) : t2));
   } else {
     return xaTypCompatCoreP(t1, t2);
+  }
+}
+
+/**
+ * Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+ * keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+ */
+export function xaTypCompatIntoSomeP(ms: unknown, ta: unknown): unknown {
+  if ((ms === null)) {
+    return null;
+  } else if (al_truthy(xaTypCompatP(ta, head(ms)))) {
+    return true;
+  } else {
+    return xaTypCompatIntoSomeP(tail(ms), ta);
   }
 }
 
@@ -3615,7 +3738,7 @@ export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
     return "bool";
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -12110,15 +12233,46 @@ export function xaModTraitDeclName(f: unknown, mname: unknown): unknown {
 }
 
 /**
+ * Recognizes a Wave-T11 default method entry of a trait body, `(def le ((x a) (y a)) -> bool ...)` (also
+ * spelled `defun`), whose member name is its second element and not its head. A trait method is always a
+ * member of the trait, so the private `def-` and `defun-local` heads are not default method entries and
+ * `xa-tr-chk-trait-entry` rejects a trait that uses one.
+ */
+export function xaModTraitDefEntryP(m: unknown): unknown {
+  return (
+    pairp(m)
+      ? (
+        symbolp(head(m))
+          ? (
+            (!(head(m) === null))
+              ? (
+                al_truthy(xaTrTraitDefHeadP(stringDowncase(al_str(head(m)))))
+                  ? (pairp(tail(m)) && (symbolp(nth(1n, m)) && al_bool((!(nth(1n, m) === null)))))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
- * malformed method is left for the trait validator to report.
+ * default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
+ * method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
+ * operand name no method and are skipped; a malformed method is left for the trait validator to report.
  */
 export function xaModTraitMethodNames(ms: unknown, mname: unknown, acc: unknown): unknown {
   if ((pairp(ms) === null)) {
     return reverse(acc);
+  } else if (al_truthy(xaTrSuperKwP(head(ms)))) {
+    return xaModTraitMethodNames((pairp(tail(ms)) ? tail(tail(ms)) : null), mname, acc);
   } else {
     const m = head(ms);
-    const mh = (pairp(m) ? head(m) : null);
+    const _pv = xaTrChkTraitEntry(m, ("in module " + mname));
+    const mh = (al_truthy(xaModTraitDefEntryP(m)) ? nth(1n, m) : (pairp(m) ? head(m) : null));
     return xaModTraitMethodNames(tail(ms), mname, (
       (symbolp(mh) && (!(mh === null)))
         ? cons(xaModCheckNoSlashSym(mh, ("trait method in module " + mname)), acc)
@@ -15529,10 +15683,16 @@ export function xaModRwTraitMsig(rest: unknown, lex: unknown, env: unknown): unk
 
 /**
  * Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
- * module and every type and contract expression is resolved in the module's scope.
+ * module and every type and contract expression is resolved in the module's scope. A Wave-T11 default method
+ * `(def le ((x a) (y a)) -> bool ...)` is qualified like an impl method, so the module prefix lands on the
+ * method name (`m/le`, a real exported member) and never on the `def` keyword that heads the entry.
  */
 export function xaModRwTraitMethod(m: unknown, curmod: unknown, tpset: unknown, env: unknown, tdisp: unknown): unknown {
-  if (((
+  if ((xaTrChkTraitEntry(m, tdisp) === null)) {
+    return m;
+  } else if (al_truthy(xaModTraitDefEntryP(m))) {
+    return xaModRwImplMethod(m, curmod, xaModEnvWithTpset(env, tpset), tdisp);
+  } else if (((
     pairp(m)
       ? (
         symbolp(head(m))
@@ -15551,12 +15711,59 @@ export function xaModRwTraitMethod(m: unknown, curmod: unknown, tpset: unknown, 
   }
 }
 
-/** Qualifies every method declaration of one trait. */
+/**
+ * Qualifies every method declaration of one trait, parsing an optional `:super <spec>` clause rather than
+ * mistaking the keyword's spec for a method declaration. The spec's trait names resolve in the module's own
+ * scope, so `:super (Eq a)` written inside `(module m ...)` becomes `:super (m/Eq a)` and `:super (m1/Eq a)`
+ * keeps the one canonical identity of the imported trait; `((Eq a) (Show a))` resolves each entry. Neither the
+ * `:super` keyword nor any entry of its spec is ever qualified as a trait method.
+ */
 export function xaModRwTraitMethods(ms: unknown, curmod: unknown, tpset: unknown, env: unknown, tdisp: unknown, acc: unknown): unknown {
   if ((pairp(ms) === null)) {
     return reverse(acc);
+  } else if ((al_truthy(xaTrSuperKwP(head(ms))) && pairp(tail(ms)))) {
+    return xaModRwTraitMethods(tail(tail(ms)), curmod, tpset, env, tdisp, cons(xaModRwSuperSpec(nth(1n, ms), env), cons(head(ms), acc)));
   } else {
     return xaModRwTraitMethods(tail(ms), curmod, tpset, env, tdisp, cons(xaModRwTraitMethod(head(ms), curmod, tpset, env, tdisp), acc));
+  }
+}
+
+/**
+ * Resolves the trait names of a `:super` clause spec in the module's scope. A single `(Eq a)` entry and the
+ * `((Eq a) (Show a))` list of several are told apart exactly as `xa-tr-split-super` tells them apart, by
+ * whether the spec's first element is the trait name or a nested entry; a malformed spec is left for the
+ * trait validator to report.
+ */
+export function xaModRwSuperSpec(spec: unknown, env: unknown): unknown {
+  if (((pairp(spec) ? xaProperListP(spec) : null) === null)) {
+    return spec;
+  } else if (symbolp(head(spec))) {
+    return xaModRwSuperEntry(spec, env);
+  } else {
+    return xaModRwSuperList(spec, env, null);
+  }
+}
+
+/** Resolves each entry of a multi-supertrait `:super` spec. */
+export function xaModRwSuperList(es: unknown, env: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return reverse(acc);
+  } else if ((!pairp(es))) {
+    return xaRevPrepend(acc, es);
+  } else {
+    return xaModRwSuperList(tail(es), env, cons(xaModRwSuperEntry(head(es), env), acc));
+  }
+}
+
+/**
+ * Resolves one `(Super a)` entry of a `:super` clause: only the trait name is qualified, the declaring trait's
+ * own type parameter stays exactly as written.
+ */
+export function xaModRwSuperEntry(e: unknown, env: unknown): unknown {
+  if ((pairp(e) && al_truthy(xaProperListP(e)) && symbolp(head(e)) && (!(head(e) === null)))) {
+    return cons(xaModRwSym(head(e), null, null, env), tail(e));
+  } else {
+    return e;
   }
 }
 
@@ -15634,12 +15841,25 @@ export function xaModRwImplMethods(ds: unknown, curmod: unknown, env: unknown, t
 }
 
 /**
- * Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+ * Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
+ * one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
+ * disagree about which shape a form has.
+ */
+export function xaModRwImplForm(f: unknown, env: unknown): unknown {
+  if (al_truthy(xaTrPimplFormP(f))) {
+    return xaModRwPimplForm(f, env);
+  } else {
+    return xaModRwCimplForm(f, env);
+  }
+}
+
+/**
+ * Qualifies a concrete `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
  * declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
  * and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
  * impl across the whole program wherever either side was declared.
  */
-export function xaModRwImplForm(f: unknown, env: unknown): unknown {
+export function xaModRwCimplForm(f: unknown, env: unknown): unknown {
   const curmod = nth(0n, env);
   const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
   const _sh = (
@@ -15657,6 +15877,72 @@ export function xaModRwImplForm(f: unknown, env: unknown): unknown {
   const nty = xaModRwType(nth(1n, hdr), null, env);
   const nds = xaModRwImplMethods(tail(tail(f)), curmod, env, tdisp, null);
   return cons(head(f), cons([ntr, nty], nds));
+}
+
+/**
+ * Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
+ * bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
+ * put in scope first, so they stay unqualified in the target type and in every method signature, while each
+ * constraint trait, the header trait and the target constructor resolve exactly as in a concrete impl. Before
+ * Wave-T11 this form fell into the concrete shape check and failed any program that declared a module.
+ */
+export function xaModRwPimplForm(f: unknown, env: unknown): unknown {
+  const curmod = nth(0n, env);
+  const tpsraw = nth(1n, f);
+  const hdr = nth(2n, f);
+  const _sh = (
+    (al_truthy(xaProperListP(f)) &&
+      al_truthy(xaProperListP(tpsraw)) &&
+      al_truthy(xaProperListP(hdr)) &&
+      symbolp(head(hdr)) &&
+      pairp(tail(hdr)) &&
+      (tail(tail(hdr)) === null))
+      ? true
+      : (() => { throw new Error("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)"); })()
+  );
+  const tpset = xaModPimplTpSet(tpsraw, xaNthSafe(11n, env));
+  const env1 = xaModEnvWithTpset(env, tpset);
+  const tdisp = stringDowncase(al_str(head(hdr)));
+  const ntps = xaModRwPimplTps(tpsraw, env, null);
+  const ntr = xaModRwSym(head(hdr), null, null, env);
+  const nty = xaModRwType(nth(1n, hdr), tpset, env1);
+  const nds = xaModRwImplMethods(tail(tail(tail(f))), curmod, env1, tdisp, null);
+  return cons(head(f), cons(ntps, cons([ntr, nty], nds)));
+}
+
+/**
+ * Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
+ * `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
+ */
+export function xaModPimplTpSet(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return acc;
+  } else {
+    return xaModPimplTpSet(tail(ps), (() => {
+      const p = head(ps);
+      if ((symbolp(p) && (!(p === null)))) {
+        return xaAvlPut(stringDowncase(al_str(p)), true, acc);
+      } else if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)))) {
+        return xaAvlPut(stringDowncase(al_str(head(p))), true, acc);
+      } else {
+        return acc;
+      }
+    })());
+  }
+}
+
+/**
+ * Resolves the trait names constraining each type parameter of a parameterized impl through the module's
+ * scope, leaving a bare or malformed parameter for the trait validator to report.
+ */
+export function xaModRwPimplTps(ps: unknown, env: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else if ((!pairp(ps))) {
+    return xaRevPrepend(acc, ps);
+  } else {
+    return xaModRwPimplTps(tail(ps), env, cons(xaModRwHdrTcon(head(ps), env), acc));
+  }
 }
 
 /**
@@ -17378,7 +17664,7 @@ export function xaTaValidTparamsP(tps: unknown, seen: unknown): unknown {
         } else {
           return xaTaValidTparamsP(tail(tps), xaAvlPut(low, true, seen));
         }
-      } else if (al_truthy(xaBuiltinTypeNameP(low))) {
+      } else if (al_truthy(xaPrimTypeNameP(low))) {
         return null;
       } else if ((!(xaSbHasP(low, seen) === null))) {
         return null;
@@ -17790,7 +18076,7 @@ export function xaTaCheckTarget(etgt: unknown, declstbl: unknown, tpset: unknown
     const s = stringDowncase(al_str(etgt));
     if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
       return true;
-    } else if (al_truthy(xaBuiltinTypeNameP(s))) {
+    } else if (al_truthy(xaPrimTypeNameInP(s, declstbl, null))) {
       if ((al_equal(s, "values") ||
         al_equal(s, "struct") ||
         al_equal(s, "data") ||

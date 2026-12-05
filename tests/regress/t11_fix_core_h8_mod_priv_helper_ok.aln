@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-H8: an inherited default method body is the trait declaration's own code, copied verbatim
+;; out of `(module m ...)`, so it keeps `m`'s privacy and may call `m`'s `def-` helpers even where the impl
+;; is written outside `m`. The generated helper carries the global `__xat_impl_` naming contract, whose name
+;; cannot say which module's privates its body may reach, so the trait's module is recorded as its owner.
+(module m
+  (export Ord cmp le)
+  (def- bump ((x i64)) -> i64 (+ x 0))
+  (trait (Ord a)
+    (cmp ((x a) (y a)) -> i64)
+    (def le ((x a) (y a)) -> bool (< (bump (cmp x y)) 1)))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import m)
+
+(struct S (v i64))
+(impl (m/Ord S) (def cmp ((x S) (y S)) -> i64 (- (S-v x) (S-v y))))
+
+(def main () -> (list bool)
+  (list (le 1 2) (le 2 1) (le (make-S 1) (make-S 2)) (le (make-S 2) (make-S 1))))

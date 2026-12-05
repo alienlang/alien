@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-H9: unlike `i64` or `str`, `num` and `number` are not reserved declaration names, so a user
+;; `Num` struct, ADT, alias or trait shadows the primitive cleanly. Normalization consults the program's own
+;; declarations before it maps the `num` spelling to the primitive.
+(struct Num (v i64))
+(data Numbers (MkNums (v i64)))
+(type NumAlias i64)
+(trait (Numeric a) (val ((x a)) -> i64))
+(impl (Numeric i64) (def val ((x i64)) -> i64 x))
+
+(def take-alias ((x NumAlias)) -> NumAlias x)
+(def unbox ((n Num)) -> i64 (Num-v n))
+(def unnums ((d Numbers)) -> i64 (match d ((MkNums v) v)))
+
+(def main () -> (list i64)
+  (list (unbox (make-Num 7)) (unnums (MkNums 8)) (take-alias 9) (val 10)))

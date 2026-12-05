@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Tail-recursively reverse-prepend elements of rxs onto acc.
 // local
@@ -392,7 +400,7 @@ fn xa_acr_x64_drop_to_ret(ir: Val) -> Val {
 fn xa_acr_x64_android_stub_loop(ir: Val, acc: Val) -> Val {
     if ir.is_none() {
         reverse(acc)
-    } else if ((head(head(ir)) == 0) && al_truthy(xa_acr_android_blocked_stub_p(nth(1, head(ir))))) {
+    } else if ((head(head(ir)) == 0) && al_truthy(&(xa_acr_android_blocked_stub_p(nth(1, head(ir)))))) {
         xa_acr_x64_android_stub_loop(xa_acr_x64_drop_to_ret(tail(ir)), cons(vec![21], cons(vec![4, 0, -38], cons(head(ir), acc))))
     } else {
         xa_acr_x64_android_stub_loop(tail(ir), cons(head(ir), acc))
@@ -422,7 +430,7 @@ fn xa_acr_a64_android_stub_loop(ir: Val, acc: Val) -> Val {
     if ir.is_none() {
         reverse(acc)
     } else if (al_eq(head(head(ir)), sym("lbl")) &&
-        al_truthy(xa_acr_android_blocked_stub_p(nth(1, head(ir))))) {
+        al_truthy(&(xa_acr_android_blocked_stub_p(nth(1, head(ir)))))) {
         xa_acr_a64_android_stub_loop(xa_acr_a64_drop_to_ret(tail(ir)), cons(vec![sym("ret")], cons(vec![sym("movn"), 0, 37, 0], cons(head(ir), acc))))
     } else {
         xa_acr_a64_android_stub_loop(tail(ir), cons(head(ir), acc))
@@ -20880,7 +20888,7 @@ pub fn xa_acr_reactor_apple_expected_sigs() -> Val {
 
 /// Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
 pub fn xa_acr_reactor_apple_forms_for(td: Val) -> Val {
-    if (pairp(td) && al_truthy(xa_tgt_apple_p(td))) {
+    if (pairp(td) && al_truthy(&(xa_tgt_apple_p(td)))) {
         xa_acr_reactor_apple_routines()
     } else {
         None
@@ -20889,7 +20897,7 @@ pub fn xa_acr_reactor_apple_forms_for(td: Val) -> Val {
 
 /// Return the Apple-only reactor signatures for target descriptor td, or nil for non-Apple targets.
 pub fn xa_acr_reactor_apple_sigs_for(td: Val) -> Val {
-    if (pairp(td) && al_truthy(xa_tgt_apple_p(td))) {
+    if (pairp(td) && al_truthy(&(xa_tgt_apple_p(td)))) {
         xa_acr_reactor_apple_expected_sigs()
     } else {
         None
@@ -21131,14 +21139,14 @@ pub fn xa_acr_reactor_manifest_for(target: Val) -> Val {
     };
     let linux_k = xa_tgt_linux_kernel_p(td);
     let isa = xa_tgt_isa(td);
-    let asm_ir = (if (!al_truthy(linux_k)) { None } else { (if (isa == "x86-64") { xa_acr_reactor_x64_asm_ir() } else { (if (isa == "aarch64") { xa_acr_reactor_a64_asm_ir() } else { panic!("{}", concat("acr-reactor: unsupported arch: ", target.to_string())) }) }) });
+    let asm_ir = (if (!al_truthy(&(linux_k))) { None } else { (if (isa == "x86-64") { xa_acr_reactor_x64_asm_ir() } else { (if (isa == "aarch64") { xa_acr_reactor_a64_asm_ir() } else { panic!("{}", concat("acr-reactor: unsupported arch: ", target.to_string())) }) }) });
     xa_acr_mk_manifest(
         "xa_acr_reactor",
         xa_append_fast(xa_acr_reactor_forms(), xa_acr_reactor_apple_forms_for(td)),
         xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_reactor_apple_sigs_for(td)),
         None,
         asm_ir,
-        (if al_truthy(linux_k) { xa_acr_reactor_asm_roots() } else { None }),
+        (if al_truthy(&(linux_k)) { xa_acr_reactor_asm_roots() } else { None }),
         xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_uring_data_ir()),
         xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_uring_data_labels()),
         xa_acr_reactor_reloc_targets()
@@ -21217,7 +21225,7 @@ pub fn xa_acr_selftest_reactor() -> Val {
     let man_x64 = xa_acr_reactor_manifest_for("x86-64");
     let man_a64 = xa_acr_reactor_manifest_for("aarch64");
     let vr = xa_acr_validate_manifest(man_x64);
-    if (!al_truthy(xa_acr_ok_p(vr))) {
+    if (!al_truthy(&(xa_acr_ok_p(vr)))) {
         panic!("{}", concat("acr-reactor-selftest: x64 manifest validation failed: ", tail(vr)));
     } else {
         let vv = tail(vr);

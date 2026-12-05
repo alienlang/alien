@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 269 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 273 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_sanitize_ident_base/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_build_mangle/2, xar_cpp_fn_name_for/3, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_tp/5, xar_cpp_render_ret_type_tp/5, xar_cpp_tuple_alval_loop/2, xar_cpp_trait_name_in/4, xar_cpp_trait_name/3, xar_cpp_concept_pname/3, xar_cpp_concept_params_one/7, xar_cpp_concept_params/7, xar_cpp_method_raw/3, xar_cpp_member_ptys_loop/5, xar_cpp_member_sig_key/4, xar_cpp_impl_has_sig_p/5, xar_cpp_eff_impl_mod/2, xar_cpp_earlier_has_sig_p/7, xar_cpp_has_bool_pty_p/1, xar_cpp_bool_wrap_p/5, xar_cpp_bool_wrap_parts/7, xar_cpp_bool_wrap_decl/5, xar_cpp_impl_member_for/5, xar_cpp_impl_members_named/4, xar_cpp_concept_reqs/7, xar_cpp_concept_args/4, xar_cpp_impl_protos_for/6, xar_cpp_impl_bool_wraps/6, xar_cpp_trait_impl_protos/6, xar_cpp_impl_protos/4, xar_cpp_render_trait_env/3, xar_cpp_render_impl_env/3, xar_cpp_render_impl_defs/4, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_tparam_entry/7, xar_cpp_requires_terms/6, xar_cpp_tparams_decl_b/7, xar_cpp_tparam_entries/8, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_render_quote_list/2, xar_cpp_render_qq_list/5, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_variant_p/4, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_impl_ty_refs_loop/3, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3]).
+-export([xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_sanitize_ident_base/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_build_mangle/2, xar_cpp_fn_name_for/3, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_tp/5, xar_cpp_render_ret_type_tp/5, xar_cpp_tuple_alval_loop/2, xar_cpp_trait_name_in/4, xar_cpp_trait_name/3, xar_cpp_concept_pname/3, xar_cpp_concept_params_one/7, xar_cpp_concept_params/7, xar_cpp_method_raw/3, xar_cpp_member_ptys_loop/5, xar_cpp_member_sig_key/4, xar_cpp_impl_has_sig_p/5, xar_cpp_eff_impl_mod/2, xar_cpp_earlier_has_sig_p/7, xar_cpp_has_bool_pty_p/1, xar_cpp_bool_wrap_p/5, xar_cpp_bool_wrap_parts/7, xar_cpp_bool_wrap_decl/5, xar_cpp_impl_member_for/5, xar_cpp_impl_members_named/4, xar_cpp_concept_reqs/7, xar_cpp_concept_args/4, xar_cpp_impl_protos_for/6, xar_cpp_impl_bool_wraps/6, xar_cpp_trait_impl_protos/6, xar_cpp_impl_protos/4, xar_cpp_render_trait_env/3, xar_cpp_cons_note/3, xar_cpp_render_impl_env/3, xar_cpp_render_impl_defs/4, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_tparam_entry/7, xar_cpp_requires_terms/6, xar_cpp_bound_out_of_ns_p/3, xar_cpp_tparams_decl_b/7, xar_cpp_tparam_entries/8, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_render_quote_list/2, xar_cpp_render_qq_list/5, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_variant_p/4, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_impl_ty_refs_loop/3, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3]).
 
 %% Build 2-space indentation strings in 8-space chunks for C++20 nesting depths beyond the fast-path cache.
 xar_cpp_spaces_loop(N, Acc) ->
@@ -288,9 +288,13 @@ xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx) ->
 
 %% Format a C++20 `--annotate` line comment safely neutralized against Phase-2 `\` line splicing and `-Werror` warnings.
 xar_cpp_annotate_line(Form) ->
-    Raw = format_sexp(Form),
-    Cmp = xar_compact_str_loop(Raw, 0, al_len(Raw), 0, nil, nil),
-    ("// Alien: " ++ xar_cpp_sanitize_comment(Cmp, nil) ++ "\n").
+    case al_truthy(xar_t11_synth_def_p(Form)) of
+        true -> "";
+        false ->
+            Raw = format_sexp(xar_t11_src_view(Form)),
+            Cmp = xar_compact_str_loop(Raw, 0, al_len(Raw), 0, nil, nil),
+            ("// Alien: " ++ xar_cpp_sanitize_comment(Cmp, nil) ++ "\n")
+    end.
 
 %% Replace raw NUL and invalid UTF-8 bytes outside string literals with `?` so g++ accepts all comments cleanly.
 xar_cpp_fix_utf8(S) ->
@@ -1051,54 +1055,60 @@ xar_cpp_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                 true -> Hit;
                 false -> xar_cpp_pascal_ident(Nm, Kw)
             end;
-            false -> case ((Nm =:= "i64") orelse (Nm =:= "int") orelse (Nm =:= "fixnum")) of
+            false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
                 true -> "int64_t";
-                false -> case (Nm =:= "i32") of
-                    true -> "int32_t";
-                    false -> case (Nm =:= "u32") of
-                        true -> "uint32_t";
-                        false -> case (Nm =:= "u64") of
-                            true -> "uint64_t";
-                            false -> case (Nm =:= "u8") of
-                                true -> "uint8_t";
-                                false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                                    true -> "double";
-                                    false -> case (Nm =:= "f32") of
-                                        true -> "float";
-                                        false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                                            true -> "bool";
-                                            false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                                                true -> "std::string";
-                                                false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                                    true -> "AlSym";
-                                                    false -> case (Nm =:= "f64-vec") of
-                                                        true -> "std::vector<double>";
-                                                        false -> case (Nm =:= "i64-vec") of
-                                                            true -> "std::vector<int64_t>";
-                                                            false -> case (Nm =:= "f32-vec") of
-                                                                true -> "std::vector<float>";
-                                                                false -> case (Nm =:= "i32-vec") of
-                                                                    true -> "std::vector<int32_t>";
-                                                                    false -> case (Nm =:= "u8-vec") of
-                                                                        true -> "std::vector<uint8_t>";
-                                                                        false -> case (Nm =:= "pid") of
-                                                                            true -> "AlPid<>";
-                                                                            false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                                                                true -> "AlVal";
-                                                                                false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                                                    true -> "std::vector<AlVal>";
-                                                                                    false -> case (Nm =:= "map") of
-                                                                                        true -> "AlMap";
-                                                                                        false -> case (Nm =:= "pair") of
-                                                                                            true -> "AlPair";
-                                                                                            false -> case (Nm =:= "tuple") of
-                                                                                                true -> "std::vector<AlVal>";
-                                                                                                false -> case (Nm =:= "future") of
-                                                                                                    true -> "AlVal";
-                                                                                                    false -> Res = xar_cpp_lookup_pascal(RawSym, Env, Stbl, Kw),
-                                                                                                    case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Nm, BoxSet)) of
-                                                                                                        true -> ("AlBox<" ++ Res ++ ">");
-                                                                                                        false -> Res
+                false -> case (Nm =:= "int") of
+                    true -> xar_t11_int_name(Stbl, "cpp");
+                    false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                        true -> "AlVal";
+                        false -> case (Nm =:= "i32") of
+                            true -> "int32_t";
+                            false -> case (Nm =:= "u32") of
+                                true -> "uint32_t";
+                                false -> case (Nm =:= "u64") of
+                                    true -> "uint64_t";
+                                    false -> case (Nm =:= "u8") of
+                                        true -> "uint8_t";
+                                        false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                                            true -> "double";
+                                            false -> case (Nm =:= "f32") of
+                                                true -> "float";
+                                                false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                                    true -> "bool";
+                                                    false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                                        true -> "std::string";
+                                                        false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                                            true -> "AlSym";
+                                                            false -> case (Nm =:= "f64-vec") of
+                                                                true -> "std::vector<double>";
+                                                                false -> case (Nm =:= "i64-vec") of
+                                                                    true -> "std::vector<int64_t>";
+                                                                    false -> case (Nm =:= "f32-vec") of
+                                                                        true -> "std::vector<float>";
+                                                                        false -> case (Nm =:= "i32-vec") of
+                                                                            true -> "std::vector<int32_t>";
+                                                                            false -> case (Nm =:= "u8-vec") of
+                                                                                true -> "std::vector<uint8_t>";
+                                                                                false -> case (Nm =:= "pid") of
+                                                                                    true -> "AlPid<>";
+                                                                                    false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                                                                        true -> "AlVal";
+                                                                                        false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                                                            true -> "std::vector<AlVal>";
+                                                                                            false -> case (Nm =:= "map") of
+                                                                                                true -> "AlMap";
+                                                                                                false -> case (Nm =:= "pair") of
+                                                                                                    true -> "AlPair";
+                                                                                                    false -> case (Nm =:= "tuple") of
+                                                                                                        true -> "std::vector<AlVal>";
+                                                                                                        false -> case (Nm =:= "future") of
+                                                                                                            true -> "AlVal";
+                                                                                                            false -> Res = xar_cpp_lookup_pascal(RawSym, Env, Stbl, Kw),
+                                                                                                            case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Nm, BoxSet)) of
+                                                                                                                true -> ("AlBox<" ++ Res ++ ">");
+                                                                                                                false -> Res
+                                                                                                            end
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -1339,16 +1349,21 @@ xar_cpp_method_raw(Tkey, Mraw, Stbl) ->
     end.
 
 %% Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
-%% collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
+%% collapse (zero-arg methods, different-length `std::vector<T>` impls, or `int` beside `i64`, both
+%% `int64_t`) can be detected.
 % -spec xar_cpp_member_ptys_loop(any(), any(), any(), any(), xar_strlist()) -> string().
 xar_cpp_member_ptys_loop(Params, Kw, Env, Stbl, Acc) ->
     case (not (is_list(Params) andalso Params =/= [])) of
         true -> string_join(lists:reverse(Acc), ",");
         false ->
             {values, _Ps, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
-            Ts = case al_truthy(HasTy) of
+            Ts0 = case al_truthy(HasTy) of
                 true -> xar_strip_blk_cmts(xar_cpp_render_type(Ty, Kw, Env, Stbl));
                 false -> "auto"
+            end,
+            Ts = case (Ts0 =:= xar_t11_int_name(Stbl, "cpp")) of
+                true -> "int64_t";
+                false -> Ts0
             end,
             xar_cpp_member_ptys_loop(al_cdr(Params), Kw, Env, Stbl, al_cons(Ts, Acc))
     end.
@@ -1512,7 +1527,8 @@ xar_cpp_bool_wrap_decl(F, D, Tkey, Env, Stbl) ->
 
 %% Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
 %% impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
-%% in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
+%% in another module's namespace, or when a `bool` impl member is fronted by a forwarding template;
+%% a parameterized impl's own type variables ride along on every shape.
 % -spec xar_cpp_impl_member_for(any(), any(), string(), any(), any()) -> any().
 xar_cpp_impl_member_for(F, D, Tkey, Env, Stbl) ->
     Cm = xar_env_curmod(Env),
@@ -1521,16 +1537,20 @@ xar_cpp_impl_member_for(F, D, Tkey, Env, Stbl) ->
         (not (Tmod =:= nil orelse Tmod =:= [])) andalso
         (not (Cm =:= Tmod))),
     Mraw = xar_impl_member_name(D),
+    Cs = xar_map_list(xar_impl_cons(F), fun(C) -> al_car(C) end),
     Sig = xar_cpp_member_sig_key(D, Tkey, Env, Stbl),
     Collides = xar_cpp_earlier_has_sig_p(xar_trait_impl_recs(Tkey, Stbl), F, Cm, Sig, Tkey, Env, Stbl),
     case (al_truthy(CrossNs) orelse
         al_truthy(Collides) orelse
         al_truthy(xar_cpp_bool_wrap_p(F, D, Tkey, Env, Stbl))) of
         true -> {values, _Traw, Ty} = xar_impl_hdr(F),
-        xar_impl_member_rename(xar_impl_base_raw_in(Tkey, Cm, Ty), D);
+        xar_impl_member_rename(xar_impl_base_raw_in(Tkey, Cm, Ty), D, Cs);
         false -> case al_truthy(xar_trait_owns_method_p(Tkey, string:lowercase(Mraw), Stbl)) of
-            true -> D;
-            false -> [al_car(D) | al_cons(al_sym(xar_cpp_method_raw(Tkey, Mraw, Stbl)), al_cdr(al_cdr(D)))]
+            true -> xar_impl_member_generic(D, Cs);
+            false -> xar_impl_member_generic(
+                [al_car(D) | al_cons(al_sym(xar_cpp_method_raw(Tkey, Mraw, Stbl)), al_cdr(al_cdr(D)))],
+                Cs
+            )
         end
     end.
 
@@ -1656,8 +1676,8 @@ xar_cpp_impl_protos(Ds, Env, Stbl, Acc) ->
             )
     end.
 
-%% Render a Wave-T9C trait as a C++20 concept: the impls provide plain overloads, so the concept
-%% states exactly the call expressions a conforming type must support.
+%% Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
+%% plain overloads, so the concept states exactly the call expressions a conforming type must support.
 xar_cpp_render_trait_env(F, Env, Stbl) ->
     {values, Traw, Tyvar} = xar_trait_hdr(F),
     Kw = xar_env_kw(Env),
@@ -1675,17 +1695,55 @@ xar_cpp_render_trait_env(F, Env, Stbl) ->
     Protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(Tkey, Stbl), Tkey, Cm, Env, Stbl, nil),
     Ps = xar_cpp_concept_params(Ms, Env, StblTp, Kw, Tpset, #{}, nil),
     Reqs = xar_cpp_concept_reqs(Ms, Tkey, Env, StblTp, Kw, Tpset, nil),
+    Sups = xar_map_list(
+        xar_trait_super_raws(F),
+        fun(R) -> (xar_cpp_trait_name_in(R, Env, Stbl, Kw) ++ "<" ++ Tv ++ ">") end
+    ),
+    SupPfx = case (Sups =:= nil orelse Sups =:= []) of
+        true -> "";
+        false ->
+            (string_join(Sups, " && ") ++ case (al_len(Reqs) =:= 0) of
+    true -> "";
+    false -> " && "
+end)
+    end,
     (case (al_len(Protos) =:= 0) of
     true -> "";
     false -> (Protos ++ "\n")
-end ++ "// " ++ xar_cpp_sanitize_comment(xar_trait_note(Cname), nil) ++ "\n" ++ "template <typename " ++ Tv ++ ">\n" ++ case (al_len(Reqs) =:= 0) of
+end ++ "// " ++ xar_cpp_sanitize_comment(xar_trait_note(Cname), nil) ++ "\n" ++ case (Sups =:= nil orelse Sups =:= []) of
+    true -> "";
+    false -> ("// Supertraits: every " ++ Cname ++ " type also satisfies " ++ string_join(Sups, ", ") ++ ".\n")
+end ++ "template <typename " ++ Tv ++ ">\n" ++ case ((al_len(Reqs) =:= 0) andalso (Sups =:= nil orelse Sups =:= [])) of
     true -> ("concept " ++ Cname ++ " = true;\n\n");
-    false ->
-        ("concept " ++ Cname ++ " = requires" ++ case (al_len(Ps) =:= 0) of
+    false -> case (al_len(Reqs) =:= 0) of
+        true -> ("concept " ++ Cname ++ " = " ++ SupPfx ++ ";\n\n");
+        false -> ("concept " ++ Cname ++ " = " ++ SupPfx ++ "requires" ++ case (al_len(Ps) =:= 0) of
     true -> "";
     false -> ("(" ++ Ps ++ ")")
 end ++ " {\n" ++ Reqs ++ "};\n\n")
+    end
+end ++ case al_null(xar_trait_defaults(F)) of
+    true -> "";
+    false -> ("// Default methods " ++ string_join(xar_trait_default_lows(F), ", ") ++ ": an impl omitting one forwards to its shared constrained template.\n\n")
 end).
+
+%% Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
+% -spec xar_cpp_cons_note(any(), any(), any()) -> string().
+xar_cpp_cons_note(Cs, Stbl, Kw) ->
+    string_join(
+        xar_filter(
+            xar_map_list(
+                Cs,
+                fun(C) -> Tv = xar_pascal_ident(string:lowercase(al_str(al_car(C))), Kw),
+                    string_join(
+                        xar_map_list(al_cdr(C), fun(B) -> (xar_cpp_trait_name(al_str(B), Stbl, Kw) ++ "<" ++ Tv ++ ">") end),
+                        " && "
+                    ) end
+            ),
+            fun(X) -> (al_len(X) > 0) end
+        ),
+        " && "
+    ).
 
 %% Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 %% top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
@@ -1701,7 +1759,10 @@ xar_cpp_render_impl_env(F, Env, Stbl) ->
         false -> ""
     end,
     Defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(F, Tkey, Env, Stbl), Env, Stbl, nil),
-    Body = ("// " ++ xar_cpp_sanitize_comment(("Alien impl (" ++ Cname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ Defs ++ Wraps),
+    Body = ("// " ++ xar_cpp_sanitize_comment(("Alien impl (" ++ Cname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ case al_truthy(xar_impl_param_p(F)) of
+    true -> ("// requires: " ++ xar_cpp_sanitize_comment(xar_cpp_cons_note(xar_impl_cons(F), Stbl, Kw), nil) ++ " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n");
+    false -> ""
+end ++ Defs ++ Wraps),
     case ((Cm =:= nil orelse Cm =:= []) andalso (not (Tmod =:= nil orelse Tmod =:= []))) of
         true ->
             Ns = xar_cpp_fmt_mod_path(Tmod, Kw),
@@ -1785,6 +1846,46 @@ xar_cpp_requires_terms(Tvars, Bounds, Env, Stbl, Kw, Acc) ->
             )
     end.
 
+%% True when some bound names a trait declared outside the namespace this declaration is emitted in.
+%% A concept is checked by unqualified lookup at its own definition context, which cannot see a
+%% namespace's impl overloads (and a fundamental type such as `int64_t` brings no ADL), so such a
+%% bound is kept as a comment instead of a constraint that can never be satisfied.
+% -spec xar_cpp_bound_out_of_ns_p(any(), any(), any()) -> boolean().
+xar_cpp_bound_out_of_ns_p(Bounds, Env, Stbl) ->
+    Cm = case (Env =:= nil orelse Env =:= []) of
+        true -> nil;
+        false -> xar_env_curmod(Env)
+    end,
+    case (not (Cm =:= nil orelse Cm =:= [])) of
+        true ->
+            xar_cpp_bounds_outside_p(Bounds, Cm, Env, Stbl);
+        false -> nil
+    end.
+
+%% True when any parameter's constraint list names a trait homed outside `cm`.
+% local
+% -spec xar_cpp_bounds_outside_p(any(), string(), any(), any()) -> boolean().
+xar_cpp_bounds_outside_p(Bounds, Cm, Env, Stbl) ->
+    case (Bounds =:= nil orelse Bounds =:= []) of
+        true -> nil;
+        false -> case al_truthy(xar_cpp_cs_outside_p(al_car(Bounds), Cm, Env, Stbl)) of
+            true -> true;
+            false -> xar_cpp_bounds_outside_p(al_cdr(Bounds), Cm, Env, Stbl)
+        end
+    end.
+
+%% True when any trait of one constraint list is homed outside `cm`.
+% local
+% -spec xar_cpp_cs_outside_p(any(), string(), any(), any()) -> boolean().
+xar_cpp_cs_outside_p(Cs, Cm, Env, Stbl) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> nil;
+        false -> case (not (xar_key_mod(xar_resolve_trait_key_env(al_car(Cs), Env, Stbl)) =:= Cm)) of
+            true -> true;
+            false -> xar_cpp_cs_outside_p(al_cdr(Cs), Cm, Env, Stbl)
+        end
+    end.
+
 %% Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
 %% definition textually identical so the two agree on their constraints.
 % -spec xar_cpp_tparams_decl_b(any(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
@@ -1792,11 +1893,13 @@ xar_cpp_tparams_decl_b(Tvars, Bounds, Env, Stbl, Kw, WithDefaults, Acc) ->
     Multi = xar_multi_bound_p(Bounds),
     case (Tvars =:= nil orelse Tvars =:= []) of
         true -> "";
-        false ->
-            ("template <" ++ string_join(xar_cpp_tparam_entries(Tvars, Bounds, Env, Stbl, Kw, WithDefaults, Multi, nil), ", ") ++ ">\n" ++ case al_truthy(Multi) of
+        false -> case al_truthy(xar_cpp_bound_out_of_ns_p(Bounds, Env, Stbl)) of
+            true -> ("// requires: " ++ string_join(xar_cpp_requires_terms(Tvars, Bounds, Env, Stbl, Kw, nil), " && ") ++ " (checked by Alien; a concept declared outside this namespace cannot see its impl overloads)\n" ++ xar_cpp_fmt_tparams_decl_opts(Tvars, WithDefaults, nil));
+            false -> ("template <" ++ string_join(xar_cpp_tparam_entries(Tvars, Bounds, Env, Stbl, Kw, WithDefaults, Multi, nil), ", ") ++ ">\n" ++ case al_truthy(Multi) of
     true -> ("requires (" ++ string_join(xar_cpp_requires_terms(Tvars, Bounds, Env, Stbl, Kw, nil), " && ") ++ ")\n");
     false -> ""
 end)
+        end
     end.
 
 %% Format every constrained template parameter of a declaration in order.
@@ -8116,12 +8219,12 @@ xar_cpp_prelude_code(Used) ->
         ("AlVal")("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else if constexpr (requires { x.has_value(); *x; }) {\n", "      if (x.has_value()) *this = AlVal(*x);\n", "      else kind = Kind::Nil;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", case (maps:is_key("AlSym", Used) orelse maps:is_key("al_sym", Used)) of
             true -> "  operator AlSym() const { return AlSym{sv}; }\n";
             false -> ""
-        end, "  template <typename T> operator std::vector<T>() const { return {}; }\n", "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n", "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n", "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const {\n", "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n", "    if (kind == Kind::F64) return AlVal(-fv);\n", "    return {};\n", "  }\n", "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n", "  bool operator!() const { return is_null(); }\n", "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n", "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n", "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n", "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n", "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n", "  friend bool operator==(const AlVal& a, const AlVal& b) {\n", "    if (a.kind != b.kind) return false;\n", "    switch (a.kind) {\n", "      case Kind::Nil: return true;\n", "      case Kind::Bool:\n", "      case Kind::Int: return a.iv == b.iv;\n", "      case Kind::F64: return a.fv == b.fv;\n", "      case Kind::Str:\n", "      case Kind::Sym: return a.sv == b.sv;\n", "      default: return false;\n", "    }\n", "  }\n", "  friend bool operator<(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n", "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n", "};\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal& v) const noexcept {\n", "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n", "  }\n", "};\n\n"),
+        end, "  template <typename T> operator std::vector<T>() const { return {}; }\n", "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n", "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n", "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const {\n", "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n", "    if (kind == Kind::F64) return AlVal(-fv);\n", "    return {};\n", "  }\n", "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n", "  bool operator!() const { return is_null(); }\n", "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n", "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n", "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n", "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n", "    return {};\n", "  }\n", "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n", "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n", "    return {};\n", "  }\n", "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n", "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n", "    return {};\n", "  }\n", "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n", "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n", "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n", "  friend bool operator==(const AlVal& a, const AlVal& b) {\n", "    if (a.kind != b.kind) return false;\n", "    switch (a.kind) {\n", "      case Kind::Nil: return true;\n", "      case Kind::Bool:\n", "      case Kind::Int: return a.iv == b.iv;\n", "      case Kind::F64: return a.fv == b.fv;\n", "      case Kind::Str:\n", "      case Kind::Sym: return a.sv == b.sv;\n", "      default: return false;\n", "    }\n", "  }\n", "  friend bool operator<(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n", "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n", "};\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal& v) const noexcept {\n", "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n", "  }\n", "};\n\n"),
         ("AlPair")("struct AlPair {\n", "  AlVal head;\n", "  AlVal tail;\n", "  template <typename A, typename B>\n", "  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }\n", "};\n\n"),
         ("AlMap")("using AlMap = std::unordered_map<AlVal, AlVal>;\n\n"),
         ("al_sym")("inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"),
         ("sexp")("template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"),
-        ("al_list")("template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n"),
+        ("al_list")("template <typename... Args> struct al_list_elem { using type = void; };\n", "template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<std::decay_t<T>, std::decay_t<Rest>> && ...), std::decay_t<T>, void>; };\n", "template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector\n", "  using E = typename al_list_elem<Args...>::type;\n", "  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }\n", "  else return std::vector<E>{std::forward<Args>(xs)...};\n", "}\n"),
         ("al_is_null")("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n"),
         ("al_list_empty")("template <typename T> inline bool al_list_empty(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);\n", "  else if constexpr (!std::is_same_v<D, std::string> &&\n", "                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();\n", "  else return al_is_null(x);\n", "}\n"),
         ("al_truthy")("template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n"),
@@ -8200,7 +8303,7 @@ xar_cpp_prelude_code(Used) ->
         ("al_apply")("inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n"),
         ("al_assert")("inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n"),
         ("al_error")("[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n"),
-        ("al_big_int")("inline AlVal al_big_int(const char* s) { return std::string(s); }\n"),
+        ("al_big_int")("[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string(\"Alien integer literal \") + s + \" exceeds the C++20 view's 64-bit range\"); }\n"),
         ("al_nan")("inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n"),
         ("al_inf")("inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n"),
         ("al_catch_return")("template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n"),
@@ -8539,28 +8642,36 @@ xar_cpp_render_includes(Prelude, Body) ->
     NeedStdexcept = case xar_cpp_has_in_either(Prelude, Body, "std::runtime_error") of
         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
         _ ->
-            xar_str_contains_p(Prelude, "std::out_of_range")
+            case xar_str_contains_p(Prelude, "std::out_of_range") of
+                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                _ ->
+                    case xar_str_contains_p(Prelude, "std::overflow_error") of
+                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                        _ ->
+                            xar_str_contains_p(Prelude, "std::domain_error")
+                    end
+            end
     end,
     NeedSv = xar_str_contains_p(Prelude, "std::string_view"),
     NeedTuple = case xar_cpp_has_in_either(Prelude, Body, "std::tuple") of
-        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
         _ ->
             xar_str_contains_p(Body, "std::make_tuple")
     end,
     NeedTt = case xar_str_contains_p(Prelude, "std::is_") of
-        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
         _ ->
             case xar_str_contains_p(Prelude, "std::decay_t") of
-                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                 _ ->
                     case xar_str_contains_p(Prelude, "std::enable_if_t") of
-                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                         _ ->
                             case xar_str_contains_p(Prelude, "std::conditional_t") of
-                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                 _ ->
                                     case xar_str_contains_p(Body, "std::type_identity_t") of
-                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
                                         _ ->
                                             xar_str_contains_p(Body, "std::decay_t")
                                     end
@@ -8569,7 +8680,7 @@ xar_cpp_render_includes(Prelude, Body) ->
             end
     end,
     NeedConcepts = case xar_cpp_has_in_either(Prelude, Body, "std::convertible_to") of
-        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
         _ ->
             xar_cpp_has_in_either(Prelude, Body, "std::same_as")
     end,
@@ -8962,19 +9073,24 @@ xar_cpp_prescan_extras(Forms, ModPfx, Kw, Stbl, Cases) ->
     Stys = xar_cpp_prescan_scope_types(Forms, #{}),
     xar_cpp_prescan_extras_loop(Forms, ModPfx, Kw, Stbl, Cases, Stys, #{}).
 
-%% Full C++20 rendering pipeline combining prescan, injective mangling, scope ordering, forward decls, single-pass prelude, includes, and UTF-8 hygiene.
-xar_render_cpp_program_full(Forms, Annotate, Cases, Docs) ->
+%% Full C++20 rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, scope ordering, forward
+%% decls, single-pass prelude, the checked exact-numeric preamble, includes, and UTF-8 hygiene.
+xar_render_cpp_program_full(Forms0, Annotate, Cases, Docs) ->
     R = begin
         % with-arena
+        {values, Forms, Info} = xar_t11_prepare(Forms0, "cpp"),
         Stats = xar_prescan_with_cases(Forms, Cases),
         StblBase = al_at(Stats, 7),
         Kw = xar_cpp_build_mangle(Forms, StblBase),
-        Stbl0 = xar_fix_pascal_collisions(al_put(StblBase, "__kw_cpp", Kw)),
+        Stbl00 = xar_fix_pascal_collisions(al_put(StblBase, "__kw_cpp", Kw)),
+        Stbl0 = xar_t11_stbl(Stbl00, Info, "cpp"),
         Stbl = xar_cpp_prescan_extras(Forms, nil, Kw, Stbl0, Cases),
         Banner = xar_cpp_render_banner(Stats),
         Env0 = xar_cpp_env_seed_top_defs(Forms, xar_cpp_env_empty(Stbl)),
         Body = xar_cpp_render_scope(Forms, Env0, Stbl, Annotate, Docs, "t:"),
-        Prelude = xar_cpp_render_prelude(Body),
+        Numpre = xar_t11_num_prelude("cpp", Stbl),
+        Prelude0 = xar_cpp_render_prelude((Numpre ++ Body)),
+        Prelude = (Prelude0 ++ Numpre),
         Incs = xar_cpp_render_includes(Prelude, Body),
         Full = (Prelude ++ Body),
         Out = xar_cpp_fix_utf8(

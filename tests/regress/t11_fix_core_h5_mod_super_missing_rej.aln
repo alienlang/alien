@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H5: a module-scoped `:super` clause is a real obligation, not a skipped entry. `S` implements
+;; `m/Ord` without implementing the supertrait `m/Eq`, which must fail closed.
+(module m
+  (export Ord Eq cmp eqv)
+  (trait (Eq a) (eqv ((x a) (y a)) -> bool))
+  (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64)))
+(import m)
+(struct S (v i64))
+(impl (m/Ord S) (def cmp ((x S) (y S)) -> i64 (- (S-v x) (S-v y))))
+(def main () -> i64 0)

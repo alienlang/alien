@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1103 fns, 0 structs | 125 effectful]
+# [Alien pure view (python) | 1111 fns, 0 structs | 125 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4592,6 +4592,90 @@ def xa_trm_trait_form_p(f):
 def xa_trm_impl_form_p(f):
     return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "impl")))
 
+# Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+# whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
+# itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
+def xa_trm_impl_constrained_p(f):
+    return (pairp(f) and (pairp(tail(f)) and (pairp(nth(1, f)) and pairp(head(nth(1, f))))))
+
+# The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
+# when the block carries none.
+def xa_trm_impl_hdr_form(f):
+    if al_truthy(xa_trm_impl_constrained_p(f)):
+        if pairp(tail(tail(f))):
+            return nth(2, f)
+        else:
+            return None
+    elif pairp(tail(f)):
+        return nth(1, f)
+    else:
+        return None
+
+# The method forms of an `(impl ...)` block, skipping its header and any Wave-T11 leading constraint list, so a
+# parameterized impl lowers exactly the same methods an unparameterized one does.
+def xa_trm_impl_method_forms(f):
+    if al_truthy(xa_trm_impl_constrained_p(f)):
+        if pairp(tail(tail(f))):
+            return tail(tail(tail(f)))
+        else:
+            return None
+    elif pairp(tail(f)):
+        return tail(tail(f))
+    else:
+        return None
+
+# Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+def xa_trm_super_kw_p(x):
+    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), ":super")))
+
+# Trait body entries with every `:super <spec>` pair removed, so method collection never reads a supertrait
+# specification as a method signature.
+def xa_trm_trait_members(ms, acc):
+    if (pairp(ms) is None):
+        return reverse(acc)
+    elif al_truthy(xa_trm_super_kw_p(head(ms))):
+        return xa_trm_trait_members((tail(tail(ms)) if pairp(tail(ms)) else None), acc)
+    else:
+        return xa_trm_trait_members(tail(ms), cons(head(ms), acc))
+
+# Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
+# sibling unit using the trait needs the interface of just as much as the trait's own name.
+def xa_trm_trait_super_names(ms, acc):
+    if (pairp(ms) is None):
+        return acc
+    elif al_truthy(xa_trm_super_kw_p(head(ms))):
+        sp = (nth(1, ms) if pairp(tail(ms)) else None)
+        sn = (sp if (symbolp(sp) and (not (sp is None))) else (head(sp) if (pairp(sp) and symbolp(head(sp)) and (not (head(sp) is None))) else None))
+        return xa_trm_trait_super_names((tail(tail(ms)) if pairp(tail(ms)) else None), (acc if (sn is None) else cons(string_downcase(str(sn)), acc)))
+    else:
+        return xa_trm_trait_super_names(tail(ms), acc)
+
+# The method name one trait body entry introduces: a bare signature `(cmp ((x a)) -> i64)` or generic
+# `((cmp b) ...)` names it directly, and a Wave-T11 default method `(def lt ((x a)) -> bool ...)` names it
+# through its definition header, never through the `def` keyword itself. A trait body may not use the private
+# `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
+# here either: the trait validator rejects the whole declaration.
+def xa_trm_trait_member_name(m):
+    if (pairp(m) is None):
+        return None
+    elif (symbolp(head(m)) is None):
+        if (pairp(head(m)) and symbolp(head(head(m))) and (not (head(head(m)) is None))):
+            return head(head(m))
+        else:
+            return None
+    elif (head(m) is None):
+        return None
+    elif (al_truthy(xa_tr_trait_def_head_p(string_downcase(str(head(m))))) and pairp(tail(m))):
+        h = nth(1, m)
+        if (symbolp(h) and (not (h is None))):
+            return h
+        elif (pairp(h) and symbolp(head(h)) and (not (head(h) is None))):
+            return head(h)
+        else:
+            return None
+    else:
+        return head(m)
+
 # Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
 # gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
 # is the very symbol the unit defines and the `__xa_impl_meta` record names.
@@ -4604,10 +4688,11 @@ def xa_trm_impl_fn_p(nm):
     return (stringp(nm) and (al_bool((al_len(nm) >= 11)) and al_equal(al_sub(nm, 0, 11), "__xat_impl_")))
 
 # Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
-# a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it.
+# a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
+# and a Wave-T11 leading constraint list `((a Ord))` is skipped before the header is read.
 def xa_trm_impl_head(f):
-    if (pairp(f) and pairp(tail(f)) and pairp(nth(1, f)) and pairp(tail(nth(1, f)))):
-        h = nth(1, f)
+    h = xa_trm_impl_hdr_form(f)
+    if (pairp(h) and pairp(tail(h))):
         tr = head(h)
         ty0 = nth(1, h)
         ty = (head(ty0) if pairp(ty0) else ty0)
@@ -4659,26 +4744,34 @@ def xa_trm_lower_impls(forms, acc):
                     (
                         acc
                         if (hd is None)
-                        else xa_rev_prepend(xa_trm_lower_impl_methods(tail(tail(f)), head(hd), tail(hd), None), acc)
+                        else xa_rev_prepend(
+                            xa_trm_lower_impl_methods(xa_trm_impl_method_forms(f), head(hd), tail(hd), None),
+                            acc
+                        )
                     )
             )(xa_trm_impl_head(f))
             if al_truthy(xa_trm_impl_form_p(f))
             else acc
         ))
 
-# Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers.
+# Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
+# `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
 def xa_trm_trait_method_names(ms, acc):
+    mems = xa_trm_trait_members(ms, None)
+    return xa_trm_trait_method_names_loop(mems, acc)
+
+# Fold the method names of already `:super`-filtered trait body entries onto `acc`.
+def xa_trm_trait_method_names_loop(ms, acc):
     if (pairp(ms) is None):
         return acc
     else:
-        m = head(ms)
-        mh = (head(m) if pairp(m) else None)
-        nm = (mh if (symbolp(mh) and (not (mh is None))) else (head(mh) if (pairp(mh) and symbolp(head(mh)) and (not (head(mh) is None))) else None))
-        return xa_trm_trait_method_names(tail(ms), (acc if (nm is None) else cons(string_downcase(str(nm)), acc)))
+        nm = xa_trm_trait_member_name(head(ms))
+        return xa_trm_trait_method_names_loop(tail(ms), (acc if (nm is None) else cons(string_downcase(str(nm)), acc)))
 
-# Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each trait
-# method name and each impl's trait and type name, so a sibling unit that mentions any of them pulls this
-# module's interface and its lowered impl signatures.
+# Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each
+# Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
+# and type name, so a sibling unit that mentions any of them pulls this module's interface and its lowered
+# impl signatures.
 def xa_trm_form_triggers(forms, acc):
     if (pairp(forms) is None):
         return acc
@@ -4688,7 +4781,8 @@ def xa_trm_form_triggers(forms, acc):
             hdr = (nth(1, f) if pairp(tail(f)) else None)
             tn = (hdr if (symbolp(hdr) and (not (hdr is None))) else (head(hdr) if (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))) else None))
             acc1 = (acc if (tn is None) else cons(string_downcase(str(tn)), acc))
-            return xa_trm_form_triggers(tail(forms), xa_trm_trait_method_names(tail(tail(f)), acc1))
+            acc2 = xa_trm_trait_super_names(tail(tail(f)), acc1)
+            return xa_trm_form_triggers(tail(forms), xa_trm_trait_method_names(tail(tail(f)), acc2))
         elif al_truthy(xa_trm_impl_form_p(f)):
             hd = xa_trm_impl_head(f)
             return xa_trm_form_triggers(tail(forms), (acc if (hd is None) else cons(head(hd), cons(tail(hd), acc))))

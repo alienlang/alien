@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 455 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 469 fns, 0 structs | 35 effectful]
 % effects: sys-exec=24, pmap=2
 -module(alien_mod).
--export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_collect_hdr_evars/2, xaf_collect_evars_items/2, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_type_alias_arg_top_p/3, xaf_evar_sym_p/2, xaf_node_has_bang_type_loop/5, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_bind_tparams_map/2, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_static_type_items_ok_p/2, xaf_t2_static_type_ok_p/2, xaf_t2_validate_sym_binders/8, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/8, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_lambda_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6, xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2, xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2, xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_wave_t7_self_tests/0, xaf_run_wave_t9a_self_tests/0, xaf_run_wave_t9b_self_tests/0, xaf_run_wave_t9c_self_tests/0, xaf_run_self_test/0, xaf_write_stdout/1, xaf_not_regular_p/1, xaf_sh_portable_fns/0, xaf_atomic_script/0, xaf_write_atomic/2, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_error/1, xaf_cli_config/1, xaf_cli_mode_error/6, xaf_st_self_test_conflict_p/1, xaf_st_cli_discovery_modes/0, xa_cli_main/0, al_toplevel/0]).
+-export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_collect_hdr_evars/2, xaf_collect_evars_items/2, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_type_alias_arg_top_p/3, xaf_evar_sym_p/2, xaf_node_has_bang_type_loop/5, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_bind_tparams_map/2, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_static_type_items_ok_p/2, xaf_t2_static_type_ok_p/2, xaf_t2_validate_sym_binders/8, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/8, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_lambda_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6, xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2, xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2, xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_wave_t7_self_tests/0, xaf_run_wave_t9a_self_tests/0, xaf_run_wave_t9b_self_tests/0, xaf_run_wave_t9c_self_tests/0, xaf_run_wave_t11_self_tests/0, xaf_st_t11_types/0, xaf_st_t11_supertraits/0, xaf_st_t11_param_impls/0, xaf_st_t11_headers/0, xaf_st_t11_idempotence/0, xaf_st_t11_impl_members/0, xaf_run_self_test/0, xaf_write_stdout/1, xaf_not_regular_p/1, xaf_sh_portable_fns/0, xaf_atomic_script/0, xaf_write_atomic/2, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_error/1, xaf_cli_config/1, xaf_cli_mode_error/6, xaf_st_self_test_conflict_p/1, xaf_st_cli_discovery_modes/0, xa_cli_main/0, al_toplevel/0]).
 -export_type([xaf_strlist/0, xaf_strset/0, xaf_strmap/0, xaf_parseres/0, xaf_pred/1, xaf_cmp/1]).
 
 %% Shared type aliases for common formatter containers and pure higher-order callbacks.
@@ -769,6 +769,8 @@ xaf_thread_bad_head_p(Hn) ->
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
         (Hn =:= "module") orelse
+        (Hn =:= "trait") orelse
+        (Hn =:= "impl") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse
         (Hn =:= "extern-c") orelse
@@ -1292,26 +1294,41 @@ xaf_collect_evars_items(Items, Acc) ->
                 false ->
                     Xs = al_at(Nd, 1),
                     Hn = xaf_sym_low(xaf_item_node(al_car(Xs))),
-                    case (((Hn =:= "module") orelse al_truthy(xaf_trait_impl_head_p(Hn))) andalso al_pairp(al_cdr(Xs))) of
+                    case ((Hn =:= "module") andalso al_pairp(al_cdr(Xs))) of
                         true -> xaf_collect_evars_items(al_cdr(Items), xaf_collect_evars_items(al_cdr(al_cdr(Xs)), Acc));
-                        false -> case (((Hn =:= "type") orelse
-                                (Hn =:= "struct") orelse
-                                (Hn =:= "defstruct") orelse
-                                (Hn =:= "data") orelse
-                                (Hn =:= "def") orelse
-                                (Hn =:= "def-") orelse
-                                (Hn =:= "defun") orelse
-                                (Hn =:= "defun-local")) andalso
-                            al_pairp(al_cdr(Xs))) of
-                            true -> Hdr = xaf_item_node(al_car(al_cdr(Xs))),
-                            xaf_collect_evars_items(
-                                al_cdr(Items),
-                                case ((al_at(Hdr, 0) =:= list) andalso al_pairp(al_at(Hdr, 1))) of
-                                    true -> xaf_collect_hdr_evars(al_cdr(al_at(Hdr, 1)), Acc);
+                        false -> case (al_truthy(xaf_trait_impl_head_p(Hn)) andalso al_pairp(al_cdr(Xs))) of
+                            true -> {values, Hdr, Members} = xaf_split_trait_impl_hdr(Hn, al_cdr(Xs)),
+                            H0 = xaf_item_node(al_car(Hdr)),
+                            Acc1 = case ((Hn =:= "trait") andalso (al_at(H0, 0) =:= list) andalso al_pairp(al_at(H0, 1))) of
+                                true -> xaf_collect_hdr_evars(al_cdr(al_at(H0, 1)), Acc);
+                                false -> case ((Hn =:= "impl") andalso
+                                    al_pairp(al_cdr(Hdr)) andalso
+                                    (al_at(H0, 0) =:= list) andalso
+                                    al_pairp(al_at(H0, 1))) of
+                                    true -> xaf_collect_hdr_evars(al_at(H0, 1), Acc);
                                     false -> Acc
                                 end
-                            );
-                            false -> xaf_collect_evars_items(al_cdr(Items), Acc)
+                            end,
+                            xaf_collect_evars_items(al_cdr(Items), xaf_collect_evars_items(Members, Acc1));
+                            false -> case (((Hn =:= "type") orelse
+                                    (Hn =:= "struct") orelse
+                                    (Hn =:= "defstruct") orelse
+                                    (Hn =:= "data") orelse
+                                    (Hn =:= "def") orelse
+                                    (Hn =:= "def-") orelse
+                                    (Hn =:= "defun") orelse
+                                    (Hn =:= "defun-local")) andalso
+                                al_pairp(al_cdr(Xs))) of
+                                true -> Hdr_1 = xaf_item_node(al_car(al_cdr(Xs))),
+                                xaf_collect_evars_items(
+                                    al_cdr(Items),
+                                    case ((al_at(Hdr_1, 0) =:= list) andalso al_pairp(al_at(Hdr_1, 1))) of
+                                        true -> xaf_collect_hdr_evars(al_cdr(al_at(Hdr_1, 1)), Acc);
+                                        false -> Acc
+                                    end
+                                );
+                                false -> xaf_collect_evars_items(al_cdr(Items), Acc)
+                            end
                         end
                     end
             end
@@ -1750,6 +1767,8 @@ xaf_is_builtin_type_name_p(S) ->
         (S =:= "i64") orelse
         (S =:= "int") orelse
         (S =:= "fixnum") orelse
+        (S =:= "num") orelse
+        (S =:= "number") orelse
         (S =:= "f64") orelse
         (S =:= "float") orelse
         (S =:= "bool") orelse
@@ -3235,6 +3254,8 @@ xaf_is_core_sym_p(S) ->
                                                                                 (S =:= "pvec-push") orelse
                                                                                 (S =:= "i64") orelse
                                                                                 (S =:= "f64") orelse
+                                                                                (S =:= "num") orelse
+                                                                                (S =:= "number") orelse
                                                                                 (S =:= "bool") orelse
                                                                                 (S =:= "any") orelse
                                                                                 (S =:= "pvec") orelse
@@ -3509,6 +3530,8 @@ xaf_is_builtin_type_node_p(Nd, Tparams) ->
                 (S =:= "int") orelse
                 (S =:= "i64") orelse
                 (S =:= "f64") orelse
+                (S =:= "num") orelse
+                (S =:= "number") orelse
                 (S =:= "str") orelse
                 (S =:= "string") orelse
                 (S =:= "bool") orelse
@@ -4453,6 +4476,125 @@ xaf_t2_all_params_used_p(Params, Used) ->
         end
     end.
 
+%% Recognize a bare type-variable symbol valid in a parameterized `impl` constraint list
+%% (plain non-builtin, non-keyword, non-`!`, unqualified identifier).
+% local
+% -spec xaf_impl_tyvar_sym_p(list()) -> boolean().
+xaf_impl_tyvar_sym_p(Nd) ->
+    case al_truthy(xaf_is_sym_node(Nd)) of
+        true ->
+            begin
+                S = al_at(Nd, 2),
+                ((al_len(S) > 0) andalso
+                    (not (al_at(S, 0) =:= 58)) andalso
+                    (not (al_at(S, 0) =:= 33)) andalso
+                    (bytes_find_byte(S, 0, 47) < 0) andalso
+                    (not al_truthy(xaf_is_builtin_type_name_p(S))))
+            end;
+        false -> nil
+    end.
+
+%% Recognize a trait name symbol inside a `(tyvar Trait ...)` constraint clause.
+% local
+% -spec xaf_impl_trait_sym_p(list()) -> boolean().
+xaf_impl_trait_sym_p(Nd) ->
+    case al_truthy(xaf_is_sym_node(Nd)) of
+        true ->
+            begin
+                S = al_at(Nd, 2),
+                ((al_len(S) > 0) andalso (not (al_at(S, 0) =:= 58)) andalso (not (al_at(S, 0) =:= 33)))
+            end;
+        false -> nil
+    end.
+
+%% Check whether one element of an `impl` constraint list is `(tyvar Trait ...)`, a bare tyvar, or an `!e` effect var.
+% local
+% -spec xaf_impl_cons_elem_p(list()) -> boolean().
+xaf_impl_cons_elem_p(It) ->
+    Nd = xaf_item_node(It),
+    case ((al_at(Nd, 0) =:= list) andalso al_pairp(al_at(Nd, 1))) of
+        true -> Xs = al_at(Nd, 1),
+        case al_truthy(xaf_impl_tyvar_sym_p(xaf_item_node(al_car(Xs)))) of
+            true ->
+                xaf_all_p(al_cdr(Xs), fun(TIt) -> xaf_impl_trait_sym_p(xaf_item_node(TIt)) end);
+            false -> nil
+        end;
+        false -> case al_truthy(xaf_impl_tyvar_sym_p(Nd)) of
+            true -> true;
+            false -> case al_truthy(xaf_is_sym_node(Nd)) of
+                true -> S = al_at(Nd, 2),
+                ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33) andalso (not al_truthy(xaf_cap_sym_p(S))));
+                false -> nil
+            end
+        end
+    end.
+
+%% Recognize the leading constraint list `((a Ord) ...)` (or single bare tyvar `(a)`) of a parameterized `impl`,
+%% distinguishing it from concrete `(Trait Type ...)` headers even when the first body form is a macro call.
+% local
+% -spec xaf_impl_cons_shape_p(list()) -> boolean().
+xaf_impl_cons_shape_p(Nd) ->
+    case (al_at(Nd, 0) =:= list) of
+        true ->
+            case al_pairp(al_at(Nd, 1)) of
+                true ->
+                    begin
+                        Xs = al_at(Nd, 1),
+                        X0 = xaf_item_node(al_car(Xs)),
+                        case ((al_at(X0, 0) =:= list) orelse al_null(al_cdr(Xs))) of
+                            true ->
+                                xaf_all_p(Xs, fun(It) -> xaf_impl_cons_elem_p(It) end);
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Split the arguments after `trait` or `impl` into `(values hdr-items member-items)`, keeping
+%% `:super <arg>` on `trait` and a leading `<constraints> <trait-app>` pair on parameterized `impl` as header.
+% local
+% -spec xaf_split_trait_impl_hdr(string(), list(list())) -> any().
+xaf_split_trait_impl_hdr(Hn, Args) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> {values, nil, nil};
+        false ->
+            A0 = al_car(Args),
+            Rest = al_cdr(Args),
+            case ((Hn =:= "trait") andalso
+                (is_list(Rest) andalso Rest =/= []) andalso
+                (xaf_sym_low(xaf_item_node(al_car(Rest))) =:= ":super") andalso
+                al_pairp(al_cdr(Rest))) of
+                true -> {values, [A0, al_car(Rest), al_car(al_cdr(Rest))], al_cdr(al_cdr(Rest))};
+                false -> case ((Hn =:= "impl") andalso
+                    (is_list(Rest) andalso Rest =/= []) andalso
+                    al_truthy(xaf_impl_cons_shape_p(xaf_item_node(A0))) andalso
+                    al_truthy(begin
+                        A1Nd = xaf_item_node(al_car(Rest)),
+                        case (al_at(A1Nd, 0) =:= list) of
+                            true ->
+                                case al_pairp(al_at(A1Nd, 1)) of
+                                    true ->
+                                        case al_pairp(al_cdr(al_at(A1Nd, 1))) of
+                                            true ->
+                                                begin
+                                                    H1 = xaf_sym_low(xaf_item_node(al_car(al_at(A1Nd, 1)))),
+                                                    ((not (H1 =:= nil orelse H1 =:= [])) andalso (not al_truthy(xaf_defun_head_p(H1))))
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end)) of
+                    true -> {values, [A0, al_car(Rest)], al_cdr(Rest)};
+                    false -> {values, [A0], Rest}
+                end
+            end
+    end.
+
 %% Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
 %% defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
 % local
@@ -4490,7 +4632,8 @@ xaf_collect_trait_impl_defs(Items, Acc) ->
                     case ((Hn =:= "module") andalso al_pairp(al_cdr(Xs))) of
                         true -> xaf_collect_trait_impl_defs(al_cdr(Items), xaf_collect_trait_impl_defs(al_cdr(al_cdr(Xs)), Acc));
                         false -> case (al_truthy(xaf_trait_impl_head_p(Hn)) andalso al_pairp(al_cdr(Xs))) of
-                            true -> xaf_collect_trait_impl_defs(al_cdr(Items), xaf_collect_member_names(al_cdr(al_cdr(Xs)), Acc));
+                            true -> {values, _Hdr, Members} = xaf_split_trait_impl_hdr(Hn, al_cdr(Xs)),
+                            xaf_collect_trait_impl_defs(al_cdr(Items), xaf_collect_member_names(Members, Acc));
                             false -> xaf_collect_trait_impl_defs(al_cdr(Items), Acc)
                         end
                     end
@@ -6284,7 +6427,7 @@ xaf_skip_defun_contracts(Rest, Acc) ->
         false -> {values, lists:reverse(Acc), Rest}
     end.
 
-%% Transform only the member definitions (`def`, `def-`, `defun`, `defun-local`, fixed-arity or
+%% Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
 %% rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
 % local
 xaf_xform_trait_members(Items, Bound, Flags, Acc, AnyChg) ->
@@ -6301,7 +6444,11 @@ xaf_xform_trait_members(Items, Bound, Flags, Acc, AnyChg) ->
                 true ->
                     case al_truthy(xaf_defun_head_p(xaf_sym_low(xaf_item_node(al_car(Xs))))) of
                         true ->
-                            (xaf_list_len(Xs) >= 3);
+                            case (xaf_list_len(Xs) >= 4) of
+                                true ->
+                                    xaf_param_spec_node_p(xaf_item_node(al_nth(2, Xs)));
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -6324,12 +6471,27 @@ xaf_xform_trait_members(Items, Bound, Flags, Acc, AnyChg) ->
             end
     end.
 
-%% Declaration-level handler for `(trait (C a) ...)` and `(impl (C T) ...)`: never rewrite or fold the
-%% form itself, its constraint header, or a method declaration; only descend into member definition bodies.
+%% Declaration-level handler for `(trait (C a) [:super ...] ...)` and `(impl [<constraints>] (C T) ...)`:
+%% never rewrite or fold the form itself, its header, or a bodyless method declaration; only descend into member bodies.
 % local
-xaf_xform_trait_impl_form(Nd, Items, Bound, Flags) ->
-    {values, Chg, Ms} = xaf_xform_trait_members(al_cdr(al_cdr(Items)), Bound, Flags, nil, nil),
-    xaf_ret_list_if(Chg, [al_car(Items) | al_cons(al_car(al_cdr(Items)), Ms)], al_at(Nd, 2), Nd).
+xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags) ->
+    {values, Hdr, Members} = xaf_split_trait_impl_hdr(Hn, al_cdr(Items)),
+    H0 = xaf_item_node(al_car(Hdr)),
+    B0 = case ((Hn =:= "trait") andalso
+        (al_at(H0, 0) =:= list) andalso
+        al_pairp(al_at(H0, 1)) andalso
+        al_pairp(al_cdr(al_at(H0, 1)))) of
+        true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_cdr(al_at(H0, 1)), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
+        false -> case ((Hn =:= "impl") andalso
+            al_pairp(al_cdr(Hdr)) andalso
+            (al_at(H0, 0) =:= list) andalso
+            al_pairp(al_at(H0, 1))) of
+            true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_at(H0, 1), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
+            false -> Bound
+        end
+    end,
+    {values, Chg, Ms} = xaf_xform_trait_members(Members, B0, Flags, nil, nil),
+    xaf_ret_list_if(Chg, al_cons(al_car(Items), xaf_append(Hdr, Ms)), al_at(Nd, 2), Nd).
 
 %% Top-level CST node transformer; folds discovered templates in preorder before descending.
 xaf_xform_node(Nd, Bound, Flags) ->
@@ -6440,8 +6602,10 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                         true ->
                                             HdrNd = xaf_item_node(al_car(al_cdr(Items))),
                                             PNd = xaf_item_node(al_nth(2, Items)),
-                                            B1 = case (al_at(HdrNd, 0) =:= list) of
-                                                true -> al_put(Bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(HdrNd));
+                                            B1 = case ((al_at(HdrNd, 0) =:= list) andalso
+                                                al_pairp(al_at(HdrNd, 1)) andalso
+                                                al_pairp(al_cdr(al_at(HdrNd, 1)))) of
+                                                true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_cdr(al_at(HdrNd, 1)), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
                                                 false -> Bound
                                             end,
                                             B2 = xaf_bind_param_spec(PNd, B1),
@@ -6555,12 +6719,12 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                     105 -> case (Hn =:= "if") of
                                         true -> xaf_xform_if_form(Nd, Bound, Flags);
                                         false -> case ((Hn =:= "impl") andalso al_null(maps:get(Hn, Bound, nil)) andalso (xaf_list_len(Items) >= 2)) of
-                                            true -> xaf_xform_trait_impl_form(Nd, Items, Bound, Flags);
+                                            true -> xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags);
                                             false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                         end
                                     end;
                                     116 -> case ((Hn =:= "trait") andalso al_null(maps:get(Hn, Bound, nil)) andalso (xaf_list_len(Items) >= 2)) of
-                                        true -> xaf_xform_trait_impl_form(Nd, Items, Bound, Flags);
+                                        true -> xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags);
                                         false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                     end;
                                     99 -> case (Hn =:= "cond") of
@@ -6941,6 +7105,56 @@ xaf_emit_defun_hdr(Src, Hdr, Col, HdrCol) ->
             end
     end.
 
+%% Render additional `trait` (`:super <arg>`) or parameterized `impl` (`<trait-app>`) header items
+%% on the opening line when comment-free, breaking to `col + 2` only for leading trivia or prior EOL comments.
+% local
+% -spec xaf_emit_trait_hdr_rest(string(), list(list()), integer(), integer(), xaf_strlist()) -> string().
+xaf_emit_trait_hdr_rest(Src, Items, Col, CurCol, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            Tr = xaf_item_triv(It),
+            Eol = xaf_item_eol(It),
+            NeedNl = ((CurCol < 0) orelse (not (Tr =:= nil orelse Tr =:= []))),
+            Icol = case al_truthy(NeedNl) of
+                true -> al_wrap((Col + 2));
+                false -> al_wrap((CurCol + 1))
+            end,
+            Pfx = case al_truthy(NeedNl) of
+                true -> ("\n" ++ xaf_emit_triv(Tr, Icol, nil) ++ xaf_spaces(Icol));
+                false -> " "
+            end,
+            Bs = xaf_emit_item_body(Src, It, Icol),
+            NextCol = case ((al_len(Eol) > 0) orelse al_truthy(xaf_has_nl(Bs))) of
+                true -> -1;
+                false -> al_wrap((Icol + al_len(Bs)))
+            end,
+            xaf_emit_trait_hdr_rest(Src, al_cdr(Items), Col, NextCol, al_cons((Pfx ++ Bs), Acc))
+    end.
+
+%% Wave-T11 trait and impl arm of `xaf-emit-node`: lays out a `trait`/`impl` form's header items and its members,
+%% keeping the first header item on the head line when it carries no leading trivia.
+xaf_emit_trait_impl(Src, Hn, Args, HdS, Trail, Col) ->
+    {values, Hdr, Members} = xaf_split_trait_impl_hdr(Hn, Args),
+    A0 = al_car(Hdr),
+    HdrS = case al_null(xaf_item_triv(A0)) of
+        true ->
+            A0Col = ((Col + al_len(Hn)) + 2),
+            A0S = xaf_emit_item_body(Src, A0, A0Col),
+            EndCol = case ((al_len(xaf_item_eol(A0)) > 0) orelse al_truthy(xaf_has_nl(A0S))) of
+                true -> -1;
+                false -> al_wrap((A0Col + al_len(A0S)))
+            end,
+            (" " ++ A0S ++ xaf_emit_trait_hdr_rest(Src, al_cdr(Hdr), Col, EndCol, nil));
+        false -> xaf_emit_trait_hdr_rest(Src, Hdr, Col, -1, nil)
+    end,
+    RestS = case (Members =:= nil orelse Members =:= []) of
+        true -> "";
+        false -> ("\n" ++ xaf_emit_lines_loop(Src, Members, al_wrap((Col + 2)), nil))
+    end,
+    xaf_emit_close(("(" ++ HdS ++ HdrS ++ RestS), Trail, al_wrap((Col + 2))).
+
 %% Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 xaf_emit_node(Src, Nd, Col) ->
     St = xaf_node_start(Nd),
@@ -7162,10 +7376,7 @@ xaf_emit_node(Src, Nd, Col) ->
                                                                         end,
                                                                         xaf_emit_close(("(" ++ HdS_1 ++ " " ++ PsS_1 ++ HdrS_1 ++ RestS_1), Trail_2, al_wrap((Col + 2)));
                                                                         false -> case ((is_list(Args) andalso Args =/= []) andalso
-                                                                            ((Hn =:= "case") orelse
-                                                                                (Hn =:= "match") orelse
-                                                                                (Hn =:= "module") orelse
-                                                                                (al_truthy(xaf_trait_impl_head_p(Hn)) andalso (al_at(xaf_item_node(al_car(Args)), 0) =:= list))) andalso
+                                                                            ((Hn =:= "case") orelse (Hn =:= "match") orelse (Hn =:= "module")) andalso
                                                                             (not al_truthy(xaf_item_has_cmts_p(al_car(Args))))) of
                                                                             true -> A0S = xaf_emit_item_body(Src, al_car(Args), ((Col + al_len(Hn)) + 2)),
                                                                             RestS_2 = case al_null(al_cdr(Args)) of
@@ -7173,29 +7384,13 @@ xaf_emit_node(Src, Nd, Col) ->
                                                                                 false -> ("\n" ++ xaf_emit_lines_loop(Src, al_cdr(Args), al_wrap((Col + 2)), nil))
                                                                             end,
                                                                             xaf_emit_close(("(" ++ HdS_1 ++ " " ++ A0S ++ RestS_2), Trail_2, al_wrap((Col + 2)));
-                                                                            false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena") orelse (Hn =:= "recv-match")) of
-                                                                                true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                    true -> xaf_emit_close(("(" ++ HdS_1), Trail_2, al_wrap((Col + 2)));
-                                                                                    false ->
-                                                                                        xaf_emit_close(
-                                                                                            ("(" ++ HdS_1 ++ "\n" ++ xaf_emit_lines_loop(Src, Args, al_wrap((Col + 2)), nil)),
-                                                                                            Trail_2,
-                                                                                            al_wrap((Col + 2))
-                                                                                        )
-                                                                                end;
-                                                                                false -> case al_truthy(begin
-                                                                                    Bn = xaf_base_sym_name(Hn),
-                                                                                    ((is_list(Args) andalso Args =/= []) andalso
-                                                                                        (xaf_list_len(Args) >= 3) andalso
-                                                                                        ((Bn =:= "if-let") orelse (Bn =:= "when") orelse (Bn =:= "unless") orelse (Bn =:= "when-let")))
-                                                                                end) of
-                                                                                    true -> A0It = al_car(Args),
-                                                                                    A0S_1 = xaf_emit_item_body(Src, A0It, ((Col + 2) + al_len(HdS_1))),
-                                                                                    RestS_3 = xaf_emit_lines_loop(Src, al_cdr(Args), al_wrap((Col + 2)), nil),
-                                                                                    case (al_null(xaf_item_triv(A0It)) andalso
-                                                                                        (not al_truthy(xaf_has_nl(A0S_1))) andalso
-                                                                                        ((((Col + 3) + al_len(HdS_1)) + al_len(A0S_1)) =< 76)) of
-                                                                                        true -> xaf_emit_close(("(" ++ HdS_1 ++ " " ++ A0S_1 ++ "\n" ++ RestS_3), Trail_2, al_wrap((Col + 2)));
+                                                                            false -> case ((is_list(Args) andalso Args =/= []) andalso
+                                                                                al_truthy(xaf_trait_impl_head_p(Hn)) andalso
+                                                                                (al_at(xaf_item_node(al_car(Args)), 0) =:= list)) of
+                                                                                true -> xaf_emit_trait_impl(Src, Hn, Args, HdS_1, Trail_2, Col);
+                                                                                false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena") orelse (Hn =:= "recv-match")) of
+                                                                                    true -> case (Args =:= nil orelse Args =:= []) of
+                                                                                        true -> xaf_emit_close(("(" ++ HdS_1), Trail_2, al_wrap((Col + 2)));
                                                                                         false ->
                                                                                             xaf_emit_close(
                                                                                                 ("(" ++ HdS_1 ++ "\n" ++ xaf_emit_lines_loop(Src, Args, al_wrap((Col + 2)), nil)),
@@ -7203,32 +7398,53 @@ xaf_emit_node(Src, Nd, Col) ->
                                                                                                 al_wrap((Col + 2))
                                                                                             )
                                                                                     end;
-                                                                                    false -> Inl_1 = case ((Trail_2 =:= nil orelse Trail_2 =:= []) andalso (not al_truthy(xaf_has_nl(HdS_1)))) of
-                                                                                        true -> xaf_emit_inline_args(Src, Args, ((Col + 1) + al_len(HdS_1)), nil);
-                                                                                        false -> nil
-                                                                                    end,
-                                                                                    case ((not (Inl_1 =:= nil orelse Inl_1 =:= [])) andalso
-                                                                                        ((((Col + 2) + al_len(HdS_1)) + al_len(Inl_1)) =< 80)) of
-                                                                                        true -> ("(" ++ HdS_1 ++ Inl_1 ++ ")");
-                                                                                        false -> case (Args =:= nil orelse Args =:= []) of
-                                                                                            true -> xaf_emit_close(("(" ++ HdS_1), Trail_2, al_wrap((Col + 2)));
-                                                                                            false -> A0It_1 = al_car(Args),
-                                                                                            A0S_2 = xaf_emit_item_body(Src, A0It_1, ((Col + 2) + al_len(HdS_1))),
-                                                                                            case (al_null(xaf_item_triv(A0It_1)) andalso
-                                                                                                (not al_truthy(xaf_has_nl(A0S_2))) andalso
-                                                                                                ((((Col + 3) + al_len(HdS_1)) + al_len(A0S_2)) =< 76)) of
-                                                                                                true ->
-                                                                                                    RestS_4 = case al_null(al_cdr(Args)) of
-                                                                                                        true -> "";
-                                                                                                        false -> ("\n" ++ xaf_emit_lines_loop(Src, al_cdr(Args), al_wrap((Col + 2)), nil))
-                                                                                                    end,
-                                                                                                    xaf_emit_close(("(" ++ HdS_1 ++ " " ++ A0S_2 ++ RestS_4), Trail_2, al_wrap((Col + 2)));
-                                                                                                false ->
-                                                                                                    xaf_emit_close(
-                                                                                                        ("(" ++ HdS_1 ++ "\n" ++ xaf_emit_lines_loop(Src, Args, al_wrap((Col + 2)), nil)),
-                                                                                                        Trail_2,
-                                                                                                        al_wrap((Col + 2))
-                                                                                                    )
+                                                                                    false -> case al_truthy(begin
+                                                                                        Bn = xaf_base_sym_name(Hn),
+                                                                                        ((is_list(Args) andalso Args =/= []) andalso
+                                                                                            (xaf_list_len(Args) >= 3) andalso
+                                                                                            ((Bn =:= "if-let") orelse (Bn =:= "when") orelse (Bn =:= "unless") orelse (Bn =:= "when-let")))
+                                                                                    end) of
+                                                                                        true -> A0It = al_car(Args),
+                                                                                        A0S_1 = xaf_emit_item_body(Src, A0It, ((Col + 2) + al_len(HdS_1))),
+                                                                                        RestS_3 = xaf_emit_lines_loop(Src, al_cdr(Args), al_wrap((Col + 2)), nil),
+                                                                                        case (al_null(xaf_item_triv(A0It)) andalso
+                                                                                            (not al_truthy(xaf_has_nl(A0S_1))) andalso
+                                                                                            ((((Col + 3) + al_len(HdS_1)) + al_len(A0S_1)) =< 76)) of
+                                                                                            true -> xaf_emit_close(("(" ++ HdS_1 ++ " " ++ A0S_1 ++ "\n" ++ RestS_3), Trail_2, al_wrap((Col + 2)));
+                                                                                            false ->
+                                                                                                xaf_emit_close(
+                                                                                                    ("(" ++ HdS_1 ++ "\n" ++ xaf_emit_lines_loop(Src, Args, al_wrap((Col + 2)), nil)),
+                                                                                                    Trail_2,
+                                                                                                    al_wrap((Col + 2))
+                                                                                                )
+                                                                                        end;
+                                                                                        false -> Inl_1 = case ((Trail_2 =:= nil orelse Trail_2 =:= []) andalso (not al_truthy(xaf_has_nl(HdS_1)))) of
+                                                                                            true -> xaf_emit_inline_args(Src, Args, ((Col + 1) + al_len(HdS_1)), nil);
+                                                                                            false -> nil
+                                                                                        end,
+                                                                                        case ((not (Inl_1 =:= nil orelse Inl_1 =:= [])) andalso
+                                                                                            ((((Col + 2) + al_len(HdS_1)) + al_len(Inl_1)) =< 80)) of
+                                                                                            true -> ("(" ++ HdS_1 ++ Inl_1 ++ ")");
+                                                                                            false -> case (Args =:= nil orelse Args =:= []) of
+                                                                                                true -> xaf_emit_close(("(" ++ HdS_1), Trail_2, al_wrap((Col + 2)));
+                                                                                                false -> A0It_1 = al_car(Args),
+                                                                                                A0S_2 = xaf_emit_item_body(Src, A0It_1, ((Col + 2) + al_len(HdS_1))),
+                                                                                                case (al_null(xaf_item_triv(A0It_1)) andalso
+                                                                                                    (not al_truthy(xaf_has_nl(A0S_2))) andalso
+                                                                                                    ((((Col + 3) + al_len(HdS_1)) + al_len(A0S_2)) =< 76)) of
+                                                                                                    true ->
+                                                                                                        RestS_4 = case al_null(al_cdr(Args)) of
+                                                                                                            true -> "";
+                                                                                                            false -> ("\n" ++ xaf_emit_lines_loop(Src, al_cdr(Args), al_wrap((Col + 2)), nil))
+                                                                                                        end,
+                                                                                                        xaf_emit_close(("(" ++ HdS_1 ++ " " ++ A0S_2 ++ RestS_4), Trail_2, al_wrap((Col + 2)));
+                                                                                                    false ->
+                                                                                                        xaf_emit_close(
+                                                                                                            ("(" ++ HdS_1 ++ "\n" ++ xaf_emit_lines_loop(Src, Args, al_wrap((Col + 2)), nil)),
+                                                                                                            Trail_2,
+                                                                                                            al_wrap((Col + 2))
+                                                                                                        )
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -8740,8 +8956,8 @@ xaf_disc_walk_loop(Stk, FileIdx, FnHasCmts, FileHasInt, Seq, SitesRev, OutMap) -
                                                     al_cons(al_vec([enter, xaf_item_node(al_nth(2, Items)), Bound, Fctx]), S1_1);
                                                     false -> case ((Hn =:= "lambda") andalso
                                                         (xaf_list_len(Items) >= 3) andalso
-                                                        (al_at(xaf_item_node(al_car(al_cdr(Items))), 0) =:= list)) of
-                                                        true -> B2_1 = xaf_bind_params_map(al_at(xaf_item_node(al_car(al_cdr(Items))), 1), Bound),
+                                                        al_truthy(xaf_param_spec_node_p(xaf_item_node(al_car(al_cdr(Items)))))) of
+                                                        true -> B2_1 = xaf_bind_param_spec(xaf_item_node(al_car(al_cdr(Items))), Bound),
                                                         {values, _Lhdr, Lbody} = xaf_skip_lambda_header(al_cdr(al_cdr(Items))),
                                                         xaf_disc_push_items(Lbody, B2_1, Fctx, Rem1);
                                                         false -> case ((Hn =:= "case") andalso (xaf_list_len(Items) >= 2)) of
@@ -12411,6 +12627,253 @@ xaf_run_wave_t9c_self_tests() ->
         )]
     ).
 
+%% Wave T11 self-tests: `int`/`num` types, `:super` supertraits, default `def` trait methods,
+%% and parameterized `impl` headers stay clean, idempotent, and free of false folding or discovery.
+% !caps: (!io !fs !exec)
+xaf_run_wave_t11_self_tests() ->
+    xaf_all_pass([xaf_st_t11_types(), xaf_st_t11_supertraits(), xaf_st_t11_param_impls(), xaf_st_t11_headers(), xaf_st_t11_idempotence(), xaf_st_t11_impl_members()]).
+
+%% Wave T11 part 1: `int` and `num` in every type position stay byte-identical, call positions still format
+%% and thread, and neither macro folding nor type discovery fires on repeated type syntax.
+% !caps: (!io !fs !exec)
+xaf_st_t11_types() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    AllFold = al_vec([true, true, true, true, true, nil]),
+    DcfgLow = al_vec([true, "auto-mac-", 1, 15, nil]),
+    DcfgHo = al_vec([true, "auto-mac-", 1, 15, true]),
+    SIntNumTypes = ("(type BigInt int)\n" ++ "(type Qty num)\n" ++ "(type OptInt (? int))\n" ++ "(type IntOrStr (or int str))\n" ++ "(type NumFn (fn (int) num))\n" ++ "(type IntNumTup (tuple int num))\n" ++ "(type IntNumVals (values int num))\n" ++ "(type Containers (pair (list int) (pair (vec num) (pair (map str int) (pvec int)))))\n" ++ "(struct Ledger (id int) (bal num) (tags (map str int)))\n" ++ "(struct Counter (val num))\n" ++ "(data Measure\n" ++ "  (Exact (n int))\n" ++ "  (Approx (v num))\n" ++ "  (Batch (xs (vec num)) (ys (pvec int))))\n" ++ "(def f1 ((a int) (b num) (c (? int)) (d (or int str))) -> (values int num)\n" ++ "  (let* (((x int) a)\n" ++ "         ((y num) b))\n" ++ "    (values x y)))\n" ++ "(def- f2 ((xs (list int)) (vs (vec num)) (m (map str int)) (p (pvec int)) (g (fn (int) num))) -> (tuple int num)\n" ++ "  (bind ((k int) (v num)) (f1 (car xs) (at vs 0) nil (car xs))\n" ++ "    (mv-let ((u int) (w num)) (values k (funcall g k))\n" ++ "      (list u w (len m) (len p)))))\n" ++ "(defun f3 ((x int) &rest (rs (list int))) -> (or int str)\n" ++ "  (let (((n int) (len rs)))\n" ++ "    (+ x n)))\n" ++ "(defun-local f4 ((f (fn (int) num))) -> (fn (int) num)\n" ++ "  (lambda ((z int)) -> num\n" ++ "    (funcall f z)))\n" ++ "(def f5 () -> (fn () int)\n" ++ "  (lambda nil -> int 0))\n"),
+    xaf_all_pass(
+        [xaf_st_unchanged("t11-int-num-all-type-positions-unchanged", SIntNumTypes, All), xaf_st_case(
+            "t11-int-call-position-still-formatted-and-threaded",
+            ("(import other/mod)\n" ++ "(def to-int-chain ((x num)) -> int\n" ++ "  (let ((a (str x)))\n" ++ "    (let ((b (int a)))\n" ++ "      (str b))))\n" ++ "(def parse-pair ((s str) (n int)) -> (values int num)\n" ++ "  (let (((v int) (int s)))\n" ++ "    (let (((w num) (+ v n)))\n" ++ "      (values v w))))\n"),
+            ("(import other/mod)\n" ++ "(def to-int-chain ((x num)) -> int\n" ++ "  (->> x\n" ++ "    str\n" ++ "    int\n" ++ "    str))\n" ++ "(def parse-pair ((s str) (n int)) -> (values int num)\n" ++ "  (let* (((v int) (int s))\n" ++ "         ((w num) (+ v n)))\n" ++ "    (values v w)))\n"),
+            All
+        ), xaf_st_case_with_prefix(
+            "t11-int-num-no-false-fold-macros",
+            ("(defmacro wrap-list (x) `(list (list ,x)))\n" ++ "(defmacro wrap-vec (x) `(vec (vec ,x)))\n" ++ "(defmacro wrap-or (x) `(or ,x str bool))\n" ++ "(defmacro to-int-inc (x) `(+ (int ,x) 1))\n" ++ "(type IntList (list (list int)))\n" ++ "(type NumVec (vec (vec num)))\n" ++ "(type IntOrStr (or int str bool))\n" ++ "(struct Box (xs (list (list int))) (vs (vec (vec num))) (u (or int str bool)))\n" ++ "(data Val (IV (n int)) (NV (v num)) (LV (xs (list (list int)))))\n" ++ "(def f ((a (list (list int))) (b (vec (vec num))) (c (or int str bool)) &rest (rs (list (list int)))) -> (fn (int) num)\n" ++ "  (let (((y (or int str bool)) c))\n" ++ "    (bind ((p (list (list int))) (q (vec (vec num)))) (values a b)\n" ++ "      (lambda ((z int)) -> num\n"),
+            "        (list (+ (int z) 1) (or y str bool))))))\n",
+            "        (list (to-int-inc z) (wrap-or y))))))\n",
+            AllFold
+        ), begin
+            SDisc = ("(type T1 (list int))\n" ++ "(type T2 (list int))\n" ++ "(type T3 (vec num))\n" ++ "(type T4 (vec num))\n" ++ "(type T5 (or int str))\n" ++ "(type T6 (or int str))\n" ++ "(type T7 (fn (int) num))\n" ++ "(type T8 (fn (int) num))\n" ++ "(def f1 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 1 2))\n" ++ "(def f2 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 3 4))\n" ++ "(def f3 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 5 6))\n" ++ "(def f4 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 7 8))\n" ++ "(def g ()\n" ++ "  (list\n" ++ "    (lambda nil -> (list int) nil)\n" ++ "    (lambda nil -> (list int) nil)\n" ++ "    (lambda nil -> (vec num) (vec))\n" ++ "    (lambda nil -> (vec num) (vec))))\n"),
+            xaf_st_no_type_candidates(
+                "t11-int-num-no-false-discover-macros-and-ho",
+                "t11-types.aln",
+                SDisc,
+                DcfgLow,
+                DcfgHo
+            )
+        end]
+    ).
+
+%% Wave T11 part 2: single and multiple `:super` supertrait headers stay unchanged, default trait-method
+%% bodies still flatten, header comments survive, and a default method never shadows a macro of the same name.
+% !caps: (!io !fs !exec)
+xaf_st_t11_supertraits() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    AllFold = al_vec([true, true, true, true, true, nil]),
+    SSuperCanon = ("(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def lt ((x a) (y a)) -> bool\n" ++ "    (fx< (cmp x y) 0)))\n" ++ "\n" ++ "(trait (PrettyOrd a) :super ((Eq a) (Show a))\n" ++ "  (pord ((x a) (y a)) -> i64)\n" ++ "  (def show-cmp ((x a) (y a)) -> str\n" ++ "    (str (pord x y))))\n"),
+    xaf_all_pass(
+        [xaf_st_unchanged("t11-supertrait-single-and-multi-unchanged", SSuperCanon, All), xaf_st_case(
+            "t11-supertrait-default-method-flattened-bodyless-kept",
+            ("(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" ++ "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r)))\n" ++ "  (def sign ((x a) (y a)) -> i64 (if (fx< (cmp x y) 0) -1 (if (fx> (cmp x y) 0) 1 0))))\n" ++ "(trait (RichOrd a) :super ((Eq a) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> i64)\n" ++ "  (def pipe ((x a)) -> str (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"),
+            ("(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" ++ "  (def lt ((x a) (y a)) -> bool\n" ++ "    (let* ((c (cmp x y))\n" ++ "           (r (fx< c 0)))\n" ++ "      r))\n" ++ "  (def sign ((x a) (y a)) -> i64\n" ++ "    (cond\n" ++ "      ((fx< (cmp x y) 0) -1)\n" ++ "      ((fx> (cmp x y) 0) 1)\n" ++ "      (t 0))))\n" ++ "(trait (RichOrd a) :super ((Eq a) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> i64)\n" ++ "  (def pipe ((x a)) -> str\n" ++ "    (->> x\n" ++ "      f1\n" ++ "      f2\n" ++ "      f3)))\n"),
+            All
+        ), xaf_st_case(
+            "t11-supertrait-header-comments-preserved",
+            ("(trait (Ord a) :super (Eq a) ; extends Eq\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n" ++ "(trait (ShowOrd a)\n" ++ "  ;; requires both Eq and Show\n" ++ "  :super ((Eq a) (Show a))\n" ++ "  (def tag ((x a)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"),
+            ("(trait (Ord a) :super (Eq a) ; extends Eq\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def lt ((x a) (y a)) -> bool\n" ++ "    (let* ((c (cmp x y))\n" ++ "           (r (fx< c 0)))\n" ++ "      r)))\n" ++ "(trait (ShowOrd a)\n" ++ "  ;; requires both Eq and Show\n" ++ "  :super ((Eq a) (Show a))\n" ++ "  (def tag ((x a)) -> i64\n" ++ "    (->> x\n" ++ "      f1\n" ++ "      f2\n" ++ "      f3)))\n"),
+            All
+        ), xaf_st_case(
+            "t11-default-trait-method-shadows-t1-and-t2-not-super",
+            ("(import macros)\n" ++ "(defmacro lt (a b) `(< (* ,a 2) ,b))\n" ++ "(defmacro clone (x) `(+ (* ,x 3) 1))\n" ++ "(trait (Guard a) :super (Clone a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def when ((x a)) -> a x)\n" ++ "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" ++ "(def use-sites ((x i64) (y i64)) -> (list any)\n" ++ "  (list\n" ++ "    (if (fx> x 0) (when x) nil)\n" ++ "    (let ((v (lookup x)))\n" ++ "      (if v (+ v 1) 0))\n" ++ "    (< (* x 2) y)\n" ++ "    (+ (* x 3) 1)))\n"),
+            ("(import macros)\n" ++ "(defmacro lt (a b) `(< (* ,a 2) ,b))\n" ++ "(defmacro clone (x) `(+ (* ,x 3) 1))\n" ++ "(trait (Guard a) :super (Clone a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def when ((x a)) -> a x)\n" ++ "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" ++ "(def use-sites ((x i64) (y i64)) -> (list any)\n" ++ "  (list (if (fx> x 0) (when x) nil)\n" ++ "    (if-let (v (lookup x))\n" ++ "      (+ v 1)\n" ++ "      0)\n" ++ "    (< (* x 2) y)\n" ++ "    (clone x)))\n"),
+            AllFold
+        )]
+    ).
+
+%% Wave T11 part 3: parameterized `impl` headers stay unchanged while their member bodies transform, an empty
+%% parameterized impl is kept, and no trait or impl name is mistaken for a macro or a type parameter.
+% !caps: (!io !fs !exec)
+xaf_st_t11_param_impls() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    AllFold = al_vec([true, true, true, true, true, nil]),
+    xaf_all_pass(
+        [xaf_st_case(
+            "t11-param-impl-headers-unchanged-bodies-transformed",
+            ("(struct (Box a) (val a))\n" ++ "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (if (null xs) -1 (if (null ys) 1 0))))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n" ++ "(impl ((a Ord)) (Ord (Box a))\n" ++ "  (def cmp ((x (Box a)) (y (Box a))) -> i64 (let ((vx (Box-val x))) (let ((vy (Box-val y))) (cmp vx vy)))))\n" ++ "(impl (a) (Show (Tree a))\n" ++ "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n"),
+            ("(struct (Box a) (val a))\n" ++ "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" ++ "    (cond\n" ++ "      ((null xs) -1)\n" ++ "      ((null ys) 1)\n" ++ "      (t 0))))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" ++ "    (->> p1\n" ++ "      f1\n" ++ "      f2\n" ++ "      f3)))\n" ++ "(impl ((a Ord)) (Ord (Box a))\n" ++ "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n" ++ "    (let* ((vx (Box-val x))\n" ++ "           (vy (Box-val y)))\n" ++ "      (cmp vx vy))))\n" ++ "(impl (a) (Show (Tree a))\n" ++ "  (def show ((t (Tree a))) -> str\n" ++ "    (let* ((s (to-str t))\n" ++ "           (r (wrap s)))\n" ++ "      r)))\n"),
+            All
+        ), xaf_st_case(
+            "t11-param-impl-empty-and-no-false-trait-shadow",
+            ("(struct Counter (val num))\n" ++ "(defmacro ord (x) `(+ (* ,x 2) 1))\n" ++ "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n" ++ "(defmacro Counter-num (x) `(+ ,x 99))\n" ++ "(impl ((a Ord)) (Ord (list a)))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" ++ "(def f ((x i64) (y i64)) -> (list i64)\n" ++ "  (list (+ (* x 2) 1) (- (* x 3) y) (+ x 99)))\n"),
+            ("(struct Counter (val num))\n" ++ "(defmacro ord (x) `(+ (* ,x 2) 1))\n" ++ "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n" ++ "(defmacro Counter-num (x) `(+ ,x 99))\n" ++ "(impl ((a Ord)) (Ord (list a)))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" ++ "(def f ((x i64) (y i64)) -> (list i64)\n" ++ "  (list (ord x) (- (* x 3) y) (Counter-num x)))\n"),
+            AllFold
+        ), xaf_st_case(
+            "t11-tparam-in-trait-default-and-param-impl-not-unique",
+            ("(import other/mod)\n" ++ "(def step1 (x) x)\n" ++ "(def step2 (x) x)\n" ++ "(def step3 (x) x)\n" ++ "(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def norm ((x a)) -> a\n" ++ "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n" ++ "(impl ((a Ord)) (Ord (Box a))\n" ++ "  (def cmp ((x a) (y a)) -> i64\n" ++ "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n"),
+            ("(import other/mod)\n" ++ "(def step1 (x) x)\n" ++ "(def step2 (x) x)\n" ++ "(def step3 (x) x)\n" ++ "(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def norm ((x a)) -> a\n" ++ "    (->> x\n" ++ "      step1\n" ++ "      step2\n" ++ "      step3)))\n" ++ "(impl ((a Ord)) (Ord (Box a))\n" ++ "  (def cmp ((x a) (y a)) -> i64\n" ++ "    (->> x\n" ++ "      step1\n" ++ "      step2\n" ++ "      step3)))\n"),
+            All
+        )]
+    ).
+
+%% Wave T11 part 4: macro folding inside trait and parameterized impl headers folds only real call sites, and
+%% neither discovery mode proposes a candidate from a repeated supertrait header or default-method body.
+% !caps: (!io !fs !exec)
+xaf_st_t11_headers() ->
+    AllFold = al_vec([true, true, true, true, true, nil]),
+    FoldDisc = al_vec([nil, nil, nil, nil, true, true]),
+    DcfgLow = al_vec([true, "auto-mac-", 1, 15, nil]),
+    DcfgHo = al_vec([true, "auto-mac-", 1, 15, true]),
+    xaf_all_pass(
+        [begin
+            SHdrFold = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" ++ "(defmacro ord-list (a) `(Ord (list ,a)))\n" ++ "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" ++ "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" ++ "(trait (Ord a) :super (Eq (list a))\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n" ++ "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> i64))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" ++ "(def mirror (f)\n" ++ "  (list (f (Eq (list a))) (f (Ord (list a))) (f (Ord (pair a b)))))\n"),
+            SHdrFoldOut = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" ++ "(defmacro ord-list (a) `(Ord (list ,a)))\n" ++ "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" ++ "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" ++ "(trait (Ord a) :super (Eq (list a))\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def bump ((x i64)) -> i64\n" ++ "    (inc1 x)))\n" ++ "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> i64))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" ++ "    (inc1 (len xs))))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" ++ "(def mirror (f)\n" ++ "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n"),
+            SHdrDiscOut = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" ++ "(defmacro ord-list (a) `(Ord (list ,a)))\n" ++ "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" ++ "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" ++ "(trait (Ord a) :super (Eq (list a))\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n" ++ "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> i64))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" ++ "(def mirror (f)\n" ++ "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n"),
+            {values, Ok1, _C1, Out1} = xaf_format_source(SHdrFold, AllFold),
+            {values, Ok2, _C2, Out2} = xaf_format_source(SHdrFold, FoldDisc),
+            case (al_truthy(Ok1) andalso
+                (Out1 =:= SHdrFoldOut) andalso
+                al_truthy(Ok2) andalso
+                (Out2 =:= SHdrDiscOut)) of
+                true ->
+                    print("  [PASS] t11-no-false-fold-macros-and-discovered-new-headers"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-no-false-fold-macros-and-discovered-new-headers:\n" ++ Out1 ++ "\n--\n" ++ Out2)),
+                    nil
+            end
+        end, begin
+            SDiscHdrs = ("(trait (Ord1 a) :super (Eq a)\n" ++ "  (c1 ((x a) (y a)) -> i64)\n" ++ "  (def d1 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" ++ "(trait (Ord2 a) :super ((Eq a) (Show a))\n" ++ "  (c2 ((x a) (y a)) -> i64)\n" ++ "  (def d2 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def m1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def m2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n"),
+            xaf_st_no_type_candidates(
+                "t11-no-false-discover-new-headers-and-defaults",
+                "t11-hdrs.aln",
+                SDiscHdrs,
+                DcfgLow,
+                DcfgHo
+            )
+        end]
+    ).
+
+%% Wave T11 part 5: formatting every construct of the wave twice equals formatting it once, with and without
+%% folding, and stream mode over a padded source agrees byte for byte with the whole-file run.
+% !caps: (!io !fs !exec)
+xaf_st_t11_idempotence() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    AllFold = al_vec([true, true, true, true, true, nil]),
+    SIdempAll = ("(type Qty num)\n" ++ "(type IntPair (tuple int num))\n" ++ "(struct (Box a) (val a) (cnt int) (wt num))\n" ++ "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" ++ "(trait (Ord a) :super (Eq a)\n" ++ "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" ++ "  (def lt ((x a) (y a)) -> bool\n" ++ "    (let ((c (cmp x y)))\n" ++ "      (let ((r (fx< c 0)))\n" ++ "        r))))\n" ++ "(trait (RichOrd a) :super ((Eq a) (Show a))\n" ++ "  (rcmp ((x a) (y a)) -> int)\n" ++ "  (def rtag ((x a) (y a)) -> int\n" ++ "    (if (fx< (rcmp x y) 0) -1 (if (fx> (rcmp x y) 0) 1 0))))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" ++ "    (let ((n (len xs)))\n" ++ "      (let ((m (len ys)))\n" ++ "        (fx- n m)))))\n" ++ "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" ++ "    (let ((a1 (step1 p1)))\n" ++ "      (let ((a2 (step2 a1)))\n" ++ "        (step3 a2)))))\n" ++ "(impl ((a Ord)) (Ord (Box a))\n" ++ "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n" ++ "    (let ((vx (Box-val x)))\n" ++ "      (let ((vy (Box-val y)))\n" ++ "        (cmp vx vy)))))\n" ++ "(def parse-num ((s str) (k num)) -> int\n" ++ "  (let ((n (int s)))\n" ++ "    (let ((m (+ n k)))\n" ++ "      (int m))))\n"),
+    xaf_all_pass(
+        [begin
+            {values, Ok1, _C1, Out1} = xaf_format_source(SIdempAll, All),
+            {values, Ok2, Chg2, Out2} = xaf_format_source(Out1, All),
+            {values, Ok3, Chg3, Out3} = xaf_format_source(Out2, All),
+            {values, Okf1, _Cf1, Outf1} = xaf_format_source(SIdempAll, AllFold),
+            {values, Okf2, Chgf2, Outf2} = xaf_format_source(Outf1, AllFold),
+            case (al_truthy(Ok1) andalso
+                al_truthy(Ok2) andalso
+                al_truthy(Ok3) andalso
+                al_truthy(Okf1) andalso
+                al_truthy(Okf2) andalso
+                (not (Out1 =:= SIdempAll)) andalso
+                (not al_truthy(Chg2)) andalso
+                (Out2 =:= Out1) andalso
+                (not al_truthy(Chg3)) andalso
+                (Out3 =:= Out1) andalso
+                (not al_truthy(Chgf2)) andalso
+                (Outf2 =:= Outf1)) of
+                true ->
+                    print("  [PASS] t11-idempotent-twice-equals-once-all-constructs"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-idempotent-twice-equals-once-all-constructs:\n" ++ Out1 ++ "\n--\n" ++ Out2)),
+                    nil
+            end
+        end, begin
+            Pad = xaf_st_repeat(60, ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", nil),
+            BigSrc = (Pad ++ SIdempAll),
+            {values, Ok1_1, Chg1, Out1_1} = xaf_format_source(BigSrc, All),
+            {values, Ok2_1, Chg2_1, Out2_1} = xaf_format_source(Out1_1, All),
+            {values, OkSm, _Cs, OutSm} = xaf_format_source(SIdempAll, All),
+            case (al_truthy(Ok1_1) andalso
+                al_truthy(Chg1) andalso
+                al_truthy(Ok2_1) andalso
+                (not al_truthy(Chg2_1)) andalso
+                al_truthy(OkSm) andalso
+                (Out1_1 =:= (Pad ++ OutSm)) andalso
+                (Out2_1 =:= Out1_1)) of
+                true ->
+                    print("  [PASS] t11-stream-mode-parity-all-constructs"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-stream-mode-parity-all-constructs:\n" ++ Out1_1)),
+                    nil
+            end
+        end]
+    ).
+
+%% Wave T11 part 6: a macro call or a non-`def` form as an impl's first member stays a member rather than
+%% becoming a header item, and every parameterized impl cons shape is classified the same way on a reformat.
+% !caps: (!io !fs !exec)
+xaf_st_t11_impl_members() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    xaf_all_pass(
+        [begin
+            SIn = ("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n" ++ "(impl (Ord i64)\n" ++ "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n" ++ "  (def lt ((x i64) (y i64)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n"),
+            SOut = ("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n" ++ "(impl (Ord i64)\n" ++ "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n" ++ "  (def lt ((x i64) (y i64)) -> bool\n" ++ "    (let* ((c (cmp x y))\n" ++ "           (r (fx< c 0)))\n" ++ "      r)))\n"),
+            {values, Ok1, Chg1, Out1} = xaf_format_source(SIn, All),
+            {values, Ok2, Chg2, Out2} = xaf_format_source(Out1, All),
+            case (al_truthy(Ok1) andalso
+                al_truthy(Chg1) andalso
+                (Out1 =:= SOut) andalso
+                al_truthy(Ok2) andalso
+                (not al_truthy(Chg2)) andalso
+                (Out2 =:= Out1)) of
+                true ->
+                    print("  [PASS] t11-concrete-impl-macro-first-member-stays-member"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-concrete-impl-macro-first-member-stays-member:\n" ++ Out1)),
+                    nil
+            end
+        end, begin
+            SIn_1 = ("(impl (Ord Pt)\n" ++ "  (with-defaults (cmp eqv))\n" ++ "  (def lt ((x Pt) (y Pt)) -> bool (if (fx< (cmp x y) 0) t (if (fx> (cmp x y) 0) nil nil))))\n" ++ "(impl (Ord (Box i64))\n" ++ "  (note-impl \"box\")\n" ++ "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64 (let ((a (Box-val x))) (let ((b (Box-val y))) (fx- a b)))))\n"),
+            SOut_1 = ("(impl (Ord Pt)\n" ++ "  (with-defaults (cmp eqv))\n" ++ "  (def lt ((x Pt) (y Pt)) -> bool\n" ++ "    (cond\n" ++ "      ((fx< (cmp x y) 0) t)\n" ++ "      ((fx> (cmp x y) 0) nil)\n" ++ "      (t nil))))\n" ++ "(impl (Ord (Box i64))\n" ++ "  (note-impl \"box\")\n" ++ "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64\n" ++ "    (let* ((a (Box-val x))\n" ++ "           (b (Box-val y)))\n" ++ "      (fx- a b))))\n"),
+            {values, Ok1_1, Chg1_1, Out1_1} = xaf_format_source(SIn_1, All),
+            {values, Ok2_1, Chg2_1, Out2_1} = xaf_format_source(Out1_1, All),
+            case (al_truthy(Ok1_1) andalso
+                al_truthy(Chg1_1) andalso
+                (Out1_1 =:= SOut_1) andalso
+                al_truthy(Ok2_1) andalso
+                (not al_truthy(Chg2_1)) andalso
+                (Out2_1 =:= Out1_1)) of
+                true ->
+                    print("  [PASS] t11-concrete-impl-nondef-first-member-stays-member"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-concrete-impl-nondef-first-member-stays-member:\n" ++ Out1_1)),
+                    nil
+            end
+        end, begin
+            SIn_2 = ("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (gen-eq t)\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (let ((n (len xs))) (let ((m (len ys))) (fx- n m)))))\n" ++ "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n" ++ "(impl ((a)) (Show (Box a))\n" ++ "  (def show ((x (Box a))) -> str (let ((s (to-str x))) (let ((r (wrap s))) r))))\n" ++ "(impl (a) (Show (Tree a))\n" ++ "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n"),
+            SOut_2 = ("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n" ++ "(impl ((a Ord)) (Ord (list a))\n" ++ "  (gen-eq t)\n" ++ "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" ++ "    (let* ((n (len xs))\n" ++ "           (m (len ys)))\n" ++ "      (fx- n m))))\n" ++ "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n" ++ "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" ++ "    (->> p1\n" ++ "      f1\n" ++ "      f2\n" ++ "      f3)))\n" ++ "(impl ((a)) (Show (Box a))\n" ++ "  (def show ((x (Box a))) -> str\n" ++ "    (let* ((s (to-str x))\n" ++ "           (r (wrap s)))\n" ++ "      r)))\n" ++ "(impl (a) (Show (Tree a))\n" ++ "  (def show ((t (Tree a))) -> str\n" ++ "    (let* ((s (to-str t))\n" ++ "           (r (wrap s)))\n" ++ "      r)))\n"),
+            {values, Ok1_2, Chg1_2, Out1_2} = xaf_format_source(SIn_2, All),
+            {values, Ok2_2, Chg2_2, Out2_2} = xaf_format_source(Out1_2, All),
+            case (al_truthy(Ok1_2) andalso
+                al_truthy(Chg1_2) andalso
+                (Out1_2 =:= SOut_2) andalso
+                al_truthy(Ok2_2) andalso
+                (not al_truthy(Chg2_2)) andalso
+                (Out2_2 =:= Out1_2)) of
+                true ->
+                    print("  [PASS] t11-param-impl-cons-shape-classified-and-idempotent"),
+                    true;
+                false ->
+                    print(("[FAIL] t11-param-impl-cons-shape-classified-and-idempotent:\n" ++ Out1_2)),
+                    nil
+            end
+        end]
+    ).
+
 %% Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 % !caps: (!io !fs !exec !try)
 xaf_run_self_test() ->
@@ -12770,11 +13233,11 @@ xaf_run_self_test() ->
                     false -> nil
                 end;
             false -> nil
-        end, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests(), xaf_run_wave_t9b_self_tests(), xaf_run_wave_t9c_self_tests()]
+        end, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests(), xaf_run_wave_t9b_self_tests(), xaf_run_wave_t9c_self_tests(), xaf_run_wave_t11_self_tests()]
     ),
     case al_truthy(Ok_3) of
         true ->
-            print("[PASS] alien-fmt self-test: 224/224 cases passed"),
+            print("[PASS] alien-fmt self-test: 242/242 cases passed"),
             0;
         false ->
             print("[FAIL] alien-fmt self-test failed"),

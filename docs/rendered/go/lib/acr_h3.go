@@ -1092,7 +1092,7 @@ func tokenLower(s string, i int64) bool {
 // True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
 // local
 func tchar(c int64) bool {
-	return alOr(((c >= 65) && (c <= 90)), func() any { return tcharLower(c) })
+	return (((c >= 65) && (c <= 90)) || alTruthy(tcharLower(c)))
 }
 
 // True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
@@ -1131,12 +1131,7 @@ func schemeTail(s string, i int64) bool {
 // True when s is a valid RFC 3986 URI scheme.
 // local
 func schemeOk(s string) bool {
-	return alAnd(
-		(alLen(s) > 0),
-		func() any {
-			return alAnd(alphaP(alAt(s, 0)), func() any { return schemeTail(s, 1) })
-		},
-	)
+	return ((alLen(s) > 0) && alTruthy(alphaP(alAt(s, 0))) && alTruthy(schemeTail(s, 1)))
 }
 
 // True when s contains ASCII space or horizontal tab.
@@ -1160,7 +1155,7 @@ func authorityOk(s string) bool {
 // local
 func nameOk(n string) bool {
 	if alTruthy(pseudoP(n)) {
-		return alAnd((alLen(n) > 1), func() any { return tokenLower(alSub(n, 1, alLen(n)), 0) })
+		return ((alLen(n) > 1) && alTruthy(tokenLower(alSub(n, 1, alLen(n)), 0)))
 	} else {
 		return tokenLower(n, 0)
 	}
@@ -1194,17 +1189,9 @@ func owsByte(b int64) bool {
 // or leading/trailing SP/HTAB makes the field malformed (RFC 9114 Sections 4.2 and 10.3).
 // local
 func hasCtl(s string) bool {
-	return alOr(
-		(!(alTruthy(valueBytes(s, 0)))),
-		func() any {
-			return alAnd(
-				(alLen(s) > 0),
-				func() any {
-					return alOr(owsByte(alAt(s, 0)), func() any { return owsByte(alAt(s, alWrap((alLen(s) - 1)))) })
-				},
-			)
-		},
-	)
+	return ((!(alTruthy(valueBytes(s, 0)))) ||
+		((alLen(s) > 0) &&
+			(alTruthy(owsByte(alAt(s, 0))) || alTruthy(owsByte(alAt(s, alWrap((alLen(s) - 1))))))))
 }
 
 // True when field names are lowercase RFC 9110 tokens, every value is valid field-content and every
@@ -1287,27 +1274,11 @@ func hostAuthorityOk(fs []struct{ Head string; Tail string }) bool {
 	hc := countField(fs, "host", 0)
 	au := h3HeaderGet(fs, ":authority")
 	ho := h3HeaderGet(fs, "host")
-	return alAnd(
-		(hc <= 1),
-		func() any {
-			return alAnd(
-				alOr((ac == 0), func() any { return authorityOk(au) }),
-				func() any {
-					return alOr(
-						(hc == 0),
-						func() any {
-							return alAnd(
-								authorityOk(ho),
-								func() any {
-									return ((ac == 0) || alEqual(lowerLoop(au, 0, nil), lowerLoop(ho, 0, nil)))
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((hc <= 1) &&
+		((ac == 0) || alTruthy(authorityOk(au))) &&
+		((hc == 0) ||
+			(alTruthy(authorityOk(ho)) &&
+				((ac == 0) || alEqual(lowerLoop(au, 0, nil), lowerLoop(ho, 0, nil))))))
 }
 
 // True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
@@ -1328,51 +1299,27 @@ func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 	m := h3HeaderGet(fs, ":method")
 	sc := h3HeaderGet(fs, ":scheme")
 	p := h3HeaderGet(fs, ":path")
-	return alAnd(
-		fieldsValid(fs, nil),
-		func() any {
-			return alAnd(
-				fieldsAllowed(fs, []any{":method", ":scheme", ":authority", ":path"}, nil),
-				func() any {
-					return alAnd(
-						tokenOk(m, 0),
-						func() any {
-							return alAnd(
-								hostAuthorityOk(fs),
-								func() any {
-									return func() any {
-										if alEqual(m, "CONNECT") {
-											return ((countField(fs, ":scheme", 0) == 0) &&
-												(countField(fs, ":path", 0) == 0) &&
-												(countField(fs, ":authority", 0) == 1))
-										} else {
-											return alAnd(schemeOk(sc), func() any { return pathOk(m, sc, p) })
-										}
-									}()
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(fieldsValid(fs, nil)) &&
+		alTruthy(fieldsAllowed(fs, []any{":method", ":scheme", ":authority", ":path"}, nil)) &&
+		alTruthy(tokenOk(m, 0)) &&
+		alTruthy(hostAuthorityOk(fs)) &&
+		alTruthy(func() any {
+			if alEqual(m, "CONNECT") {
+				return ((countField(fs, ":scheme", 0) == 0) &&
+					(countField(fs, ":path", 0) == 0) &&
+					(countField(fs, ":authority", 0) == 1))
+			} else {
+				return alAnd(schemeOk(sc), func() any { return pathOk(m, sc, p) })
+			}
+		}()))
 }
 
 // True for a well-formed response header section: valid names and exactly one :status pseudo-header.
 // local
 func responseFieldsOk(fs []struct{ Head string; Tail string }) bool {
-	return alAnd(
-		fieldsValid(fs, nil),
-		func() any {
-			return alAnd(
-				fieldsAllowed(fs, []any{":status"}, nil),
-				func() any {
-					return (countField(fs, ":status", 0) == 1)
-				},
-			)
-		},
-	)
+	return (alTruthy(fieldsValid(fs, nil)) &&
+		alTruthy(fieldsAllowed(fs, []any{":status"}, nil)) &&
+		(countField(fs, ":status", 0) == 1))
 }
 
 // True when a trailer section decodes and is well formed: valid names, no pseudo-headers and no
@@ -1380,12 +1327,7 @@ func responseFieldsOk(fs []struct{ Head string; Tail string }) bool {
 // local
 func trailersOk(blk string) bool {
 	fs := qpackDecodeFieldSection(blk)
-	return alAnd(
-		(!(fs == nil)),
-		func() any {
-			return alAnd(fieldsValid(fs, nil), func() any { return fieldsAllowed(fs, nil, nil) })
-		},
-	)
+	return ((!(fs == nil)) && alTruthy(fieldsValid(fs, nil)) && alTruthy(fieldsAllowed(fs, nil, nil)))
 }
 
 // Regular (non-pseudo) fields in order.
@@ -1580,7 +1522,7 @@ func finalResponse(fs []H3Frame) *struct{ Head []struct{ Head string; Tail strin
 // Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
 // local
 func noContent(status int64, head bool) bool {
-	return alOr(head, func() any { return ((status == 204) || (status == 304)) })
+	return (alTruthy(head) || (status == 204) || (status == 304))
 }
 
 // Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
