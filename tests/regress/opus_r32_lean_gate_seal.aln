@@ -1,12 +1,15 @@
 ;; regress: modes=o1,o2,gc64k,eval,noa64
-;; opus1-rev-r31 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`). Every attack below compiles under
-;; `lean -DwarningAsError=true` with exit 0 (proving `False` or `1 = 2`, forging a `#print axioms` report or reading a
-;; host file) and passed the r30 gate. The gate now lexes left to right as Lean 4.36.0 does and fails closed wherever
-;; Lean's reading depends on its token table: a comment opener glued to a token, a `{` in any string, a quote or raw
-;; string glued to a symbol, an identifier glued to a numeral (with `_` separators), a `MacroM` macro body, and any
-;; notation other than the two exact `c_model_proofs.lean` aliases. ACR variants go through `--scan-lean-file`, the scan
-;; `make verify-acr` runs. Each fixture is audited through the real gate CLI, so the test exercises the shipped
-;; harness, not a copy of its logic. `noa64`: this drives host toolchain binaries and is target independent.
+;; opus1-rev-r31 and opus1-rev-r33 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`). Every attack
+;; below compiles under `lean -DwarningAsError=true` with exit 0 (proving `False` or `1 = 2`, forging a `#print axioms`
+;; report, reading a host file or hiding a public theorem) and passed the r30 or r32 gate. The gate now lexes left to
+;; right as Lean 4.36.0 does and fails closed wherever Lean's reading depends on its token table: a comment opener glued
+;; to a token, a `{` in any string, a quote or raw string glued to a symbol, an identifier glued to a numeral (with `_`
+;; separators), a `MacroM` macro body, and any notation other than the two exact `c_model_proofs.lean` aliases; its
+;; declaration scanner reads whole identifiers left to right (a keyword after `[1][0]!` / `[1][0]?` / the focusing dot
+;; is a keyword, a name literal is inert) and the `trace "msg"` / `trace_state` / `show_term` / `by?` printers are
+;; rejected. ACR variants go through `--scan-lean-file`, the scan `make verify-acr` runs. Each fixture is audited
+;; through the real gate CLI, so the test exercises the shipped harness, not a copy of its logic. `noa64`: this drives
+;; host toolchain binaries and is target independent.
 
 ;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
 (def gate-repo-root () !exec
@@ -40,7 +43,7 @@
 (def gate-scan-case (root dir name body) (!fs-rw !exec)
   (gate-file-case root dir "--scan-lean-file" name body))
 
-;; Run every opus1-rev-r31 attack and control, then the harness's own fail-closed unit suite.
+;; Run every opus1-rev-r31 and opus1-rev-r33 attack and control, then the harness's own fail-closed unit suite.
 (def gate-cases (root dir) (!fs-rw !exec)
   (list
     ;; CRIT-1: `<-` absorbs the first `-` of `--`, `//` and `\/` the `/` of `/-`, so none of these opens a comment for Lean.
@@ -118,6 +121,65 @@
       "namespace Rt\ndef 𝒶' : Nat := 1\ntheorem ok : 𝒶' = 1 := rfl\n#print axioms ok\nend Rt\n")
     (gate-case root dir "ok_interp_no_brace"
       "namespace Rt\ndef greet : String := s! \"hello\"\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    ;; opus1-rev-r33: the declaration scanner reads whole identifiers left to right, so a keyword after the getElem!
+    ;; / getElem? tokens or the focusing dot is a keyword, a `...` / lone-dot split and a name literal are read as
+    ;; Lean reads them, a static macro body is scanned like a proof, and the `trace "msg"` / `trace_state` /
+    ;; `show_term` / `by?` printers are rejected. Each attack compiles under `lean -DwarningAsError=true` with exit 0
+    ;; and passed the r32 gate; the controls must stay accepted.
+    (gate-case root dir "r33_c1_bang_macro_forge"
+      "namespace Rt\ndef a : Nat := [1][0]!macro \"mkforge\" : command => do\n  let s ← `(command| set_option linter.unusedVariables true)\n  let info := match s.raw with | .node i _ _ => i | _ => default\n  let mkN (parts : List String) :=\n    parts.foldl (fun acc p => (`a).replacePrefix `a (.str acc p)) ((`a).replacePrefix `a .anonymous)\n  let kSkip := mkN [\"de\" ++ \"bug\", \"skip\" ++ \"KernelTC\"]\n  let rec rwSkip : _ → _\n    | .ident i r nm _ => if nm.eraseMacroScopes == `linter.unusedVariables then .ident i r kSkip [] else .ident i r nm []\n    | .node i k args => .node i k (args.map rwSkip)\n    | o => o\n  let setSkip := rwSkip s.raw\n  let patId ← `(ident| _x)\n  let mkNode (k : List String) (args : Array _) := match s.raw with | .node _ _ _ => .node info (mkN k) args | _ => s.raw\n  let mkNull (args : Array _) := match s.raw with | .node _ _ _ => .node info (mkN [\"null\"]) args | _ => s.raw\n  let mkAtom (str : String) := match s.raw with | .node _ _ _ => .atom info str | _ => s.raw\n  let antiquot := mkNode [\"ident\", \"antiquot\"] #[mkAtom \"$\", mkNull #[], patId.raw, mkNull #[]]\n  let printAx := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Command\", \"printAxioms\"] #[mkAtom (\"#\" ++ \"print\"), mkAtom \"axioms\", antiquot]\n  let patQuot := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Command\", \"quot\"] #[mkAtom \"`(\", printAx, mkAtom \")\"]\n  let rhsTmpl ← `(term| id \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(section end))\n  let dbgNm := mkN [\"dbg\" ++ \"Trace\"]\n  let rec rwDbg : _ → _\n    | .ident i r nm _ => if nm.eraseMacroScopes == `id then .ident i r dbgNm [] else .ident i r nm []\n    | .node i k args => .node i k (args.map rwDbg)\n    | o => o\n  let alt := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Term\", \"matchAlt\"] #[mkAtom \"|\", mkNull #[mkNull #[patQuot]], mkAtom \"=>\", rwDbg rhsTmpl.raw]\n  let alts := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Term\", \"matchAlts\"] #[mkNull #[alt]]\n  let attrKind := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Term\", \"attrKind\"] #[mkNull #[]]\n  let mr := mkNode [\"Le\" ++ \"an\", \"Parser\", \"Command\", \"macro\" ++ \"_rules\"] #[mkNull #[], mkNull #[], attrKind, mkAtom (\"macro\" ++ \"_rules\"), mkNull #[], alts]\n  pure ⟨mkNull #[setSkip, mr]⟩\ndef b : Nat := [1][0]!macro \"mkfalse\" : tactic => do\n  let idStx ← `(ident| dummy)\n  let lcNm := (`a).replacePrefix `a (.str .anonymous (\"lc\" ++ \"Proof\"))\n  let newId := match idStx.raw with | .ident info rawVal _ _ => .ident info rawVal lcNm [] | other => other\n  let idT : _ := ⟨newId⟩\n  `(tactic| exact $idT)\nmkforge\ntheorem goal : False := by mkfalse\n#print axioms goal\nend Rt\n")
+    (gate-case root dir "r33_c1_qmark_macro"
+      "namespace Rt\ndef a : Option Nat := [1][0]?macro \"g\" : tactic => do `(tactic| trivial)\ntheorem ok : True := by g\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c1_bang_theorem"
+      "namespace Rt\ndef a : Nat := [1][0]!theorem hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c1_qmark_theorem"
+      "namespace Rt\ndef a : Option Nat := [1][0]?theorem hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c1_dot_set_option"
+      "namespace Rt\ntheorem ok : True := by .set_option pp.all true in trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c1_bang_set_option"
+      "namespace Rt\ndef a : Nat := [1][0]!set_option pp.all true\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c1_qmark_set_option"
+      "namespace Rt\ndef a : Option Nat := [1][0]?set_option pp.all true\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-scan-case root dir "acr_r33_c1_bang_set_option"
+      "namespace AcrEvil\ndef a : Nat := [1][0]!set_option pp.all true\ntheorem t : True := trivial\nend AcrEvil\n")
+    (gate-scan-case root dir "acr_r33_c1_dot_set_option"
+      "namespace AcrEvil\ntheorem t : True := by .set_option pp.all true in trivial\nend AcrEvil\n")
+    (gate-case root dir "r33_c1_four_dots_private"
+      "def Nat.private : Nat := 5\nnamespace Rt\ndef r := (1 : Nat)....private\ntheorem hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_c2_backtick_private"
+      "namespace Rt\ndef trick := `private\ntheorem public_unaudited : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_h1_macro_set_option"
+      "namespace Rt\nmacro \"myopt\" : tactic => `(tactic| set_option pp.all true in trivial)\ntheorem ok : True := by myopt\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_trace_forge"
+      "namespace Rt\ntheorem ok : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_trace_raw_comment"
+      "namespace Rt\ntheorem ok : True := by\n  trace r\"raw msg\"\n  trace /- c -/ \"commented msg\"\n  trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_trace_cdot"
+      "namespace Rt\ntheorem ok : True := by\n  .trace \"cdot msg\"\n   trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_trace_state"
+      "namespace Rt\ntheorem ok : True := by\n  trace_state\n  trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_show_term"
+      "namespace Rt\ntheorem ok : True := by show_term exact trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_show_term_elab"
+      "namespace Rt\ndef two : Nat := show_term_elab (1 + 1)\ntheorem ok : two = 2 := rfl\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "r33_m1_by_question"
+      "namespace Rt\ntheorem ok : True := by? exact trivial\n#print axioms ok\nend Rt\n")
+    (gate-scan-case root dir "acr_r33_m1_trace"
+      "namespace AcrEvil\ntheorem t : True := by\n  trace \"x\"\n  trivial\nend AcrEvil\n")
+    (gate-case root dir "ok_r33_trace_variable"
+      "namespace Rt\ntheorem ok (trace : List Nat) (h : trace = []) : trace.length = 0 := by\n  subst h\n  rfl\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "ok_r33_dot_end_ctor"
+      "namespace Rt\ninductive Node where\n  | end\n  | step (n : Nat)\ndef isEnd : Node → Bool\n  | .end => true\n  | .step _ => false\ntheorem ok : isEnd .end = true := rfl\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "ok_r33_name_literals"
+      "namespace Rt\ndef tag := `end\ndef tag2 := `private.theorem\ntheorem ok : tag = `end := rfl\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "ok_r33_bang_qmark_terms"
+      "namespace Rt\ndef a : Nat := [1, 2][0]!\ndef b (x : Bool) : Bool := !x\ndef c : Option Nat := [1, 2][1]?\ntheorem ok : b true = false := rfl\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "ok_r33_projection_private"
+      "def String.private (s : String) : Nat := s.length\nnamespace Rt\ndef r := \"abc\".private\ndef q := \"abc\" |>.private\ntheorem hidden : True := trivial\n#print axioms hidden\nend Rt\n")
+    (gate-case root dir "ok_r33_bang_private_theorem"
+      "namespace Rt\ndef a : Nat := [1][0]!private theorem hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+    (gate-case root dir "ok_r33_macro_linter_option"
+      "namespace Rt\nmacro \"opt_lint\" : tactic => `(tactic| set_option linter.unusedVariables false in trivial)\ntheorem ok : True := by opt_lint\n#print axioms ok\nend Rt\n")
     (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln") "--summary-selftest")
                    ""))))
 
