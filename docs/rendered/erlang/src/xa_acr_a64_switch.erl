@@ -307,10 +307,19 @@ xa_acr_a64_poll_ir() ->
         [ret]
     ].
 
-%% Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
-%% Linux AArch64 SYS_madvise = 233.
+%% Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+%% Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
 xa_acr_a64_madvise_ir() ->
-    [[lbl, "rt_acr_madvise"], [movz, 8, 233, 0], [svc, 0], [ret]].
+    [
+        [lbl, "rt_acr_madvise"],
+        [movz, 8, 233, 0],
+        [svc, 0],
+        [ret],
+        [lbl, "rt_acr_sys_mremap"],
+        [movz, 8, 216, 0],
+        [svc, 0],
+        [ret]
+    ].
 
 %% Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
 %% Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.

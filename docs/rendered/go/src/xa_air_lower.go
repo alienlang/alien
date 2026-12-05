@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 899 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5466,7 +5466,8 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		cap_2 := nth(1, data)
 		inTail := nth(2, data)
 		wantMv := nth(3, data)
-		attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
+		xattrs := xaAirLNthOrNil(data, 4)
+		attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 		st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
 		mvRtP := (alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_funcall"))
 		rcnt := xaAirLStRetcnt(st1)
@@ -9525,10 +9526,39 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 					kstk,
 					st,
 				)
+			} else if (alEq(tag, alSym("prim-call-rt")) &&
+				alEqual(nth(0, data), "rt_b_send") &&
+				(argc == 2) &&
+				(!(xaAirLSendMoveKind(nth(1, args), env, st) == nil))) {
+				return xaAirLEvalArgs(
+					args,
+					env,
+					alSym("prim-call-rt"),
+					[]any{
+						"rt_b_send",
+						nth(1, data),
+						inTail,
+						wantMv,
+						[]any{[]any{"send-move", xaAirLSendMoveKind(nth(1, args), env, st)}},
+					},
+					kstk,
+					st,
+				)
 			} else {
 				return xaAirLEvalArgs(args, env, tag, data, kstk, st)
 			}
 		}
+	}
+}
+
+// Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+// metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+func xaAirLSendMoveKind(e any, env any, st any) any {
+	ub := xaAirLUniqExprBase(e, env, st)
+	if (alEqual(ub, "i64-vec") || alEqual(ub, "f64-vec")) {
+		return ub
+	} else {
+		return nil
 	}
 }
 
@@ -11451,19 +11481,23 @@ func xaAirLRegDstsVt(dsts any, op any, facts any, blkId any, idx any, valtbl any
 	}
 }
 
-// Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+// Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+// 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev any, vid any) any {
 	if (i >= n) {
 		return []any{valtbl, valordRev, vid}
 	} else {
-		fields := alTail(alVecRef(insts, i))
-		dsts := alHead(fields)
+		ins := alVecRef(insts, i)
+		ia := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
+		dsts := func() any { if pairp(ia) { return alHead(ia) }; return nil }()
 		if (dsts == nil) {
 			return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, valtbl, valordRev, vid)
 		} else {
-			tail := alTail(fields)
-			op := alHead(tail)
-			facts := alHead(alTail(alTail(tail)))
+			ib := func() any { if pairp(ia) { return alTail(ia) }; return nil }()
+			op := func() any { if pairp(ib) { return alHead(ib) }; return nil }()
+			ic := func() any { if pairp(ib) { return alTail(ib) }; return nil }()
+			id := func() any { if pairp(ic) { return alTail(ic) }; return nil }()
+			facts := func() any { if pairp(id) { return alHead(id) }; return nil }()
 			if (alTail(dsts) == nil) {
 				d := alHead(dsts)
 				dname := alHead(d)
@@ -11478,7 +11512,7 @@ func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev 
 				)
 			} else {
 				st := xaAirLRegDstsVt(dsts, op, facts, blkId, i, valtbl, valordRev, vid)
-				return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, alHead(st), alHead(alTail(st)), nth(2, st))
+				return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, nth(0, st), nth(1, st), nth(2, st))
 			}
 		}
 	}
@@ -11491,11 +11525,15 @@ func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAc
 		return []any{reverse(blkAcc), valtbl, reverse(valordRev), blkidx}
 	} else {
 		rb := alHead(rawBlks)
-		bname := nth(0, rb)
-		bparams := nth(1, rb)
-		instsVec := xaAirListToVec(nth(2, rb))
-		term := nth(3, rb)
-		battrs0 := alHead(alTail(alTail(alTail(alTail(rb)))))
+		r1 := func() any { if pairp(rb) { return alTail(rb) }; return nil }()
+		r2 := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		r3 := func() any { if pairp(r2) { return alTail(r2) }; return nil }()
+		r4 := func() any { if pairp(r3) { return alTail(r3) }; return nil }()
+		bname := func() any { if pairp(rb) { return alHead(rb) }; return nil }()
+		bparams := func() any { if pairp(r1) { return alHead(r1) }; return nil }()
+		instsVec := xaAirListToVec(func() any { if pairp(r2) { return alHead(r2) }; return nil }())
+		term := func() any { if pairp(r3) { return alHead(r3) }; return nil }()
+		battrs0 := alHead(r4)
 		battrs := func() any { if (alTruthy(loophdr) && alEqual(bname, selfTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
 		blk := xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs)
 		nblkidx := alPut(blkidx, bname, blkId)
