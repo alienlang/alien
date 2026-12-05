@@ -3110,15 +3110,23 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
     let bad_body_forms = xa_std_parse_lisp(concat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"));
     let bad_tr_forms = xa_std_parse_lisp(concat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"));
     let bad_decl_forms = xa_std_parse_lisp(concat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"));
+    let mod_src = concat("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n", "(struct xa-t9cm/pt (x i64))\n", "(impl (xa-t9cm/ord xa-t9cm/pt)\n", "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n", "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n", "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n", "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n");
+    let mod_forms = xa_std_parse_lisp(mod_src);
+    let mod_tnames = xat_collect_type_names_loop(mod_forms, None);
+    let mod_tdecls = xat_map_put_list(HashMap::new(), mod_tnames);
     let (ok_ar, ok_names) = xat_collect_arities_loop(ok_forms, HashMap::new(), None, ok_tdecls);
     let (bad_ar, _bn) = xat_collect_arities_loop(bad_body_forms, HashMap::new(), None, HashMap::new());
     let (bad_decl_ar, _dn) = xat_collect_arities_loop(bad_decl_forms, HashMap::new(), None, HashMap::new());
+    let (mod_ar, mod_names) = xat_collect_arities_loop(mod_forms, HashMap::new(), None, mod_tdecls);
     let ok_iss = xat_static_audit(ok_forms, ok_ar);
     let ok_tr = xat_audit_tail_rec(ok_forms);
     let ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None));
     let bad_iss = xat_static_audit(bad_body_forms, bad_ar);
     let bad_tr = xat_audit_tail_rec(bad_tr_forms);
     let bad_decl_iss = xat_static_audit(bad_decl_forms, bad_decl_ar);
+    let mod_iss = xat_static_audit(mod_forms, mod_ar);
+    let mod_tr = xat_audit_tail_rec(mod_forms);
+    let mod_ns = xat_append_list(xat_check_ns_loop(mod_names, None), xat_check_type_ns_loop(mod_tnames, None));
     if (!ok_iss.is_none()) {
         concat("t9c positive static issues: ", string_join(ok_iss, ", "))
     } else if (!ok_tr.is_none()) {
@@ -3133,6 +3141,20 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
         "t9c miscounted the arity of a trait-constrained generic def"
     } else if (member("xa-t9c-cmp", ok_names)).is_none() {
         "t9c dropped a trait method from the namespace audit"
+    } else if (!mod_iss.is_none()) {
+        concat("t9c module-scoped static issues: ", string_join(mod_iss, ", "))
+    } else if (!mod_tr.is_none()) {
+        concat("t9c module-scoped false non-tail: ", head(mod_tr))
+    } else if (!mod_ns.is_none()) {
+        concat("t9c module-scoped false ns: ", head(mod_ns))
+    } else if (member("xa-t9cm/ord", mod_tnames)).is_none() {
+        "t9c dropped the type name of a trait declared inside a module"
+    } else if (!(al_map_get_or(mod_ar, "xa-t9cm/cmp", -1) == 2)) {
+        "t9c miscounted the declared arity of a module trait method"
+    } else if (!(al_map_get_or(mod_ar, "xa-t9cm/max", -1) == 2)) {
+        "t9c miscounted the arity of a module constrained generic def"
+    } else if (member("xa-t9cm/cmp", mod_names)).is_none() {
+        "t9c dropped a module trait method from the namespace audit"
     } else if (member("xa-t9c-cmp:unbound:qq", bad_iss)).is_none() {
         "t9c missed an unbound variable in an impl method body"
     } else if (member("xa-t9c-call:arity:xa-t9c-cmp", bad_iss)).is_none() {
