@@ -1,0 +1,440 @@
+// [Alien pure view (go) | 26 fns, 1 structs | 2 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
+
+// Named record ordered by points first and tag second, showing traits over a user struct type.
+type Score struct {
+	Tag string
+	Pts int64
+}
+
+func makeScore(tag string, pts int64) Score {
+	return Score{Tag: tag, Pts: pts}
+}
+
+// Total order over one type: cmp returns a negative, zero, or positive i64 like strcmp.
+// Alien trait Ord: statically monomorphized, zero runtime dispatch.
+type Ord[A any] interface {
+	cmp(x A, y A) int64
+}
+
+// Rendering of one type to a stable, human-readable string.
+// Alien trait Show: statically monomorphized, zero runtime dispatch.
+type Show[A any] interface {
+	show(x A) string
+}
+
+// Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
+// alone and never on a subtraction that could overflow the 61-bit fixnum range.
+// local
+func i64Cmp(x int64, y int64) int64 {
+	result := func() int64 {
+		if (x < y) {
+			return -1
+		} else if (x > y) {
+			return 1
+		} else {
+			return 0
+		}
+	}()
+	alAssert(((result >= -1) && (result <= 1)), "ensures")
+	return result
+}
+
+func ordI64Cmp(x int64, y int64) int64 {
+	return i64Cmp(x, y)
+}
+
+// Alien impl (Ord i64)
+type OrdI64 struct{}
+
+func (OrdI64) cmp(x int64, y int64) int64 {
+	return ordI64Cmp(x, y)
+}
+
+var _ Ord[int64] = OrdI64{}
+
+func showI64Show(x int64) string {
+	return alStr(x)
+}
+
+// Alien impl (Show i64)
+type ShowI64 struct{}
+
+func (ShowI64) show(x int64) string {
+	return showI64Show(x)
+}
+
+var _ Show[int64] = ShowI64{}
+
+// Compares two strings byte by byte from index i, the loop behind the (Ord str) impl.
+// local
+func strCmpAt(x string, y string, i int64) int64 {
+	// decreases: (alLen(x) - i)
+	alAssert(((i >= 0) && (i <= alLen(x))), "requires")
+	if ((i >= alLen(x)) && (i >= alLen(y))) {
+		return 0
+	} else if (i >= alLen(x)) {
+		return -1
+	} else if (i >= alLen(y)) {
+		return 1
+	} else if (alAt(x, i) < alAt(y, i)) {
+		return -1
+	} else if (alAt(x, i) > alAt(y, i)) {
+		return 1
+	} else {
+		return strCmpAt(x, y, (i + 1))
+	}
+}
+
+func ordStrCmp(x string, y string) int64 {
+	return strCmpAt(x, y, 0)
+}
+
+// Alien impl (Ord str)
+type OrdStr struct{}
+
+func (OrdStr) cmp(x string, y string) int64 {
+	return ordStrCmp(x, y)
+}
+
+var _ Ord[string] = OrdStr{}
+
+func showStrShow(x string) string {
+	return x
+}
+
+// Alien impl (Show str)
+type ShowStr struct{}
+
+func (ShowStr) show(x string) string {
+	return showStrShow(x)
+}
+
+var _ Show[string] = ShowStr{}
+
+func ordScoreCmp(x Score, y Score) int64 {
+	d := cmp(scorePts(x), scorePts(y))
+	if (d == 0) {
+		return cmp(scoreTag(x), scoreTag(y))
+	} else {
+		return d
+	}
+}
+
+// Alien impl (Ord score)
+type OrdScore struct{}
+
+func (OrdScore) cmp(x Score, y Score) int64 {
+	return ordScoreCmp(x, y)
+}
+
+var _ Ord[Score] = OrdScore{}
+
+// Alien resolves trait method cmp statically; this view forwards to the impls.
+func cmp(x any, y any) int64 {
+	if _, ok := x.(int64); ok {
+		return ordI64Cmp(x.(int64), y.(int64))
+	}
+	if _, ok := x.(string); ok {
+		return ordStrCmp(x.(string), y.(string))
+	}
+	return ordScoreCmp(x.(Score), y.(Score))
+}
+
+func showScoreShow(x Score) string {
+	return alCat(scoreTag(x), ":", alStr(scorePts(x)))
+}
+
+// Alien impl (Show score)
+type ShowScore struct{}
+
+func (ShowScore) show(x Score) string {
+	return showScoreShow(x)
+}
+
+var _ Show[Score] = ShowScore{}
+
+// Alien resolves trait method show statically; this view forwards to the impls.
+func show(x any) string {
+	if _, ok := x.(int64); ok {
+		return showI64Show(x.(int64))
+	}
+	if _, ok := x.(string); ok {
+		return showStrShow(x.(string))
+	}
+	return showScoreShow(x.(Score))
+}
+
+// Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares.
+// local
+func revOnto[A any](xs []A, acc []A) []A {
+	if (xs == nil) {
+		return acc
+	} else {
+		return revOnto(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Reverses a list of runs, the same loop one level up, so each merge pass can rebuild in input order.
+// local
+func revRuns[A any](runs [][]A, acc [][]A) [][]A {
+	if (runs == nil) {
+		return acc
+	} else {
+		return revRuns(alTail(runs), alCons(alHead(runs), acc))
+	}
+}
+
+// Merges two Ord-sorted lists into one, accumulating in reverse to stay tail recursive and stable.
+// local
+func mergeOnto[A Ord[A]](xs []A, ys []A, acc []A) []A {
+	if (xs == nil) {
+		return revOnto(acc, ys)
+	} else if (ys == nil) {
+		return revOnto(acc, xs)
+	} else if (cmp(alHead(xs), alHead(ys)) <= 0) {
+		return mergeOnto(alTail(xs), ys, alCons(alHead(xs), acc))
+	} else {
+		return mergeOnto(xs, alTail(ys), alCons(alHead(ys), acc))
+	}
+}
+
+// Wraps one element as a one-element run, the base case every bottom-up merge starts from.
+// local
+func oneRun[A any](x A) []A {
+	return []any{x}
+}
+
+// Seeds the bottom-up sort with one single-element run per input element, in input order.
+// local
+func singletons[A any](xs []A, acc [][]A) [][]A {
+	if (xs == nil) {
+		return revRuns(acc, nil)
+	} else {
+		return singletons(alTail(xs), alCons(oneRun(alHead(xs)), acc))
+	}
+}
+
+// Merges adjacent run pairs once, halving the run count while preserving stability.
+// local
+func mergePass[A Ord[A]](runs [][]A, acc [][]A) [][]A {
+	if (runs == nil) {
+		return revRuns(acc, nil)
+	} else if (alTail(runs) == nil) {
+		return mergePass(alTail(runs), alCons(mergeOnto(alHead(runs), nil, nil), acc))
+	} else {
+		return mergePass(alTail(alTail(runs)), alCons(mergeOnto(alHead(runs), alHead(alTail(runs)), nil), acc))
+	}
+}
+
+// Repeats merge passes until a single run remains, giving O(n log n) merges in O(1) stack.
+// local
+func mergeRounds[A Ord[A]](runs [][]A) []A {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return mergeRounds(mergePass(runs, nil))
+	}
+}
+
+// Stable bottom-up merge sort for any Ord type, specialized per element type with no dispatch.
+func mergeSort[A Ord[A]](xs []A) []A {
+	return mergeRounds(singletons(xs, nil))
+}
+
+// Clamps x into the inclusive lo..hi window of any Ord type, returning one of its three arguments.
+func clamp[A Ord[A]](x A, lo A, hi A) A {
+	result := func() A {
+		if (cmp(x, lo) < 0) {
+			return lo
+		} else if (cmp(x, hi) > 0) {
+			return hi
+		} else {
+			return x
+		}
+	}()
+	alAssert((alEqual(result, x) || alEqual(result, lo) || alEqual(result, hi)), "ensures")
+	return result
+}
+
+// Applies an effect-annotated transform to every element, preserving order and the caller's effect.
+// local
+// !caps: !e
+func mapOnto[A any](f func(A) A, xs []A, acc []A) []A {
+	if (xs == nil) {
+		return revOnto(acc, nil)
+	} else {
+		return mapOnto(f, alTail(xs), alCons(f(alHead(xs)), acc))
+	}
+}
+
+// Sorts first, then maps: one constrained generic that is generic in its element type and its effect.
+// !caps: !e
+func mapSorted[A Ord[A]](f func(A) A, xs []A) []A {
+	return mapOnto(f, mergeSort(xs), nil)
+}
+
+// Joins shown elements with commas, the tail-recursive worker behind render.
+// local
+func showOnto[A Show[A]](xs []A, acc string) string {
+	if (xs == nil) {
+		return acc
+	} else {
+		return showOnto(
+			alTail(xs),
+			func() any { if alEqual(acc, "") { return show(alHead(xs)) }; return alCat(acc, ",", show(alHead(xs))) }(),
+		)
+	}
+}
+
+// Renders any Show list as a single comma-separated line, so every demo row prints identically.
+func render[A Show[A]](xs []A) string {
+	return showOnto(xs, "")
+}
+
+// Doubles a score's points, the pure transform passed to map-sorted at the Score instance.
+// local
+func doublePts(s Score) Score {
+	return makeScore(scoreTag(s), (2 * scorePts(s)))
+}
+
+// Integer sample carrying duplicates and negatives, declared so its element type is inferable.
+// local
+func nums() []int64 {
+	return []any{42, -7, 13, 0, 13, 99, -7}
+}
+
+// String sample carrying a duplicate and a shared prefix, to exercise lexicographic byte order.
+// local
+func fruits() []string {
+	return []any{"pear", "fig", "apple", "fig", "quince"}
+}
+
+// Score roster whose ties on points are broken by tag, exercising both impls of the struct type.
+// local
+func roster() []Score {
+	return []any{makeScore("mu", 30), makeScore("alpha", 12), makeScore("zeta", 30), makeScore("beta", 7)}
+}
+
+// One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+func main() []string {
+	var clampedI64 []int64 = []any{clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)}
+	var clampedStr []string = []any{clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")}
+	var clampedScore []Score = []any{clamp(makeScore("mu", 30), makeScore("beta", 7), makeScore("alpha", 12))}
+	var step func(Score) Score = doublePts
+	return []any{
+		render(mergeSort(nums())),
+		render(mergeSort(fruits())),
+		render(mergeSort(roster())),
+		render(clampedI64),
+		render(clampedStr),
+		render(clampedScore),
+		render(mapSorted(step, roster())),
+	}
+}
+
