@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         and the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -59,6 +59,7 @@
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and depth/length/size bomb timings.
+;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1157,6 +1158,20 @@
     (run-modes repo-dir alien "exp_protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/exp_protobuf_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))))
 
+;; Section dns: zero-caps compile check of exp.dns, its pure suite across all modes and AArch64, and the 100k decode +
+;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
+(def run-dns (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.dns compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/dns.aln"
+            "--bin" (sh/path-join tmp-dir "dns_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_dns --strict-types --caps none" "tests/exp_dns_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_dns" "tests/exp_dns_test.aln")
+    (run-modes repo-dir alien "exp_dns_scale 100k decode+compressed-encode <100 ms & bombs <1 ms" "tests/exp_dns_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "DNS_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1192,8 +1207,9 @@
          (t29 (if (or all-p (equal section "jsonpath")) (run-jsonpath repo-dir alien tmp-dir t28) t28))
          (t30 (if (or all-p (equal section "yaml")) (run-yaml repo-dir alien tmp-dir t29) t29))
          (t31 (if (or all-p (equal section "uri")) (run-uri repo-dir alien tmp-dir t30) t30))
-         (t32 (if (or all-p (equal section "msgpack")) (run-msgpack repo-dir alien tmp-dir t31) t31)))
-    (if (or all-p (equal section "protobuf")) (run-protobuf repo-dir alien tmp-dir t32) t32)))
+         (t32 (if (or all-p (equal section "msgpack")) (run-msgpack repo-dir alien tmp-dir t31) t31))
+         (t33 (if (or all-p (equal section "protobuf")) (run-protobuf repo-dir alien tmp-dir t32) t32)))
+    (if (or all-p (equal section "dns")) (run-dns repo-dir alien tmp-dir t33) t33)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1201,9 +1217,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
