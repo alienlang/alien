@@ -1164,6 +1164,8 @@ func xaAirKindInfoHi(name any) any {
 		return []any{152, 5, -5, -1, true}
 	} else if alEqual(name, "slice") {
 		return []any{200, 5, -5, 19, nil}
+	} else if alEqual(name, "strbuf") {
+		return []any{208, 5, -5, -1, true}
 	} else if alEqual(name, "string") {
 		return []any{16, 2, -2, -1, true}
 	} else if alEqual(name, "symbol") {
@@ -7108,6 +7110,7 @@ func xaAirVKnownSysP(sname any) any {
 		alEqual(sname, "mmap") ||
 		alEqual(sname, "mprotect") ||
 		alEqual(sname, "munmap") ||
+		alEqual(sname, "madvise") ||
 		alEqual(sname, "brk") ||
 		alEqual(sname, "rt_sigaction") ||
 		alEqual(sname, "ioctl") ||
@@ -8777,6 +8780,7 @@ func xaAirVRetGuardKindValidP(k any) any {
 			alEqual(k, "map") ||
 			alEqual(k, "closure") ||
 			alEqual(k, "slice") ||
+			alEqual(k, "strbuf") ||
 			alEqual(k, "pid") ||
 			alEqual(k, "i64-vec") ||
 			alEqual(k, "f64-vec") ||
@@ -12113,7 +12117,7 @@ func xaAirVHdrKindTag(kind any) any {
 	}
 }
 
-// Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+// Validates that an allocation header's low kind byte matches a defined heap object kind.
 func xaAirVHdrKindValidP(kind any) any {
 	return ((kind == 8) ||
 		(kind == 16) ||
@@ -12133,6 +12137,7 @@ func xaAirVHdrKindValidP(kind any) any {
 		(kind == 184) ||
 		(kind == 200) ||
 		(kind == 216) ||
+		(kind == 208) ||
 		(kind == 232) ||
 		(kind == 248))
 }
@@ -12166,6 +12171,8 @@ func xaAirVHdrKindSizeOkP(kind any, sz any) any {
 		return (sz >= 24)
 	} else if (kind == 32) {
 		return (sz >= 40)
+	} else if (kind == 208) {
+		return (sz >= 56)
 	} else if ((kind == 16) ||
 		(kind == 56) ||
 		(kind == 88) ||
@@ -12189,6 +12196,7 @@ func xaAirVHdrKindPrivAllocP(kind any) any {
 		(kind == 168) ||
 		(kind == 176) ||
 		(kind == 200) ||
+		(kind == 208) ||
 		(kind == 232))
 }
 
