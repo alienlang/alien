@@ -6114,6 +6114,15 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-find-byte" | "rt_b_bytes_find_byte" => {
             vec!["rt_b_bytes_find_byte", 3, sym("find")]
         }
+        "bytes-find-byte-in" | "rt_b_bytes_find_byte_in" => {
+            vec!["rt_b_bytes_find_byte_in", 4, sym("find-in")]
+        }
+        "bytes-find-json-special" | "rt_b_bytes_find_json_special" => {
+            vec!["rt_b_bytes_find_json_special", 3, sym("special")]
+        }
+        "bytes-skip-json-ws" | "rt_b_bytes_skip_json_ws" => {
+            vec!["rt_b_bytes_skip_json_ws", 3, sym("json-ws")]
+        }
         "bytes-write-file" | "rt_b_bytes_write_file" => {
             vec!["rt_b_bytes_write_file", 3, sym("write")]
         }
@@ -6164,6 +6173,26 @@ pub fn xaire_byte_indexed(op: Symbol, width: Val, text: String, args: XaaeAnyLis
             (None, vec![sym("trap"), "type", "Expected integer"])
         } else {
             (true, vec![xaire_wrap_arena(bytes_patch_u32(text, i, al_mod(n, 4294967296)), astk)])
+        }
+    } else if (al_eq(op, sym("find-in")) || al_eq(op, sym("special")) || al_eq(op, sym("json-ws"))) {
+        let (ok_end, end) = xaire_deref_mem(head(tail(args)), dgen, mem);
+        if ok_end.is_none() {
+            (None, end)
+        } else if (!al_truthy(xaire_fixnum_p(end))) {
+            (None, vec![sym("trap"), "bounds", "Index out of bounds"])
+        } else if al_eq(op, sym("special")) {
+            (true, vec![bytes_find_json_special(text, i, end)])
+        } else if al_eq(op, sym("json-ws")) {
+            (true, vec![bytes_skip_json_ws(text, i, end)])
+        } else {
+            let (ok_byte, n) = xaire_deref_mem(nth(2, args), dgen, mem);
+            if ok_byte.is_none() {
+                (None, n)
+            } else if (!al_truthy(xaire_fixnum_p(n))) {
+                (None, vec![sym("trap"), "bounds", "Index out of bounds"])
+            } else {
+                (true, vec![bytes_find_byte_in(text, i, end, n)])
+            }
         }
     } else if al_eq(op, sym("find")) {
         let (ok_byte, n) = xaire_deref_mem(head(tail(args)), dgen, mem);
@@ -10322,7 +10351,7 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
         xaire_call_rt("rt_b_vec_ref", vals, st)
     } else if (bname == "vec-set") {
         xaire_call_rt("rt_b_vec_set", vals, st)
-    } else if (bname == "string-eq-at") {
+    } else if ((bname == "string-eq-at") || (bname == "bytes-span-eq")) {
         xaire_call_rt("rt_b_string_eq_at", vals, st)
     } else if (bname == "string-join") {
         xaire_call_rt("rt_b_string_join", vals, st)

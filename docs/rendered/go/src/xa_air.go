@@ -1162,6 +1162,8 @@ func xaAirKindInfoHi(name any) any {
 		return []any{152, 5, -5, -1, true}
 	} else if alEqual(name, "slice") {
 		return []any{200, 5, -5, 19, nil}
+	} else if alEqual(name, "strbuf") {
+		return []any{208, 5, -5, -1, true}
 	} else if alEqual(name, "string") {
 		return []any{16, 2, -2, -1, true}
 	} else if alEqual(name, "symbol") {
@@ -8775,6 +8777,7 @@ func xaAirVRetGuardKindValidP(k any) any {
 			alEqual(k, "map") ||
 			alEqual(k, "closure") ||
 			alEqual(k, "slice") ||
+			alEqual(k, "strbuf") ||
 			alEqual(k, "pid") ||
 			alEqual(k, "i64-vec") ||
 			alEqual(k, "f64-vec") ||

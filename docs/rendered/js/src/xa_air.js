@@ -1102,6 +1102,8 @@ function xaAirKindInfoHi(name) {
     return [152n, 5n, -5n, -1n, true];
   } else if (al_equal(name, "slice")) {
     return [200n, 5n, -5n, 19n, null];
+  } else if (al_equal(name, "strbuf")) {
+    return [208n, 5n, -5n, -1n, true];
   } else if (al_equal(name, "string")) {
     return [16n, 2n, -2n, -1n, true];
   } else if (al_equal(name, "symbol")) {
@@ -8423,22 +8425,25 @@ function xaAirVRetGuardKindValidP(k) {
                         (
                           al_equal(k, "slice") ||
                           (
-                            al_equal(k, "pid") ||
+                            al_equal(k, "strbuf") ||
                             (
-                              al_equal(k, "i64-vec") ||
+                              al_equal(k, "pid") ||
                               (
-                                al_equal(k, "f64-vec") ||
+                                al_equal(k, "i64-vec") ||
                                 (
-                                  al_equal(k, "f32-vec") ||
+                                  al_equal(k, "f64-vec") ||
                                   (
-                                    al_equal(k, "i32-vec") ||
+                                    al_equal(k, "f32-vec") ||
                                     (
-                                      al_equal(k, "u8-vec") ||
+                                      al_equal(k, "i32-vec") ||
                                       (
-                                        al_equal(k, "number") ||
+                                        al_equal(k, "u8-vec") ||
                                         (
-                                          al_equal(k, "bigint") ||
-                                          (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
+                                          al_equal(k, "number") ||
+                                          (
+                                            al_equal(k, "bigint") ||
+                                            (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
+                                          )
                                         )
                                       )
                                     )
