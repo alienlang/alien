@@ -1146,8 +1146,16 @@ function xaBuiltinInfoFfi(name) {
     return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
   } else if (al_equal(name, "ffi-memcpy")) {
     return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+  } else if (al_equal(name, "ffi-find-json-special")) {
+    return [3n, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"];
+  } else if (al_equal(name, "ffi-skip-json-ws")) {
+    return [3n, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"];
   } else if (al_equal(name, "ffi-memset")) {
     return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
+  } else if (al_equal(name, "ffi-span-eq")) {
+    return [3n, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
+  } else if (al_equal(name, "ffi-copy-at")) {
+    return [5n, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
   } else if (al_equal(name, "ffi-read-f64-vec")) {
     return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
   } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
@@ -3756,7 +3764,7 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
       return 1n;
     } else {
       return 0n;
@@ -3767,6 +3775,8 @@ function xaTypBuiltinRetFix(hname, argc) {
     } else {
       return 0n;
     }
+  } else if ((al_equal(argc, 5n) && al_equal(hname, "ffi-copy-at"))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -3774,7 +3784,7 @@ function xaTypBuiltinRetFix(hname, argc) {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 function xaTypBuiltinRetBool(hname, argc) {
-  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
+  if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq")))) {
     return "bool";
   } else if (al_equal(argc, 1n)) {
     if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {

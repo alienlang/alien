@@ -8825,7 +8825,11 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-u8") ||
 				alEqual(nm, "ffi-write-u8") ||
 				alEqual(nm, "ffi-memcpy") ||
+				alEqual(nm, "ffi-copy-at") ||
 				alEqual(nm, "ffi-memset") ||
+				alEqual(nm, "ffi-find-json-special") ||
+				alEqual(nm, "ffi-skip-json-ws") ||
+				alEqual(nm, "ffi-span-eq") ||
 				alEqual(nm, "ffi-read-f64-vec") ||
 				alEqual(nm, "ffi-read-f64-vec-into!") ||
 				alEqual(nm, "ffi-write-f64-vec") ||
