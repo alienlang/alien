@@ -1,0 +1,238 @@
+;;; Real PyArrow format parity, malformed input rejection, and streaming trainer integration.
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+(import exp.ml.featprep :as fp)
+(import exp.ml.parquet :as pq)
+(import exp.ml.parquet_rt :as pr)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.recsys :as rec)
+(import exp.ml.mixed_precision :as mp)
+(import exp.ml.trainer_core :as tc)
+(import exp.ml.trainer :as tr)
+
+;; Fails the gate with the operation context and runtime error.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Checks exact equality without printing binary fixture contents.
+(def- same ((label str) (a any) (b any)) -> bool
+  (if (equal a b) t (error (cat "m12 mismatch: " label))))
+
+;; Exercises f32 packing, all raw numeric widths, and byte/ID preprocessing in one RPC.
+(def- projections () -> (list pq/ColumnProjection)
+  (let ((cfg (f64-vec-from-list '(0.25 -1.0 3.0 1.0 1.0 0.5 0.75 0.001))))
+    (list (pq/project-prep (fp/make-densefeature "x" cfg)) (pq/project-dense "i")
+          (pq/project-raw "x" "x") (pq/project-raw "y" "y") (pq/project-raw "i" "i") (pq/project-raw "id" "id")
+          (pq/project-ids "l64" "l64") (pq/project-ids "l32" "l32")
+          (pq/project-hash "tags" "tags" 'murmur32 (cons 17 0) 1048573)
+          (pq/project-hash "cat name" "cat" 'xxh64 (cons 17 0) 1048573)
+          (pq/project-mod "id" "mod" 1048573)
+          (pq/project-hash "i" "hashid" 'murmur32 (cons 17 0) 1048573))))
+
+;; Verifies the full bytes of a tensor, including int64 extrema and f32 NaN/sign bits.
+(def- tensor-parity! ((sess rt/RtSession) (prefix str) (key str) (x (? ten/Tensor))) -> bool (!io !fs-ro !net !try)
+  (if (null x) (error (cat "missing tensor: " key))
+    (same key (ok key (rt/rt-download-bytes sess (ten/tensor-rt-handle x)))
+          (read-file (cat prefix key)))))
+
+;; Checks projected raw scalars without casting or transferring through an Alien numeric vector.
+(def- scalar-parity! ((sess rt/RtSession) (prefix str) (keys (list str)) (cols (map str ten/Tensor))) -> bool (!io !fs-ro !net !try)
+  (or (null keys)
+      (and (tensor-parity! sess prefix (car keys) (get cols (car keys)))
+           (scalar-parity! sess prefix (cdr keys) cols))))
+
+;; Verifies both relative CSR offsets and every value, including all-empty projected slices.
+(def- csr-parity! ((sess rt/RtSession) (prefix str) (keys (list str)) (cols (map str rec/CsrBag))) -> bool (!io !fs-ro !net !try)
+  (if (null keys) t
+    (let* ((name (car keys))
+           (bag (get cols name)))
+      (and (tensor-parity! sess prefix (cat name "-val") (rec/csrbag-values bag))
+           (tensor-parity! sess prefix (cat name "-off") (rec/csrbag-offsets bag))
+           (csr-parity! sess prefix (cdr keys) cols)))))
+
+;; Reads across file boundaries by actual row count (physical batches are at most seven rows).
+(def- verify-batches! ((sess rt/RtSession) (root str) (file pr/ColumnarFile) (plan pq/ColumnarPlan) (row i64))
+  -> bool (!io !fs-ro !net !try)
+  (let* ((b (ok "read-batch" (pr/columnar-read-batch! file plan row 4)))
+         (n (pr/columnarbatch-rows b)))
+    (if (fx= row 23)
+      (and (same "EOF rows" n 0) (same "EOF handles" (pr/columnarbatch-handles b) nil))
+      (let* ((prefix (sh/path-join root (cat "want-" (str row) "-")))
+             (dense (pr/columnarbatch-dense b))
+             (left (fx- 23 row))
+             (group-left (fx- 7 (fxmod row 7)))
+             (cap (if (fx< left group-left) left group-left))
+             (want (if (fx< cap 4) cap 4)))
+        (same "batch rows" n want)
+        (if (null dense) (error "missing dense matrix")
+          (same "dense shape" (ten/tensor-shape dense) (list n 2)))
+        (tensor-parity! sess prefix "dense" dense)
+        (scalar-parity! sess prefix '("x" "y" "i" "id") (pr/columnarbatch-scalars b))
+        (csr-parity! sess prefix '("l64" "l32" "tags" "cat" "mod" "hashid") (pr/columnarbatch-jagged b))
+        (ok "release batch" (pr/columnar-free-batch! file b))
+        (verify-batches! sess root file plan (fx+ row n))))))
+
+;; Inspects schema, verifies batches, and checks independent batch and reader lifecycles.
+(def- verify-file! ((sess rt/RtSession) (root str) (format sym) (name str)) -> bool (!io !fs-ro !net !try)
+  (let* ((file (ok name (pr/columnar-open! sess format (sh/path-join root name))))
+         (cols (pr/columnarfile-columns file))
+         (plan (ok "plan" (pq/columnar-plan cols (projections)))))
+    (same "schema count" (len cols) 10)
+    (same "schema list" (pq/columnschema-list-p (at cols 4)) t)
+    (same "schema string" (pq/columnschema-name (at cols 7)) "cat name")
+    (same "file rows" (pr/columnarfile-rows file) 23)
+    (same "valid format envelope" (pq/columnar-envelope-valid-p format (read-file (sh/path-join root name))) t)
+    (same "incompatible raw projection" (car (pq/columnar-plan cols (list (pq/project-raw "l64" "bad")))) 'err)
+    (let ((wrong (ok "other layout plan" (pq/columnar-plan (reverse cols) (projections)))))
+      (same "plan from a different schema order" (car (pr/columnar-read-batch! file wrong 0 4)) 'err))
+    (verify-batches! sess root file plan 0)
+    (let ((b (ok "reread first batch" (pr/columnar-read-batch! file plan 0 4))))
+      (ok "close file" (pr/columnar-close! file))
+      (same "stale read" (car (pr/columnar-read-batch! file plan 0 4)) 'err)
+      (tensor-parity! sess (sh/path-join root "want-0-") "dense" (pr/columnarbatch-dense b))
+      (ok "release after close" (pr/columnar-free-batch! file b)))
+    t))
+
+;; Runs the same independent PyArrow parity checks for each requested encoding.
+(def- verify-files! ((sess rt/RtSession) (root str) (format sym) (names (list str))) -> bool (!io !fs-ro !net !try)
+  (or (null names) (and (verify-file! sess root format (car names))
+                       (verify-files! sess root format (cdr names)))))
+
+;; Confirms deterministic error codes, with page errors deferred until projected read.
+(def- expect-error! ((sess rt/RtSession) (root str) (fmt sym) (name str) (col str) (code str)) -> bool (!io !net !try)
+  (let* ((op (pr/columnar-open! sess fmt (sh/path-join root name)))
+         (r (if (eq (car op) 'err) op
+              (let* ((file (cdr op))
+                     (pl (ok "error case plan" (pq/columnar-plan (pr/columnarfile-columns file) (list (pq/project-raw col "x")))))
+                     (batch (pr/columnar-read-batch! file pl 0 4)))
+                (ok "close error-case file" (pr/columnar-close! file))
+                (if (eq (car batch) 'ok) (pr/columnar-free-batch! file (cdr batch)) nil)
+                batch))))
+    (same (cat name " must reject") (and (eq (car r) 'err) (s/contains (cdr r) code)) t)))
+
+;; Exercises perturbed page/footer and Arrow offsets without requiring every mutation to be invalid.
+(def- fuzz-loop! ((sess rt/RtSession) (root str) (i i64) (rejected i64)) -> i64 (!io !net !try)
+  (if (fx= i 64) rejected
+    (let* ((fmt (if (fx= (fxmod i 2) 0) 'parquet 'arrow))
+           (op (pr/columnar-open! sess fmt (sh/path-join root (cat "fuzz-" (str i) "." (str fmt)))))
+           (bad (if (eq (car op) 'err) t
+                  (let* ((f (cdr op))
+                         (plan (pq/columnar-plan (pr/columnarfile-columns f) (projections)))
+                         (bad (if (eq (car plan) 'err) t
+                                (let ((rr (pr/columnar-read-batch! f (cdr plan) 0 4)))
+                                  (if (eq (car rr) 'err) t
+                                    (progn (ok "free changed valid batch" (pr/columnar-free-batch! f (cdr rr))) nil))))))
+                    (ok "close fuzz file" (pr/columnar-close! f))
+                    bad))))
+      (ok "ping after malformed input" (rt/rt-ping sess))
+      (fuzz-loop! sess root (fx+ i 1) (if bad (fx+ rejected 1) rejected)))))
+
+;; Empty files report EOF immediately without allocating projection handles.
+(def- empty-file! ((sess rt/RtSession) (root str) (fmt sym)) -> bool (!io !net !try)
+  (let* ((f (ok "open empty dataset" (pr/columnar-open! sess fmt (sh/path-join root (cat "empty." (str fmt))))))
+         (p (ok "plan empty dataset" (pq/columnar-plan (pr/columnarfile-columns f) (projections))))
+         (b (ok "read empty dataset" (pr/columnar-read-batch! f p 0 1))))
+    (same "empty row count" (pr/columnarfile-rows f) 0)
+    (same "empty batch" (pr/columnarbatch-handles b) nil)
+    (ok "close empty dataset" (pr/columnar-close! f))
+    t))
+
+;; Builds a differentiable scalar loss on daemon-backed trainer inputs.
+(def- mse ((params (map str ten/Tensor)) (b tr/DataBatch) (policy (? mp/AutocastPolicy))) -> ten/Tensor
+  (let* ((d (tr/databatch-dense b))
+         (x (get d "features"))
+         (y (get d "label"))
+         (j (get (tr/databatch-jagged b) "history"))
+         (pred (ops/t-linear x (get params "w") (get params "b")))
+         (diff (ops/t-sub pred y)))
+    (if (and (null policy) (ten/tensor-is-rt-p x) (ten/tensor-is-rt-p (rec/csrbag-values j)))
+      (ops/t-mean (ops/t-mul diff diff) nil nil)
+      (error "trainer input was not daemon-backed"))))
+
+;; Executes train/eval and checkpoint resume without ALNDATA1 or downloaded input tensors.
+(def- train! ((sess rt/RtSession) (root str) (fmt sym) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((f (ok "training file" (pr/columnar-open! sess fmt (sh/path-join root name))))
+         (loader (ok "columnar loader" (tr/columnar-dataloader-open f
+                   (list (pq/project-dense "train_x") (pq/project-raw "train_y" "label")
+                         (pq/project-ids "l64" "history")) "features" 4)))
+         (init (put (put (map) "w" (ten/tensor-from-f32-list '(1 1) '(0.25)))
+                    "b" (ten/tensor-from-f32-list '(1) '(0.0))))
+         (dir (sh/path-join root (cat "checkpoints-" (str fmt))))
+         (lr (tc/lr-cfg-constant 0.1))
+         (cfg (tc/make-trainercfg 2 4 2 1.0 'fp32 1.0 0 2 1 4 0 lr 1 dir ""))
+         (cfg-resume (tc/make-trainercfg 4 4 2 1.0 'fp32 1.0 0 0 1 4 0 lr 1 dir ""))
+         (cfg-all (tc/make-trainercfg 4 4 2 1.0 'fp32 1.0 0 0 1 4 0 lr 1 "" ""))
+         (opt (tr/default-optim-cfg))
+         (first (ok "columnar trainer/checkpoint" (tr/trainer-run! sess cfg opt init loader loader 1 mse mse nil 1 nil)))
+         (resumed (ok "columnar resume" (tr/trainer-run! sess cfg-resume opt init loader loader 1 mse mse nil 1 t)))
+         (all (ok "uninterrupted trainer" (tr/trainer-run! sess cfg-all opt init loader loader 1 mse mse nil 1 nil))))
+    (same "checkpoint row cursor" (tr/trainrunresult-row-cursor first) 14)
+    (same "trained four steps" (tr/trainrunresult-step resumed) 4)
+    (same "training crossed epoch" (tr/trainrunresult-epoch resumed) 1)
+    (same "resume exact weight" (ten/tensor-to-list (get (tr/trainrunresult-params resumed) "w"))
+          (ten/tensor-to-list (get (tr/trainrunresult-params all) "w")))
+    (same "training updated weight" (> (car (ten/tensor-to-list (get (tr/trainrunresult-params resumed) "w"))) 0.25) t)
+    (ok "close training file" (pr/columnar-close! f))
+    t))
+
+;; Runs all data and trainer gates against the caller-selected daemon binary.
+(def- suite! ((sess rt/RtSession) (root str)) -> bool (!io !fs !fs-ro !net !try)
+  (verify-files! sess root 'parquet '("none-0-1.0.parquet" "none-0-2.0.parquet" "none-1-1.0.parquet" "none-1-2.0.parquet"
+                                     "snappy-0-1.0.parquet" "snappy-0-2.0.parquet" "snappy-1-1.0.parquet" "snappy-1-2.0.parquet"))
+  (verify-files! sess root 'arrow '("file.arrow" "stream.arrow" "legacy.arrow"))
+  (print "[OK] 11 PyArrow encodings: byte-exact f32/f64/i32/i64, fused hash/clip/log/zscore, CSR")
+  (empty-file! sess root 'parquet)
+  (empty-file! sess root 'arrow)
+  (same "invalid Parquet envelope" (pq/columnar-envelope-valid-p 'parquet (read-file (sh/path-join root "bad-footer.parquet"))) nil)
+  (same "invalid Arrow envelope" (pq/columnar-envelope-valid-p 'arrow (read-file (sh/path-join root "bad-footer.arrow"))) nil)
+  (expect-error! sess root 'parquet "gzip.parquet" "x" "ERR_UNSUPPORTED")
+  (expect-error! sess root 'parquet "zstd.parquet" "x" "ERR_UNSUPPORTED")
+  (expect-error! sess root 'parquet "delta.parquet" "i" "ERR_UNSUPPORTED")
+  (expect-error! sess root 'arrow "lz4.arrow" "x" "ERR_UNSUPPORTED")
+  (expect-error! sess root 'parquet "bad-page.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "bad-snappy.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "bad-varint.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "bad-level.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'arrow "bad-offset.arrow" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "bad-footer.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'arrow "bad-footer.arrow" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "trunc.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'arrow "trunc.arrow" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'parquet "noise.parquet" "x" "ERR_INVALID_ARG")
+  (expect-error! sess root 'arrow "noise.arrow" "x" "ERR_INVALID_ARG")
+  (let ((n (fuzz-loop! sess root 0 0)))
+    (same "mutations reached validation" (fx> n 0) t)
+    (print (cat "[OK] 15 deterministic rejected inputs; 64 fuzz mutations (" (str n) " rejected), daemon responsive")))
+  (train! sess root 'parquet "snappy-1-2.0.parquet")
+  (train! sess root 'arrow "file.arrow")
+  (same "all batch handles released" (get (ok "runtime INFO" (rt/rt-info sess)) "active_handles") "0")
+  (print "[OK] Parquet/Arrow trainer + eval + exact checkpoint resume; zero live tensor handles")
+  t)
+
+;; Generates fixtures with the optional reference interpreter, then runs the native-only path.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((python (sh/getenv-or "ALIEN_PARQUET_PYTHON" "/usr/bin/python3"))
+         (daemon (sh/getenv-or "ALIEN_PARQUET_DAEMON" "build/alien-ml-rt")))
+    (cond
+      ((not (sh/exec-p python)) (progn (print "[SKIP] m12 PyArrow fixtures: Python interpreter not found") 0))
+      ((null (sh/which "timeout")) (progn (print "[SKIP] m12 PyArrow fixtures: timeout not found") 0))
+      ((not (fx= (at (sh/exec-timeout 20 nil (list python "-c" "import numpy, pyarrow") "") 0) 0))
+       (progn (print "[SKIP] m12 PyArrow fixtures: NumPy or PyArrow not found (set ALIEN_PARQUET_PYTHON)") 0))
+      ((not (sh/exec-p daemon)) (error "m12: build the daemon first"))
+      (t
+       (let* ((root (sh/mktemp-dir "m12-columnar"))
+              (result (xa-try (lambda () -> bool
+                               (let ((r (sh/exec-timeout 60 nil
+                                          (list python "bench/ml/cpu_recsys/bench_parquet_ref.py" "fixture" root) "")))
+                                 (if (not (fx= (at r 0) 0)) (error (at r 2))
+                                   (let* ((sess (ok "start daemon" (rt/rt-start daemon "cpu")))
+                                          (run (xa-try (lambda () -> bool (suite! sess root))))
+                                          (status (ok "stop daemon" (rt/rt-stop sess))))
+                                     (same "daemon exited normally" status 0)
+                                     (if (eq (at run 0) 'ok) t (error (at run 1)))))))))
+              (_clean (sh/rm-rf root)))
+         (if (eq (at result 0) 'ok)
+           (progn (print "M12_PARQUET_STREAM_TEST_OK") 0)
+           (error (at result 1))))))))
