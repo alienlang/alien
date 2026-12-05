@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 82 effectful]
-# effects: sys-exec=34, io=6
+# [Alien pure view (python) | 219 fns, 0 structs | 90 effectful]
+# effects: sys-exec=35, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2277,6 +2277,202 @@ def xar_collect_script_deps(script_path: str, lib_dir: Any) -> XarResult:
         )(al_vec_get_or(info, 0, {})))
     ))
 
+# Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head.
+# local
+def xar_def_kind(hd: Any) -> Any:
+    if (al_eq(hd, sym("def")) or al_eq(hd, sym("defun"))):
+        return sym("pub")
+    elif (al_eq(hd, sym("def-")) or al_eq(hd, sym("defun-local"))):
+        return sym("priv")
+    else:
+        return None
+
+# Return the name a `(def name ...)` or generic `(def (name tvar ...) ...)` form defines, or nil when it has none.
+# local
+def xar_def_name(f: Any) -> Any:
+    if (not pairp(tail(f))):
+        return None
+    else:
+        h = head(tail(f))
+        if symbolp(h):
+            return str(h)
+        elif (pairp(h) and symbolp(head(h))):
+            return str(head(h))
+        else:
+            return None
+
+# Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init.
+# local
+def xar_inert_head_p(hd: Any) -> bool:
+    return (
+        al_bool((not (xar_def_kind(hd) is None))) or
+        (
+            al_eq(hd, sym("defmacro")) or
+            (
+                al_eq(hd, sym("struct")) or
+                (
+                    al_eq(hd, sym("data")) or
+                    (
+                        al_eq(hd, sym("type")) or
+                        (al_eq(hd, sym("export")) or (al_eq(hd, sym("export-c")) or al_eq(hd, sym("extern-c"))))
+                    )
+                )
+            )
+        )
+    )
+
+# True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code.
+# local
+def xar_inert_forms_p(forms: Any) -> bool:
+    if (not pairp(forms)):
+        return al_bool((forms is None))
+    else:
+        f = head(forms)
+        return (
+            (
+                xar_inert_forms_p(tail(forms))
+                if al_truthy(al_or(xar_inert_head_p(head(f)), lambda: al_eq(head(f), sym("import"))))
+                else None
+            )
+            if pairp(f)
+            else None
+        )
+
+# Collect the compiler's export names from an `(export ...)` element list (it applies `str` to every element).
+# local
+def xar_export_names_loop(xs: Any, acc: XarStrList) -> XarStrList:
+    if (not pairp(xs)):
+        return acc
+    else:
+        x = head(xs)
+        return xar_export_names_loop(tail(xs), cons((str(x) if (symbolp(x) or stringp(x)) else ""), acc))
+
+# True when a `(module name ...)` body directly defines xa-cli-main, which stays module-scoped and is never exported.
+# local
+def xar_mod_defines_cli_p(forms: Any) -> bool:
+    if (not pairp(forms)):
+        return None
+    else:
+        f = head(forms)
+        return (
+            True
+            if (pairp(f) and
+                (not (xar_def_kind(head(f)) is None)) and
+                al_equal(xar_def_name(f), "xa-cli-main"))
+            else xar_mod_defines_cli_p(tail(forms))
+        )
+
+# Fold entry-script top-level forms into #(cli-kind cli-in-mod main-def export-names active-p), where active-p
+# marks a form (expression, macro call, defvar, code-running module) that runs or may generate code at init.
+# local
+def xar_entry_scan_loop(forms: Any, cli_kind: Any, cli_in_mod: bool, main_def: bool, exps: XarStrList, active: bool) -> XarVecRes:
+    if (not pairp(forms)):
+        return [cli_kind, cli_in_mod, main_def, exps, active]
+    else:
+        f = head(forms)
+        rest = tail(forms)
+        hd = (head(f) if pairp(f) else None)
+        kind = xar_def_kind(hd)
+        nm = (None if (kind is None) else xar_def_name(f))
+        if (not pairp(f)):
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, main_def, exps, True)
+        elif ((not (kind is None)) and al_equal(nm, "xa-cli-main")):
+            return xar_entry_scan_loop(rest, (sym("pub") if al_eq(cli_kind, sym("pub")) else kind), cli_in_mod, main_def, exps, active)
+        elif ((not (kind is None)) and al_equal(nm, "main")):
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, True, exps, active)
+        elif al_eq(hd, sym("export")):
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, main_def, xar_export_names_loop(tail(f), exps), active)
+        elif al_eq(hd, sym("export-c")):
+            afn = (
+                str(head(tail(tail(f))))
+                if (pairp(tail(f)) and pairp(tail(tail(f))) and symbolp(head(tail(tail(f)))))
+                else ""
+            )
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, main_def, cons(afn, exps), active)
+        elif (al_truthy(xar_inert_head_p(hd)) or al_eq(hd, sym("import"))):
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, main_def, exps, active)
+        elif al_eq(hd, sym("module")):
+            body = (tail(tail(f)) if pairp(tail(f)) else None)
+            return xar_entry_scan_loop(rest, cli_kind, (cli_in_mod if al_truthy(cli_in_mod) else xar_mod_defines_cli_p(body)), main_def, exps, (active if al_truthy(active) else al_bool((not al_truthy(xar_inert_forms_p(body))))))
+        else:
+            return xar_entry_scan_loop(rest, cli_kind, cli_in_mod, main_def, exps, True)
+
+# True when every transitively imported module source parses to declarations only (no init-time code).
+# local
+def xar_mods_inert_p(mods: list[XarVecRes]) -> bool:
+    if (mods is None):
+        return True
+    else:
+        r = try_parse_lisp(al_vec_get_or(head(mods), 2, ""))
+        return (
+            (
+                xar_mods_inert_p(tail(mods))
+                if al_truthy(xar_mods_forms_inert_p(al_vec_get_or(r, 1, None)))
+                else None
+            )
+            if al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok"))
+            else None
+        )
+
+# True when a module file's top-level forms are declarations, imports, or `(module name ...)` forms of declarations.
+# local
+def xar_mods_forms_inert_p(forms: Any) -> bool:
+    if (not pairp(forms)):
+        return al_bool((forms is None))
+    else:
+        f = head(forms)
+        return (
+            (
+                xar_mods_forms_inert_p(tail(forms))
+                if al_truthy(al_or(
+                    xar_inert_head_p(head(f)),
+                    lambda: (
+                        True
+                        if al_eq(head(f), sym("import"))
+                        else (
+                            (xar_inert_forms_p(tail(tail(f))) if pairp(tail(f)) else None)
+                            if al_eq(head(f), sym("module"))
+                            else None
+                        )
+                    )
+                ))
+                else None
+            )
+            if pairp(f)
+            else None
+        )
+
+# Diagnose an entry script whose compiled binary would never call an exported `(def xa-cli-main () ...)`: the
+# runtime then runs only top-level init code and exits 0, so a `main`/private/unexported entry silently does nothing.
+# Returns nil when xa-cli-main is exported, the source does not parse (the compiler reports it), or init code may run
+# (mods-known nil means the imported modules were not resolved, so they may hold init code).
+def xar_entry_diagnostic(label: str, src: str, mods: list[XarVecRes], mods_known: bool) -> Any:
+    r = try_parse_lisp(src)
+    if (not al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok"))):
+        return None
+    else:
+        sc = xar_entry_scan_loop(al_vec_get_or(r, 1, None), None, None, None, None, None)
+        cli_kind = al_vec_get_or(sc, 0, None)
+        exps = al_vec_get_or(sc, 3, None)
+        active = al_vec_get_or(sc, 4, None)
+        listed = xar_str_list_contains_p(exps, "xa-cli-main")
+        pfx = (label + ": ")
+        hint = " (alien-run calls (def xa-cli-main () ...), whose integer result is the exit code)"
+        if (al_eq(cli_kind, sym("pub")) and ((exps is None) or al_truthy(listed))):
+            return None
+        elif al_eq(cli_kind, sym("pub")):
+            return (pfx + "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and" + " the script would exit 0 without running it; add xa-cli-main to the export list")
+        elif al_eq(cli_kind, sym("priv")):
+            return (pfx + "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would" + " exit 0 without running it; define it with def")
+        elif al_truthy(al_vec_get_or(sc, 1, None)):
+            return (pfx + "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;" + " define it at top level")
+        elif (al_truthy(al_vec_get_or(sc, 2, None)) and (not al_truthy(active))):
+            return (pfx + "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;" + " rename main to xa-cli-main" + hint + ", or run: alien --file " + label + " --run main")
+        elif ((not al_truthy(active)) and al_truthy(mods_known) and al_truthy(xar_mods_inert_p(mods))):
+            return (pfx + "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0" + " without running anything; define (def xa-cli-main () ...)" + hint)
+        else:
+            return None
+
 # Append length-framed module name and source byte entries onto the SHA-256 preimage list.
 def xar_key_append_mods(mods: list[XarVecRes], acc: XarStrList) -> XarStrList:
     if (mods is None):
@@ -2373,7 +2569,8 @@ def xar_compute_hint_key_blob(opts: XarOpts, rp1: str, st1: Any, rp2: str, st2: 
 def xar_compute_hint_key(opts: XarOpts, rp1: str, st1: Any, rp2: str, st2: Any, src: str, mods: list[XarVecRes]) -> str:
     return xar_compute_hint_key_blob(opts, rp1, st1, rp2, st2, xar_build_key_body_blob(src, mods))
 
-# Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob.
+# Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+# entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
 # local
 def xar_compute_cache_key_blob(opts: XarOpts, tool_fp: str, body_blob: str) -> str:
     tier = ("O2" if al_truthy(al_map_get_or(opts, "o2", None)) else "O1")
@@ -2384,7 +2581,7 @@ def xar_compute_cache_key_blob(opts: XarOpts, tool_fp: str, body_blob: str) -> s
     fast_k = ("1" if al_truthy(al_map_get_or(opts, "fast", None)) else "0")
     shake_k = ("1" if al_truthy(al_map_get_or(opts, "shake", None)) else "0")
     parts = [
-        "alien-run-v2\n",
+        "alien-run-v3\n",
         "tier:",
         str(al_len(tier)),
         ":",
@@ -2424,7 +2621,7 @@ def xar_compute_cache_key_blob(opts: XarOpts, tool_fp: str, body_blob: str) -> s
     ]
     return xar_sha256_hex(bytes_concat(parts))
 
-# Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+# Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 def xar_compute_cache_key(opts: XarOpts, tool_fp: str, src: str, mods: list[XarVecRes]) -> str:
     return xar_compute_cache_key_blob(opts, tool_fp, xar_build_key_body_blob(src, mods))
 
@@ -2699,66 +2896,125 @@ def xar_refresh_hint_best_effort(cache_dir: str, hint_key: Any, full_key: str) -
         else:
             return None
 
-# Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
+# True when the script and every transitively imported module still hash to key after compilation, proving the
+# compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
+# local
+# !caps: (!fs-ro !try)
+def xar_sources_still_match_p(key: str, opts: XarOpts, tool_fp: str, script_path: str, lib_dir: Any) -> bool:
+    dr = xar_collect_script_deps(script_path, lib_dir)
+    return (
+        al_equal(xar_compute_cache_key(opts, tool_fp, al_vec_get_or(tail(dr), 0, ""), al_vec_get_or(tail(dr), 1, None)), key)
+        if al_truthy(head(dr))
+        else None
+    )
+
+# True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
+# local
+def xar_stale_temp_name_p(name: str) -> bool:
+    return (
+        (
+            al_or(
+                string_eq_at(name, 5, "stage."),
+                lambda: al_or(string_eq_at(name, 5, "hint-"), lambda: string_eq_at(name, 5, "owner."))
+            )
+            if al_truthy(string_eq_at(name, 0, ".tmp."))
+            else None
+        )
+        if (al_len(name) > 5)
+        else None
+    )
+
+# Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
+# local
 # !caps: (!fs !exec !try)
-def xar_cache_compile_store(cache_dir: str, key: str, hint_key: Any, cli: str, compiler: str, lib_dir: Any, opts: XarOpts, script_path: str) -> XarVecRes:
+def xar_sweep_stale_loop(cache_dir: str, names: XarStrList, now_sec: int) -> Any:
+    if (names is None):
+        return None
+    else:
+        nm = head(names)
+        if (not al_truthy(xar_stale_temp_name_p(nm))):
+            return xar_sweep_stale_loop(cache_dir, tail(names), now_sec)
+        else:
+            p = xar_path_join(cache_dir, nm)
+            st = xar_try_lstat(p)
+            if ((st is None) or (not ((nth(1, st) + 86400) < now_sec))):
+                return xar_sweep_stale_loop(cache_dir, tail(names), now_sec)
+            elif al_truthy(xar_dir_stat_p(st)):
+                xar_rm_temp_dir(p)
+                return xar_sweep_stale_loop(cache_dir, tail(names), now_sec)
+            else:
+                _u = xa_try((lambda : sys_unlink(p)))
+                return xar_sweep_stale_loop(cache_dir, tail(names), now_sec)
+
+# Best-effort sweep of day-old temporaries left in cache-dir by runs killed mid-compile, timed by the fresh stage dir.
+# local
+# !caps: (!fs !exec !try)
+def xar_sweep_stale_temps(cache_dir: str, stage_dir: str) -> Any:
+    st = xar_try_lstat(stage_dir)
+    r = xa_try((lambda : sys_readdir(cache_dir)))
+    if (al_truthy(xar_dir_stat_p(st)) and al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok"))):
+        return xar_sweep_stale_loop(cache_dir, al_vec_get_or(r, 1, None), nth(1, st))
+    else:
+        return None
+
+# Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
+# hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+# !caps: (!fs !exec !try)
+def xar_cache_compile_store(cache_dir: str, key: str, hint_key: Any, cli: str, compiler: str, lib_dir: Any, opts: XarOpts, script_path: str, tool_fp: str) -> XarVecRes:
     return xar_let_ok_with(e([sym("sys-err"), e]), (stage_dir(xar_mktemp_dir_in(cache_dir, ".tmp.stage")))(), (
-        lambda staged_bin:
+        lambda _sw:
             (
-                lambda staged_sha:
+                lambda staged_bin:
                     (
-                        lambda entry:
+                        lambda staged_sha:
                             (
-                                lambda sidecar:
+                                lambda entry:
                                     (
-                                        lambda cres:
+                                        lambda sidecar:
                                             (
-                                                (xar_rm_temp_dir(stage_dir), cres)[-1]
-                                                if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok")))
-                                                else (
-                                                    (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "compiler succeeded but produced no binary"])[-1]
-                                                    if (not al_truthy(xar_regular_file_p(staged_bin)))
-                                                    else (
-                                                        (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0700 staged script binary"])[-1]
-                                                        if (not al_truthy(xar_ensure_file_mode(staged_bin, 448, "00700")))
-                                                        else (
-                                                            lambda br:
-                                                                (
-                                                                    (xar_rm_temp_dir(stage_dir), [sym("sys-err"), tail(br)])[-1]
-                                                                    if (head(br) is None)
-                                                                    else (
-                                                                        lambda bsha:
-                                                                            (
-                                                                                lambda wr:
-                                                                                    (
-                                                                                        (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to write cache sha256 sidecar"])[-1]
-                                                                                        if (not al_eq(al_vec_get_or(wr, 0, sym("err")), sym("ok")))
-                                                                                        else (
-                                                                                            (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"])[-1]
-                                                                                            if (not al_truthy(xar_ensure_file_mode(staged_sha, 384, "00600")))
-                                                                                            else (
-                                                                                                (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cache sha256 sidecar"])[-1]
-                                                                                                if (not al_truthy(sys_rename(staged_sha, sidecar)))
-                                                                                                else (
-                                                                                                    (xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cached script binary"])[-1]
-                                                                                                    if (not al_truthy(sys_rename(staged_bin, entry)))
-                                                                                                    else (xar_publish_hint_in_stage(stage_dir, cache_dir, hint_key, key), xar_rm_temp_dir(stage_dir), [sym("ok"), entry])[-1]
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                            )(xa_try((lambda : bytes_write_file((bsha + "\n"), staged_sha, 384))))
-                                                                    )(xar_sha256_hex(tail(br)))
-                                                                )
-                                                        )(xar_try_mmap_file(staged_bin))
-                                                    )
-                                                )
-                                            )
-                                    )(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, staged_bin))
-                            )((entry + ".sha256"))
-                    )(xar_path_join(cache_dir, ("script-" + key)))
-            )(xar_path_join(stage_dir, "script.sha256"))
-    )(xar_path_join(stage_dir, "script")))
+                                                lambda cres:
+                                                    ((xar_rm_temp_dir(stage_dir), cres)[-1] if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok"))) else ((xar_rm_temp_dir(stage_dir), [sym("changed"), None])[-1] if (not al_truthy(xar_sources_still_match_p(key, opts, tool_fp, script_path, lib_dir))) else xar_cache_publish_staged(stage_dir, staged_bin, staged_sha, entry, sidecar, cache_dir, hint_key, key)))
+                                            )(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, staged_bin))
+                                    )((entry + ".sha256"))
+                            )(xar_path_join(cache_dir, ("script-" + key)))
+                    )(xar_path_join(stage_dir, "script.sha256"))
+            )(xar_path_join(stage_dir, "script"))
+    )(xar_sweep_stale_temps(cache_dir, stage_dir)))
+
+# Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar, binary, and hint by atomic renames.
+# local
+# !caps: (!fs !exec !try)
+def xar_cache_publish_staged(stage_dir: str, staged_bin: str, staged_sha: str, entry: str, sidecar: str, cache_dir: str, hint_key: Any, key: str) -> XarVecRes:
+    if (not al_truthy(xar_regular_file_p(staged_bin))):
+        xar_rm_temp_dir(stage_dir)
+        return [sym("sys-err"), "compiler succeeded but produced no binary"]
+    elif (not al_truthy(xar_ensure_file_mode(staged_bin, 448, "00700"))):
+        xar_rm_temp_dir(stage_dir)
+        return [sym("sys-err"), "failed to chmod 0700 staged script binary"]
+    else:
+        br = xar_try_mmap_file(staged_bin)
+        if (head(br) is None):
+            xar_rm_temp_dir(stage_dir)
+            return [sym("sys-err"), tail(br)]
+        else:
+            bsha = xar_sha256_hex(tail(br))
+            wr = xa_try((lambda : bytes_write_file((bsha + "\n"), staged_sha, 384)))
+            if (not al_eq(al_vec_get_or(wr, 0, sym("err")), sym("ok"))):
+                xar_rm_temp_dir(stage_dir)
+                return [sym("sys-err"), "failed to write cache sha256 sidecar"]
+            elif (not al_truthy(xar_ensure_file_mode(staged_sha, 384, "00600"))):
+                xar_rm_temp_dir(stage_dir)
+                return [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"]
+            elif (not al_truthy(sys_rename(staged_sha, sidecar))):
+                xar_rm_temp_dir(stage_dir)
+                return [sym("sys-err"), "failed to publish cache sha256 sidecar"]
+            elif (not al_truthy(sys_rename(staged_bin, entry))):
+                xar_rm_temp_dir(stage_dir)
+                return [sym("sys-err"), "failed to publish cached script binary"]
+            else:
+                xar_publish_hint_in_stage(stage_dir, cache_dir, hint_key, key)
+                xar_rm_temp_dir(stage_dir)
+                return [sym("ok"), entry]
 
 # Shield an executable path containing '=' from env's NAME=VALUE argument parser.
 # local
@@ -2830,25 +3086,44 @@ def xar_report_compile_fail(cres: XarVecRes) -> int:
     else:
         return rc
 
+# Entrypoint diagnostic for --no-cache runs, which compile without alien-run's import resolver: when that resolver
+# fails, only the import-independent cases are diagnosed and the compiler still reports the real error.
+# local
+# !caps: (!fs-ro !try)
+def xar_no_cache_entry_diagnostic(script_path: str, lib_dir: Any) -> Any:
+    dr = xar_collect_script_deps(script_path, lib_dir)
+    if al_truthy(head(dr)):
+        return xar_entry_diagnostic(script_path, al_vec_get_or(tail(dr), 0, ""), al_vec_get_or(tail(dr), 1, None), True)
+    else:
+        sr = xar_try_read_file(script_path)
+        if al_truthy(head(sr)):
+            return xar_entry_diagnostic(script_path, tail(sr), None, None)
+        else:
+            return None
+
 # Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
 # !caps: (!io !fs !exec !try)
 def xar_run_no_cache(opts: XarOpts, cli: str, compiler: str, lib_dir: Any) -> int:
     script_path = al_map_get_or(opts, "script", "")
     script_args = al_map_get_or(opts, "script-args", None)
-    return xar_let_ok_with(e(xar_err(e, 1)), tmp_dir(xar_mktemp_dir("alien-run"))(), (
-        lambda tmp_bin:
-            (
-                lambda cres:
-                    (
-                        (xar_rm_temp_dir(tmp_dir), xar_report_compile_fail(cres))[-1]
-                        if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok")))
-                        else (
-                            lambda rc:
-                                (xar_rm_temp_dir(tmp_dir), rc)[-1]
-                        )(xar_run_compiled(tmp_bin, script_path, script_args))
-                    )
-            )(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, tmp_bin))
-    )(xar_path_join(tmp_dir, "script")))
+    diag = xar_no_cache_entry_diagnostic(script_path, lib_dir)
+    if (not (diag is None)):
+        return xar_err(diag, 1)
+    else:
+        return xar_let_ok_with(e(xar_err(e, 1)), tmp_dir(xar_mktemp_dir("alien-run"))(), (
+            lambda tmp_bin:
+                (
+                    lambda cres:
+                        (
+                            (xar_rm_temp_dir(tmp_dir), xar_report_compile_fail(cres))[-1]
+                            if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok")))
+                            else (
+                                lambda rc:
+                                    (xar_rm_temp_dir(tmp_dir), rc)[-1]
+                            )(xar_run_compiled(tmp_bin, script_path, script_args))
+                        )
+                )(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, tmp_bin))
+        )(xar_path_join(tmp_dir, "script")))
 
 # Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
 # !caps: !exec
@@ -3007,6 +3282,12 @@ def xar_try_fast_warm_hit(raw_dir: Any, opts: XarOpts, compiler: str, cli: str, 
 # Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 # !caps: (!io !fs !exec !try)
 def xar_run_cached(opts: XarOpts, cli: str, compiler: str, lib_dir: Any, repo_root: Any, proc_env: Any, proc_st: XarVecRes, mnts: Any) -> int:
+    return xar_run_cached_try(opts, cli, compiler, lib_dir, repo_root, proc_env, proc_st, mnts, 1)
+
+# One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation.
+# local
+# !caps: (!io !fs !exec !try)
+def xar_run_cached_try(opts: XarOpts, cli: str, compiler: str, lib_dir: Any, repo_root: Any, proc_env: Any, proc_st: XarVecRes, mnts: Any, attempt: int) -> int:
     script_path = al_map_get_or(opts, "script", "")
     script_args = al_map_get_or(opts, "script-args", None)
     build_only = al_map_get_or(opts, "build-only", None)
@@ -3042,16 +3323,23 @@ def xar_run_cached(opts: XarOpts, cli: str, compiler: str, lib_dir: Any, repo_ro
                                                                 )(tail(hit))
                                                                 if (not (hit is None))
                                                                 else (
-                                                                    lambda sres:
-                                                                        ((
-                                                                            lambda bin_path:
-                                                                                (
-                                                                                    (print(bin_path), 0)[-1]
-                                                                                    if al_truthy(build_only)
-                                                                                    else xar_run_compiled(bin_path, script_path, script_args)
-                                                                                )
-                                                                        )(al_vec_get_or(sres, 1, "")) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("ok")) else (xar_report_compile_fail(sres) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("err")) else xar_err(al_vec_get_or(sres, 1, "cache compile error"), 1)))
-                                                                )(xar_cache_compile_store(cache_dir, key, hkey, cli, compiler, lib_dir, opts, script_path))
+                                                                    lambda diag:
+                                                                        (
+                                                                            xar_err(diag, 1)
+                                                                            if (not (diag is None))
+                                                                            else (
+                                                                                lambda sres:
+                                                                                    ((
+                                                                                        lambda bin_path:
+                                                                                            (
+                                                                                                (print(bin_path), 0)[-1]
+                                                                                                if al_truthy(build_only)
+                                                                                                else xar_run_compiled(bin_path, script_path, script_args)
+                                                                                            )
+                                                                                    )(al_vec_get_or(sres, 1, "")) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("ok")) else (xar_report_compile_fail(sres) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("err")) else (xar_run_cached_try(opts, cli, compiler, lib_dir, repo_root, proc_env, proc_st, mnts, al_wrap((attempt + 1))) if (al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("changed")) and (attempt < 3)) else (xar_err(("script or imported module sources kept changing during compilation (" + str(attempt) + " attempts); refusing to cache a binary that does not match them"), 1) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("changed")) else xar_err(al_vec_get_or(sres, 1, "cache compile error"), 1)))))
+                                                                            )(xar_cache_compile_store(cache_dir, key, hkey, cli, compiler, lib_dir, opts, script_path, tool_fp))
+                                                                        )
+                                                                )(xar_entry_diagnostic(script_path, src, mods, True))
                                                             )
                                                     )(xar_cache_check(cache_dir, key, proc_st, mnts))
                                             )(xar_make_hint_key(opts, compiler, cli, src, mods))
@@ -3491,6 +3779,191 @@ def xar_st_run_audit_checks(self_exe: str, cli: str, compiler: str, base: XarStr
     ), st21)
     return st22
 
+# Run one entrypoint-diagnostic case and require exit status 1 with diag-sub on stderr and empty stdout.
+# local
+# !caps: (!io !exec)
+def xar_st_entry_rejected_p(base: XarStrList, flags: XarStrList, script: str, diag_sub: str) -> bool:
+    r = xar_st_exec(append(base, append(flags, [script])))
+    return (
+        (
+            xar_str_contains_p(al_vec_get_or(r, 2, ""), diag_sub)
+            if al_equal(al_vec_get_or(r, 1, "x"), "")
+            else None
+        )
+        if al_num_eq(al_vec_get_or(r, 0, 0), 1)
+        else None
+    )
+
+# Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
+# a source edited while it compiles is never cached under the key alien-run hashed, and killed runs' temps are swept.
+# !caps: (!io !fs !exec !try)
+def xar_st_run_entry_checks(cli: str, base: XarStrList, work: str, st0: list[int]) -> list[int]:
+    ep_main = xar_path_join(work, "ep_main.aln")
+    ep_priv = xar_path_join(work, "ep_priv.aln")
+    ep_unexp = xar_path_join(work, "ep_unexported.aln")
+    ep_mod = xar_path_join(work, "ep_module.aln")
+    ep_none = xar_path_join(work, "ep_none.aln")
+    ep_top = xar_path_join(work, "ep_toplevel.aln")
+    ep_call = xar_path_join(work, "ep_main_called.aln")
+    ep_mac = xar_path_join(work, "ep_macro.aln")
+    ep_gen = xar_path_join(work, "ep_generic.aln")
+    ep_cache = xar_path_join(work, "ep_cache")
+    _w1 = write_file(ep_main, "(def main () -> i64 !io (print \"main-ran\") 7)\n")
+    _w2 = write_file(ep_priv, "(def- xa-cli-main () -> i64 !io (print \"priv-ran\") 7)\n")
+    _w3 = write_file(
+        ep_unexp,
+        "(export helper)\n(def helper () 1)\n(def xa-cli-main () -> i64 !io (print \"unexp-ran\") 7)\n"
+    )
+    _w4 = write_file(
+        ep_mod,
+        "(module m (export xa-cli-main) (def xa-cli-main () -> i64 !io (print \"mod-ran\") 7))\n"
+    )
+    _w5 = write_file(ep_none, "(def helper () 1)\n(def run () -> i64 !io (print \"run-ran\") 7)\n")
+    _w6 = write_file(ep_top, "(def helper () 1)\n(print \"top-ran\")\n")
+    _w7 = write_file(ep_call, "(def main () -> i64 !io (print \"called-ran\") 0)\n(main)\n")
+    _w8 = write_file(
+        ep_mac,
+        "(defmacro mk () '(def xa-cli-main () -> i64 !io (print \"macro-ran\") 5))\n(mk)\n"
+    )
+    _w9 = write_file(ep_gen, "(def (xa-cli-main a) () -> i64 !io (print \"generic-ran\") 6)\n")
+    cf = ["--cache-dir", ep_cache]
+    rej_ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            xar_st_entry_rejected_p(base, cf, ep_none, "defines no xa-cli-main entrypoint")
+                            if al_truthy(xar_st_entry_rejected_p(base, cf, ep_mod, "module-scoped"))
+                            else None
+                        )
+                        if al_truthy(xar_st_entry_rejected_p(base, cf, ep_unexp, "omits xa-cli-main"))
+                        else None
+                    )
+                    if al_truthy(xar_st_entry_rejected_p(base, cf, ep_priv, "defined with def- or defun-local"))
+                    else None
+                )
+                if al_truthy(xar_st_entry_rejected_p(base, append(cf, ["--build-only"]), ep_main, "defines main but no xa-cli-main"))
+                else None
+            )
+            if al_truthy(xar_st_entry_rejected_p(base, ["--no-cache"], ep_main, "defines main but no xa-cli-main entrypoint"))
+            else None
+        )
+        if al_truthy(xar_st_entry_rejected_p(base, cf, ep_main, "defines main but no xa-cli-main entrypoint"))
+        else None
+    )
+    r_top = xar_st_exec(append(base, append(cf, [ep_top])))
+    r_call = xar_st_exec(append(base, append(cf, [ep_call])))
+    r_mac = xar_st_exec(append(base, append(cf, [ep_mac])))
+    r_gen = xar_st_exec(append(base, append(cf, [ep_gen])))
+    left = (xar_st_dir_entry_count(ep_cache) if al_truthy(xar_dir_p(ep_cache)) else 0)
+    ok24 = (
+        (
+            al_bool(al_num_eq(al_vec_get_or(r_top, 0, 1), 0)) and
+            (
+                al_equal(al_vec_get_or(r_top, 1, ""), "top-ran\n") and
+                (
+                    al_bool(al_num_eq(al_vec_get_or(r_call, 0, 1), 0)) and
+                    (
+                        al_equal(al_vec_get_or(r_call, 1, ""), "called-ran\n") and
+                        (
+                            al_bool(al_num_eq(al_vec_get_or(r_mac, 0, 1), 5)) and
+                            (
+                                al_equal(al_vec_get_or(r_mac, 1, ""), "macro-ran\n") and
+                                (
+                                    al_bool(al_num_eq(al_vec_get_or(r_gen, 0, 1), 6)) and
+                                    al_equal(al_vec_get_or(r_gen, 1, ""), "generic-ran\n")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if al_truthy(rej_ok)
+        else None
+    )
+    st24 = xar_st_record(ok24, "missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0", (
+        "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run"
+        if al_truthy(ok24)
+        else ("rejected=" + ("ok" if al_truthy(rej_ok) else "FAIL") + " top=" + str(al_vec_get_or(r_top, 0, -1)) + " call=" + str(al_vec_get_or(r_call, 0, -1)) + " macro=" + str(al_vec_get_or(r_mac, 0, -1)) + " generic=" + str(al_vec_get_or(r_gen, 0, -1)) + " cache-entries=" + str(left))
+    ), st0)
+    tt_dir = xar_path_join(work, "toctou")
+    _md = sys_mkdir(tt_dir)
+    tt_script = xar_path_join(tt_dir, "s.aln")
+    tt_cli = xar_path_join(tt_dir, "fakecli")
+    tt_cache = xar_path_join(tt_dir, "cache")
+    v1_src = "(def xa-cli-main () -> i64 !io (print \"v1\") 0)\n"
+    _wv1 = write_file(tt_script, v1_src)
+    _wfc = write_file(
+        tt_cli,
+        ("#!/bin/sh\n" + "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; " + "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n" + "exec \"$XAR_TT_CLI\" \"$@\"\n")
+    )
+    _cfc = sys_exec(["chmod", "755", "--", tt_cli], "")
+    tt_env = ["/usr/bin/env", ("XAR_TT_DIR=" + tt_dir), ("XAR_TT_CLI=" + cli)]
+    tt_cmd = append(tt_env, append(base, ["--cli", tt_cli, "--cache-dir", tt_cache, tt_script]))
+    r25a = xar_st_exec(tt_cmd)
+    _wv2 = write_file(tt_script, v1_src)
+    r25b = xar_st_exec(tt_cmd)
+    ok25 = (
+        al_bool(al_num_eq(al_vec_get_or(r25a, 0, 1), 0)) and
+        (
+            al_equal(al_vec_get_or(r25a, 1, ""), "v2\n") and
+            (
+                al_bool(al_num_eq(al_vec_get_or(r25b, 0, 1), 0)) and
+                al_equal(al_vec_get_or(r25b, 1, ""), "v1\n")
+            )
+        )
+    )
+    st25 = xar_st_record(ok25, "source edited mid-compile is never cached under the pre-edit key", (
+        "edit re-hashed & recompiled; restored source recompiled"
+        if al_truthy(ok25)
+        else ("run1=" + xar_strip_one_nl(al_vec_get_or(r25a, 1, "")) + " run2=" + xar_strip_one_nl(al_vec_get_or(r25b, 1, "")) + " " + al_vec_get_or(r25a, 2, "") + al_vec_get_or(r25b, 2, ""))
+    ), st24)
+    sw_cache = xar_path_join(work, "sweep_cache")
+    sw_script = xar_path_join(work, "sweep_s.aln")
+    _ws1 = write_file(sw_script, "(def xa-cli-main () -> i64 !io (print \"sw1\") 0)\n")
+    r26a = xar_st_exec(append(base, ["--cache-dir", sw_cache, sw_script]))
+    sw_sh = ("set -eu; c=\"$1\"; mkdir -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.stage.NEWX\"; : > \"$c/.tmp.stage.OLDX/script\"; " + ": > \"$c/.tmp.hint-1\"; : > \"$c/.tmp.keep\"; " + "touch -d '2 days ago' -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.hint-1\" \"$c/.tmp.keep\"")
+    r26s = xar_st_exec(["/bin/sh", "-c", sw_sh, "_", sw_cache])
+    _ws2 = write_file(sw_script, "(def xa-cli-main () -> i64 !io (print \"sw2\") 0)\n")
+    r26b = xar_st_exec(append(base, ["--cache-dir", sw_cache, sw_script]))
+    ok26 = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((not (xar_try_lstat(xar_path_join(sw_cache, ".tmp.keep")) is None)))
+                                if al_truthy(xar_dir_p(xar_path_join(sw_cache, ".tmp.stage.NEWX")))
+                                else None
+                            )
+                            if (xar_try_lstat(xar_path_join(sw_cache, ".tmp.hint-1")) is None)
+                            else None
+                        )
+                        if (xar_try_lstat(xar_path_join(sw_cache, ".tmp.stage.OLDX")) is None)
+                        else None
+                    )
+                    if al_equal(al_vec_get_or(r26b, 1, ""), "sw2\n")
+                    else None
+                )
+                if al_num_eq(al_vec_get_or(r26b, 0, 1), 0)
+                else None
+            )
+            if al_num_eq(al_vec_get_or(r26s, 0, 1), 0)
+            else None
+        )
+        if al_num_eq(al_vec_get_or(r26a, 0, 1), 0)
+        else None
+    )
+    st26 = xar_st_record(ok26, "day-old staging dirs/temps of killed runs are swept on the next cold compile", (
+        "stale stage dir & hint temp removed; fresh stage dir kept"
+        if al_truthy(ok26)
+        else ("rc=" + str(al_vec_get_or(r26a, 0, -1)) + "/" + str(al_vec_get_or(r26s, 0, -1)) + "/" + str(al_vec_get_or(r26b, 0, -1)) + " " + al_vec_get_or(r26s, 2, ""))
+    ), st25)
+    return st26
+
 # Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_safety_and_speed(base: XarStrList, work: str, cache_dir: str, st0: list[int]) -> list[int]:
@@ -3641,7 +4114,7 @@ def xar_st_run_safety_and_speed(base: XarStrList, work: str, cache_dir: str, st0
     st13 = xar_st_record(ok13, "fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xar_format_ms(al_vec_get_or(r13_cold, 3, 0)) + "ms, warm=" + xar_format_ms(al_vec_get_or(r13_warm, 3, 0)) + "ms"), st12)
     return st13
 
-# Execute the 20-check built-in self-test suite in an isolated temporary workspace.
+# Execute the 26-check built-in self-test suite in an isolated temporary workspace.
 # !caps: (!io !fs !exec !try)
 def xar_run_self_test(opts: XarOpts, self_exe: str, self_dir: str, mnts: Any) -> int:
     return xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, ["alien"], "alien CLI", "--cli", mnts)))(
@@ -3895,8 +4368,11 @@ def xar_run_self_test(opts: XarOpts, self_exe: str, self_dir: str, mnts: Any) ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 lambda st15s:
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda st_final:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (xar_rm_temp_dir(work), print(("alien-run self-test: " + str(al_vec_get_or(st_final, 0, 0)) + " passed, " + str(al_vec_get_or(st_final, 1, 1)) + " failed")), (0 if al_num_eq(al_vec_get_or(st_final, 1, 1), 0) else 1))[-1]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda st23:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda st_final:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (xar_rm_temp_dir(work), print(("alien-run self-test: " + str(al_vec_get_or(st_final, 0, 0)) + " passed, " + str(al_vec_get_or(st_final, 1, 1)) + " failed")), (0 if al_num_eq(al_vec_get_or(st_final, 1, 1), 0) else 1))[-1]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )(xar_st_run_entry_checks(cli_abs, base, work, st23))
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )(xar_st_run_audit_checks(self_exe, cli_abs, comp_abs, base, work, cache_dir, xar_path_join(work, "fast_hello.aln"), st15s))
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             )(xar_st_record(ok15s, "--strict-types flag parsing, --no-typecheck conflict, and distinct cache key", (
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     "3 distinct tc/no-tc/strict cache keys"

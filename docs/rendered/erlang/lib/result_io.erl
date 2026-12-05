@@ -17,7 +17,7 @@ try_result(Thunk) ->
 try_read_file(Path) ->
     ['let', [[['rio-path#', str], Path]], ['let', [[['rio-res#', [result, str, str]], ['from-try', ['xa-try', [lambda, nil, '->', str, ['read-file', 'rio-path#']]]]]], 'rio-res#']].
 
-%% Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
+%% Reads a GC-managed mmap-file snapshot into Ok string content or Err message on failure (caller needs !fs-ro !try).
 % @macro
 try_mmap_file(Path) ->
     ['let', [[['rio-path#', str], Path]], ['let', [[['rio-res#', [result, str, str]], ['from-try', ['xa-try', [lambda, nil, '->', str, ['mmap-file', 'rio-path#']]]]]], 'rio-res#']].
