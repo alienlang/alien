@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 309 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 310 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_drop_pal_data/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_drop_pal_data/4, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -2161,97 +2161,100 @@ xa_air_rt_apple_sys_pal_name(Sname) ->
             true -> "rt_pal_munmap";
             false -> case (Sname =:= "mprotect") of
                 true -> "rt_pal_mprotect";
-                false -> case (Sname =:= "close") of
-                    true -> "rt_pal_close";
-                    false -> case (Sname =:= "read") of
-                        true -> "rt_pal_read";
-                        false -> case (Sname =:= "write") of
-                            true -> "rt_pal_write";
-                            false -> case (Sname =:= "openat") of
-                                true -> "rt_pal_sys_openat";
-                                false -> case (Sname =:= "exit_group") of
-                                    true -> "rt_pal_exit";
-                                    false -> case (Sname =:= "sched_yield") of
-                                        true -> "rt_pal_sched_yield";
-                                        false -> case (Sname =:= "gettid") of
-                                            true -> "rt_pal_tid";
-                                            false -> case (Sname =:= "getrandom") of
-                                                true -> "rt_pal_sys_getrandom";
-                                                false -> case (Sname =:= "clock_gettime") of
-                                                    true -> "rt_pal_sys_clock_gettime";
-                                                    false -> case (Sname =:= "nanosleep") of
-                                                        true -> "rt_pal_sys_nanosleep";
-                                                        false -> case (Sname =:= "futex") of
-                                                            true -> "rt_pal_sys_futex";
-                                                            false -> case (Sname =:= "fcntl") of
-                                                                true -> "rt_pal_sys_fcntl";
-                                                                false -> case (Sname =:= "socket") of
-                                                                    true -> "rt_pal_socket";
-                                                                    false -> case (Sname =:= "bind") of
-                                                                        true -> "rt_pal_bind";
-                                                                        false -> case (Sname =:= "listen") of
-                                                                            true -> "rt_pal_listen";
-                                                                            false -> case (Sname =:= "accept4") of
-                                                                                true -> "rt_pal_sys_accept4";
-                                                                                false -> case (Sname =:= "connect") of
-                                                                                    true -> "rt_pal_connect";
-                                                                                    false -> case (Sname =:= "sendto") of
-                                                                                        true -> "rt_pal_sendto";
-                                                                                        false -> case (Sname =:= "recvfrom") of
-                                                                                            true -> "rt_pal_recvfrom";
-                                                                                            false -> case (Sname =:= "setsockopt") of
-                                                                                                true -> "rt_pal_setsockopt";
-                                                                                                false -> case (Sname =:= "shutdown") of
-                                                                                                    true -> "rt_pal_shutdown";
-                                                                                                    false -> case (Sname =:= "ppoll") of
-                                                                                                        true -> "rt_pal_sys_ppoll";
-                                                                                                        false -> case (Sname =:= "pipe2") of
-                                                                                                            true -> "rt_pal_sys_pipe2";
-                                                                                                            false -> case (Sname =:= "mkdirat") of
-                                                                                                                true -> "rt_pal_sys_mkdirat";
-                                                                                                                false -> case (Sname =:= "unlinkat") of
-                                                                                                                    true -> "rt_pal_sys_unlinkat";
-                                                                                                                    false -> case (Sname =:= "renameat") of
-                                                                                                                        true -> "rt_pal_sys_renameat";
-                                                                                                                        false -> case (Sname =:= "readlinkat") of
-                                                                                                                            true -> "rt_pal_sys_readlinkat";
-                                                                                                                            false -> case (Sname =:= "getcwd") of
-                                                                                                                                true -> "rt_pal_getcwd";
-                                                                                                                                false -> case (Sname =:= "fchmod") of
-                                                                                                                                    true -> "rt_pal_sys_fchmod";
-                                                                                                                                    false -> case (Sname =:= "fchmodat") of
-                                                                                                                                        true -> "rt_pal_sys_fchmodat";
-                                                                                                                                        false -> case (Sname =:= "wait4") of
-                                                                                                                                            true -> "rt_pal_sys_wait4";
-                                                                                                                                            false -> case (Sname =:= "kill") of
-                                                                                                                                                true -> "rt_pal_sys_kill";
-                                                                                                                                                false -> case (Sname =:= "dup3") of
-                                                                                                                                                    true -> "rt_pal_sys_dup3";
-                                                                                                                                                    false -> case (Sname =:= "ioctl") of
-                                                                                                                                                        true -> "rt_pal_sys_ioctl";
-                                                                                                                                                        false -> case (Sname =:= "rt_sigaction") of
-                                                                                                                                                            true -> "rt_pal_sys_enosys4";
-                                                                                                                                                            false -> case (Sname =:= "prlimit64") of
+                false -> case (Sname =:= "madvise") of
+                    true -> "rt_pal_madvise";
+                    false -> case (Sname =:= "close") of
+                        true -> "rt_pal_close";
+                        false -> case (Sname =:= "read") of
+                            true -> "rt_pal_read";
+                            false -> case (Sname =:= "write") of
+                                true -> "rt_pal_write";
+                                false -> case (Sname =:= "openat") of
+                                    true -> "rt_pal_sys_openat";
+                                    false -> case (Sname =:= "exit_group") of
+                                        true -> "rt_pal_exit";
+                                        false -> case (Sname =:= "sched_yield") of
+                                            true -> "rt_pal_sched_yield";
+                                            false -> case (Sname =:= "gettid") of
+                                                true -> "rt_pal_tid";
+                                                false -> case (Sname =:= "getrandom") of
+                                                    true -> "rt_pal_sys_getrandom";
+                                                    false -> case (Sname =:= "clock_gettime") of
+                                                        true -> "rt_pal_sys_clock_gettime";
+                                                        false -> case (Sname =:= "nanosleep") of
+                                                            true -> "rt_pal_sys_nanosleep";
+                                                            false -> case (Sname =:= "futex") of
+                                                                true -> "rt_pal_sys_futex";
+                                                                false -> case (Sname =:= "fcntl") of
+                                                                    true -> "rt_pal_sys_fcntl";
+                                                                    false -> case (Sname =:= "socket") of
+                                                                        true -> "rt_pal_socket";
+                                                                        false -> case (Sname =:= "bind") of
+                                                                            true -> "rt_pal_bind";
+                                                                            false -> case (Sname =:= "listen") of
+                                                                                true -> "rt_pal_listen";
+                                                                                false -> case (Sname =:= "accept4") of
+                                                                                    true -> "rt_pal_sys_accept4";
+                                                                                    false -> case (Sname =:= "connect") of
+                                                                                        true -> "rt_pal_connect";
+                                                                                        false -> case (Sname =:= "sendto") of
+                                                                                            true -> "rt_pal_sendto";
+                                                                                            false -> case (Sname =:= "recvfrom") of
+                                                                                                true -> "rt_pal_recvfrom";
+                                                                                                false -> case (Sname =:= "setsockopt") of
+                                                                                                    true -> "rt_pal_setsockopt";
+                                                                                                    false -> case (Sname =:= "shutdown") of
+                                                                                                        true -> "rt_pal_shutdown";
+                                                                                                        false -> case (Sname =:= "ppoll") of
+                                                                                                            true -> "rt_pal_sys_ppoll";
+                                                                                                            false -> case (Sname =:= "pipe2") of
+                                                                                                                true -> "rt_pal_sys_pipe2";
+                                                                                                                false -> case (Sname =:= "mkdirat") of
+                                                                                                                    true -> "rt_pal_sys_mkdirat";
+                                                                                                                    false -> case (Sname =:= "unlinkat") of
+                                                                                                                        true -> "rt_pal_sys_unlinkat";
+                                                                                                                        false -> case (Sname =:= "renameat") of
+                                                                                                                            true -> "rt_pal_sys_renameat";
+                                                                                                                            false -> case (Sname =:= "readlinkat") of
+                                                                                                                                true -> "rt_pal_sys_readlinkat";
+                                                                                                                                false -> case (Sname =:= "getcwd") of
+                                                                                                                                    true -> "rt_pal_getcwd";
+                                                                                                                                    false -> case (Sname =:= "fchmod") of
+                                                                                                                                        true -> "rt_pal_sys_fchmod";
+                                                                                                                                        false -> case (Sname =:= "fchmodat") of
+                                                                                                                                            true -> "rt_pal_sys_fchmodat";
+                                                                                                                                            false -> case (Sname =:= "wait4") of
+                                                                                                                                                true -> "rt_pal_sys_wait4";
+                                                                                                                                                false -> case (Sname =:= "kill") of
+                                                                                                                                                    true -> "rt_pal_sys_kill";
+                                                                                                                                                    false -> case (Sname =:= "dup3") of
+                                                                                                                                                        true -> "rt_pal_sys_dup3";
+                                                                                                                                                        false -> case (Sname =:= "ioctl") of
+                                                                                                                                                            true -> "rt_pal_sys_ioctl";
+                                                                                                                                                            false -> case (Sname =:= "rt_sigaction") of
                                                                                                                                                                 true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                false -> case (Sname =:= "getrlimit") of
-                                                                                                                                                                    true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                    false -> case (Sname =:= "prctl") of
-                                                                                                                                                                        true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                        false -> case (Sname =:= "seccomp") of
-                                                                                                                                                                            true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                            false -> case (Sname =:= "close_range") of
+                                                                                                                                                                false -> case (Sname =:= "prlimit64") of
+                                                                                                                                                                    true -> "rt_pal_sys_enosys4";
+                                                                                                                                                                    false -> case (Sname =:= "getrlimit") of
+                                                                                                                                                                        true -> "rt_pal_sys_enosys2";
+                                                                                                                                                                        false -> case (Sname =:= "prctl") of
+                                                                                                                                                                            true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                            false -> case (Sname =:= "seccomp") of
                                                                                                                                                                                 true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                false -> case (Sname =:= "clone") of
-                                                                                                                                                                                    true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                                    false -> case (Sname =:= "execve") of
-                                                                                                                                                                                        true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                        false -> case (Sname =:= "statx") of
-                                                                                                                                                                                            true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                                            false -> case (Sname =:= "newfstatat") of
-                                                                                                                                                                                                true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                                                false -> case (Sname =:= "getdents64") of
-                                                                                                                                                                                                    true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                                    false -> "rt_pal_sys_enosys0"
+                                                                                                                                                                                false -> case (Sname =:= "close_range") of
+                                                                                                                                                                                    true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                                    false -> case (Sname =:= "clone") of
+                                                                                                                                                                                        true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                                        false -> case (Sname =:= "execve") of
+                                                                                                                                                                                            true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                                            false -> case (Sname =:= "statx") of
+                                                                                                                                                                                                true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                                                false -> case (Sname =:= "newfstatat") of
+                                                                                                                                                                                                    true -> "rt_pal_sys_enosys4";
+                                                                                                                                                                                                    false -> case (Sname =:= "getdents64") of
+                                                                                                                                                                                                        true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                                                        false -> "rt_pal_sys_enosys0"
+                                                                                                                                                                                                    end
                                                                                                                                                                                                 end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
@@ -5142,6 +5145,7 @@ xa_air_rt_core_data() ->
         [data, "rt_d_type_map", "string", "map"],
         [data, "rt_d_type_i32v", "string", "i32-vec"],
         [data, "rt_d_type_slice", "string", "slice"],
+        [data, "rt_d_type_strbuf", "string", "strbuf"],
         [data, "rt_d_type_f64", "string", "f64"],
         [data, "rt_d_type_u8v", "string", "u8-vec"],
         [data, "rt_d_type_f64v", "string", "f64-vec"],
@@ -5479,6 +5483,7 @@ xa_air_rt_core_io_err_routines() ->
                         ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
                         ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
                         ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
+                        ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
                         ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
                         ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
                         ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
@@ -11722,6 +11727,18 @@ xa_air_rt_bclo_table() ->
             ["bytes_skip_ws", 2],
             ["bytes_scan_atom", 2],
             ["bytes_find_byte", 3],
+            ["bytes_find_byte_in", 4],
+            ["bytes_find_json_special", 3],
+            ["bytes_skip_json_ws", 3],
+            ["strbuf_new", 1],
+            ["strbufp", 1],
+            ["strbuf_len", 1],
+            ["strbuf_to_str", 1],
+            ["strbuf_clear", 1],
+            ["strbuf_push_byte", 2],
+            ["strbuf_push_str", 2],
+            ["strbuf_push_i64", 2],
+            ["strbuf_push_slice", 4],
             ["bytes_i64_at", 2],
             ["slice", 3],
             ["slicep", 1],
@@ -12525,10 +12542,13 @@ xa_air_rt_pal_data_label_set(Ds, M) ->
         false -> xa_air_rt_pal_data_label_set(al_cdr(Ds), xa_sb_put(al_nth(1, al_car(Ds)), true, M))
     end.
 
-%% Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-%% strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-%% references them, so they never enter a static binary.
-xa_air_rt_drop_pal_data(Forms, PalM, Acc) ->
+%% Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+xa_air_rt_pal_ffi_str_p(Nm) ->
+    ((al_len(Nm) >= 9) andalso (al_sub(Nm, 0, 9) =:= "rt_d_ffi_")).
+
+%% Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+%% targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+xa_air_rt_drop_pal_data(Forms, PalM, KeepFfi, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -12536,11 +12556,13 @@ xa_air_rt_drop_pal_data(Forms, PalM, Acc) ->
             xa_air_rt_drop_pal_data(
                 al_cdr(Forms),
                 PalM,
+                KeepFfi,
                 case ((is_list(F) andalso F =/= []) andalso
                     (xa_air_rt_kw_str(al_car(F)) =:= "data") andalso
                     al_pairp(al_cdr(F)) andalso
                     is_list(al_nth(1, F)) andalso
-                    al_truthy(xa_sb_has_p(al_nth(1, F), PalM))) of
+                    al_truthy(xa_sb_has_p(al_nth(1, F), PalM)) andalso
+                    (not (al_truthy(KeepFfi) andalso al_truthy(xa_air_rt_pal_ffi_str_p(al_nth(1, F)))))) of
                     true -> Acc;
                     false -> al_cons(F, Acc)
                 end
@@ -12595,7 +12617,13 @@ xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, TrimData, Index) 
     end,
     KeptForms0 = xa_air_rt_raw_filter_forms(Forms, Visited, nil),
     KeptForms = case al_truthy(xa_air_rt_static_target_p(Target)) of
-        true -> xa_air_rt_drop_pal_data(KeptForms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), #{}), nil);
+        true ->
+            xa_air_rt_drop_pal_data(
+                KeptForms0,
+                xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), #{}),
+                (not al_null(xa_sb_get("rt_ffi_trap_msg", Visited))),
+                nil
+            );
         false -> KeptForms0
     end,
     Dr = xa_air_rt_split_mod_items(KeptForms, nil, nil),
