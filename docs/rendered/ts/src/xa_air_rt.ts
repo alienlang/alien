@@ -14038,7 +14038,14 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
     ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
     ["ffi_read_i64_vec", 2n, "rt_ffi_read_i64_vec"],
-    ["ffi_write_i64_vec", 3n, "rt_ffi_write_i64_vec"]
+    ["ffi_write_i64_vec", 3n, "rt_ffi_write_i64_vec"],
+    ["ffi_alloc_buf", 1n, "rt_ffi_alloc_buf"],
+    ["ffi_free_buf", 2n, "rt_ffi_free_buf"],
+    ["sys_fd_read_ptr", 3n],
+    ["sys_fd_read_exact_ptr", 3n],
+    ["sys_fd_write_ptr", 3n],
+    ["sys_fd_read_bytes", 2n],
+    ["sys_fd_write_bytes", 4n]
   ], m1);
   return m2;
 }
