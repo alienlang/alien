@@ -1,0 +1,37 @@
+;;; tests/db/verify_txns.aln -- Pure AlienDB transaction & schema refinement contracts
+;;; Verified mechanically by BOTH `build/alien --verify-native` AND `build/alien --verify` (Lean 4, 0 sorry).
+
+;; Pure account debit transition proving non-negative balance and monotonic non-increase.
+(def txn-debit-safe ((bal i64 (>= bal 0)) (amt i64 (>= amt 0)))
+    -> (i64 (and (>= result 0) (<= result bal)))
+  (if (> amt bal) bal (- bal amt)))
+
+;; Pure bounded credit transition proving balance stays inside [bal, cap] with zero 61-bit overflow.
+(def txn-credit-capped ((bal i64 (and (>= bal 0) (<= bal 500000000000000000)))
+                        (amt i64 (and (>= amt 0) (<= amt 500000000000000000)))
+                        (cap i64 (and (>= cap bal) (<= cap 1000000000000000000))))
+    -> (i64 (and (>= result bal) (<= result cap)))
+  (if (> (+ bal amt) cap) cap (+ bal amt)))
+
+;; Pure transfer conservation proof: total balance across source and destination is strictly preserved without fix61 overflow.
+(def txn-transfer-total ((src i64 (and (>= src 0) (<= src 500000000000000000)))
+                         (dst i64 (and (>= dst 0) (<= dst 500000000000000000)))
+                         (amt i64 (and (>= amt 0) (<= amt 500000000000000000))))
+    -> (i64 (= result (+ src dst)))
+  (if (> amt src)
+    (+ src dst)
+    (+ (- src amt) (+ dst amt))))
+
+;; Pure tier clamp enforcing schema CHECK invariant (0 <= tier <= 3).
+(def schema-clamp-tier ((raw i64)) -> (i64 (and (>= result 0) (<= result 3)))
+  (cond
+    ((< raw 0) 0)
+    ((> raw 3) 3)
+    (t raw)))
+
+;; Verified smoke entrypoint exercising all four pure contracts.
+(def main () -> (i64 (>= result 0))
+  (+ (txn-debit-safe 500 120)
+     (+ (txn-credit-capped 100 50 1000)
+        (+ (txn-transfer-total 400 600 150)
+           (schema-clamp-tier 9)))))
