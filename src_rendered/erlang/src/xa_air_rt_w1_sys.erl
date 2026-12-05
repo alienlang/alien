@@ -2991,11 +2991,6 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 ['set!', scan, ['+', scan, 24]],
                                 [
                                     'if',
-                                    ['or', ['u<', ['-', ov1, os], osz], ['u<', ['-', ov1, ns], nsz]],
-                                    ['let', [[pf, i64, ['load-vol', i64, ['i64->ptr', ['and', ov1, -8]], 0]]], ['set!', pf, 0]]
-                                ],
-                                [
-                                    'if',
                                     ['or', ['u<', ['-', ov0, os], osz], ['u<', ['-', ov0, ns], nsz]],
                                     [
                                         'let',
@@ -3864,11 +3859,6 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                     [ov1, i64, [load, i64, ['i64->ptr', scan], 16]]
                                 ],
                                 ['set!', scan, ['+', scan, 24]],
-                                [
-                                    'if',
-                                    ['u<', ['-', ov1, ns], tagged_span],
-                                    ['let', [[pf, i64, ['load-vol', i64, ['i64->ptr', ['and', ov1, -8]], 0]]], ['set!', pf, 0]]
-                                ],
                                 [
                                     'if',
                                     ['u<', ['-', ov0, ns], tagged_span],
@@ -5935,8 +5925,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                                                     'let',
                                                                     [[ndp, ptr, ['i64->ptr', ndst]], [dop, ptr, ['i64->ptr', dobj]]],
                                                                     [store, i64, ndp, 0, dhdr],
-                                                                    [store, i64, ndp, 8, [load, i64, dop, 8]],
-                                                                    [store, i64, ndp, 16, [load, i64, dop, 16]],
+                                                                    [vstore, [vec, i8, 16], ndp, 8, [vload, [vec, i8, 16], dop, 8]],
                                                                     [store, i64, dop, 0, ['or', ndst, 1]],
                                                                     [store, i64, ['i64->ptr', cur_dst], 16, ['or', ndst, 1]],
                                                                     ['set!', cur_dst, ndst],
