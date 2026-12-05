@@ -1474,10 +1474,14 @@ cmd_eval_symbolic(Path) ->
 %%% 6. Workload 3: Parallel Multi-File Batch (Native BEAM Process Pool)
 %%%===================================================================
 
-%% Exact 14 files from SPEC.md (ordered largest-first for optimal makespan).
+%% Exact 18 files from SPEC.md (ordered largest-first for optimal makespan).
 par_batch_files() ->
     [
-        "src/xa_comp_analysis.aln",
+        "src/xa_comp_mac.aln",
+        "src/xa_comp_traits.aln",
+        "src/xa_comp_types.aln",
+        "src/xa_comp_o2.aln",
+        "src/xa_comp_caps.aln",
         "tools/xa_self_test.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_x64.aln",
