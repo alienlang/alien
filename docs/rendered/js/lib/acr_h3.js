@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 105 fns, 8 structs | 24 effectful]
+// [Alien pure view (js) | 114 fns, 8 structs | 24 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -121,7 +121,7 @@ function acr_h3__qintLoop(s, off, acc, shift) {
 /** Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized. */
 /** @param {string} s @param {bigint} off @param {bigint} n @returns {([bigint, bigint] | null)} */
 function acr_h3__qpackDecodeInt(s, off, n) {
-  if ((off >= al_len(s))) {
+  if (((off < 0n) || (off >= al_len(s)) || (n < 1n) || (n > 8n))) {
     return null;
   } else {
     const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
@@ -680,7 +680,7 @@ function acr_h3__settingsValid(s, off, seen) {
       const v = q.quicVlqDecode(s, tail(k));
       if ((v === null)) {
         return null;
-      } else if (((head(k) >= 2n) && (head(k) <= 5n))) {
+      } else if (((head(k) === 0n) || ((head(k) >= 2n) && (head(k) <= 5n)))) {
         return null;
       } else if (seen.has(head(k))) {
         return null;
@@ -987,6 +987,90 @@ function acr_h3__tokenLower(s, i) {
   }
 }
 
+/** True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_h3__tchar(c) {
+  return (((c >= 65n) && (c <= 90n)) ? true : acr_h3__tcharLower(c));
+}
+
+/** True when s[i..] is non-empty and made only of RFC 9110 tchar bytes. */
+// local
+/** @param {string} s @param {bigint} i @returns {boolean} */
+function acr_h3__tokenOk(s, i) {
+  if ((i >= al_len(s))) {
+    return al_bool((i > 0n));
+  } else if (al_truthy(acr_h3__tchar(al_at(s, i)))) {
+    return acr_h3__tokenOk(s, al_wrap((i + 1n)));
+  } else {
+    return null;
+  }
+}
+
+/** True for an ASCII letter (A-Z or a-z). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_h3__alphaP(c) {
+  return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || (al_bool((c >= 97n)) && al_bool((c <= 122n))));
+}
+
+/** True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / "."). */
+// local
+/** @param {string} s @param {bigint} i @returns {boolean} */
+function acr_h3__schemeTail(s, i) {
+  if ((i >= al_len(s))) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if ((al_truthy(acr_h3__alphaP(c)) ||
+      ((c >= 48n) && (c <= 57n)) ||
+      (c === 43n) ||
+      (c === 45n) ||
+      (c === 46n))) {
+      return acr_h3__schemeTail(s, al_wrap((i + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when s is a valid RFC 3986 URI scheme. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_h3__schemeOk(s) {
+  return (
+    (al_len(s) > 0n)
+      ? (al_truthy(acr_h3__alphaP(al_at(s, 0n))) ? acr_h3__schemeTail(s, 1n) : null)
+      : null
+  );
+}
+
+/** True when s contains ASCII space or horizontal tab. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_h3__hasWs(s) {
+  return (al_bool((bytesFindByte(s, 0n, 32n) >= 0n)) || al_bool((bytesFindByte(s, 0n, 9n) >= 0n)));
+}
+
+/** True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment). */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_h3__authorityOk(s) {
+  return (
+    al_bool((al_len(s) > 0n)) &&
+    (
+      al_bool((!al_truthy(acr_h3__hasWs(s)))) &&
+      (
+        al_bool((bytesFindByte(s, 0n, 64n) < 0n)) &&
+        (
+          al_bool((bytesFindByte(s, 0n, 47n) < 0n)) &&
+          (al_bool((bytesFindByte(s, 0n, 63n) < 0n)) && al_bool((bytesFindByte(s, 0n, 35n) < 0n)))
+        )
+      )
+    )
+  );
+}
+
 /** True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers. */
 // local
 /** @param {string} n @returns {boolean} */
@@ -1130,33 +1214,83 @@ function acr_h3__countField(fs, name, acc) {
   }
 }
 
+/** True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1). */
+// local
+/** @param {readonly [string, string][]} fs @returns {boolean} */
+function acr_h3__hostAuthorityOk(fs) {
+  const ac = acr_h3__countField(fs, ":authority", 0n);
+  const hc = acr_h3__countField(fs, "host", 0n);
+  const au = acr_h3__h3HeaderGet(fs, ":authority");
+  const ho = acr_h3__h3HeaderGet(fs, "host");
+  return (
+    (hc <= 1n)
+      ? (
+        al_truthy(((ac === 0n) ? true : acr_h3__authorityOk(au)))
+          ? (
+            (hc === 0n)
+              ? true
+              : (
+                al_truthy(acr_h3__authorityOk(ho))
+                  ? (
+                    al_bool((ac === 0n)) ||
+                    al_equal(acr_h3__lowerLoop(au, 0n, null), acr_h3__lowerLoop(ho, 0n, null))
+                  )
+                  : null
+              )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1). */
+// local
+/** @param {string} m @param {string} sc @param {string} p @returns {boolean} */
+function acr_h3__pathOk(m, sc, p) {
+  const sl = acr_h3__lowerLoop(sc, 0n, null);
+  return (
+    al_bool((al_len(p) > 0n)) &&
+    (
+      al_bool((!al_truthy(acr_h3__hasWs(p)))) &&
+      (
+        al_bool((!(al_equal(sl, "http") || al_equal(sl, "https")))) ||
+        (al_bool((al_at(p, 0n) === 47n)) || (al_equal(m, "OPTIONS") && al_equal(p, "*")))
+      )
+    )
+  );
+}
+
 /**
- * True for a well-formed request header section: valid names, only request pseudo-headers, each at
- * most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+ * True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+ * most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
  */
 // local
 /** @param {readonly [string, string][]} fs @returns {boolean} */
 function acr_h3__requestFieldsOk(fs) {
   const m = acr_h3__h3HeaderGet(fs, ":method");
+  const sc = acr_h3__h3HeaderGet(fs, ":scheme");
+  const p = acr_h3__h3HeaderGet(fs, ":path");
   return (
     al_truthy(acr_h3__fieldsValid(fs, null))
       ? (
         al_truthy(acr_h3__fieldsAllowed(fs, [":method", ":scheme", ":authority", ":path"], null))
           ? (
-            (!(al_equal(m, "")))
+            al_truthy(acr_h3__tokenOk(m, 0n))
               ? (
-                al_equal(m, "CONNECT")
+                al_truthy(acr_h3__hostAuthorityOk(fs))
                   ? (
-                    al_bool((acr_h3__countField(fs, ":scheme", 0n) === 0n)) &&
-                    (
-                      al_bool((acr_h3__countField(fs, ":path", 0n) === 0n)) &&
-                      al_bool((!(al_equal(acr_h3__h3HeaderGet(fs, ":authority"), ""))))
-                    )
+                    al_equal(m, "CONNECT")
+                      ? (
+                        al_bool((acr_h3__countField(fs, ":scheme", 0n) === 0n)) &&
+                        (
+                          al_bool((acr_h3__countField(fs, ":path", 0n) === 0n)) &&
+                          al_bool((acr_h3__countField(fs, ":authority", 0n) === 1n))
+                        )
+                      )
+                      : (al_truthy(acr_h3__schemeOk(sc)) ? acr_h3__pathOk(m, sc, p) : null)
                   )
-                  : (
-                    al_bool((!(al_equal(acr_h3__h3HeaderGet(fs, ":scheme"), "")))) &&
-                    al_bool((!(al_equal(acr_h3__h3HeaderGet(fs, ":path"), ""))))
-                  )
+                  : null
               )
               : null
           )
@@ -1615,10 +1749,14 @@ function acr_h3__controlNext(buf, got, client, last) {
   const st = acr_h3__frameStatus(buf, 0n);
   if ((st < 0n)) {
     return acr_h3__makeH3ctlstep(262n, 0n, -1n, null);
-  } else if (((al_len(buf) > acr_h3__ctlBufMax()) || (acr_h3__declaredLen(buf) > acr_h3__ctlBufMax()))) {
+  } else if ((acr_h3__declaredLen(buf) > acr_h3__ctlBufMax())) {
     return acr_h3__makeH3ctlstep(263n, 0n, -1n, null);
   } else if ((st === 0n)) {
-    return acr_h3__makeH3ctlstep(0n, 0n, -1n, null);
+    if ((al_len(buf) > al_wrap((acr_h3__ctlBufMax() + 16n)))) {
+      return acr_h3__makeH3ctlstep(263n, 0n, -1n, null);
+    } else {
+      return acr_h3__makeH3ctlstep(0n, 0n, -1n, null);
+    }
   } else {
     const r = acr_h3__frameAt(buf, 0n);
     if ((r === null)) {
