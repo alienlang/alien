@@ -302,7 +302,7 @@
          (p (ok "list pressure plan" (pq/columnar-plan cols (list-projections keys))))
          (prefix (sh/path-join root (cat "want-" name "-"))))
     (same "list pressure file rows" (pr/columnarfile-rows f) rows)
-    (if (fx= (len keys) 6)
+    (if (and (fx= want 8192) (fx= (len keys) 6))
       (let* ((b (ok "prime oversized decode caches" (pr/columnar-read-batch! f p 65536 49152))))
         (same "large request still fits output budget" (pr/columnarbatch-rows b) 49152)
         (ok "free oversized batch" (pr/columnar-free-batch! f b))
@@ -323,6 +323,22 @@
                 " (66k x 600), " (str (fx/ small 1000000)) " -> " (str (fx/ large 1000000)) " (140k -> 280k x 6 x 100)"))
     ;; Allow scheduling noise and cache warm-up while rejecting quadratic replay.
     (same "wide list reads scale linearly" (fx< large (fx+ (fx* small 3) 250000000)) t)))
+
+;; Builds the fixture's consecutive list column names in schema order.
+(def- list-keys ((n i64) (keys (list str))) -> (list str)
+  (if (fx= n 0) keys
+    (let ((i (fx- n 1))) (list-keys i (cons (cat "l" (str i)) keys)))))
+
+;; Detects window eviction thrash on narrow batches with many projected lists.
+(def- many-list-gate! ((sess rt/RtSession) (root str)) -> bool (!io !fs-ro !net !try)
+  (let* ((rows 53248)
+         (few (list-pressure! sess root "many-lists" rows 256 (list-keys 6 nil)))
+         (many (list-pressure! sess root "many-lists" rows 256 (list-keys 40 nil)))
+         (few-rate (fx/ few (fx* rows 6)))
+         (many-rate (fx/ many (fx* rows 40))))
+    (print (cat "[OK] PyArrow-exact 20-item list scans (batch 256): " (str few-rate) " -> " (str many-rate)
+                " ns/row/col (6 -> 40 columns)"))
+    (same "40 list projections avoid prefetch thrash" (fx< many-rate (fx* few-rate 3)) t)))
 
 ;; Reads each oversized dictionary independently and checks the decoded row.
 (def- dictionary-row! ((sess rt/RtSession) (f pr/ColumnarFile) (prefix str) (keys (list str)) (row i64))
@@ -428,6 +444,7 @@
   (large-lists! sess root "2.0")
   (print "[OK] default 1,048,576 x 39 and 9,000,000-row single groups streamed; V1/V2 list windows match")
   (list-pressure-gates! sess root)
+  (many-list-gate! sess root)
   (dictionary-pressure! sess root)
   (train! sess root 'parquet "snappy-1-2.0.parquet")
   (train! sess root 'arrow "file.arrow")
