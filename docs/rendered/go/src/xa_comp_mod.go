@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 884 fns, 0 structs | 107 effectful]
+// [Alien pure view (go) | 903 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -19120,7 +19120,18 @@ func xaObjExportCSyms(exps any, acc any) any {
 	}
 }
 
-// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+// Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
+func xaObjCbFnNames(cbs any, acc any) any {
+	if (cbs == nil) {
+		return reverse(acc)
+	} else {
+		afn := stringDowncase(alStr(nth(1, alHead(cbs))))
+		return xaObjCbFnNames(alTail(cbs), alCons(afn, acc))
+	}
+}
+
+// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+// standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
 	cspec := xaParseCapsSpec(capsStr)
@@ -19141,8 +19152,11 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 	mod1 := xaScanTopLoopPre(pforms, mod0)
 	ffi := xaCmodFfi(mod1)
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+	cbs := xaFfiCollectCallbacks(mod1)
 	expRoots := xaObjExportFnNames(exps, nil)
-	stdRoots := xaAppendFast(expRoots, stdRoots0)
+	cbRoots := xaObjCbFnNames(cbs, nil)
+	entRoots := func() any { if (pairp(mtOpts) && (nth(2, mtOpts) == nil)) { return []any{"xa-cli-main", "main"} }; return nil }()
+	stdRoots := xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots0)))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
 	_dead := xaAirCheckDroppedUserFns(mod1u, mod1s)
@@ -19401,16 +19415,21 @@ func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt an
 	}
 }
 
-// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-func xaObjA64EmitTramps(exps any, libPfx any, tgtDesc any, fnLblMap any, acc any) any {
+// Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
+func xaObjA64EmitTrampsOpts(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, acc any) any {
 	if (exps == nil) {
 		return xaObjFlattenIrsRev(reverse(acc), nil)
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-		tir := xaBeA64EmitExportCTrampLbl(d, libPfx, tgtDesc, flbl)
-		return xaObjA64EmitTramps(alTail(exps), libPfx, tgtDesc, fnLblMap, alCons(tir, acc))
+		tir := xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP)
+		return xaObjA64EmitTrampsOpts(alTail(exps), libPfx, tgtDesc, fnLblMap, libP, alCons(tir, acc))
 	}
+}
+
+// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+func xaObjA64EmitTramps(exps any, libPfx any, tgtDesc any, fnLblMap any, acc any) any {
+	return xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, true, acc)
 }
 
 // Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
@@ -19430,6 +19449,47 @@ func xaObjA64RtTramps(appleP any) any {
 	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr()))
 }
 
+// Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+func xaObjNormCbParamsLoop(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		pair := func() any {
+			if (!pairp(p)) {
+				return alCons("a", p)
+			} else if (pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
+				return alCons(alHead(p), alHead(alTail(p)))
+			} else {
+				return p
+			}
+		}()
+		return xaObjNormCbParamsLoop(alTail(ps), alCons(pair, acc))
+	}
+}
+
+// Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+func xaObjNormCbsForX64Loop(cbs any, acc any) any {
+	if (cbs == nil) {
+		return reverse(acc)
+	} else {
+		cb := alHead(cbs)
+		return xaObjNormCbsForX64Loop(
+			alTail(cbs),
+			alCons([]any{nth(0, cb), nth(1, cb), xaObjNormCbParamsLoop(nth(2, cb), nil), nth(3, cb)}, acc),
+		)
+	}
+}
+
+// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+func xaObjX64StandaloneCbEnterIr(tcR15P any) any {
+	if alTruthy(tcR15P) {
+		return []any{[]any{0, "rt_lib_enter"}, []any{1, 0, 15}, []any{21}}
+	} else {
+		return []any{[]any{0, "rt_lib_enter"}, []any{70, 0, 0}, []any{1, 2, 0}, []any{21}}
+	}
+}
+
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any) any {
 	tcR15P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtTcR15P(tgtDesc) })
@@ -19438,7 +19498,8 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
+	cbs := xaFfiCollectCallbacks(cmod0)
+	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	extraRoots := xaObjRtExtraRoots(libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
@@ -19462,11 +19523,13 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
 	trampIr := reverse(xaAirM4bTrampShaniIr(t2))
 	expIr := xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, nil)
-	cbIr := xaBeX64EmitCallbackTramps(xaFfiCollectCallbacks(cmod0), tgtDesc, fnLblMap)
+	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
+	cbEnterIr := func() any { if ((!alTruthy(libP)) && pairp(cbs)) { return xaObjX64StandaloneCbEnterIr(tcR15P) }; return nil }()
 	entryIr := func() any { if alTruthy(libP) { return xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc) }()
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr,
+			cbEnterIr,
 			expIr,
 			cbIr,
 			trampIr,
@@ -19512,7 +19575,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
+	cbs := xaFfiCollectCallbacks(cmod0)
+	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	extraRoots := xaObjRtExtraRoots(libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
@@ -19533,7 +19597,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	initIr := alTail(ipr)
 	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	trampIr := xaObjA64RtTramps(appleP)
-	expIr := xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, nil)
+	expIr := xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, nil)
+	cbIr := xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap)
 	entryIr := func() any {
 		if alTruthy(libP) {
 			return xaBeA64EmitLibLifecycleWrappers(libPfx)
@@ -19547,6 +19612,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		[]any{
 			entryIr,
 			expIr,
+			cbIr,
 			trampIr,
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
@@ -19574,18 +19640,179 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	}
 }
 
-// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+// Find the last '/' index in path string s, or -1 if none.
+func xaObjLastSlashLoop(s any, i any, last any) any {
+	if (i >= alLen(s)) {
+		return last
+	} else {
+		return xaObjLastSlashLoop(
+			s,
+			alWrap((i + 1)),
+			func() any { if (alAt(s, i) == 47) { return i }; return last }(),
+		)
+	}
+}
+
+// Return the filename basename component of a POSIX path.
+func xaObjPathBasename(p any) any {
+	idx := xaObjLastSlashLoop(p, 0, -1)
+	if (idx < 0) {
+		return p
+	} else {
+		return alSub(p, alWrap((idx + 1)), alLen(p))
+	}
+}
+
+// Strip trailing underscores from an identifier string for Clang module naming.
+func xaObjStripTrailUs(s any) any {
+	n := alLen(s)
+	if ((n > 0) && (alAt(s, alWrap((n - 1))) == 95)) {
+		return xaObjStripTrailUs(alSub(s, 0, alWrap((n - 1))))
+	} else {
+		return s
+	}
+}
+
+// Sanitize a filename stem into a valid Clang/Swift module identifier.
+func xaObjSanitizeModnameLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if (c == 46) {
+			return acc
+		} else if (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c == 95)) {
+			return xaObjSanitizeModnameLoop(s, alWrap((i + 1)), n, alCat(acc, alSub(s, i, alWrap((i + 1)))))
+		} else {
+			return xaObjSanitizeModnameLoop(s, alWrap((i + 1)), n, alCat(acc, "_"))
+		}
+	}
+}
+
+// Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+func xaObjPathCompsLoop(p any, i any, seg any, acc any) any {
+	if (i >= alLen(p)) {
+		c := alSub(p, seg, i)
+		return reverse(func() any { if ((alLen(c) == 0) || alEqual(c, ".")) { return acc }; return alCons(c, acc) }())
+	} else if (alAt(p, i) == 47) {
+		c := alSub(p, seg, i)
+		return xaObjPathCompsLoop(
+			p,
+			alWrap((i + 1)),
+			alWrap((i + 1)),
+			func() any { if ((alLen(c) == 0) || alEqual(c, ".")) { return acc }; return alCons(c, acc) }(),
+		)
+	} else {
+		return xaObjPathCompsLoop(p, alWrap((i + 1)), seg, acc)
+	}
+}
+
+// Drop the common leading components of two component lists, returning (rest-a . rest-b).
+func xaObjDropCommon(a any, b any) any {
+	if (pairp(a) && pairp(b) && alEqual(alHead(a), alHead(b))) {
+		return xaObjDropCommon(alTail(a), alTail(b))
+	} else {
+		return alCons(a, b)
+	}
+}
+
+// Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+func xaObjDotdotLoop(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaObjDotdotLoop(alWrap((n - 1)), alCat("../", acc))
+	}
+}
+
+// Join path components with "/".
+func xaObjJoinComps(cs any, acc any) any {
+	if (cs == nil) {
+		return acc
+	} else if (alLen(acc) == 0) {
+		return xaObjJoinComps(alTail(cs), alHead(cs))
+	} else {
+		return xaObjJoinComps(alTail(cs), alCat(acc, alCat("/", alHead(cs))))
+	}
+}
+
+// Return t when string s starts with "/".
+func xaObjAbsPathP(s any) any {
+	return ((alLen(s) > 0) && (alAt(s, 0) == 47))
+}
+
+// Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
+// paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
+func xaObjModmapHdrRef(modmapPath any, hdrPath any) any {
+	mmDir := xaObjPathCompsLoop(modmapPath, 0, 0, nil)
+	mmDir1 := func() any { if pairp(mmDir) { return reverse(alTail(reverse(mmDir))) }; return nil }()
+	hc := xaObjPathCompsLoop(hdrPath, 0, 0, nil)
+	sameAnchor := alEq(xaObjAbsPathP(modmapPath), xaObjAbsPathP(hdrPath))
+	pr := xaObjDropCommon(mmDir1, hc)
+	up := alHead(pr)
+	if (alTruthy(sameAnchor) &&
+		(!(alTruthy(xaSbHasP("..", xaObjListToSet(up, map[any]any{}))))) &&
+		pairp(alTail(pr))) {
+		return xaObjDotdotLoop(xaListLen(up), xaObjJoinComps(alTail(pr), ""))
+	} else {
+		return hdrPath
+	}
+}
+
+// Build a membership set from a string list.
+func xaObjListToSet(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaObjListToSet(alTail(xs), xaSbPut(alHead(xs), true, acc))
+	}
+}
+
+// Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+func xaObjModnameOkP(s any) any {
+	return ((alLen(s) > 0) && (!((alAt(s, 0) >= 48) && (alAt(s, 0) <= 57))))
+}
+
+// Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
+func xaObjModmapName(libPfx any, hdrPath any) any {
+	b := xaObjPathBasename(hdrPath)
+	s0 := xaObjSanitizeModnameLoop(b, 0, alLen(b), "")
+	p0 := func() any { if stringp(libPfx) { return xaObjStripTrailUs(libPfx) }; return "" }()
+	if alTruthy(xaObjModnameOkP(s0)) {
+		return s0
+	} else if alTruthy(xaObjModnameOkP(p0)) {
+		return p0
+	} else {
+		return "AlienModule"
+	}
+}
+
+// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
-func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
+func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
+	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
+	hasHdr := (stringp(hdrPath) && (alLen(hdrPath) > 0))
+	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
+	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
 	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
-	_hdr := func() any { if (stringp(hdrPath) && (alLen(hdrPath) > 0)) { return writeFile(hdrPath, xaFfiEmitHeader(exps, pfx)) }; return nil }()
+	_hdr := func() any { if alTruthy(hasHdr) { return writeFile(hdrPath, xaFfiEmitHeaderExt(exps, exts, pfx)) }; return nil }()
+	_mm := func() any {
+		if alTruthy(hasMm) {
+			return writeFile(
+				modmapPath,
+				xaFfiEmitModulemap(xaObjModmapName(pfx, hdrPath), xaObjModmapHdrRef(modmapPath, hdrPath)),
+			)
+		} else {
+			return nil
+		}
+	}()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
@@ -19612,6 +19839,27 @@ func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx an
 	}()
 	xaObjWriteFile(outObjPath, objBytes)
 	return outObjPath
+}
+
+// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
+// !caps: (!io !fs !try !jit)
+func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
+	return xaCompileAirObjOpts(
+		forms,
+		tgtDesc,
+		outObjPath,
+		libP,
+		libPfx,
+		hdrPath,
+		nil,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+	)
 }
 
 // Skip argv tokens up to and including the first "--" delimiter.
@@ -19674,6 +19922,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(alTail(rest), alPut(opts, "lib-prefix", alHead(rest)))
 		} else if alEqual(a, "--emit-header") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "emit-header", alHead(rest)))
+		} else if alEqual(a, "--emit-modulemap") {
+			return xaObjCliParse(alTail(rest), alPut(opts, "emit-modulemap", alHead(rest)))
 		} else if alEqual(a, "--minos") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "minos", alHead(rest)))
 		} else if alEqual(a, "--sdk-version") {
@@ -19728,6 +19978,7 @@ func xaCompileAirObjCli() any {
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
 	hdr := alGet(opts, "emit-header")
+	modmap := alGet(opts, "emit-modulemap")
 	minos := alGet(opts, "minos")
 	sdk := alGet(opts, "sdk-version")
 	caps := alGet(opts, "caps")
@@ -19735,13 +19986,14 @@ func xaCompileAirObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
-	xaCompileAirObj(
+	xaCompileAirObjOpts(
 		forms,
 		td,
 		outObj,
 		libP,
 		libPfx,
 		hdr,
+		modmap,
 		minos,
 		sdk,
 		caps,

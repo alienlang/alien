@@ -1843,6 +1843,8 @@ func xalCheckExprPureLoop(stk any, ctx any, allowed any, effects any, vmap any, 
 				}
 			} else if ((!(effects == nil)) && alHas(effects, hd)) {
 				return alCons(nil, alCat("purity violation in ", ctx, ": pure code cannot call effectful function ", alStr(hd), " (", alGet(effects, hd), ")"))
+			} else if (alEq(hd, alSym("ffi-callback")) && (!(alHas(bnd, hd)))) {
+				return alCons(nil, alCat("purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"))
 			} else if (alTruthy(xalProperListP(alTail(expr))) &&
 				alTruthy(xalPureBuiltinP(hd)) &&
 				(!(alHas(bnd, hd))) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2164 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2166 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1656,6 +1656,8 @@ func xaBuiltinInfoUnder(name any) any {
 		return []any{2, "rt_b_vec_ref", "rt_clo_vec_ref"}
 	} else if alEqual(name, "__xa_future") {
 		return []any{1, "rt_b_future", "rt_clo_future"}
+	} else if alEqual(name, "__xa_ffi_cb") {
+		return []any{3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"}
 	} else {
 		return nil
 	}
@@ -9803,6 +9805,7 @@ func xaInternalOpNameP(hn any) any {
 		"__xa_future",
 		"__xa_par_vec",
 		"__xa_par_ref",
+		"__xa_ffi_cb",
 	)
 }
 
@@ -20544,37 +20547,83 @@ func xaScanTopRaw(forms any, mod any) any {
 		mod1 := func() any { if pairp(ffi0) { return xaCmodSetFfi(mod0, alCons(reverse(alHead(ffi0)), reverse(alTail(ffi0)))) }; return mod0 }()
 		return xaScanFinishPendingContracts(mod1)
 	} else {
-		f := alHead(forms)
-		rem := alTail(forms)
-		if (pairp(f) &&
-			(alEqual(alHead(f), alSym("__xa_struct_meta")) ||
-				alEqual(alHead(f), alSym("__xa_type_meta")) ||
-				alEqual(alHead(f), alSym("__xa_mod_priv_meta")) ||
-				alEqual(alHead(f), alSym("__xa_std_begin")) ||
-				alEqual(alHead(f), alSym("__xa_std_end")))) {
-			return xaScanTopRaw(rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
-			return xaScanTopRaw(rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_mod_top"))) {
-			return xaScanTopRaw(alCons(nth(2, f), rem), mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("defun"))) {
-			return xaScanDefun(f, nil, rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("defun-local"))) {
-			return xaScanDefun(f, true, rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("export"))) {
-			return xaScanExport(alTail(f), rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("extern-c"))) {
-			return xaScanExternC(f, rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("export-c"))) {
-			return xaScanExportC(f, rem, mod)
-		} else if (pairp(f) && alEqual(alHead(f), alSym("defvar"))) {
-			return xaScanDefvar(f, rem, mod)
+		rw := xaScanCbRewriteTop(alHead(forms))
+		if (!(alTail(rw) == nil)) {
+			return xaScanTopRaw(alCons(alHead(rw), alTail(forms)), xaScanCbNote(alTail(rw), mod))
 		} else {
-			v := alTail(alTail(alTail(mod)))
-			mod2 := xaCmodWithV(mod, alPut(v, 4, alCons(f, alAt(v, 4))))
-			return xaScanTopRaw(rem, mod2)
+			f := alHead(forms)
+			rem := alTail(forms)
+			if (pairp(f) &&
+				(alEqual(alHead(f), alSym("__xa_struct_meta")) ||
+					alEqual(alHead(f), alSym("__xa_type_meta")) ||
+					alEqual(alHead(f), alSym("__xa_mod_priv_meta")) ||
+					alEqual(alHead(f), alSym("__xa_std_begin")) ||
+					alEqual(alHead(f), alSym("__xa_std_end")))) {
+				return xaScanTopRaw(rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
+				return xaScanTopRaw(rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_mod_top"))) {
+				return xaScanTopRaw(alCons(nth(2, f), rem), mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("defun"))) {
+				return xaScanDefun(f, nil, rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("defun-local"))) {
+				return xaScanDefun(f, true, rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("export"))) {
+				return xaScanExport(alTail(f), rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("extern-c"))) {
+				return xaScanExternC(f, rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("export-c"))) {
+				return xaScanExportC(f, rem, mod)
+			} else if (pairp(f) && alEqual(alHead(f), alSym("defvar"))) {
+				return xaScanDefvar(f, rem, mod)
+			} else {
+				v := alTail(alTail(alTail(mod)))
+				mod2 := xaCmodWithV(mod, alPut(v, 4, alCons(f, alAt(v, 4))))
+				return xaScanTopRaw(rem, mod2)
+			}
 		}
 	}
+}
+
+// Rewrites raw `(ffi-callback ...)` forms in the code of top-level form `f` into opaque `__xa_ffi_cb` forms,
+// returning `(new-form . callback-target-names)` (names nil when nothing was rewritten).
+func xaScanCbRewriteTop(f any) any {
+	if (pairp(f) == nil) {
+		return alCons(f, nil)
+	} else if ((alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local"))) &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f)))) {
+		r := xaFfiCbRewriteBody(alTail(alTail(alTail(f))))
+		if (alTail(r) == nil) {
+			return alCons(f, nil)
+		} else {
+			return alCons(alCons(alHead(f), alCons(nth(1, f), alCons(nth(2, f), alHead(r)))), alTail(r))
+		}
+	} else if (alEq(alHead(f), alSym("extern-c")) ||
+		alEq(alHead(f), alSym("export-c")) ||
+		alEq(alHead(f), alSym("export"))) {
+		return alCons(f, nil)
+	} else if alEq(alHead(f), alSym("__xa_mod_top")) {
+		return alCons(f, nil)
+	} else {
+		r := xaFfiCbRewriteBody([]any{f})
+		if (alTail(r) == nil) {
+			return alCons(f, nil)
+		} else {
+			return alCons(alHead(alHead(r)), alTail(r))
+		}
+	}
+}
+
+// Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
+// and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+func xaScanCbNote(afns any, mod any) any {
+	v := alTail(alTail(alTail(mod)))
+	mod1 := xaCmodWithV(mod, alPut(v, 16, xaRevPrepend(afns, alAt(v, 16))))
+	tt := xaCmodTyptbl(mod1)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	return xaCmodSetTyptbl(mod1, []any{ft, xaSbPut(" ?ffi_cb_used", true, st)})
 }
 
 // Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
@@ -21755,6 +21804,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "__xa_recv_deadline") ||
 				alEqual(nm, "__xa_recv_mbox_raw")) {
 				return "actors"
+			} else if alEqual(nm, "__xa_ffi_cb") {
+				return "ffi"
 			} else {
 				return nil
 			}
@@ -22309,6 +22360,8 @@ func xaRefScanLoop(stk any, funs any, vis any, work any) any {
 				hname := alStr(hd)
 				if (alEqual(hname, "quote") || alEqual(hname, "__xa_vec_lit")) {
 					return xaRefScanLoop(rem, funs, vis, work)
+				} else if (alEqual(hname, "__xa_ffi_cb") && pairp(args) && stringp(alHead(args))) {
+					return xaRefScanSym(alHead(args), rem, funs, vis, work)
 				} else if alEqual(hname, "__xa_uniq") {
 					return xaRefScanLoop(
 						func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
@@ -55605,6 +55658,7 @@ func xaFncapMarkAllCloOk(names any, info any, globs any, acc any) any {
 // bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
 func xaCheckFnCapsMod(mod any, checkModP any) any {
 	_ = "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module."
+	_cbv := xaFfiCheckCallbacksEarly(mod)
 	names := xaCmodXcmfunord(mod)
 	funs := xaCmodXcmfuns(mod)
 	globs0 := xaCmodXcmglobs(mod)
