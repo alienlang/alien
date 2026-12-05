@@ -608,6 +608,8 @@ typedef struct {
     /* CR1-W2 begin */
     void *tbe_scratch;
     /* CR1-W2 end */
+    void *hstu_scratch;
+    int hstu_scratch_cap;
     /* CR1-W3 begin */
     void *arena_bind_ptr;
     size_t arena_bind_nbytes;

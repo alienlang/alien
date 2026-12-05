@@ -178,24 +178,24 @@
     (rt/rt-free sess (cdr r))
     (cons (f64/ (f64 (fx- t1 t0)) 1e9) labs)))
 
-;; One Alien round over every (config, param); round 0 also measures recall.
-(def- alien-round ((sess rt/RtSession) (cfgs (list BCfg)) (idxs (map str i64)) (qh i64) (nq i64) (gt i64-vec)
+;; One Alien round over every (config, param) keyed by pfx ("alien/" or "base/"); round 0 measures recall.
+(def- alien-round ((sess rt/RtSession) (pfx str) (cfgs (list BCfg)) (idxs (map str i64)) (qh i64) (nq i64) (gt i64-vec)
                    (gk i64) (warm bool) (samples (map str (list f64))) (recalls (map str f64))) -> (pair (map str (list f64)) (map str f64)) (!io !fs-ro !net !try)
   (if (null cfgs)
     (cons samples recalls)
     (let* ((c (car cfgs))
-           (acc (alien-sweep sess c (map-get-or idxs (bcfg-name c) 0) (bcfg-sweep c) qh nq gt gk warm samples recalls)))
-      (alien-round sess (cdr cfgs) idxs qh nq gt gk warm (car acc) (cdr acc)))))
+           (acc (alien-sweep sess pfx c (map-get-or idxs (bcfg-name c) 0) (bcfg-sweep c) qh nq gt gk warm samples recalls)))
+      (alien-round sess pfx (cdr cfgs) idxs qh nq gt gk warm (car acc) (cdr acc)))))
 
 ;; Sweeps the search parameters of one config.
-(def- alien-sweep ((sess rt/RtSession) (c BCfg) (idx i64) (ps (list i64)) (qh i64) (nq i64) (gt i64-vec) (gk i64)
+(def- alien-sweep ((sess rt/RtSession) (pfx str) (c BCfg) (idx i64) (ps (list i64)) (qh i64) (nq i64) (gt i64-vec) (gk i64)
                    (warm bool) (samples (map str (list f64))) (recalls (map str f64)))
   -> (pair (map str (list f64)) (map str f64)) (!io !fs-ro !net !try)
   (if (null ps)
     (cons samples recalls)
-    (let* ((key (cat "alien/" (bcfg-name c) "/" (str (car ps))))
+    (let* ((key (cat pfx (bcfg-name c) "/" (str (car ps))))
            (r (alien-search sess idx qh nq (alien-params c (car ps)) warm)))
-      (alien-sweep sess c idx (cdr ps) qh nq gt gk warm
+      (alien-sweep sess pfx c idx (cdr ps) qh nq gt gk warm
                    (if warm samples (push-sample samples key (car r)))
                    (if warm (put recalls key (ann/ann-recall-at-k (cdr r) 10 gt gk nq 10)) recalls)))))
 
@@ -250,30 +250,39 @@
          (strx/fmt-f64-1 (f64/ (f64 nq) (pct secs 0.9))) ", "
          (strx/fmt-f64-1 (f64/ (f64 nq) (pct secs 0.1))) "]")))
 
-;; Formats one result table row per (config, param).
+;; Formats one result table row per (config, param), optionally including BEFORE baseline columns.
 (def- report-rows ((cfgs (list BCfg)) (samples (map str (list f64))) (recalls (map str f64)) (nq i64)
-                   (acc (list str))) -> (list str)
+                   (has-base bool) (acc (list str))) -> (list str)
   (if (null cfgs)
     (reverse acc)
     (let ((c (car cfgs)))
-      (report-rows (cdr cfgs) samples recalls nq (sweep-rows c (bcfg-sweep c) samples recalls nq acc)))))
+      (report-rows (cdr cfgs) samples recalls nq has-base (sweep-rows c (bcfg-sweep c) samples recalls nq has-base acc)))))
 
 ;; Prepends one formatted row per sweep point of config c onto acc.
 (def- sweep-rows ((c BCfg) (ps (list i64)) (samples (map str (list f64))) (recalls (map str f64)) (nq i64)
-                  (acc (list str))) -> (list str)
+                  (has-base bool) (acc (list str))) -> (list str)
   (if (null ps)
     acc
     (let* ((p (car ps))
            (ka (cat "alien/" (bcfg-name c) "/" (str p)))
+           (kb (cat "base/" (bcfg-name c) "/" (str p)))
            (kf (cat "faiss/" (bcfg-name c) "/" (str p)))
            (sa (map-get-or samples ka nil))
+           (sb (map-get-or samples kb nil))
            (sf (map-get-or samples kf nil))
-           (ratio (if (or (null sa) (null sf)) "-" (strx/fmt-f64-2 (f64/ (pct sf 0.5) (pct sa 0.5)))))
-           (row (cat "| " (bcfg-name c) " | " (if (eq (bcfg-kind c) 'hnsw) "ef=" "nprobe=") (str p)
-                     " | " (strx/fmt-f64-2 (map-get-or recalls ka 0.0))
-                     " | " (if (null sf) "-" (strx/fmt-f64-2 (map-get-or recalls kf 0.0)))
-                     " | " (qps-cell sa nq) " | " (qps-cell sf nq) " | " ratio " |")))
-      (sweep-rows c (cdr ps) samples recalls nq (cons row acc)))))
+           (ratio-f (if (or (null sa) (null sf)) "-" (strx/fmt-f64-2 (f64/ (pct sf 0.5) (pct sa 0.5)))))
+           (ratio-b (if (or (null sa) (null sb)) "-" (strx/fmt-f64-2 (f64/ (pct sb 0.5) (pct sa 0.5)))))
+           (row (if has-base
+                  (cat "| " (bcfg-name c) " | " (if (eq (bcfg-kind c) 'hnsw) "ef=" "nprobe=") (str p)
+                       " | " (strx/fmt-f64-2 (map-get-or recalls ka 0.0))
+                       " | " (if (null sf) "-" (strx/fmt-f64-2 (map-get-or recalls kf 0.0)))
+                       " | " (qps-cell sb nq) " | " (qps-cell sa nq) " | " (qps-cell sf nq)
+                       " | " ratio-b "x | " ratio-f "x |")
+                  (cat "| " (bcfg-name c) " | " (if (eq (bcfg-kind c) 'hnsw) "ef=" "nprobe=") (str p)
+                       " | " (strx/fmt-f64-2 (map-get-or recalls ka 0.0))
+                       " | " (if (null sf) "-" (strx/fmt-f64-2 (map-get-or recalls kf 0.0)))
+                       " | " (qps-cell sa nq) " | " (qps-cell sf nq) " | " ratio-f " |"))))
+      (sweep-rows c (cdr ps) samples recalls nq has-base (cons row acc)))))
 
 ;; Formats the build-time / memory table rows.
 (def- build-rows ((cfgs (list BCfg)) (ai (map str (pair f64 i64))) (fi (map str (pair f64 i64))) (acc (list str)))
@@ -289,15 +298,19 @@
                              " | " (str (fx/ (cdr a) 1048576)) " | " (if (null f) "-" (str (fx/ (cdr f) 1048576))) " |")
                         acc)))))
 
-;; Runs warmup + reps interleaved rounds.
-(def- rounds ((sess rt/RtSession) (sc BScale) (idxs (map str i64)) (qh i64) (gt i64-vec) (py (? str)) (dir str)
+;; Runs warmup + reps interleaved rounds across optional BEFORE daemon, AFTER daemon, and FAISS.
+(def- rounds ((sess rt/RtSession) (bsess (? rt/RtSession)) (sc BScale) (idxs (map str i64)) (bidxs (map str i64))
+              (qh i64) (bqh i64) (gt i64-vec) (py (? str)) (dir str)
               (th-s str) (r i64) (reps i64) (samples (map str (list f64))) (recalls (map str f64)))
   -> (pair (map str (list f64)) (map str f64)) (!io !fs-ro !net !exec !try)
   (if (fx> r reps)
     (cons samples recalls)
     (let* ((warm (fx= r 0))
            (_p (print "  round " (str r) (if warm " (warmup, recall)" "")))
-           (a (alien-round sess (bscale-cfgs sc) idxs qh (bscale-nq sc) gt 100 warm samples recalls))
+           (b (if (null bsess)
+                (cons samples recalls)
+                (alien-round bsess "base/" (bscale-cfgs sc) bidxs bqh (bscale-nq sc) gt 100 warm samples recalls)))
+           (a (alien-round sess "alien/" (bscale-cfgs sc) idxs qh (bscale-nq sc) gt 100 warm (car b) (cdr b)))
            (f (if (null py)
                 a
                 (let ((lines (run-py py (list "search" "--dir" dir "--threads" th-s "--d" (str (bscale-d sc))
@@ -305,7 +318,7 @@
                   (if warm
                     (cons (car a) (cdr (ingest-faiss lines (car a) (cdr a))))
                     (ingest-faiss lines (car a) (cdr a)))))))
-      (rounds sess sc idxs qh gt py dir th-s (fx+ r 1) reps (car f) (cdr f)))))
+      (rounds sess bsess sc idxs bidxs qh bqh gt py dir th-s (fx+ r 1) reps (car f) (cdr f)))))
 
 ;; Fills n MINSTD-driven values in [-1, 1).
 (def- fill-loop ((i i64) (n i64) (s i64) (acc (list f64))) -> (list f64)
@@ -408,33 +421,55 @@
       (run-py py (list "gen" "--dir" dir "--n" (str (bscale-n sc)) "--d" (str (bscale-d sc))
                        "--nq" (str (bscale-nq sc)) "--nclusters" (str (bscale-nclusters sc)) "--threads" th-s)))
     (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+           (base-rt (opt argv "--base-rt" (sh/getenv "ANN_BENCH_BASE_RT") ""))
+           (has-base (and (fx> (len base-rt) 0) (sh/file-p base-rt)))
            (wrap (sh/path-join dir "rt_threads.sh"))
            (_w (write-file wrap (cat "#!/bin/sh\nALIEN_ML_THREADS=" th-s " exec " (sh/abs-path rt-bin) " \"$@\"\n")))
            (_c (sh/exec-cmd (list "chmod" "700" wrap) ""))
            (sess (assert-ok "rt-start" (rt/rt-start wrap "cpu")))
+           (bsess (if has-base
+                    (let* ((bwrap (sh/path-join dir "rt_base_threads.sh"))
+                           (_bw (write-file bwrap (cat "#!/bin/sh\nALIEN_ML_THREADS=" th-s " exec " (sh/abs-path base-rt) " \"$@\"\n")))
+                           (_bc (sh/exec-cmd (list "chmod" "700" bwrap) "")))
+                      (assert-ok "rt-start-base" (rt/rt-start bwrap "cpu")))
+                    nil))
            (d (bscale-d sc))
            (n (bscale-n sc))
            (nq (bscale-nq sc))
            (ntrain (bscale-ntrain sc))
            (xraw (mmap-file (sh/path-join dir "base.f32")))
+           (qraw (read-file (sh/path-join dir "query.f32")))
            (xh (assert-ok "upload base" (rt/rt-upload-bytes sess "f32" (fx* n d) xraw)))
            (th-h (assert-ok "upload train" (rt/rt-upload-bytes sess "f32" (fx* ntrain d) (sub xraw 0 (fx* 4 (fx* ntrain d))))))
-           (qh (assert-ok "upload queries" (rt/rt-upload-bytes sess "f32" (fx* nq d) (read-file (sh/path-join dir "query.f32")))))
+           (qh (assert-ok "upload queries" (rt/rt-upload-bytes sess "f32" (fx* nq d) qraw)))
+           (bqh (if (null bsess) 0 (assert-ok "upload base queries" (rt/rt-upload-bytes bsess "f32" (fx* nq d) qraw))))
            (gt (load-gt (sh/path-join dir "gt.i64")))
-           (_b (print "[build] Alien (train on " (str ntrain) " rows, add " (str n) ")"))
+           (_b (print "[build] Alien AFTER (train on " (str ntrain) " rows, add " (str n) ")"))
            (ab (alien-build sess (bscale-cfgs sc) d xh n th-h ntrain (map) (map)))
+           (bb (if (null bsess)
+                 (cons (map) (map))
+                 (let* ((_bp (print "[build] Alien BEFORE (" base-rt ")"))
+                        (bxh (assert-ok "upload base x" (rt/rt-upload-bytes bsess "f32" (fx* n d) xraw)))
+                        (bth (assert-ok "upload base train" (rt/rt-upload-bytes bsess "f32" (fx* ntrain d) (sub xraw 0 (fx* 4 (fx* ntrain d)))))))
+                   (alien-build bsess (bscale-cfgs sc) d bxh n bth ntrain (map) (map)))))
            (_fb (print "[build] FAISS"))
            (fb (ingest-build (run-py py (list "build" "--dir" dir "--threads" th-s "--d" (str d) "--ntrain" (str ntrain)
                                               "--configs" (cfg-string (bscale-cfgs sc))))
                              (map)))
-           (_r (print "[search] interleaved rounds (Alien, FAISS) x " (str reps) " after warmup"))
-           (res (rounds sess sc (car ab) qh gt py dir th-s 0 reps (map) (map)))
-           (hdr (list (cat "### CPU ANN, " scale-name ": n=" (str n) " d=" (str d) " nq=" (str nq) " k=10, threads=" th-s
-                           ", " (str reps) " interleaved reps (median [p10, p90])")
-                      ""
-                      "| index | param | Alien R@10 | FAISS R@10 | Alien QPS | FAISS QPS | Alien/FAISS |"
-                      "|---|---|---|---|---|---|---|"))
-           (table (append hdr (report-rows (bscale-cfgs sc) (car res) (cdr res) nq nil)))
+           (_r (print "[search] interleaved rounds (" (if has-base "BEFORE, AFTER, FAISS" "Alien, FAISS") ") x " (str reps) " after warmup"))
+           (res (rounds sess bsess sc (car ab) (car bb) qh bqh gt py dir th-s 0 reps (map) (map)))
+           (hdr (if has-base
+                  (list (cat "### CPU ANN, " scale-name ": n=" (str n) " d=" (str d) " nq=" (str nq) " k=10, threads=" th-s
+                             ", " (str reps) " interleaved reps (median [p10, p90])")
+                        ""
+                        "| index | param | AFTER R@10 | FAISS R@10 | BEFORE QPS | AFTER QPS | FAISS QPS | AFTER/BEFORE | AFTER/FAISS |"
+                        "|---|---|---|---|---|---|---|---|---|")
+                  (list (cat "### CPU ANN, " scale-name ": n=" (str n) " d=" (str d) " nq=" (str nq) " k=10, threads=" th-s
+                             ", " (str reps) " interleaved reps (median [p10, p90])")
+                        ""
+                        "| index | param | Alien R@10 | FAISS R@10 | Alien QPS | FAISS QPS | Alien/FAISS |"
+                        "|---|---|---|---|---|---|---|")))
+           (table (append hdr (report-rows (bscale-cfgs sc) (car res) (cdr res) nq has-base nil)))
            (btable (append (list "" "| index | Alien build s | FAISS build s | Alien MiB | FAISS MiB (serialized) |"
                                  "|---|---|---|---|---|")
                            (build-rows (bscale-cfgs sc) (cdr ab) fb nil)))
@@ -444,5 +479,10 @@
       (print text)
       (print "[bench_ann] wrote " out)
       (free-indexes sess (car ab) (map-keys (car ab)))
+      (if (not (null bsess))
+        (progn
+          (free-indexes bsess (car bb) (map-keys (car bb)))
+          (rt/rt-stop bsess))
+        nil)
       (rt/rt-stop sess)
       0)))
