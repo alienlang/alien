@@ -1130,8 +1130,10 @@ static inline int64_t rt_cfo_sdpa_imin(const RtCfoArgs *a, int64_t j) {
 }
 
 #if defined(__AVX512F__)
-/* Scaled scores of keys K[0..nk) (nk <= 16, rows of D floats) in lanes 0..nk-1, zero beyond:
- * each key's dot lanes are exactly rt_cfo_fdot_lanes_f32's, reduced by rt_cfo_hsum16_ps. */
+/* Scaled scores of keys K[0..nk) (nk <= 16, rows of D floats) in lanes 0..nk-1, +0 beyond:
+ * each key's dot lanes are exactly rt_cfo_fdot_lanes_f32's, reduced by rt_cfo_hsum16_ps. The
+ * scale multiply is masked to the nk keys, so the empty lanes never evaluate 0 * scale (an
+ * infinite scale would raise FE_INVALID there, which no per-key score computes). */
 static inline __m512 rt_cfo_sdpa_score16_f32(const float *q, const float *K, int64_t D, int64_t nk,
                                              __m512 vsc) {
     __m512 v[16];
@@ -1150,7 +1152,7 @@ static inline __m512 rt_cfo_sdpa_score16_f32(const float *q, const float *K, int
             v[u] = t < nk ? rt_cfo_fdot_lanes_f32(q, K + t * D, D) : z;
         }
     }
-    return _mm512_mul_ps(rt_cfo_hsum16_ps(v), vsc);
+    return _mm512_maskz_mul_ps(rt_cfo_m16(nk), rt_cfo_hsum16_ps(v), vsc);
 }
 #endif
 
