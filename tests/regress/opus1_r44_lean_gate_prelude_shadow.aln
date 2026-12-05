@@ -1,0 +1,82 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus-1 round 44 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`) after Wave-56 #320: core-name
+;; shadowing was only rejected for a fixed list, so a namespace could still redefine other Prelude/Core/WF names
+;; (`def WellFounded (_r : α → α → Prop) : Prop := True` let `theorem goal : WellFounded (fun _ _ : Nat => True)`
+;; pass with no axioms, likewise `Acc`, `Quot`, `Setoid` and `Std.*`), lowercase core functions
+;; (`def max (_a _b : Nat) : Nat := 0` let `theorem goal : max 3 5 = 0 := rfl` pass), and a qualified `T.id`
+;; declared outside `namespace T` captured bare `id` inside it (`theorem bad : id 5 = 0 := rfl`). Every fixture is
+;; decided by the static `--audit-lean-file` scan, so no host lean is needed. `noa64`: drives host toolchain
+;; binaries, target independent.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Write one Lean fixture into dir and return the exit code `--audit-lean-file` gives it.
+(def gate-audit (root dir name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln")
+                                   "--audit-lean-file" p)
+                             ""))))
+      (sys-unlink p)
+      rc)))
+
+;; Prelude/Core/WF type and namespace shadows: each must be rejected (exit 1).
+(def prelude-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "wf"
+      "namespace T\ndef WellFounded {α : Sort u} (_r : α → α → Prop) : Prop := True\ntheorem goal : WellFounded (fun _ _ : Nat => True) := trivial\n#print axioms goal\nend T\n")
+    (gate-audit root dir "acc"
+      "namespace T\ndef Acc {α : Sort u} (_r : α → α → Prop) (_a : α) : Prop := True\ntheorem goal : ∀ n : Nat, Acc (fun _ _ : Nat => True) n := fun _ => trivial\n#print axioms goal\nend T\n")
+    (gate-audit root dir "quot"
+      "namespace T\ndef Quot {α : Sort u} (_r : α → α → Prop) : Prop := True\ntheorem goal : Quot (fun _ _ : Nat => False) := trivial\n#print axioms goal\nend T\n")
+    (gate-audit root dir "setoid"
+      "namespace T\nstructure Setoid where\n  x : Nat\ntheorem ok : True := trivial\n#print axioms ok\nend T\n")
+    (gate-audit root dir "root_wf"
+      "def _root_.T2.WellFounded {α : Sort u} (_r : α → α → Prop) : Prop := True\nnamespace T2\ntheorem goal : WellFounded (fun _ _ : Nat => True) := trivial\n#print axioms goal\nend T2\n")
+    (gate-audit root dir "std_ns"
+      "namespace T\ndef Std.HashMap.size (_ : Nat) : Nat := 0\ntheorem goal : Std.HashMap.size 5 = 0 := rfl\n#print axioms goal\nend T\n")))
+
+;; Lowercase core functions and the namespace-qualified `id` capture: each must be rejected (exit 1).
+(def value-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "max"
+      "namespace T\ndef max (_a _b : Nat) : Nat := 0\ntheorem goal : max 3 5 = 0 := rfl\n#print axioms goal\nend T\n")
+    (gate-audit root dir "not"
+      "namespace T\ndef not (_b : Bool) : Bool := Bool.true\ntheorem goal : not Bool.true = Bool.true := rfl\n#print axioms goal\nend T\n")
+    (gate-audit root dir "qual_max"
+      "def T.max (_a _b : Nat) : Nat := 0\nnamespace T\ntheorem goal : max 3 5 = 0 := rfl\n#print axioms goal\nend T\n")
+    (gate-audit root dir "root_id"
+      "def T.id (_ : Nat) : Nat := 0\nnamespace T\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend T\n")
+    (gate-audit root dir "type_id"
+      "structure T where\n  x : Unit\ndef T.id (_ : Nat) : Nat := 0\nnamespace T\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend T\n")
+    (gate-audit root dir "inner_id"
+      "namespace T\ndef _root_.T.id (_ : Nat) : Nat := 0\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend T\n")
+    (gate-audit root dir "nested_id"
+      "namespace A\ndef B.id (_ : Nat) : Nat := 0\nnamespace B.C\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend B.C\nend A\n")))
+
+;; Controls that must stay accepted (exit 0): ACR-style `Inv` invariants and a session `flip`, and a
+;; `GCReloc.id`-style method whose namespace the file never enters.
+(def control-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "ctl_inv"
+      "namespace Acr\nstructure Inv where\n  ok : Nat\ndef flip (b : Bool) : Bool := !b\ntheorem ok : True := trivial\n#print axioms ok\nend Acr\n")
+    (gate-audit root dir "ctl_method_id"
+      "namespace OkSuite\nstructure GCReloc where\n  f : Nat → Nat\ndef GCReloc.id : GCReloc := ⟨fun n => n⟩\ntheorem ok : True := trivial\n#print axioms ok\nend OkSuite\nnamespace Other\ntheorem ok2 : True := trivial\n#print axioms ok2\nend Other\n")))
+
+;; Run every case in a private temp directory, cleaning it up before returning the exit codes.
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus1_r44_gate_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (append (prelude-cases root dir) (append (value-cases root dir) (control-cases root dir)))))
+          (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+          rcs)))))
