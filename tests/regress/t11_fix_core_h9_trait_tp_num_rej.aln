@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H9: `num` names a primitive, so it may not be taken as a trait's type parameter. The
+;; declaration below used to be accepted, leaving `num` meaning two different things in one signature.
+(trait (Ord num) (cmp ((x num) (y num)) -> i64))
+(def main () -> i64 0)

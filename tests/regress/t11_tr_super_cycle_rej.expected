@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: trait ord is its own supertrait

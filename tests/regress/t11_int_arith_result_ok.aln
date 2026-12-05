@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: operator result typing. `i64 x int -> int`, `int x f64 -> num`, `num x num -> num`,
+;; the ordering comparisons type-check over every numeric type (mixing
+;; exact and float operands in one call stays the pre-existing runtime type error, so only exact values run).
+(def mix-ii ((a i64) (b int)) -> int (+ a b))
+(def mix-if ((a int) (b f64)) -> num (* a b))
+(def mix-nn ((a num) (b num)) -> num (- a b))
+(def mod-int ((a int) (b int)) -> int (mod a b))
+(def cmp-exact ((a i64) (b int) (c num)) -> bool (and (< a b) (<= b c)))
+(def cmp-float ((a f64) (b num)) -> bool (>= b a))
+
+(def main () -> i64 !io
+  (print (if (cmp-exact 1 2 3) 1 0))
+  (print (mix-ii 2 3))
+  (print (mod-int 7 3))
+  (print (mix-nn 9 4))
+  0)

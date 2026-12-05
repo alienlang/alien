@@ -277,6 +277,11 @@ static inline bool is_obj_kind(Val v, ObjKind k) {
 static inline bool is_int_val(Val v) {
     return is_fix(v) || is_obj_kind(v, OBJ_BIGINT);
 }
+/* `fixnump`: true only for a 61-bit tagged fixnum (tag 0). A heap BigInt, an f64 and every
+   non-numeric value answer nil, which is exactly what narrows `int` down to `i64`. */
+static inline bool is_fixnum_val(Val v) {
+    return is_fix(v);
+}
 static inline bool is_num_val(Val v) {
     return is_fix(v) || is_obj_kind(v, OBJ_BIGINT) || is_obj_kind(v, OBJ_F64);
 }
@@ -456,7 +461,7 @@ typedef struct {
     uint32_t sym_dot, sym_list, sym_ok, sym_err;
     uint32_t sym_rest, sym_xam_mid, sym_s0_mg;
     uint32_t sym_match, sym_recv_match, sym_when_kw, sym_after_kw, sym_underscore;
-    uint32_t sym_trait, sym_impl;
+    uint32_t sym_trait, sym_impl, sym_super_kw;
 } SpecialSyms;
 
 /* One Wave-T9C `(impl (Trait Type) (def method ...))` method lowered to its global
@@ -3427,7 +3432,7 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
 
 typedef enum {
     B_CONS = 0, B_CAR, B_CDR, B_CADR, B_CDDR, B_CAAR, B_CDAR, B_LIST,
-    B_NULL, B_NOT, B_PAIRP, B_SYMBOLP, B_STRINGP, B_NUMBERP, B_FUNCTIONP,
+    B_NULL, B_NOT, B_PAIRP, B_SYMBOLP, B_STRINGP, B_NUMBERP, B_FIXNUMP, B_FUNCTIONP,
     B_EQ, B_EQUAL, B_APPEND, B_REVERSE, B_LENGTH, B_NTH, B_ELT, B_ASSOC, B_MEMBER,
     B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_LT, B_GT, B_LE, B_GE, B_NUMEQ,
     B_STR_LEN, B_STR_REF, B_SUBSTRING, B_STR_APPEND, B_STR_DOWNCASE,
@@ -6534,6 +6539,9 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_NUMBERP:
         if (argc != 1) vm_errorf(vm, "numberp expects 1 arg");
         return is_int_val(a[0]) ? T : VAL_NIL;
+    case B_FIXNUMP:
+        if (argc != 1) vm_errorf(vm, "fixnump expects 1 arg");
+        return is_fixnum_val(a[0]) ? T : VAL_NIL;
     case B_FUNCTIONP:
         if (argc != 1) vm_errorf(vm, "functionp expects 1 arg");
         return (is_builtin(a[0]) || is_obj_kind(a[0], OBJ_CLO)) ? T : VAL_NIL;
@@ -8402,6 +8410,10 @@ start_dispatch:;
                     if (argc != 1) { SYNC_ALL(); vm_errorf(vm, "numberp expects 1 arg"); }
                     res = is_int_val(args[0]) ? T : VAL_NIL;
                     break;
+                case B_FIXNUMP:
+                    if (argc != 1) { SYNC_ALL(); vm_errorf(vm, "fixnump expects 1 arg"); }
+                    res = is_fixnum_val(args[0]) ? T : VAL_NIL;
+                    break;
                 case B_F64P:
                     if (argc != 1) { SYNC_ALL(); vm_errorf(vm, "f64p expects 1 arg"); }
                     res = is_obj_kind(args[0], OBJ_F64) ? T : VAL_NIL;
@@ -8859,9 +8871,48 @@ static uint32_t s0_impl_fn_sym(VM *vm, uint32_t trait_sym, uint32_t type_sym, ui
     return intern_sym_n(vm, buf, pos);
 }
 
-/* Validate `(trait (Ord a) (cmp ((x a) (y a)) -> i64) ...)`. A trait declares no value in Stage-0: the VM only
-   checks the header and the method signatures so a compiler module that declares a trait stays cold-bootstrappable
-   (impls supply the code, and `(def (f (a Ord)) ...)` headers carry the constraint). */
+/* True for a `def`-family head symbol, the shape an impl method and a Wave-T11 trait default method share. */
+static bool s0_def_head_sym_p(const SpecialSyms *ss, Val h) {
+    if (!is_sym(h) || is_nil(h)) return false;
+    uint32_t id = sym_id(h);
+    return id == ss->sym_def || id == ss->sym_defun ||
+           id == ss->sym_def_local || id == ss->sym_defun_local;
+}
+
+/* True for the two definition heads a `(trait ...)` body may use for a Wave-T11 default method. A trait
+   method is always a member of the trait, so the private `def-` and `defun-local` heads are not among them:
+   this mirrors `xa-tr-trait-def-head-p` in src/xa_comp_traits.aln, so a trait entry Stage-0 reads as a
+   default method is exactly one the compiler also reads as one. */
+static bool s0_trait_def_head_sym_p(const SpecialSyms *ss, Val h) {
+    if (!is_sym(h) || is_nil(h)) return false;
+    uint32_t id = sym_id(h);
+    return id == ss->sym_def || id == ss->sym_defun;
+}
+
+/* Validate one Wave-T11 `(def lt ((x a) ...) -> R body ...)` default method inside a `(trait ...)` body: the
+   trait itself declares no value in Stage-0, so only the definition header and parameter list are checked. */
+static void s0_validate_trait_default(VM *vm, Val m) {
+    Val mrest = as_pair(m)->cdr;
+    if (!is_pair(mrest) || !is_pair(as_pair(mrest)->cdr)) {
+        vm_errorf(vm, "Malformed trait default method: expects (def name (params) body...)");
+    }
+    Val mhdr = as_pair(mrest)->car;
+    Val mname = is_pair(mhdr) ? as_pair(mhdr)->car : mhdr;
+    if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == vm->sp_syms.t) {
+        vm_errorf(vm, "Malformed trait default method name");
+    }
+    if (is_pair(mhdr)) {
+        s0_validate_tparams(vm, as_pair(mhdr)->cdr, "trait default method", true);
+    }
+    if (!s0_proper_list_p(as_pair(as_pair(mrest)->cdr)->car)) {
+        vm_errorf(vm, "Malformed trait default method parameter list in %s", vm->syms[sym_id(mname)].name);
+    }
+}
+
+/* Validate `(trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64) (def lt ((x a) (y a)) -> bool ...) ...)`.
+   A trait declares no value in Stage-0: the VM only checks the header, the supertrait specifications and the
+   method signatures (plus any Wave-T11 default method's own header) so a compiler module that declares a trait
+   stays cold-bootstrappable (impls supply the code, and `(def (f (a Ord)) ...)` headers carry the constraint). */
 static void s0_validate_trait_decl(VM *vm, Val args) {
     SpecialSyms *ss = &vm->sp_syms;
     if (!is_pair(args)) {
@@ -8880,8 +8931,36 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
     Val ms = as_pair(args)->cdr;
     while (is_pair(ms)) {
         Val m = as_pair(ms)->car;
+        if (is_sym(m) && !is_nil(m) && sym_id(m) == ss->sym_super_kw) {
+            /* `:super <spec>`: the specification is a bare supertrait name or an applied `(Eq a)` header. */
+            Val rest = as_pair(ms)->cdr;
+            if (!is_pair(rest)) {
+                vm_errorf(vm, "Malformed trait supertrait specification");
+            }
+            Val sp = as_pair(rest)->car;
+            Val sn = is_pair(sp) ? as_pair(sp)->car : sp;
+            if (!is_sym(sn) || is_nil(sn) || sym_id(sn) == ss->t) {
+                vm_errorf(vm, "Malformed trait supertrait specification");
+            }
+            if (is_pair(sp)) {
+                if (!s0_proper_list_p(sp)) {
+                    vm_errorf(vm, "Malformed trait supertrait specification");
+                }
+                s0_validate_tparams(vm, as_pair(sp)->cdr, "trait supertrait", true);
+            }
+            ms = as_pair(rest)->cdr;
+            continue;
+        }
         if (!is_pair(m) || !s0_proper_list_p(m)) {
             vm_errorf(vm, "Malformed trait method signature");
+        }
+        if (s0_trait_def_head_sym_p(ss, as_pair(m)->car)) {
+            s0_validate_trait_default(vm, m);
+            ms = as_pair(ms)->cdr;
+            continue;
+        }
+        if (s0_def_head_sym_p(ss, as_pair(m)->car)) {
+            vm_errorf(vm, "Trait error: a trait method may not be declared private; write (def ...)");
         }
         Val mh = as_pair(m)->car;
         Val mname = is_pair(mh) ? as_pair(mh)->car : mh;
@@ -8927,6 +9006,7 @@ static const char *s0_impl_type_test(const char *ty, size_t len) {
     if (S0_TY_IS("i64") || S0_TY_IS("int") || S0_TY_IS("bigint")) {
         return "(and (numberp __xat_a0) (null (f64p __xat_a0)))";
     }
+    if (S0_TY_IS("num") || S0_TY_IS("number")) return "(or (numberp __xat_a0) (f64p __xat_a0))";
     if (S0_TY_IS("f64") || S0_TY_IS("float")) return "(f64p __xat_a0)";
     if (S0_TY_IS("str") || S0_TY_IS("string")) return "(stringp __xat_a0)";
     if (S0_TY_IS("sym") || S0_TY_IS("symbol")) return "(and (symbolp __xat_a0) (not (null __xat_a0)))";
@@ -9044,7 +9124,8 @@ static void s0_impl_record(VM *vm, uint32_t trait_sym, uint32_t type_sym, uint32
     vm->nimpls++;
 }
 
-/* Evaluate `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...)`: every method becomes a global
+/* Evaluate `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...)` and the Wave-T11 parameterized
+   `(impl ((a Ord)) (Ord (list a)) (def cmp ...) ...)`: every method becomes a global
    `__xat_impl_<trait>_<type>_<method>` definition (the Wave-T9C lowering contract), and the bare method name gets a
    first-argument type dispatcher when the VM can test the impl types at runtime. */
 static void s0_eval_impl_decl(VM *vm, Val args) {
@@ -9053,6 +9134,16 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
         vm_errorf(vm, "Malformed impl declaration: expects (impl (Trait Type) method...)");
     }
     Val hdr = as_pair(args)->car;
+    Val body = as_pair(args)->cdr;
+    /* A leading constraint list `((a Ord) ...)` (its first entry is itself a pair) precedes the header. */
+    if (is_pair(hdr) && is_pair(as_pair(hdr)->car)) {
+        s0_validate_tparams(vm, hdr, "impl", true);
+        if (!is_pair(body)) {
+            vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
+        }
+        hdr = as_pair(body)->car;
+        body = as_pair(body)->cdr;
+    }
     if (!is_pair(hdr) || !s0_proper_list_p(hdr) || !is_pair(as_pair(hdr)->cdr)) {
         vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
     }
@@ -9070,7 +9161,7 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
 
     size_t rsave = vm->root_top;
     root_push(vm, args);
-    Val ms = as_pair(args)->cdr;
+    Val ms = body;
     while (is_pair(ms)) {
         Val m = as_pair(ms)->car;
         if (!is_pair(m) || !is_sym(as_pair(m)->car) || !s0_proper_list_p(m)) {
@@ -9259,6 +9350,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     ss->sym_underscore = intern_sym(vm, "_");
     ss->sym_trait      = intern_sym(vm, "trait");
     ss->sym_impl       = intern_sym(vm, "impl");
+    ss->sym_super_kw   = intern_sym(vm, ":super");
     vm->globals[ss->t] = make_sym(ss->t);
 
     /* Register all builtins (parity with the native builtins) */
@@ -9278,6 +9370,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     reg_builtin(vm, "symbolp", B_SYMBOLP);
     reg_builtin(vm, "stringp", B_STRINGP);
     reg_builtin(vm, "numberp", B_NUMBERP);
+    reg_builtin(vm, "fixnump", B_FIXNUMP);
     reg_builtin(vm, "functionp", B_FUNCTIONP);
     reg_builtin(vm, "eq", B_EQ);
     reg_builtin(vm, "equal", B_EQUAL);
@@ -11817,6 +11910,63 @@ static int run_self_test(bool gc_stress) {
                 ok3 = false;
             }
             vm_destroy(&svm);
+        }
+    }
+    {
+        /* Wave-T11: `int` and `num` are accepted everywhere `i64`/`f64` are, a trait header may carry
+           `:super <spec>` and default `(def ...)` methods, and an impl may be parameterized by a leading
+           constraint list. The positive program dispatches one trait method across an `int`, a `num` and a
+           parameterized `(list a)` impl. */
+        {
+            static const char *const t11_ok_src =
+                "(trait (Eq a) (eqp ((x a) (y a)) -> bool))\n"
+                "(trait (Ord a) :super (Eq a)\n"
+                "  (cmp ((x a) (y a)) -> int)\n"
+                "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n"
+                "(impl (Ord int) (def cmp ((x int) (y int)) -> int (fx- x y)))\n"
+                "(impl (Ord num) (def cmp ((x num) (y num)) -> int 7))\n"
+                "(impl ((a Ord)) (Ord (list a))\n"
+                "  (def cmp ((x (list a)) (y (list a))) -> int 99))\n"
+                "(list (cmp 5 2) (cmp 1.5 2.5) (cmp (list 1) (list 2)))\n";
+            VM tvm;
+            vm_init(&tvm, gc_stress);
+            Val tr = vm_run_source(&tvm, t11_ok_src, strlen(t11_ok_src), NULL);
+            Val tfmt = format_sexp_val(&tvm, tr);
+            if (strcmp(((ObjStr *)as_obj(tfmt))->data, "(3 7 99)") != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T11 int/num/:super/default/parameterized-impl FAILED: %s\n",
+                        ((ObjStr *)as_obj(tfmt))->data);
+                ok3 = false;
+            }
+            vm_destroy(&tvm);
+        }
+        static const struct { const char *src; const char *want; } t11_rej[] = {
+            { "(trait T11Bad :super)", "Malformed trait supertrait specification" },
+            { "(trait T11Bad :super 5 (m ()))", "Malformed trait supertrait specification" },
+            { "(trait T11Bad :super (T11Sup !io) (m ()))", "Invalid effect parameter !io in trait supertrait" },
+            { "(trait T11Bad (def))", "Malformed trait default method" },
+            { "(trait T11Bad (def 1 ()))", "Malformed trait default method name" },
+            { "(trait T11Bad (def m x))", "Malformed trait default method parameter list in m" },
+            { "(trait T11Bad (def (m (a)) ()))", "requires at least one trait constraint" },
+            { "(impl ((a T11O)))", "Malformed impl header" },
+            { "(impl ((a)) (T11O i64) (def m ((x i64)) -> i64 1))", "requires at least one trait constraint" },
+            { "(impl ((a T11O)) (T11O (list a)) (foo 1))", "Malformed impl method" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t11_rej) / sizeof(t11_rej[0]); ti++) {
+            VM tvm5;
+            vm_init(&tvm5, gc_stress);
+            TrapFrame ttf5;
+            vm_trap_push(&tvm5, &ttf5);
+            if (setjmp(ttf5.env) == 0) {
+                vm_run_source(&tvm5, t11_rej[ti].src, strlen(t11_rej[ti].src), NULL);
+                fprintf(stderr, "[stage0_vm --self-test] T11 expected error for: %s\n", t11_rej[ti].src);
+                ok3 = false;
+            } else if (!strstr(tvm5.err_msg, t11_rej[ti].want)) {
+                fprintf(stderr, "[stage0_vm --self-test] T11 msg mismatch for %s: got '%s', want '%s'\n",
+                        t11_rej[ti].src, tvm5.err_msg, t11_rej[ti].want);
+                ok3 = false;
+            }
+            vm_trap_pop(&tvm5, &ttf5);
+            vm_destroy(&tvm5);
         }
     }
     {
