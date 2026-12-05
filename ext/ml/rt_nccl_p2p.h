@@ -104,6 +104,40 @@ static void rt_nccl_abort_comm(RtDistGroup *pg) {
     }
 }
 
+/* Aborts pg after an NCCL call failed part-way (a failing ncclGroupEnd may already have
+ * launched some kernels), then drains the session stream, bounded, so callers never return
+ * buffers those kernels still touch to the device pool. A stream that does not drain poisons. */
+static void rt_nccl_abort_drain(RtState *st, RtDistGroup *pg) {
+    rt_nccl_abort_comm(pg);
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || st->poisoned) return;
+    rt_nccl_p2p_resolve(st);
+    if (!g_nccl_p2p.cuStreamQuery) {
+        (void)rt_cuda_sync(st); /* Aborted NCCL kernels exit; a failed sync poisons. */
+        return;
+    }
+    int64_t started = dist_now_ms();
+    for (;;) {
+        CUresult q = g_nccl_p2p.cuStreamQuery(st->cu.stream);
+        if (q == CUDA_SUCCESS) return;
+        if (q != RT_CUDA_ERROR_NOT_READY || dist_now_ms() - started >= 10000) {
+            st->poisoned = true;
+            return;
+        }
+        struct timespec sl = { 0, 100000L };
+        nanosleep(&sl, NULL);
+    }
+}
+
+/* Parses ALIEN_ML_NCCL_TIMEOUT_MS (0 = unbounded); malformed or out-of-range values keep dflt. */
+static int64_t rt_nccl_timeout_override(int64_t dflt) {
+    const char *ov = getenv("ALIEN_ML_NCCL_TIMEOUT_MS");
+    if (!ov || ov[0] == '\0') return dflt;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(ov, &end, 10);
+    return (errno == 0 && end != ov && *end == '\0' && v >= 0) ? (int64_t)v : dflt;
+}
+
 /* Waits for the session stream with the group's timeout instead of an unbounded
  * cuStreamSynchronize.  A peer that never posts its matching operation (schedule
  * mismatch, crashed rank) aborts the communicator and yields ERR_DIST_TIMEOUT. */
@@ -126,14 +160,9 @@ static bool rt_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
         }
         return true;
     }
-    int64_t timeout = (pg && pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000;
-    const char *ov = getenv("ALIEN_ML_NCCL_TIMEOUT_MS");
-    if (ov && ov[0] != '\0') {
-        char *end = NULL;
-        long long v = strtoll(ov, &end, 10);
-        if (end && *end == '\0' && v >= 0) timeout = (int64_t)v;
-    }
-    int64_t deadline = dist_now_ms() + timeout;
+    int64_t timeout = rt_nccl_timeout_override((pg && pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
+    /* Elapsed-time comparison: now + timeout would overflow int64 for a huge override. */
+    int64_t started = dist_now_ms();
     int64_t err_since = -1;
     for (uint64_t it = 0;; ++it) {
         CUresult r = g_nccl_p2p.cuStreamQuery(st->cu.stream);
@@ -160,23 +189,15 @@ static bool rt_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
                          g_nccl_p2p.ncclCommGetAsyncError(pg->nccl_comm, &ae) == ncclSuccess &&
                          ae != ncclSuccess;
         int64_t now = dist_now_ms();
-        bool expired = timeout > 0 && now >= deadline;
+        bool expired = timeout > 0 && now - started >= timeout;
         /* A peer that finished this collective and already tore its communicator down raises an
          * async error here while our kernel is about to complete (S7): give the stream a short
          * grace window before treating the error as fatal. */
         if (async_err && err_since < 0) err_since = now;
         if (async_err && now - err_since < 1000 && !expired) async_err = false;
         if (!async_err && !expired) continue;
-        rt_nccl_abort_comm(pg);
         /* Aborted NCCL kernels exit; drain the stream with a second bounded wait. */
-        int64_t drain_dl = dist_now_ms() + 10000;
-        CUresult dr = RT_CUDA_ERROR_NOT_READY;
-        while ((dr = g_nccl_p2p.cuStreamQuery(st->cu.stream)) == RT_CUDA_ERROR_NOT_READY &&
-               dist_now_ms() < drain_dl) {
-            struct timespec sl = { 0, 100000L };
-            nanosleep(&sl, NULL);
-        }
-        if (dr != CUDA_SUCCESS) st->poisoned = true;
+        rt_nccl_abort_drain(st, pg);
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
                                      : (async_err ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT"));
         snprintf(errbuf, errsz, "%s %s after %" PRId64 " ms; communicator aborted", what,
@@ -225,7 +246,12 @@ static int rt_p2p_scratch(RtState *st, RtDtype dt, int64_t numel, const void *in
     RtSlot *s = &st->slots[slot];
     if (init && init_bytes > 0) {
         if (s->is_cuda) {
-            if (st->cu.cuMemcpyHtoD_v2(s->dev_ptr + init_off, init, init_bytes) != CUDA_SUCCESS) {
+            /* A pageable legacy-stream HtoD can return before its DMA lands, and a non-blocking
+             * session stream (STREAM_SET) does not wait for it: order the upload on that stream. */
+            CUresult cr = st->cu.cuMemcpyHtoDAsync_v2
+                ? st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr + init_off, init, init_bytes, st->cu.stream)
+                : st->cu.cuMemcpyHtoD_v2(s->dev_ptr + init_off, init, init_bytes);
+            if (cr != CUDA_SUCCESS) {
                 rt_free_slot_idx(st, slot);
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 failed for NCCL scratch");
@@ -274,7 +300,7 @@ static bool rt_nccl_host_allgather(RtState *st, RtDistGroup *pg, RtDtype dt, ncc
     CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
     if (g_nccl.ncclAllGather(rt_p2p_ptr_off(base, chunk * (size_t)pg->rank), base, (size_t)per_rank,
                              ndt, pg->nccl_comm, stream) != ncclSuccess) {
-        rt_nccl_abort_comm(pg);
+        rt_nccl_abort_drain(st, pg);
         rt_free_slot_idx(st, slot);
         strcpy(errcode, "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "ncclAllGather (metadata exchange) failed");
@@ -360,7 +386,7 @@ static bool rt_nccl_allgather_counts(RtState *st, RtDistGroup *pg, RtSlot *in, n
         }
     }
     if (!ok) {
-        rt_nccl_abort_comm(pg);
+        rt_nccl_abort_drain(st, pg);
         rt_free_slot_idx(st, out_slot);
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, uniform ? "ncclAllGather failed" : "grouped ncclBroadcast allgather failed");
@@ -406,7 +432,7 @@ static bool rt_nccl_reducescatter_uneven(RtState *st, RtDistGroup *pg, RtSlot *i
         if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
     }
     if (!ok) {
-        rt_nccl_abort_comm(pg);
+        rt_nccl_abort_drain(st, pg); /* The caller frees out next. */
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "grouped ncclReduce reducescatter failed");
         return false;
@@ -478,7 +504,7 @@ static bool rt_nccl_sendrecv(RtState *st, int pg_id, int send_peer, uint64_t in_
         if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
     }
     if (!ok) {
-        rt_nccl_abort_comm(pg);
+        rt_nccl_abort_drain(st, pg);
         if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
         *out_h = 0;
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
@@ -611,7 +637,7 @@ static bool rt_nccl_alltoall(RtState *st, int pg_id, int64_t seq, uint64_t in_h,
         }
     }
     if (!ok) {
-        rt_nccl_abort_comm(pg);
+        rt_nccl_abort_drain(st, pg);
         if (owned_slot >= 0) rt_free_slot_idx(st, owned_slot);
         *out_h = 0;
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
@@ -653,8 +679,10 @@ static bool rt_nccl_preconnect(RtState *st, RtDistGroup *pg, char *errcode, char
         if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
     }
     if (!ok) {
+        /* Abort and drain before the scratch slot returns to the pool. */
+        rt_nccl_abort_drain(st, pg);
         rt_free_slot_idx(st, slot);
-        strcpy(errcode, "ERR_DIST_NCCL");
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "NCCL P2P pre-connection failed");
         return false;
     }
@@ -767,6 +795,12 @@ static bool rt_nccl_split(RtState *st, int parent_id, int new_id, int color, int
     }
     ncclComm_t comm = NULL;
     if (g_nccl.ncclCommInitRank(&comm, nm, uid, sub_rank) != ncclSuccess || !comm) {
+        /* A failed init can still hand back a partially built communicator. */
+        if (comm) {
+            rt_nccl_p2p_resolve(st);
+            if (g_nccl_p2p.ncclCommAbort) (void)g_nccl_p2p.ncclCommAbort(comm);
+            else if (g_nccl.ncclCommDestroy) (void)g_nccl.ncclCommDestroy(comm);
+        }
         strcpy(errcode, "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "split ncclCommInitRank(%d ranks, sub-rank %d) failed", nm, sub_rank);
         return false;

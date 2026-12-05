@@ -1058,9 +1058,12 @@ static bool rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
     bool graphs_live = false;
     for (int g = 1; g < RT_MAX_CGRAPHS; ++g) graphs_live = graphs_live || st->cgraphs[g].in_use;
     if (!graphs_live && (pa->ws || pa->n_retired > 0)) {
-        /* No captured graph can reference old buffers: drain the stream and release them now. */
-        if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
-            rt_pa_set_err(errcode, "ERR_CUDA", errbuf, errsz, "paged attention workspace sync failed");
+        /* No captured graph can reference old buffers. An earlier decode may have used them on
+         * any stream (STREAM_SET), so drain every stream before releasing them. A failed sync
+         * poisons the session; a comm-stream timeout keeps every buffer for a later retry. */
+        if (!rt_streams_drain_all(st, false)) {
+            rt_pa_set_err(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", errbuf, errsz,
+                          "paged attention workspace sync failed; old workspace retained");
             return false;
         }
         for (int i = 0; i < pa->n_retired; ++i) st->cu.cuMemFree_v2(pa->retired[i]);
@@ -1073,8 +1076,10 @@ static bool rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
         rt_pa_set_err(errcode, "ERR_OOM", errbuf, errsz, "paged attention workspace retire list full");
         return false;
     }
-    size_t alloc = old_bytes ? old_bytes * 2u : (size_t)1 << 20;
-    while (alloc < need) alloc *= 2u;
+    /* Doubling stops before it can wrap size_t (an overflow would loop forever at 0). */
+    size_t alloc = (old_bytes && old_bytes <= SIZE_MAX / 2u) ? old_bytes * 2u : (size_t)1 << 20;
+    while (alloc < need && alloc <= SIZE_MAX / 2u) alloc *= 2u;
+    if (alloc < need) alloc = need;
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS || !p) {
         alloc = need;
