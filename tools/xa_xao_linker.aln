@@ -7054,9 +7054,9 @@
     (t (xal-macro-names-loop (cdr forms) acc))))
 
 ;; Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
-;; that), after any `#!` line.
+;; that), after any `#!` line; uses `xal-may-have-defmacro-p` so uppercase and `|...|`-escaped spellings are caught.
 (def xal-src-macro-names ((src str)) -> xal-StrList
-  (if (fx< (string-find src "defmacro" 0) 0)
+  (if (not (xal-may-have-defmacro-p src))
     nil
     (let* ((n (len src))
            (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
@@ -7065,6 +7065,30 @@
 ;; Records unit `i` as the owner of every name in `names`.
 (def xal-put-owner ((names xal-StrList) (i i64) (acc (map str i64))) -> (map str i64)
   (if (null names) acc (xal-put-owner (cdr names) i (put acc (car names) i))))
+
+;; Records each `(xao-pre-item <uid> (defmacro <name> ...))` of a parsed macro prelude into `acc`.
+(def xal-prelude-macro-owners-loop ((items (list any)) (n-units i64) (acc (map str i64))) -> (map str i64)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (symbolp (car it)) (not (null (car it)))
+               (equal (string-downcase (str (car it))) "xao-pre-item")
+               (pairp (cdr it)) (numberp (cadr it)) (fx>= (cadr it) 0) (fx< (cadr it) n-units)
+               (pairp (cddr it)) (null (cdr (cddr it))))
+        (let ((form (nth 2 it)))
+          (if (and (pairp form) (symbolp (car form)) (not (null (car form)))
+                   (equal (string-downcase (str (car form))) "defmacro")
+                   (pairp (cdr form)) (symbolp (nth 1 form)) (not (null (nth 1 form))))
+            (xal-prelude-macro-owners-loop (cdr items) n-units (put acc (string-downcase (str (nth 1 form))) (cadr it)))
+            (xal-prelude-macro-owners-loop (cdr items) n-units acc)))
+        (xal-prelude-macro-owners-loop (cdr items) n-units acc)))))
+
+;; Adds every macro from the extracted manifest prelude `pre-txt` (wave-generated macros included) to `acc`.
+(def xal-prelude-macro-owners ((pre-txt str) (n-units i64) (acc (map str i64))) -> (map str i64)
+  (if (fx= (len pre-txt) 0)
+    acc
+    (let ((r (try-parse-lisp pre-txt)))
+      (if (eq (at r 0) 'ok) (xal-prelude-macro-owners-loop (at r 1) n-units acc) acc))))
 
 ;; Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 ;; when some unit declares a trait.
@@ -7657,15 +7681,15 @@
               (cons xp paths-rev)
               (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev))))))))
 
-;; When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist.
+;; When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt err).
 (def xal-prepare-macro-fstats-with (user-paths fstats src-map comp-key cache-dir compiler-bin secret nw) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop-with fstats src-map)
     (cond
-      (herr (values nil nil nil herr))
-      ((null has-mac) (values user-paths fstats src-map nil))
+      (herr (values nil nil nil "" herr))
+      ((null has-mac) (values user-paths fstats src-map "" nil))
       (t
-       (bind (eff-p eff-f err) (xal-prepare-macro-fstats user-paths fstats comp-key cache-dir compiler-bin secret nw)
-         (values eff-p eff-f nil err))))))
+       (bind (eff-p eff-f pre-txt err) (xal-prepare-macro-fstats user-paths fstats comp-key cache-dir compiler-bin secret nw)
+         (values eff-p eff-f nil pre-txt err))))))
 
 ;; Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
 ;; extraction is a pure function of the compiler and those sources, so a plan miss over unchanged sources (warm objects)
@@ -7719,7 +7743,7 @@
 ;; Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
 (def xal-macro-fstats-from-prelude ((pre-txt str) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
   (if (fx= (len pre-txt) 0)
-    (values user-paths fstats nil)
+    (values user-paths fstats "" nil)
     (let* ((pre-sha (xal-sha256-multi-hex (list comp-key "xmac2" pre-txt)))
            (pre-path (xal-path-join cache-dir (cat "xmp_" pre-sha ".xmp")))
            (existing-pre (xal-read-authentic secret pre-path))
@@ -7729,31 +7753,31 @@
       (cond
         ((not (eq (at pre-res 0) 'ok))
          (xal-cleanup-atomic-tmps pre-path "xmp" ts)
-         (values nil nil (cat "Failed writing macro prelude cache: " pre-path " (" (at pre-res 1) ")")))
+         (values nil nil "" (cat "Failed writing macro prelude cache: " pre-path " (" (at pre-res 1) ")")))
         ((not (at pre-res 1))
-         (values nil nil (cat "Failed writing macro prelude cache: " pre-path)))
+         (values nil nil "" (cat "Failed writing macro prelude cache: " pre-path)))
         (t
          (let ((pmset (xal-prelude-macro-names pre-txt)))
            (bind (jobs entries) (xal-xme-collect-loop fstats src-shas srcs pmset pre-path pre-sha comp-key cache-dir compiler-bin secret (map) nil nil)
              (let ((jerr (xal-run-compile-jobs jobs nw)))
                (if jerr
-                 (values nil nil jerr)
+                 (values nil nil "" jerr)
                  (bind (eff-paths eff-fstats lerr) (xal-xme-load-fstats entries secret 0 nil nil)
                    (if lerr
-                     (values nil nil lerr)
-                     (values eff-paths eff-fstats nil))))))))))))
+                     (values nil nil "" lerr)
+                     (values eff-paths eff-fstats pre-txt nil))))))))))))
 
 ;; When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
 ;; affected units in parallel (.xme).
 (def xal-prepare-macro-fstats ((user-paths xal-StrList) (fstats xal-VecList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64)) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop fstats)
     (cond
-      (herr (values nil nil herr))
-      ((null has-mac) (values user-paths fstats nil))
+      (herr (values nil nil "" herr))
+      ((null has-mac) (values user-paths fstats "" nil))
       (t
        (bind (src-shas srcs cerr) (xal-package-unit-srcs-loop fstats nil nil)
          (if cerr
-           (values nil nil cerr)
+           (values nil nil "" cerr)
            (let* ((ts (str (sys-time-ns)))
                   (memo-path (xal-prelude-memo-path cache-dir comp-key src-shas))
                   (memo (xal-read-authentic secret memo-path)))
@@ -7761,7 +7785,7 @@
                (xal-macro-fstats-from-prelude memo user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
                (bind (pre-txt perr) (xal-extract-macro-prelude srcs compiler-bin cache-dir ts)
                  (if perr
-                   (values nil nil perr)
+                   (values nil nil "" perr)
                    ;; Best effort: a memo that cannot be written only costs the next plan miss an extraction.
                    (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pre-txt memo-path 420 "xmq" ts)))))
                      (if (and (eq (at mw 0) 'ok) (at mw 1)) nil (xal-cleanup-atomic-tmps memo-path "xmq" ts))
@@ -8781,7 +8805,7 @@
                         secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode) (!io !fs !exec !actors !try)
   (let ((n-user (xal-list-len user-paths)))
     ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
-    (bind (eff-paths eff-fstats eff-src-map mac-err)
+    (bind (eff-paths eff-fstats eff-src-map pre-txt mac-err)
           (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw)
       (if mac-err
         (vec nil nil 0 0 mac-err nil)
@@ -8841,7 +8865,8 @@
                                         (let ((derr (or (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))
                                                         (if (xal-xif-any-trait-p 0 (length xif-xps) imap0)
                                                           (xal-xif-trait-collide-check imap0 sums (length xif-xps) user-paths
-                                                            (xal-macro-owner-map user-paths 0 (map)))
+                                                            (xal-prelude-macro-owners pre-txt n-user
+                                                              (xal-macro-owner-map user-paths 0 (map))))
                                                           nil))))
                                           (if derr
                                             (vec nil nil 0 0 derr nil)
@@ -9740,6 +9765,13 @@
          "Self-test failed: linker accepted a trait method named like a user macro")
         ((not (equal (xal-src-macro-names "#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n") (list "twice")))
          "Self-test failed: linker missed a top-level defmacro name")
+        ((not (equal (xal-src-macro-names "(DEFMACRO twice (e) e)\n") (list "twice")))
+         "Self-test failed: linker missed an uppercase top-level DEFMACRO name")
+        ((not (equal (xal-src-macro-names "(|de\\fmacro| twice (e) e)\n") (list "twice")))
+         "Self-test failed: linker missed a pipe-escaped top-level defmacro name")
+        ((null (xal-xif-trait-collide-check imap-nohij nil 2 paths
+                 (xal-prelude-macro-owners "(xao-pre-item 1 (defmacro pt-x (x) x))\n" 2 (map))))
+         "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro")
         ((not (and (fx= (xal-list-len (at rec 2)) 1)
                    (equal (at (car (at rec 2)) 0) "max-of")
                    (equal (at (car (at rec 2)) 2) stub-con)))

@@ -6506,9 +6506,11 @@
                (live (xa-umac-live-priv-loop seeds cmap dups nil)))
           (xa-umac-filter-live-privs forms cmap dups live nil))))))
 
-;; Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-(def xa-umac-plan-pass-in (forms allow-pre)
-  (let* ((col (xa-umac-collect-macros forms nil nil))
+;; Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+;; macros, compile dispatchers+walker bundle, and partition forms into work batches.
+(def xa-umac-plan-pass-if (forms allow-pre ifm)
+  (let* ((_tmc (if allow-pre t (xa-tr-chk-macro-collide forms ifm)))
+         (col (xa-umac-collect-macros forms nil nil))
          (all-mset (car col))
          (macs (cdr col))
          (hm (xa-umac-index-helpers-in forms nil nil allow-pre))
@@ -6529,12 +6531,17 @@
              (part (xa-umac-partition forms rset 0 nil nil)))
         (cons t (list bundle (car part) (cdr part) rset helpers))))))
 
+;; Plan one macro-expansion wave with no sibling interface metadata.
+(def xa-umac-plan-pass-in (forms allow-pre)
+  (xa-umac-plan-pass-if forms allow-pre nil))
+
 ;; Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
 (def xa-umac-plan-pass (forms)
-  (xa-umac-plan-pass-in forms nil))
+  (xa-umac-plan-pass-if forms nil nil))
 
-;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
-(def xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
+;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+;; against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+(def xa-umac-run-pass-if (forms start-id pass-num allow-pre hset left ifm) !jit
   (cond
     ((null (xa-umac-has-defmacro-p forms)) (cons t (cons forms hset)))
     ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
@@ -6542,7 +6549,7 @@
      (let* ((_pchk (if (equal pass-num 0)
                      (xa-mod-chk-privs-pre (if allow-pre (xa-xao-after-sep forms) forms))
                      t))
-            (plan (xa-umac-plan-pass-in forms allow-pre)))
+            (plan (xa-umac-plan-pass-if forms allow-pre ifm)))
        (if (null (car plan))
          plan
          (let* ((pinfo (cdr plan))
@@ -6558,8 +6565,12 @@
                     (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
                     (nid (nth 1 bo)))
                (if (xa-umac-has-defmacro-p nforms)
-                 (xa-umac-run-pass-h nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo))
+                 (xa-umac-run-pass-if nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo) ifm)
                  (cons t (cons nforms hset2)))))))))))
+
+;; Execute iterative macro-expansion waves with no sibling interface metadata.
+(def xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
+  (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
 ;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 (def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
@@ -6627,7 +6638,7 @@
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
-           (res (xa-umac-run-pass-h mforms start-id 0 nil nil (xa-umac-total-fuel))))
+           (res (xa-umac-run-pass-if mforms start-id 0 nil nil (xa-umac-total-fuel) ifm)))
       (if (null (car res))
         res
         (let* ((out0 (car (cdr res)))

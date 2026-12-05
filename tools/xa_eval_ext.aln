@@ -13153,6 +13153,7 @@
     (t
      (let* ((all-mset (xae-mac-collect-set forms (map)))
             (_clash (xae-mac-chk-fn-clash forms all-mset))
+            (_tmac (if (xae-has-trait-p forms) (xae-trait-chk-macros forms all-mset) t))
             (blocked (xae-mac-blocked-closure forms all-mset))
             (menv0 (xae-make-pure-env))
             (menv1 (xae-genv-with-structs menv0 (xae-prescan-type-decls-soft forms (xae-genv-structs menv0)))))
