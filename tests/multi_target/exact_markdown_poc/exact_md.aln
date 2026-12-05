@@ -27,17 +27,31 @@
 ;; Unboxed delimiter record for emphasis resolution (RAW_I64_STRUCT).
 (struct Dlm (ch i64) (st i64) (ln i64) (fl i64))
 
-;; Style bitflags matching exact_markdown::{BOLD..MARKER}.
+;; Style bitflag exact_markdown::BOLD.
 (def- md-bold () -> i64 1)
+
+;; Style bitflag exact_markdown::ITALIC.
 (def- md-italic () -> i64 2)
+
+;; Style bitflag exact_markdown::CODE.
 (def- md-code () -> i64 4)
+
+;; Style bitflag exact_markdown::STRIKE.
 (def- md-strike () -> i64 8)
+
+;; Style bitflag exact_markdown::LINK.
 (def- md-link () -> i64 16)
+
+;; Style bitflag exact_markdown::IMAGE.
 (def- md-image () -> i64 32)
+
+;; Style bitflag exact_markdown::MARKER (revealed syntax markers).
 (def- md-marker () -> i64 64)
 
-;; Sentinel values for inline bracket/code matching.
+;; Sentinel in the closes vector: bracket/backtick position not yet visited.
 (def- md-unvisited () -> i64 -1)
+
+;; Sentinel in the closes vector: backtick run has no matching closing run.
 (def- md-no-code () -> i64 -2)
 
 ;; Check if an ASCII byte is a decimal digit (0-9).
@@ -1003,13 +1017,13 @@
            ((le1 !i64-vec) (i64-vec-set le idx t2)))
       (fill-lines-loop s raw-end n (fx+ idx 1) ls1 le1))))
 
-;; Scan leading '>' quote markers on line s[start..end), returning (depth markers offset).
+;; Scan leading '>' quote markers on line s[start..end), returning (depth markers-in-reverse-order offset).
 (def- quote-prefix-loop ((s str) (start i64) (end i64) (i i64) (depth i64) (acc any)) -> any
   (let* ((j0 (fx+ start i))
          (lim (let ((m (fx+ j0 3))) (if (fx< m end) m end)))
          (j (skip-spaces-to s j0 lim)))
     (if (or (fx>= j end) (not (fx= (at s j) 62)) (fx= depth 255))
-      (list depth (reverse acc) i)
+      (list depth acc i)
       (let* ((e0 (fx+ j 1))
              (e1 (if (and (fx< e0 end) (fx= (at s e0) 32)) (fx+ e0 1) e0)))
         (quote-prefix-loop s start end (fx- e1 start) (fx+ depth 1)
@@ -1248,7 +1262,8 @@
 
 ;; Block tuple layout (10 elements):
 ;; (kind level r-start r-end g-start g-end depth quote markers content)
-;; markers: list of (m-start m-end mk-kind label)
+;; markers: list of (m-start m-end mk-kind label) (accumulated in reverse during block-scan-loop, so a lazy
+;; continuation line prepends its quote markers in O(depth) instead of copying the whole list)
 ;; content: list of (c-start . c-end) (accumulated in reverse during block-scan-loop)
 
 ;; Create a new Blk struct record.
@@ -1270,7 +1285,7 @@
            (has-q (and (fx< start end) (let ((c0 (at s start))) (or (fx= c0 62) (fx= c0 32)))))
            (qp (if has-q (quote-prefix-loop s start end 0 0 nil) nil))
            (qdepth (if has-q (nth 0 qp) 0))
-           (q-markers (if has-q (nth 1 qp) nil))
+           (q-rev (if has-q (nth 1 qp) nil))
            (offset (if has-q (nth 2 qp) 0))
            (base (fx+ start offset)))
       (if (blank-range-p s base end)
@@ -1306,12 +1321,12 @@
                 ((not (null hd))
                  (let* ((lvl (car hd))
                         (mlen (cdr hd))
-                        (ms (if (null q-markers) (list (list base (fx+ base mlen) 0 "")) (append q-markers (list (list base (fx+ base mlen) 0 "")))))
+                        (ms (cons (list base (fx+ base mlen) 0 "") q-rev))
                         (blk (mk-block 1 lvl start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
                    (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
                 ((and (or (fx= b0 45) (fx= b0 42) (fx= b0 95) (fx= b0 32) (fx= b0 9) (fx= b0 11) (fx= b0 12) (fx= b0 13) (fx>= b0 128))
                       (match-rule-p s base end))
-                 (let* ((ms (if (null q-markers) (list (list base end 5 "")) (append q-markers (list (list base end 5 "")))))
+                 (let* ((ms (cons (list base end 5 "") q-rev))
                         (blk (mk-block 5 0 start end start end 0 qdepth ms nil)))
                    (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
                 (t
@@ -1319,7 +1334,7 @@
                    (if (not (null fn-def))
                      (let* ((lbl (car fn-def))
                             (mlen (cdr fn-def))
-                            (ms (if (null q-markers) (list (list base (fx+ base mlen) 6 lbl)) (append q-markers (list (list base (fx+ base mlen) 6 lbl)))))
+                            (ms (cons (list base (fx+ base mlen) 6 lbl) q-rev))
                             (blk (mk-block 8 0 start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
                        (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np t (cons blk acc)))
                      (let ((lm (if (or (fx= b0 45) (fx= b0 42) (fx= b0 43) (fx= b0 32) (fx= b0 9) (ascii-digit-p b0))
@@ -1339,13 +1354,12 @@
                                  (depth (if (fx> d0 255) 255 d0))
                                  (kind (cond ((fx>= t-lo 0) 4) (ord-p 3) (t 2)))
                                  (lvl (if (and (fx>= t-lo 0) chk-p) 1 0))
-                                 (l-ms (cond
-                                         ((fx>= t-lo 0)
-                                          (list (list sym-lo t-lo 0 "")
-                                                (list t-lo t-hi (if chk-p 3 2) "")))
-                                         (ord-p (list (list sym-lo sym-hi 4 "")))
-                                         (t (list (list sym-lo sym-hi 1 "")))))
-                                 (ms (if (null q-markers) l-ms (append q-markers l-ms)))
+                                 (ms (cond
+                                       ((fx>= t-lo 0)
+                                        (cons (list t-lo t-hi (if chk-p 3 2) "")
+                                              (cons (list sym-lo t-lo 0 "") q-rev)))
+                                       (ord-p (cons (list sym-lo sym-hi 4 "") q-rev))
+                                       (t (cons (list sym-lo sym-hi 1 "") q-rev))))
                                  (blk (mk-block kind lvl start end start end depth qdepth ms (list (cons c-lo end)))))
                             (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np has-fn (cons blk acc))))
                          ((and (fx= qdepth 0)
@@ -1355,7 +1369,7 @@
                                (table-rule-p s (at lstarts (fx+ i 1)) (at lends (fx+ i 1))))
                           (let* ((last-idx (find-table-last s lstarts lends n-lines (fx+ i 1) np))
                                  (t-end (at lends last-idx))
-                                 (blk (mk-block 9 0 start t-end start t-end 0 0 q-markers nil)))
+                                 (blk (mk-block 9 0 start t-end start t-end 0 0 q-rev nil)))
                             (block-scan-loop s lstarts lends n-lines (fx+ last-idx 1) nil (advance-pipe-cursor s np t-end) has-fn (cons blk acc))))
                          ;; Plain line: continue previous block if eligible.
                          ((and open (pairp acc)
@@ -1363,7 +1377,7 @@
                                (or (fx= qdepth 0) (fx= qdepth (blk-qdepth (car acc)))))
                           (let* ((prev (car acc))
                                  (ind-lo (trim-start-idx s base end))
-                                 (ms1 (if (null q-markers) (blk-markers prev) (append (blk-markers prev) q-markers)))
+                                 (ms1 (if (null q-rev) (blk-markers prev) (append q-rev (blk-markers prev))))
                                  (updated (mk-block
                                             (blk-kind prev) (blk-level prev)
                                             (blk-rs prev) end
@@ -1373,7 +1387,7 @@
                                             (cons (cons ind-lo end) (blk-content prev)))))
                             (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons updated (cdr acc)))))
                          (t
-                          (let ((blk (mk-block 0 0 start end start end 0 qdepth q-markers (list (cons base end)))))
+                          (let ((blk (mk-block 0 0 start end start end 0 qdepth q-rev (list (cons base end)))))
                             (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons blk acc)))))))))))))))))
 
 ;; Check if first byte of range s[lo..hi) could possibly start a lone figure (<, h, !, [, any char::is_whitespace byte, non-ASCII).
@@ -1383,7 +1397,7 @@
     (let ((c (at s lo)))
       (or (fx= c 60) (fx= c 104) (fx= c 33) (fx= c 91) (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13) (fx>= c 128)))))
 
-;; Post-pass reversing accumulated content lists and upgrading lone Body paragraphs to Embed/Image/Video.
+;; Post-pass reversing accumulated content and marker lists and upgrading lone Body paragraphs to Embed/Image/Video.
 (def- block-upgrade-figures ((s str) (blocks any) (acc any)) -> any
   (if (null blocks)
     (reverse acc)
@@ -1391,20 +1405,29 @@
            (kind (blk-kind b))
            (qdepth (blk-qdepth b))
            (c-rev (blk-content b))
-           (content (if (or (null c-rev) (null (cdr c-rev))) c-rev (reverse c-rev))))
+           (m-rev (blk-markers b))
+           (c-flip (not (or (null c-rev) (null (cdr c-rev)))))
+           (m-flip (not (or (null m-rev) (null (cdr m-rev)))))
+           (content (if c-flip (reverse c-rev) c-rev))
+           (markers (if m-flip (reverse m-rev) m-rev)))
       (if (and (fx= kind 0) (fx= qdepth 0) (pairp content) (null (cdr content)))
         (let* ((cr (car content))
                (sk (if (may-be-figure-p s (car cr) (cdr cr)) (segment-kind s (car cr) (cdr cr)) -1)))
           (if (fx>= sk 0)
             (block-upgrade-figures s (cdr blocks)
                                    (cons (mk-block sk 0 (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
-                                                   (blk-depth b) (blk-qdepth b) (blk-markers b) content)
+                                                   (blk-depth b) (blk-qdepth b) markers content)
                                          acc))
-            (block-upgrade-figures s (cdr blocks) (cons b acc))))
-        (let ((b2 (if (or (null c-rev) (null (cdr c-rev)))
-                    b
+            (block-upgrade-figures s (cdr blocks)
+                                   (cons (if m-flip
+                                           (mk-block kind (blk-level b) (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
+                                                     (blk-depth b) qdepth markers content)
+                                           b)
+                                         acc))))
+        (let ((b2 (if (or c-flip m-flip)
                     (mk-block kind (blk-level b) (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
-                              (blk-depth b) qdepth (blk-markers b) content))))
+                              (blk-depth b) qdepth markers content)
+                    b)))
           (block-upgrade-figures s (cdr blocks) (cons b2 acc)))))))
 
 ;; Scan source into (blocks . has-fn-def).
