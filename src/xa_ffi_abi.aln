@@ -570,13 +570,6 @@
           (error (cat "FFI error: invalid ffi-callback return type " rty))
           (list 'ffi-callback afn ps rty))))))
 
-;; Parse either a raw `(ffi-callback ...)` form or a canonical `(__xa_ffi_cb ...)` form, or return nil.
-(def xa-ffi-cb-form-parse (e)
-  (cond
-    ((xa-ffi-head-is-p e 'ffi-callback) (xa-ffi-parse-callback e))
-    ((xa-ffi-cb-canon-p e) (xa-ffi-cb-decode e))
-    (t nil)))
-
 ;; Push elements of proper list `xs` onto worklist `stk` in left-to-right evaluation order.
 (def xa-ffi-push-list-ltr (xs stk)
   (if (null xs)
@@ -602,7 +595,8 @@
         ((xa-ffi-head-is-p e 'ffi-callback) t)
         (t (xa-ffi-cb-has-p (xa-ffi-push-any e rem)))))))
 
-;; Rewrite one expression, replacing raw `(ffi-callback ...)` forms by canonical `__xa_ffi_cb` forms; returns `(expr . afns)`.
+;; Rewrite one expression, replacing raw `(ffi-callback ...)` forms in expression positions by canonical `__xa_ffi_cb`
+;; forms (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
 (def xa-ffi-cb-rw-expr (e afns)
   (cond
     ((null (pairp e)) (cons e afns))
@@ -610,8 +604,50 @@
     ((xa-ffi-head-is-p e 'ffi-callback)
      (let ((cb (xa-ffi-parse-callback e)))
        (cons (xa-ffi-cb-encode cb) (cons (nth 1 cb) afns))))
-    ((null (xa-ffi-cb-has-p (list e))) (cons e afns))
+    ((and (or (xa-ffi-head-is-p e 'let) (xa-ffi-head-is-p e 'let*)) (pairp (cdr e)))
+     (let* ((rb (xa-ffi-cb-rw-bnds (nth 1 e) nil afns))
+            (rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil (cdr rb))))
+       (cons (cons (car e) (cons (car rb) (car rr))) (cdr rr))))
+    ((and (or (xa-ffi-head-is-p e 'lambda) (xa-ffi-head-is-p e 'mv-let) (xa-ffi-head-is-p e '__xa_setq)) (pairp (cdr e)))
+     (let ((rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil afns)))
+       (cons (cons (car e) (cons (nth 1 e) (car rr))) (cdr rr))))
+    ((and (xa-ffi-head-is-p e 'case) (pairp (cdr e)))
+     (let* ((rk (xa-ffi-cb-rw-expr (nth 1 e) afns))
+            (rc (xa-ffi-cb-rw-clauses (cdr (cdr e)) t nil (cdr rk))))
+       (cons (cons (car e) (cons (car rk) (car rc))) (cdr rc))))
+    ((xa-ffi-head-is-p e 'cond)
+     (let ((rc (xa-ffi-cb-rw-clauses (cdr e) nil nil afns)))
+       (cons (cons (car e) (car rc)) (cdr rc))))
     (t (xa-ffi-cb-rw-list e nil afns))))
+
+;; Rewrite `let`/`let*` bindings: binder names and type annotations are kept, only each binding's RHS is rewritten.
+(def xa-ffi-cb-rw-bnds (bnds out afns)
+  (cond
+    ((null bnds) (cons (reverse out) afns))
+    ((null (pairp bnds)) (cons (xa-ffi-append-tail (reverse out) bnds) afns))
+    (t
+     (let ((b (car bnds)))
+       (if (and (pairp b) (pairp (cdr b)) (fx>= (xa-ffi-list-len b) 2))
+         (let* ((rb (reverse b))
+                (rr (xa-ffi-cb-rw-expr (car rb) afns)))
+           (xa-ffi-cb-rw-bnds (cdr bnds) (cons (reverse (cons (car rr) (cdr rb))) out) (cdr rr)))
+         (xa-ffi-cb-rw-bnds (cdr bnds) (cons b out) afns))))))
+
+;; Rewrite `case` (`keep-head` t: clause keys kept) or `cond` (every clause element is an expression) clauses.
+(def xa-ffi-cb-rw-clauses (cls keep-head out afns)
+  (cond
+    ((null cls) (cons (reverse out) afns))
+    ((null (pairp cls)) (cons (xa-ffi-append-tail (reverse out) cls) afns))
+    (t
+     (let ((cl (car cls)))
+       (cond
+         ((null (pairp cl)) (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons cl out) afns))
+         (keep-head
+          (let ((rr (xa-ffi-cb-rw-list (cdr cl) nil afns)))
+            (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons (cons (car cl) (car rr)) out) (cdr rr))))
+         (t
+          (let ((rr (xa-ffi-cb-rw-list cl nil afns)))
+            (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons (car rr) out) (cdr rr)))))))))
 
 ;; Rewrite each element of (possibly improper) list `xs` via `xa-ffi-cb-rw-expr`, accumulating reversed output.
 (def xa-ffi-cb-rw-list (xs out afns)
@@ -649,8 +685,8 @@
          (xa-ffi-collect-cbs-loop rem seen idx acc))
         ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit))
          (xa-ffi-collect-cbs-loop rem seen idx acc))
-        ((or (xa-ffi-head-is-p e 'ffi-callback) (xa-ffi-cb-canon-p e))
-         (let* ((cb (xa-ffi-cb-form-parse e))
+        ((xa-ffi-cb-canon-p e)
+         (let* ((cb (xa-ffi-cb-decode e))
                 (afn (nth 1 cb))
                 (ps (nth 2 cb))
                 (rty (nth 3 cb))
@@ -665,7 +701,7 @@
 
 ;; Push all elements (and any dotted tail) of `xs` onto `stk` so they pop in left-to-right order.
 (def xa-ffi-push-any-ltr (xs stk)
-  (xa-ffi-push-list-ltr (reverse (xa-ffi-push-any xs nil)) stk))
+  (xa-ffi-push-list-ltr (xa-ffi-push-any xs nil) stk))
 
 ;; Collect expression roots from all compiled functions in `funord` followed by top-level forms `tops`.
 (def xa-ffi-cmod-all-exprs-loop (names funs acc)
@@ -798,8 +834,8 @@
             ((or (xa-ffi-head-is-p arg 'lambda) (xa-ffi-head-is-p arg 'fn))
              (error (cat "FFI error in call to extern-c "
                       (cat ext-name (cat " parameter " (cat (str idx) ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)"))))))
-            ((or (xa-ffi-head-is-p arg 'ffi-callback) (xa-ffi-cb-canon-p arg))
-             (let ((cb (xa-ffi-cb-form-parse arg)))
+            ((xa-ffi-cb-canon-p arg)
+             (let ((cb (xa-ffi-cb-decode arg)))
                (if (xa-ffi-sigs-equal-p (nth 2 cb) (nth 3 cb) exp-ps exp-rty)
                  (xa-ffi-check-ext-call-args ext-name (cdr args) (cdr params) (fx+ idx 1) cb-env)
                  (xa-ffi-cb-mismatch-err ext-name idx cb exp-ps exp-rty))))
@@ -822,8 +858,8 @@
                (lookup-env (if seq-p cur-env orig-env))
                (rloc (if (and (symbolp rhs) (not (null rhs)) (has lookup-env (str rhs))) (get lookup-env (str rhs)) nil))
                (nenv (cond
-                       ((or (xa-ffi-head-is-p rhs 'ffi-callback) (xa-ffi-cb-canon-p rhs))
-                        (put cur-env vn (xa-ffi-cb-form-parse rhs)))
+                       ((xa-ffi-cb-canon-p rhs)
+                        (put cur-env vn (xa-ffi-cb-decode rhs)))
                        ((pairp rloc) (put cur-env vn rloc))
                        (t (put cur-env vn t)))))
           (xa-ffi-cb-env-bind-loop (cdr bnds) nenv orig-env seq-p))
@@ -855,7 +891,7 @@
 
 ;; Reject a callback form whose target name is shadowed by a local binding (closures can never be C callbacks).
 (def xa-ffi-check-cb-target-local (e cb-env)
-  (let ((cb (xa-ffi-cb-form-parse e)))
+  (let ((cb (xa-ffi-cb-decode e)))
     (if (has cb-env (nth 1 cb))
       (error (cat "FFI error in ffi-callback: target " (cat (nth 1 cb) " is a local binding (lambdas/closures are not allowed); it must name a top-level def function")))
       t)))
@@ -878,9 +914,12 @@
               (cond
                 ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                  (xa-ffi-check-cb-calls-loop rem ext-map))
-                ((or (equal hn "ffi-callback") (xa-ffi-cb-canon-p e))
+                ((xa-ffi-cb-canon-p e)
                  (let ((_ok (xa-ffi-check-cb-target-local e cb-env)))
                    (xa-ffi-check-cb-calls-loop rem ext-map)))
+                ((and (equal hn "case") (pairp args))
+                 (xa-ffi-check-cb-calls-loop
+                   (cons (cons (car args) cb-env) (xa-ffi-push-case-bodies (cdr args) cb-env rem)) ext-map))
                 ((and (or (equal hn "let") (equal hn "let*")) (pairp args) (xa-ffi-list-len-ok-p (car args)))
                  (let* ((bnds (car args))
                         (body (cdr args))
@@ -908,6 +947,14 @@
       (if (and (pairp b) (pairp (cdr b)))
         (xa-ffi-bnd-rhss (cdr bnds) (cons (xa-ffi-last-elem b) acc))
         (xa-ffi-bnd-rhss (cdr bnds) acc)))))
+
+;; Push the body expressions (never the keys) of every `case` clause onto the checker worklist.
+(def xa-ffi-push-case-bodies (cls cb-env stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-ffi-push-case-bodies (cdr cls) cb-env
+        (if (pairp cl) (xa-ffi-push-env-exprs (cdr cl) cb-env stk) stk)))))
 
 ;; Return true when `xs` is a proper (possibly empty) list.
 (def xa-ffi-list-len-ok-p (xs)
