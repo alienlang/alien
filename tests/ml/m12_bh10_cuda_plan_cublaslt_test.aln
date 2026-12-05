@@ -11,7 +11,12 @@
 ;;;   3. JAGGED_TO_PADDED with max_len > INT32_MAX: the s32 kernel param truncated (2^31 wraps negative,
 ;;;      so no thread stored and the output kept stale VRAM); it now fails closed with ERR_INVALID_ARG
 ;;;      before allocating (ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC keeps the old path from mallocing 8 GiB).
-;;;   4. Every session ends with active_handles=0 and still answers INFO (no crash, no leaked slot).
+;;;   4. PADDED_TO_JAGGED with L = 2^62, D = 1: (size_t)L * 4 wrapped to 0, so the host batch_id
+;;;      prefill smashed the heap (daemon crash); it now fails closed. EMBEDDING_BAG(_BWD) refuse B > 2^31-1.
+;;;   5. tests/ml/fixtures/m12_bh10_lt_bufs_unit.c (ASan when available): per-stream cuBLASLt buffers are
+;;;      freed on STREAM_FREE over 25+ cycles, retired while a CUDA Graph is live (a recycled CUstream
+;;;      gets fresh buffers), refused for a cold stream during capture, and reaped by the last graph.
+;;;   6. Every session ends with active_handles=0 and still answers INFO (no crash, no leaked slot).
 (import exp.ml.runtime :as rt)
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -149,6 +154,48 @@
     (print "[BH10] JAGGED_TO_PADDED s32 max_len bounds fail closed PASS")
     t))
 
+;; Sends one raw OP line and requires an ERR_INVALID_ARG reply (a dead daemon fails the RPC).
+(def- expect-invalid! ((sess rt/RtSession) (label str) (cmd str)) -> bool (!io !net !try)
+  (let ((r (expect-ok (cat label " rpc") (rt/rt-raw-rpc sess cmd))))
+    (check (cat label " must fail closed with ERR_INVALID_ARG, got: " r)
+           (and (s/starts-with r "ERR") (s/contains r "ERR_INVALID_ARG")))))
+
+;; PADDED_TO_JAGGED L = 2^62 and EMBEDDING_BAG(_BWD) B = 2^31 are refused before any host or device allocation.
+(def- size-bounds! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hp (upload-f32 sess (list 1.0 2.0)))
+         (ho (upload-i64 sess (list 0 1)))
+         (_p (expect-invalid! sess "p2j L=2^62"
+                              (cat "V1 42 PADDED_TO_JAGGED " (str hp) " " (str ho) " 1 1 1 4611686018427387904")))
+         (_e (expect-invalid! sess "emb_bag B=2^31"
+                              (cat "V1 42 EMBEDDING_BAG " (str hp) " " (str ho) " " (str ho)
+                                   " none 2 2147483648 1 0")))
+         (_b (expect-invalid! sess "emb_bag_bwd B=2^31"
+                              (cat "V1 42 EMBEDDING_BAG_BWD " (str hp) " " (str ho) " " (str ho)
+                                   " none 2 2147483648 1 0")))
+         (_f1 (expect-ok "free bounds padded" (rt/rt-free sess hp)))
+         (_f2 (expect-ok "free bounds offsets" (rt/rt-free sess ho))))
+    (print "[BH10] PADDED_TO_JAGGED L=2^62 and EMBEDDING_BAG B=2^31 fail closed PASS")
+    t))
+
+;; Builds the cuBLASLt buffer unit test (ASan+UBSan via clang.par when present) and requires its pass marker.
+(def- lt-bufs-unit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fbcl "/usr/local/fbcode/platform010/bin/clang.par")
+         (asan (sh/file-p fbcl))
+         (bin (sh/path-join dir "m12_bh10_lt_bufs_unit"))
+         (flags (if asan
+                  (list fbcl "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
+                  (list (cc-bin) "-std=c11" "-O1")))
+         (b (sh/exec-cmd (append flags
+                                 (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/fixtures/m12_bh10_lt_bufs_unit.c"
+                                       "-o" bin "-pthread" "-ldl" "-lm"))
+                         ""))
+         (_b (check (cat "build lt bufs unit: " (at b 2)) (fx= 0 (at b 0))))
+         (r (sh/exec-cmd (list bin) ""))
+         (_r (check (cat "lt bufs unit: " (at r 1) (at r 2))
+                    (and (fx= 0 (at r 0)) (s/contains (at r 1) "BH10_LT_UNIT_PASSED")))))
+    (print (cat "[BH10] cuBLASLt per-stream buffer unit (" (if asan "ASan+UBSan" "no sanitizer") ") PASS"))
+    t))
+
 ;; Checks the session still answers INFO and holds zero live handles.
 (def- no-live-handles! ((sess rt/RtSession) (label str)) -> bool (!io !net !try)
   (let* ((r (expect-ok (cat label " INFO") (rt/rt-raw-rpc sess "V1 7 INFO")))
@@ -157,7 +204,7 @@
     (print (cat "[BH10] " label " active_handles=0 PASS"))
     t))
 
-;; Runs gates 1, 3 and 4 against a mock without cuMemcpyDtoDAsync_v2, then gate 2 without either export.
+;; Runs gates 1, 3, 4 and 6 against a mock without cuMemcpyDtoDAsync_v2, gate 2 without either export, then gate 5.
 (def- run-gates! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((so1 (build-mock! dir "mock_no_dtod_async" (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC")))
          (l1 (build-launcher! dir rt-bin so1 "    setenv(\"ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC\", \"1\", 1);\n"
@@ -165,6 +212,7 @@
          (s1 (expect-ok "session without DtoDAsync" (rt/rt-start l1 "cuda")))
          (_u1 (unique-exact! s1 "no-DtoDAsync"))
          (_j1 (j2p-s32-bounds! s1))
+         (_sb (size-bounds! s1))
          (_h1 (no-live-handles! s1 "no-DtoDAsync"))
          (_x1 (expect-ok "stop no-DtoDAsync" (rt/rt-stop s1)))
          (so2 (build-mock! dir "mock_no_dtod"
@@ -173,7 +221,8 @@
          (s2 (expect-ok "session without D2D" (rt/rt-start l2 "cuda")))
          (_u2 (unique-exact! s2 "no-D2D host-bounce"))
          (_h2 (no-live-handles! s2 "no-D2D"))
-         (_x2 (expect-ok "stop no-D2D" (rt/rt-stop s2))))
+         (_x2 (expect-ok "stop no-D2D" (rt/rt-stop s2)))
+         (_lt (lt-bufs-unit! dir)))
     t))
 
 ;; Returns the value following flag in argv, or "" when absent.
