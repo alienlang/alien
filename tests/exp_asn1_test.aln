@@ -104,10 +104,12 @@
 
 ;; Check dotted OIDs, multi-octet fused arcs, and invalid lexical alternatives.
 (def- oid-cases ((errors (list str))) -> (list str)
-  (let ((big "2.10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0"))
+  (let ((big "2.10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")
+        (edges "2.1152921504606846975.4503599627370495.4503599627370496.576460752303423487.576460752303423488.1152921504606846976.0.127.128"))
     (->> errors
       (check "RSA SHA-256 OID bytes" (equal (a/oid-encode "1.2.840.113549.1.1.11") (r/Some (hex-bytes "2a864886f70d01010b"))))
       (check "big fused OID round-trip" (match (a/oid-encode big) ((r/Some raw) (equal (a/oid-decode raw) (r/Some big))) ((r/None) nil)))
+      (check "machine-word arc boundaries" (match (a/oid-encode edges) ((r/Some raw) (equal (a/oid-decode raw) (r/Some edges))) ((r/None) nil)))
       (check "invalid dotted OIDs" (and (r/none-p (a/oid-encode "0.40")) (r/none-p (a/oid-encode "1.02.3"))
                                       (r/none-p (a/oid-encode "2.42.")) (r/none-p (a/oid-encode "2.42.+2"))
                                       (r/none-p (a/oid-encode 'not-text)))))))
