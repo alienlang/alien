@@ -3192,6 +3192,7 @@
     (data "rt_d_type_pid" "string" "pid")
     (data "rt_d_type_struct" "string" "struct")
     (data "rt_d_msg_user" "string" "Runtime error")
+    (data "rt_d_msg_error" "string" "error")
     (data "rt_d_msg_type" "string" "Runtime type error\n")
     (data "rt_d_msg_i64raw_ovf" "string" "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n")
     (data "rt_d_msg_i64ovf" "string" "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n")
@@ -4161,6 +4162,27 @@
               (set! acc (call "rt_sub2" acc elem))
               (set! i (+ i 1))))
           (ret acc))))
+
+    ;; Slow paths of the second and later steps of a direct (+ a b c ...) / (- ...) / (* ...) fold. The accumulator is
+    ;; a boxed f64 only when the first two arguments were, so a non-f64 operand raises alien-eval's (and apply's)
+    ;; "expected an f64 value, got <type>" instead of the binary op's "Expected integer".
+    (routine "rt_add2_fold" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (if (and (!= (call "rt_variadic_f64p" a) 0) (== (call "rt_variadic_f64p" b) 0))
+        (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 b)) (ret (nil))))
+      (tailcall "rt_add2" a b))
+
+    (routine "rt_sub2_fold" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (if (and (!= (call "rt_variadic_f64p" a) 0) (== (call "rt_variadic_f64p" b) 0))
+        (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 b)) (ret (nil))))
+      (tailcall "rt_sub2" a b))
+
+    (routine "rt_mul2_fold" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (if (and (!= (call "rt_variadic_f64p" a) 0) (== (call "rt_variadic_f64p" b) 0))
+        (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 b)) (ret (nil))))
+      (tailcall "rt_mul2" a b))
    ))
 
 ;; Returns M4a core pair/list routines (cons, car, cdr, length, nth, elt, reverse, list, append, equal).
@@ -6023,6 +6045,8 @@
       (let ((av i64 (ptr->i64 argv))
             (i i64 0))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+        (if (<= argc 0)
+          (call-void "rt_write_cstr" 2 (data "rt_d_msg_error")))
         (while (< i argc)
           (if (> i 0) (call-void "rt_write_cstr" 2 (data "rt_d_sp")))
           (let ((arg val (loadx val (i64->ptr av) i 8 0)))
@@ -6267,6 +6291,7 @@
       (equal nm "rt_b_funcall")
       (equal nm "rt_b_apply")
       (equal nm "rt_b_fx_sub_v")
+      (equal nm "rt_b_map_new")
       (equal nm "rt_b_xa_jit_sandbox")
       (equal nm "rt_b_xa_jit_sandbox_stats")
       (equal nm "rt_b_xa_jit_sandbox_isolated")))
@@ -6401,7 +6426,7 @@
                  ("format_program" 1) ("parse_lisp" 1) ("print" -1) ("print_err" -1)
                  ("xa_try" 1) ("error" -1)
                  ("vec" -1) ("vec_ref" 2) ("vec_set" 3) ("vec_len" 1) ("vecp" 1)
-                 ("make_map" 0) ("map_get" 2) ("map_put" 3) ("map_has" 2) ("map_del" 2)
+                 ("make_map" 0) ("map" -1 "rt_b_map_new") ("map_get" 2) ("map_put" 3) ("map_has" 2) ("map_del" 2)
                  ("map_len" 1) ("map_keys" 1) ("mapp" 1) ("bytes_byte" 1) ("bytes_u32" 1)
                  ("bytes_u64" 1) ("bytes_concat" 1) ("bytes_patch_u32" 3) ("bytes_write_file" 3)
                  ("spawn" 2) ("self" 0) ("pidp" 1) ("send" 2) ("recv" 0) ("recv_timeout" 1)

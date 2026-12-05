@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; rev-1 R42 HIGH-1 follow-up: under a container return an all-`nil` union reads as a union type, not as an `(or ...)`
+;; refinement, so the compiler and alien-eval both reject it as naming no type.
+(def bad () -> (list (or nil nil)) (list nil))
+
+(def main () -> i64 (len (bad)))

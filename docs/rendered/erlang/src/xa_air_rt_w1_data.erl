@@ -586,6 +586,7 @@ xa_air_rt_w1d_data() ->
         [data, "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
         [data, "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
         [data, "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+        [data, "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
         [data, "rt_d_fmt_map_pfx", "string", "#<map:"],
         [data, "rt_d_fmt_pid_pfx", "string", "#<pid:"],
         [data, "rt_d_fmt_fut", "string", "#<future>"],
@@ -9442,6 +9443,36 @@ xa_air_rt_w1d_map_routines() ->
                         ],
                         [tailcall, "rt_w1d_sort_keys", raw_keys, cnt, [nil]]
                     ]
+                ]
+            ],
+            [
+                routine,
+                "rt_b_map_new",
+                [[argc, i64], [argv, ptr]],
+                '->',
+                [val],
+                [
+                    'if',
+                    ['!=', ['and', argc, 1], 0],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_msg_map_odd"]], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [[av, i64, ['ptr->i64', argv]], [acc, val, [call, "rt_b_make_map"]], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, argc],
+                        [
+                            'let',
+                            [
+                                [k, val, [loadx, val, ['i64->ptr', av], i, 8, 0]],
+                                [v, val, [loadx, val, ['i64->ptr', av], ['+', i, 1], 8, 0]]
+                            ],
+                            ['set!', acc, [call, "rt_fbip_map_put", acc, k, v]]
+                        ],
+                        ['set!', i, ['+', i, 2]]
+                    ],
+                    [ret, acc]
                 ]
             ],
             [

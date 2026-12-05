@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 467 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 474 fns, 0 structs | 33 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4875,6 +4875,18 @@ def xaire_boxed_f64_cmp(op: str, a: float, b: float) -> bool:
     else:
         return al_bool(al_num_eq(a, b))
 
+# Map a later direct-fold step's slow path (`rt_add2_fold`, `rt_sub2_fold`, `rt_mul2_fold`) to its binary routine:
+# both trap on a mixed f64/non-f64 pair (only the native diagnostic text differs), so they share one implementation.
+def xaire_rt_fold_base(rname: str) -> str:
+    if al_equal(rname, "rt_add2_fold"):
+        return "rt_add2"
+    elif al_equal(rname, "rt_sub2_fold"):
+        return "rt_sub2"
+    elif al_equal(rname, "rt_mul2_fold"):
+        return "rt_mul2"
+    else:
+        return rname
+
 # Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
 def xaire_rt_num_binop(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack, mem: XaaeMemMap):
     if (not al_num_eq(xaire_list_len(vals), 2)):
@@ -6307,6 +6319,10 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
         al_equal(rname, "rt_b_sub") or
         al_equal(rname, "rt_b_mul")):
         return xaire_rt_num_binop(rname, vals, dgen, astk, mem)
+    elif (al_equal(rname, "rt_add2_fold") or
+        al_equal(rname, "rt_sub2_fold") or
+        al_equal(rname, "rt_mul2_fold")):
+        return xaire_rt_num_binop(xaire_rt_fold_base(rname), vals, dgen, astk, mem)
     elif (al_equal(rname, "rt_b_lt") or
         al_equal(rname, "rt_b_le") or
         al_equal(rname, "rt_b_gt") or
@@ -8775,6 +8791,18 @@ def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeState):
         else:
             return xaire_fold_rt_binop(rname, head(r), tail(rest), st)
 
+# Puts flat alternating key/value closure arguments into acc for the first-class `map` builtin (rt_b_map_new).
+# !caps: !try
+def xaire_map_new_loop(acc: Any, kvs: XaaeAnyList, st: XaaeState):
+    if (kvs is None):
+        return (True, [acc])
+    else:
+        ok, r = xaire_call_rt("rt_b_map_put", [acc, head(kvs), head(tail(kvs))], st)
+        if (ok is None):
+            return (None, r)
+        else:
+            return xaire_map_new_loop(head(r), tail(tail(kvs)), st)
+
 # Translate the spelling of a first-class builtin to a packed runtime label, if it is supported.
 def xaire_packed_builtin_label(name: str, i: int, acc: XaaeStrList) -> str:
     if (i >= al_len(name)):
@@ -8791,6 +8819,24 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
     mem = xaire_st_mem(st)
     if al_equal(bname, "vec"):
         return xaire_call_rt("rt_b_vec", vals, st)
+    elif al_equal(bname, "map"):
+        if al_num_eq((xaire_list_len(vals) & 1), 1):
+            return (None, [sym("trap"), "user", "map expects even number of key/value arguments\n"])
+        else:
+            ok0, r0 = xaire_call_rt("rt_b_make_map", None, st)
+            if (ok0 is None):
+                return (None, r0)
+            else:
+                return xaire_map_new_loop(head(r0), vals, st)
+    elif al_equal(bname, "error"):
+        if (vals is None):
+            return (None, [sym("trap"), "user", "error"])
+        else:
+            okf, parts = xaire_fmt_trap_vals(vals, dgen, mem, None)
+            if (okf is None):
+                return (None, parts)
+            else:
+                return (None, [sym("trap"), "user", xaire_join_sp(parts)])
     elif al_equal(bname, "+"):
         if (vals is None):
             return (True, [0])
@@ -9425,7 +9471,69 @@ def xaire_exec_force(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: Xa
         elif (not al_truthy(xaire_tag_head_p(dv, sym("xaire-fut")))):
             return (None, [sym("trap"), "type", ("rt_b_force: expected future, got " + xaire_format_val(nth(0, vals)))])
         else:
-            return xaire_exec_clo_call(nth(1, dv), None, dsts, is_tail, st)
+            cstk0 = xaire_st_cstk(st)
+            fid0 = (xaire_st_cfid(st) if al_truthy(is_tail) else xaire_st_nfid(st))
+            okc, nst = xaire_exec_clo_call(nth(1, dv), None, dsts, is_tail, st)
+            if (okc is None):
+                return (okc, nst)
+            elif al_truthy(is_tail):
+                return (True, xaire_push_task_rec(nst, (head(cstk0) if pairp(cstk0) else None), fid0))
+            elif (pairp(xaire_st_cstk(nst)) and
+                (not al_eq(xaire_st_cstk(nst), cstk0)) and
+                al_eq(tail(xaire_st_cstk(nst)), cstk0)):
+                return (True, xaire_push_task_rec(nst, head(xaire_st_cstk(nst)), fid0))
+            else:
+                return (True, nst)
+
+# True when frame record fr is still on the call stack (compared by identity), i.e. the task returning through it
+# has not returned or unwound yet; a nil record (a tail-forced task of the entry frame) stays live.
+def xaire_frame_live_p(fr, cstk: XaaeAnyList) -> bool:
+    if (fr is None):
+        return True
+    elif (cstk is None):
+        return None
+    elif al_eq(head(cstk), fr):
+        return True
+    else:
+        return xaire_frame_live_p(fr, tail(cstk))
+
+# Drops task records (innermost first) whose task already returned or unwound.
+def xaire_live_task_recs(recs: XaaeAnyList, cstk: XaaeAnyList) -> XaaeAnyList:
+    if (recs is None):
+        return None
+    elif al_truthy(xaire_frame_live_p(head(head(recs)), cstk)):
+        return recs
+    else:
+        return xaire_live_task_recs(tail(recs), cstk)
+
+# Records a forced future body as a task in TC slot -4: (return-frame . first-frame-id), so arenas it opens get the
+# compiled runtime's fresh per-task with-arena budget (xaire-task-arena-depth).
+def xaire_push_task_rec(st: XaaeState, fr, fid: int) -> XaaeState:
+    tc = xaire_st_tc(st)
+    live = xaire_live_task_recs(al_map_get_or(tc, -4, None), xaire_st_cstk(st))
+    return xaire_st_with_tc(st, map_put(tc, -4, cons(cons(fr, fid), live)))
+
+# Counts arena entries opened by frames with id >= fid (the frames of the innermost live task).
+def xaire_count_arenas_from(astk: XaaeArenaStack, fid: int, acc: int) -> int:
+    if (astk is None):
+        return acc
+    elif (tail(head(astk)) >= fid):
+        return xaire_count_arenas_from(tail(astk), fid, al_wrap((acc + 1)))
+    else:
+        return xaire_count_arenas_from(tail(astk), fid, acc)
+
+# Depth that counts toward the 64-level with-arena limit: all open arenas, or inside a forced future body only the
+# ones opened since that task began (the compiled runtime gives every task a fresh budget).
+def xaire_task_arena_depth(astk: XaaeArenaStack, cstk: XaaeAnyList, tc: XaaeMemMap) -> int:
+    n = xaire_list_len(astk)
+    if (n < 64):
+        return n
+    else:
+        recs = xaire_live_task_recs(al_map_get_or(tc, -4, None), cstk)
+        if (recs is None):
+            return n
+        else:
+            return xaire_count_arenas_from(astk, tail(head(recs)), 0)
 
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
@@ -10273,31 +10381,34 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         st[21]
                     ])
     elif al_equal(__xar_case_k, sym("h.arena.enter")):
-        nastk = cons(cons(ngen, xaire_st_cfid(st)), astk)
-        return (True, [
-            fn,
-            blk,
-            al_wrap((pc + 1)),
-            env,
-            st[4],
-            st[5],
-            nastk,
-            (ngen + 1),
-            dgen,
-            st[9],
-            mem,
-            st[11],
-            st[12],
-            (st[13] - 1),
-            (st[14] + 1),
-            mdata,
-            fmap,
-            chkf,
-            st[18],
-            st[19],
-            st[20],
-            st[21]
-        ])
+        if (xaire_task_arena_depth(astk, st[4], st[12]) >= 64):
+            return (None, [sym("trap"), "user", "with-arena nesting depth exceeded"])
+        else:
+            nastk = cons(cons(ngen, xaire_st_cfid(st)), astk)
+            return (True, [
+                fn,
+                blk,
+                al_wrap((pc + 1)),
+                env,
+                st[4],
+                st[5],
+                nastk,
+                (ngen + 1),
+                dgen,
+                st[9],
+                mem,
+                st[11],
+                st[12],
+                (st[13] - 1),
+                (st[14] + 1),
+                mdata,
+                fmap,
+                chkf,
+                st[18],
+                st[19],
+                st[20],
+                st[21]
+            ])
     elif al_equal(__xar_case_k, sym("h.arena.exit")):
         if ((astk is None) or (not al_num_eq(tail(head(astk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.arena.exit without active arena in current frame"])
@@ -12242,6 +12353,7 @@ def xaire_run_all_self_tests() -> XaaeStList:
     m59 = "(air-module m59\n                  (func xa_main () -> (val val val val val val val val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= c10 (h.const 10))\n                      (= c20 (h.const 20))\n                      (= cm1 (h.const -1))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c4 (h.const 4))\n                      (= c305 (h.const 305419896))\n                      (= t1 (h.cons c20 vnil))\n                      (= xs (h.cons c10 t1))\n                      (= iv (call.rt (sym rt_b_i64_vec_from_list) xs))\n                      (= iv_len (call.rt (sym rt_b_len) iv))\n                      (= iv_last (call.rt (sym rt_b_at) iv cm1))\n                      (= s0 (h.const (str \"xabc\")))\n                      (= sl (call.rt (sym rt_b_slice) s0 c1 c4))\n                      (= sl_len (call.rt (sym rt_b_len) sl))\n                      (= sl_last (call.rt (sym rt_b_at) sl cm1))\n                      (= el_last (call.rt (sym rt_b_elt) s0 cm1))\n                      (= b4 (call.rt (sym rt_b_bytes_u32) c305))\n                      (= u32v (call.rt (sym rt_b_bytes_u32_at) b4 c0))\n                      (= w1 (h.const (str \"ab\")))\n                      (= w2 (h.const (str \"cd\")))\n                      (= sep (h.const (str \"-\")))\n                      (= wt (h.cons w2 vnil))\n                      (= ws (h.cons w1 wt))\n                      (= bc (call.rt (sym rt_b_bytes_concat) ws))\n                      (= sj (call.rt (sym rt_b_string_join) ws sep))\n                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))"
     m60 = "(air-module m60\n                  (func thunk_add () -> (val)\n                    (block entry ()\n                      (= sclo (l.clo.self))\n                      (= c0 (l.load val sclo (i 36)))\n                      (= c1 (h.const 10))\n                      (= r (h.fx.add c0 c1))\n                      (ret r)))\n                  (func xa_main () -> (val val val val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= x (h.const 32))\n                      (= clo (h.clo.new thunk_add x))\n                      (= f0 (call.rt (sym rt_b_future) clo))\n                      (= f (h.arena.exit f0))\n                      (= fc (h.check (kind future) f))\n                      (= p1 (call.rt (sym rt_b_futurep) fc))\n                      (= p2 (call.rt (sym rt_b_futurep) x))\n                      (= v (call.rt (sym rt_b_force) fc))\n                      (= fs (call.rt (sym rt_b_str) fc))\n                      (ret p1 p2 v fs)))\n                  (func bad_force () -> (val)\n                    (block entry ()\n                      (= x (h.const 7))\n                      (= v (call.rt (sym rt_b_force) x))\n                      (ret v))))"
     m61 = "(air-module m61\n                  (func raw_nan_eq () -> (val val val)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6264)))\n                      (= tg (h.const (sym __struct_fp)))\n                      (l.store val p (i 8) tg)\n                      (= (nan f64) (l.fdiv (f 0.0) (f 0.0)))\n                      (l.store f64 p (i 16) nan)\n                      (= (fp val) (l.tag p (i 5)))\n                      (= (eq1 b1) (h.equal fp fp))\n                      (= eq2 (call.rt (sym rt_b_equal) fp fp))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6264)))\n                      (l.store val p2 (i 8) tg)\n                      (l.store f64 p2 (i 16) (f 1.0))\n                      (= (fp2 val) (l.tag p2 (i 5)))\n                      (= eq3 (call.rt (sym rt_b_equal) fp2 fp2))\n                      (= vt (h.const t))\n                      (= vf (h.const nil))\n                      (= b1v (l.select eq1 vt vf))\n                      (ret b1v eq2 eq3)))\n                  (func raw_vec_set () -> (val val val val val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 10))\n                      (l.store i64 pi (i 24) (i 20))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c2 (h.const 2))\n                      (= c99 (h.const 99))\n                      (= c88 (h.const 88))\n                      (= sbad (h.const (str \"hi\")))\n                      (= oth (h.const (sym other)))\n                      (= pt1 (h.vec.set pt c1 c99))\n                      (= pt2 (call.rt (sym rt_b_put) pt c2 c88))\n                      (= pt3 (call.rt (sym rt_b_vec_set) pt c1 sbad))\n                      (= pt4 (call.rt (sym rt_b_vec_set) pt c0 oth))\n                      (= (pf ptr) (l.alloc (i 32) (i 8312)))\n                      (= tgf (h.const (sym __struct_fp)))\n                      (l.store val pf (i 8) tgf)\n                      (l.store f64 pf (i 16) (f 1.5))\n                      (l.store f64 pf (i 24) (f 2.5))\n                      (= (fp val) (l.tag pf (i 5)))\n                      (= f9 (h.f64.box (f 9.5)))\n                      (= fp1 (call.rt (sym rt_b_vec_set) fp c1 f9))\n                      (= fp2 (call.rt (sym rt_b_put) fp c2 c99))\n                      (ret pt1 pt2 pt3 pt4 fp1 fp2)))\n                  (func href_len_fact () -> (val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 1))\n                      (l.store i64 pi (i 24) (i 2))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= n (h.const 3) (facts (len-of pt)))\n                      (= (pv ptr) (l.alloc (i 32) (i 8296)))\n                      (l.store i64 pv (i 8) (i 2))\n                      (l.store val pv (i 16) tgi)\n                      (l.store val pv (i 24) n)\n                      (= (v val) (l.tag pv (i 5)))\n                      (= nv (h.const 2) (facts (len-of v)))\n                      (ret n nv))))"
+    m62 = "(air-module m62\n                  (func nest ((n val)) -> (val)\n                    (block entry ((n val))\n                      (= z (h.const 0))\n                      (= (c b1) (h.le n z))\n                      (br c base deeper))\n                    (block base () (ret n))\n                    (block deeper ()\n                      (h.arena.enter)\n                      (= one (h.const 1))\n                      (= m (h.sub n one))\n                      (= r (call nest m))\n                      (= r2 (h.arena.exit r))\n                      (ret r2)))\n                  (func depth_ok () -> (val)\n                    (block entry () (= n (h.const 64)) (= r (call nest n)) (ret r)))\n                  (func depth_bad () -> (val)\n                    (block entry () (= n (h.const 65)) (= r (call nest n)) (ret r)))\n                  (func thunk10 () -> (val)\n                    (block entry () (= n (h.const 10)) (= r (call nest n)) (ret r)))\n                  (func thunk65 () -> (val)\n                    (block entry () (= n (h.const 65)) (= r (call nest n)) (ret r)))\n                  (func fut_nest ((n val) (th val)) -> (val)\n                    (block entry ((n val) (th val))\n                      (= z (h.const 0))\n                      (= (c b1) (h.le n z))\n                      (br c base deeper))\n                    (block base ()\n                      (= f (call.rt (sym rt_b_future) th))\n                      (= v (call.rt (sym rt_b_force) f))\n                      (ret v))\n                    (block deeper ()\n                      (h.arena.enter)\n                      (= one (h.const 1))\n                      (= m (h.sub n one))\n                      (= r (call fut_nest m th))\n                      (= r2 (h.arena.exit r))\n                      (ret r2)))\n                  (func fut_ok () -> (val)\n                    (block entry ()\n                      (= n (h.const 60))\n                      (= th (h.clo.new thunk10))\n                      (= r (call fut_nest n th))\n                      (ret r)))\n                  (func fut_bad () -> (val)\n                    (block entry ()\n                      (= n (h.const 2))\n                      (= th (h.clo.new thunk65))\n                      (= r (call fut_nest n th))\n                      (ret r)))\n                  (func map_clo () -> (val val val val)\n                    (block entry ()\n                      (= mc (h.clo.new map))\n                      (= ka (h.const (sym a))) (= kb (h.const (sym b)))\n                      (= v1 (h.const 1)) (= v2 (h.const 2)) (= v3 (h.const 3))\n                      (= m (call.clo mc ka v1 kb v2 ka v3))\n                      (= n (call.rt (sym rt_b_map_len) m))\n                      (= ga (h.map.get m ka))\n                      (= gb (h.map.get m kb))\n                      (= e (call.clo mc))\n                      (= ne (call.rt (sym rt_b_map_len) e))\n                      (ret n ga gb ne)))\n                  (func map_odd_thunk () -> (val)\n                    (block entry () (= mc (h.clo.new map)) (= ka (h.const (sym a))) (= r (call.clo mc ka)) (ret r)))\n                  (func err_thunk () -> (val)\n                    (block entry ()\n                      (= ec (h.clo.new error))\n                      (= s (h.const (str \"bad\")))\n                      (= v2 (h.const 2))\n                      (= y (h.const (sym y)))\n                      (= r (call.clo ec s v2 y))\n                      (ret r)))\n                  (func err0_thunk () -> (val)\n                    (block entry () (= ec (h.clo.new error)) (= r (call.clo ec)) (ret r)))\n                  (func clo_errs () -> (val val val)\n                    (block entry ()\n                      (= t1 (h.clo.new map_odd_thunk))\n                      (= r1 (call.rt (sym rt_b_xa_try) t1))\n                      (= t2 (h.clo.new err_thunk))\n                      (= r2 (call.rt (sym rt_b_xa_try) t2))\n                      (= t3 (h.clo.new err0_thunk))\n                      (= r3 (call.rt (sym rt_b_xa_try) t3))\n                      (ret r1 r2 r3))))"
     exp200 = xaire_repeat_wrap(200, "7")
     __th_1 = acc_91
     __th_2 = xaire_st_check("53a.rt_map_len_href", m53, "heap_count", None, 1000, None, sym("done"), "3", __th_1)
@@ -12265,7 +12377,13 @@ def xaire_run_all_self_tests() -> XaaeStList:
     __th_20 = xaire_st_check("61a.raw_f64_struct_same_addr_nan_eq", m61, "raw_nan_eq", None, 1000, None, sym("done"), "(values nil nil t)", __th_19)
     __th_21 = xaire_st_check("61b.raw_struct_vec_set_and_put", m61, "raw_vec_set", None, 1000, None, sym("done"), "(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))", __th_20)
     __th_22 = xaire_st_check("61c.href_len_of_fact_check", m61, "href_len_fact", None, 1000, True, sym("done"), "(values 3 2)", __th_21)
-    return reverse(__th_22)
+    __th_23 = xaire_st_check("62a.arena_depth_64_ok", m62, "depth_ok", None, 100000, None, sym("done"), "0", __th_22)
+    __th_24 = xaire_st_check("62b.arena_depth_65_trap", m62, "depth_bad", None, 100000, None, sym("trap"), "user", __th_23)
+    __th_25 = xaire_st_check("62c.forced_future_fresh_arena_budget", m62, "fut_ok", None, 100000, None, sym("done"), "0", __th_24)
+    __th_26 = xaire_st_check("62d.forced_future_own_65_trap", m62, "fut_bad", None, 100000, None, sym("trap"), "user", __th_25)
+    __th_27 = xaire_st_check("62e.first_class_map_clo", m62, "map_clo", None, 10000, None, sym("done"), "(values 2 3 2 0)", __th_26)
+    __th_28 = xaire_st_check("62f.first_class_map_error_clo_msgs", m62, "clo_errs", None, 10000, None, sym("done"), "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))", __th_27)
+    return reverse(__th_28)
 
 # Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 def xaire_repeat_wrap(n: int, inner: str) -> str:

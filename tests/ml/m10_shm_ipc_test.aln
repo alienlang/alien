@@ -1,6 +1,7 @@
 ;;; tests/ml/m10_shm_ipc_test.aln -- M10 POSIX SHM SPSC Ring IPC functional, safety, and latency tests.
 ;;; Run from repo root:
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m10_shm_ipc_test.aln
+;;; Options (after --): --daemon <alien-ml-rt>, --no-latency (skip the 10 us bound, e.g. under qemu-aarch64)
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -160,39 +161,80 @@
     (cat hdr body)))
 
 ;; Tests error and safety edge cases for shm-ring-attach, shm-ring-call, and shm-ring-close.
-(def- test-safety-and-errors ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* (;; 1. Invalid path
-         (_inv (assert-eq "attach nonexistent path" nil (shm-ring-attach "/nonexistent/alien_shm_test_xyz")))
+;; Fixture files live in a private mktemp directory: fixed /tmp names raced with concurrent runs (an unlink
+;; between write and attach failed the valid-file check) and could be pre-planted as symlinks.
+(def- test-safety-and-errors ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-shm-ipc"))
+         ;; 1. Invalid path
+         (_inv (assert-eq "attach nonexistent path" nil (shm-ring-attach (sh/path-join tmpdir "nonexistent.shm"))))
          ;; 2. Truncated file (< 65536 bytes)
-         (p-trunc "/tmp/alien_m10_trunc.shm")
+         (p-trunc (sh/path-join tmpdir "trunc.shm"))
          (_wt (write-file p-trunc "XALNSHM1short"))
          (a-trunc (shm-ring-attach p-trunc))
-         (_ut (xa-try (lambda () (sys-unlink p-trunc))))
          (_ct (assert-eq "attach truncated file" nil a-trunc))
          ;; 3. Bad magic in 65536-byte file
-         (p-bad "/tmp/alien_m10_badmagic.shm")
+         (p-bad (sh/path-join tmpdir "badmagic.shm"))
          (_wb (write-file p-bad (make-test-bytes 65536)))
          (a-bad (shm-ring-attach p-bad))
-         (_ub (xa-try (lambda () (sys-unlink p-bad))))
          (_cb (assert-eq "attach bad magic" nil a-bad))
          ;; 4. Oversized payload on live SHM handle
          (shm-h (rt/rtsession-shm-handle sess))
          (big-req (make-test-bytes (fx+ (rt/rtsession-shm-cap sess) 128)))
          (_ov (assert-eq "oversized shm-ring-call" nil (shm-ring-call shm-h big-req 100)))
          ;; 5. Timeout on valid SHM file with no daemon + double close safety
-         (p-tmo "/tmp/alien_m10_timeout.shm")
+         (p-tmo (sh/path-join tmpdir "timeout.shm"))
          (_wm (write-file p-tmo (make-valid-shm-file-bytes)))
          (h-tmo (shm-ring-attach p-tmo))
-         (_um (xa-try (lambda () (sys-unlink p-tmo))))
          (_ht (assert-true "attach valid standalone shm" (and (numberp h-tmo) (fx> h-tmo 0))))
          (t0 (sys-time-ns))
          (r-tmo (shm-ring-call h-tmo "V1 1 PING" 25))
          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (_rt (assert-eq "timeout returns nil" nil r-tmo))
          (_dt (assert-true "timeout waited >= 15ms" (fx>= dt-ms 15)))
+         ;; 6. That request is still unanswered: the next call must wait to drain it instead of publishing
+         ;;    over it (the MAP_SHARED file shows the header: req_seq stays 1, req_buf keeps request 1).
+         (r-tmo2 (shm-ring-call h-tmo "V1 2 PING" 25))
+         (_rt2 (assert-eq "call behind an unanswered request returns nil" nil r-tmo2))
+         (img (read-file p-tmo))
+         (_rm (sh/rm-rf tmpdir))
+         (_rs (assert-eq "unanswered request is not republished (req_seq)" 1 (bytes-u32-at img 32)))
+         (_rb (assert-eq "unanswered request keeps req_buf" "V1 1 PING" (sub img 64 73)))
          (_c1 (assert-eq "first shm-ring-close" t (shm-ring-close h-tmo)))
          (_c2 (assert-eq "double shm-ring-close" nil (shm-ring-close h-tmo)))
          (_c0 (assert-eq "close invalid handle 0" nil (shm-ring-close 0))))
+    t))
+
+;; Regression for the timed-out-call reply desync: a reply that arrives after its call timed out was taken
+;; as the answer to the NEXT call, shifting every later reply by one (binary downloads then returned another
+;; request's bytes). The ring must drain the late reply and hand each call only its own response.
+(def- test-timeout-no-desync ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((shm-h (rt/rtsession-shm-handle sess))
+         (b-bytes (make-test-bytes 24))
+         (c-bytes (cat "C-tensor:" (make-test-bytes 31)))
+         (h-b (assert-ok "desync upload b" (rt/rt-upload-bytes sess "u8" 24 b-bytes)))
+         (h-c (assert-ok "desync upload c" (rt/rt-upload-bytes sess "u8" 40 c-bytes)))
+         ;; A 64 MiB FILL cannot finish within the 1 ms budget, so this call times out with its reply pending.
+         (r-slow (shm-ring-call shm-h "V1 9101 FILL f32 16777216 1.0" 1))
+         (_slow (if (null r-slow)
+                  t
+                  (print "  [NOTE] 64 MiB FILL answered within 1 ms; desync precondition not reached")))
+         ;; The next call must get ITS reply. Before the fix it published while 9101 was still running and took
+         ;; 9101's late reply ("OK 9101 <h>") as its own; a slow second FILL keeps that reply readable.
+         (r-next (shm-ring-call shm-h "V1 9102 FILL f32 4194304 2.0" 30000))
+         (_next (assert-true (cat "call after a timed-out call gets its own reply (got " (format-sexp r-next) ")")
+                             (and (stringp r-next) (strx/starts-with r-next "OK 9102 "))))
+         (next-h (strx/parse-int-strict (strx/trim (sub r-next 8 (len r-next)))))
+         (_fn (assert-ok "free the 9102 FILL output" (rt/rt-free sess next-h)))
+         (d-b (assert-ok "download b after a timed-out call" (rt/rt-download-bytes sess h-b)))
+         (_eq-b (assert-eq "download after a timed-out call returns its own bytes" b-bytes d-b))
+         (_ping (assert-eq "PING after a timed-out call" "PONG" (assert-ok "rt-ping after timeout" (rt/rt-ping sess))))
+         (d-c (assert-ok "download c after a timed-out call" (rt/rt-download-bytes sess h-c)))
+         (_eq-c (assert-eq "second download after a timed-out call returns its own bytes" c-bytes d-c))
+         (raw (assert-ok "raw rpc after a timed-out call" (rt/rt-raw-rpc sess "V1 9102 PING")))
+         (_raw (assert-eq "raw reply carries its own request id" "OK 9102 PONG" raw))
+         (_fb (assert-ok "desync free b" (rt/rt-free sess h-b)))
+         (_fc (assert-ok "desync free c" (rt/rt-free sess h-c))))
+    (print "  [OK] timed-out SHM call: late reply drained, later calls get their own replies")
     t))
 
 ;; Parses --daemon <path> or --unix-mode from cli-args, returning (daemon-path . unix-mode-p).
@@ -208,6 +250,13 @@
         (t
          (parse-args-loop (cdr args) daemon unix-mode))))))
 
+;; Tests whether flag appears verbatim in the CLI argument list.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
 ;; Runs the M10 SHM IPC test suite and AF_UNIX vs SHM Ring latency benchmark.
 (def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try)
   (let* ((parsed (parse-args-loop (cli-args) "" nil))
@@ -219,7 +268,9 @@
                    ((and (not (null env-daemon)) (fx> (len env-daemon) 0)) env-daemon)
                    (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
          (n-ping 5000)
-         (n-plan 1000))
+         (n-plan 1000)
+         ;; The AF_UNIX child's stdout must stay exactly the UNIX_BENCH line the parent parses.
+         (_hdr (if unix-mode nil (print (cat "=== M10 SHM IPC suite (daemon=" rt-bin ") ===")))))
     (if unix-mode
       (let* ((sess (assert-ok "rt-start unix" (rt/rt-start rt-bin "cpu")))
              (_fp (test-functional-parity sess nil))
@@ -229,6 +280,7 @@
       (let* ((sess (assert-ok "rt-start shm" (rt/rt-start rt-bin "cpu")))
              (_fp (test-functional-parity sess t))
              (_se (test-safety-and-errors sess))
+             (_ds (test-timeout-no-desync sess))
              (bm-shm (bench-session sess n-ping n-plan))
              (_st (assert-ok "rt-stop shm" (rt/rt-stop sess)))
              (shm-ping-ns (car bm-shm))
@@ -251,13 +303,14 @@
              (unix-plan-v (strx/parse-int-strict (nth 2 parts)))
              (unix-ping-us (fmt-us unix-ping-v n-ping))
              (unix-plan-us (fmt-us unix-plan-v n-plan))
-             (is-asan (strx/contains rt-bin "asan")))
+             ;; Sanitizer daemons (ASan/TSan/MSan) are too slow for the 10 us latency bound.
+             (is-asan (or (strx/contains rt-bin "asan") (strx/contains rt-bin "tsan") (strx/contains rt-bin "msan"))))
         (print (cat "[BENCH] AF_UNIX  PING (" (str n-ping) " iters): " unix-ping-us " us/call"))
         (print (cat "[BENCH] SHM_RING PING (" (str n-ping) " iters): " shm-ping-us " us/call"))
         (print (cat "[BENCH] AF_UNIX  PLAN_RUN (" (str n-plan) " iters): " unix-plan-us " us/call"))
         (print (cat "[BENCH] SHM_RING PLAN_RUN (" (str n-plan) " iters): " shm-plan-us " us/call"))
-        (if (not is-asan)
+        (if (or is-asan (has-flag-p (cli-args) "--no-latency"))
+          (print "[SKIP] SHM PING < 10 us latency bound: sanitizer daemon or --no-latency (emulated) run")
           (assert-true (cat "SHM PING avg RTT < 10 us (got " shm-ping-us " us)")
-                       (fx< shm-ping-ns (fx* n-ping 10000)))
-          t)
+                       (fx< shm-ping-ns (fx* n-ping 10000))))
         (print "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!")))))

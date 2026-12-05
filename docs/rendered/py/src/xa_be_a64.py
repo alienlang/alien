@@ -3849,7 +3849,10 @@ def xa_be_a64_peep_rt_sv_p(lbl):
             (
                 (
                     (
-                        (lambda __xar_k: ((al_equal(lbl, "rt_add2") or (al_equal(lbl, "rt_alloc") or al_equal(lbl, "rt_alloc_slow"))) if al_equal(__xar_k, 97) else ((
+                        (lambda __xar_k: ((
+                            al_equal(lbl, "rt_add2") or
+                            (al_equal(lbl, "rt_add2_fold") or (al_equal(lbl, "rt_alloc") or al_equal(lbl, "rt_alloc_slow")))
+                        ) if al_equal(__xar_k, 97) else ((
                             al_equal(lbl, "rt_b_vec_ref") or
                             (
                                 al_equal(lbl, "rt_b_at") or
@@ -3966,11 +3969,14 @@ def xa_be_a64_peep_rt_sv_p(lbl):
                                     )
                                 )
                             )
-                        ) if al_equal(__xar_k, 98) else (al_equal(lbl, "rt_cmp") if al_equal(__xar_k, 99) else (al_equal(lbl, "rt_div2") if al_equal(__xar_k, 100) else (al_equal(lbl, "rt_equal_bool") if al_equal(__xar_k, 101) else ((al_equal(lbl, "rt_fbip_reverse") or al_equal(lbl, "rt_fbip_map_put")) if al_equal(__xar_k, 102) else ((al_equal(lbl, "rt_mul2") or al_equal(lbl, "rt_mod2")) if al_equal(__xar_k, 109) else (al_equal(lbl, "rt_neg") if al_equal(__xar_k, 110) else ((
+                        ) if al_equal(__xar_k, 98) else (al_equal(lbl, "rt_cmp") if al_equal(__xar_k, 99) else (al_equal(lbl, "rt_div2") if al_equal(__xar_k, 100) else (al_equal(lbl, "rt_equal_bool") if al_equal(__xar_k, 101) else ((al_equal(lbl, "rt_fbip_reverse") or al_equal(lbl, "rt_fbip_map_put")) if al_equal(__xar_k, 102) else ((al_equal(lbl, "rt_mul2") or (al_equal(lbl, "rt_mod2") or al_equal(lbl, "rt_mul2_fold"))) if al_equal(__xar_k, 109) else (al_equal(lbl, "rt_neg") if al_equal(__xar_k, 110) else ((
                             al_equal(lbl, "rt_sub2") or
                             (
                                 al_equal(lbl, "rt_str_append2") or
-                                (al_equal(lbl, "rt_str_range_to_sym") or al_equal(lbl, "rt_str_range_to_str"))
+                                (
+                                    al_equal(lbl, "rt_sub2_fold") or
+                                    (al_equal(lbl, "rt_str_range_to_sym") or al_equal(lbl, "rt_str_range_to_str"))
+                                )
                             )
                         ) if al_equal(__xar_k, 115) else None))))))))))(al_at(lbl, 3))
                         if al_num_eq(al_at(lbl, 2), 95)
@@ -8290,7 +8296,7 @@ def xa_be_a64_rt_variadic_p(rt_name: str) -> bool:
     elif al_equal(__xar_case_k, 11):
         return al_equal(rt_name, "rt_b_append")
     elif al_equal(__xar_case_k, 12):
-        return al_equal(rt_name, "rt_b_funcall")
+        return (al_equal(rt_name, "rt_b_funcall") or al_equal(rt_name, "rt_b_map_new"))
     elif al_equal(__xar_case_k, 13):
         return al_equal(rt_name, "rt_b_fx_sub_v")
     elif al_equal(__xar_case_k, 14):
@@ -8689,7 +8695,10 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_map_has") or
             al_equal(rt_name, "rt_b_vec_ref") or
             al_equal(rt_name, "rt_vref_f64s") or
-            al_equal(rt_name, "rt_vref_i64s")):
+            al_equal(rt_name, "rt_vref_i64s") or
+            al_equal(rt_name, "rt_add2_fold") or
+            al_equal(rt_name, "rt_sub2_fold") or
+            al_equal(rt_name, "rt_mul2_fold")):
             return 2
         elif (al_equal(rt_name, "rt_b_map_put") or
             al_equal(rt_name, "rt_b_vec_set") or
@@ -22674,30 +22683,39 @@ def xa_be_a64_ccsw_cold_callee_p(lbl):
                                                             (
                                                                 al_equal(lbl, "rt_div2") or
                                                                 (
-                                                                    al_equal(lbl, "rt_mod2") or
+                                                                    al_equal(lbl, "rt_add2_fold") or
                                                                     (
-                                                                        al_equal(lbl, "rt_neg") or
+                                                                        al_equal(lbl, "rt_sub2_fold") or
                                                                         (
-                                                                            al_equal(lbl, "rt_cmp") or
+                                                                            al_equal(lbl, "rt_mul2_fold") or
                                                                             (
-                                                                                al_equal(lbl, "rt_b_lt") or
+                                                                                al_equal(lbl, "rt_mod2") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_b_gt") or
+                                                                                    al_equal(lbl, "rt_neg") or
                                                                                     (
-                                                                                        al_equal(lbl, "rt_b_le") or
+                                                                                        al_equal(lbl, "rt_cmp") or
                                                                                         (
-                                                                                            al_equal(lbl, "rt_b_ge") or
+                                                                                            al_equal(lbl, "rt_b_lt") or
                                                                                             (
-                                                                                                al_equal(lbl, "rt_b_num_eq") or
+                                                                                                al_equal(lbl, "rt_b_gt") or
                                                                                                 (
-                                                                                                    al_equal(lbl, "rt_b_at") or
+                                                                                                    al_equal(lbl, "rt_b_le") or
                                                                                                     (
-                                                                                                        al_equal(lbl, "rt_rem_slot") or
+                                                                                                        al_equal(lbl, "rt_b_ge") or
                                                                                                         (
-                                                                                                            al_equal(lbl, "rt_b_bytes_skip_ws") or
+                                                                                                            al_equal(lbl, "rt_b_num_eq") or
                                                                                                             (
-                                                                                                                al_equal(lbl, "rt_b_bytes_scan_atom") or
-                                                                                                                (al_equal(lbl, "rt_b_bytes_find_byte") or al_equal(lbl, "rt_b_error"))
+                                                                                                                al_equal(lbl, "rt_b_at") or
+                                                                                                                (
+                                                                                                                    al_equal(lbl, "rt_rem_slot") or
+                                                                                                                    (
+                                                                                                                        al_equal(lbl, "rt_b_bytes_skip_ws") or
+                                                                                                                        (
+                                                                                                                            al_equal(lbl, "rt_b_bytes_scan_atom") or
+                                                                                                                            (al_equal(lbl, "rt_b_bytes_find_byte") or al_equal(lbl, "rt_b_error"))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
                                                                                                             )
                                                                                                         )
                                                                                                     )
@@ -22927,6 +22945,9 @@ def xa_be_a64_ccsw_rt_arg_mask(lbl):
         al_equal(lbl, "rt_mul2") or
         al_equal(lbl, "rt_div2") or
         al_equal(lbl, "rt_mod2") or
+        al_equal(lbl, "rt_add2_fold") or
+        al_equal(lbl, "rt_sub2_fold") or
+        al_equal(lbl, "rt_mul2_fold") or
         al_equal(lbl, "rt_cmp") or
         al_equal(lbl, "rt_b_lt") or
         al_equal(lbl, "rt_b_gt") or

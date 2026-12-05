@@ -138,6 +138,62 @@
            (and (fx= (at r12 0) 127) (fx>= (string-find (at r12 2) "invalid value for R18_K" 0) 0))
            a11)))
 
+;; Verifies malformed dynamic env-pairs/argv/cwd inputs return rc=127 diagnostics instead of trapping with Runtime type error.
+(def test-sh-bad-args (td acc) (!io !fs !exec !actors !try)
+  (let* ((e-key (sh/exec-env (list (cons 42 "x")) (list "true") ""))
+         (a1 (check "exec-env non-string key -> rc=127"
+                    (and (fx= (at e-key 0) 127) (fx>= (string-find (at e-key 2) "invalid environment variable name: 42" 0) 0))
+                    acc))
+         (e-val (sh/exec-env (list (cons "A" 42)) (list "true") ""))
+         (a2 (check "exec-env non-string value -> rc=127"
+                    (and (fx= (at e-val 0) 127) (fx>= (string-find (at e-val 2) "invalid value for A" 0) 0))
+                    a1))
+         (d-val (sh/exec-in-dir td (list (cons "A" 42)) (list "true") ""))
+         (a3 (check "exec-in-dir non-string value -> rc=127"
+                    (and (fx= (at d-val 0) 127) (fx>= (string-find (at d-val 2) "invalid value for A" 0) 0))
+                    a2))
+         (t-val (sh/exec-timeout 5 (list (cons "A" 42)) (list "true") ""))
+         (a4 (check "exec-timeout non-string value -> rc=127"
+                    (and (fx= (at t-val 0) 127) (fx>= (string-find (at t-val 2) "invalid value for A" 0) 0))
+                    a3))
+         (c-mix (apply sh/exec-cmd (list (list "echo" 42) "")))
+         (a5 (check "exec-cmd dynamic non-string argv elem -> rc=127"
+                    (and (fx= (at c-mix 0) 127) (fx>= (string-find (at c-mix 2) "invalid argv" 0) 0))
+                    a4))
+         (c-imp (apply sh/exec-cmd (list (cons "true" 42) "")))
+         (a6 (check "exec-cmd dynamic improper argv -> rc=127"
+                    (and (fx= (at c-imp 0) 127) (fx>= (string-find (at c-imp 2) "invalid argv" 0) 0))
+                    a5))
+         (pr (sh/run-parallel 2 (list (vec "bad-argv" 42 nil nil nil)
+                                      (vec "mix-argv" (list "echo" 42) nil nil nil)
+                                      (vec "imp-argv" (cons "true" 42) nil nil nil)
+                                      (vec "bad-env" (list "true") 42 nil nil)
+                                      (vec "bad-ev" (list "true") (list (cons "A" 42)) nil nil)
+                                      (vec "bad-ek" (list "true") (list (cons 42 "x")) nil nil)
+                                      (vec "bad-cwd" (list "true") nil 42 nil))))
+         (r0 (nth 0 pr))
+         (r1 (nth 1 pr))
+         (r2 (nth 2 pr))
+         (r3 (nth 3 pr))
+         (r4 (nth 4 pr))
+         (r5 (nth 5 pr))
+         (r6 (nth 6 pr)))
+    (->>
+      (check "run-parallel non-list argv -> rc=127"
+             (and (fx= (at r0 1) 127) (fx>= (string-find (at r0 3) "invalid argv" 0) 0)) a6)
+      (check "run-parallel non-string argv elem -> rc=127"
+        (and (fx= (at r1 1) 127) (fx>= (string-find (at r1 3) "invalid argv" 0) 0)))
+      (check "run-parallel improper argv -> rc=127"
+        (and (fx= (at r2 1) 127) (fx>= (string-find (at r2 3) "invalid argv" 0) 0)))
+      (check "run-parallel non-list env-pairs -> rc=127"
+        (and (fx= (at r3 1) 127) (fx>= (string-find (at r3 3) "proper list" 0) 0)))
+      (check "run-parallel non-string env value -> rc=127"
+        (and (fx= (at r4 1) 127) (fx>= (string-find (at r4 3) "invalid value for A" 0) 0)))
+      (check "run-parallel non-string env key -> rc=127"
+        (and (fx= (at r5 1) 127) (fx>= (string-find (at r5 3) "invalid environment variable name: 42" 0) 0)))
+      (check "run-parallel non-string cwd -> rc=127"
+        (and (fx= (at r6 1) 127) (fx>= (string-find (at r6 3) "invalid cwd" 0) 0))))))
+
 ;; Builds the fixtures, runs every group, cleans up, and prints ALL_TESTS_PASSED or raises on any failure.
 (def main () (!io !fs !exec !actors !try)
   (let ((td (sh/mktemp-dir "alien_r18_audit")))
@@ -151,9 +207,10 @@
              (a1 (test-eloop td a0))
              (a2 (test-eacces td a1))
              (a3 (test-env-order td a2))
+             (a4 (test-sh-bad-args td a3))
              (_ch (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" td) ""))
              (_rm (sh/rm-rf td)))
-        (print (cat "EXP_R18_AUDIT_TEST: " (str (car a3)) " passed, " (str (cdr a3)) " failed"))
-        (if (fx> (cdr a3) 0)
-          (error (cat "exp_r18_audit_test failed with " (str (cdr a3)) " failures"))
+        (print (cat "EXP_R18_AUDIT_TEST: " (str (car a4)) " passed, " (str (cdr a4)) " failed"))
+        (if (fx> (cdr a4) 0)
+          (error (cat "exp_r18_audit_test failed with " (str (cdr a4)) " failures"))
           (progn (print "ALL_TESTS_PASSED") 0))))))

@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected (vec (? (box i64))), got (vec str)

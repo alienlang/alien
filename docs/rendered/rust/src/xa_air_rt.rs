@@ -4141,6 +4141,7 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_type_pid", "string", "pid"],
         vec![sym("data"), "rt_d_type_struct", "string", "struct"],
         vec![sym("data"), "rt_d_msg_user", "string", "Runtime error"],
+        vec![sym("data"), "rt_d_msg_error", "string", "error"],
         vec![sym("data"), "rt_d_msg_type", "string", "Runtime type error\n"],
         vec![
             sym("data"),
@@ -7265,6 +7266,87 @@ pub fn xa_air_rt_core_num_routines() -> Val {
                     vec![sym("ret"), sym("acc")]
                 ]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_add2_fold",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("!="), vec![sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    vec![sym("=="), vec![sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_err_expects",
+                        vec![sym("data"), "rt_d_ef_f64"],
+                        vec![sym("val->i64"), sym("b")]
+                    ],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![sym("tailcall"), "rt_add2", sym("a"), sym("b")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_sub2_fold",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("!="), vec![sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    vec![sym("=="), vec![sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_err_expects",
+                        vec![sym("data"), "rt_d_ef_f64"],
+                        vec![sym("val->i64"), sym("b")]
+                    ],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![sym("tailcall"), "rt_sub2", sym("a"), sym("b")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_mul2_fold",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("!="), vec![sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    vec![sym("=="), vec![sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_err_expects",
+                        vec![sym("data"), "rt_d_ef_f64"],
+                        vec![sym("val->i64"), sym("b")]
+                    ],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![sym("tailcall"), "rt_mul2", sym("a"), sym("b")]
         ]
     ]
 }
@@ -13891,6 +13973,11 @@ pub fn xa_air_rt_core_vec_io_routines() -> Val {
                 vec![vec![sym("av"), sym("i64"), vec![sym("ptr->i64"), sym("argv")]], vec![sym("i"), sym("i64"), 0]],
                 vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
                 vec![
+                    sym("if"),
+                    vec![sym("<="), sym("argc"), 0],
+                    vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_msg_error"]]
+                ],
+                vec![
                     sym("while"),
                     vec![sym("<"), sym("i"), sym("argc")],
                     vec![
@@ -14635,8 +14722,11 @@ pub fn xa_air_rt_variadic_rt_p(nm: Val) -> Val {
                                                     (
                                                         (nm == "rt_b_fx_sub_v") ||
                                                         (
-                                                            (nm == "rt_b_xa_jit_sandbox") ||
-                                                            ((nm == "rt_b_xa_jit_sandbox_stats") || (nm == "rt_b_xa_jit_sandbox_isolated"))
+                                                            (nm == "rt_b_map_new") ||
+                                                            (
+                                                                (nm == "rt_b_xa_jit_sandbox") ||
+                                                                ((nm == "rt_b_xa_jit_sandbox_stats") || (nm == "rt_b_xa_jit_sandbox_isolated"))
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -14859,6 +14949,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["vec_len", 1],
         vec!["vecp", 1],
         vec!["make_map", 0],
+        vec!["map", -1, "rt_b_map_new"],
         vec!["map_get", 2],
         vec!["map_put", 3],
         vec!["map_has", 2],

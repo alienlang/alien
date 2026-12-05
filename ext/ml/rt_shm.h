@@ -25,7 +25,7 @@ typedef struct {
     uint32_t resp_off;
     uint32_t resp_cap;
     _Atomic uint32_t req_seq;
-    uint32_t req_len;
+    _Atomic uint32_t req_len; /* client-written; the daemon reads it exactly once per request */
     _Atomic uint32_t daemon_sleeping;
     _Atomic uint32_t resp_seq;
     _Atomic uint32_t resp_len;
@@ -131,7 +131,7 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
     hdr->resp_off = (uint32_t)(64u + cap);
     hdr->resp_cap = (uint32_t)cap;
     atomic_store_explicit(&hdr->req_seq, 0u, memory_order_relaxed);
-    hdr->req_len = 0u;
+    atomic_store_explicit(&hdr->req_len, 0u, memory_order_relaxed);
     atomic_store_explicit(&hdr->daemon_sleeping, 0u, memory_order_relaxed);
     atomic_store_explicit(&hdr->resp_seq, 0u, memory_order_relaxed);
     atomic_store_explicit(&hdr->resp_len, 0u, memory_order_relaxed);
@@ -293,7 +293,10 @@ static bool rt_shm_client_disconnected(int cli_fd) {
     return false;
 }
 
-/* Publishes a completed response in SHM and wakes the client if it is parked in futex. */
+/* Publishes a completed response in SHM and wakes the client if it is parked in futex.
+ * Every request the loop picks up gets exactly one reply (resp_seq += 1), so resp_seq == req_seq
+ * whenever the ring is idle: shm-ring-call relies on that to drain a reply still owed to a call
+ * that timed out before it publishes the next request. */
 static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t resp_len) {
     atomic_store_explicit(&hdr->resp_len, resp_len, memory_order_release);
     uint32_t cur_resp = atomic_load_explicit(&hdr->resp_seq, memory_order_relaxed);
@@ -358,7 +361,9 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         }
 
         st->shm_last_req_seq = cur_seq;
-        uint32_t rlen = hdr->req_len;
+        /* One relaxed atomic load (ordered by the acquire of req_seq): a plain read of shared memory
+         * may legally be re-fetched by the compiler after the bounds check below. */
+        uint32_t rlen = atomic_load_explicit(&hdr->req_len, memory_order_relaxed);
         if (rlen > st->shm_req_cap) {
             uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
                                            "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n");
@@ -377,22 +382,10 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             continue;
         }
 
-        /* Standard text RPC: strip optional trailing LF, validate no NUL/CR, dispatch handle_line. */
+        /* Standard text RPC: copy the request out of shared memory FIRST, then strip an optional trailing
+         * LF and reject NUL/CR on the private copy, so a concurrent writer cannot change the bytes between
+         * validation and dispatch (TOCTOU on the shared req_buf). */
         uint32_t tlen = rlen;
-        if (tlen > 0 && req_buf[tlen - 1] == '\n') tlen--;
-        if (memchr(req_buf, '\0', tlen) != NULL) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                           "ERR 0 0 ERR_PARSE NUL byte not allowed\n");
-            rt_shm_publish_resp(hdr, n);
-            continue;
-        }
-        if (memchr(req_buf, '\r', tlen) != NULL) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                           "ERR 0 0 ERR_PARSE CR not allowed\n");
-            rt_shm_publish_resp(hdr, n);
-            continue;
-        }
-
         char *line = stack_line;
         if (tlen + 1u > sizeof(stack_line)) {
             if (tlen + 1u > heap_cap) {
@@ -409,7 +402,20 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             line = heap_line;
         }
         if (tlen > 0) memcpy(line, req_buf, tlen);
+        if (tlen > 0 && line[tlen - 1] == '\n') tlen--;
         line[tlen] = '\0';
+        if (memchr(line, '\0', tlen) != NULL) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                           "ERR 0 0 ERR_PARSE NUL byte not allowed\n");
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+        if (memchr(line, '\r', tlen) != NULL) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                           "ERR 0 0 ERR_PARSE CR not allowed\n");
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
 
         st->shm_resp_capture = true;
         st->shm_resp_overflow = false;

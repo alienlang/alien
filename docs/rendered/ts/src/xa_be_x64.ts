@@ -401,7 +401,7 @@ export function xaBeX64RtVariadicP(rtName: string): boolean {
       }
       case 109n:
       {
-        return al_equal(rtName, "rt_b_mul");
+        return (al_equal(rtName, "rt_b_mul") || al_equal(rtName, "rt_b_map_new"));
       }
       case 112n:
       {
@@ -1111,7 +1111,7 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
     {
       if (al_equal(rtName, "rt_alloc")) {
         return 1n;
-      } else if (al_equal(rtName, "rt_add2")) {
+      } else if ((al_equal(rtName, "rt_add2") || al_equal(rtName, "rt_add2_fold"))) {
         return 2n;
       } else if (al_equal(rtName, "rt_alloc_clo")) {
         return 4n;
@@ -1188,7 +1188,7 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
     }
     case 109n:
     {
-      if ((al_equal(rtName, "rt_mul2") || al_equal(rtName, "rt_mod2"))) {
+      if ((al_equal(rtName, "rt_mul2") || al_equal(rtName, "rt_mod2") || al_equal(rtName, "rt_mul2_fold"))) {
         return 2n;
       } else if (al_equal(rtName, "rt_map_get_str_range")) {
         return 4n;
@@ -1222,7 +1222,9 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
     }
     case 115n:
     {
-      if ((al_equal(rtName, "rt_sub2") || al_equal(rtName, "rt_str_append2"))) {
+      if ((al_equal(rtName, "rt_sub2") ||
+        al_equal(rtName, "rt_str_append2") ||
+        al_equal(rtName, "rt_sub2_fold"))) {
         return 2n;
       } else if (al_equal(rtName, "rt_sb_longjmp")) {
         return 1n;
@@ -15690,7 +15692,7 @@ export function xaBeX64PeepRtSvP(lbl: unknown): unknown {
                         switch (al_at(lbl, 3n)) {
                           case 97n:
                           {
-                            return al_equal(lbl, "rt_add2");
+                            return (al_equal(lbl, "rt_add2") || al_equal(lbl, "rt_add2_fold"));
                           }
                           case 98n:
                           {
@@ -15741,7 +15743,7 @@ export function xaBeX64PeepRtSvP(lbl: unknown): unknown {
                           }
                           case 109n:
                           {
-                            return (al_equal(lbl, "rt_mul2") || al_equal(lbl, "rt_mod2"));
+                            return (al_equal(lbl, "rt_mul2") || (al_equal(lbl, "rt_mod2") || al_equal(lbl, "rt_mul2_fold")));
                           }
                           case 110n:
                           {
@@ -15753,7 +15755,10 @@ export function xaBeX64PeepRtSvP(lbl: unknown): unknown {
                               al_equal(lbl, "rt_sub2") ||
                               (
                                 al_equal(lbl, "rt_str_append2") ||
-                                (al_equal(lbl, "rt_str_range_to_sym") || al_equal(lbl, "rt_str_range_to_str"))
+                                (
+                                  al_equal(lbl, "rt_sub2_fold") ||
+                                  (al_equal(lbl, "rt_str_range_to_sym") || al_equal(lbl, "rt_str_range_to_str"))
+                                )
                               )
                             );
                           }

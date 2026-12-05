@@ -6374,7 +6374,10 @@ export function xaBeA64PeepRtSvP(lbl: unknown): unknown {
                         switch (al_at(lbl, 3n)) {
                           case 97n:
                           {
-                            return (al_equal(lbl, "rt_add2") || (al_equal(lbl, "rt_alloc") || al_equal(lbl, "rt_alloc_slow")));
+                            return (
+                              al_equal(lbl, "rt_add2") ||
+                              (al_equal(lbl, "rt_add2_fold") || (al_equal(lbl, "rt_alloc") || al_equal(lbl, "rt_alloc_slow")))
+                            );
                           }
                           case 98n:
                           {
@@ -6515,7 +6518,7 @@ export function xaBeA64PeepRtSvP(lbl: unknown): unknown {
                           }
                           case 109n:
                           {
-                            return (al_equal(lbl, "rt_mul2") || al_equal(lbl, "rt_mod2"));
+                            return (al_equal(lbl, "rt_mul2") || (al_equal(lbl, "rt_mod2") || al_equal(lbl, "rt_mul2_fold")));
                           }
                           case 110n:
                           {
@@ -6527,7 +6530,10 @@ export function xaBeA64PeepRtSvP(lbl: unknown): unknown {
                               al_equal(lbl, "rt_sub2") ||
                               (
                                 al_equal(lbl, "rt_str_append2") ||
-                                (al_equal(lbl, "rt_str_range_to_sym") || al_equal(lbl, "rt_str_range_to_str"))
+                                (
+                                  al_equal(lbl, "rt_sub2_fold") ||
+                                  (al_equal(lbl, "rt_str_range_to_sym") || al_equal(lbl, "rt_str_range_to_str"))
+                                )
                               )
                             );
                           }
@@ -13226,7 +13232,7 @@ export function xaBeA64RtVariadicP(rtName: string): boolean {
     }
     case 12n:
     {
-      return al_equal(rtName, "rt_b_funcall");
+      return (al_equal(rtName, "rt_b_funcall") || al_equal(rtName, "rt_b_map_new"));
     }
     case 13n:
     {
@@ -13694,7 +13700,10 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
         al_equal(rtName, "rt_b_map_has") ||
         al_equal(rtName, "rt_b_vec_ref") ||
         al_equal(rtName, "rt_vref_f64s") ||
-        al_equal(rtName, "rt_vref_i64s"))) {
+        al_equal(rtName, "rt_vref_i64s") ||
+        al_equal(rtName, "rt_add2_fold") ||
+        al_equal(rtName, "rt_sub2_fold") ||
+        al_equal(rtName, "rt_mul2_fold"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_map_put") ||
         al_equal(rtName, "rt_b_vec_set") ||
@@ -30792,30 +30801,39 @@ export function xaBeA64CcswColdCalleeP(lbl: unknown): unknown {
                               (
                                 al_equal(lbl, "rt_div2") ||
                                 (
-                                  al_equal(lbl, "rt_mod2") ||
+                                  al_equal(lbl, "rt_add2_fold") ||
                                   (
-                                    al_equal(lbl, "rt_neg") ||
+                                    al_equal(lbl, "rt_sub2_fold") ||
                                     (
-                                      al_equal(lbl, "rt_cmp") ||
+                                      al_equal(lbl, "rt_mul2_fold") ||
                                       (
-                                        al_equal(lbl, "rt_b_lt") ||
+                                        al_equal(lbl, "rt_mod2") ||
                                         (
-                                          al_equal(lbl, "rt_b_gt") ||
+                                          al_equal(lbl, "rt_neg") ||
                                           (
-                                            al_equal(lbl, "rt_b_le") ||
+                                            al_equal(lbl, "rt_cmp") ||
                                             (
-                                              al_equal(lbl, "rt_b_ge") ||
+                                              al_equal(lbl, "rt_b_lt") ||
                                               (
-                                                al_equal(lbl, "rt_b_num_eq") ||
+                                                al_equal(lbl, "rt_b_gt") ||
                                                 (
-                                                  al_equal(lbl, "rt_b_at") ||
+                                                  al_equal(lbl, "rt_b_le") ||
                                                   (
-                                                    al_equal(lbl, "rt_rem_slot") ||
+                                                    al_equal(lbl, "rt_b_ge") ||
                                                     (
-                                                      al_equal(lbl, "rt_b_bytes_skip_ws") ||
+                                                      al_equal(lbl, "rt_b_num_eq") ||
                                                       (
-                                                        al_equal(lbl, "rt_b_bytes_scan_atom") ||
-                                                        (al_equal(lbl, "rt_b_bytes_find_byte") || al_equal(lbl, "rt_b_error"))
+                                                        al_equal(lbl, "rt_b_at") ||
+                                                        (
+                                                          al_equal(lbl, "rt_rem_slot") ||
+                                                          (
+                                                            al_equal(lbl, "rt_b_bytes_skip_ws") ||
+                                                            (
+                                                              al_equal(lbl, "rt_b_bytes_scan_atom") ||
+                                                              (al_equal(lbl, "rt_b_bytes_find_byte") || al_equal(lbl, "rt_b_error"))
+                                                            )
+                                                          )
+                                                        )
                                                       )
                                                     )
                                                   )
@@ -31109,6 +31127,9 @@ export function xaBeA64CcswRtArgMask(lbl: unknown): unknown {
     al_equal(lbl, "rt_mul2") ||
     al_equal(lbl, "rt_div2") ||
     al_equal(lbl, "rt_mod2") ||
+    al_equal(lbl, "rt_add2_fold") ||
+    al_equal(lbl, "rt_sub2_fold") ||
+    al_equal(lbl, "rt_mul2_fold") ||
     al_equal(lbl, "rt_cmp") ||
     al_equal(lbl, "rt_b_lt") ||
     al_equal(lbl, "rt_b_gt") ||

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; mod is defined only on integers; a statically known string operand is a compile-time error.
+
+;; Takes a string modulo an integer.
+(def- str-mod ((s str)) -> i64 (mod s 2))
+
+;; Typed entry with a parameterized annotation so the generic checker runs in every mode.
+(def main () -> (list i64) (list (str-mod "abc")))

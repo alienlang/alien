@@ -859,6 +859,13 @@
         (t
          (ten/make-op-tensor 'bucketize 'i64 (ten/tensor-shape x) (list x boundaries) (list right-p))))))
 
+  ;; Tests that an HSTU scale is finite and representable in f32: the daemon kernels compute with (float)scale, so a
+  ;; finite f64 beyond FLT_MAX would become Inf there (UB in C) while the pure evaluator kept it finite.
+  (def- hstu-scale-ok-p ((scale f64)) -> bool
+    (and (num/f64-finite-p scale)
+         (not (f64> scale 3.4028234663852886e38))
+         (not (f64< scale -3.4028234663852886e38))))
+
   ;; Fused tiled jagged Flash-HSTU forward attention on Q, K, V [total_L, H, D] with CSR seq-offsets [B+1].
   ;; norm-mode: 0 = 1/max_S (standard HSTU), 1 = 1/L_b, 2 = 1.0 (unnormalized).
   (def t-hstu-attn ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
@@ -881,8 +888,8 @@
          (error "t-hstu-attn: H and D must be positive"))
         ((or (not (fx= (ten/tensor-rank seq-offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 1))
          (error "t-hstu-attn: seq-offsets must be 1D i32/i64 of length B+1 >= 1"))
-        ((not (num/f64-finite-p scale))
-         (error "t-hstu-attn: scale must be finite"))
+        ((not (hstu-scale-ok-p scale))
+         (error "t-hstu-attn: scale must be finite and within f32 range"))
         ((or (fx< norm-mode 0) (fx> norm-mode 2))
          (error "t-hstu-attn: norm-mode must be 0, 1, or 2"))
         ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))
@@ -926,8 +933,8 @@
          (error "t-hstu-attn-bwd: H and D must be positive"))
         ((or (not (fx= (ten/tensor-rank seq-offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 1))
          (error "t-hstu-attn-bwd: seq-offsets must be 1D i32/i64 of length B+1 >= 1"))
-        ((not (num/f64-finite-p scale))
-         (error "t-hstu-attn-bwd: scale must be finite"))
+        ((not (hstu-scale-ok-p scale))
+         (error "t-hstu-attn-bwd: scale must be finite and within f32 range"))
         ((or (fx< norm-mode 0) (fx> norm-mode 2))
          (error "t-hstu-attn-bwd: norm-mode must be 0, 1, or 2"))
         ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))

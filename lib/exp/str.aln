@@ -20,14 +20,12 @@
   ;; List of 64-bit floating-point values for statistical helpers.
   (type F64List (list f64))
 
-  ;; Mixed list of exact-integer and floating-point values, as a closed union of both numeric alternatives.
-  (type NumList (list (or i64 f64)))
+  ;; List of exact integers (fixnums or BigInts) for integer sorting and statistics helpers.
+  (type IntList (list i64))
 
-  ;; One rendered table cell: a string, either numeric alternative, or nil for a missing cell.
-  (type Cell (? (or str i64 f64)))
-
-  ;; One table row of cells, which may be shorter or longer than its header row.
-  (type CellRow (list Cell))
+  ;; One table row of cells rendered via cell-str; stays gradual because mixed rows like `(list "a" 1)` infer
+  ;; as heterogeneous lists that only unify with `(list any)`.
+  (type CellRow (list any))
 
   ;; Ordered table rows passed to `fmt-table`.
   (type CellRows (list CellRow))
@@ -622,29 +620,16 @@
   (def sort-strings ((xs StrList)) -> StrList
     (merge-str-all (msort-init xs nil)))
 
-  ;; Reverses a numeric prefix onto a tail list. A generic type parameter cannot bind a closed union, so the
-  ;; union-typed numeric path needs this monomorphic twin of rev-append.
-  (def- rev-append-num ((rev NumList) (tail NumList)) -> NumList
-    (if (null rev)
-      tail
-      (rev-append-num (cdr rev) (cons (car rev) tail))))
-
-  ;; Wraps every numeric element into a 1-element sorted run (monomorphic twin of msort-init, see rev-append-num).
-  (def- msort-init-num ((xs NumList) (acc (list NumList))) -> (list NumList)
-    (if (null xs)
-      (reverse acc)
-      (msort-init-num (cdr xs) (cons (list (car xs)) acc))))
-
   ;; Tail-recursively merges two sorted exact-integer lists in ascending numerical order.
-  (def- merge-int-two ((xs NumList) (ys NumList) (acc NumList)) -> NumList
+  (def- merge-int-two ((xs IntList) (ys IntList) (acc IntList)) -> IntList
     (cond
-      ((null xs) (rev-append-num acc ys))
-      ((null ys) (rev-append-num acc xs))
+      ((null xs) (rev-append acc ys))
+      ((null ys) (rev-append acc xs))
       ((<= (car xs) (car ys)) (merge-int-two (cdr xs) ys (cons (car xs) acc)))
       (t (merge-int-two xs (cdr ys) (cons (car ys) acc)))))
 
   ;; Merges adjacent pairs of sorted exact-integer runs in one bottom-up pass.
-  (def- merge-int-pass ((runs (list NumList)) (acc (list NumList))) -> (list NumList)
+  (def- merge-int-pass ((runs (list IntList)) (acc (list IntList))) -> (list IntList)
     (cond
       ((null runs) (reverse acc))
       ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -652,15 +637,15 @@
            (cons (merge-int-two (car runs) (cadr runs) nil) acc)))))
 
   ;; Repeats exact-integer merge passes until a single sorted list remains.
-  (def- merge-int-all ((runs (list NumList))) -> NumList
+  (def- merge-int-all ((runs (list IntList))) -> IntList
     (cond
       ((null runs) nil)
       ((null (cdr runs)) (car runs))
       (t (merge-int-all (merge-int-pass runs nil)))))
 
   ;; Stably sorts a list of exact integers (fixnums or BigInts) in ascending order in O(n log n) time and O(1) stack.
-  (def sort-ints ((xs NumList)) -> NumList
-    (merge-int-all (msort-init-num xs nil)))
+  (def sort-ints ((xs IntList)) -> IntList
+    (merge-int-all (msort-init xs nil)))
 
   ;; Tail-recursively merges two sorted f64 lists in ascending IEEE order (NaNs last).
   (def- merge-f64-two ((xs F64List) (ys F64List) (acc F64List)) -> F64List
@@ -705,29 +690,29 @@
       (uniq-sorted-loop (cdr xs) (car xs) (list (car xs)))))
 
   ;; Scans xs to find the minimum exact integer against running best.
-  (def- min-i64-loop ((xs NumList) best)
+  (def- min-i64-loop ((xs IntList) best)
     (if (null xs)
       best
       (let ((v (car xs)))
         (min-i64-loop (cdr xs) (if (< v best) v best)))))
 
   ;; Returns the minimum exact integer in xs, or nil if xs is empty.
-  (def min-i64 ((xs NumList))
+  (def min-i64 ((xs IntList))
     (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
 
   ;; Scans xs to find the maximum exact integer against running best.
-  (def- max-i64-loop ((xs NumList) best)
+  (def- max-i64-loop ((xs IntList) best)
     (if (null xs)
       best
       (let ((v (car xs)))
         (max-i64-loop (cdr xs) (if (> v best) v best)))))
 
   ;; Returns the maximum exact integer in xs, or nil if xs is empty.
-  (def max-i64 ((xs NumList))
+  (def max-i64 ((xs IntList))
     (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
 
   ;; Computes the median of exact integers xs (floored average of two middle values for even length), or nil if empty.
-  (def median-i64 ((xs NumList))
+  (def median-i64 ((xs IntList))
     (if (null xs)
       nil
       (let* ((sorted (sort-ints xs))

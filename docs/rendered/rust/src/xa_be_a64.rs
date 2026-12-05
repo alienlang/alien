@@ -4375,7 +4375,10 @@ pub fn xa_be_a64_peep_rt_sv_p(lbl: Val) -> Val {
                         {
                             match al_at(lbl, 3) {
                                 97 => {
-                                    ((lbl == "rt_add2") || ((lbl == "rt_alloc") || (lbl == "rt_alloc_slow")))
+                                    (
+                                        (lbl == "rt_add2") ||
+                                        ((lbl == "rt_add2_fold") || ((lbl == "rt_alloc") || (lbl == "rt_alloc_slow")))
+                                    )
                                 }
                                 98 => {
                                     (
@@ -4510,7 +4513,7 @@ pub fn xa_be_a64_peep_rt_sv_p(lbl: Val) -> Val {
                                     ((lbl == "rt_fbip_reverse") || (lbl == "rt_fbip_map_put"))
                                 }
                                 109 => {
-                                    ((lbl == "rt_mul2") || (lbl == "rt_mod2"))
+                                    ((lbl == "rt_mul2") || ((lbl == "rt_mod2") || (lbl == "rt_mul2_fold")))
                                 }
                                 110 => {
                                     (lbl == "rt_neg")
@@ -4520,7 +4523,7 @@ pub fn xa_be_a64_peep_rt_sv_p(lbl: Val) -> Val {
                                         (lbl == "rt_sub2") ||
                                         (
                                             (lbl == "rt_str_append2") ||
-                                            ((lbl == "rt_str_range_to_sym") || (lbl == "rt_str_range_to_str"))
+                                            ((lbl == "rt_sub2_fold") || ((lbl == "rt_str_range_to_sym") || (lbl == "rt_str_range_to_str")))
                                         )
                                     )
                                 }
@@ -9685,7 +9688,7 @@ pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
             (rt_name == "rt_b_append")
         }
         12 => {
-            (rt_name == "rt_b_funcall")
+            ((rt_name == "rt_b_funcall") || (rt_name == "rt_b_map_new"))
         }
         13 => {
             (rt_name == "rt_b_fx_sub_v")
@@ -10104,7 +10107,10 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_map_has") ||
                 (rt_name == "rt_b_vec_ref") ||
                 (rt_name == "rt_vref_f64s") ||
-                (rt_name == "rt_vref_i64s")) {
+                (rt_name == "rt_vref_i64s") ||
+                (rt_name == "rt_add2_fold") ||
+                (rt_name == "rt_sub2_fold") ||
+                (rt_name == "rt_mul2_fold")) {
                 2
             } else if ((rt_name == "rt_b_map_put") || (rt_name == "rt_b_vec_set") || (rt_name == "rt_slice_chk")) {
                 3
@@ -25090,28 +25096,37 @@ pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
                                                             (
                                                                 (lbl == "rt_div2") ||
                                                                 (
-                                                                    (lbl == "rt_mod2") ||
+                                                                    (lbl == "rt_add2_fold") ||
                                                                     (
-                                                                        (lbl == "rt_neg") ||
+                                                                        (lbl == "rt_sub2_fold") ||
                                                                         (
-                                                                            (lbl == "rt_cmp") ||
+                                                                            (lbl == "rt_mul2_fold") ||
                                                                             (
-                                                                                (lbl == "rt_b_lt") ||
+                                                                                (lbl == "rt_mod2") ||
                                                                                 (
-                                                                                    (lbl == "rt_b_gt") ||
+                                                                                    (lbl == "rt_neg") ||
                                                                                     (
-                                                                                        (lbl == "rt_b_le") ||
+                                                                                        (lbl == "rt_cmp") ||
                                                                                         (
-                                                                                            (lbl == "rt_b_ge") ||
+                                                                                            (lbl == "rt_b_lt") ||
                                                                                             (
-                                                                                                (lbl == "rt_b_num_eq") ||
+                                                                                                (lbl == "rt_b_gt") ||
                                                                                                 (
-                                                                                                    (lbl == "rt_b_at") ||
+                                                                                                    (lbl == "rt_b_le") ||
                                                                                                     (
-                                                                                                        (lbl == "rt_rem_slot") ||
+                                                                                                        (lbl == "rt_b_ge") ||
                                                                                                         (
-                                                                                                            (lbl == "rt_b_bytes_skip_ws") ||
-                                                                                                            ((lbl == "rt_b_bytes_scan_atom") || ((lbl == "rt_b_bytes_find_byte") || (lbl == "rt_b_error")))
+                                                                                                            (lbl == "rt_b_num_eq") ||
+                                                                                                            (
+                                                                                                                (lbl == "rt_b_at") ||
+                                                                                                                (
+                                                                                                                    (lbl == "rt_rem_slot") ||
+                                                                                                                    (
+                                                                                                                        (lbl == "rt_b_bytes_skip_ws") ||
+                                                                                                                        ((lbl == "rt_b_bytes_scan_atom") || ((lbl == "rt_b_bytes_find_byte") || (lbl == "rt_b_error")))
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -25373,6 +25388,9 @@ pub fn xa_be_a64_ccsw_rt_arg_mask(lbl: Val) -> Val {
         (lbl == "rt_mul2") ||
         (lbl == "rt_div2") ||
         (lbl == "rt_mod2") ||
+        (lbl == "rt_add2_fold") ||
+        (lbl == "rt_sub2_fold") ||
+        (lbl == "rt_mul2_fold") ||
         (lbl == "rt_cmp") ||
         (lbl == "rt_b_lt") ||
         (lbl == "rt_b_gt") ||

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-1 R42 MED-1 (opus-2-r20): the payload of a nullable closed union with a member that has no length is still
+;; checked, so `len` on `(? (or i64 str))` is a static error instead of a runtime trap on the `i64` member.
+(def- f ((x (? (or i64 str)))) -> i64 (len x))
+
+(def main () -> i64 (f "abc"))

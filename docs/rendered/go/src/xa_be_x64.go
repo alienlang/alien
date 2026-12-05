@@ -467,7 +467,7 @@ func xaBeX64RtVariadicP(rtName string) bool {
 		case 108:
 			return alEqual(rtName, "rt_b_list")
 		case 109:
-			return alEqual(rtName, "rt_b_mul")
+			return (alEqual(rtName, "rt_b_mul") || alEqual(rtName, "rt_b_map_new"))
 		case 112:
 			return (alEqual(rtName, "rt_b_print") || alEqual(rtName, "rt_b_print_err"))
 		case 115:
@@ -972,7 +972,7 @@ func xaBeX64RtFixedArity2(rtName any) any {
 	case 97:
 		if alEqual(rtName, "rt_alloc") {
 			return 1
-		} else if alEqual(rtName, "rt_add2") {
+		} else if (alEqual(rtName, "rt_add2") || alEqual(rtName, "rt_add2_fold")) {
 			return 2
 		} else if alEqual(rtName, "rt_alloc_clo") {
 			return 4
@@ -1035,7 +1035,7 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return -1
 		}
 	case 109:
-		if (alEqual(rtName, "rt_mul2") || alEqual(rtName, "rt_mod2")) {
+		if (alEqual(rtName, "rt_mul2") || alEqual(rtName, "rt_mod2") || alEqual(rtName, "rt_mul2_fold")) {
 			return 2
 		} else if alEqual(rtName, "rt_map_get_str_range") {
 			return 4
@@ -1061,7 +1061,9 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return -1
 		}
 	case 115:
-		if (alEqual(rtName, "rt_sub2") || alEqual(rtName, "rt_str_append2")) {
+		if (alEqual(rtName, "rt_sub2") ||
+			alEqual(rtName, "rt_str_append2") ||
+			alEqual(rtName, "rt_sub2_fold")) {
 			return 2
 		} else if alEqual(rtName, "rt_sb_longjmp") {
 			return 1
@@ -16344,7 +16346,7 @@ func xaBeX64PeepRtSvP(lbl any) any {
 												__xar_case_k := alAt(lbl, 3)
 												switch __xar_case_k {
 												case 97:
-													return alEqual(lbl, "rt_add2")
+													return (alEqual(lbl, "rt_add2") || alEqual(lbl, "rt_add2_fold"))
 												case 98:
 													return (alEqual(lbl, "rt_b_vec_ref") ||
 														alEqual(lbl, "rt_b_at") ||
@@ -16366,12 +16368,13 @@ func xaBeX64PeepRtSvP(lbl any) any {
 												case 102:
 													return alEqual(lbl, "rt_fbip_reverse")
 												case 109:
-													return (alEqual(lbl, "rt_mul2") || alEqual(lbl, "rt_mod2"))
+													return (alEqual(lbl, "rt_mul2") || alEqual(lbl, "rt_mod2") || alEqual(lbl, "rt_mul2_fold"))
 												case 110:
 													return alEqual(lbl, "rt_neg")
 												case 115:
 													return (alEqual(lbl, "rt_sub2") ||
 														alEqual(lbl, "rt_str_append2") ||
+														alEqual(lbl, "rt_sub2_fold") ||
 														alEqual(lbl, "rt_str_range_to_sym") ||
 														alEqual(lbl, "rt_str_range_to_str"))
 												default:

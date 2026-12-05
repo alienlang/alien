@@ -967,6 +967,12 @@ func xaAirRtW1dData() any {
 		[]any{alSym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"},
 		[]any{alSym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"},
 		[]any{alSym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"},
+		[]any{
+			alSym("data"),
+			"rt_d_msg_map_odd",
+			"string",
+			"map expects even number of key/value arguments\n",
+		},
 		[]any{alSym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"},
 		[]any{alSym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"},
 		[]any{alSym("data"), "rt_d_fmt_fut", "string", "#<future>"},
@@ -21069,6 +21075,63 @@ func xaAirRtW1dMapRoutines() any {
 						},
 						[]any{alSym("tailcall"), "rt_w1d_sort_keys", alSym("raw_keys"), alSym("cnt"), []any{nil}},
 					},
+				},
+			},
+			[]any{
+				alSym("routine"),
+				"rt_b_map_new",
+				[]any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("argc"), 1}, 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_map_odd"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}},
+						[]any{alSym("acc"), alSym("val"), []any{alSym("call"), "rt_b_make_map"}},
+						[]any{alSym("i"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("i"), alSym("argc")},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("k"),
+									alSym("val"),
+									[]any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i"), 8, 0},
+								},
+								[]any{
+									alSym("v"),
+									alSym("val"),
+									[]any{
+										alSym("loadx"),
+										alSym("val"),
+										[]any{alSym("i64->ptr"), alSym("av")},
+										[]any{alSym("+"), alSym("i"), 1},
+										8,
+										0,
+									},
+								},
+							},
+							[]any{
+								alSym("set!"),
+								alSym("acc"),
+								[]any{alSym("call"), "rt_fbip_map_put", alSym("acc"), alSym("k"), alSym("v")},
+							},
+						},
+						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 2}},
+					},
+					[]any{alSym("ret"), alSym("acc")},
 				},
 			},
 			[]any{

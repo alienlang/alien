@@ -4182,6 +4182,7 @@ function xaAirRtCoreData() {
     [sym("data"), "rt_d_type_pid", "string", "pid"],
     [sym("data"), "rt_d_type_struct", "string", "struct"],
     [sym("data"), "rt_d_msg_user", "string", "Runtime error"],
+    [sym("data"), "rt_d_msg_error", "string", "error"],
     [sym("data"), "rt_d_msg_type", "string", "Runtime type error\n"],
     [
       sym("data"),
@@ -6894,6 +6895,72 @@ function xaAirRtCoreNumRoutines() {
           [sym("ret"), sym("acc")]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_add2_fold",
+      [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0n],
+          [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0n]
+        ],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [sym("tailcall"), "rt_add2", sym("a"), sym("b")]
+    ],
+    [
+      sym("routine"),
+      "rt_sub2_fold",
+      [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0n],
+          [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0n]
+        ],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [sym("tailcall"), "rt_sub2", sym("a"), sym("b")]
+    ],
+    [
+      sym("routine"),
+      "rt_mul2_fold",
+      [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0n],
+          [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0n]
+        ],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [sym("tailcall"), "rt_mul2", sym("a"), sym("b")]
     ]
   ];
 }
@@ -12849,6 +12916,11 @@ function xaAirRtCoreVecIoRoutines() {
         [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("i"), sym("i64"), 0n]],
         [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
         [
+          sym("if"),
+          [sym("<="), sym("argc"), 0n],
+          [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_msg_error"]]
+        ],
+        [
           sym("while"),
           [sym("<"), sym("i"), sym("argc")],
           [
@@ -13535,8 +13607,11 @@ function xaAirRtVariadicRtP(nm) {
                           (
                             al_equal(nm, "rt_b_fx_sub_v") ||
                             (
-                              al_equal(nm, "rt_b_xa_jit_sandbox") ||
-                              (al_equal(nm, "rt_b_xa_jit_sandbox_stats") || al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))
+                              al_equal(nm, "rt_b_map_new") ||
+                              (
+                                al_equal(nm, "rt_b_xa_jit_sandbox") ||
+                                (al_equal(nm, "rt_b_xa_jit_sandbox_stats") || al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))
+                              )
                             )
                           )
                         )
@@ -13759,6 +13834,7 @@ function xaAirRtBcloTable() {
     ["vec_len", 1n],
     ["vecp", 1n],
     ["make_map", 0n],
+    ["map", -1n, "rt_b_map_new"],
     ["map_get", 2n],
     ["map_put", 3n],
     ["map_has", 2n],

@@ -5011,7 +5011,10 @@ func xaBeA64PeepRtSvP(lbl any) any {
 												__xar_case_k := alAt(lbl, 3)
 												switch __xar_case_k {
 												case 97:
-													return (alEqual(lbl, "rt_add2") || alEqual(lbl, "rt_alloc") || alEqual(lbl, "rt_alloc_slow"))
+													return (alEqual(lbl, "rt_add2") ||
+														alEqual(lbl, "rt_add2_fold") ||
+														alEqual(lbl, "rt_alloc") ||
+														alEqual(lbl, "rt_alloc_slow"))
 												case 98:
 													return (alEqual(lbl, "rt_b_vec_ref") ||
 														alEqual(lbl, "rt_b_at") ||
@@ -5064,12 +5067,13 @@ func xaBeA64PeepRtSvP(lbl any) any {
 												case 102:
 													return (alEqual(lbl, "rt_fbip_reverse") || alEqual(lbl, "rt_fbip_map_put"))
 												case 109:
-													return (alEqual(lbl, "rt_mul2") || alEqual(lbl, "rt_mod2"))
+													return (alEqual(lbl, "rt_mul2") || alEqual(lbl, "rt_mod2") || alEqual(lbl, "rt_mul2_fold"))
 												case 110:
 													return alEqual(lbl, "rt_neg")
 												case 115:
 													return (alEqual(lbl, "rt_sub2") ||
 														alEqual(lbl, "rt_str_append2") ||
+														alEqual(lbl, "rt_sub2_fold") ||
 														alEqual(lbl, "rt_str_range_to_sym") ||
 														alEqual(lbl, "rt_str_range_to_str"))
 												default:
@@ -12489,7 +12493,7 @@ func xaBeA64RtVariadicP(rtName string) bool {
 	case 11:
 		return alEqual(rtName, "rt_b_append")
 	case 12:
-		return alEqual(rtName, "rt_b_funcall")
+		return (alEqual(rtName, "rt_b_funcall") || alEqual(rtName, "rt_b_map_new"))
 	case 13:
 		return alEqual(rtName, "rt_b_fx_sub_v")
 	case 14:
@@ -12772,7 +12776,10 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_map_has") ||
 			alEqual(rtName, "rt_b_vec_ref") ||
 			alEqual(rtName, "rt_vref_f64s") ||
-			alEqual(rtName, "rt_vref_i64s")) {
+			alEqual(rtName, "rt_vref_i64s") ||
+			alEqual(rtName, "rt_add2_fold") ||
+			alEqual(rtName, "rt_sub2_fold") ||
+			alEqual(rtName, "rt_mul2_fold")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_map_put") ||
 			alEqual(rtName, "rt_b_vec_set") ||
@@ -29796,6 +29803,9 @@ func xaBeA64CcswColdCalleeP(lbl any) any {
 			alEqual(lbl, "rt_sub2") ||
 			alEqual(lbl, "rt_mul2") ||
 			alEqual(lbl, "rt_div2") ||
+			alEqual(lbl, "rt_add2_fold") ||
+			alEqual(lbl, "rt_sub2_fold") ||
+			alEqual(lbl, "rt_mul2_fold") ||
 			alEqual(lbl, "rt_mod2") ||
 			alEqual(lbl, "rt_neg") ||
 			alEqual(lbl, "rt_cmp") ||
@@ -30074,6 +30084,9 @@ func xaBeA64CcswRtArgMask(lbl any) any {
 		alEqual(lbl, "rt_mul2") ||
 		alEqual(lbl, "rt_div2") ||
 		alEqual(lbl, "rt_mod2") ||
+		alEqual(lbl, "rt_add2_fold") ||
+		alEqual(lbl, "rt_sub2_fold") ||
+		alEqual(lbl, "rt_mul2_fold") ||
 		alEqual(lbl, "rt_cmp") ||
 		alEqual(lbl, "rt_b_lt") ||
 		alEqual(lbl, "rt_b_gt") ||

@@ -10039,7 +10039,200 @@ def xa_air_rt_w2p_pool_routines():
         ],
         [
             sym("routine"),
+            "rt_w2p_run_fresh_arena",
+            [[sym("th"), sym("val")], [sym("direct"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let"),
+                [[sym("d"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+                [
+                    sym("if"),
+                    [sym("=="), sym("d"), 0],
+                    [
+                        sym("ret"),
+                        [
+                            sym("if"),
+                            [sym("!="), sym("direct"), 0],
+                            [sym("call"), "rt_w2p_call_clo_barrier", sym("th"), 0, 0],
+                            [sym("call-rt"), "rt_b_xa_try", sym("th")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                        [sym("cd"), sym("i64"), [sym("if"), [sym("u>"), sym("d"), 64], 64, sym("d")]],
+                        [sym("nb"), sym("i64"), [sym("shl"), sym("cd"), 5]],
+                        [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048]]],
+                        [sym("abase"), sym("i64"), [sym("tc-load"), sym("arena-base")]],
+                        [
+                            sym("ep0"),
+                            sym("i64"),
+                            [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]]
+                        ]
+                    ],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), sym("sbuf")],
+                        [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
+                        sym("nb")
+                    ],
+                    [sym("tc-store"), sym("arena-depth"), 0],
+                    [sym("tc-store"), sym("arena-base"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("res"),
+                                sym("val"),
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("direct"), 0],
+                                    [sym("call"), "rt_w2p_call_clo_barrier", sym("th"), 0, 0],
+                                    [sym("call-rt"), "rt_b_xa_try", sym("th")]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
+                            [sym("i64->ptr"), sym("sbuf")],
+                            sym("nb")
+                        ],
+                        [sym("tc-store"), sym("arena-depth"), sym("cd")],
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]],
+                                sym("ep0")
+                            ],
+                            [
+                                sym("let"),
+                                [[sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]], [sym("i"), sym("i64"), 0]],
+                                [
+                                    sym("while"),
+                                    [sym("<"), sym("i"), sym("cd")],
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 63424], [sym("shl"), sym("i"), 5]]],
+                                        0,
+                                        sym("ns")
+                                    ],
+                                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                                ],
+                                [sym("tc-store"), sym("arena-base"), sym("ns")]
+                            ],
+                            [sym("tc-store"), sym("arena-base"), sym("abase")]
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("top"),
+                                    sym("i64"),
+                                    [sym("+"), [sym("+"), sym("tc"), 63424], [sym("shl"), [sym("-"), sym("cd"), 1], 5]]
+                                ]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("top")],
+                                16,
+                                [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("top")], 16], 1]
+                            ]
+                        ],
+                        [sym("ret"), sym("res")]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_try_fresh_arena",
+            [[sym("th"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w2p_run_fresh_arena", sym("th"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_task_fresh_arena",
+            [[sym("th"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 0],
+                [sym("tailcall"), "rt_w2p_run_fresh_arena", sym("th"), 1]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("res"), sym("val"), [sym("call"), "rt_w2p_run_fresh_arena", sym("th"), 0]],
+                    [sym("rp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("res")], 5]]],
+                    [sym("tag"), sym("val"), [sym("load"), sym("val"), sym("rp"), 16]],
+                    [sym("payload"), sym("val"), [sym("load"), sym("val"), sym("rp"), 24]]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("call"), "rt_w2p_is_ok_sym", sym("tag")], 0],
+                    [sym("ret"), sym("payload")]
+                ],
+                [sym("call-void"), "rt_fatal_str", sym("payload")],
+                [sym("ret"), [None]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_task_vec_entry",
+            None,
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let*"),
+                [
+                    [sym("self"), sym("val"), [sym("clo-self")]],
+                    [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("self")], 4]]],
+                    [sym("fn"), sym("val"), [sym("load"), sym("val"), sym("sp"), 40]],
+                    [sym("av"), sym("val"), [sym("load"), sym("val"), sym("sp"), 48]]
+                ],
+                [sym("ret"), [sym("call-rt"), "rt_call_clo_vec", sym("fn"), sym("av")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_task_fresh_p",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("=="), [sym("tc-load"), sym("arena-depth")], 0], [sym("ret"), 0]],
+            [
+                sym("let"),
+                [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+                [sym("ret"), [sym("if"), [sym("or"), [sym("=="), sym("sb"), 0], [sym("=="), sym("sb"), 3]], 1, 0]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_call_clo_task",
+            [[sym("clo"), sym("val")], [sym("argc"), sym("i64")], [sym("argv_i"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("and"), [sym("=="), sym("argc"), 0], [sym("!="), [sym("call"), "rt_w2p_task_fresh_p"], 0]],
+                [sym("tailcall"), "rt_w2p_task_fresh_arena", sym("clo")]
+            ],
+            [sym("tailcall"), "rt_w2p_call_clo_barrier", sym("clo"), sym("argc"), sym("argv_i")]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_call_clo_barrier",
             [[sym("clo"), sym("val")], [sym("argc"), sym("i64")], [sym("argv_i"), sym("i64")]],
             sym("->"),
             [sym("val")],
@@ -10091,6 +10284,35 @@ def xa_air_rt_w2p_pool_routines():
             [[sym("clo"), sym("val")], [sym("args_vec"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_w2p_task_fresh_p"], 0],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("th"),
+                            sym("val"),
+                            [sym("call"), "rt_alloc_clo", [sym("sym-addr"), "rt_w2p_task_vec_entry"], 0, 2, [None]]
+                        ]
+                    ],
+                    [
+                        sym("store"),
+                        sym("val"),
+                        [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("th")], 4]],
+                        40,
+                        sym("clo")
+                    ],
+                    [
+                        sym("store"),
+                        sym("val"),
+                        [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("th")], 4]],
+                        48,
+                        sym("args_vec")
+                    ],
+                    [sym("tailcall"), "rt_w2p_task_fresh_arena", sym("th")]
+                ]
+            ],
             [
                 sym("let"),
                 [[sym("saved_ct"), sym("i64"), [sym("tc-load"), sym("catch-top")]]],
@@ -12743,7 +12965,7 @@ def xa_air_rt_w2p_pool_routines():
                 [
                     sym("let*"),
                     [
-                        [sym("res"), sym("val"), [sym("call-rt"), "rt_b_xa_try", sym("wclo")]],
+                        [sym("res"), sym("val"), [sym("call"), "rt_w2p_try_fresh_arena", sym("wclo")]],
                         [sym("left"), sym("i64"), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("blk")], 32, 0]]
                     ],
                     [sym("if"), [sym("!="), sym("left"), 0], [sym("call-void"), "rt_w2p_msg_free", sym("left")]],
