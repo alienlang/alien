@@ -51,7 +51,7 @@
 ;;;   cbor     exp.cbor pure RFC 8949 deterministic CBOR and IEEE-754 f16/f32/f64 codec (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb/64 MiB checks.
 ;;;   xml      exp.xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     exp.cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
-;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the query/copy/equality bomb timing guard.
+;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the query/copy/equality bomb and diff work timing guards.
 ;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, and Billion Laughs bomb timing guard (< 2 ms).
 ;;;   uri      exp.uri pure URI, Punycode and URI Template conformance, AArch64 -O2 and a native scale check.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1065,8 +1065,9 @@
     (run-modes repo-dir alien "exp_cidr 100k LPM lookups in <30 ms" "tests/exp_cidr_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CIDR_LPM_SCALE_OK" (list 'o2))))
 
-;; Section jsonpath: zero-caps compile check of exp.jsonpath, its pure suite in every mode and on AArch64, and the bomb
-;; timing guard (tests/exp_jsonpath_dos_time.aln: descendant bombs < 10 ms, copy bomb < 2 ms, step-bounded bombs < 1 s).
+;; Section jsonpath: zero-caps compile check of exp.jsonpath, its pure suite in every mode and on AArch64, the bomb
+;; timing guard (tests/exp_jsonpath_dos_time.aln: descendant bombs < 10 ms, copy bomb < 2 ms, step-bounded bombs < 1 s)
+;; and the diff work guard (tests/exp_jsonpath_diff_dos_time.aln: same-valued members and deep arrays < 1 to 2 s).
 (def run-jsonpath (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.jsonpath compiles with --caps none --strict-types -O2"
@@ -1077,7 +1078,9 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_jsonpath" "tests/exp_jsonpath_test.aln")
     (run-modes repo-dir alien "exp_jsonpath_dos query, copy and equality bombs within budget" "tests/exp_jsonpath_dos_time.aln"
-      (list "--strict-types" "--caps" "io") "JPATH_DOS_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "JPATH_DOS_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_jsonpath_diff_dos linear diff work on same-valued members and deep arrays"
+      "tests/exp_jsonpath_diff_dos_time.aln" (list "--strict-types" "--caps" "io") "JPATH_DIFF_DOS_OK" (list 'o1 'o2))))
 
 ;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
 (def run-yaml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
