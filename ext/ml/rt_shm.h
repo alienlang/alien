@@ -3,9 +3,33 @@
 
 #include <stddef.h>
 
+/* POSIX shared-memory SPSC RPC ring, protocol v2. The client is the Alien runtime (rt_b_shm_ring_call in
+ * src/xa_air_rt_w1_sys.aln); the server is this daemon. The ring file is <session_dir>/rpc.shm, MAP_SHARED by
+ * both sides, so every header field and both buffers are writable by the peer at any time.
+ *
+ *   client: copy the request into req_buf, release-store req_len, release-store
+ *           req_seq = (req_seq + 1) & RT_SHM_SEQ_MASK, FUTEX_WAKE req_seq if daemon_sleeping.
+ *   server: acquire-load req_seq != last served seq, acquire-load req_len, snapshot the request into private
+ *           memory BEFORE validating it, dispatch, write resp_buf, release-store resp_len, then release-store
+ *           resp_seq = the served req_seq and FUTEX_WAKE resp_seq if client_sleeping.
+ *   client: accepts a response only when (resp_seq & RT_SHM_SEQ_MASK) equals its own req_seq exactly.
+ *   close:  the server sets RT_SHM_FLAG_CLOSED, then ORs RT_SHM_SEQ_CLOSED into resp_seq and wakes every
+ *           waiter, so a client that checked the flags just before the close still sees its FUTEX_WAIT value
+ *           change and returns at once. The low bits keep the last published seq, so a response published
+ *           before the close is still accepted.
+ *   liveness: the server holds flock(LOCK_EX) on rpc.shm for its whole life (RT_SHM_FLAG_LIVENESS). The kernel
+ *           drops it when the server dies, even on SIGKILL, so the client's non-blocking LOCK_SH probe in each
+ *           <= 100 ms wait slice detects a dead server instead of waiting out its whole timeout.
+ *   A client that times out (or sees a dead or closed server) poisons its handle and never writes the ring
+ *   again, so the server can never read a request while it is being rewritten and a late response can never
+ *   be mistaken for the answer to a newer request. */
+
 #define RT_SHM_MAGIC UINT64_C(0x314D48534E4C4158) /* "XALNSHM1" little-endian */
-#define RT_SHM_VERSION 1u
+#define RT_SHM_VERSION 2u
 #define RT_SHM_FLAG_CLOSED 1u
+#define RT_SHM_FLAG_LIVENESS 2u
+#define RT_SHM_SEQ_MASK 0x7FFFFFFFu
+#define RT_SHM_SEQ_CLOSED 0x80000000u
 #define RT_SHM_MIN_CAP (64u * 1024u)
 #define RT_SHM_MAX_CAP (32u * 1024u * 1024u)
 #define RT_SHM_DEFAULT_CAP (4u * 1024u * 1024u)
@@ -15,6 +39,7 @@
 #define RT_SHM_BIN_DOWNLOAD 0x02u
 #define RT_SHM_BIN_OK 0x00u
 #define RT_SHM_BIN_ERR 0xFFu
+#define RT_SHM_BIN_HDR 12u
 
 typedef struct {
     uint64_t magic;
@@ -25,7 +50,7 @@ typedef struct {
     uint32_t resp_off;
     uint32_t resp_cap;
     _Atomic uint32_t req_seq;
-    _Atomic uint32_t req_len; /* client-written; the daemon reads it exactly once per request */
+    _Atomic uint32_t req_len;
     _Atomic uint32_t daemon_sleeping;
     _Atomic uint32_t resp_seq;
     _Atomic uint32_t resp_len;
@@ -33,6 +58,8 @@ typedef struct {
     uint64_t reserved;
 } RtShmHeader;
 
+/* Cross-process atomics must be lock-free (address-free) for both processes to agree on them. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "cross-process SHM ring needs lock-free 32-bit atomics");
 _Static_assert(sizeof(RtShmHeader) == 64, "RtShmHeader must be 64 bytes");
 _Static_assert(offsetof(RtShmHeader, magic) == 0, "magic offset");
 _Static_assert(offsetof(RtShmHeader, version) == 8, "version offset");
@@ -47,6 +74,9 @@ _Static_assert(offsetof(RtShmHeader, daemon_sleeping) == 40, "daemon_sleeping of
 _Static_assert(offsetof(RtShmHeader, resp_seq) == 44, "resp_seq offset");
 _Static_assert(offsetof(RtShmHeader, resp_len) == 48, "resp_len offset");
 _Static_assert(offsetof(RtShmHeader, client_sleeping) == 52, "client_sleeping offset");
+
+/* rpc.shm fd whose flock(LOCK_EX) advertises server liveness; the daemon serves one ring per process. */
+static int rt_shm_lock_fd = -1;
 
 /* Cross-process futex wait (FUTEX_WAIT = 0, NEVER FUTEX_WAIT_PRIVATE). */
 static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
@@ -76,9 +106,9 @@ static inline uint32_t rt_shm_write_text(uint8_t *resp, uint32_t resp_cap, const
     return (uint32_t)n;
 }
 
-/* Creates <session_dir>/rpc.shm and initializes the 64-byte SPSC ring header. */
+/* Creates <session_dir>/rpc.shm, takes its liveness flock, and initializes the 64-byte SPSC ring header. */
 static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errsz) {
-    if (st->shm_base != NULL) {
+    if (st->shm_base != NULL || rt_shm_lock_fd >= 0) {
         snprintf(errbuf, errsz, "SHM ring already initialized");
         return false;
     }
@@ -98,6 +128,13 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
         snprintf(errbuf, errsz, "openat rpc.shm failed: %s", strerror(errno));
         return false;
     }
+    /* Held until rt_shm_cleanup (or process death): a client's LOCK_SH probe succeeds only once it is gone. */
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        snprintf(errbuf, errsz, "flock rpc.shm failed: %s", strerror(errno));
+        close(fd);
+        unlinkat(st->dir_fd, "rpc.shm", 0);
+        return false;
+    }
     if (ftruncate(fd, (off_t)total_size) != 0) {
         snprintf(errbuf, errsz, "ftruncate rpc.shm failed: %s", strerror(errno));
         close(fd);
@@ -105,9 +142,9 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
         return false;
     }
     void *base = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
     if (base == MAP_FAILED) {
         snprintf(errbuf, errsz, "mmap rpc.shm failed: %s", strerror(errno));
+        close(fd);
         unlinkat(st->dir_fd, "rpc.shm", 0);
         return false;
     }
@@ -115,6 +152,7 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
     int pn = snprintf(st->shm_path, sizeof(st->shm_path), "%s/rpc.shm", st->session_dir);
     if (pn <= 0 || (size_t)pn >= sizeof(st->shm_path)) {
         munmap(base, total_size);
+        close(fd);
         unlinkat(st->dir_fd, "rpc.shm", 0);
         st->shm_path[0] = '\0';
         snprintf(errbuf, errsz, "rpc.shm path exceeds PATH_MAX");
@@ -125,7 +163,7 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
     memset(hdr, 0, sizeof(*hdr));
     hdr->magic = RT_SHM_MAGIC;
     hdr->version = RT_SHM_VERSION;
-    atomic_store_explicit(&hdr->flags, 0u, memory_order_relaxed);
+    atomic_store_explicit(&hdr->flags, RT_SHM_FLAG_LIVENESS, memory_order_relaxed);
     hdr->req_off = 64u;
     hdr->req_cap = (uint32_t)cap;
     hdr->resp_off = (uint32_t)(64u + cap);
@@ -139,6 +177,7 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
     hdr->reserved = 0u;
     atomic_thread_fence(memory_order_release);
 
+    rt_shm_lock_fd = fd;
     st->shm_base = base;
     st->shm_size = total_size;
     st->shm_req_off = 64u;
@@ -154,18 +193,27 @@ static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errs
     return true;
 }
 
-/* Signals closed flag, wakes any waiting client, unmaps, and unlinks rpc.shm. */
+/* Marks the ring closed for good: the flag first, then the resp_seq closed bit (so a client parked in
+ * FUTEX_WAIT on resp_seq can never miss the close), then wakes every waiter. */
+static void rt_shm_mark_closed(RtShmHeader *hdr) {
+    atomic_fetch_or_explicit(&hdr->flags, RT_SHM_FLAG_CLOSED, memory_order_seq_cst);
+    atomic_fetch_or_explicit(&hdr->resp_seq, RT_SHM_SEQ_CLOSED, memory_order_seq_cst);
+    rt_shm_futex_wake(&hdr->resp_seq, INT_MAX);
+}
+
+/* Marks the ring closed, wakes any waiting client, unmaps, drops the liveness lock, and unlinks rpc.shm. */
 static void rt_shm_cleanup(RtState *st) {
     if (st->shm_base != NULL) {
-        RtShmHeader *hdr = (RtShmHeader *)st->shm_base;
-        atomic_fetch_or_explicit(&hdr->flags, RT_SHM_FLAG_CLOSED, memory_order_release);
-        atomic_thread_fence(memory_order_seq_cst);
-        rt_shm_futex_wake(&hdr->resp_seq, INT_MAX);
+        rt_shm_mark_closed((RtShmHeader *)st->shm_base);
         munmap(st->shm_base, st->shm_size);
         st->shm_base = NULL;
         st->shm_size = 0;
         st->shm_active = false;
         st->shm_resp_capture = false;
+    }
+    if (rt_shm_lock_fd >= 0) {
+        close(rt_shm_lock_fd);
+        rt_shm_lock_fd = -1;
     }
     if (st->dir_fd >= 0) {
         unlinkat(st->dir_fd, "rpc.shm", 0);
@@ -173,29 +221,31 @@ static void rt_shm_cleanup(RtState *st) {
     st->shm_path[0] = '\0';
 }
 
-/* Handles binary zero-copy tensor upload directly from SHM req_buf:
+/* Handles binary zero-copy tensor upload:
  *   [0]=0x01, [1]=dtype_code, [2..4)=0, [4..12)=numel_u64, [12..]=raw_bytes.
+ * Every header field comes from head, the private snapshot of the first 12 request bytes; only the raw payload
+ * is copied straight out of the shared request buffer (req), whose bounds were validated against req_len.
  * Writes "OK <handle>\n" or "ERR 0 0 <code> <msg>\n" into resp_buf. */
-static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32_t req_len,
+static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const uint8_t *req, uint32_t req_len,
                                          uint8_t *resp, uint32_t resp_cap) {
     if (st->poisoned) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n");
     }
-    if (req_len < 12u) {
+    if (req_len < RT_SHM_BIN_HDR) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_PARSE binary upload header truncated\n");
     }
-    uint8_t dt_code = req[1];
+    uint8_t dt_code = head[1];
     if (dt_code > (uint8_t)DT_U8) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG unknown dtype code\n");
     }
     RtDtype dt = (RtDtype)dt_code;
     size_t dt_sz = rt_dtype_size(dt);
-    uint64_t numel_u64 = rt_shm_read_u64_le(req + 4);
+    uint64_t numel_u64 = rt_shm_read_u64_le(head + 4);
     if (dt_sz == 0 || numel_u64 > (uint64_t)INT64_MAX || numel_u64 > SIZE_MAX / dt_sz) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload numel overflow\n");
     }
     size_t expected = (size_t)numel_u64 * dt_sz;
-    if ((size_t)(req_len - 12u) != expected) {
+    if ((size_t)(req_len - RT_SHM_BIN_HDR) != expected) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n");
     }
     uint64_t h = 0;
@@ -211,7 +261,7 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32
     RtSlot *s = &st->slots[slot];
     if (expected > 0) {
         if (s->is_cuda) {
-            CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, req + 12, expected);
+            CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, req + RT_SHM_BIN_HDR, expected);
             if (r != CUDA_SUCCESS) {
                 rt_free_slot_idx(st, slot);
                 return rt_shm_write_text(resp, resp_cap,
@@ -220,7 +270,7 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32
                                              : "ERR 0 0 ERR_CUDA cuMemcpyHtoD_v2 failed\n");
             }
         } else {
-            memcpy(s->host_ptr, req + 12, expected);
+            memcpy(s->host_ptr, req + RT_SHM_BIN_HDR, expected);
         }
     }
     char out[64];
@@ -229,23 +279,23 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32
 }
 
 /* Handles binary zero-copy tensor download directly into SHM resp_buf:
- *   Req:  [0]=0x02, [1..4)=0, [4..12)=handle_u64.
+ *   Req:  [0]=0x02, [1..4)=0, [4..12)=handle_u64 (read from head, the private request snapshot).
  *   Resp: [0]=0x00, [1..4)=0, [4..12)=nbytes_u64, [12..]=raw_bytes (or [0]=0xFF + ASCII err). */
-static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *req, uint32_t req_len,
+static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uint32_t req_len,
                                            uint8_t *resp, uint32_t resp_cap) {
     const char *err_msg = NULL;
     if (st->poisoned) {
         err_msg = "ERR_SESSION_POISONED session is poisoned";
-    } else if (req_len != 12u) {
+    } else if (req_len != RT_SHM_BIN_HDR) {
         err_msg = "ERR_PARSE binary download expects 12-byte request";
     } else {
-        uint64_t h = rt_shm_read_u64_le(req + 4);
+        uint64_t h = rt_shm_read_u64_le(head + 4);
         RtSlot *s = rt_lookup_handle(st, h);
         if (!s) {
             err_msg = "ERR_STALE_HANDLE stale handle";
         } else if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
             err_msg = "ERR_SESSION_POISONED cuStreamSynchronize before download failed";
-        } else if (s->nbytes > (size_t)resp_cap - 12u) {
+        } else if (s->nbytes > (size_t)resp_cap - RT_SHM_BIN_HDR) {
             err_msg = "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity";
         } else {
             resp[0] = RT_SHM_BIN_OK;
@@ -255,15 +305,15 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *req, uint
             rt_shm_write_u64_le(resp + 4, (uint64_t)s->nbytes);
             if (s->nbytes > 0) {
                 if (s->is_cuda) {
-                    if (st->cu.cuMemcpyDtoH_v2(resp + 12, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
+                    if (st->cu.cuMemcpyDtoH_v2(resp + RT_SHM_BIN_HDR, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
                         err_msg = "ERR_CUDA cuMemcpyDtoH_v2 failed";
                     }
                 } else {
-                    memcpy(resp + 12, s->host_ptr, s->nbytes);
+                    memcpy(resp + RT_SHM_BIN_HDR, s->host_ptr, s->nbytes);
                 }
             }
             if (!err_msg) {
-                return (uint32_t)(12u + s->nbytes);
+                return (uint32_t)(RT_SHM_BIN_HDR + s->nbytes);
             }
         }
     }
@@ -293,14 +343,12 @@ static bool rt_shm_client_disconnected(int cli_fd) {
     return false;
 }
 
-/* Publishes a completed response in SHM and wakes the client if it is parked in futex.
- * Every request the loop picks up gets exactly one reply (resp_seq += 1), so resp_seq == req_seq
- * whenever the ring is idle: shm-ring-call relies on that to drain a reply still owed to a call
- * that timed out before it publishes the next request. */
-static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t resp_len) {
+/* Publishes the response to request seq: resp_len, then resp_seq = seq (both release), and wakes the client if
+ * it is parked in futex. Echoing the served seq (never a free-running counter) lets the client require an exact
+ * match, so a response can only ever be taken as the answer to the request that produced it. */
+static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t seq, uint32_t resp_len) {
     atomic_store_explicit(&hdr->resp_len, resp_len, memory_order_release);
-    uint32_t cur_resp = atomic_load_explicit(&hdr->resp_seq, memory_order_relaxed);
-    atomic_store_explicit(&hdr->resp_seq, cur_resp + 1u, memory_order_release);
+    atomic_store_explicit(&hdr->resp_seq, seq & RT_SHM_SEQ_MASK, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     if (atomic_load_explicit(&hdr->client_sleeping, memory_order_acquire) != 0u) {
         rt_shm_futex_wake(&hdr->resp_seq, 1);
@@ -311,7 +359,7 @@ static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t resp_len) {
 static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *stop_flag,
                               bool (*line_fn)(RtState *, int, char *)) {
     RtShmHeader *hdr = (RtShmHeader *)st->shm_base;
-    uint8_t *req_buf = (uint8_t *)st->shm_base + st->shm_req_off;
+    const uint8_t *req_buf = (const uint8_t *)st->shm_base + st->shm_req_off;
     uint8_t *resp_buf = (uint8_t *)st->shm_base + st->shm_resp_off;
     char stack_line[4096];
     char *heap_line = NULL;
@@ -361,59 +409,63 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         }
 
         st->shm_last_req_seq = cur_seq;
-        /* One relaxed atomic load (ordered by the acquire of req_seq): a plain read of shared memory
-         * may legally be re-fetched by the compiler after the bounds check below. */
-        uint32_t rlen = atomic_load_explicit(&hdr->req_len, memory_order_relaxed);
+        /* Acquire after req_seq: pairs with the client's release-store of req_len before req_seq. */
+        uint32_t rlen = atomic_load_explicit(&hdr->req_len, memory_order_acquire);
         if (rlen > st->shm_req_cap) {
             uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
                                            "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n");
-            rt_shm_publish_resp(hdr, n);
+            rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
 
-        if (rlen > 0 && req_buf[0] == RT_SHM_BIN_UPLOAD) {
-            uint32_t n = rt_shm_handle_bin_upload(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
-            rt_shm_publish_resp(hdr, n);
+        /* Snapshot the binary header (and with it the request kind) once; never re-read it from req_buf. */
+        uint8_t head[RT_SHM_BIN_HDR];
+        memset(head, 0, sizeof(head));
+        if (rlen > 0) memcpy(head, req_buf, rlen < RT_SHM_BIN_HDR ? rlen : RT_SHM_BIN_HDR);
+        if (rlen > 0 && head[0] == RT_SHM_BIN_UPLOAD) {
+            uint32_t n = rt_shm_handle_bin_upload(st, head, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
-        if (rlen > 0 && req_buf[0] == RT_SHM_BIN_DOWNLOAD) {
-            uint32_t n = rt_shm_handle_bin_download(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
-            rt_shm_publish_resp(hdr, n);
+        if (rlen > 0 && head[0] == RT_SHM_BIN_DOWNLOAD) {
+            uint32_t n = rt_shm_handle_bin_download(st, head, rlen, resp_buf, st->shm_resp_cap);
+            rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
 
-        /* Standard text RPC: copy the request out of shared memory FIRST, then strip an optional trailing
-         * LF and reject NUL/CR on the private copy, so a concurrent writer cannot change the bytes between
-         * validation and dispatch (TOCTOU on the shared req_buf). */
-        uint32_t tlen = rlen;
+        /* Standard text RPC: copy req_buf[0..rlen) into private memory FIRST (the client can rewrite the
+         * MAP_SHARED buffer at any time), then strip one optional trailing LF and reject any NUL, CR or
+         * remaining LF in the private copy before dispatching handle_line. */
         char *line = stack_line;
-        if (tlen + 1u > sizeof(stack_line)) {
-            if (tlen + 1u > heap_cap) {
-                char *nb = (char *)realloc(heap_line, tlen + 1u);
+        if ((size_t)rlen + 1u > sizeof(stack_line)) {
+            if ((size_t)rlen + 1u > heap_cap) {
+                char *nb = (char *)realloc(heap_line, (size_t)rlen + 1u);
                 if (!nb) {
                     uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
                                                    "ERR 0 0 ERR_OOM failed to allocate line buffer\n");
-                    rt_shm_publish_resp(hdr, n);
+                    rt_shm_publish_resp(hdr, cur_seq, n);
                     continue;
                 }
                 heap_line = nb;
-                heap_cap = tlen + 1u;
+                heap_cap = (size_t)rlen + 1u;
             }
             line = heap_line;
         }
-        if (tlen > 0) memcpy(line, req_buf, tlen);
+        if (rlen > 0) memcpy(line, req_buf, rlen);
+        uint32_t tlen = rlen;
         if (tlen > 0 && line[tlen - 1] == '\n') tlen--;
         line[tlen] = '\0';
+        const char *bad = NULL;
         if (memchr(line, '\0', tlen) != NULL) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                           "ERR 0 0 ERR_PARSE NUL byte not allowed\n");
-            rt_shm_publish_resp(hdr, n);
-            continue;
+            bad = "ERR 0 0 ERR_PARSE NUL byte not allowed\n";
+        } else if (memchr(line, '\r', tlen) != NULL) {
+            bad = "ERR 0 0 ERR_PARSE CR not allowed\n";
+        } else if (memchr(line, '\n', tlen) != NULL) {
+            bad = "ERR 0 0 ERR_PARSE embedded LF not allowed\n";
         }
-        if (memchr(line, '\r', tlen) != NULL) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                           "ERR 0 0 ERR_PARSE CR not allowed\n");
-            rt_shm_publish_resp(hdr, n);
+        if (bad != NULL) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap, bad);
+            rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
 
@@ -430,15 +482,11 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         } else {
             out_len = (uint32_t)st->shm_resp_pos;
         }
-        rt_shm_publish_resp(hdr, out_len);
+        rt_shm_publish_resp(hdr, cur_seq, out_len);
 
         if (!cont) {
             keep_running = false;
-            atomic_fetch_or_explicit(&hdr->flags, RT_SHM_FLAG_CLOSED, memory_order_release);
-            atomic_thread_fence(memory_order_seq_cst);
-            if (atomic_load_explicit(&hdr->client_sleeping, memory_order_acquire) != 0u) {
-                rt_shm_futex_wake(&hdr->resp_seq, 1);
-            }
+            rt_shm_mark_closed(hdr);
             break;
         }
         if (st->shm_detach_requested) {

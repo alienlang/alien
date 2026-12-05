@@ -13912,7 +13912,10 @@ function xaAirRtBcloTable() {
     ["unix_write_bounded", 3n],
     ["unix_write", 2n],
     ["unix_close", 1n],
-    ["write_elf_raw", 2n]
+    ["write_elf_raw", 2n],
+    ["shm_ring_attach", 1n],
+    ["shm_ring_call", 3n],
+    ["shm_ring_close", 1n]
   ], new Map());
   const m1 = xaAirRtBcloAddSpecs([
     ["bytes_skip_ws", 2n],
@@ -15169,6 +15172,8 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_ux_fd_lock",
     "rt_ux_fd_generation",
     "rt_unix_fd_tab",
+    "rt_shm_generation",
+    "rt_shm_tab",
     "rt_proc_lock",
     "rt_proc_generation",
     "rt_rl_stdin_poison",
