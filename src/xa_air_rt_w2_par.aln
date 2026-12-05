@@ -6497,8 +6497,9 @@
                 (if (!= ok 0) (ret mv 1)))))
           (ret (nil) 0))))
 
-    ;; recv / recv-timeout pop the head envelope `(msg . nil)` of root-stash (every element is a pair, enforced by
-    ;; rt_b_recv_stash_put) and return its message; recv-match uses the envelopes as per-message identity tokens.
+    ;; recv / recv-timeout pop the head envelope `(msg . nil)` of root-stash and return its message; recv-match uses
+    ;; the envelopes as per-message identity tokens. Each pop checks that its envelope is a pair (O(1)), so
+    ;; rt_b_recv_stash_put need not walk the list and a guarded recv-match can reinstall its view in O(1).
     (routine "rt_b_recv" () -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
@@ -6507,6 +6508,7 @@
         (if (== (and (val->i64 st) 7) 1)
           (let ((hd val (load val (i64->ptr (- (val->i64 st) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (if (!= (and (val->i64 hd) 7) 1) (tailcall "rt_w2p_err_type_val"))
             (tc-store root-stash tl)
             (ret (load val (i64->ptr (- (val->i64 hd) 1)) 8)))))
       (let-mv ((mv val) (ok i64)) (call "rt_w2p_recv_mbox_impl" -1)
@@ -6520,10 +6522,12 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((st val (tc-load root-stash)))
           (if (== (and (val->i64 st) 7) 1)
-            (let ((hd val (load val (i64->ptr (- (val->i64 (load val (i64->ptr (- (val->i64 st) 1)) 8)) 1)) 8))
-                  (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (let* ((env val (load val (i64->ptr (- (val->i64 st) 1)) 8))
+                   (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+              (if (!= (and (val->i64 env) 7) 1) (tailcall "rt_w2p_err_type_val"))
               (tc-store root-stash tl)
-              (let ((ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
+              (let* ((hd val (load val (i64->ptr (- (val->i64 env) 1)) 8))
+                     (ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
                 (ret (call "rt_b_cons" ok_s hd))))))
         (let* ((m i64 (sar wm 3))
                (dl i64 0))
@@ -6545,22 +6549,17 @@
         (tc-store root-stash (nil))
         (ret (if (== (val->i64 st) 0) (nil) st))))
 
+    ;; Install lst (nil or a list of (msg . nil) envelopes, built only by compiler-generated recv-match code) as the
+    ;; root stash in O(1): readers check each envelope as they pop it, so a guarded recv-match can reinstall its
+    ;; cached view per guard without an O(N) walk. A stash allocated in the current arena marks that arena escaped.
     (routine "rt_b_recv_stash_put" ((lst val)) -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
         (tailcall "rt_w2p_sb_cap_err_val"))
       (if (!= (val->i64 lst) 7)
-        (let ((cur i64 (val->i64 lst))
-              (cnt i64 0))
-          (while (!= cur 7)
-            (if (!= (and cur 7) 1)
-              (tailcall "rt_w2p_err_type_val"))
-            (if (!= (and (load i64 (i64->ptr (- cur 1)) 8) 7) 1)
-              (tailcall "rt_w2p_err_type_val"))
-            (set! cnt (+ cnt 1))
-            (if (u> cnt 33554432)
-              (tailcall "rt_w2p_err_type_val"))
-            (set! cur (load i64 (i64->ptr (- cur 1)) 16)))
+        (progn
+          (if (!= (and (val->i64 lst) 7) 1)
+            (tailcall "rt_w2p_err_type_val"))
           (let ((ad i64 (tc-load arena-depth)))
             (if (> ad 0)
               (let ((tc i64 (tc-load base))
