@@ -6111,7 +6111,7 @@ func xarCppRenderDefstructEnv(form any, env any, stbl any, fwdTypes any, boxSet 
 	tdecl := xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil)
 	tdeclCtor := xarCppFmtTparamsDecl(tvars, nil)
 	tuse := xarCppFmtTparamsUse(tvars)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	fields := xarStructFieldsCtx(
 		form,
 		stblTp,
@@ -6367,7 +6367,7 @@ func xarCppRenderDataEnv(form any, env any, stbl any, fwdTypes any, boxSet any) 
 	declNames := xarCppDataDeclNames(vs, tname, cm, stbl, kw, singleSame, nil)
 	wasFwd := ((!(fwdTypes == nil)) && alHas(fwdTypes, tlow))
 	tvars, tpset := xarCppDisambigTparams(tparams, kw, env, stbl, declNames)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	tdeclDef := xarCppFmtTparamsDeclOpts(tvars, true, nil)
 	isRec := alAnd(
 		(!alTruthy(singleSame)),
@@ -6402,7 +6402,7 @@ func xarCppRenderTypeAliasEnv(form any, env any, stbl any) any {
 	cname := xarCppDeclPascal(tnameRaw, xarEnvCurmod(env), stbl, kw)
 	tvars, tpset := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cname})
 	tdecl := xarCppFmtTparamsDeclOpts(tvars, true, nil)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	rhs := xarCppRenderTypeTp(alHead(alTail(alTail(form))), kw, env, stblTp, tpset)
 	return alCat(tdecl, "using ", cname, " = ", rhs, ";\n\n")
 }

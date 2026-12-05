@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 421 fns, 12 structs | 63 effectful]
+# [Alien pure view (python) | 422 fns, 12 structs | 63 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2440,6 +2440,16 @@ def acr_tls__ed_window_self_check() -> bool:
         al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(lb, tbl, True)), acr_tls__ed_encode_point(acr_tls__ed_identity()))
     )
 
+# ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+# y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+# or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+# local
+def acr_tls__ed_decode_self_check() -> bool:
+    return (
+        al_bool((not (acr_tls__ed_decode_point((bytes_byte(3) + acr_tls__zero_bytes(31))) is None))) and
+        al_bool((acr_tls__ed_decode_point(acr_tls__decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) is None))
+    )
+
 # Encode Ed25519 point to 32 bytes.
 # local
 def acr_tls__ed_encode_point(pt: list[AcrTls__Field]) -> str:
@@ -4013,14 +4023,18 @@ def acr_tls__acr_tls_self_check() -> bool:
                                                                                         (
                                                                                             (
                                                                                                 (
-                                                                                                    (acr_tls__x509_self_check() if al_truthy(acr_tls__tls_aes_alpn_self_check()) else None)
-                                                                                                    if al_truthy(acr_tls__tls_cert_msg_self_check())
+                                                                                                    (
+                                                                                                        (acr_tls__x509_self_check() if al_truthy(acr_tls__tls_aes_alpn_self_check()) else None)
+                                                                                                        if al_truthy(acr_tls__tls_cert_msg_self_check())
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(acr_tls__https_self_check())
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(acr_tls__https_self_check())
+                                                                                                if al_truthy(acr_tls__tls_post_hs_self_check())
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(acr_tls__tls_post_hs_self_check())
+                                                                                            if al_truthy(acr_tls__ed_decode_self_check())
                                                                                             else None
                                                                                         )
                                                                                         if al_truthy(acr_tls__ed_window_self_check())

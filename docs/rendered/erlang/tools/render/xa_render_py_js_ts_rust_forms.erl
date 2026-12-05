@@ -2110,7 +2110,7 @@ xar_render_defstruct_env(Form, Env, Stbl, Lang) ->
     Kw = xar_env_kw(Env),
     Cname = xar_lookup_pascal_in(SnameRaw, Env, Stbl, Kw, Lang),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, nil),
-    StblTp = xar_stbl_rust_dyn(xar_stbl_with_tpset(Stbl, Tpset), Lang),
+    StblTp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(Stbl, Tpset, Tparams), Lang),
     TgenPy = case (Tvars =:= nil orelse Tvars =:= []) of
         true -> "";
         false -> ("(Generic[" ++ string_join(Tvars, ", ") ++ "])")
@@ -4011,7 +4011,7 @@ xar_render_data_env(Form, Env, Stbl, Lang) ->
     Kw = xar_env_kw(Env),
     Tname = xar_lookup_pascal_in(TnameRaw, Env, Stbl, Kw, Lang),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, nil),
-    StblTp = xar_stbl_rust_dyn(xar_stbl_with_tpset(Stbl, Tpset), Lang),
+    StblTp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(Stbl, Tpset, Tparams), Lang),
     Variants = al_cdr(al_cdr(Form)),
     Cm = xar_env_curmod(Env),
     Dkey = case (Cm =:= nil orelse Cm =:= []) of
@@ -4045,7 +4045,7 @@ xar_render_type_alias_env(Form, Env, Stbl, Lang) ->
     Kw = xar_env_kw(Env),
     Cname = xar_lookup_pascal_in(TnameRaw, Env, Stbl, Kw, Lang),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, nil),
-    StblTp = xar_stbl_rust_dyn(xar_stbl_with_tpset(Stbl, Tpset), Lang),
+    StblTp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(Stbl, Tpset, Tparams), Lang),
     Rhs = xar_render_type_in(TargetTy, Lang, Kw, Env, StblTp),
     case (Lang =:= "py") of
         true -> Tgen = case (Tvars =:= nil orelse Tvars =:= []) of

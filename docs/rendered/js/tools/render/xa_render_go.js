@@ -3935,7 +3935,7 @@ function xarGoRenderDefstructEnv(form, env, stbl) {
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, true);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
   const tuse = xarGoFmtTparamsUse(tvars);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const fields = xarStructFieldsCtx(form, stblTp, ((tpset === null) ? new Map() : tpset), xarEnvToModCtx(env));
   const [fnames, pnames, ftypes] = xarGoPrepStructFields(fields, env, stblTp, kw, slow, tpset, null, null, null, new Map());
   const tdef = (
@@ -3995,7 +3995,7 @@ function xarGoRenderDataEnv(form, env, stbl) {
   const kw = xarEnvKw(env);
   const tname = xarGoLookupPascal(tnameRaw, env, stbl, kw);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, true);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
   const vs = tail(tail(form));
   const singleSame = (
@@ -4027,7 +4027,7 @@ function xarGoRenderTypeAliasEnv(form, env, stbl) {
   const cname = xarGoLookupPascal(tnameRaw, env, stbl, kw);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, true);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const rhs = xarGoRenderTypeTp(head(tail(tail(form))), kw, env, stblTp, tpset);
   return ("type " + cname + tdecl + " = " + rhs + "\n\n");
 }
