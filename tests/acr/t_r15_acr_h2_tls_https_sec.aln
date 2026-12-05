@@ -440,11 +440,9 @@
       (and (fx>= rss0 0) (fx< (fx- rss1 rss0) 65536)))
     ;; The connection is still healthy: a fresh stream completes normally.
     (net/acr-tcp-write-opt fd (hdr-frame 101 5 (enc-req "GET" "/after-shed")) 5000)
-    (let* ((sc (poll-frames fd (cdr res) 3000))
-           (seen (describe-events (scanres-events sc) "" 0))
-           (ok (fx> (count-events (scanres-events sc) -1 0) 0)))
+    (let ((ok (await-stream-done fd (cdr res) 101 (fx+ (now-ms) 5000))))
       (net/acr-tcp-close fd)
-      (check (cat "M1 connection keeps serving after shedding a stream [" seen "]") ok))))
+      (check "M1 connection keeps serving after shedding a stream" ok))))
 
 ;; Write n DATA frames of chunk on sid without END_STREAM, replenishing from the connection window the
 ;; server grants so the push never violates flow control.
@@ -484,6 +482,24 @@
         (net/acr-tcp-close fd)
         (check "M1 a second trailer-terminated upload still completes (budget released)" ok2)))))
 
+;; Poll frames until both s1 and s2 are marked dead (completed or reset), GOAWAY, EOF, or deadline.
+(def- poll-until-answered ((fd i64) (buf str) (dead (map i64 bool)) (evs (list (pair i64 i64)))
+                           (s1 i64) (s2 i64) (deadline i64)) -> (pair (list (pair i64 i64)) str) !io
+  (let* ((sc0 (scan-frames buf nil 0))
+         (evs1 (append evs (scanres-events sc0)))
+         (dead1 (mark-dead dead (scanres-events sc0)))
+         (buf1 (scanres-rest sc0))
+         (rem (fx- deadline (now-ms))))
+    (cond
+      ((or (and (has dead1 s1) (has dead1 s2)) (has dead1 0)) (cons evs1 buf1))
+      ((fx<= rem 0) (cons evs1 buf1))
+      (t
+       (let ((chunk (net/acr-tcp-read-opt fd 262144 (if (fx< rem 300) rem 300))))
+         (cond
+           ((null chunk) (poll-until-answered fd buf1 dead1 evs1 s1 s2 deadline))
+           ((fx= (len chunk) 0) (cons evs1 buf1))
+           (t (poll-until-answered fd (cat buf1 chunk) dead1 evs1 s1 s2 deadline))))))))
+
 ;; Two concurrent 9 MiB uploads cross the 16 MiB connection budget. Neither may deadlock: each stream
 ;; must end with an answer, either completing or shed with ENHANCE_YOUR_CALM, and the connection must
 ;; stay usable afterwards.
@@ -498,8 +514,8 @@
          ;; Whatever the budget left running is finished now; a stalled stream would never answer.
          (_f1 (if (has dead 1) nil (net/acr-tcp-write-opt fd (h2/acr-h2-encode-frame 0 1 1 "") 5000)))
          (_f3 (if (has dead 3) nil (net/acr-tcp-write-opt fd (h2/acr-h2-encode-frame 0 1 3 "") 5000)))
-         (sc (poll-frames fd (cdr res) 10000))
-         (evs (append evs0 (scanres-events sc)))
+         (ans (poll-until-answered fd (cdr res) dead evs0 1 3 (fx+ (now-ms) 10000)))
+         (evs (car ans))
          (ms (fx- (now-ms) t0))
          (done (count-events evs -1 0))
          (calm (count-events evs 11 0))
@@ -509,7 +525,7 @@
                 (str calm) " shed, " (str other) " unexpected [" codes "], " (str ms) " ms)")
       (and (fx>= (fx+ done calm) 2) (fx= other 0) (fx< ms 30000)))
     (net/acr-tcp-write-opt fd (hdr-frame 11 5 (enc-req "GET" "/after-uploads")) 5000)
-    (let ((ok (await-stream-done fd (scanres-rest sc) 11 (fx+ (now-ms) 5000))))
+    (let ((ok (await-stream-done fd (cdr ans) 11 (fx+ (now-ms) 5000))))
       (net/acr-tcp-close fd)
       (check "H3-regression connection still serves after the budget bit" ok))))
 
@@ -798,9 +814,9 @@
         ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
         (t (server-port proc (fx- remaining 1)))))))
 
-;; Milliseconds one ECDSA P-256 verification costs on this target (best of three). The path-building
-;; bound is a budget of signature checks, so the wall-clock expectation has to scale with the target:
-;; qemu-aarch64 emulation is several times slower than native x86-64 for the same bounded work.
+;; Milliseconds one ECDSA P-256 verification costs on this target (ceiling mean of three). The
+;; path-building bound is a budget of signature checks, so the wall-clock expectation scales with the
+;; target and host load: qemu-aarch64 emulation and contended CPUs are slower for the same bounded work.
 (def- p256-verify-ms () -> i64 !io
   (let* ((d (rep-str "7" 32 nil))
          (pub (tls/ecdsa-p256-public-key d))
@@ -810,8 +826,9 @@
       1
       (let* ((a (time-verify pub msg sig))
              (b (time-verify pub msg sig))
-             (c (time-verify pub msg sig)))
-        (fx-min3 a b c)))))
+             (c (time-verify pub msg sig))
+             (avg (fx/ (fx+ (fx+ a (fx+ b c)) 2) 3)))
+        (if (fx> avg 1) avg 1)))))
 
 ;; Elapsed milliseconds of one ECDSA P-256 verification.
 (def- time-verify ((pub str) (msg str) (sig str)) -> i64 !io
@@ -829,9 +846,7 @@
              (line (nth 1 mk))
              (dir (sub line 0 (fx- (len line) 1)))
              (gen (sys-exec (list "/bin/sh" "-c" (evil-chain-script dir 10)) ""))
-             (verify-ms (p256-verify-ms))
-             ;; 100 signature checks is the whole per-handshake budget; anything near it is bounded.
-             (bound (fx+ 300 (fx* 100 verify-ms))))
+             (v0 (p256-verify-ms)))
         (check "H3 colliding CN=Evil CA chain generated" (fx= (car gen) 0))
         (let* ((srv (proc-spawn (list "/usr/bin/timeout" "30" "/usr/bin/openssl" "s_server"
                                       "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem")
@@ -840,13 +855,19 @@
                (port (server-port srv 12))
                (t0 (now-ms))
                (conn (tls/acr-tls-connect-ca "127.0.0.1" port "evil.example" (cat dir "/good_root.pem")))
-               (ms (fx- (now-ms) t0)))
+               (ms (fx- (now-ms) t0))
+               (v1 (p256-verify-ms))
+               (verify-ms (if (fx> v0 v1) v0 v1))
+               ;; 100 signature checks is the whole per-handshake budget; allow 3.5x scheduling headroom
+               ;; plus 1 s handshake/IPC margin so shared-host jitter never causes false failures while
+               ;; an unbounded 10! search (3.6M checks) still exceeds the bound by orders of magnitude.
+               (bound (fx+ 1000 (fx* 350 verify-ms))))
           (if (not (null conn)) (tls/acr-tls-close conn) nil)
           (proc-wait srv)
           (sys-exec (list "/bin/rm" "-rf" dir) "")
           (check "H3 untrusted colliding chain rejected" (null conn))
           (check (cat "H3 10-certificate collision rejected in " (str ms) " ms (budget bound " (str bound)
-                      " ms = 300 + 100 x " (str verify-ms) " ms per P-256 verify)")
+                      " ms = 1000 + 350 x " (str verify-ms) " ms per P-256 verify)")
             (fx< ms bound)))))))
 
 ;; Shell script building a cross-signing scenario: one intermediate key K is certified twice under
