@@ -3471,24 +3471,23 @@
 
     ;; Tail of rt_w2p_enter_multicore's fast path (no heap symbols exist, so freezing is safe): freeze the JIT units'
     ;; constants and, when any moved, run a forced major GC, which redirects every heap object and root still naming a
-    ;; moved constant (a value built from a quote before the first spawn) before any other thread starts. Temporarily
-    ;; clears sandbox == 3 (xa-try active) across freeze and major GC, restoring it afterwards, so no freeze/GC trap can
-    ;; longjmp into rt_try_catch leaving half-forwarded nursery objects.
-    (routine "rt_w2s_freeze_chain_gc" () -> ()
-      (let ((sb i64 (tc-load sandbox)))
-        (if (== sb 3)
-          (tc-store sandbox 0))
-        (if (!= (call "rt_w2s_freeze_chain_roots") 0)
+    ;; moved constant (a value built from a quote before the first spawn) before any other thread starts; 1 when it
+    ;; collected. Freeze and GC run in an rt_w2s_freeze_enter window (any sandbox mode, Tier-1 2 included, cleared until
+    ;; the GC finished), so no freeze/GC trap can longjmp into a sandbox or rt_try_catch past half-forwarded objects.
+    (routine "rt_w2s_freeze_chain_gc" () -> (i64)
+      (let* ((sb i64 (call "rt_w2s_freeze_enter"))
+             (gc i64 (call "rt_w2s_freeze_chain_roots")))
+        (if (!= gc 0)
           (progn
             (tc-store is-major 1)
             (call-void "rt_gc_entry")))
-        (if (== sb 3)
-          (tc-store sandbox 3))))
+        (call-void "rt_w2s_freeze_leave" sb gc)
+        (ret gc)))
 
     ;; Freeze the constants of the CLI unit (kind 2, on top of the TC+400 chain) once the process is multicore. With
     ;; late == 0 (the JIT init program, before any top-level form ran) only the slots and init-frame temporaries can name
     ;; a constant, so rt_w1s_fwd_all_roots repoints them; with late != 0 (rt_w2s_jit_cli_exec after init, a no-op when
-    ;; the init program already froze) heap objects may name one too, so a forced major GC redirects them.
+    ;; the init program already froze) heap objects may name one too, so a forced major GC redirects them (window as above).
     (routine "rt_w2s_cli_freeze" ((late i64)) -> ()
       (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
         (ret))
@@ -3497,14 +3496,15 @@
           (ret))
         (if (!= (load i64 (i64->ptr (+ node 33554352)) 0) 2)
           (ret))
-        (if (== (call "rt_w2s_freeze_chain_roots") 0)
-          (ret))
-        (if (!= late 0)
-          (progn
-            (tc-store is-major 1)
-            (call-void "rt_gc_entry")
-            (ret)))
-        (call-void "rt_w1s_fwd_all_roots")))
+        (let* ((sb i64 (call "rt_w2s_freeze_enter"))
+               (moved i64 (call "rt_w2s_freeze_chain_roots")))
+          (if (and (!= moved 0) (!= late 0))
+            (progn
+              (tc-store is-major 1)
+              (call-void "rt_gc_entry")))
+          (if (and (!= moved 0) (== late 0))
+            (call-void "rt_w1s_fwd_all_roots"))
+          (tailcall "rt_w2s_freeze_leave" sb (if (== late 0) 0 moved)))))
 
     ;; JIT init hook: the x86-64 and AArch64 JIT init programs of non-sandbox units call it after symbol, bigint and
     ;; quote init, before the top-level forms, so the CLI unit's constants are perm before its code can reach another
@@ -3512,6 +3512,52 @@
     (routine "rt_w2s_jit_init_freeze" () -> ()
       (attrs noguard)
       (tailcall "rt_w2s_cli_freeze" 0))
+
+    ;; Open a freeze/GC window (rt_w2p_enter_multicore, rt_w2s_freeze_chain_gc, rt_w2s_cli_freeze): return the sandbox
+    ;; mode (TC+320) and clear it, so no trap until rt_w2s_freeze_leave can unwind (rt_fatal_str) into a sandbox or
+    ;; xa-try past half-forwarded objects; such a trap (an OOM) ends the process instead. Inside a sandbox, a stack too
+    ;; shallow for the window still raises the catchable stack error first, before anything changes, and Tier-1 mode 2
+    ;; charges the young bytes allocated since its last budget check (TC+408) to TC+336, so a collection in the window
+    ;; cannot drop them. The window's own perm copies of existing objects and its GC are not charged.
+    (routine "rt_w2s_freeze_enter" () -> (i64)
+      (attrs noguard)
+      (let ((sb i64 (tc-load sandbox)))
+        (if (== sb 0)
+          (ret 0))
+        (let ((slim i64 (tc-load stack-limit)))
+          (if (and (!= slim 0) (u<= (- (fp-get) 16384) slim))
+            (call-void "rt_sb_stack_err")))
+        (if (== sb 2)
+          (let* ((tc_p ptr (i64->ptr (tc-load base)))
+                 (cur_hp i64 (hp-get))
+                 (sbhp i64 (load i64 tc_p 408))
+                 (used i64 (if (u> cur_hp sbhp) (- cur_hp sbhp) 0))
+                 (mlft i64 (load i64 tc_p 336)))
+            (store i64 tc_p 336 (if (u> used mlft) 0 (- mlft used)))
+            (store i64 tc_p 408 cur_hp)
+            (store i64 tc_p 416 cur_hp)))
+        (tc-store sandbox 0)
+        (ret sb)))
+
+    ;; Close a window opened by rt_w2s_freeze_enter, restoring sandbox mode sb only now that any forced major GC has
+    ;; finished. After a collection (gc != 0) Tier-1 mode 2 rebases its budget fields as rt_gc_run does in that mode
+    ;; (TC+368 uncapped young limit, TC+408/416 accounting base) and re-caps the young limit to the remaining budget
+    ;; (TC+336), as rt_alloc_slow does, so the next allocation is checked against the budget again.
+    (routine "rt_w2s_freeze_leave" ((sb i64) (gc i64)) -> ()
+      (attrs noguard)
+      (if (== sb 0)
+        (ret))
+      (if (and (== sb 2) (!= gc 0))
+        (let* ((tc_p ptr (i64->ptr (tc-load base)))
+               (cur_hp i64 (hp-get))
+               (cur_hl i64 (hl-get))
+               (mlft i64 (load i64 tc_p 336)))
+          (store i64 tc_p 368 cur_hl)
+          (store i64 tc_p 408 cur_hp)
+          (store i64 tc_p 416 cur_hp)
+          (if (u< mlft (- cur_hl cur_hp))
+            (hl-set (+ cur_hp mlft)))))
+      (tc-store sandbox sb))
    ))
 
 ;;; ----------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1090 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1094 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -23932,6 +23932,20 @@ func xanT9cDropPat(pat any, env any) any {
 	}
 }
 
+// Give every symbol a match pattern may bind the scrutinee's type-variable tags (or forget it when the scrutinee
+// carries none), so a value destructured out of a tagged scrutinee keeps every constraint the scrutinee carries.
+func xanT9cTagPat(pat any, tags any, env any) any {
+	if (tags == nil) {
+		return xanT9cDropPat(pat, env)
+	} else if pairp(pat) {
+		return xanT9cTagPat(alTail(pat), tags, xanT9cTagPat(alHead(pat), tags, env))
+	} else if (symbolp(pat) && (!(pat == nil)) && (!(alEq(pat, true)))) {
+		return alPut(env, xanT9cLc(pat), tags)
+	} else {
+		return env
+	}
+}
+
 // A local binder may never shadow a trait method or constrained generic name: the call head would then be
 // rewritten to a monomorphic target the binder was meant to hide.
 func xanT9cCheckShadow(names any, gt any, ctx any) any {
@@ -24150,7 +24164,20 @@ func xanT9cTvsItems(es any, tvenv any, gt any, acc any) any {
 	}
 }
 
-// Union of type-variable tags produced across every clause body of a `cond` expression.
+// Union of the tags of every element of a form that is not a proper list with a symbol head (a call through a
+// computed head such as `((lambda (w) w) x)`, or an improper list), walked to its final cdr.
+func xanT9cTvsTree(e any, tvenv any, gt any, acc any) any {
+	if pairp(e) {
+		return xanT9cTvsTree(alTail(e), tvenv, gt, xanT9cTvsUnion(xanT9cTvsOf(alHead(e), tvenv, gt), acc))
+	} else if (e == nil) {
+		return acc
+	} else {
+		return xanT9cTvsUnion(xanT9cTvsOf(e, tvenv, gt), acc)
+	}
+}
+
+// Union of type-variable tags produced across every clause of a `cond` expression: a clause's final body form, or
+// the test itself for a body-less clause, which returns the test's own value.
 func xanT9cTvsCond(cls any, tvenv any, gt any, acc any) any {
 	if (cls == nil) {
 		return acc
@@ -24160,7 +24187,15 @@ func xanT9cTvsCond(cls any, tvenv any, gt any, acc any) any {
 			alTail(cls),
 			tvenv,
 			gt,
-			func() any { if (pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c))) { return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), tvenv, gt), acc) }; return acc }(),
+			func() any {
+				if (!(pairp(c) && alTruthy(xanProperListP(c)))) {
+					return acc
+				} else if (alTail(c) == nil) {
+					return xanT9cTvsUnion(xanT9cTvsOf(alHead(c), tvenv, gt), acc)
+				} else {
+					return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), tvenv, gt), acc)
+				}
+			}(),
 		)
 	}
 }
@@ -24180,19 +24215,21 @@ func xanT9cTvsCase(cls any, tvenv any, gt any, acc any) any {
 	}
 }
 
-// Union of type-variable tags produced across every arm body of a `match` expression.
-func xanT9cTvsMatch(cls any, tvenv any, gt any, acc any) any {
+// Union of type-variable tags produced across every arm body of a `match` (or `recv-match`) expression, each arm read
+// with its pattern binders carrying the scrutinee's tags `stags` (none for a received message).
+func xanT9cTvsMatch(cls any, stags any, tvenv any, gt any, acc any) any {
 	if (cls == nil) {
 		return acc
 	} else {
 		c := alHead(cls)
 		return xanT9cTvsMatch(
 			alTail(cls),
+			stags,
 			tvenv,
 			gt,
 			func() any {
 				if (pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c))) {
-					ntv := xanT9cDropPat(alHead(c), tvenv)
+					ntv := xanT9cTagPat(alHead(c), stags, tvenv)
 					return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(alTail(c)), ntv, gt), acc)
 				} else {
 					return acc
@@ -24220,15 +24257,23 @@ func xanT9cTvsGenRet(ps any, args any, gtvs any, tvenv any, gt any, acc any) any
 	}
 }
 
-// Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
-// `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+// Compute all caller type variables an expression can evaluate to, closing constraint laundering. Binding forms carry
+// tags into their binders (`let`/`let*`/`par-let`, `bind`/`mv-let` over any producer, nested non-literal ones
+// included, `match` binders destructured out of a tagged scrutinee, `lambda` bodies), branching forms union their
+// arms, and a trait method or generic whose declared result is concrete carries none, nor does a total builtin of any
+// argument type with a fixed scalar result (`xan-t9c-poly-scalar-builtin-p`). Every other call or form
+// (containers such as `list`, `vec`, `pvec`, `vec-make`, `vec-set`, `append`, `reverse`, `pvec-push`, `pvec-set`,
+// accessors, helpers, closures and calls through a computed head) conservatively keeps the union of the tags of all
+// its subexpressions, so no wrapper can silently drop a constraint.
 func xanT9cTvsOf(e any, tvenv any, gt any) any {
 	if ((tvenv == nil) || (alLen(tvenv) == 0)) {
 		return nil
 	} else if (symbolp(e) && (!(e == nil))) {
 		return alMapGetOr(tvenv, xanT9cLc(e), nil)
-	} else if (!(pairp(e) && alTruthy(xanProperListP(e)) && symbolp(alHead(e)))) {
+	} else if (!pairp(e)) {
 		return nil
+	} else if (!(alTruthy(xanProperListP(e)) && symbolp(alHead(e)))) {
+		return xanT9cTvsTree(e, tvenv, gt, nil)
 	} else {
 		hd := alHead(e)
 		hlc := xanT9cLc(alHead(e))
@@ -24240,8 +24285,10 @@ func xanT9cTvsOf(e any, tvenv any, gt any) any {
 			return xanT9cTvsCond(alTail(e), tvenv, gt, nil)
 		} else if (alEq(hd, alSym("case")) && (xanProperListLen(e) >= 2)) {
 			return xanT9cTvsCase(alTail(alTail(e)), tvenv, gt, nil)
-		} else if ((alEq(hd, alSym("match")) || alEq(hd, alSym("recv-match"))) && (xanProperListLen(e) >= 2)) {
-			return xanT9cTvsMatch(alTail(alTail(e)), tvenv, gt, nil)
+		} else if (alEq(hd, alSym("match")) && (xanProperListLen(e) >= 2)) {
+			return xanT9cTvsMatch(alTail(alTail(e)), xanT9cTvsOf(alHead(alTail(e)), tvenv, gt), tvenv, gt, nil)
+		} else if alEq(hd, alSym("recv-match")) {
+			return xanT9cTvsMatch(alTail(e), nil, tvenv, gt, nil)
 		} else if ((alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena"))) && pairp(alTail(e))) {
 			return xanT9cTvsOf(xanT9cLastExpr(alTail(e)), tvenv, gt)
 		} else if alEq(hd, alSym("values")) {
@@ -24259,22 +24306,28 @@ func xanT9cTvsOf(e any, tvenv any, gt any) any {
 			alTruthy(xanProperListP(alHead(alTail(e))))) {
 			prod := nth(2, e)
 			vs := func() any { if (pairp(prod) && alTruthy(xanProperListP(prod)) && alEq(alHead(prod), alSym("values"))) { return alTail(prod) }; return nil }()
-			ntv := xanT9cTvsBindVals(alHead(alTail(e)), vs, tvenv, xanT9cDropParams(alHead(alTail(e)), tvenv), gt)
+			base := xanT9cDropParams(alHead(alTail(e)), tvenv)
+			ntv := func() any { if (vs == nil) { return xanT9cTvsBindAll(alHead(alTail(e)), xanT9cTvsOf(prod, tvenv, gt), base) }; return xanT9cTvsBindVals(alHead(alTail(e)), vs, tvenv, base, gt) }()
 			return xanT9cTvsOf(xanT9cLastExpr(alTail(alTail(alTail(e)))), ntv, gt)
+		} else if (alEq(hd, alSym("lambda")) &&
+			(xanProperListLen(e) >= 3) &&
+			alTruthy(xanProperListP(alHead(alTail(e))))) {
+			return xanT9cTvsOf(xanT9cLastExpr(alTail(alTail(e))), xanT9cDropParams(alHead(alTail(e)), tvenv), gt)
 		} else if alHas(xanT9cGtMmap(gt), hlc) {
 			trec := alGet(xanT9cGtTraits(gt), alGet(xanT9cGtMmap(gt), hlc))
 			mrec := xanT9cFindMethod(alAt(trec, 2), hlc)
-			if ((!(mrec == nil)) &&
-				pairp(alTail(e)) &&
-				alEqual(xanT9cLc(alAt(mrec, 2)), xanT9cLc(alAt(trec, 1)))) {
-				return xanT9cTvsOf(alHead(alTail(e)), tvenv, gt)
-			} else {
+			if ((!(mrec == nil)) && (xanT9cTyTvs(alAt(mrec, 2), []any{alAt(trec, 1)}, nil) == nil)) {
 				return nil
+			} else {
+				return xanT9cTvsItems(alTail(e), tvenv, gt, nil)
 			}
 		} else if alHas(xanT9cGtGmap(gt), hlc) {
 			g := alGet(xanT9cGtGmap(gt), hlc)
-			rtvs := xanT9cTyTvs(xanT9cGret(g, xanT9cGtMts(gt)), alAt(g, 2), nil)
-			if (rtvs == nil) {
+			gr := xanT9cGret(g, xanT9cGtMts(gt))
+			rtvs := xanT9cTyTvs(gr, alAt(g, 2), nil)
+			if (gr == nil) {
+				return xanT9cTvsItems(alTail(e), tvenv, gt, nil)
+			} else if (rtvs == nil) {
 				return nil
 			} else {
 				return xanT9cTvsGenRet(alAt(g, 5), alTail(e), rtvs, tvenv, gt, nil)
@@ -24287,16 +24340,25 @@ func xanT9cTvsOf(e any, tvenv any, gt any) any {
 			} else {
 				return xanT9cTvsGenRet(alAt(sig, 1), alTail(e), rtvs, tvenv, gt, nil)
 			}
-		} else if ((xanProperListLen(e) == 2) && (alEqual(hlc, "car") || alEqual(hlc, "cdr"))) {
-			return xanT9cTvsOf(alHead(alTail(e)), tvenv, gt)
-		} else if ((xanProperListLen(e) == 3) && (alEqual(hlc, "at") || alEqual(hlc, "vec-ref"))) {
-			return xanT9cTvsOf(alHead(alTail(e)), tvenv, gt)
-		} else if ((xanProperListLen(e) == 3) && alEqual(hlc, "cons")) {
-			return xanT9cTvsUnion(xanT9cTvsOf(nth(1, e), tvenv, gt), xanT9cTvsOf(nth(2, e), tvenv, gt))
-		} else {
+		} else if (alTruthy(xanT9cPolyScalarBuiltinP(hlc)) &&
+			(!(alHas(tvenv, hlc))) &&
+			(!(alHas(xanT9cGtRmap(gt), hlc)))) {
 			return nil
+		} else {
+			return xanT9cTvsItems(e, tvenv, gt, nil)
 		}
 	}
+}
+
+// Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
+// caller type variable.
+func xanT9cPolyScalarBuiltinP(hlc any) any {
+	return (alEqual(hlc, "len") ||
+		alEqual(hlc, "null") ||
+		alEqual(hlc, "not") ||
+		alEqual(hlc, "equal") ||
+		alEqual(hlc, "eq") ||
+		alEqual(hlc, "str"))
 }
 
 // True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
@@ -24471,14 +24533,15 @@ func xanT9cRwLambda(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	)
 }
 
-// Rewrite each match clause body under an environment with the clause's pattern binders removed.
-func xanT9cRwClauses(cs any, env any, tvenv any, cmap any, gt any, ctx any, acc any) any {
+// Rewrite each match clause body under an environment with the clause's pattern binders removed from the type
+// environment and given the scrutinee's type-variable tags `stags` (`xan-t9c-tag-pat`).
+func xanT9cRwClauses(cs any, stags any, env any, tvenv any, cmap any, gt any, ctx any, acc any) any {
 	if (cs == nil) {
 		return alCons(true, reverse(acc))
 	} else {
 		c := alHead(cs)
 		if (!(pairp(c) && alTruthy(xanProperListP(c)))) {
-			return xanT9cRwClauses(alTail(cs), env, tvenv, cmap, gt, ctx, alCons(c, acc))
+			return xanT9cRwClauses(alTail(cs), stags, env, tvenv, cmap, gt, ctx, alCons(c, acc))
 		} else {
 			return xanLetOk(
 				(_s(xanT9cCheckShadow(xanT9cPatSyms(alHead(c), nil), gt, ctx)))(
@@ -24486,7 +24549,7 @@ func xanT9cRwClauses(cs any, env any, tvenv any, cmap any, gt any, ctx any, acc 
 						xanT9cRwItems(
 							alTail(c),
 							xanT9cDropPat(alHead(c), env),
-							xanT9cDropPat(alHead(c), tvenv),
+							xanT9cTagPat(alHead(c), stags, tvenv),
 							cmap,
 							gt,
 							ctx,
@@ -24494,7 +24557,16 @@ func xanT9cRwClauses(cs any, env any, tvenv any, cmap any, gt any, ctx any, acc 
 						),
 					),
 				),
-				xanT9cRwClauses(alTail(cs), env, tvenv, cmap, gt, ctx, alCons(alCons(alHead(c), bod), acc)),
+				xanT9cRwClauses(
+					alTail(cs),
+					stags,
+					env,
+					tvenv,
+					cmap,
+					gt,
+					ctx,
+					alCons(alCons(alHead(c), bod), acc),
+				),
 			)
 		}
 	}
@@ -24525,10 +24597,23 @@ func xanT9cRwCase(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	)
 }
 
-// Rewrite a match form, keeping its patterns verbatim.
+// Rewrite a match form, keeping its patterns verbatim; a `match` arm's binders carry the scrutinee's tags.
 func xanT9cRwMatch(e any, env any, tvenv any, cmap any, gt any, ctx any) any {
 	return xanLetOk(
-		(sc(xanT9cRw(alHead(alTail(e)), env, tvenv, cmap, gt, ctx)))(cs(xanT9cRwClauses(alTail(alTail(e)), env, tvenv, cmap, gt, ctx, nil))),
+		(sc(xanT9cRw(alHead(alTail(e)), env, tvenv, cmap, gt, ctx)))(
+			cs(
+				xanT9cRwClauses(
+					alTail(alTail(e)),
+					func() any { if alEq(alHead(e), alSym("match")) { return xanT9cTvsOf(alHead(alTail(e)), tvenv, gt) }; return nil }(),
+					env,
+					tvenv,
+					cmap,
+					gt,
+					ctx,
+					nil,
+				),
+			),
+		),
 		alCons(true, alCons(alHead(e), alCons(sc, cs))),
 	)
 }
@@ -24592,7 +24677,8 @@ func xanT9cCheckRecvArgs(ps any, args any, tvlc any, rty any, trlc any, env any,
 		return xanErrCat("Unconstrained trait method call: ", what)
 	} else if (!(alTruthy(func() any {
 		aty := xanT9cTypeof(alHead(args), env, gt)
-		return ((!(aty == nil)) && alEqual(xanT9cLc(aty), xanT9cLc(rty)))
+		return (((!(aty == nil)) && alEqual(xanT9cLc(aty), xanT9cLc(rty))) ||
+			((alHead(args) == nil) && alEqual(xanT9cLc(rty), "bool")))
 	}()))) {
 		return xanErrCat("Inconsistent receiver types in trait method call ", what)
 	} else {
@@ -28141,13 +28227,60 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		"an invalid T9C equivalence was unexpectedly accepted",
 		1,
 	)
+	sink := alCat(ordPlain, shPlain, " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))", " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))", " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))")
+	lstTop := " (def top ((w (list i64))) -> i64 (bad w))"
+	ordb2 := alCat(ordPlain, " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))", shPlain)
+	launderSrcs := []any{
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0))", " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64", " (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (let ((l (list x))) (fl l 5))) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (fp (pvec x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec-make 2 x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b) (v (vec b))) -> i64 (fv (vec-set v 0 x) 5))", " (def top ((w (vec i64))) -> i64 (bad 5 w))"),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (append v v) 5))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (reverse v) 5))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-push pv x) 5))", " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-set pv 0 x) 5))", " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5))))", lstTop),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (cmp (string-length x) 0)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (cmp (char-code x) 0)) (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def len ((x any)) -> any x) (def (bad (b Sh)) ((x b)) -> i64 (cmp (len x) 0))", " (def top () -> i64 (bad 5))"),
+		alCat(sink, " (def (bad (b Sh)) ((x b)) -> i64 (let ((len (lambda (q) x))) (cmp (len 1) 0)))", " (def top () -> i64 (bad 5))"),
+	}
+	launderR := xanStAllRejectedWith(launderSrcs, "Unconstrained", 0)
+	launderOkR := xanStAllRejectedNot(
+		[]any{
+			alCat(sink, " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
+			alCat(sink, " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))", " (def top ((w (list i64))) -> i64 (good 5 w))"),
+			alCat(sink, " (def (good (b Ord)) ((x b)) -> i64", " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (good 5))"),
+			alCat(ordb2, " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (len xs) 0))", " (def top ((w (list i64))) -> i64 (good w))"),
+			alCat(ordb2, " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))", " (def top () -> i64 (good 1 2))"),
+			alCat(ordb2, " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))", " (def top ((w (list i64))) -> i64 (good w))"),
+		},
+		0,
+	)
 	ok := alAnd(
 		alHead(okR),
 		func() any {
 			return alAnd(
 				alHead(strR),
 				func() any {
-					return alAnd(alHead(badR), func() any { return (eqFail == nil) })
+					return alAnd(
+						alHead(badR),
+						func() any {
+							return alAnd(
+								(eqFail == nil),
+								func() any {
+									return alAnd(alHead(launderR), func() any { return alHead(launderOkR) })
+								},
+							)
+						},
+					)
 				},
 			)
 		},
@@ -28157,18 +28290,39 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad))
+				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad), " launder_rejected=", alStr(alTail(launderR)), "/", alStr(xanProperListLen(launderSrcs)), " launder_controls_ok=", alStr(alTail(launderOkR)), "/6")
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(strR) == nil) {
 				return alCat("struct/ADT/container suite failed: ", alStr(alTail(strR)))
 			} else if (alHead(badR) == nil) {
 				return alTail(badR)
+			} else if (alHead(launderR) == nil) {
+				return alTail(launderR)
+			} else if (alHead(launderOkR) == nil) {
+				return alTail(launderOkR)
 			} else {
 				return eqFail
 			}
 		}(),
 	)
+}
+
+// Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
+// for an unrelated reason (an unmodelled op checked later, say) cannot pass for the property under test.
+func xanStAllRejectedWith(srcs XanStrList, token string, idx int64) XanResPair {
+	if (srcs == nil) {
+		return alCons(true, idx)
+	} else {
+		r := xanVerifySource(alHead(srcs))
+		if alTruthy(alHead(r)) {
+			return alCons(nil, alCat("case #", alStr(idx), " unexpectedly PASSED: ", alHead(srcs)))
+		} else if (stringFind(alStr(alTail(r)), token, 0) < 0) {
+			return alCons(nil, alCat("case #", alStr(idx), " was rejected without '", token, "' (", alStr(alTail(r)), "): ", alHead(srcs)))
+		} else {
+			return xanStAllRejectedWith(alTail(srcs), token, alWrap((idx + 1)))
+		}
+	}
 }
 
 // Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.

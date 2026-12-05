@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1215 fns, 0 structs | 81 effectful]
+// [Alien pure view (go) | 1242 fns, 0 structs | 81 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -23232,8 +23232,9 @@ func xalT9cStructOps(sn any, flds any, acc map[string]bool) XalResPair {
 	}
 }
 
-// Collects a `data` declaration's variant constructor names, bare nullary variants included; an unreadable
-// variant fails the program closed.
+// Collects a `data` declaration's variant constructor names, bare nullary variants included, with each variant's
+// generated `<variant>-p` predicate (as the native verifier's `xan-t9c-sop-var` does); an unreadable variant fails the
+// program closed.
 // local
 func xalT9cDataOps(vs any, acc map[string]bool) XalResPair {
 	if (vs == nil) {
@@ -23243,7 +23244,8 @@ func xalT9cDataOps(vs any, acc map[string]bool) XalResPair {
 	} else {
 		v := alHead(vs)
 		if (symbolp(v) && (!(v == nil)) && (!(alEq(v, true)))) {
-			return xalT9cDataOps(alTail(vs), alPut(acc, stringDowncase(alStr(v)), true))
+			vlow := stringDowncase(alStr(v))
+			return xalT9cDataOps(alTail(vs), alPut(alPut(acc, vlow, true), alCat(vlow, "-p"), true))
 		} else if (pairp(v) && symbolp(alHead(v)) && (!(alHead(v) == nil))) {
 			vlow := stringDowncase(alStr(alHead(v)))
 			return xalLetOk(
@@ -24477,7 +24479,8 @@ func xalT9cNamedTy(ty any, tvmap map[string]any, mts map[string]bool) *string {
 
 // Static type of a declared annotation for T9C dispatch: a scalar, a declared pure struct or data type, a
 // header type variable while checking a generic pre-substitution, one of the container shapes an element is
-// read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), or nil (unknown), which fails closed.
+// read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), an optional `("?" T)` or map `("map" K V)` that
+// constrained-generic solving matches structurally, or nil (unknown), which fails closed.
 // local
 func xalT9cTyOf(ty any, tvmap map[string]any, mts map[string]bool) any {
 	if symbolp(ty) {
@@ -24522,6 +24525,21 @@ func xalT9cTyOf(ty any, tvmap map[string]any, mts map[string]bool) any {
 				return nil
 			} else {
 				return []any{"pair", a, b}
+			}
+		} else if ((n == 2) && alEqual(h, "?")) {
+			e := xalT9cTyOf(nth(1, ty), tvmap, mts)
+			if (e == nil) {
+				return nil
+			} else {
+				return []any{"?", e}
+			}
+		} else if ((n == 3) && alEqual(h, "map")) {
+			k := xalT9cTyOf(nth(1, ty), tvmap, mts)
+			v := xalT9cTyOf(nth(2, ty), tvmap, mts)
+			if ((k == nil) || (v == nil)) {
+				return nil
+			} else {
+				return []any{"map", k, v}
 			}
 		} else if ((n == 2) && pairp(alHead(alTail(ty)))) {
 			return xalT9cNamedTy(alHead(ty), tvmap, mts)
@@ -24899,6 +24917,133 @@ func xalT9cSopVars(nstr string, vars any, mts map[string]bool, acc map[string]an
 	}
 }
 
+// Declared parameters of every plain (non-parameterized) def and of the constructors, accessors and updaters the
+// readable struct and data declarations generate, one `(type . annotation)` pair per parameter (an untyped one is
+// `(nil . nil)`), so a generic body cannot pass a value of a caller type variable where one declares a concrete type.
+// local
+func xalT9cPsigs(forms any, mts map[string]bool, acc map[string]any) map[string]any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		hn := xalT9cHead(f)
+		nm := func() any {
+			if (pairp(f) &&
+				pairp(alTail(f)) &&
+				symbolp(alHead(alTail(f))) &&
+				(!(alHead(alTail(f)) == nil)) &&
+				(!(alEq(alHead(alTail(f)), true)))) {
+				return alHead(alTail(f))
+			} else {
+				return nil
+			}
+		}()
+		nstr := func() any { if (nm == nil) { return "" }; return stringDowncase(alStr(nm)) }()
+		if (nm == nil) {
+			return xalT9cPsigs(alTail(forms), mts, acc)
+		} else if ((alEqual(hn, "def") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "defun-local")) &&
+			pairp(alTail(alTail(f)))) {
+			return xalT9cPsigs(alTail(forms), mts, alPut(acc, nstr, xalT9cPsigParams(nth(2, f), mts, nil)))
+		} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+			fs := xalT9cFlatFields(alTail(alTail(f)), nil)
+			self := alCons(nstr, nm)
+			return xalT9cPsigs(
+				alTail(forms),
+				mts,
+				xalT9cPsigSfields(
+					nstr,
+					self,
+					fs,
+					mts,
+					alPut(acc, alCat("make-", nstr), xalT9cPsigParams(fs, mts, nil)),
+				),
+			)
+		} else if alEqual(hn, "data") {
+			return xalT9cPsigs(alTail(forms), mts, xalT9cPsigVars(alCons(nstr, nm), alTail(alTail(f)), mts, acc))
+		} else {
+			return xalT9cPsigs(alTail(forms), mts, acc)
+		}
+	}
+}
+
+// `(type . annotation)` pairs of one parameter or field list, in order.
+// local
+func xalT9cPsigParams(ps any, mts map[string]bool, acc []any) []any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xalT9cPsigParams(
+			alTail(ps),
+			mts,
+			alCons(func() any { if (pairp(p) && pairp(alTail(p)) && symbolp(alHead(p))) { return alCons(xalT9cTyOf(nth(1, p), map[any]any{}, mts), nth(1, p)) }; return alCons(nil, nil) }(), acc),
+		)
+	}
+}
+
+// Accessor and updater parameters of one struct's fields: `<s>-<f>` takes the struct, `<s>-with-<f>` the struct and
+// the field's type.
+// local
+func xalT9cPsigSfields(nstr string, self any, fs any, mts map[string]bool, acc map[string]any) map[string]any {
+	if (!pairp(fs)) {
+		return acc
+	} else {
+		fd := alHead(fs)
+		ok := (pairp(fd) && pairp(alTail(fd)) && symbolp(alHead(fd)) && (!(alHead(fd) == nil)))
+		fnm := func() any { if alTruthy(ok) { return stringDowncase(alStr(alHead(fd))) }; return "" }()
+		return xalT9cPsigSfields(
+			nstr,
+			self,
+			alTail(fs),
+			mts,
+			func() any { if (!alTruthy(ok)) { return acc }; return alPut(alPut(acc, alCat(nstr, "-", fnm), []any{self}), alCat(nstr, "-with-", fnm), []any{self, alCons(xalT9cTyOf(nth(1, fd), map[any]any{}, mts), nth(1, fd))}) }(),
+		)
+	}
+}
+
+// Constructor and accessor parameters of every variant of one data declaration: a variant constructor takes its
+// fields and a field accessor `<v>-<f>` the data type.
+// local
+func xalT9cPsigVars(self any, vars any, mts map[string]bool, acc map[string]any) map[string]any {
+	if (!pairp(vars)) {
+		return acc
+	} else {
+		v := alHead(vars)
+		return xalT9cPsigVars(
+			self,
+			alTail(vars),
+			mts,
+			func() any {
+				if (pairp(v) && symbolp(alHead(v)) && (!(alHead(v) == nil))) {
+					vstr := stringDowncase(alStr(alHead(v)))
+					fs := xalT9cFlatFields(alTail(v), nil)
+					return xalT9cPsigVfields(vstr, self, fs, alPut(acc, vstr, xalT9cPsigParams(fs, mts, nil)))
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Field accessor parameters `<v>-<f>` of one data variant.
+// local
+func xalT9cPsigVfields(vstr string, self any, fs any, acc map[string]any) map[string]any {
+	if (!pairp(fs)) {
+		return acc
+	} else {
+		return xalT9cPsigVfields(
+			vstr,
+			self,
+			alTail(fs),
+			func() any { if (pairp(alHead(fs)) && symbolp(alHead(alHead(fs))) && (!(alHead(alHead(fs)) == nil))) { return alPut(acc, alCat(vstr, "-", stringDowncase(alStr(alHead(alHead(fs))))), []any{self}) }; return acc }(),
+		)
+	}
+}
+
 // Carries the declaration-generated operation types into the return-type table, never over a type a
 // definition of the same name already supplied.
 // local
@@ -25058,6 +25203,9 @@ func xalT9cAllI64TysP(tys []any) bool {
 }
 
 // Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
+// `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
+// a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
+// may hold a caller type variable the compiler would reject there.
 // local
 func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 	dr := alMapGetOr(alAt(ctx, 4), hn, nil)
@@ -25076,10 +25224,13 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 		alEqual(hn, "fxor") ||
 		alEqual(hn, "fxxor") ||
 		alEqual(hn, "fxshl") ||
-		alEqual(hn, "fxshr") ||
-		alEqual(hn, "len") ||
-		alEqual(hn, "string-length") ||
-		alEqual(hn, "char-code")) {
+		alEqual(hn, "fxshr")) {
+		if (alEq(alAt(ctx, 6), alSym("check")) && (!alTruthy(xalT9cAllKnownP(atys)))) {
+			return nil
+		} else {
+			return "i64"
+		}
+	} else if alEqual(hn, "len") {
 		return "i64"
 	} else if ((alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*")) &&
 		pairp(atys) &&
@@ -25103,25 +25254,307 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 	} else if (alEqual(hn, "cat") || alEqual(hn, "str") || alEqual(hn, "string-append")) {
 		return "str"
 	} else if (alEqual(hn, "if") && (xalProperListLen(atys) == 3)) {
-		t1 := nth(1, atys)
-		t2 := nth(2, atys)
-		if ((!(t1 == nil)) && alEqual(t1, t2)) {
-			return t1
-		} else {
-			return nil
-		}
+		return xalT9cJoinTy(nth(1, atys), nth(2, atys))
+	} else if (alEqual(hn, "progn") && pairp(atys)) {
+		return nth(alWrap((xalProperListLen(atys) - 1)), atys)
+	} else if alEqual(hn, "list") {
+		return xalT9cLitTy("list-lit", atys)
+	} else if alEqual(hn, "vec") {
+		return xalT9cLitTy("vec-lit", atys)
+	} else if (alEqual(hn, "cons") && (xalProperListLen(atys) == 2)) {
+		return xalT9cConsLitTy(alHead(atys), nth(1, atys))
+	} else if (alEqual(hn, "reverse") && (xalProperListLen(atys) == 1)) {
+		return xalT9cAsLitTy("list", alHead(atys))
+	} else if (alEqual(hn, "append") && pairp(atys)) {
+		return xalT9cAppendLitTy(atys, []any{"list-lit"})
 	} else {
 		return nil
 	}
 }
 
+// True when no inferred type in `tys` is unknown.
+// local
+func xalT9cAllKnownP(tys []any) bool {
+	if (tys == nil) {
+		return true
+	} else if (alHead(tys) == nil) {
+		return nil
+	} else {
+		return xalT9cAllKnownP(alTail(tys))
+	}
+}
+
+// Type of an `if` whose branches have types `t1` and `t2`: their common type, or the literal form of a list or
+// vector both branches are (a declared `(list T)` joins a `(list ...)` literal of T, or nil, as `("list-lit" T)`).
+// local
+func xalT9cJoinTy(t1 any, t2 any) any {
+	if ((!(t1 == nil)) && alEqual(t1, t2)) {
+		return t1
+	} else if ((t1 == nil) || (t2 == nil)) {
+		return nil
+	} else {
+		l1 := xalT9cAsLitTy("list", t1)
+		l2 := xalT9cAsLitTy("list", t2)
+		v1 := xalT9cAsLitTy("vec", t1)
+		v2 := xalT9cAsLitTy("vec", t2)
+		if ((!(l1 == nil)) && (!(l2 == nil))) {
+			return xalT9cMeetLitTy(l1, l2)
+		} else if ((!(v1 == nil)) && (!(v2 == nil))) {
+			return xalT9cMeetLitTy(v1, v2)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Literal form `("list-lit" ...)` (or `("vec-lit" ...)` for `kind` "vec") of a declared or literal container type of
+// that kind, else nil.
+// local
+func xalT9cAsLitTy(kind string, ty any) any {
+	h := xalT9cCtyHead(ty)
+	lit := alCat(kind, "-lit")
+	if alEqual(h, lit) {
+		return ty
+	} else if (alEqual(h, kind) && (xalProperListLen(ty) == 2)) {
+		return []any{lit, nth(1, ty)}
+	} else {
+		return nil
+	}
+}
+
+// Common literal type of two literal container types of one kind: an empty literal takes the other's element type,
+// equal element types are kept, and different ones are unknown.
+// local
+func xalT9cMeetLitTy(a any, b any) any {
+	if (alTail(a) == nil) {
+		return b
+	} else if (alTail(b) == nil) {
+		return a
+	} else if alEqual(nth(1, a), nth(1, b)) {
+		return a
+	} else {
+		return nil
+	}
+}
+
+// Type of `(append l ...)`: the literal list type every argument shares, or nil when one is not a list of the
+// common element type.
+// local
+func xalT9cAppendLitTy(tys []any, acc any) any {
+	if (tys == nil) {
+		return acc
+	} else {
+		l := xalT9cAsLitTy("list", alHead(tys))
+		if (l == nil) {
+			return nil
+		} else {
+			m := xalT9cMeetLitTy(acc, l)
+			if (m == nil) {
+				return nil
+			} else {
+				return xalT9cAppendLitTy(alTail(tys), m)
+			}
+		}
+	}
+}
+
+// Literal container type `(head T)` when every element type is the one named type T, `(head)` when there are no
+// elements, else nil (unknown).
+// local
+func xalT9cLitTy(head string, atys []any) any {
+	if (atys == nil) {
+		return []any{head}
+	} else if (stringp(alHead(atys)) && alTruthy(xalT9cAllTyP(alTail(atys), alHead(atys)))) {
+		return []any{head, alHead(atys)}
+	} else {
+		return nil
+	}
+}
+
+// True when every type in `tys` is the named type `ty`.
+// local
+func xalT9cAllTyP(tys []any, ty string) bool {
+	if (tys == nil) {
+		return true
+	} else if (!(alEqual(alHead(tys), ty))) {
+		return nil
+	} else {
+		return xalT9cAllTyP(alTail(tys), ty)
+	}
+}
+
+// Type of `(cons e l)`: a literal list of e's named type when l is a list (literal or declared) of that type or the
+// empty literal, a literal pair `("pair-lit" E L)` when l has a known non-list type, else nil (unknown).
+// local
+func xalT9cConsLitTy(ety any, lty any) any {
+	h := xalT9cCtyHead(lty)
+	if ((ety == nil) || (lty == nil)) {
+		return nil
+	} else if (alEqual(h, "list") || alEqual(h, "list-lit")) {
+		if (!stringp(ety)) {
+			return nil
+		} else if (alEqual(h, "list-lit") && (alTail(lty) == nil)) {
+			return []any{"list-lit", ety}
+		} else if alEqual(nth(1, lty), ety) {
+			return []any{"list-lit", ety}
+		} else {
+			return nil
+		}
+	} else {
+		return []any{"pair-lit", ety, lty}
+	}
+}
+
 // Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
+// Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 // local
 func xalT9cRwPlain(e any, hn string, env map[string]any, ctx []any) XalResPair {
 	return xalLetOk(
-		(hr(func() any { if symbolp(alHead(e)) { return alCons(true, []any{alHead(e), nil}) }; return xalT9cRw(alHead(e), env, ctx) }()))(ar(xalT9cRwArgs(alTail(e), env, ctx, nil, nil))),
+		(hr(func() any { if symbolp(alHead(e)) { return alCons(true, []any{alHead(e), nil}) }; return xalT9cRw(alHead(e), env, ctx) }()))(
+			ar(xalT9cRwArgs(alTail(e), env, ctx, nil, nil)),
+			_ck(func() any { if (alEq(alAt(ctx, 6), alSym("check")) && symbolp(alHead(e)) && (!(alHas(env, hn)))) { return xalT9cCheckPlainArgs(hn, alAt(ar, 1), ctx) }; return alCons(true, true) }()),
+		),
 		alCons(true, []any{alCons(alAt(hr, 0), alAt(ar, 0)), xalT9cPlainRetTy(hn, alAt(ar, 1), ctx)}),
 	)
+}
+
+// Inside a generic body, refuses a value whose type mentions a caller type variable where the compiler requires a
+// concrete type: an operand of an arithmetic, comparison or string builtin, or a parameter a plain def or a struct
+// or data operation declares at a type other than `any`, so the value can never reach a trait call as that type
+// (`(cmp (fx+ x 1) 0)`, `(cmp (box-v (make-box x)) 0)` for `x : b`).
+// local
+func xalT9cCheckPlainArgs(hn string, atys []any, ctx []any) XalResPair {
+	caller := alAt(ctx, 5)
+	if alHas(alAt(ctx, 8), hn) {
+		return xalT9cCheckPsig(hn, alGet(alAt(ctx, 8), hn), atys, caller)
+	} else if alTruthy(xalT9cOperandOpP(hn)) {
+		if alTruthy(xalT9cSomeCallerTvP(atys, caller)) {
+			return alCons(nil, alCat("Trait error: ", hn, " takes a value of a caller type variable inside a constrained generic"))
+		} else {
+			return alCons(true, true)
+		}
+	} else {
+		return alCons(true, true)
+	}
+}
+
+// Builtins whose operands must have a concrete numeric or string type, which the compiler refuses for a value of a
+// caller type variable (`len`, `null`, `not`, `=`, `equal`, `eq`, `str` and `char-code` accept any value).
+// local
+func xalT9cOperandOpP(hn string) bool {
+	return (alEqual(hn, "fx+") ||
+		alEqual(hn, "fx-") ||
+		alEqual(hn, "fx*") ||
+		alEqual(hn, "fxand") ||
+		alEqual(hn, "fxor") ||
+		alEqual(hn, "fxxor") ||
+		alEqual(hn, "fxshl") ||
+		alEqual(hn, "fxshr") ||
+		alEqual(hn, "fx=") ||
+		alEqual(hn, "fx<") ||
+		alEqual(hn, "fx>") ||
+		alEqual(hn, "fx<=") ||
+		alEqual(hn, "fx>=") ||
+		alEqual(hn, "+") ||
+		alEqual(hn, "-") ||
+		alEqual(hn, "*") ||
+		alEqual(hn, "<") ||
+		alEqual(hn, ">") ||
+		alEqual(hn, "<=") ||
+		alEqual(hn, ">=") ||
+		alEqual(hn, "cat") ||
+		alEqual(hn, "string-append") ||
+		alEqual(hn, "string-length"))
+}
+
+// True when some type in `tys` mentions a caller type variable.
+// local
+func xalT9cSomeCallerTvP(tys []any, caller map[string]any) bool {
+	if (tys == nil) {
+		return nil
+	} else if alTruthy(xalT9cTyMentionsCallerTvP(alHead(tys), caller)) {
+		return true
+	} else {
+		return xalT9cSomeCallerTvP(alTail(tys), caller)
+	}
+}
+
+// True when an inferred type is, or has a component that is, one of the caller type variables in `caller`.
+// local
+func xalT9cTyMentionsCallerTvP(ty any, caller map[string]any) bool {
+	if stringp(ty) {
+		return alHas(caller, ty)
+	} else if pairp(ty) {
+		return alOr(
+			xalT9cTyMentionsCallerTvP(alHead(ty), caller),
+			func() any {
+				return xalT9cTyMentionsCallerTvP(alTail(ty), caller)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
+// whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
+// local
+func xalT9cCheckPsig(hn string, ps []any, atys []any, caller map[string]any) XalResPair {
+	if ((!pairp(ps)) || (!pairp(atys))) {
+		return alCons(true, true)
+	} else if ((!(alTail(alHead(ps)) == nil)) &&
+		(!alTruthy(xalT9cAnyAnnP(alTail(alHead(ps))))) &&
+		alTruthy(xalT9cTyMentionsCallerTvP(alHead(atys), caller)) &&
+		(!((!(alHead(alHead(ps)) == nil)) && alTruthy(xalT9cTyCompatP(alHead(alHead(ps)), alHead(atys)))))) {
+		return alCons(nil, alCat("Trait error: an argument to ", hn, " of a caller type variable does not have its declared type", " inside a constrained generic"))
+	} else {
+		return xalT9cCheckPsig(hn, alTail(ps), alTail(atys), caller)
+	}
+}
+
+// True for the dynamic annotation `any`, which accepts a value of any type.
+// local
+func xalT9cAnyAnnP(ann any) bool {
+	return (symbolp(ann) && (!(ann == nil)) && alEqual(stringDowncase(alStr(ann)), "any"))
+}
+
+// True when a value of inferred type `i` may stand where type `d` is declared: the same type, a list, vector or pair
+// literal of its shape, a bare value of T or nil at an optional `(? T)`, or nil (false) at `bool`.
+// local
+func xalT9cTyCompatP(d any, i any) bool {
+	dh := xalT9cCtyHead(d)
+	if alEqual(d, i) {
+		return true
+	} else if (alEqual(dh, "list") || alEqual(dh, "vec")) {
+		l := xalT9cAsLitTy(dh, i)
+		return ((!(l == nil)) && ((alTail(l) == nil) || alEqual(nth(1, l), nth(1, d))))
+	} else if alEqual(dh, "pair") {
+		return (alEqual(xalT9cCtyHead(i), "pair-lit") && alEqual(alTail(i), alTail(d)))
+	} else if alEqual(dh, "?") {
+		return (alEqual(nth(1, d), i) || (alEqual(xalT9cCtyHead(i), "list-lit") && (alTail(i) == nil)))
+	} else if alEqual(d, "bool") {
+		return (alEqual(xalT9cCtyHead(i), "list-lit") && (alTail(i) == nil))
+	} else {
+		return nil
+	}
+}
+
+// Static type of one typed `let` binder. Outside a generic body it is the declared type, as the compiler checks the
+// value against it. Inside one (`'check` mode) the declaration must agree with a value whose type mentions a caller
+// type variable (the compiler rejects `((u i64) x)` for `x : b`, so the annotation can never launder `b` into an i64
+// trait call), and a declaration over a value of unknown type is not trusted, the binder staying unknown, since that
+// value may hold a caller type variable too.
+// local
+func xalT9cBindTy(nm any, ann any, dty any, ity any, ctx []any) XalResPair {
+	if (!(alEq(alAt(ctx, 6), alSym("check")))) {
+		return alCons(true, dty)
+	} else if ((!(dty == nil)) && (!(ity == nil)) && alTruthy(xalT9cTyCompatP(dty, ity))) {
+		return alCons(true, dty)
+	} else if (alTruthy(xalT9cTyMentionsCallerTvP(ity, alAt(ctx, 5))) && (!alTruthy(xalT9cAnyAnnP(ann)))) {
+		return alCons(nil, alCat("Trait error: typed binding ", stringDowncase(alStr(nm)), " declares another type than its value", " of a caller type variable inside a constrained generic"))
+	} else {
+		return alCons(true, nil)
+	}
 }
 
 // Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
@@ -25161,9 +25594,24 @@ func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ct
 					}
 				}()
 				return xalLetOk(
-					(_sh(func() any { if (nm == nil) { return alCons(true, true) }; return xalT9cCheckShadow([]any{nm}, ctx) }()))(),
+					(_sh(func() any { if (nm == nil) { return alCons(true, true) }; return xalT9cCheckShadow([]any{nm}, ctx) }()))(
+						ty(
+							func() any {
+								if alTruthy(typed) {
+									return xalT9cBindTy(
+										nm,
+										nth(1, bv),
+										xalT9cTyOf(nth(1, bv), alAt(ctx, 5), alAt(ctx, 7)),
+										alAt(ir, 1),
+										ctx,
+									)
+								} else {
+									return alCons(true, alAt(ir, 1))
+								}
+							}(),
+						),
+					),
 					func() any {
-						ty := func() any { if alTruthy(typed) { return xalT9cTyOf(nth(1, bv), alAt(ctx, 5), alAt(ctx, 7)) }; return alAt(ir, 1) }()
 						ncur := func() any { if (nm == nil) { return cur }; return alPut(cur, stringDowncase(alStr(nm)), ty) }()
 						return xalT9cRwBinds(
 							alTail(bs),
@@ -25180,7 +25628,24 @@ func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ct
 	}
 }
 
-// Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment.
+// Rewrites a body form list like `xal-t9c-rw-list`, also returning the inferred type of its last form (nil for an
+// empty or dotted list), so a `let` has the type its body returns.
+// local
+func xalT9cRwBody(xs any, env map[string]any, ctx []any, acc []any, lty any) XalResPair {
+	if (xs == nil) {
+		return alCons(true, []any{reverse(acc), lty})
+	} else if (!pairp(xs)) {
+		return alCons(true, []any{xalRevAppend(acc, xs), nil})
+	} else {
+		return xalLetOk(
+			(r(xalT9cRw(alHead(xs), env, ctx)))(),
+			xalT9cRwBody(alTail(xs), env, ctx, alCons(alAt(r, 0), acc), alAt(r, 1)),
+		)
+	}
+}
+
+// Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment; the form has the type of
+// its last body form, as in the compiler.
 // local
 func xalT9cRwLet(e any, env map[string]any, ctx []any, seq bool) XalResPair {
 	if (!pairp(alTail(e))) {
@@ -25189,8 +25654,8 @@ func xalT9cRwLet(e any, env map[string]any, ctx []any, seq bool) XalResPair {
 		return xalLetOk(
 			(br(xalT9cRwBinds(alHead(alTail(e)), env, env, seq, ctx, nil)))(),
 			xalLetOk(
-				(body(xalT9cRwList(alTail(alTail(e)), alAt(br, 1), ctx, nil)))(),
-				alCons(true, []any{alCons(alHead(e), alCons(alAt(br, 0), body)), nil}),
+				(body(xalT9cRwBody(alTail(alTail(e)), alAt(br, 1), ctx, nil, nil)))(),
+				alCons(true, []any{alCons(alHead(e), alCons(alAt(br, 0), alAt(body, 0))), alAt(body, 1)}),
 			),
 		)
 	}
@@ -25427,17 +25892,43 @@ func xalT9cSolve(ps any, tys []any, tvset map[string]any, callerTvs map[string]a
 				return xalT9cSolve(alTail(ps), alTail(tys), tvset, callerTvs, mts, alPut(sol, low, aty))
 			}
 		} else {
-			return xalLetOk(
-				(nsol(xalT9cUnifyTy(pty, alHead(tys), tvset, sol)))(),
-				xalT9cSolve(alTail(ps), alTail(tys), tvset, callerTvs, mts, nsol),
-			)
+			if ((alHead(tys) == nil) && alTruthy(xalT9cTyMentionsTvP(pty, tvset))) {
+				return alCons(nil, "Trait error: cannot infer the type of an argument at a constrained generic call")
+			} else {
+				return xalLetOk(
+					(nsol(xalT9cUnifyTy(pty, alHead(tys), tvset, sol)))(),
+					xalT9cSolve(alTail(ps), alTail(tys), tvset, callerTvs, mts, nsol),
+				)
+			}
 		}
 	}
 }
 
+// True when a declared parameter type mentions one of the callee type variables in `tvset`.
+// local
+func xalT9cTyMentionsTvP(ty any, tvset map[string]any) bool {
+	if (symbolp(ty) && (!(ty == nil))) {
+		return alHas(tvset, stringDowncase(alStr(ty)))
+	} else if pairp(ty) {
+		return alOr(
+			xalT9cTyMentionsTvP(alHead(ty), tvset),
+			func() any {
+				return xalT9cTyMentionsTvP(alTail(ty), tvset)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
 // Binds a callee type variable by matching one declared parameter type against one inferred argument type.
-// An unknown component or a shape the resolver cannot see through binds nothing, and a second argument that
-// disagrees with a binding already made fails the call closed rather than keeping the first one.
+// An unknown argument type binds nothing, while a known one must match the declared shape wherever the declared type
+// mentions a variable: a second argument that disagrees with a binding already made, a compound argument type (a
+// list read at an element position, say) at a bare variable, and a known argument no structural rule below matches
+// (another container, a bare value at `(map K a)`, an unmodelled head such as `tuple`) all fail the call closed
+// rather than leave the variable to another argument. A declared `list`/`vec`/`pair` also accepts the literal types
+// `("list-lit" T)`/`("vec-lit" T)`/`("pair-lit" A B)`, and an optional `(? T)` takes `(? T)`, a bare value of T (the
+// compiler binds T from it) or nil, exactly as the compiler's own unifier does.
 // local
 func xalT9cUnifyTy(pty any, aty any, tvset map[string]any, sol map[string]string) XalResPair {
 	if (aty == nil) {
@@ -25445,7 +25936,7 @@ func xalT9cUnifyTy(pty any, aty any, tvset map[string]any, sol map[string]string
 	} else if (symbolp(pty) && (!(pty == nil)) && alHas(tvset, stringDowncase(alStr(pty)))) {
 		low := stringDowncase(alStr(pty))
 		if (!stringp(aty)) {
-			return alCons(true, sol)
+			return alCons(nil, alCat("Trait error: type variable ", low, " is bound to a compound type at a constrained generic call"))
 		} else if (alHas(sol, low) && (!(alEqual(alGet(sol, low), aty)))) {
 			return alCons(nil, alCat("Trait error: inconsistent bindings for type variable ", low, " at a constrained generic call"))
 		} else if alHas(sol, low) {
@@ -25456,22 +25947,41 @@ func xalT9cUnifyTy(pty any, aty any, tvset map[string]any, sol map[string]string
 	} else if symbolp(pty) {
 		return alCons(true, sol)
 	} else if (!(pairp(pty) && alTruthy(xalProperListP(pty)) && symbolp(alHead(pty)) && (!(alHead(pty) == nil)))) {
-		return alCons(true, sol)
+		if alTruthy(xalT9cTyMentionsTvP(pty, tvset)) {
+			return alCons(nil, "Trait error: an argument does not have the declared shape of its type variables at a constrained generic call")
+		} else {
+			return alCons(true, sol)
+		}
 	} else {
 		h := stringDowncase(alStr(alHead(pty)))
 		n := xalProperListLen(pty)
 		ah := xalT9cCtyHead(aty)
-		if ((n >= 2) && alEqual(h, "list") && alEqual(ah, "list")) {
+		if ((n == 2) && alEqual(h, "list") && (alEqual(ah, "list") || alEqual(ah, "list-lit"))) {
 			return xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)
-		} else if ((n >= 2) && alEqual(h, "pvec") && alEqual(ah, "pvec")) {
+		} else if ((n == 2) && alEqual(h, "pvec") && alEqual(ah, "pvec")) {
 			return xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)
-		} else if ((n >= 2) && alEqual(h, "vec") && alEqual(ah, "vec")) {
+		} else if (((n == 2) || ((n == 3) && numberp(nth(2, pty)))) &&
+			alEqual(h, "vec") &&
+			(alEqual(ah, "vec") || alEqual(ah, "vec-lit"))) {
 			return xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)
-		} else if ((n == 3) && alEqual(h, "pair") && alEqual(ah, "pair")) {
+		} else if ((n == 3) && alEqual(h, "pair") && (alEqual(ah, "pair") || alEqual(ah, "pair-lit"))) {
 			return xalLetOk(
 				(s1(xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)))(),
 				xalT9cUnifyTy(nth(2, pty), nth(2, aty), tvset, s1),
 			)
+		} else if ((n == 2) && alEqual(h, "?") && alEqual(ah, "?")) {
+			return xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)
+		} else if ((n == 2) && alEqual(h, "?") && stringp(aty)) {
+			return xalT9cUnifyTy(nth(1, pty), aty, tvset, sol)
+		} else if ((n == 2) && alEqual(h, "?") && alEqual(ah, "list-lit") && (alTail(aty) == nil)) {
+			return alCons(true, sol)
+		} else if ((n == 3) && alEqual(h, "map") && alEqual(ah, "map")) {
+			return xalLetOk(
+				(s1(xalT9cUnifyTy(nth(1, pty), nth(1, aty), tvset, sol)))(),
+				xalT9cUnifyTy(nth(2, pty), nth(2, aty), tvset, s1),
+			)
+		} else if alTruthy(xalT9cTyMentionsTvP(pty, tvset)) {
+			return alCons(nil, alCat("Trait error: an argument does not have the declared ", h, " shape of its type variables at a constrained generic call"))
 		} else {
 			return alCons(true, sol)
 		}
@@ -25651,7 +26161,7 @@ func xalT9cRwForm(e any, env map[string]any, ctx []any) XalResPair {
 // local
 func xalT9cRw(e any, env map[string]any, ctx []any) XalResPair {
 	if (e == nil) {
-		return alCons(true, []any{e, nil})
+		return alCons(true, []any{e, []any{"list-lit"}})
 	} else if alEq(e, true) {
 		return alCons(true, []any{e, "bool"})
 	} else if numberp(e) {
@@ -25775,6 +26285,7 @@ func xalT9cMaskCtx(ctx []any, hdr any) []any {
 			alAt(ctx, 5),
 			alAt(ctx, 6),
 			xalT9cMaskMts(alTail(hdr), alAt(ctx, 7)),
+			alAt(ctx, 8),
 		}
 	}
 }
@@ -25897,6 +26408,7 @@ func xalT9cCheckGeneric(g []any, ctx []any) XalResPair {
 		tvmap,
 		alSym("check"),
 		alAt(ctx, 7),
+		alAt(ctx, 8),
 	}
 	env := xalT9cParamEnv(alAt(g, 4), tvmap, alAt(ctx, 7), map[any]any{})
 	sig := alAt(g, 5)
@@ -26034,6 +26546,7 @@ func xalT9cRun(forms any) XalResPair {
 								map[any]any{},
 								alSym("rw"),
 								mts,
+								xalT9cPsigs(forms, mts, map[any]any{}),
 							}
 							return xalLetOk((_c(xalT9cCheckGenerics(alAt(cr, 3), ctx)))(), xalT9cResolveForms(out, ctx, nil))
 						}(),
@@ -32750,7 +33263,87 @@ func xalStT9cExtractNegs() any {
 		"(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def (g (a Ord Ord)) ((x a)) -> i64 (cmp x x))",
 		"(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh str) (def shw ((x str)) -> i64 1)) (def (g (a Ord Sh)) ((x a)) -> i64 (cmp x x))",
 		"(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))",
+		"(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> i64)) (impl (Q i64) (def off-p ((x i64)) -> i64 9))",
+		"(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> bool)) (impl (Q Flag) (def off-p ((x Flag)) -> bool nil)) (def f ((g Flag)) -> bool (ensures (not result)) (off-p g))",
+		alCat(xalStT9cR16Pick("list"), "(def f ((p (list i64)) (q (list (list i64)))) -> i64 (pick p q))"),
+		alCat(xalStT9cR16Pick("list"), "(def f ((p (list i64))) -> i64 (pick p (list (list 1))))"),
+		alCat(xalStT9cR16Pick("list"), "(def f () -> i64 (pick (list 42) (list (list 1))))"),
+		alCat(xalStT9cR16Pick("vec"), "(def f ((p (vec i64)) (q (vec (vec i64)))) -> i64 (pick p q))"),
+		alCat(xalStT9cR16Pick("list"), "(def f ((p (list i64)) (q (vec i64))) -> i64 (pick p q))"),
+		alCat(xalStT9cR16Sink(), "(def top () -> i64 (fl 3 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5)))) (def top ((w (list i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fl x 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fo x 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (fm (a Ord)) ((m (map i64 a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fm x 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (ft (a Ord)) ((m (tuple a i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (ft x 5)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (flo (a Ord)) ((m (list (? a))) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((v (list b))) -> i64 (flo v 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (fpo (a Ord)) ((m (pair (? a) i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((p (pair b i64))) -> i64 (fpo p 5)) (def top ((w (pair i64 i64))) -> i64 (bad w))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0)) (let (((u i64) x)) (cmp u u))) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) (car (list x)))) (cmp u u))) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ (car (list x)) 1) 0)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box x)) 0)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h x) 0)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (if (< x 1) 1 0) 0)) (def top () -> i64 (bad 5))"),
+		alCat(xalStT9cR16Sink(), "(def top ((s str)) -> i64 (cmp (string-length s) 0))"),
 	}
+}
+
+// Wave-T9C programs that MUST extract: the well-typed controls of the round-2 rejections, an optional parameter
+// solved from an optional, a bare value or nil, and the typed containers solving reads through (a `cons` pair, an
+// `if` joining a declared list with a literal, a `let` or `progn` result, `reverse` and `append`).
+// local
+func xalStT9cExtractPoss() []string {
+	pre := alCat(xalStT9cR16Sink(), "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) ", "(def (fpr (a Ord)) ((xs (pair a a)) (n a)) -> i64 (cmp n n)) ", "(def (cgt (a Ord)) ((xs (list a)) (p a) (acc i64)) -> i64 (if (null xs) acc (cgt (cdr xs) p (+ acc 1)))) ")
+	return []any{
+		alCat(pre, "(def (good (b Ord)) ((o (? b)) (x b)) -> i64 (fo o x)) (def top ((o (? i64))) -> i64 (good o 5))"),
+		alCat(pre, "(def (good (b Ord)) ((x b)) -> i64 (fo x x)) (def top () -> i64 (+ (good 5) (fo nil 3) (fo 4 3)))"),
+		alCat(pre, "(def (good (b Ord)) ((x b)) -> i64 (let (((u b) x)) (cmp u u))) (def top () -> i64 (good 5))"),
+		alCat(pre, "(def (good (b Sh)) ((xs (list b)) (k i64)) -> i64 (let (((n i64) (len xs))) (cmp (fx+ n k) 0))) (def top ((w (list i64))) -> i64 (good w 3))"),
+		alCat(pre, "(struct Box (v i64)) (def (good (b Sh)) ((x b) (k i64)) -> i64 (cmp (Box-v (make-Box k)) 0)) (def top () -> i64 (good 5 3))"),
+		alCat(pre, "(def top () -> i64 (fpr (cons 1 2) 5))"),
+		alCat(pre, "(def top ((c bool) (xs (list i64))) -> i64 (cgt (if c xs (list 1 2)) 3 0))"),
+		alCat(pre, "(def top ((xs (list i64))) -> i64 (cgt (let ((y xs)) y) 3 0))"),
+		alCat(pre, "(def top ((xs (list i64))) -> i64 (+ (fl (reverse xs) 5) (fl (append xs xs) 5)))"),
+		alCat(pre, "(def top ((x i64)) -> i64 (+ (cmp (let ((y x)) y) 3) (cmp (progn 1 x) 3)))"),
+	}
+}
+
+// Verifies that every positive snippet parses and extracts through `xal-translate-program`.
+// local
+func xalStAllExtractedP(srcs []string) bool {
+	if (srcs == nil) {
+		return true
+	} else {
+		return xalLetOkNil(
+			p(xalParseLisp(alHead(srcs)))(),
+			func() any {
+				ok, _msg, _dc, _lc := xalTranslateProgram(p, "ExtractTest")
+				if alTruthy(ok) {
+					return xalStAllExtractedP(alTail(srcs))
+				} else {
+					return nil
+				}
+			}(),
+		)
+	}
+}
+
+// Shared prefix of the r16 HIGH-3 rejections: Tag at i64 and a generic `pick` over two `(shape a)` parameters.
+// local
+func xalStT9cR16Pick(shape string) string {
+	return alCat("(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (def (pick (a Tag)) ((xs (", shape, " a)) (ys (", shape, " a))) -> i64 0) ")
+}
+
+// Shared prefix of the r16 laundering rejections: Ord and Sh at i64 only and Ord-constrained container sinks.
+// local
+func xalStT9cR16Sink() string {
+	return alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) ", "(trait (Sh b) (shw ((x b)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) ", "(def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n)) (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n)) ")
 }
 
 // Wave-T9C buggy impls, buggy carried contracts and buggy laws that MUST extract cleanly and then be
@@ -32786,10 +33379,13 @@ func xalStT9cKernelNegs() any {
 func xalStPrepT9cTraits(leanBin any, tmpDir any, usePre any) any {
 	negs := xalStT9cExtractNegs()
 	allRej := xalStAllRejectedP(negs)
+	allExt := xalStAllExtractedP(xalStT9cExtractPoss())
 	rejCnt := xalProperListLen(negs)
 	pres := xalParseLisp(xalStT9cPosSrc())
 	if (allRej == nil) {
 		return []any{alSym("done"), nil, "T9C negative extraction parity case was not rejected"}
+	} else if (allExt == nil) {
+		return []any{alSym("done"), nil, "T9C positive extraction parity case was rejected"}
 	} else if (alHead(pres) == nil) {
 		return []any{alSym("done"), nil, alTail(pres)}
 	} else if (leanBin == nil) {

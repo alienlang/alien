@@ -1340,7 +1340,10 @@ function xaAirRtW2pLockCodecRoutines() {
       ],
       [
         sym("let"),
-        [[sym("slk"), sym("i64"), [sym("sym-addr"), "rt_sym_lock"]]],
+        [
+          [sym("slk"), sym("i64"), [sym("sym-addr"), "rt_sym_lock"]],
+          [sym("sb_mc"), sym("i64"), [sym("call"), "rt_w2s_freeze_enter"]]
+        ],
         [sym("call-void"), "rt_spin_lock", sym("slk")],
         [sym("call-void"), "rt_w2p_tc_lock_set", 2n],
         [
@@ -1354,7 +1357,7 @@ function xaAirRtW2pLockCodecRoutines() {
             sym("progn"),
             [sym("call-void"), "rt_w2p_tc_lock_clr", 2n],
             [sym("call-void"), "rt_spin_unlock", sym("slk")],
-            [sym("ret")]
+            [sym("tailcall"), "rt_w2s_freeze_leave", sym("sb_mc"), 0n]
           ]
         ],
         [
@@ -1390,7 +1393,7 @@ function xaAirRtW2pLockCodecRoutines() {
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n, 1n],
             [sym("call-void"), "rt_w2p_tc_lock_clr", 2n],
             [sym("call-void"), "rt_spin_unlock", sym("slk")],
-            [sym("tailcall"), "rt_w2s_freeze_chain_gc"]
+            [sym("tailcall"), "rt_w2s_freeze_leave", sym("sb_mc"), [sym("call"), "rt_w2s_freeze_chain_gc"]]
           ]
         ],
         [
@@ -1405,11 +1408,9 @@ function xaAirRtW2pLockCodecRoutines() {
             [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
             [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
             [sym("oe"), sym("i64"), [sym("tc-load"), sym("old-end")]],
-            [sym("sb_mc"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
             [sym("need_gc"), sym("i64"), 0n],
             [sym("bkt"), sym("i64"), 0n]
           ],
-          [sym("if"), [sym("=="), sym("sb_mc"), 3n], [sym("tc-store"), sym("sandbox"), 0n]],
           [
             sym("while"),
             [sym("<"), sym("bkt"), 16384n],
@@ -1602,11 +1603,15 @@ function xaAirRtW2pLockCodecRoutines() {
           [sym("call-void"), "rt_w2p_tc_lock_clr", 2n],
           [sym("call-void"), "rt_spin_unlock", sym("slk")],
           [
-            sym("if"),
-            [sym("!="), [sym("or"), [sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0n],
-            [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
-          ],
-          [sym("if"), [sym("=="), sym("sb_mc"), 3n], [sym("tc-store"), sym("sandbox"), 3n]]
+            sym("let"),
+            [[sym("gc_mc"), sym("i64"), [sym("or"), [sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")]]],
+            [
+              sym("if"),
+              [sym("!="), sym("gc_mc"), 0n],
+              [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
+            ],
+            [sym("tailcall"), "rt_w2s_freeze_leave", sym("sb_mc"), sym("gc_mc")]
+          ]
         ]
       ]
     ],
