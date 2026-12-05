@@ -15,19 +15,26 @@
     (ntypes i64) (nfuncs i64) (gvt i64-vec) (gmut i64-vec) (gslot i64-vec) (nmems i64) (ntables i64) (ntags i64)
     (ndatas i64) (hasdc bool) (hid i64) (tagslots i64-vec))
 
-  ;; Per-function compile context: body bytes and end, local types and slot offsets, local slots and results.
-  (struct Fx (s str) (end i64) (mv Mv) (lvt i64-vec) (loff i64-vec) (nlocals i64) (nls i64) (results (list i64))
-    (nres i64))
+  ;; Per-function compile context: body bytes and end, the local runs (first local index, value type and first slot
+  ;; of each run of locals declared together, so a body never costs one entry per declared local), local and slot
+  ;; counts, and results.
+  (struct Fx (s str) (end i64) (mv Mv) (lrs i64-vec) (lvt i64-vec) (loff i64-vec) (nlocals i64) (nls i64)
+    (results (list i64)) (nres i64))
 
   ;; Control frame (kind 0 block, 1 loop, 2 if, 3 else, 4 try, 5 catch, 6 catch_all, 7 function): block type, heights,
   ;; reachability, label ids, loop or try start, exception region and enclosing try-body region (trb, -1 for none).
   (struct Ctrl (kind i64) (ins (list i64)) (outs (list i64)) (height i64) (unreach bool) (live bool) (sh i64)
     (lab i64) (elab i64) (lpc i64) (reg i64) (trb i64))
 
-  ;; Module-wide code accumulator: reversed code words, next pc, fixups (pos lab pairs), resolved labels (lab pc),
-  ;; next label id, region records, handler records and next region id.
-  (struct Acc (code (list i64)) (pc i64) (fix (list i64)) (labs (list i64)) (nlab i64) (regs (list i64))
-    (hnds (list i64)) (nreg i64))
+  ;; Append-only word buffer: the pending words (reversed, the words from index base on) above the finished 1024-word
+  ;; chunks (newest first) that hold the first base words, so a long buffer keeps 8 bytes per word live rather than a
+  ;; 24-byte list cell; n counts every word.
+  (struct Wb (ws (list i64)) (n i64) (chunks (list i64-vec)) (base i64))
+
+  ;; Module-wide code accumulator: code words (the next pc is their count), fixup words (pos lab pairs), resolved-label
+  ;; words (lab pc pairs), next label id, region records, handler records and next region id. Pairs are pushed whole
+  ;; and chunks hold an even number of words, so no pair straddles two chunks.
+  (struct Acc (code Wb) (fix Wb) (labs Wb) (nlab i64) (regs (list i64)) (hnds (list i64)) (nreg i64))
 
   ;; Compile state: byte offset, first error, type stack and height, slot height and maximum, frames (innermost first),
   ;; the frame index (outermost first; entries at or above nctrl are stale) for O(log n) label lookup, and accumulator.
@@ -125,13 +132,39 @@
   (def- label-types ((f Ctrl)) -> (list i64)
     (if (fx= (ctrl-kind f) 1) (ctrl-ins f) (ctrl-outs f)))
 
+  ;; Appends word w to b; every 1024th word moves the pending words into an i64-vec chunk.
+  (def- wb-push ((b Wb) (w i64)) -> Wb
+    (let ((n1 (fx+ (wb-n b) 1)))
+      (if (fx< (fx- n1 (wb-base b)) 1024)
+        (make-wb (cons w (wb-ws b)) n1 (wb-chunks b) (wb-base b))
+        (make-wb nil n1 (cons (rev-fill (i64-vec-make 1024 0) 1023 (cons w (wb-ws b))) (wb-chunks b)) n1))))
+
+  ;; Writes a reversed word list into v from index i downwards.
+  (def- rev-fill ((v !i64-vec) (i i64) (ws (list i64))) -> !i64-vec
+    (if (null ws) v (rev-fill (put v i (car ws)) (fx- i 1) (cdr ws))))
+
+  ;; Copies the chunks chs (newest first, the newest ending before word end) into out.
+  (def- copy-chunks ((out !i64-vec) (chs (list i64-vec)) (end i64)) -> !i64-vec
+    (if (null chs)
+      out
+      (let ((base (fx- end (len (car chs)))))
+        (copy-chunks (copy-words out (car chs) base 0 (len (car chs))) (cdr chs) base))))
+
+  ;; Copies words i..n-1 of v into out at base + i.
+  (def- copy-words ((out !i64-vec) (v i64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out (copy-words (put out (fx+ base i) (at v i)) v base (fx+ i 1) n)))
+
+  ;; Every word of b in order, then extra zero words.
+  (def- wb-vec ((b Wb) (extra i64)) -> !i64-vec
+    (rev-fill (copy-chunks (i64-vec-make (fx+ (wb-n b) extra) 0) (wb-chunks b) (wb-base b)) (fx- (wb-n b) 1) (wb-ws b)))
+
+  ;; Current code position (the number of code words emitted so far).
+  (def- acc-pc ((ac Acc)) -> i64
+    (wb-n (acc-code ac)))
+
   ;; Appends code words to the accumulator.
   (def- acc-emit ((ac Acc) (ws (list i64))) -> Acc
-    (if (null ws)
-      ac
-      (acc-emit (make-acc (cons (car ws) (acc-code ac)) (fx+ (acc-pc ac) 1) (acc-fix ac) (acc-labs ac) (acc-nlab ac)
-                  (acc-regs ac) (acc-hnds ac) (acc-nreg ac))
-                (cdr ws))))
+    (if (null ws) ac (acc-emit (acc-with-code ac (wb-push (acc-code ac) (car ws))) (cdr ws))))
 
   ;; Emits code words.
   (def- emit ((cs Cs) (ws (list i64))) -> Cs
@@ -146,14 +179,13 @@
   ;; Emits a placeholder word resolved later to label lab.
   (def- emit-lab ((cs Cs) (lab i64)) -> Cs
     (let ((ac (cs-acc cs)))
-      (cs-with-acc cs
-        (make-acc (cons 0 (acc-code ac)) (fx+ (acc-pc ac) 1) (cons lab (cons (acc-pc ac) (acc-fix ac))) (acc-labs ac)
-          (acc-nlab ac) (acc-regs ac) (acc-hnds ac) (acc-nreg ac)))))
+      (cs-with-acc cs (acc-with-fix (acc-with-code ac (wb-push (acc-code ac) 0))
+                        (wb-push (wb-push (acc-fix ac) (acc-pc ac)) lab)))))
 
   ;; Binds label lab to the current pc.
   (def- resolve ((cs Cs) (lab i64)) -> Cs
     (let ((ac (cs-acc cs)))
-      (cs-with-acc cs (acc-with-labs ac (cons (acc-pc ac) (cons lab (acc-labs ac)))))))
+      (cs-with-acc cs (acc-with-labs ac (wb-push (wb-push (acc-labs ac) lab) (acc-pc ac))))))
 
   ;; Allocates a fresh label id (returned with the updated state).
   (def- new-lab ((cs Cs)) -> (values i64 Cs)
@@ -546,11 +578,20 @@
       (cond
         ((cerr-p cs1) cs1)
         ((fx>= x (fx-nlocals fx)) (cfail cs1 (cat "wasm: invalid: unknown local " (str x))))
-        (t (let* ((t (at (fx-lvt fx) x))
+        (t (let* ((r (run-of (fx-lrs fx) x 0 (fx- (len (fx-lrs fx)) 1)))
+                  (t (at (fx-lvt fx) r))
                   (lv (live cs1))
                   (w (case (tslots t) (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
                   (cs2 (case op (32 (pushv cs1 t)) (33 (popv cs1 t)) (else (pushv (popv cs1 t) t)))))
-             (emit-live lv cs2 (list w (at (fx-loff fx) x))))))))
+             (emit-live lv cs2 (list w (fx+ (at (fx-loff fx) r) (fx* (fx- x (at (fx-lrs fx) r)) (tslots t))))))))))
+
+  ;; Index of the local run holding local x: the last run whose first local index is at most x (runs are non-empty,
+  ;; sorted and run 0 starts at local 0, so the answer stays in [lo, hi]).
+  (def- run-of ((rs i64-vec) (x i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (fx<= (at rs mid) x) (run-of rs x mid hi) (run-of rs x lo (fx- mid 1))))))
 
   ;; global.get / global.set (op 35, 36; set requires a mutable global).
   (def- c-global ((fx Fx) (cs Cs) (op i64)) -> Cs
@@ -790,29 +831,34 @@
       (t (let ((op (byte (fx-s fx) (cs-p cs))))
            (c-loop fx (c-ins fx (cs-with-p cs (fx+ (cs-p cs) 1)) op))))))
 
-  ;; Reads local declarations: (count, type) runs appended to the parameter types, at most limit locals in total; in
-  ;; Wasm 1.0 (mvp) a v128 declaration fails with -13 even when its count is zero.
-  (def- read-locals ((s str) (p i64) (end i64) (k i64) (total i64) (limit i64) (mvp bool) (acc (list i64)))
-    -> (values (list i64) i64 i64)
+  ;; Reads local declarations as runs after the parameter runs: each non-empty (count, type) declaration conses its
+  ;; first local index, type and first slot onto the reversed run lists, at most limit locals in total, so the cost is
+  ;; linear in the declarations rather than in the declared locals; in Wasm 1.0 (mvp) a v128 declaration fails with
+  ;; -13 even when its count is zero. Returns the run lists, the local and slot totals and the next offset.
+  (def- read-locals ((s str) (p i64) (end i64) (k i64) (total i64) (slots i64) (limit i64) (mvp bool)
+                     (rs (list i64)) (ts (list i64)) (os (list i64)))
+    -> (values (list i64) (list i64) (list i64) i64 i64 i64)
     (if (fx= k 0)
-      (values acc total p)
+      (values rs ts os total slots p)
       (bind ((c i64) (q i64)) (rd-u32 s p end)
         (cond
-          ((fx< q 0) (values nil 0 q))
-          ((fx> c (fx- limit total)) (values nil 0 -6))
+          ((fx< q 0) (values nil nil nil 0 0 q))
+          ((fx> c (fx- limit total)) (values nil nil nil 0 0 -6))
           (t (bind ((t i64) (q2 i64)) (rd-valtype s q end)
                (cond
-                 ((fx< q2 0) (values nil 0 q2))
-                 ((and mvp (fx= t 123)) (values nil 0 -13))
-                 (t (read-locals s q2 end (fx- k 1) (fx+ total c) limit mvp (repeat-type t c acc))))))))))
+                 ((fx< q2 0) (values nil nil nil 0 0 q2))
+                 ((and mvp (fx= t 123)) (values nil nil nil 0 0 -13))
+                 ((fx= c 0) (read-locals s q2 end (fx- k 1) total slots limit mvp rs ts os))
+                 (t (read-locals s q2 end (fx- k 1) (fx+ total c) (fx+ slots (fx* c (tslots t))) limit mvp
+                      (cons total rs) (cons t ts) (cons slots os))))))))))
 
-  ;; Prepends c copies of t.
-  (def- repeat-type ((t i64) (c i64) (acc (list i64))) -> (list i64)
-    (if (fx<= c 0) acc (repeat-type t (fx- c 1) (cons t acc))))
-
-  ;; Slot offsets of a reversed local type list (returned in order) and the total slot count.
-  (def- local-offsets ((ts (list i64)) (off i64) (acc (list i64))) -> (values (list i64) i64)
-    (if (null ts) (values (reverse acc) off) (local-offsets (cdr ts) (fx+ off (tslots (car ts))) (cons off acc))))
+  ;; One-local runs of the parameters (reversed first-index, type and first-slot lists), with the parameter count and
+  ;; slot total.
+  (def- param-runs ((ps (list i64)) (i i64) (slots i64) (rs (list i64)) (ts (list i64)) (os (list i64)))
+    -> (values (list i64) (list i64) (list i64) i64 i64)
+    (if (null ps)
+      (values rs ts os i slots)
+      (param-runs (cdr ps) (fx+ i 1) (fx+ slots (tslots (car ps))) (cons i rs) (cons (car ps) ts) (cons slots os))))
 
   ;; Per-function compile result: entry pc, parameter slots, local slots, frame need and result slots.
   (struct FInfo (entry i64) (nps i64) (nls i64) (need i64) (nrs i64) (rfirst i64) (rcount i64))
@@ -834,19 +880,19 @@
             ((fx< q 0) (values none ac (rd-err q "local declaration count" cstart)))
             ((fx> np maxl) (values none ac "wasm: malformed: too many locals"))
             (t
-             (bind ((rl (list i64)) (total i64) (q2 i64))
-               (read-locals s q end k np maxl (mv-mvp mv) (reverse params))
-               (cond
-                 ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-                 ((fx< q2 0)
-                  (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
-                 ((and (mv-mvp mv) (has-v128 rl))
-                  (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-                 (t
-                  (bind ((offs (list i64)) (nls i64)) (local-offsets (reverse rl) 0 nil)
-                    (let* ((lvt (i64-vec-from-list (reverse rl)))
-                           (fx (make-fx s end mv lvt (i64-vec-from-list offs) total nls results
-                                 (tl-slots results 0)))
+             (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64))
+                   (param-runs params 0 0 nil nil nil)
+               (bind ((rs (list i64)) (ts (list i64)) (os (list i64)) (total i64) (nls i64) (q2 i64))
+                 (read-locals s q end k np2 pslots maxl (mv-mvp mv) prs pts pos)
+                 (cond
+                   ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                   ((fx< q2 0)
+                    (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
+                   ((and (mv-mvp mv) (has-v128 params))
+                    (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                   (t
+                    (let* ((fx (make-fx s end mv (i64-vec-from-list (reverse rs)) (i64-vec-from-list (reverse ts))
+                                 (i64-vec-from-list (reverse os)) total nls results (tl-slots results 0)))
                            (entry (acc-pc ac))
                            (rfirst (acc-nreg ac))
                            (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
@@ -916,22 +962,46 @@
   (def- list-max ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (list-max (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
 
-  ;; Compiles functions f..n-1, collecting their infos.
+  ;; Compiles functions f..n-1, collecting their infos (newest first).
   (def- compile-funcs ((mv Mv) (f i64) (n i64) (ac Acc) (infos (list FInfo))) -> (values (list FInfo) Acc str)
     (if (fx>= f n)
-      (values (reverse infos) ac "")
+      (values infos ac "")
       (bind ((fi FInfo) (ac2 Acc) (e str)) (compile-func mv f ac)
         (if (fx> (len e) 0)
           (values nil ac2 (cat e " in function " (str f)))
           (compile-funcs mv (fx+ f 1) n ac2 (cons fi infos))))))
 
-  ;; Writes resolved label pcs (pc lab pairs) into a table.
-  (def- fill-labs ((tab !i64-vec) (labs (list i64))) -> !i64-vec
-    (if (null labs) tab (fill-labs (put tab (car (cdr labs)) (car labs)) (cdr (cdr labs)))))
+  ;; Writes the resolved label pcs of b (lab pc pairs) into a table, newest pair first.
+  (def- fill-labs ((tab !i64-vec) (b Wb)) -> !i64-vec
+    (fill-lab-chunks (fill-lab-list tab (wb-ws b)) (wb-chunks b)))
 
-  ;; Patches every fixup (lab pos pairs) with its label's pc.
-  (def- patch-code ((code !i64-vec) (labtab i64-vec) (fix (list i64))) -> !i64-vec
-    (if (null fix) code (patch-code (put code (car (cdr fix)) (at labtab (car fix))) labtab (cdr (cdr fix)))))
+  ;; Writes the pending (reversed pc lab) pairs into the label table.
+  (def- fill-lab-list ((tab !i64-vec) (ws (list i64))) -> !i64-vec
+    (if (null ws) tab (fill-lab-list (put tab (car (cdr ws)) (car ws)) (cdr (cdr ws)))))
+
+  ;; Writes the lab pc pairs of each chunk (newest chunk first, each from its last pair down) into the label table.
+  (def- fill-lab-chunks ((tab !i64-vec) (chs (list i64-vec))) -> !i64-vec
+    (if (null chs) tab (fill-lab-chunks (fill-lab-vec tab (car chs) (fx- (len (car chs)) 2)) (cdr chs))))
+
+  ;; Writes the lab pc pairs of v from word i down to 0 into the label table.
+  (def- fill-lab-vec ((tab !i64-vec) (v i64-vec) (i i64)) -> !i64-vec
+    (if (fx< i 0) tab (fill-lab-vec (put tab (at v i) (at v (fx+ i 1))) v (fx- i 2))))
+
+  ;; Patches every fixup of b (pos lab pairs) with its label's pc.
+  (def- patch-code ((code !i64-vec) (labtab i64-vec) (b Wb)) -> !i64-vec
+    (patch-chunks (patch-list code labtab (wb-ws b)) labtab (wb-chunks b)))
+
+  ;; Patches the pending (reversed lab pos) fixup pairs.
+  (def- patch-list ((code !i64-vec) (labtab i64-vec) (ws (list i64))) -> !i64-vec
+    (if (null ws) code (patch-list (put code (car (cdr ws)) (at labtab (car ws))) labtab (cdr (cdr ws)))))
+
+  ;; Patches the pos lab fixup pairs of every chunk.
+  (def- patch-chunks ((code !i64-vec) (labtab i64-vec) (chs (list i64-vec))) -> !i64-vec
+    (if (null chs) code (patch-chunks (patch-vec code labtab (car chs) 0) labtab (cdr chs))))
+
+  ;; Patches the pos lab fixup pairs of v from word i on.
+  (def- patch-vec ((code !i64-vec) (labtab i64-vec) (v i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len v)) code (patch-vec (put code (at v i) (at labtab (at v (fx+ i 1)))) labtab v (fx+ i 2))))
 
   ;; Field k of every region record (6 words each, in closing order) indexed by region id.
   (def- region-field ((out !i64-vec) (rs (list i64)) (k i64)) -> !i64-vec
@@ -952,34 +1022,30 @@
       (let ((r (car hs)))
         (place-handlers (put out (at cur r) (nth k hs)) (put cur r (fx+ (at cur r) 1)) (list-drop hs 3) k))))
 
-  ;; Per-function i64 vector built by f over infos (imports first with the import value).
-  (def- finfo-entries ((infos (list FInfo)) (k i64) (acc (list i64))) -> (list i64)
-    (if (null infos)
-      (reverse acc)
-      (let ((fi (car infos)))
-        (finfo-entries (cdr infos) k
-          (cons (case k (0 (finfo-entry fi)) (1 (finfo-nps fi)) (2 (finfo-nls fi)) (3 (finfo-need fi)) (4 (finfo-nrs fi))
-                  (5 (finfo-rfirst fi)) (else (finfo-rcount fi)))
-                acc)))))
-
   ;; Value of info field k for an imported function with params ps and results rs.
   (def- import-entry ((ps (list i64)) (rs (list i64)) (k i64)) -> i64
     (case k (0 -1) (1 (tl-slots ps 0)) (4 (tl-slots rs 0)) (else 0)))
 
-  ;; Info field k for the imported functions 0..n-1.
-  (def- import-entries ((tparams (vec (list i64))) (tresults (vec (list i64))) (ftypes i64-vec) (i i64) (n i64)
-                        (k i64) (acc (list i64))) -> (list i64)
+  ;; Writes info field k of the imported functions i..n-1 into v.
+  (def- import-fill ((v !i64-vec) (mv Mv) (i i64) (n i64) (k i64)) -> !i64-vec
     (if (fx>= i n)
-      (reverse acc)
-      (let ((ti (at ftypes i)))
-        (import-entries tparams tresults ftypes (fx+ i 1) n k
-          (cons (import-entry (at tparams ti) (at tresults ti) k) acc)))))
+      v
+      (let ((ti (at (mv-ftypes mv) i)))
+        (import-fill (put v i (import-entry (at (mv-tparams mv) ti) (at (mv-tresults mv) ti) k)) mv (fx+ i 1) n k))))
 
-  ;; Full per-function vector of info field k.
-  (def- func-vec ((mv Mv) (infos (list FInfo)) (k i64)) -> i64-vec
-    (i64-vec-from-list
-      (append (import-entries (mv-tparams mv) (mv-tresults mv) (mv-ftypes mv) 0 (mv-nfimp mv) k nil)
-              (finfo-entries infos k nil))))
+  ;; Writes info field k of the defined functions (rinfos, newest first) into v from index i downwards.
+  (def- finfo-fill ((v !i64-vec) (rinfos (list FInfo)) (i i64) (k i64)) -> !i64-vec
+    (if (null rinfos)
+      v
+      (let ((fi (car rinfos)))
+        (finfo-fill (put v i (case k (0 (finfo-entry fi)) (1 (finfo-nps fi)) (2 (finfo-nls fi)) (3 (finfo-need fi))
+                               (4 (finfo-nrs fi)) (5 (finfo-rfirst fi)) (else (finfo-rcount fi))))
+                    (cdr rinfos) (fx- i 1) k))))
+
+  ;; Full per-function vector of info field k (imports first with the import value), filled in place.
+  (def- func-vec ((mv Mv) (rinfos (list FInfo)) (k i64)) -> i64-vec
+    (let ((nf (len (mv-ftypes mv))))
+      (finfo-fill (import-fill (i64-vec-make nf 0) mv 0 (mv-nfimp mv) k) rinfos (fx- nf 1) k)))
 
   ;; Canonical type id of every function.
   (def- func-canon ((canon i64-vec) (ftypes i64-vec) (n i64) (i i64) (acc (list i64))) -> (list i64)
@@ -1039,11 +1105,11 @@
                  (i64-vec-from-list (slot-offsets gvts 0 nil)) nmems ntables (len tags) ndatas (fx>= datacount 0)
                  hid (i64-vec-from-list tagsl))))
       (bind ((infos (list FInfo)) (ac Acc) (e str))
-            (compile-funcs mv nfimp nf (make-acc nil 0 nil nil 0 nil nil 0) nil)
+            (compile-funcs mv nfimp nf (make-acc (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) 0 nil nil 0) nil)
         (if (fx> (len e) 0)
           (values e (vec) 0 0 (map))
           (let* ((labtab (fill-labs (i64-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)))
-                 ((code0 !i64-vec) (i64-vec-from-list (reverse (cons 0 (acc-code ac)))))
+                 ((code0 !i64-vec) (wb-vec (acc-code ac) 1))
                  (code (patch-code code0 labtab (acc-fix ac)))
                  (nreg (acc-nreg ac))
                  (regs (reverse (acc-regs ac)))

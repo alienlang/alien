@@ -32,8 +32,10 @@
 ;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
 ;;;   wasm  exp.wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
-;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers) and the
-;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2)
+;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers), the
+;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2), the round-50 local-run
+;;;         regressions (tests/exp_wasm_r50_regress_test.aln, --caps io, -O1/-O2) and the pathological-module heap bound
+;;;         (tests/exp_wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
 ;;;   archive exp.archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
 ;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/exp_archive_bomb_time.aln, < 5 ms).
 ;;;   sat   exp.sat compile and certificate suite (--strict-types --caps none), also aarch64-linux -O2 under qemu-aarch64
@@ -699,8 +701,15 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Case functions of tests/exp_wasm_mem_test.aln: a 4M-step constant expression, 12M passive element items and
+;; 4.5 to 7.5 MB function bodies of locals, blocks and branches.
+(def wasm-mem-cases ()
+  (list "case-cexpr" "case-elems" "case-body" "case-blocks" "case-brs"))
+
 ;; Section wasm: exp.wasm compiles with zero caps, its pure suite in every mode and on AArch64, the live wasm32
-;; end-to-end test (real wasm32 binaries interpreted and compared with native runs) and the wall-clock scale guard.
+;; end-to-end test (real wasm32 binaries interpreted and compared with native runs), the wall-clock scale guard, the
+;; round-50 local-run regressions (10,000 x 50,000 declared locals compile in < 1 s) and the pathological-module heap
+;; bound (tests/exp_wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 (def run-wasm (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.wasm compiles with --caps none --strict-types -O2"
@@ -712,7 +721,11 @@
     (run-wasm-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_wasm_e2e live wasm32" "tests/exp_wasm_e2e_test.aln" nil "ALL_TESTS_PASSED" (list 'o1 'o2))
     (run-modes repo-dir alien "exp_wasm_scale table and nesting limits" "tests/exp_wasm_scale_test.aln"
-      (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_wasm_r50 local runs and 10,000 x 50,000 locals in < 1 s" "tests/exp_wasm_r50_regress_test.aln"
+      (list "--strict-types" "--caps" "io") "R50_LOCALS_OK" (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_wasm_mem" "tests/exp_wasm_mem_test.aln"
+      (list "--strict-types" "--caps" "none") (wasm-mem-cases) "WASM_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Builds the exp.archive suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-archive-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
