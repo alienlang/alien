@@ -37,7 +37,7 @@
           infer-bind-weights! infer-load-hf-weights!
           infer-bind-lora! infer-free-weights! infer-free-lora!
           infer-proj-dims infer-ragged-forward!
-          FwdPlan fwdplan-p fwdplan-n-pos
+          FwdPlan fwdplan-p fwdplan-n-pos fwdplan-cos-h infer-greedy-argmax-ok-p
           infer-fwd-plan infer-fwd-plan! infer-free-fwd-plan! infer-ragged-forward-plan!)
 
   ;; Architecture-agnostic model configuration unifying Llama/Qwen and GPT-2 hyperparameters.
@@ -1200,7 +1200,8 @@
                      (lambda ()
                        (fwd-upload-and-run! sess mw plan-n resident total-tokens batch
                          k-pools v-pools copy-ops-i32 num-copies slot-map-i32 token-ids pos-ids
-                         q-lens seq-lens block-table-i32 max-blocks adapter-slices greedy rows)) nil)))
+                         q-lens seq-lens block-table-i32 max-blocks adapter-slices
+                         (and greedy (infer-greedy-argmax-ok-p (infermodelconfig-vocab-size cfg))) rows)) nil)))
            (if (ok-p r) (cdr r) r))))))
 
   ;; Returns plan restricted to its first n layers (the config's depth).
@@ -1214,6 +1215,12 @@
   ;; Returns the first n elements of xs.
   (def- take-list ((xs (list LayerPlan)) (n i64) (acc (list LayerPlan))) -> (list LayerPlan)
     (if (or (fx<= n 0) (null xs)) (reverse acc) (take-list (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Returns t iff the daemon greedy argmax can return token ids of this vocabulary exactly: it
+  ;; encodes ids as f32 (-id), which represents every integer only up to 2^24, so larger
+  ;; vocabularies always download their logits for host sampling.
+  (def infer-greedy-argmax-ok-p ((vocab i64)) -> bool
+    (fx<= vocab 16777216))
 
   ;; Returns t iff every query is nonempty, the queries cover exactly the remaining tokens, and each has
   ;; a sequence length that includes it: the final gather reads row offset + q_len - 1 of every query.
