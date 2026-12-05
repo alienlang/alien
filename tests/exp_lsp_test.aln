@@ -477,7 +477,9 @@
       (check-eq "M2 empty header name" "BAD malformed LSP header line: :x" (car (frames "Content-Length: 1\r\n:x\r\n\r\n1")))
       (check-eq "H2 one error per oversized header" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "ok"))
                 (format-sexp (frames (cat "X-Junk: " (string-join (make-list-of 2000 "abcdefghij") "") "\r\n" (lsp/frame-encode "ok")))))
-      (check-int "H2 skip mode keeps a bounded tail" 14
+      (check-int "H2 body skip mode keeps a bounded tail" 14
+                 (lsp/framer-pending (step-fr (lsp/framer-next (step-fr (lsp/framer-next (lsp/framer-feed (lsp/framer-new) (cat "X-Foo: 1\r\n\r\n" (string-join (make-list-of 1000 "zzzzzzzzzz") "")))))))))
+      (check-int "H2 header skip mode drops an unterminated oversized line" 0
                  (lsp/framer-pending (step-fr (lsp/framer-next (step-fr (lsp/framer-next (lsp/framer-feed (lsp/framer-new) (string-join (make-list-of 1000 "zzzzzzzzzz") ""))))))))
       (check-int "H2 split header after skip" 1
                  (length (cdr (frames-split (string-join (make-list-of 1000 "zzzzzzzzzz") "") "\r\nConten" (cat "t-Length: 2\r\n\r\nok")))))
@@ -502,12 +504,272 @@
       ((null chunks) (reverse acc))
       (t (frames-feed (lsp/framer-feed (step-fr st) (car chunks)) (cdr chunks) acc)))))
 
+;; Regressions from Round 33 adversarial audit: header smuggling, strict Content-Type charset parsing,
+;; didChange range:null replacement, didClose missing URI, batch stopping on exit, UTF-8 line-start floor,
+;; lambda keyword shadowing, Wave-T9B match pattern bindings, and no redundant CCheck on syntax errors.
+(def- test-audit-r33 () -> bool
+  (let* ((u "file:///w/r33.aln")
+         (o-null (lsp/session-run (lsp/server-new)
+                   (cat (init "{}") (open-doc u "(def a () 1)\n")
+                        (note "textDocument/didChange"
+                          "{\"textDocument\":{\"uri\":\"file:///w/r33.aln\",\"version\":2},\"contentChanges\":[{\"range\":null,\"text\":\"(def b () 2)\\n\"}]}"))))
+         (o-bad-rg (lsp/session-run (lsp/out-srv o-null)
+                     (note "textDocument/didChange"
+                       "{\"textDocument\":{\"uri\":\"file:///w/r33.aln\",\"version\":3},\"contentChanges\":[{\"range\":5,\"text\":\"(def c () 3)\"}]}")))
+         (o-batch (lsp/session-run (lsp/server-new)
+                    (cat (init "{}")
+                         (lsp/frame-encode
+                           (cat "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null},"
+                                "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}},"
+                                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}]")))))
+         (o-close (lsp/session-run (lsp/server-new) (cat (init "{}") (note "textDocument/didClose" "{}"))))
+         (bad-utf8 (cat "abc\n" (bytes-byte 128) (bytes-byte 128) "x"))
+         (bad-ls (lsp/line-starts bad-utf8))
+         (lam-srv (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/lam.aln" "(lambda (lambda) lambda)\n")))))
+         (m-src "(data (Res a e) (Ok (val a)) (Err (msg e)) Empty)\n(def run ((r (Res i64 str))) -> i64\n  (match r\n    ((Ok n) :when (> n 0) (+ n 1))\n    (Empty 0)\n    ((Err e) (len e))))\n")
+         (mu "file:///w/m.aln")
+         (m-srv (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc mu m-src)))))
+         (syn-o (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/s.aln" "(def f () 1))\n")))))
+    (and
+      (check-eq "smuggle in valid header value blocked" (format-sexp (list "BAD missing Content-Length header"))
+                (format-sexp (frames "X-Note: Content-Length: 2\r\n\r\n{}")))
+      (check-eq "smuggle past NUL blocked" (format-sexp (list "BAD control character in LSP header line"))
+                (format-sexp (frames (cat "X-Bad: " (bytes-byte 0) " Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "smuggle after bad Content-Length blocked" (format-sexp (list "BAD invalid Content-Length: bad"))
+                (format-sexp (frames "Content-Length: bad\r\nX-Foo: Content-Length: 2\r\n\r\n{}")))
+      (check-eq "no double error on rejected block" (format-sexp (list "BAD missing Content-Length header"))
+                (format-sexp (frames "X-Note: Content-Length: bad\r\n\r\n")))
+      (check-eq "oversized valid header smuggling blocked" (format-sexp (list "BAD LSP header block exceeds 8192 bytes"))
+                (format-sexp (frames (cat "X-Pad: " (string-join (make-list-of 1000 "aaaaaaaaaa") "") " Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "charset quoted utf8 accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; charset=\"utf8\"\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-eq "charset spaced utf-8 accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; charset = utf-8\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-eq "non-charset param accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; x-charset=latin1\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-has "charset utf-80 rejected" (car (frames "Content-Type: text/plain; charset=utf-80\r\nContent-Length: 2\r\n\r\n{}"))
+                 "unsupported Content-Type charset")
+      (check-has "charset utf-8 plus latin1 rejected" (car (frames "Content-Type: text/plain; charset=utf-8; charset=latin1\r\nContent-Length: 2\r\n\r\n{}"))
+                 "unsupported Content-Type charset")
+      (check-eq "didChange range:null replaces full doc" "(def b () 2)\n"
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o-null) u))) (if (null t0) "" t0)))
+      (check-eq "didChange scalar range ignored" "(def b () 2)\n"
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o-bad-rg) u))) (if (null t0) "" t0)))
+      (check "batch stops after exit" (not (has-text (string-join (lsp/out-msgs o-batch) "\n") "\"id\":3")))
+      (check-int "didClose empty uri emits no diagnostics" 1 (length (lsp/out-msgs o-close)))
+      (check-int "utf-8 pos-to-offset never crosses line start" 4 (lsp/pos-to-offset bad-utf8 bad-ls 1 1 8))
+      (check-has "lambda keyword not shadowed by parameter" (ask lam-srv (req 2 "textDocument/hover" (tdp "file:///w/lam.aln" 0 2))) "Special form.")
+      (check-has "match pattern binder hover" (ask m-srv (req 2 "textDocument/hover" (tdp mu 3 21))) "Local match pattern")
+      (check-has "match pattern binder def" (ask m-srv (req 3 "textDocument/definition" (tdp mu 3 29))) "\"line\":3,\"character\":9")
+      (check-has "match pattern binder completion" (ask m-srv (req 4 "textDocument/completion" (tdp mu 3 29))) "\"label\":\"n\"")
+      (check-has "match ctor head still resolves to ctor" (ask m-srv (req 5 "textDocument/hover" (tdp mu 3 7))) "(Ok (val a))")
+      (check-has "match 0-arg ctor not treated as binder" (ask m-srv (req 6 "textDocument/hover" (tdp mu 4 7))) "Empty")
+      (check "syntax error suppresses redundant CCheck" (null (lsp/out-cmds syn-o))))))
+
+;; Round 39 review regressions (MED-1): an oversized header block is discarded line by line, so Content-Length text
+;; inside a header value never starts a message, whether the long line arrives in one read or several and whether the
+;; limit is crossed by one long line or many short ones; each block is reported once. A line-start Content-Length
+;; still resynchronizes when the block declared no length (as a lenient parser would honor it), a declared length is
+;; skipped exactly, and a malformed line only resynchronizes on a Content-Length glued in its name.
+(def- test-audit-r39 () -> bool
+  (let* ((pad (string-join (make-list-of 900 "aaaaaaaaaa") ""))
+         (lines (string-join (make-list-of 450 "X-Pad: aaaaaaaaaa\r\n") ""))
+         (inner (cat (lsp/frame-encode "{}") "xxxxxxx"))
+         (one-bad (format-sexp (list "BAD LSP header block exceeds 8192 bytes"))))
+    (and
+      (check-eq "F2 streamed oversized line holding CL" one-bad
+                (format-sexp (frames-split (cat "X-Pad: " pad " Content-Length: 2") "\r\n\r\n{}" "")))
+      (check-eq "F3 oversized line in three reads" one-bad
+                (format-sexp (frames-split (cat "X-Pad: " pad) " Content-Length: 2" "\r\n\r\n{}")))
+      (check-eq "F4 many short lines then CL in a value (declared 5)" one-bad
+                (format-sexp (frames (cat "Content-Length: 5\r\n" lines "X-Note: Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "F5 many short lines then CL in a value" one-bad
+                (format-sexp (frames (cat lines "X-Note: Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "D1 streamed oversized line holding a bad CL: one error" one-bad
+                (format-sexp (frames-split (cat "X-Pad: " pad " Content-Length: bad") "\r\n\r\n" "")))
+      (check-eq "D2 next message after a streamed oversized line" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "[]"))
+                (format-sexp (frames-split (cat "X-Pad: " pad " Content-Length: bad") "\r\n\r\nContent-Length: 2\r\n\r\n[]" "")))
+      (check-eq "D3 many short lines then a bad CL in a value: one error" one-bad
+                (format-sexp (frames (cat lines "X-Note: Content-Length: bad\r\n\r\n"))))
+      (check-eq "F19 oversized malformed line holding CL" one-bad (format-sexp (frames (cat pad " Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "F6 CL after a malformed name's colon not honored" (format-sexp (list "BAD malformed LSP header line: X Note: Content-Length: 2"))
+                (format-sexp (frames "X Note: Content-Length: 2\r\n\r\n{}")))
+      (check-eq "F7 obs-fold continuation holding CL not honored" (format-sexp (list "BAD malformed LSP header line:   Content-Length: 2"))
+                (format-sexp (frames "X-A: b\r\n  Content-Length: 2\r\n\r\n{}")))
+      (check-eq "line-start CL after an oversized line resynchronizes" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "{}"))
+                (format-sexp (frames (cat pad "\nContent-Length: 2\r\n\r\n{}"))))
+      (check-eq "line-start CL conflicting with the declared length ignored" one-bad
+                (format-sexp (frames (cat "Content-Length: 5\r\n" lines "Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "declared length of an oversized block skipped exactly" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "ok"))
+                (format-sexp (frames-split (cat "Content-Length: 5\r\n" lines "\r\nab") "cde" (lsp/frame-encode "ok"))))
+      (check-int "framer-wanted counts the bytes still to skip" 3
+                 (lsp/framer-wanted (step-fr (lsp/framer-next (step-fr (lsp/framer-next (lsp/framer-feed (lsp/framer-new) (cat "Content-Length: 5\r\n" lines "\r\nab"))))))))
+      (check-eq "oversized but complete block skipped by its length" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "ok"))
+                (format-sexp (frames (cat "Content-Length: 2\r\n" lines "\r\n{}" (lsp/frame-encode "ok")))))
+      (check-eq "a later valid CL wins over a CL in a malformed line" (format-sexp (list "BAD malformed LSP header line: X Note: Content-Length: 2" "ok"))
+                (format-sexp (frames (cat "X Note: Content-Length: 2\r\nContent-Length: " (str (len inner)) "\r\n\r\n" inner (lsp/frame-encode "ok")))))
+      (check-eq "glued CL dropped after a later error: one error" (format-sexp (list "BAD malformed LSP header line: junk}content-length: 2"))
+                (format-sexp (frames "junk}content-length: 2\r\nX Bad\r\n\r\n{}")))
+      (check-eq "glued CL with a bad value is no candidate" (format-sexp (list "BAD malformed LSP header line: junk}content-length: x"))
+                (format-sexp (frames "junk}content-length: x\r\n\r\n{}")))
+      (check-eq "leading blank lines never count toward the header limit" "{}"
+                (car (frames (cat (string-join (make-list-of 5000 "\r\n") "") (lsp/frame-encode "{}"))))))))
+
+;; Round 39 review regressions (MED-2, LOW-1): a bare match pattern naming a constructor of an unqualified import is
+;; that constructor (hover, definition, completion), not a local binder, unless an :only list leaves it out; and a
+;; didChange whose range is not an object with valid start and end positions is ignored instead of spliced at 0.
+(def- test-audit-r39-scope () -> bool
+  (let* ((u "file:///w/m.aln")
+         (src "(import adt)\n(import adt :as a)\n(def run ((o (adt/opt))) -> i64\n  (match o\n    (none 0)\n    (a/none 1)\n    ((some v) v)))\n")
+         (adt "(module adt (export opt none some)\n  ;; Option.\n  (data opt (none) (some (v i64))))\n")
+         (srv (lsp/server-add-module (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc u src)))) "adt" "/lib/adt.aln" adt))
+         (u2 "file:///w/only.aln")
+         (src2 "(import adt :only (some))\n(def run2 ((o i64)) -> i64\n  (match o\n    (none 0)\n    ((some v) v)))\n")
+         (srv2 (lsp/server-add-module (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc u2 src2)))) "adt" "/lib/adt.aln" adt))
+         (uc "file:///w/c.aln")
+         (chg
+           (lambda ((rg str)) -> str
+             (let* ((o (lsp/session-run (lsp/server-new)
+                         (cat (init "{}") (open-doc uc "(def a () 1)\n")
+                              (note "textDocument/didChange"
+                                (cat "{\"textDocument\":{\"uri\":\"file:///w/c.aln\",\"version\":2},\"contentChanges\":[{\"range\":" rg ",\"text\":\"X\"}]}")))))
+                    (t0 (lsp/server-doc-text (lsp/out-srv o) uc)))
+               (if (null t0) "<nil>" t0)))))
+    (and
+      (check-has "MED-2 imported nullary ctor hover" (ask srv (req 2 "textDocument/hover" (tdp u 4 6))) "*Defined in* `adt`")
+      (check "MED-2 imported nullary ctor is not a local" (not (has-text (ask srv (req 3 "textDocument/hover" (tdp u 4 6))) "Local match pattern")))
+      (check-has "MED-2 imported nullary ctor definition" (ask srv (req 4 "textDocument/definition" (tdp u 4 6))) "\"uri\":\"file:///lib/adt.aln\"")
+      (check "MED-2 imported ctor not completed as a local" (not (has-text (ask srv (req 5 "textDocument/completion" (tdp u 4 10))) "\"label\":\"none\",\"kind\":6")))
+      (check-has "MED-2 qualified ctor still resolves" (ask srv (req 6 "textDocument/hover" (tdp u 5 7))) "*Defined in* `adt`")
+      (check-has "MED-2 pattern variable still a binder" (ask srv (req 7 "textDocument/hover" (tdp u 6 14))) "Local match pattern")
+      (check-has "MED-2 name left out by :only is a binder" (ask srv2 (req 8 "textDocument/hover" (tdp u2 3 6))) "Local match pattern")
+      (check-eq "LOW-1 range {} ignored" "(def a () 1)\n" (funcall chg "{}"))
+      (check-eq "LOW-1 range without end ignored" "(def a () 1)\n" (funcall chg "{\"start\":{\"line\":0,\"character\":1}}"))
+      (check-eq "LOW-1 negative position ignored" "(def a () 1)\n" (funcall chg "{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"))
+      (check-eq "LOW-1 string position ignored" "(def a () 1)\n" (funcall chg "{\"start\":{\"line\":\"0\",\"character\":0},\"end\":{\"line\":0,\"character\":0}}"))
+      (check-eq "LOW-1 valid range still edits" "(Xdef a () 1)\n" (funcall chg "{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":1}}")))))
+
+;; Round 39 Reviewer-4 regressions (MED-1, LOW-1): a block that an earlier line already rejected (bad charset, control
+;; byte, malformed line) stays rejected when it then grows past 8 KiB, so its body is skipped by a later line-start
+;; Content-Length instead of being run as a message; a malformed or out-of-range line-start Content-Length after an
+;; oversized line is no new block (one error per block); and a Content-Length glued into a malformed name only
+;; resynchronizes on the first line of a block.
+(def- test-audit-rev4-r39 () -> bool
+  (let* ((lines (string-join (make-list-of 450 "X-Pad: aaaaaaaaaa\r\n") ""))
+         (pad (string-join (make-list-of 900 "aaaaaaaaaa") ""))
+         (b7 "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (cl7 (cat "Content-Length: " (str (len b7)) "\r\n\r\n"))
+         (ok (lsp/frame-encode "ok"))
+         (one-ok (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "ok"))))
+    (and
+      (check-eq "A1 charset error then >8 KiB then CL: body skipped" one-ok
+                (format-sexp (frames (cat "Content-Type: text/plain; charset=latin1\r\n" lines cl7 b7 ok))))
+      (check-eq "A2 NUL byte then >8 KiB then CL: body skipped" one-ok
+                (format-sexp (frames (cat "X-Bad: " (bytes-byte 0) "\r\n" lines cl7 b7 ok))))
+      (check-eq "A3 malformed line then >8 KiB then CL: body skipped" one-ok
+                (format-sexp (frames (cat "X Bad\r\n" lines cl7 b7 ok))))
+      (check-eq "A4 charset error then a streamed long line then CL: body skipped" one-ok
+                (format-sexp (frames-split (cat "Content-Type: x; charset=latin1\r\nX-Pad: " pad)
+                                           (cat "\r\n" cl7 (sub b7 0 10)) (cat (sub b7 10 (len b7)) ok))))
+      (check-eq "A4b rejected block split inside its line-start CL" one-ok
+                (format-sexp (frames-split (cat "X Bad\r\n" lines "Content-Len") (cat "gth: " (str (len b7)) "\r\n\r\n" b7) ok)))
+      (check-eq "A4c rejected oversized block without CL resynchronizes at the next one" one-ok
+                (format-sexp (frames (cat "Content-Type: x; charset=latin1\r\n" lines "\r\n" ok))))
+      (check-eq "A4d rejected block with a declared CL skipped by it" one-ok
+                (format-sexp (frames (cat "X Bad\r\nContent-Length: " (str (len b7)) "\r\n" lines "\r\n" b7 ok))))
+      (check-eq "A5 bad CL after an oversized line: one error" one-ok
+                (format-sexp (frames (cat "X-Pad: " pad "\r\nContent-Length: bad\r\n\r\n" ok))))
+      (check-eq "A5b CL above the limit after an oversized line: one error" one-ok
+                (format-sexp (frames (cat "X-Pad: " pad "\r\nContent-Length: 99999999999\r\n\r\n" ok))))
+      (check-eq "A5c bad CL then a valid CL after an oversized line: body discarded" one-ok
+                (format-sexp (frames (cat "X-Pad: " pad "\r\nContent-Length: bad\r\nContent-Length: 2\r\n\r\n{}" ok))))
+      (check-eq "A5d empty CL after a streamed oversized line: one error" one-ok
+                (format-sexp (frames-split (cat "X-Pad: " pad) "\r\nContent-Length: \r\n\r\n" ok)))
+      (check-eq "A6 clean oversized line then a valid CL still resynchronizes" (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "{}"))
+                (format-sexp (frames (cat "X-Pad: " pad "\r\nContent-Length: 2\r\n\r\n{}"))))
+      (check-eq "A7b glued CL after a valid line not honored"
+                (format-sexp (list (cat "BAD malformed LSP header line: X Note Content-Length: " (str (len b7))) "ok"))
+                (format-sexp (frames (cat "X-Valid: 1\r\nX Note Content-Length: " (str (len b7)) "\r\n\r\n" b7 ok))))
+      (check-eq "A7c glued CL after a leading blank line still resynchronizes" "{}"
+                (car (cdr (frames (cat "\r\njunk}content-length: 2\r\n\r\n{}")))))
+      (check-eq "A7d glued CL on a first line followed by a valid line resynchronizes" "{}"
+                (car (cdr (frames "junk}content-length: 2\r\nX-A: 1\r\n\r\n{}")))))))
+
+;; Round 65 review regressions (MED-1, LOW-1): a clean prefix that crosses 8 KiB hands the rest of the block to
+;; header-skip mode at the crossing line, which still checks every line for a control byte (NUL, DEL, bare CR) and a
+;; non-UTF-8 Content-Type charset, so such a line at or after the crossing (ADV_1a..2d) keeps the block rejected and a
+;; later line-start Content-Length only sizes the body to skip, whether the line arrives in one read or is split
+;; across reads (r1..r6, the final CR of a read kept so a split CRLF stays clean); a line-start Content-Length holding
+;; a bare CR is no new block, so it draws no second -32700 (ADV_5a..5c).
+(def- test-audit-sol2-r65 () -> bool
+  (let* ((pads (lambda ((k i64)) -> str (string-join (make-list-of k "X-Pad: aaaaaaaaaa\r\n") "")))
+         (p450 (funcall pads 450))
+         (p431 (funcall pads 431))
+         (big (cat "X-Pad: " (string-join (make-list-of 900 "aaaaaaaaaa") "")))
+         (b7 "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (cl7 (cat "Content-Length: " (str (len b7)) "\r\n\r\n"))
+         (ok (lsp/frame-encode "ok"))
+         (latin1 "Content-Type: text/plain; charset=latin1\r\n")
+         (nul (bytes-byte 0))
+         (one-ok (format-sexp (list "BAD LSP header block exceeds 8192 bytes" "ok")))
+         (resync (format-sexp (list "BAD LSP header block exceeds 8192 bytes" b7 "ok"))))
+    (and
+      (check-int "431 pads stay within the limit" 8189 (len p431))
+      (check-eq "ADV_1a charset after 8 KiB: body skipped" one-ok (format-sexp (frames (cat p450 latin1 cl7 b7 ok))))
+      (check-eq "ADV_1b charset line crossing 8 KiB: body skipped" one-ok (format-sexp (frames (cat p431 latin1 cl7 b7 ok))))
+      (check-eq "ADV_2a NUL after 8 KiB: body skipped" one-ok
+                (format-sexp (frames (cat p450 "X-Bad: " nul "\r\n" cl7 b7 ok))))
+      (check-eq "ADV_2b NUL line crossing 8 KiB: body skipped" one-ok
+                (format-sexp (frames (cat p431 "X-Bad: " nul "\r\n" cl7 b7 ok))))
+      (check-eq "ADV_2c NUL inside a 9 KiB line: body skipped" one-ok (format-sexp (frames (cat big nul "\r\n" cl7 b7 ok))))
+      (check-eq "ADV_2d DEL after 8 KiB: body skipped" one-ok
+                (format-sexp (frames (cat p450 "X-Bad: " (bytes-byte 127) "\r\n" cl7 b7 ok))))
+      (check-eq "ADV_2e bare CR after 8 KiB: body skipped" one-ok
+                (format-sexp (frames (cat p450 "X-Bad: a\rb\r\n" cl7 b7 ok))))
+      (check-eq "ADV_5a bare CR ending a CL after a 9 KiB line: one error" one-ok
+                (format-sexp (frames (cat big "\r\nContent-Length: " (str (len b7)) "\r\r\n\r\n" b7 ok))))
+      (check-eq "ADV_5b bare CR leading a CL value after a 9 KiB line: one error" one-ok
+                (format-sexp (frames (cat big "\r\nContent-Length: \r" (str (len b7)) "\r\n\r\n" b7 ok))))
+      (check-eq "ADV_5c bare CR ending a CL, no body: one error" one-ok
+                (format-sexp (frames (cat big "\r\nContent-Length: " (str (len b7)) "\r\r\n\r\n" ok))))
+      (check-eq "ADV_5d bare-CR CL then a valid CL: body skipped by it" one-ok
+                (format-sexp (frames (cat big "\r\nContent-Length: 9\r\r\n" cl7 b7 ok))))
+      (check-eq "r1 charset line split inside its value" one-ok
+                (format-sexp (frames-split (cat p431 "Content-Type: text/plain; charset=lat") (cat "in1\r\n" cl7 b7) ok)))
+      (check-eq "r2 charset line split inside its name" one-ok
+                (format-sexp (frames-split (cat p431 "Conte") (cat "nt-Type: text/plain; charset=latin1\r\n" cl7 b7) ok)))
+      (check-eq "r3 NUL opening the next read of a 9 KiB line" one-ok
+                (format-sexp (frames-split big (cat nul "\r\n" cl7 b7) ok)))
+      (check-eq "r4 NUL closing a read of a 9 KiB line" one-ok
+                (format-sexp (frames-split (cat big nul) (cat "\r\n" cl7 b7) ok)))
+      (check-eq "r5 CL split between a bare CR and its CRLF" one-ok
+                (format-sexp (frames-split (cat big "\r\nContent-Length: " (str (len b7)) "\r") (cat "\r\n\r\n" b7) ok)))
+      (check-eq "r6 bare CR closing a read of a 9 KiB line" one-ok
+                (format-sexp (frames-split (cat big "\r") (cat "x\r\n" cl7 b7) ok)))
+      (check-eq "r6b CRLF split across reads stays clean (resynchronizes)" resync
+                (format-sexp (frames-split (cat big "\r") (cat "\n" cl7 b7) ok)))
+      (check-int "r6c a read ending in CR keeps only that CR" 1
+                 (lsp/framer-pending (step-fr (lsp/framer-next (step-fr (lsp/framer-next (lsp/framer-feed (lsp/framer-new) (cat big "\r"))))))))
+      (check-eq "UTF-8 charset after 8 KiB still resynchronizes" resync
+                (format-sexp (frames (cat p450 "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" cl7 b7 ok))))
+      (check-eq "UTF-8 charset split across reads still resynchronizes" resync
+                (format-sexp (frames-split (cat p431 "Content-Type: application/vscode-jsonrpc; charset=ut") (cat "f-8\r\n" cl7 b7) ok)))
+      (check-eq "Content-Type text inside a long value is no header" resync
+                (format-sexp (frames-split big (cat "Content-Type: x; charset=latin1\r\n" cl7 b7) ok)))
+      (check-eq "Content-Type line over 8 KiB counts as rejected" one-ok
+                (format-sexp (frames (cat p431 "Content-Type: application/json; x=" (string-join (make-list-of 900 "aaaaaaaaaa") "") "\r\n" cl7 b7 ok))))
+      (check-eq "streamed Content-Type line over 8 KiB counts as rejected" one-ok
+                (format-sexp (frames-split (cat p431 "Content-Type: application/json; x=" (string-join (make-list-of 900 "aaaaaaaaaa") ""))
+                                           (cat "\r\n" cl7 b7) ok))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
-           (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (check-eq "check argv"
-                                                                          "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
-                                                                          (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
+           (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
+           (test-audit-rev4-r39) (test-audit-sol2-r65)
+           (check-eq "check argv"
+                     "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
+                     (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
     "ALL_TESTS_PASSED"
     "FAILED"))
 
