@@ -8233,7 +8233,7 @@ function xaAirRtW2pLockCodecRoutines() {
                     sym("progn"),
                     [
                       sym("if"),
-                      [sym(">"), sym("need"), 4096n],
+                      [sym(">"), sym("need"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]],
                       [
                         sym("progn"),
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("msg")], 0n, 0n],
@@ -21403,7 +21403,13 @@ function xaAirRtW2pTcpRoutines() {
       [
         sym("let*"),
         [
-          [sym("ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119n], -4096n]],
+          [sym("raw_ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119n], -4096n]],
+          [sym("nsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]],
+          [
+            sym("ab"),
+            sym("i64"),
+            [sym("if"), [sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+          ],
           [sym("idx"), sym("i64"), [sym("and"), sym("tok"), 255n]],
           [sym("gen"), sym("i64"), [sym("shr"), sym("tok"), 8n]],
           [
@@ -21663,9 +21669,15 @@ function xaAirRtW2pTcpRoutines() {
                       sym("if"),
                       [sym("=="), sym("msg"), 0n],
                       [
-                        sym("let"),
+                        sym("let*"),
                         [
-                          [sym("ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119n], -4096n]],
+                          [sym("raw_ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119n], -4096n]],
+                          [sym("nsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]],
+                          [
+                            sym("ab"),
+                            sym("i64"),
+                            [sym("if"), [sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                          ],
                           [sym("cidx"), sym("i64"), [sym("and"), sym("tok"), 255n]],
                           [sym("cgen0"), sym("i64"), [sym("shr"), sym("tok"), 8n]]
                         ],
