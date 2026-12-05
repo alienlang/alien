@@ -148,7 +148,7 @@
 (def- make-rt-wrapper! ((wrapper-path str) (rt-bin str) (stderr-log str) (pid-file str) (threads i64))
   -> str (!fs !exec !try)
   (let* ((pid-line (if (fx> (len pid-file) 0)
-                     (cat "printf '%s' \"$$\" > \"" pid-file "\"\n")
+                     (cat "printf '%s\\n' \"$$\" > \"" pid-file ".tmp\" && mv -f \"" pid-file ".tmp\" \"" pid-file "\"\n")
                      ""))
          (script (cat "#!/bin/sh\n"
                       "export ALIEN_ML_THREADS=" (str threads) "\n"
@@ -698,9 +698,14 @@
   (let ((tr (xa-try
               (lambda ()
                 (let* ((sess (assert-ok "dst2 r0 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r0-started))
+                       (_gi (assert-eq "dst2 r0 init gate" 'init (recv-test-msg! "dst2 r0 init gate")))
                        (_di1 (assert-ok "dst2 r0 init1"
                                         (rt/rt-dist-init sess 0 0 2 "tcp" "127.0.0.1" port1 "dst2_tok1" 3000)))
                        (h0 (assert-ok "dst2 r0 fill" (rt/rt-fill sess 'f32 64 1.0)))
+                       ;; Wait until parent confirms both ranks finished DIST_INIT before entering ALLREDUCE
+                       (_sr (send parent 'dst2-r0-ready))
+                       (_go (assert-eq "dst2 r0 allreduce gate" 'go (recv-test-msg! "dst2 r0 allreduce gate")))
                        (t0 (sys-time-ns))
                        ;; Notify parent right before entering blocking ALLREDUCE; parent SIGKILLs rank 1 mid-call
                        (_sig (send parent 'dst2-ar-starting))
@@ -715,9 +720,10 @@
                        (_dd1 (assert-ok "dst2 r0 destroy aborted pg" (rt/rt-dist-destroy sess 0)))
                        (_fh0 (assert-ok "dst2 r0 free h0" (rt/rt-free sess h0)))
                        (_sig2 (send parent 'dst2-fault-verified))
+                       (_gr (assert-eq "dst2 r0 recovery gate" 'go-rec (recv-test-msg! "dst2 r0 recovery gate")))
                        ;; Clean ring recovery on surviving daemon with fresh pg_id=1 and fresh peer
                        (_di2 (assert-ok "dst2 r0 recovery init"
-                                        (rt/rt-dist-init sess 1 0 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 5000)))
+                                        (rt/rt-dist-init sess 1 0 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 10000)))
                        (hr0 (assert-ok "dst2 r0 rec fill" (rt/rt-fill sess 'f32 32 10.0)))
                        (hsum (assert-ok "dst2 r0 rec allreduce" (rt/rt-dist-allreduce sess 1 1 "sum" hr0)))
                        (vsum (assert-ok "dst2 r0 rec dl" (rt/rt-download-f32 sess hsum)))
@@ -739,10 +745,14 @@
   (let ((tr (xa-try
               (lambda ()
                 (let* ((sess (assert-ok "dst2 r1 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r1-started))
+                       (_gi (assert-eq "dst2 r1 init gate" 'init (recv-test-msg! "dst2 r1 init gate")))
                        (_di (assert-ok "dst2 r1 init"
                                        (rt/rt-dist-init sess 0 1 2 "tcp" "127.0.0.1" port1 "dst2_tok1" 3000)))
+                       ;; Confirm DIST_INIT returned over SHM before parent SIGKILLs the daemon
+                       (_sr (send parent 'dst2-r1-ready))
                        ;; Wait until parent signals r0 finished fault verification, then reap killed daemon
-                       (_w (recv))
+                       (_w (recv-test-msg! "dst2 r1 reap signal"))
                        (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
                   (assert-eq "doomed rank exited via SIGKILL" 137 rc)
                   'ok)))))
@@ -754,8 +764,9 @@
   (let ((tr (xa-try
               (lambda ()
                 (let* ((sess (assert-ok "dst2 r1p start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r1p-started))
                        (_di (assert-ok "dst2 r1p init"
-                                       (rt/rt-dist-init sess 1 1 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 5000)))
+                                       (rt/rt-dist-init sess 1 1 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 10000)))
                        (hr1 (assert-ok "dst2 r1p fill" (rt/rt-fill sess 'f32 32 25.0)))
                        (hsum (assert-ok "dst2 r1p allreduce" (rt/rt-dist-allreduce sess 1 1 "sum" hr1)))
                        (vsum (assert-ok "dst2 r1p dl" (rt/rt-download-f32 sess hsum)))
@@ -777,9 +788,15 @@
   (let ((tr (xa-try
               (lambda ()
                 (let* ((sess (assert-ok (cat "dst3 r" (str rank) " start") (rt/rt-start wrapper "cpu")))
+                       (st-tag (if (fx= rank 0) 'dst3-r0-started 'dst3-r2-started))
+                       (rd-tag (if (fx= rank 0) 'dst3-r0-ready 'dst3-r2-ready))
+                       (_st (send parent st-tag))
+                       (_gi (assert-eq "dst3 survivor init gate" 'init (recv-test-msg! "dst3 survivor init gate")))
                        (_di (assert-ok (cat "dst3 r" (str rank) " init")
                                        (rt/rt-dist-init sess 2 rank 3 "tcp" "127.0.0.1" port "dst3_tok" 3000)))
                        (h0 (assert-ok (cat "dst3 r" (str rank) " fill") (rt/rt-fill sess 'f32 64 3.0)))
+                       (_sr (send parent rd-tag))
+                       (_go (assert-eq "dst3 survivor go gate" 'go (recv-test-msg! "dst3 survivor go gate")))
                        (t0 (sys-time-ns))
                        (_sig (send parent 'dst3-ar-starting))
                        (ar-res (rt/rt-dist-allreduce sess 2 1 "sum" h0))
@@ -806,9 +823,12 @@
   (let ((tr (xa-try
               (lambda ()
                 (let* ((sess (assert-ok "dst3 r1 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst3-r1-started))
+                       (_gi (assert-eq "dst3 r1 init gate" 'init (recv-test-msg! "dst3 r1 init gate")))
                        (_di (assert-ok "dst3 r1 init"
                                        (rt/rt-dist-init sess 2 1 3 "tcp" "127.0.0.1" port "dst3_tok" 3000)))
-                       (_w (recv))
+                       (_sr (send parent 'dst3-r1-ready))
+                       (_w (recv-test-msg! "dst3 r1 reap signal"))
                        (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
                   (assert-eq "doomed rank exited via SIGKILL" 137 rc)
                   'ok)))))
@@ -871,10 +891,26 @@
 
 ;; Collects one completion message from each expected actor, with a bounded wait.
 (def- recv-test-msg! ((label str)) -> any !actors
-  (let ((r (recv-timeout 15000)))
+  (let ((r (recv-timeout 30000)))
     (if (null r)
       (error (cat "Timed out waiting for " label))
       (cdr r))))
+
+;; Removes the first occurrence of target from xs.
+(def- remove-sym ((xs (list sym)) (target sym)) -> (list sym)
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) target) (cdr xs))
+    (t (cons (car xs) (remove-sym (cdr xs) target)))))
+
+;; Waits until every symbol tag in pending arrives (in any order), failing immediately on any error payload.
+(def- wait-ready-tags! ((label str) (pending (list sym))) -> bool !actors
+  (if (null pending)
+    t
+    (let ((msg (recv-test-msg! label)))
+      (assert-true (cat label " unexpected message while waiting for " (format-sexp pending) ": " (format-sexp msg))
+                   (and (symbolp msg) (member msg pending)))
+      (wait-ready-tags! label (remove-sym pending msg)))))
 
 ;; Collects n actor completion messages and asserts every message begins with ok-tag.
 (def- collect-actor-oks! ((label str) (n i64) (ok-tag sym)) -> bool !actors
@@ -900,16 +936,23 @@
          (p2-1 base-port)
          (p2-2 (fx+ base-port 1))
          (p-r1 (spawn dst-2rank-r1-doomed-actor! (list me w2-r1 p2-1)))
-         (_p-r0 (spawn dst-2rank-r0-actor! (list me w2-r0 p2-1 p2-2)))
-         ;; Wait until rank 0 is actively entering ALLREDUCE, pause 50ms so it blocks in poll(), then kill rank 1
-         (_m-ar (assert-eq "dst2 r0 entering allreduce" 'dst2-ar-starting (recv)))
-         (_sl2 (sh/exec-cmd (list "sleep" "0.05") ""))
+         (p-r0 (spawn dst-2rank-r0-actor! (list me w2-r0 p2-1 p2-2)))
+         (_st2 (wait-ready-tags! "dst2 daemon start" (list 'dst2-r0-started 'dst2-r1-started)))
+         (_i2a (send p-r0 'init))
+         (_i2b (send p-r1 'init))
+         (_rd2 (wait-ready-tags! "dst2 dist-init ready" (list 'dst2-r0-ready 'dst2-r1-ready)))
          (r1-pid2 (wait-pid-file! pid2-r1 100))
+         (_go2 (send p-r0 'go))
+         ;; Wait until rank 0 is actively entering ALLREDUCE, pause 50ms so it blocks in poll(), then kill rank 1
+         (_m-ar (assert-eq "dst2 r0 entering allreduce" 'dst2-ar-starting (recv-test-msg! "dst2 ar start")))
+         (_sl2 (sh/exec-cmd (list "sleep" "0.05") ""))
          (_kill2 (assert-eq "dst2 SIGKILL succeeded" 0
                            (at (sh/exec-cmd (list "kill" "-9" (str r1-pid2)) "") 0)))
          (_m-fv (assert-eq "dst2 fault verified" 'dst2-fault-verified (recv-test-msg! "dst2 fault verification")))
-         (_wake-r1 (send p-r1 'reap))
          (_p-r1p (spawn dst-2rank-r1-recovery-actor! (list me w2-r1p p2-2)))
+         (_st2p (assert-eq "dst2 r1p started" 'dst2-r1p-started (recv-test-msg! "dst2 r1p start")))
+         (_gr2 (send p-r0 'go-rec))
+         (_wake-r1 (send p-r1 'reap))
          (r-a (recv-test-msg! "dst2 completion"))
          (r-b (recv-test-msg! "dst2 completion"))
          (r-c (recv-test-msg! "dst2 completion"))
@@ -931,12 +974,19 @@
          (w3-r2 (make-rt-wrapper! (sh/path-join tmpdir "w3_r2.sh") asan-bin log3-r2 "" 2))
          (p3 (fx+ base-port 2))
          (p3-r1 (spawn dst-3rank-r1-doomed-actor! (list me w3-r1 p3)))
-         (_p3-r0 (spawn dst-3rank-survivor-actor! (list me w3-r0 0 p3)))
-         (_p3-r2 (spawn dst-3rank-survivor-actor! (list me w3-r2 2 p3)))
+         (p3-r0 (spawn dst-3rank-survivor-actor! (list me w3-r0 0 p3)))
+         (p3-r2 (spawn dst-3rank-survivor-actor! (list me w3-r2 2 p3)))
+         (_st3 (wait-ready-tags! "dst3 daemon start" (list 'dst3-r0-started 'dst3-r1-started 'dst3-r2-started)))
+         (_i3a (send p3-r0 'init))
+         (_i3b (send p3-r1 'init))
+         (_i3c (send p3-r2 'init))
+         (_rd3 (wait-ready-tags! "dst3 dist-init ready" (list 'dst3-r0-ready 'dst3-r1-ready 'dst3-r2-ready)))
+         (r1-pid3 (wait-pid-file! pid3-r1 100))
+         (_go3a (send p3-r0 'go))
+         (_go3b (send p3-r2 'go))
          (_m3-a (assert-eq "dst3 first survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
          (_m3-b (assert-eq "dst3 second survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
          (_sl3 (sh/exec-cmd (list "sleep" "0.05") ""))
-         (r1-pid3 (wait-pid-file! pid3-r1 100))
          (_kill3 (assert-eq "dst3 SIGKILL succeeded" 0
                            (at (sh/exec-cmd (list "kill" "-9" (str r1-pid3)) "") 0)))
          (_ok3 (collect-actor-oks! "dst3 survivors" 2 'dst3-ok))

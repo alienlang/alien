@@ -487,18 +487,24 @@
 ;; Renders tensor.aln as C++20 and checks the 08a5bbe fixes. Struct Tensor may be forward-declared or
 ;; fully defined, but it must precede the first prototype that names it (the original compile error).
 (def- test-cpp-renderer-fixes () -> bool (!fs !fs-ro !exec !try)
-  (let* ((out-p "/tmp/alien_r2_tensor_render.hpp")
-         (r (sh/exec-cmd (list "./build/alien-render" "--lang" "cpp"
-                               "--file" "lib/exp/ml/tensor.aln" "--out" out-p) ""))
-         (_rc (assert-eq "alien-render --lang cpp succeeds" 0 (at r 0)))
-         (txt (sh/read-file-or out-p ""))
-         (_i1 (assert-true "emits #include <cstddef>" (s/contains txt "#include <cstddef>")))
-         (_i2 (assert-true "uses std::size_t in std::hash" (s/contains txt "std::size_t operator()")))
-         (decl (first-index txt (list "\nstruct Tensor;" "\nstruct Tensor {") -1))
-         (proto (string-find txt "[[nodiscard]] Tensor tensor_full(" 0))
-         (_i3 (assert-true "declares struct Tensor before the tensor_full prototype"
-                (and (fx>= decl 0) (fx>= proto 0) (fx< decl proto)))))
-    t))
+  (let* ((tmpd (sh/mktemp-dir "alien-r2-tensor-render"))
+         (_td (assert-true "mktemp-dir for r2-9" (and (stringp tmpd) (fx> (len tmpd) 0))))
+         (out-p (sh/path-join tmpd "tensor_render.hpp"))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((r (sh/exec-cmd (list "./build/alien-render" "--lang" "cpp"
+                                              "--file" "lib/exp/ml/tensor.aln" "--out" out-p) ""))
+                        (_rc (assert-eq "alien-render --lang cpp succeeds" 0 (at r 0)))
+                        (txt (sh/read-file-or out-p ""))
+                        (_i1 (assert-true "emits #include <cstddef>" (s/contains txt "#include <cstddef>")))
+                        (_i2 (assert-true "uses std::size_t in std::hash" (s/contains txt "std::size_t operator()")))
+                        (decl (first-index txt (list "\nstruct Tensor;" "\nstruct Tensor {") -1))
+                        (proto (string-find txt "[[nodiscard]] Tensor tensor_full(" 0))
+                        (_i3 (assert-true "declares struct Tensor before the tensor_full prototype"
+                               (and (fx>= decl 0) (fx>= proto 0) (fx< decl proto)))))
+                   t))))
+         (_rm (sh/rm-rf tmpd)))
+    (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 10: perf(ml) 9e480be regressions (copy_strided, AVX-512 tanh, exp2f, inline RPC)
