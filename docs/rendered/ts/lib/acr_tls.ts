@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 422 fns, 12 structs | 63 effectful]
+// [Alien pure view (ts) | 423 fns, 12 structs | 64 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -81,7 +81,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as acr_net from "./acr_net";
 
 export namespace acr_tls {
-  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -7436,12 +7436,21 @@ export namespace acr_tls {
     return tlsReadLoop(conn, tlsDeadline(timeoutMs), null, 0n, -1n, 32n);
   }
 
+  /**
+   * Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+   * pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
+   */
+  /** @caps !io */
+  export function acrTlsCloseNotify(conn: TLSConnection): boolean {
+    const client = tlsconnectionClient(conn);
+    return al_bool((!(tlsWriteEnc(tlsconnectionFd(conn), (al_truthy(client) ? tlsconnectionCKey(conn) : tlsconnectionSKey(conn)), (al_truthy(client) ? tlsconnectionCIv(conn) : tlsconnectionSIv(conn)), tlsWriteSeq(conn), 21n, bytesU16Be(256n)) === null)));
+  }
+
   /** Send close_notify when the write sequence is still usable, then release the socket once. */
   /** @caps !io */
   export function acrTlsClose(conn: TLSConnection): boolean {
     const fd = tlsconnectionFd(conn);
-    const client = tlsconnectionClient(conn);
-    tlsWriteEnc(fd, (al_truthy(client) ? tlsconnectionCKey(conn) : tlsconnectionSKey(conn)), (al_truthy(client) ? tlsconnectionCIv(conn) : tlsconnectionSIv(conn)), tlsWriteSeq(conn), 21n, bytesU16Be(256n));
+    acrTlsCloseNotify(conn);
     return acrTcpClose(fd);
   }
 

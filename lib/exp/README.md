@@ -348,7 +348,7 @@ Zero-dependency RFC 8949 CBOR codec with Core Deterministic Encoding and diagnos
 
 ### `exp.msgpack` ([`msgpack.aln`](msgpack.aln))
 
-Pure MessagePack v5 with no external dependencies. `mp-decode` reads exactly one value; `mp-decode-stream` reads concatenated values under one budget. Both return `Ok` or `Err`. Use the checked constructors (such as `mp-int`, `mp-array`, and `mp-timestamp`) to build opaque values for `mp-encode`.
+Pure MessagePack v5 with no external dependencies. `mp-decode` reads exactly one value; `mp-decode-stream` reads concatenated values under one budget. Both return `Ok` or `Err`. Use the checked constructors (such as `mp-int`, `mp-array`, and `mp-timestamp`) to build opaque values for `mp-encode`. `mp-kind` names a value's variant and returns `'invalid` (rather than raising) for a forged vector.
 
 - Integers cover `INT64_MIN..UINT64_MAX`; timestamps use the shortest 32-, 64-, or 96-bit layout. Decoded floats and explicit bit constructors preserve width and NaN payloads. `mp-float` chooses the smallest width that represents a native finite float exactly.
 - The default caps are 128 container levels, 200,000 nodes and 64 MiB. `mp-opts depth items bytes` and `mpopts-with-*` clamp exact integers. Text is RFC 3629 UTF-8 by default. Duplicate checks distinguish types and float bit patterns, and treat the order of map-valued keys as significant.
