@@ -1323,17 +1323,17 @@
 ;; 3. Real NVIDIA ptxas (CUDA 12.0 & 13.3) + nvdisasm SASS Gate
 ;; ---------------------------------------------------------------------------
 
-;; Return path to CUDA 12.0 ptxas binary.
-(def cuda12-ptxas-path ()
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+;; Return path to CUDA 12 ptxas binary (ALIEN_ML_PTXAS12 or /usr/local/cuda-12/bin/ptxas).
+(def cuda12-ptxas-path () !exec
+  (sh/getenv-or "ALIEN_ML_PTXAS12" "/usr/local/cuda-12.0/bin/ptxas"))
 
-;; Return path to CUDA 13.3 ptxas binary.
-(def cuda13-ptxas-path ()
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
+;; Return path to CUDA 13 ptxas binary (ALIEN_ML_PTXAS or /usr/local/cuda/bin/ptxas).
+(def cuda13-ptxas-path () !exec
+  (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda/bin/ptxas"))
 
-;; Return path to CUDA 13.3 nvdisasm binary.
-(def cuda13-nvdisasm-path ()
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/nvdisasm")
+;; Return path to CUDA nvdisasm binary (ALIEN_ML_NVDISASM or /usr/local/cuda/bin/nvdisasm).
+(def cuda13-nvdisasm-path () !exec
+  (sh/getenv-or "ALIEN_ML_NVDISASM" "/usr/local/cuda/bin/nvdisasm"))
 
 ;; Return t iff bin is a non-nil path to an executable file.
 (def exe-path-p (bin) !fs-ro

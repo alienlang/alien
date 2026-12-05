@@ -113,7 +113,7 @@ Do not modify input files while a reader is open.
 | **Distributed Safety** | Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout | Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED` |
 | **Buffer Reuse & Memory Safety** | Caching allocator + manual `del`/in-place ops (aliasing hazards) | Whole-graph `:donate` liveness analysis + `pytree_uniq` static/dynamic linear ownership (`ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, `ERR_USE_AFTER_DONATE`) + generation-tagged handles (`ERR_STALE_HANDLE`) + `with-ml-epoch` deterministic cleanup + transactional rollback |
 | **Weight Interchange** | Native `.safetensors`, HuggingFace Hub, massive pretrained ecosystem | Strict `.safetensors` read/write (duplicate-key & overlap rejecting, `"__metadata__"` compatible with PyTorch/HF), HuggingFace GPT-2 & Llama-3/Qwen loaders, byte-level BPE, KV-cache, and LoRA |
-| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), FlashAttention-2, GPU PagedAttention & W4/W8 Turbo quant, CUDA Graphs, 4-GPU NCCL P2P/1F1B/AllToAll, POSIX SHM SPSC Ring IPC, AVX-512F CPU microkernels (see [Measured CPU Benchmarks](#measured-cpu-benchmarks-devvm49050-amd-epyc-genoa-avx-512f)), full M9 LLM serving & closed-loop RLVR; no Hopper `wgmma`/`tcgen05` or multi-node InfiniBand RDMA yet |
+| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), FlashAttention-2, GPU PagedAttention & W4/W8 Turbo quant, CUDA Graphs, 4-GPU NCCL P2P/1F1B/AllToAll, POSIX SHM SPSC Ring IPC, AVX-512F CPU microkernels (see [Measured CPU Benchmarks](#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f)), full M9 LLM serving & closed-loop RLVR; no Hopper `wgmma`/`tcgen05` or multi-node InfiniBand RDMA yet |
 
 ---
 
@@ -1328,7 +1328,7 @@ Generate a signed, machine-readable JSON verification certificate in one command
 
 Across Perf Swarm Round 1 (`9e480be`), M7R2 (`aaebe95`), and the M9 RecSys stack (`568e3b3`), Alien-ML's C11 CPU runtime (`ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`) and compiler passes (`lib/exp/ml/{cpu_emit,bpe,flash_attn,fuse,runtime}.aln`) received AVX-512F and AVX2/F16C microkernels, inline batched RPC, fast strided copies, vectorized fusion codegen, and byte-preserving `CONCAT2` KV-cache updates.
 
-### Measured CPU Benchmarks (`devvm49050`, AMD EPYC Genoa AVX-512F)
+### Measured CPU Benchmarks (AMD EPYC Genoa AVX-512F)
 
 Memory columns below report two different metrics: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
 
@@ -1394,7 +1394,7 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 ### Measured M9 Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
 
-- **Quantized Inference, Radix Prefix Cache, CoW Fork & Speculative Decode (`bench/ml/bench_infer.aln`)**: See the auto-generated table in [Measured CPU Benchmarks](#measured-cpu-benchmarks-devvm49050-amd-epyc-genoa-avx-512f) for current FP32 / `Q8_0` / `Q8_VNNI` / `Q4_G32` decode latencies, weight footprint, radix prefix cache speedup, CoW fork rollouts, and speculative decode (where greedy token parity against FP32 is verified).
+- **Quantized Inference, Radix Prefix Cache, CoW Fork & Speculative Decode (`bench/ml/bench_infer.aln`)**: See the auto-generated table in [Measured CPU Benchmarks](#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) for current FP32 / `Q8_0` / `Q8_VNNI` / `Q4_G32` decode latencies, weight footprint, radix prefix cache speedup, CoW fork rollouts, and speculative decode (where greedy token parity against FP32 is verified).
 - **Closed-Loop Online RLVR (`examples/ml/rlvr_loop_demo.aln`)**: Baseline `0.563` -> **Post-RLVR `0.875` (`+0.313` reward gain)** over 12 online GRPO + Schulman `k3` KL steps, `fork_shared = 3`, `adapter_ver = 1..13`, **0 bytes serialized to disk**, exact live train-serve LoRA parity (`0` skew), `active_handles = 0`.
 
 ```bash
@@ -1426,14 +1426,14 @@ The Phase 2 GPU stack integrates **11 self-contained built-in CUDA PTX 7.0/7.1 m
 
 ### Hardware-Certification Boundary (Read First)
 
-Be clear about what is already verified on CPU-only devservers vs. what requires a physical NVIDIA GPU:
+Be clear about what is already verified on CPU-only hosts vs. what requires a physical NVIDIA GPU:
 
-- **Verified on CPU-only devservers**:
+- **Verified on CPU-only hosts**:
   - Real NVIDIA `ptxas` compilation (`sm_80` PTX 7.0 and `sm_90` PTX 7.8, 0 errors, 0 bytes spills) + `nvdisasm` SASS inspection.
   - Bit-for-bit emitter faithfulness (`ptx_interp(ptx_emit(ir)) == simt_sim(ir)`).
   - C11 runtime daemon under `-fsanitize=address,undefined` with fatal UBSan reports (0 leaks, 0 UB), and the daemon plus all three GPU mocks built that way so clang's `-fsanitize=function` checks every CUDA Driver, `cuBLAS`, and `NCCL` call against the shared `ext/ml/rt_device_abi.h` types.
   - Exact CUDA Driver, `cuBLAS`, and `NCCL` ABI call sequences via `mock_libcuda.so`, `mock_libcublas.so`, and `mock_libnccl.so` (`ALIEN_ML_ALLOW_MOCK=1`).
-- **Requires physical silicon (`sm_80+` GPU host, e.g. `devvm22069`)**:
+- **Requires physical silicon (`sm_80+` NVIDIA GPU host)**:
   - Real driver PTX JIT (`cuModuleLoadDataEx`), real GPU VRAM execution, live `cuBLAS` numerical throughput, and live NVLink/PCIe `libnccl.so.2` multi-GPU collectives.
 
 ### Step-by-Step Live Silicon Runbook

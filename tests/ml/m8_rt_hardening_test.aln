@@ -117,12 +117,10 @@
 
 ;; Resolve the sanitizer compiler, honoring a local override before checking installed Clang.
 (def- resolve-sanitizer-cc! () -> str (!fs-ro !exec)
-  (let* ((override (sh/getenv-or "ALIEN_ML_SANITIZER_CC" ""))
-         (bundled "/usr/local/fbcode/platform010/bin/clang.par")
-         (cc (cond
-               ((fx> (len override) 0) override)
-               ((and (sh/file-p bundled) (sh/exec-p bundled)) bundled)
-               (t (sh/which "clang")))))
+  (let* ((override (sh/getenv-or "ALIEN_ML_SANITIZER_CC" (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+         (cc (if (and (fx> (len override) 0) (sh/file-p override) (sh/exec-p override))
+               override
+               (sh/which "clang"))))
     (assert-true "use Clang with sanitizer runtimes or set ALIEN_ML_SANITIZER_CC"
                  (and (stringp cc) (sh/file-p cc) (sh/exec-p cc)))
     cc))
