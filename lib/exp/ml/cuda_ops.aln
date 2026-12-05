@@ -51,6 +51,27 @@
           cast-body-expr)
 
   ;; ---------------------------------------------------------------------------
+  ;; Module-private AST builder macros (Tier-1 cacheable, pure, flat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a nested (fma x (fma x ... c_n c_{n-1}) ... c_0) Horner polynomial AST expression.
+  (defmacro horner-fma (x coeffs)
+    (let ((go (lambda (self acc cs)
+                (if (null cs)
+                  acc
+                  (self self (list 'list ''fma (list 'quote x) acc (car cs)) (cdr cs))))))
+      (go go (car coeffs) (cdr coeffs))))
+
+  ;; Builds a nested Alien-S-GPU (list 'if cond then else) chain from ((cond then) ...) and final else.
+  (defmacro ast-if-chain (clauses else-expr)
+    (let ((go (lambda (self xs)
+                (if (null xs)
+                  else-expr
+                  (let ((c (car xs)))
+                    (list 'list ''if (car c) (car (cdr c)) (self self (cdr xs))))))))
+      (go go clauses)))
+
+  ;; ---------------------------------------------------------------------------
   ;; Block size constants, grid launch helpers, and dtype/op predicates
   ;; ---------------------------------------------------------------------------
 
@@ -286,69 +307,48 @@
   (def- exp-expr ((dt sym) (arg any)) -> any
     (if (eq dt 'f32)
       (list 'exp2-approx (list '* arg 1.4426950408889634))
-      (list 'let*
-            (list (list 'ex_x 'f64 arg)
-                  '(ex_out f64 0.0))
-            '(if (not (= ex_x ex_x))
-               (set! ex_out ex_x)
-               (if (> ex_x 709.782712893384)
-                 (set! ex_out (/ 1.0 0.0))
-                 (if (< ex_x -745.1332191019412)
-                   (set! ex_out 0.0)
-                   (let* ((inv_ln2 f64 1.4426950408889634)
-                          (ln2_hi f64 0.6931471803691238)
-                          (ln2_lo f64 1.9082149292705877e-10)
-                          (scaled f64 (* ex_x inv_ln2))
-                          (k i32 (cast i32 (if (>= scaled 0.0) (+ scaled 0.5) (- scaled 0.5))))
-                          (kf f64 (cast f64 k))
-                          (r f64 (fma kf -1.9082149292705877e-10 (fma kf -0.6931471803691238 ex_x)))
-                          (p f64 (fma r
-                                   (fma r
-                                     (fma r
-                                       (fma r
-                                         (fma r
-                                           (fma r
-                                             (fma r
-                                               (fma r
-                                                 (fma r
-                                                   (fma r
-                                                     (fma r
-                                                       (fma r
-                                                         (fma r 1.6059043836821613e-10 2.08767569878681e-9)
-                                                         2.505210838544172e-8)
-                                                       2.7557319223985893e-7)
-                                                     2.755731922398589e-6)
-                                                   2.48015873015873e-5)
-                                                 0.0001984126984126984)
-                                               0.001388888888888889)
-                                             0.008333333333333333)
-                                           0.041666666666666664)
-                                         0.16666666666666666)
-                                       0.5)
-                                     1.0)
-                                   1.0))
-                          (k1 i32 (/ k 2))
-                          (k2 i32 (- k k1))
-                          (s1 f64 1.0)
-                          (b1 f64 (if (>= k1 0) 2.0 0.5))
-                          (e1 i32 (abs k1))
-                          (s2 f64 1.0)
-                          (b2 f64 (if (>= k2 0) 2.0 0.5))
-                          (e2 i32 (abs k2)))
-                     (while (> e1 0)
-                       (if (!= (bit-and e1 1) 0)
-                         (set! s1 (* s1 b1)))
-                       (set! e1 (shr e1 1))
-                       (if (> e1 0)
-                         (set! b1 (* b1 b1))))
-                     (while (> e2 0)
-                       (if (!= (bit-and e2 1) 0)
-                         (set! s2 (* s2 b2)))
-                       (set! e2 (shr e2 1))
-                       (if (> e2 0)
-                         (set! b2 (* b2 b2))))
-                     (set! ex_out (* (* p s1) s2))))))
-            'ex_out)))
+      (let ((p-ast (horner-fma r (1.6059043836821613e-10 2.08767569878681e-9 2.505210838544172e-8
+                                  2.7557319223985893e-7 2.755731922398589e-6 2.48015873015873e-5
+                                  0.0001984126984126984 0.001388888888888889 0.008333333333333333
+                                  0.041666666666666664 0.16666666666666666 0.5 1.0 1.0))))
+        (list 'let*
+              (list (list 'ex_x 'f64 arg)
+                    '(ex_out f64 0.0))
+              (ast-if-chain
+                (('(not (= ex_x ex_x)) '(set! ex_out ex_x))
+                 ('(> ex_x 709.782712893384) '(set! ex_out (/ 1.0 0.0)))
+                 ('(< ex_x -745.1332191019412) '(set! ex_out 0.0)))
+                (list 'let*
+                      (list '(inv_ln2 f64 1.4426950408889634)
+                            '(ln2_hi f64 0.6931471803691238)
+                            '(ln2_lo f64 1.9082149292705877e-10)
+                            '(scaled f64 (* ex_x inv_ln2))
+                            '(k i32 (cast i32 (if (>= scaled 0.0) (+ scaled 0.5) (- scaled 0.5))))
+                            '(kf f64 (cast f64 k))
+                            '(r f64 (fma kf -1.9082149292705877e-10 (fma kf -0.6931471803691238 ex_x)))
+                            (list 'p 'f64 p-ast)
+                            '(k1 i32 (/ k 2))
+                            '(k2 i32 (- k k1))
+                            '(s1 f64 1.0)
+                            '(b1 f64 (if (>= k1 0) 2.0 0.5))
+                            '(e1 i32 (abs k1))
+                            '(s2 f64 1.0)
+                            '(b2 f64 (if (>= k2 0) 2.0 0.5))
+                            '(e2 i32 (abs k2)))
+                      '(while (> e1 0)
+                         (if (!= (bit-and e1 1) 0)
+                           (set! s1 (* s1 b1)))
+                         (set! e1 (shr e1 1))
+                         (if (> e1 0)
+                           (set! b1 (* b1 b1))))
+                      '(while (> e2 0)
+                         (if (!= (bit-and e2 1) 0)
+                           (set! s2 (* s2 b2)))
+                         (set! e2 (shr e2 1))
+                         (if (> e2 0)
+                           (set! b2 (* b2 b2))))
+                      '(set! ex_out (* (* p s1) s2))))
+              'ex_out))))
 
   ;; Builds one binary-search normalization step for f64 log(x) at exponent step p.
   (def- log-f64-norm-step ((p i64)) -> (list any)
@@ -364,85 +364,51 @@
                     (list 'set! 'lg_m (list '* 'lg_m hi))
                     (list 'set! 'lg_e (list '- 'lg_e p)))))))
 
+  ;; Concatenates binary-search normalization steps for all exponent steps ps followed by tail.
+  (def- log-f64-norm-steps ((ps (list i64)) (tail (list any))) -> (list any)
+    (if (null ps)
+      tail
+      (append (log-f64-norm-step (car ps)) (log-f64-norm-steps (cdr ps) tail))))
+
   ;; Builds an Alien-S-GPU expression computing log(arg) for f32 (log2-approx) or f64 (exact range reduction + atanh series).
   (def- log-expr ((dt sym) (arg any)) -> any
     (if (eq dt 'f32)
       (list '* (list 'log2-approx arg) 0.6931471805599453)
       (let* ((p512 (f64-pow2 512))
              (m512 (f64-pow2 -512))
+             (tail-stmts
+               (list '(if (>= lg_m 2.0) (progn (set! lg_m (* lg_m 0.5)) (set! lg_e (+ lg_e 1))))
+                     '(if (< lg_m 1.0) (progn (set! lg_m (* lg_m 2.0)) (set! lg_e (- lg_e 1))))
+                     '(if (> lg_m 1.4142135623730951) (progn (set! lg_m (* lg_m 0.5)) (set! lg_e (+ lg_e 1))))))
              (norm-stmts
-               (append
-                 (list (list 'if (list '< 'lg_m m512)
-                             (list 'progn
-                                   (list 'set! 'lg_m (list '* 'lg_m p512))
-                                   '(set! lg_e (- lg_e 512)))))
-                 (append
-                   (log-f64-norm-step 512)
-                   (append
-                     (log-f64-norm-step 256)
-                     (append
-                       (log-f64-norm-step 128)
-                       (append
-                         (log-f64-norm-step 64)
-                         (append
-                           (log-f64-norm-step 32)
-                           (append
-                             (log-f64-norm-step 16)
-                             (append
-                               (log-f64-norm-step 8)
-                               (append
-                                 (log-f64-norm-step 4)
-                                 (append
-                                   (log-f64-norm-step 2)
-                                   (list
-                                     '(if (>= lg_m 2.0)
-                                        (progn
-                                          (set! lg_m (* lg_m 0.5))
-                                          (set! lg_e (+ lg_e 1))))
-                                     '(if (< lg_m 1.0)
-                                        (progn
-                                          (set! lg_m (* lg_m 2.0))
-                                          (set! lg_e (- lg_e 1))))
-                                     '(if (> lg_m 1.4142135623730951)
-                                        (progn
-                                          (set! lg_m (* lg_m 0.5))
-                                          (set! lg_e (+ lg_e 1))))))))))))))))
+               (cons (list 'if (list '< 'lg_m m512)
+                           (list 'progn
+                                 (list 'set! 'lg_m (list '* 'lg_m p512))
+                                 '(set! lg_e (- lg_e 512))))
+                     (log-f64-norm-steps '(512 256 128 64 32 16 8 4 2) tail-stmts)))
              (finish-stmt
-               '(let* ((u f64 (/ (- lg_m 1.0) (+ lg_m 1.0)))
-                       (u2 f64 (* u u))
-                       (poly f64 (fma u2
-                                   (fma u2
-                                     (fma u2
-                                       (fma u2
-                                         (fma u2
-                                           (fma u2
-                                             (fma u2
-                                               (fma u2 0.058823529411764705 0.06666666666666667)
-                                               0.07692307692307693)
-                                             0.09090909090909091)
-                                           0.1111111111111111)
-                                         0.14285714285714285)
-                                       0.2)
-                                     0.3333333333333333)
-                                   1.0))
-                       (ln_m f64 (* (* 2.0 u) poly))
-                       (ef f64 (cast f64 lg_e)))
-                  (set! lg_out (fma ef 0.6931471803691238
-                                    (fma ef 1.9082149292705877e-10 ln_m))))))
+               (list 'let*
+                     (list '(u f64 (/ (- lg_m 1.0) (+ lg_m 1.0)))
+                           '(u2 f64 (* u u))
+                           (list 'poly 'f64
+                                 (horner-fma u2 (0.058823529411764705 0.06666666666666667 0.07692307692307693
+                                                 0.09090909090909091 0.1111111111111111 0.14285714285714285
+                                                 0.2 0.3333333333333333 1.0)))
+                           '(ln_m f64 (* (* 2.0 u) poly))
+                           '(ef f64 (cast f64 lg_e)))
+                     '(set! lg_out (fma ef 0.6931471803691238
+                                        (fma ef 1.9082149292705877e-10 ln_m))))))
         (list 'let*
               (list (list 'lg_x 'f64 arg)
                     '(lg_out f64 0.0))
-              (list 'if '(not (= lg_x lg_x))
-                    '(set! lg_out lg_x)
-                    (list 'if '(< lg_x 0.0)
-                          '(set! lg_out (/ 0.0 0.0))
-                          (list 'if '(= lg_x 0.0)
-                                '(set! lg_out (/ -1.0 0.0))
-                                (list 'if '(> lg_x 1.7976931348623157e308)
-                                      '(set! lg_out lg_x)
-                                      (cons 'let*
-                                            (cons '((lg_m f64 lg_x) (lg_e i32 0))
-                                                  (append norm-stmts (list finish-stmt))))))))
+              (ast-if-chain
+                (('(not (= lg_x lg_x)) '(set! lg_out lg_x))
+                 ('(< lg_x 0.0) '(set! lg_out (/ 0.0 0.0)))
+                 ('(= lg_x 0.0) '(set! lg_out (/ -1.0 0.0)))
+                 ('(> lg_x 1.7976931348623157e308) '(set! lg_out lg_x)))
+                (cons 'let*
+                      (cons '((lg_m f64 lg_x) (lg_e i32 0))
+                            (append norm-stmts (list finish-stmt)))))
               'lg_out))))
 
   ;; Builds an Alien-S-GPU expression computing sin(arg) or cos(arg) via pi/2 Cody-Waite reduction and Horner polynomial.
@@ -452,73 +418,37 @@
            (npio2-3 (if (eq dt 'f32) -7.549789948768648e-8 -2.0222662487959506e-21))
            (max-arg (if (eq dt 'f32) 1000000.0 100000000.0))
            (sin-poly
-             (if (eq dt 'f32)
-               '(* tr_r (fma tr_r2
-                          (fma tr_r2
-                            (fma tr_r2
-                              (fma tr_r2 2.755731922398589e-6 -0.0001984126984126984)
-                              0.008333333333333333)
-                            -0.16666666666666666)
-                          1.0))
-               '(* tr_r (fma tr_r2
-                          (fma tr_r2
-                            (fma tr_r2
-                              (fma tr_r2
-                                (fma tr_r2
-                                  (fma tr_r2
-                                    (fma tr_r2 -7.647163731819816e-13 1.6059043836821613e-10)
-                                    -2.505210838544172e-8)
-                                  2.755731922398589e-6)
-                                -0.0001984126984126984)
-                              0.008333333333333333)
-                            -0.16666666666666666)
-                          1.0))))
+             (list '* 'tr_r
+                   (if (eq dt 'f32)
+                     (horner-fma tr_r2 (2.755731922398589e-6 -0.0001984126984126984 0.008333333333333333 -0.16666666666666666 1.0))
+                     (horner-fma tr_r2 (-7.647163731819816e-13 1.6059043836821613e-10 -2.505210838544172e-8
+                                        2.755731922398589e-6 -0.0001984126984126984 0.008333333333333333 -0.16666666666666666 1.0)))))
            (cos-poly
              (if (eq dt 'f32)
-               '(fma tr_r2
-                  (fma tr_r2
-                    (fma tr_r2
-                      (fma tr_r2 2.48015873015873e-5 -0.001388888888888889)
-                      0.041666666666666664)
-                    -0.5)
-                  1.0)
-               '(fma tr_r2
-                  (fma tr_r2
-                    (fma tr_r2
-                      (fma tr_r2
-                        (fma tr_r2
-                          (fma tr_r2
-                            (fma tr_r2
-                              (fma tr_r2 4.779477332387385e-14 -1.1470745597729725e-11)
-                              2.08767569878681e-9)
-                            -2.7557319223985893e-7)
-                          2.48015873015873e-5)
-                        -0.001388888888888889)
-                      0.041666666666666664)
-                    -0.5)
-                  1.0)))
+               (horner-fma tr_r2 (2.48015873015873e-5 -0.001388888888888889 0.041666666666666664 -0.5 1.0))
+               (horner-fma tr_r2 (4.779477332387385e-14 -1.1470745597729725e-11 2.08767569878681e-9
+                                  -2.7557319223985893e-7 2.48015873015873e-5 -0.001388888888888889 0.041666666666666664 -0.5 1.0))))
            (q-expr (if is-cos '(bit-and (+ tr_k 1) 3) '(bit-and tr_k 3))))
       (list 'let*
             (list (list 'tr_x dt arg)
                   (list 'tr_out dt 0.0))
-            (list 'if '(not (= tr_x tr_x))
-                  '(set! tr_out tr_x)
-                  (list 'if (list '> '(abs tr_x) max-arg)
-                        '(set! tr_out (/ 0.0 0.0))
-                        (list 'let*
-                              (list (list 'tr_s dt '(* tr_x 0.6366197723675814))
-                                    '(tr_k i32 (cast i32 (if (>= tr_s 0.0) (+ tr_s 0.5) (- tr_s 0.5))))
-                                    (list 'tr_kf dt (list 'cast dt 'tr_k))
-                                    (list 'tr_r dt
-                                          (list 'fma 'tr_kf npio2-3
-                                                (list 'fma 'tr_kf npio2-2
-                                                      (list 'fma 'tr_kf npio2-1 'tr_x))))
-                                    (list 'tr_r2 dt '(* tr_r tr_r))
-                                    (list 'tr_sin dt sin-poly)
-                                    (list 'tr_cos dt cos-poly)
-                                    (list 'tr_q 'i32 q-expr)
-                                    (list 'tr_mag dt '(if (= (bit-and tr_q 1) 0) tr_sin tr_cos)))
-                              '(set! tr_out (if (= (bit-and tr_q 2) 0) tr_mag (neg tr_mag))))))
+            (ast-if-chain
+              (('(not (= tr_x tr_x)) '(set! tr_out tr_x))
+               ((list '> '(abs tr_x) max-arg) '(set! tr_out (/ 0.0 0.0))))
+              (list 'let*
+                    (list (list 'tr_s dt '(* tr_x 0.6366197723675814))
+                          '(tr_k i32 (cast i32 (if (>= tr_s 0.0) (+ tr_s 0.5) (- tr_s 0.5))))
+                          (list 'tr_kf dt (list 'cast dt 'tr_k))
+                          (list 'tr_r dt
+                                (list 'fma 'tr_kf npio2-3
+                                      (list 'fma 'tr_kf npio2-2
+                                            (list 'fma 'tr_kf npio2-1 'tr_x))))
+                          (list 'tr_r2 dt '(* tr_r tr_r))
+                          (list 'tr_sin dt sin-poly)
+                          (list 'tr_cos dt cos-poly)
+                          (list 'tr_q 'i32 q-expr)
+                          (list 'tr_mag dt '(if (= (bit-and tr_q 1) 0) tr_sin tr_cos)))
+                    '(set! tr_out (if (= (bit-and tr_q 2) 0) tr_mag (neg tr_mag)))))
             'tr_out)))
 
   ;; Builds an Alien-S-GPU expression computing unary op on variable symbol x of type dt.
@@ -555,13 +485,7 @@
              (list (list 'gl_az dt (list '* (list 'abs x) 0.7071067811865475))
                    (list 'gl_t dt '(/ 1.0 (fma 0.3275911 gl_az 1.0)))
                    (list 'gl_p dt
-                         '(* gl_t (fma gl_t
-                                    (fma gl_t
-                                      (fma gl_t
-                                        (fma gl_t 1.061405429 -1.453152027)
-                                        1.421413741)
-                                      -0.284496736)
-                                    0.254829592)))
+                         (list '* 'gl_t (horner-fma gl_t (1.061405429 -1.453152027 1.421413741 -0.284496736 0.254829592))))
                    (list 'gl_erfc dt (list '* 'gl_p (exp-expr dt '(neg (* gl_az gl_az))))))
              (list 'if (list '>= x 0.0)
                    (list '* (list '* 0.5 x) '(- 2.0 gl_erfc))
@@ -627,23 +551,16 @@
                        '(pw_isint i32 0)
                        '(pw_odd i32 0))
             classify-b
-            (list 'if (list '= b 0.0)
-                  '(set! pw_out 1.0)
-                  (list 'if (list '= a 1.0)
-                        '(set! pw_out 1.0)
-                        (list 'if (list 'not (list '= a a))
-                              (list 'set! 'pw_out a)
-                              (list 'if (list 'not (list '= b b))
-                                    (list 'set! 'pw_out b)
-                                    (list 'if (list '> a 0.0)
-                                          (list 'set! 'pw_out pos-pow)
-                                          (list 'if (list '= a 0.0)
-                                                zero-base
-                                                (list 'if (list '= a -1.0)
-                                                      neg-one-base
-                                                      (list 'if '(= pw_ab pw_inf)
-                                                            inf-exp
-                                                            neg-base))))))))
+            (ast-if-chain
+              (((list '= b 0.0) '(set! pw_out 1.0))
+               ((list '= a 1.0) '(set! pw_out 1.0))
+               ((list 'not (list '= a a)) (list 'set! 'pw_out a))
+               ((list 'not (list '= b b)) (list 'set! 'pw_out b))
+               ((list '> a 0.0) (list 'set! 'pw_out pos-pow))
+               ((list '= a 0.0) zero-base)
+               ((list '= a -1.0) neg-one-base)
+               ('(= pw_ab pw_inf) inf-exp))
+              neg-base)
             'pw_out)))
 
   ;; ---------------------------------------------------------------------------
@@ -922,6 +839,45 @@
             (cons '(sync-threads)
                   (make-smem-tree-fold comb (fx/ s 2))))))
 
+  ;; Builds unrolled warp-shfl-down fold statements for each stride in deltas.
+  (def- make-warp-shfl-fold ((comb sym) (deltas (list i64))) -> (list any)
+    (if (null deltas)
+      nil
+      (cons (list 'set! 'acc (list comb 'acc (list 'warp-shfl-down 'acc (car deltas))))
+            (make-warp-shfl-fold comb (cdr deltas)))))
+
+  ;; Builds and verifies a parallel axis reduction kernel for nt threads (32 or 128).
+  (def- make-parallel-reduce-kernel ((op sym) (dt sym) (nt i64) (kprefix str) (hdr any) (finish-stmts (list any))) -> ir/GirKernel
+    (let ((comb (if (eq op 'sum) '+ 'max)))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list kprefix (str op) "_" (str dt)))
+              (list (list 'in (list 'slice dt 'global))
+                    (list 'out (list 'slice dt 'global 'mut))
+                    '(outer i64)
+                    '(axis_len i64)
+                    '(inner i64))
+              hdr
+              (list 'let*
+                    '((tid i32 (tid-x))
+                      (tid64 i64 (cast i64 tid))
+                      (idx i64 (cast i64 (bid-x)))
+                      (total i64 (* outer inner)))
+                    (list 'if (list 'and '(< idx total) (list 'and '(> inner (cast i64 0)) (list '>= 'axis_len (list 'cast 'i64 nt))))
+                          (cons 'let*
+                                (cons (list '(o i64 (/ idx inner))
+                                            '(o_inner i64 (* o inner))
+                                            '(i i64 (- idx o_inner))
+                                            '(base i64 (+ (* o_inner axis_len) i))
+                                            (list 'step 'i64 (list '* (list 'cast 'i64 nt) 'inner))
+                                            '(pos i64 (+ base (* tid64 inner)))
+                                            (list 'acc dt '(at in pos))
+                                            (list 'k 'i64 (list '+ 'tid64 (list 'cast 'i64 nt))))
+                                      (cons (list 'while '(< k axis_len)
+                                                  '(set! pos (+ pos step))
+                                                  (list 'set! 'acc (list comb 'acc '(at in pos)))
+                                                  (list 'set! 'k (list '+ 'k (list 'cast 'i64 nt))))
+                                            finish-stmts)))))))))
+
   ;; Builds and verifies a 1-warp (32-thread) parallel axis reduction kernel for f32/f64 (axis_len >= 32).
   (def cuda-op-reduce-warp-kernel ((op sym) (dt sym)) -> ir/GirKernel
     (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
@@ -933,43 +889,12 @@
                     (list ':block '(32 1 1) ':smem (list (list 'sdata dt 32)))))
              (finish-stmts
                (if use-shfl
-                 (list (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 16)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 8)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 4)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 2)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 1)))
-                       '(if (= tid 0) (put! out idx acc)))
+                 (append (make-warp-shfl-fold comb '(16 8 4 2 1))
+                         (list '(if (= tid 0) (put! out idx acc))))
                  (append (list '(shared-put! sdata tid acc) '(sync-threads))
                          (append (make-smem-tree-fold comb 16)
                                  (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
-        (compile-and-verify
-          (list 'def-kernel (ksym (list "cuda_op_reduce_warp_" (str op) "_" (str dt)))
-                (list (list 'in (list 'slice dt 'global))
-                      (list 'out (list 'slice dt 'global 'mut))
-                      '(outer i64)
-                      '(axis_len i64)
-                      '(inner i64))
-                hdr
-                (list 'let*
-                      '((tid i32 (tid-x))
-                        (tid64 i64 (cast i64 tid))
-                        (idx i64 (cast i64 (bid-x)))
-                        (total i64 (* outer inner)))
-                      (list 'if '(and (< idx total) (and (> inner (cast i64 0)) (>= axis_len (cast i64 32))))
-                            (cons 'let*
-                                  (cons (list '(o i64 (/ idx inner))
-                                              '(o_inner i64 (* o inner))
-                                              '(i i64 (- idx o_inner))
-                                              '(base i64 (+ (* o_inner axis_len) i))
-                                              '(step i64 (* (cast i64 32) inner))
-                                              '(pos i64 (+ base (* tid64 inner)))
-                                              (list 'acc dt '(at in pos))
-                                              '(k i64 (+ tid64 (cast i64 32))))
-                                        (cons (list 'while '(< k axis_len)
-                                                    '(set! pos (+ pos step))
-                                                    (list 'set! 'acc (list comb 'acc '(at in pos)))
-                                                    '(set! k (+ k (cast i64 32))))
-                                              finish-stmts))))))))))
+        (make-parallel-reduce-kernel op dt 32 "cuda_op_reduce_warp_" hdr finish-stmts))))
 
   ;; Builds and verifies a 4-warp (128-thread) block-parallel axis reduction kernel for f32/f64 (axis_len >= 128).
   (def cuda-op-reduce-block-kernel ((op sym) (dt sym)) -> ir/GirKernel
@@ -980,49 +905,18 @@
              (hdr (list ':block '(128 1 1) ':smem (list (list 'sdata dt 128))))
              (finish-stmts
                (if use-shfl
-                 (list (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 16)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 8)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 4)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 2)))
-                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 1)))
-                       '(shared-put! sdata tid acc)
-                       '(sync-threads)
-                       (list 'if '(= tid 0)
-                             (list 'put! 'out 'idx
-                                   (list comb
-                                         (list comb '(shared-at sdata 0) '(shared-at sdata 32))
-                                         (list comb '(shared-at sdata 64) '(shared-at sdata 96))))))
+                 (append (make-warp-shfl-fold comb '(16 8 4 2 1))
+                         (list '(shared-put! sdata tid acc)
+                               '(sync-threads)
+                               (list 'if '(= tid 0)
+                                     (list 'put! 'out 'idx
+                                           (list comb
+                                                 (list comb '(shared-at sdata 0) '(shared-at sdata 32))
+                                                 (list comb '(shared-at sdata 64) '(shared-at sdata 96)))))))
                  (append (list '(shared-put! sdata tid acc) '(sync-threads))
                          (append (make-smem-tree-fold comb 64)
                                  (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
-        (compile-and-verify
-          (list 'def-kernel (ksym (list "cuda_op_reduce_blk_" (str op) "_" (str dt)))
-                (list (list 'in (list 'slice dt 'global))
-                      (list 'out (list 'slice dt 'global 'mut))
-                      '(outer i64)
-                      '(axis_len i64)
-                      '(inner i64))
-                hdr
-                (list 'let*
-                      '((tid i32 (tid-x))
-                        (tid64 i64 (cast i64 tid))
-                        (idx i64 (cast i64 (bid-x)))
-                        (total i64 (* outer inner)))
-                      (list 'if '(and (< idx total) (and (> inner (cast i64 0)) (>= axis_len (cast i64 128))))
-                            (cons 'let*
-                                  (cons (list '(o i64 (/ idx inner))
-                                              '(o_inner i64 (* o inner))
-                                              '(i i64 (- idx o_inner))
-                                              '(base i64 (+ (* o_inner axis_len) i))
-                                              '(step i64 (* (cast i64 128) inner))
-                                              '(pos i64 (+ base (* tid64 inner)))
-                                              (list 'acc dt '(at in pos))
-                                              '(k i64 (+ tid64 (cast i64 128))))
-                                        (cons (list 'while '(< k axis_len)
-                                                    '(set! pos (+ pos step))
-                                                    (list 'set! 'acc (list comb 'acc '(at in pos)))
-                                                    '(set! k (+ k (cast i64 128))))
-                                              finish-stmts))))))))))
+        (make-parallel-reduce-kernel op dt 128 "cuda_op_reduce_blk_" hdr finish-stmts))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Gather kernel
