@@ -7120,7 +7120,6 @@ xa_air_rt_pal_lib_routines() ->
             [
                 impl,
                 [static, [ret, -1]],
-                ['acr-lib', [tailcall, "rt_acr_lib_init_rollback", itc]],
                 [
                     portable,
                     [

@@ -4386,7 +4386,7 @@
                   (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 v)))
                   (set! pos (+ pos 1))))))
           (set! oct (+ oct 1)))
-        (tailcall "rt_w1s_str_from_buf" buf pos)))
+        (ret (call "rt_w1s_str_from_buf" buf pos))))
 
     ;; Format 16 network-order IPv6 bytes at addr16 into a canonical RFC 5952 lowercase Alien string.
     (routine "rt_acr_fmt_ipv6" ((addr16 i64)) -> (val)
@@ -4436,7 +4436,7 @@
                       (set! started 1))))
                 (set! sh (- sh 4))))
             (set! i (+ i 1)))
-          (tailcall "rt_w1s_str_from_buf" buf pos))))
+          (ret (call "rt_w1s_str_from_buf" buf pos)))))
 
     ;; Listen on IPv6 TCP: binds [::1]:port (or [::]:abs(port) if port < 0; 0 picks ephemeral).
     ;; Returns (cons handle_fixnum port_fixnum) or nil on error.
