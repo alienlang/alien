@@ -564,6 +564,9 @@ typedef struct {
     /* Generation counter tagging plan ids, so a stale or double-freed id never
      * names a plan created later in the same table slot. */
     uint32_t plan_seq;
+    /* CR1-W2 begin */
+    void *tbe_scratch;
+    /* CR1-W2 end */
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
