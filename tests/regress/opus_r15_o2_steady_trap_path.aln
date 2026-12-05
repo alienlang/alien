@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus r15 steady -O2 stack-guard sinking onto trap frames: `r15-nth` is a frameless loop whose only stack growth is
+;; the `push rbp` of its `car`/`cdr` type-error trap path, which now carries the stack-limit check. The trap must
+;; still raise the same clean error at every level when a vector reaches it.
+(def- r15-nth (xs (k i64)) (if (<= k 0) (car xs) (r15-nth (cdr xs) (fx- k 1))))
+(def- r15-sum-nth (xss (k i64) (acc i64)) -> i64
+  (if (null xss) acc (r15-sum-nth (cdr xss) k (fx+ acc (r15-nth (car xss) k)))))
+(def main () (r15-sum-nth (list (list 1 2 3) (list 4 5 6) (vec 7 8 9)) 1 0))
