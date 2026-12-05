@@ -520,7 +520,7 @@
     (cons outs (if (sh/file-p log) (read-file log) ""))))
 
 ;; Checks the parallel paths: 8 threads == 1 thread bitwise on the native build, and a clang TSan
-;; build runs them with 8 threads and reports no race ([SKIP] when clang.par is absent).
+;; build runs them with 8 threads and reports no race ([SKIP] when sanitizer clang is absent).
 (def- test-parallel-paths! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((l1 (sh/path-join tmpdir "par1.log"))
          (l8 (sh/path-join tmpdir "par8.log"))
@@ -528,9 +528,10 @@
          (r8 (parallel-run! (make-log-wrapper! (sh/path-join tmpdir "w_par8.sh") rt-bin 8 l8) l8)))
     (assert-eq "parallel QGEMM/KV_POOL_APPLY/PAGED_ATTN: 8 threads == 1 thread (bitwise)" (car r1) (car r8))
     (print "  [OK] Gate 9a: QGEMM q8_0/q8_vnni/q4_g32 + KV_POOL_APPLY + GQA PAGED_ATTN above the 1M cutoff: 8 threads == 1 thread bitwise")
-    (let ((clang "/usr/local/fbcode/platform010/bin/clang.par"))
-      (if (not (sh/file-p clang))
-        (let ((_p (print "  [SKIP] Gate 9b TSan parallel paths: clang.par not found"))) t)
+    (let* ((san-env (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+           (clang (if (and (fx> (len san-env) 0) (sh/file-p san-env)) san-env (let ((w (sh/which "clang"))) (if (null w) "" w)))))
+      (if (or (fx= (len clang) 0) (not (sh/file-p clang)))
+        (let ((_p (print "  [SKIP] Gate 9b TSan parallel paths: clang not found"))) t)
         (let* ((b-tsan (sh/path-join tmpdir "rt_tsan"))
                (rc (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-ffp-contract=off"
                                       "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
