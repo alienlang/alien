@@ -354,6 +354,8 @@ export function xaOpIdP(op: string): bigint {
     return 153n;
   } else if (al_equal(op, "paddd-xx")) {
     return 154n;
+  } else if (al_equal(op, "paddb-xx")) {
+    return 179n;
   } else if (al_equal(op, "pshufd-xxi")) {
     return 155n;
   } else if (al_equal(op, "pshufb-xx")) {
@@ -2493,6 +2495,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 175n:
     case 176n:
     case 178n:
+    case 179n:
     {
       return null;
     }
@@ -3791,6 +3794,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return null;
     }
@@ -5377,6 +5381,10 @@ export function xaGasInst(ins: unknown): unknown {
     {
       return xaGasXx("  paddd ", nth(1n, ins), nth(2n, ins));
     }
+    case 179n:
+    {
+      return xaGasXx("  paddb ", nth(1n, ins), nth(2n, ins));
+    }
     case 155n:
     {
       return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
@@ -5989,6 +5997,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 158n:
     case 159n:
     case 160n:
+    case 179n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -6841,6 +6850,10 @@ export function xaEncInstRaw(ins: unknown, vaddr: unknown, lbls: unknown, acc: u
     case 154n:
     {
       return xaEncXxRaw(102n, 254n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 179n:
+    {
+      return xaEncXxRaw(102n, 252n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 155n:
     {

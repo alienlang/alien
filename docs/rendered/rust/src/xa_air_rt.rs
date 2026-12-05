@@ -2011,8 +2011,6 @@ pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
         "rt_pal_munmap"
     } else if (sname == "mprotect") {
         "rt_pal_mprotect"
-    } else if (sname == "madvise") {
-        "rt_pal_madvise"
     } else if (sname == "close") {
         "rt_pal_close"
     } else if (sname == "read") {
@@ -4137,6 +4135,7 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_type_map", "string", "map"],
         vec![sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         vec![sym("data"), "rt_d_type_slice", "string", "slice"],
+        vec![sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         vec![sym("data"), "rt_d_type_f64", "string", "f64"],
         vec![sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         vec![sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4693,6 +4692,11 @@ pub fn xa_air_rt_core_io_err_routines() -> Val {
                             sym("if"),
                             vec![sym("=="), sym("kind"), 200],
                             vec![sym("ret"), vec![sym("data"), "rt_d_type_slice"]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("kind"), 208],
+                            vec![sym("ret"), vec![sym("data"), "rt_d_type_strbuf"]]
                         ],
                         vec![
                             sym("if"),
@@ -15038,6 +15042,18 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_skip_ws", 2],
         vec!["bytes_scan_atom", 2],
         vec!["bytes_find_byte", 3],
+        vec!["bytes_find_byte_in", 4],
+        vec!["bytes_find_json_special", 3],
+        vec!["bytes_skip_json_ws", 3],
+        vec!["strbuf_new", 1],
+        vec!["strbufp", 1],
+        vec!["strbuf_len", 1],
+        vec!["strbuf_to_str", 1],
+        vec!["strbuf_clear", 1],
+        vec!["strbuf_push_byte", 2],
+        vec!["strbuf_push_str", 2],
+        vec!["strbuf_push_i64", 2],
+        vec!["strbuf_push_slice", 4],
         vec!["bytes_i64_at", 2],
         vec!["slice", 3],
         vec!["slicep", 1],

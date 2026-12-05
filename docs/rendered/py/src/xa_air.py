@@ -933,6 +933,8 @@ def xa_air_kind_info_hi(name):
         return [152, 5, -5, -1, True]
     elif al_equal(name, "slice"):
         return [200, 5, -5, 19, None]
+    elif al_equal(name, "strbuf"):
+        return [208, 5, -5, -1, True]
     elif al_equal(name, "string"):
         return [16, 2, -2, -1, True]
     elif al_equal(name, "symbol"):
@@ -5724,151 +5726,148 @@ def xa_air_v_known_sys_p(sname):
                                                 (
                                                     al_equal(sname, "munmap") or
                                                     (
-                                                        al_equal(sname, "madvise") or
+                                                        al_equal(sname, "brk") or
                                                         (
-                                                            al_equal(sname, "brk") or
+                                                            al_equal(sname, "rt_sigaction") or
                                                             (
-                                                                al_equal(sname, "rt_sigaction") or
+                                                                al_equal(sname, "ioctl") or
                                                                 (
-                                                                    al_equal(sname, "ioctl") or
+                                                                    al_equal(sname, "pread64") or
                                                                     (
-                                                                        al_equal(sname, "pread64") or
+                                                                        al_equal(sname, "pwrite64") or
                                                                         (
-                                                                            al_equal(sname, "pwrite64") or
+                                                                            al_equal(sname, "pipe") or
                                                                             (
-                                                                                al_equal(sname, "pipe") or
+                                                                                al_equal(sname, "sched_yield") or
                                                                                 (
-                                                                                    al_equal(sname, "sched_yield") or
+                                                                                    al_equal(sname, "dup") or
                                                                                     (
-                                                                                        al_equal(sname, "dup") or
+                                                                                        al_equal(sname, "dup2") or
                                                                                         (
-                                                                                            al_equal(sname, "dup2") or
+                                                                                            al_equal(sname, "nanosleep") or
                                                                                             (
-                                                                                                al_equal(sname, "nanosleep") or
+                                                                                                al_equal(sname, "getpid") or
                                                                                                 (
-                                                                                                    al_equal(sname, "getpid") or
+                                                                                                    al_equal(sname, "socket") or
                                                                                                     (
-                                                                                                        al_equal(sname, "socket") or
+                                                                                                        al_equal(sname, "connect") or
                                                                                                         (
-                                                                                                            al_equal(sname, "connect") or
+                                                                                                            al_equal(sname, "accept") or
                                                                                                             (
-                                                                                                                al_equal(sname, "accept") or
+                                                                                                                al_equal(sname, "sendto") or
                                                                                                                 (
-                                                                                                                    al_equal(sname, "sendto") or
+                                                                                                                    al_equal(sname, "recvfrom") or
                                                                                                                     (
-                                                                                                                        al_equal(sname, "recvfrom") or
+                                                                                                                        al_equal(sname, "shutdown") or
                                                                                                                         (
-                                                                                                                            al_equal(sname, "shutdown") or
+                                                                                                                            al_equal(sname, "bind") or
                                                                                                                             (
-                                                                                                                                al_equal(sname, "bind") or
+                                                                                                                                al_equal(sname, "listen") or
                                                                                                                                 (
-                                                                                                                                    al_equal(sname, "listen") or
+                                                                                                                                    al_equal(sname, "setsockopt") or
                                                                                                                                     (
-                                                                                                                                        al_equal(sname, "setsockopt") or
+                                                                                                                                        al_equal(sname, "getsockopt") or
                                                                                                                                         (
-                                                                                                                                            al_equal(sname, "getsockopt") or
+                                                                                                                                            al_equal(sname, "clone") or
                                                                                                                                             (
-                                                                                                                                                al_equal(sname, "clone") or
+                                                                                                                                                al_equal(sname, "fork") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(sname, "fork") or
+                                                                                                                                                    al_equal(sname, "execve") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(sname, "execve") or
+                                                                                                                                                        al_equal(sname, "exit") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(sname, "exit") or
+                                                                                                                                                            al_equal(sname, "wait4") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(sname, "wait4") or
+                                                                                                                                                                al_equal(sname, "waitid") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(sname, "waitid") or
+                                                                                                                                                                    al_equal(sname, "kill") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(sname, "kill") or
+                                                                                                                                                                        al_equal(sname, "setpgid") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(sname, "setpgid") or
+                                                                                                                                                                            al_equal(sname, "fcntl") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(sname, "fcntl") or
+                                                                                                                                                                                al_equal(sname, "flock") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(sname, "flock") or
+                                                                                                                                                                                    al_equal(sname, "fsync") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(sname, "fsync") or
+                                                                                                                                                                                        al_equal(sname, "fdatasync") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(sname, "fdatasync") or
+                                                                                                                                                                                            al_equal(sname, "ftruncate") or
                                                                                                                                                                                             (
-                                                                                                                                                                                                al_equal(sname, "ftruncate") or
+                                                                                                                                                                                                al_equal(sname, "getcwd") or
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    al_equal(sname, "getcwd") or
+                                                                                                                                                                                                    al_equal(sname, "chdir") or
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        al_equal(sname, "chdir") or
+                                                                                                                                                                                                        al_equal(sname, "rename") or
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            al_equal(sname, "rename") or
+                                                                                                                                                                                                            al_equal(sname, "mkdir") or
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                al_equal(sname, "mkdir") or
+                                                                                                                                                                                                                al_equal(sname, "rmdir") or
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    al_equal(sname, "rmdir") or
+                                                                                                                                                                                                                    al_equal(sname, "unlink") or
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        al_equal(sname, "unlink") or
+                                                                                                                                                                                                                        al_equal(sname, "readlink") or
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            al_equal(sname, "readlink") or
+                                                                                                                                                                                                                            al_equal(sname, "chmod") or
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                al_equal(sname, "chmod") or
+                                                                                                                                                                                                                                al_equal(sname, "umask") or
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    al_equal(sname, "umask") or
+                                                                                                                                                                                                                                    al_equal(sname, "getrlimit") or
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        al_equal(sname, "getrlimit") or
+                                                                                                                                                                                                                                        al_equal(sname, "getuid") or
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            al_equal(sname, "getuid") or
+                                                                                                                                                                                                                                            al_equal(sname, "getgid") or
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                al_equal(sname, "getgid") or
+                                                                                                                                                                                                                                                al_equal(sname, "geteuid") or
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    al_equal(sname, "geteuid") or
+                                                                                                                                                                                                                                                    al_equal(sname, "getegid") or
                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                        al_equal(sname, "getegid") or
+                                                                                                                                                                                                                                                        al_equal(sname, "getppid") or
                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                            al_equal(sname, "getppid") or
+                                                                                                                                                                                                                                                            al_equal(sname, "arch_prctl") or
                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                al_equal(sname, "arch_prctl") or
+                                                                                                                                                                                                                                                                al_equal(sname, "gettid") or
                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                    al_equal(sname, "gettid") or
+                                                                                                                                                                                                                                                                    al_equal(sname, "futex") or
                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                        al_equal(sname, "futex") or
+                                                                                                                                                                                                                                                                        al_equal(sname, "getdents64") or
                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                            al_equal(sname, "getdents64") or
+                                                                                                                                                                                                                                                                            al_equal(sname, "clock_gettime") or
                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                al_equal(sname, "clock_gettime") or
+                                                                                                                                                                                                                                                                                al_equal(sname, "exit_group") or
                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                    al_equal(sname, "exit_group") or
+                                                                                                                                                                                                                                                                                    al_equal(sname, "openat") or
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        al_equal(sname, "openat") or
+                                                                                                                                                                                                                                                                                        al_equal(sname, "mkdirat") or
                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                            al_equal(sname, "mkdirat") or
+                                                                                                                                                                                                                                                                                            al_equal(sname, "newfstatat") or
                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                al_equal(sname, "newfstatat") or
+                                                                                                                                                                                                                                                                                                al_equal(sname, "unlinkat") or
                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                    al_equal(sname, "unlinkat") or
+                                                                                                                                                                                                                                                                                                    al_equal(sname, "readlinkat") or
                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                        al_equal(sname, "readlinkat") or
+                                                                                                                                                                                                                                                                                                        al_equal(sname, "renameat") or
                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                            al_equal(sname, "renameat") or
+                                                                                                                                                                                                                                                                                                            al_equal(sname, "fchmodat") or
                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                al_equal(sname, "fchmodat") or
+                                                                                                                                                                                                                                                                                                                al_equal(sname, "ppoll") or
                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                    al_equal(sname, "ppoll") or
+                                                                                                                                                                                                                                                                                                                    al_equal(sname, "dup3") or
                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                        al_equal(sname, "dup3") or
+                                                                                                                                                                                                                                                                                                                        al_equal(sname, "pipe2") or
                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                            al_equal(sname, "pipe2") or
+                                                                                                                                                                                                                                                                                                                            al_equal(sname, "renameat2") or
                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                al_equal(sname, "renameat2") or
+                                                                                                                                                                                                                                                                                                                                al_equal(sname, "getrandom") or
                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "getrandom") or
+                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "statx") or
                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                        al_equal(sname, "statx") or
+                                                                                                                                                                                                                                                                                                                                        al_equal(sname, "prctl") or
                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                            al_equal(sname, "prctl") or
+                                                                                                                                                                                                                                                                                                                                            al_equal(sname, "accept4") or
                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                al_equal(sname, "accept4") or
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "prlimit64") or
-                                                                                                                                                                                                                                                                                                                                                    (al_equal(sname, "seccomp") or (al_equal(sname, "close_range") or al_equal(sname, "fchmod")))
-                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                al_equal(sname, "prlimit64") or
+                                                                                                                                                                                                                                                                                                                                                (al_equal(sname, "seccomp") or (al_equal(sname, "close_range") or al_equal(sname, "fchmod")))
                                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                     )
@@ -7536,22 +7535,25 @@ def xa_air_v_ret_guard_kind_valid_p(k):
                                                 (
                                                     al_equal(k, "slice") or
                                                     (
-                                                        al_equal(k, "pid") or
+                                                        al_equal(k, "strbuf") or
                                                         (
-                                                            al_equal(k, "i64-vec") or
+                                                            al_equal(k, "pid") or
                                                             (
-                                                                al_equal(k, "f64-vec") or
+                                                                al_equal(k, "i64-vec") or
                                                                 (
-                                                                    al_equal(k, "f32-vec") or
+                                                                    al_equal(k, "f64-vec") or
                                                                     (
-                                                                        al_equal(k, "i32-vec") or
+                                                                        al_equal(k, "f32-vec") or
                                                                         (
-                                                                            al_equal(k, "u8-vec") or
+                                                                            al_equal(k, "i32-vec") or
                                                                             (
-                                                                                al_equal(k, "number") or
+                                                                                al_equal(k, "u8-vec") or
                                                                                 (
-                                                                                    al_equal(k, "bigint") or
-                                                                                    (al_equal(k, "future") or (al_equal(k, "raw-f64-struct") or al_equal(k, "raw-i64-struct")))
+                                                                                    al_equal(k, "number") or
+                                                                                    (
+                                                                                        al_equal(k, "bigint") or
+                                                                                        (al_equal(k, "future") or (al_equal(k, "raw-f64-struct") or al_equal(k, "raw-i64-struct")))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -9466,7 +9468,7 @@ def xa_air_v_hdr_kind_tag(kind):
     else:
         return 5
 
-# Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+# Validates that an allocation header's low kind byte matches a defined heap object kind.
 def xa_air_v_hdr_kind_valid_p(kind):
     return (
         al_bool(al_num_eq(kind, 8)) or
@@ -9504,7 +9506,10 @@ def xa_air_v_hdr_kind_valid_p(kind):
                                                                         al_bool(al_num_eq(kind, 200)) or
                                                                         (
                                                                             al_bool(al_num_eq(kind, 216)) or
-                                                                            (al_bool(al_num_eq(kind, 232)) or al_bool(al_num_eq(kind, 248)))
+                                                                            (
+                                                                                al_bool(al_num_eq(kind, 208)) or
+                                                                                (al_bool(al_num_eq(kind, 232)) or al_bool(al_num_eq(kind, 248)))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -9569,6 +9574,8 @@ def xa_air_v_hdr_kind_size_ok_p(kind, sz):
         return al_bool((sz >= 24))
     elif al_num_eq(kind, 32):
         return al_bool((sz >= 40))
+    elif al_num_eq(kind, 208):
+        return al_bool((sz >= 56))
     elif (al_num_eq(kind, 16) or
         al_num_eq(kind, 56) or
         al_num_eq(kind, 88) or
@@ -9593,7 +9600,10 @@ def xa_air_v_hdr_kind_priv_alloc_p(kind):
                 al_bool(al_num_eq(kind, 168)) or
                 (
                     al_bool(al_num_eq(kind, 176)) or
-                    (al_bool(al_num_eq(kind, 200)) or al_bool(al_num_eq(kind, 232)))
+                    (
+                        al_bool(al_num_eq(kind, 200)) or
+                        (al_bool(al_num_eq(kind, 208)) or al_bool(al_num_eq(kind, 232)))
+                    )
                 )
             )
         )
