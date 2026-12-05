@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1010 fns, 0 structs | 74 effectful]
+// [Alien pure view (rust) | 1015 fns, 0 structs | 75 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21555,24 +21555,97 @@ pub fn xal_st_purity_reject() -> Val {
     })
 }
 
-/// Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream.
+/// Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms.
+pub fn xal_st_allowed_axiom_p(a: String) -> bool {
+    ((a == "propext") || ((a == "Classical.choice") || (a == "Quot.sound")))
+}
+
+/// Check one comma-separated `#print axioms` list against the allowlist, item by item.
+pub fn xal_st_ax_items_ok_p(s: String, i: i64, n: i64) -> bool {
+    if (i > n) {
+        true
+    } else {
+        let comma = string_find(s, ",", i);
+        let inside = ((comma >= 0) && (comma < n));
+        let end = (if al_truthy(inside) { comma } else { n });
+        let item = xal_trim_right(xal_trim_left_ws(s, i, end));
+        let nxt = (if al_truthy(inside) { al_wrap((comma + 1)) } else { al_wrap((n + 1)) });
+        if ((item.len() > 0) && (!al_truthy(xal_st_allowed_axiom_p(item)))) {
+            None
+        } else {
+            xal_st_ax_items_ok_p(s, nxt, n)
+        }
+    }
+}
+
+/// Drop leading ASCII whitespace from s[i..end) so a wrapped axiom list item compares cleanly.
+pub fn xal_trim_left_ws(s: String, i: i64, end: i64) -> String {
+    if ((i < end) &&
+        ((al_at(s, i) == 32) || (al_at(s, i) == 10) || (al_at(s, i) == 13) || (al_at(s, i) == 9))) {
+        xal_trim_left_ws(s, al_wrap((i + 1)), end)
+    } else {
+        (&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Walk every `depends on axioms: [...]` report in Lean output, enforcing the 3-axiom allowlist on each.
+pub fn xal_st_axioms_allowed_loop(s: String, i: i64) -> bool {
+    let hit = string_find(s, "depends on axioms: [", i);
+    if (hit < 0) {
+        true
+    } else {
+        let lb = al_wrap((hit + 20));
+        let rb = bytes_find_byte(s, lb, 93);
+        if (rb < 0) {
+            None
+        } else if (!(al_truthy(xal_st_ax_items_ok_p(s, lb, rb)))) {
+            None
+        } else {
+            xal_st_axioms_allowed_loop(s, al_wrap((rb + 1)))
+        }
+    }
+}
+
+/// Reject any sorryAx dependency, declaration-uses-sorry diagnostic, or compiler-trust escape hatch on either
+/// stream, and hold every reported axiom to the same 3-axiom allowlist the proof harness enforces. `decide
+/// +native` / `native_decide` discharge a goal by running compiled code and record it as a `<thm>._native.*`
+/// axiom resting on `Lean.ofReduceBool` / `Lean.ofReduceNat`, and `Lean.trustCompiler` asks the kernel for the
+/// same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 pub fn xal_st_no_sorry_ax_p(out: Val, err: Val) -> Val {
-    (
-        (!(al_truthy(xal_str_contains_p(out, "sorryAx")))) &&
-        (
-            (!(al_truthy(xal_str_contains_p(err, "sorryAx")))) &&
-            (
-                (!(al_truthy(xal_str_contains_p(out, "uses 'sorry'")))) &&
-                (
-                    (!(al_truthy(xal_str_contains_p(err, "uses 'sorry'")))) &&
-                    (
-                        (!(al_truthy(xal_str_contains_p(out, "uses `sorry`")))) &&
-                        (!(al_truthy(xal_str_contains_p(err, "uses `sorry`"))))
-                    )
-                )
-            )
-        )
-    )
+    let both = concat(out, "\n", err);
+    if (!(al_truthy(xal_str_contains_p(both, "sorryAx")))) {
+        if (!(al_truthy(xal_str_contains_p(both, "uses 'sorry'")))) {
+            if (!(al_truthy(xal_str_contains_p(both, "uses `sorry`")))) {
+                if (!(al_truthy(xal_str_contains_p(both, "native_decide")))) {
+                    if (!(al_truthy(xal_str_contains_p(both, "_native.")))) {
+                        if (!(al_truthy(xal_str_contains_p(both, "ofReduceBool")))) {
+                            if (!(al_truthy(xal_str_contains_p(both, "ofReduceNat")))) {
+                                if (!(al_truthy(xal_str_contains_p(both, "trustCompiler")))) {
+                                    xal_st_axioms_allowed_loop(both, 0)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
@@ -23129,6 +23202,45 @@ pub fn xal_st_reader_parity() -> Val {
         concat("corpus=", xal_proper_list_len(xal_st_reader_corpus()).to_string(), " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
     } else {
         concat("agree=", (if al_truthy(agree) { "t" } else { "nil" }), " bad_rej=", (if al_truthy(bad_rej) { "t" } else { "nil" }), " two_args=", (if al_truthy(two_args) { "t" } else { "nil" }), " sym=", (if al_truthy(sym_ok) { "t" } else { "nil" }), " esc=", (if al_truthy(esc_ok) { "t" } else { "nil" }), " lean=", (if al_truthy(lean_ok) { "t" } else { "nil" }))
+    })
+}
+
+/// Offline self-test confirming the Lean kernel-output gate rejects every compiler-trust escape hatch, not only sorry.
+// !caps: !io
+pub fn xal_st_kernel_trust_reject() -> Val {
+    let clean = xal_st_no_sorry_ax_p("'st_ok' does not depend on any axioms\n", "");
+    let sorry_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [sorryAx]\n", ""))));
+    let nat_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", ""))));
+    let nd_rej = (!(al_truthy(xal_st_no_sorry_ax_p("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n"))));
+    let orb_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", ""))));
+    let tc_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.trustCompiler]\n", ""))));
+    let allow_ok = xal_st_no_sorry_ax_p("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "");
+    let other_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [propext, Evil.ax]\n", ""))));
+    let pass = if al_truthy(clean) {
+        if al_truthy(sorry_rej) {
+            if al_truthy(nat_rej) {
+                if al_truthy(nd_rej) {
+                    if al_truthy(orb_rej) {
+                        (if al_truthy(tc_rej) { (if al_truthy(allow_ok) { other_rej } else { None }) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xal_st_report("kernel-trust-axioms-rejected", pass, if al_truthy(pass) {
+        "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed"
+    } else {
+        concat("clean=", (if al_truthy(clean) { "t" } else { "nil" }), " sorry=", (if al_truthy(sorry_rej) { "t" } else { "nil" }), " native=", (if al_truthy(nat_rej) { "t" } else { "nil" }), " native_decide=", (if al_truthy(nd_rej) { "t" } else { "nil" }), " ofReduceBool=", (if al_truthy(orb_rej) { "t" } else { "nil" }), " trustCompiler=", (if al_truthy(tc_rej) { "t" } else { "nil" }), " allowlist=", (if al_truthy(allow_ok) { "t" } else { "nil" }), " other_axiom=", (if al_truthy(other_rej) { "t" } else { "nil" }))
     })
 }
 
@@ -25301,6 +25413,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k22 = xal_st_kernel_trust_reject();
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -25320,7 +25433,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                         if al_truthy(k16) {
                                                                             if al_truthy(k17) {
                                                                                 if al_truthy(k18) {
-                                                                                    (if al_truthy(k19) { (if al_truthy(k20) { k21 } else { None }) } else { None })
+                                                                                    if al_truthy(k19) {
+                                                                                        (if al_truthy(k20) { (if al_truthy(k21) { k22 } else { None }) } else { None })
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
                                                                                 } else {
                                                                                     None
                                                                                 }
@@ -25445,6 +25562,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k19 = xal_st_finish_w8(lean_bin, tmp_dir, p19, res_map, true);
         let k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, p20, res_map, true);
         let k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, p21, res_map, true);
+        let k22 = xal_st_kernel_trust_reject();
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -25464,7 +25582,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                         if al_truthy(k16) {
                                                                             if al_truthy(k17) {
                                                                                 if al_truthy(k18) {
-                                                                                    (if al_truthy(k19) { (if al_truthy(k20) { k21 } else { None }) } else { None })
+                                                                                    if al_truthy(k19) {
+                                                                                        (if al_truthy(k20) { (if al_truthy(k21) { k22 } else { None }) } else { None })
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
                                                                                 } else {
                                                                                     None
                                                                                 }
