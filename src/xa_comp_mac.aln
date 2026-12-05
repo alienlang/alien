@@ -7027,10 +7027,11 @@
      (if (< n 1) (error "Syntax error: ->> requires at least 1 argument") (xa-chk-shape-thread-steps (cdr args))))
     (t t)))
 
-;; Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation.
+;; Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation;
+;; a dotted `(values i64 . str)` tail is no slot, so it is left to type validation's clean error.
 (def xa-lam-ret-has-uniq-list-p (xs)
   (cond
-    ((null xs) nil)
+    ((not (pairp xs)) nil)
     ((xa-type-is-unique-p (car xs)) t)
     (t (xa-lam-ret-has-uniq-list-p (cdr xs)))))
 
