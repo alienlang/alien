@@ -37,6 +37,6 @@ Typed Alien-S runtime leaves:
 
 [`rt_w1n_parse_fixnum_fast`](../src/xa_air_rt_w1_num.aln#L136) (shared by [`rt_cstr_to_num`](../src/xa_air_rt_w1_num.aln#L1864) and [`rt_b_string_to_number`](../src/xa_air_rt_w1_num.aln#L1880)) is a hand-tuned Alien-S v2 `routine` that scans a bounded `(buf, n)` byte span with raw loads, so it is outside the typed subset. [`tests/run_alien_s_num_selftest.aln`](../tests/run_alien_s_num_selftest.aln) checks both numeric leaves for AIR validity, `noguard`, no GC/caps/`val`, and native x86-64/AArch64 results.
 
-On x86-64, all runtime routines (including these Typed Alien-S leaves) are preassembled into the generated template table in [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) (regenerate it with `make templates` after changing them, and check it with `make templates-check`); on AArch64 (`--target aarch64-linux`), runtime lowering runs as part of compilation.
+On x86-64, all runtime routines (including these Typed Alien-S leaves) are preassembled into the generated template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) (regenerate them with `make templates` after changing them, and check them with `make templates-check`); on AArch64 (`--target aarch64-linux`), runtime lowering runs as part of compilation.
 
 Next: add `clz`/`umulh`, plain-data struct layouts, and typed leaf calls with explicit no-allocation boundaries so more of the numeric and data runtime can migrate without sacrificing hot-path codegen.

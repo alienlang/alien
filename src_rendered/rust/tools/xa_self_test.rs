@@ -913,7 +913,7 @@ pub fn xat_first_err(errs: Val) -> Val {
     }
 }
 
-/// Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
+/// Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`.
 pub fn xat_compiler_modules() -> Val {
     vec![
         "xa_ir_asm",
@@ -932,6 +932,13 @@ pub fn xat_compiler_modules() -> Val {
         "xa_air_rt_w2_sb",
         "xa_air_rt_w2_par",
         "xa_air_rt_x64_tmpl",
+        "xa_air_rt_x64_tmpl_core",
+        "xa_air_rt_x64_tmpl_num",
+        "xa_air_rt_x64_tmpl_data",
+        "xa_air_rt_x64_tmpl_sys",
+        "xa_air_rt_x64_tmpl_sb",
+        "xa_air_rt_x64_tmpl_par",
+        "xa_air_rt_x64_tmpl_pal",
         "xa_air_opt",
         "xa_air_ra",
         "xa_be_x64",
@@ -2971,7 +2978,7 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
-                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "29-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln files)"));
+                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln files)"));
                         None
                     }
                 }
