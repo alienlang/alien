@@ -991,7 +991,7 @@ static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
 static bool rt_kernel_launch(RtState *st, int kid,
                              uint32_t gx, uint32_t gy, uint32_t gz,
                              uint32_t bx, uint32_t by, uint32_t bz,
-                             bool checked, bool sync_after, int nargs,
+                             bool checked, bool sync_after, bool plan_launch, int nargs,
                              const AlienArg *args, const int *arg_slots,
                              uint32_t *out_err_flag, bool *submitted,
                              char *errcode, char *errbuf, size_t errsz) {
@@ -1167,7 +1167,11 @@ static bool rt_kernel_launch(RtState *st, int kid,
 
     uint64_t bdim = (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
     uint64_t work = total * (bdim > 0 ? bdim : 1ULL);
-    if (total < 4 || work <= 131072ULL) {
+    /* A medium checked plan can amortize a four-thread launch, but leave
+     * headroom for the waiting client and for other runnable work. */
+    bool small_plan_grid = plan_launch && checked && gy == 1u && gz == 1u &&
+                           total >= 16 && work >= 8192 && rt_pool_cpu_budget(&st->pool) >= 8;
+    if (total < 4 || (work <= 131072ULL && !small_plan_grid)) {
         if (gy == 1u && gz == 1u && k->cpu_grid_fn) {
             k->cpu_grid_fn(0u, gx, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
         } else if (gy == 1u && gz == 1u) {
@@ -1195,7 +1199,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
         lctx.args = args;
         lctx.nargs = (int32_t)nargs;
         lctx.err_flag = &err_flag;
-        int cap = (work >= 262144ULL) ? RT_POOL_MAX_THREADS : 2;
+        int cap = (work >= 262144ULL) ? RT_POOL_MAX_THREADS : (small_plan_grid ? 4 : 2);
         int max_t = total < (uint64_t)cap ? (int)total : cap;
         rt_pool_run(&st->pool, max_t, rt_cpu_launch_pool_task, &lctx);
     }

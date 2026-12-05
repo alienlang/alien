@@ -509,15 +509,9 @@
   ;; 120-bit deterministic hash (two non-negative 60-bit fixnum limbs)
   ;; ---------------------------------------------------------------------------
 
-  ;; Multiplies a 60-bit non-negative fixnum x by a 29-bit constant c modulo 2^60 without overflow.
+  ;; Computes the low 60 bits of the product. fx* already wraps modulo 2^61.
   (def- mul60 ((x i64) (c i64)) -> i64
-    (let* ((lo (fxand x 1073741823))
-           (hi (fxand (fxshr x 30) 1073741823))
-           (plo (fx* lo c))
-           (phi (fx* hi c))
-           (rlo (fxand plo 1073741823))
-           (rhi (fxand (fx+ phi (fxshr plo 30)) 1073741823)))
-      (fxor rlo (fxshl rhi 30))))
+    (fxand (fx* x c) 1152921504606846975))
 
   ;; Applies a 60-bit bijective SplitMix-style avalanche mixer, returning [0, 2^60 - 1].
   (def- mix60 ((x i64) (c1 i64) (c2 i64)) -> i64
