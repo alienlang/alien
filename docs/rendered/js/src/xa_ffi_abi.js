@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -132,6 +132,43 @@ function xaFfiCIdentP(s) {
   }
 }
 
+/** Return the first internal linker namespace matched by a C symbol spelling, or nil. */
+function xaFfiInternalSymPrefix(s, prefixes) {
+  if ((prefixes === null)) {
+    return null;
+  } else {
+    const p = head(prefixes);
+    if (((al_len(s) >= al_len(p)) && al_equal(al_sub(s, 0n, al_len(p)), p))) {
+      return p;
+    } else {
+      return xaFfiInternalSymPrefix(s, tail(prefixes));
+    }
+  }
+}
+
+/** Keep foreign declarations distinct from backend/runtime symbols, including after target mangling. */
+function xaFfiCheckCSymbolNamespace(s) {
+  const p = xaFfiInternalSymPrefix(s, [
+    "__alien_",
+    "__xa_",
+    "rt_",
+    "xfn_",
+    "xclo_",
+    "xstr_",
+    "xsym_",
+    "xsymn_",
+    "xbig_",
+    "xbign_",
+    "xen_",
+    "xq_"
+  ]);
+  if (al_truthy(p)) {
+    throw new Error(("FFI error: C symbol uses reserved internal prefix " + (p + (": " + s))));
+  } else {
+    return true;
+  }
+}
+
 /** Return true when `--lib-prefix` is empty or a valid C identifier. */
 function xaFfiLibPrefixValidP(pfx) {
   return (stringp(pfx) ? ((al_len(pfx) === 0n) ? true : xaFfiCIdentP(pfx)) : null);
@@ -164,14 +201,13 @@ function xaFfiStrInP(s, xs) {
   }
 }
 
-/** Normalize an FFI type token (symbol or string) to a lowercase string, or nil if invalid. */
+/** Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`. */
 function xaFfiTypeTok(x) {
-  if (symbolp(x)) {
-    return stringDowncase(String(x));
-  } else if (stringp(x)) {
-    return stringDowncase(x);
+  const ty = (symbolp(x) ? stringDowncase(String(x)) : (stringp(x) ? stringDowncase(x) : null));
+  if (al_equal(ty, "int")) {
+    return "i64";
   } else {
-    return null;
+    return ty;
   }
 }
 
@@ -405,6 +441,8 @@ function xaFfiParseExtern(form) {
     const rawRet = nth(5n, form);
     if (((symbolp(anameSym) === null) || (anameSym === null) || al_eq(anameSym, true))) {
       throw new Error("FFI error: extern-c alien-name must be a non-reserved symbol");
+    } else if (al_equal(stringDowncase(String(anameSym)), "ffi-callback")) {
+      throw new Error("FFI error: extern-c alien-name ffi-callback is a reserved form");
     } else if (al_truthy((() => {
       const low = stringDowncase(String(anameSym));
       return (al_bool((al_len(low) >= 5n)) && al_equal(al_sub(low, 0n, 5n), "__xa_"));
@@ -421,6 +459,7 @@ function xaFfiParseExtern(form) {
     } else if (al_truthy(xaFfiRawCFnFormP(rawRet))) {
       throw new Error(("FFI error in extern-c " + (String(anameSym) + ": c-fn is not allowed as a return type in v2.0")));
     } else {
+      const _ns = xaFfiCheckCSymbolNamespace(cSym);
       const ctx = ("extern-c " + String(anameSym));
       const params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, true, null);
       const rty = xaFfiTypeTok(rawRet);
@@ -458,6 +497,7 @@ function xaFfiParseExport(form) {
     } else if (al_truthy(xaFfiRawCFnFormP(rawRet))) {
       throw new Error(("FFI error in export-c " + (cSym + ": c-fn is not allowed as a return type in v2.0")));
     } else {
+      const _ns = xaFfiCheckCSymbolNamespace(cSym);
       const ctx = ("export-c " + cSym);
       const params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, null, null);
       const rty = xaFfiTypeTok(rawRet);
@@ -603,6 +643,7 @@ function xaFfiValidateExternsLoop(exts, isa, symPfx, tbl) {
     const ps = xaFfiExtParams(d);
     const rty = xaFfiExtRet(d);
     const nsym = xaFfiNormSym(symPfx, csym);
+    const _ns = xaFfiCheckCSymbolNamespace(nsym);
     const _rok = xaFfiCheckAbiRegs(ps, isa, ("extern-c " + anm));
     const hit = xaSbGetVal(nsym, tbl);
     if ((hit === null)) {
@@ -635,6 +676,23 @@ function xaFfiCheckExpParamsLoop(ffiPs, normPs, rawPs, idx, csym, afn) {
   }
 }
 
+/** Detect optional-arity markers even when parsed as ordinary parameter names. */
+function xaFfiOptionalParamP(ps) {
+  return (
+    pairp(ps)
+      ? (al_equal(stringDowncase(String(head(ps))), "&optional") ? true : xaFfiOptionalParamP(tail(ps)))
+      : null
+  );
+}
+
+/** Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter. */
+function xaFfiFixedTargetP(afn, frec, stypes) {
+  return (
+    al_bool((xaSbGet((" ?rest:" + afn), stypes) === null)) &&
+    al_bool((!(al_truthy(xaFfiOptionalParamP(nth(2n, frec))))))
+  );
+}
+
 /** Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness. */
 function xaFfiValidateExportsLoop(exps, mod, isa, symPfx, funs, ftypes, stypes, utbl, tbl) {
   if ((exps === null)) {
@@ -646,6 +704,7 @@ function xaFfiValidateExportsLoop(exps, mod, isa, symPfx, funs, ftypes, stypes, 
     const ps = xaFfiExpParams(d);
     const rty = xaFfiExpRet(d);
     const nsym = xaFfiNormSym(symPfx, csym);
+    const _ns = xaFfiCheckCSymbolNamespace(nsym);
     const _rok = xaFfiCheckAbiRegs(ps, isa, ("export-c " + csym));
     const hit = xaSbGetVal(nsym, tbl);
     if ((!(hit === null))) {
@@ -654,6 +713,8 @@ function xaFfiValidateExportsLoop(exps, mod, isa, symPfx, funs, ftypes, stypes, 
       const frec = xaSbGetVal(afn, funs);
       if ((frec === null)) {
         throw new Error(("FFI error in export-c " + (csym + (": undefined target function " + afn))));
+      } else if ((!(al_truthy(xaFfiFixedTargetP(afn, frec, stypes))))) {
+        throw new Error(("FFI error in export-c " + (csym + (": target must have fixed arity (no &rest or &optional): " + afn))));
       } else if (((!(xaSbGetVal((" ?gfntp:" + afn), stypes) === null)) ||
         (!(xaSbGetVal((" ?gfneff:" + afn), stypes) === null)))) {
         throw new Error(("FFI error in export-c " + (csym + (": target function " + (afn + " cannot be generic")))));
@@ -1116,6 +1177,8 @@ function xaFfiValidateCallbacksLoop(cbs, mod, isa, funs, ftypes, stypes, utbl) {
     const frec = xaSbGetVal(afn, funs);
     if ((frec === null)) {
       throw new Error(("FFI error in ffi-callback: target must be a defined top-level def function: " + afn));
+    } else if ((!(al_truthy(xaFfiFixedTargetP(afn, frec, stypes))))) {
+      throw new Error(("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " + afn));
     } else if (((!(xaSbGetVal((" ?gfntp:" + afn), stypes) === null)) ||
       (!(xaSbGetVal((" ?gfneff:" + afn), stypes) === null)))) {
       throw new Error(("FFI error in ffi-callback: target function " + (afn + " cannot be generic")));
@@ -1145,13 +1208,19 @@ function xaFfiValidateCallbacksLoop(cbs, mod, isa, funs, ftypes, stypes, utbl) {
   }
 }
 
-/** Build a lookup map from `extern-c` Alien function name to its parsed parameter list. */
+/** Find callback-typed parameters that require static call-site verification. */
+function xaFfiHasCFnParamP(ps) {
+  return (pairp(ps) ? al_or(xaFfiCFnTyP(tail(head(ps))), () => xaFfiHasCFnParamP(tail(ps))) : null);
+}
+
+/** Map extern-c names with c-fn parameters to their complete parameter lists. */
 function xaFfiExternParamsMapLoop(exts, tbl) {
   if ((exts === null)) {
     return tbl;
   } else {
     const d = head(exts);
-    return xaFfiExternParamsMapLoop(tail(exts), mapPut(tbl, xaFfiExtAlienName(d), xaFfiExtParams(d)));
+    const ps = xaFfiExtParams(d);
+    return xaFfiExternParamsMapLoop(tail(exts), (al_truthy(xaFfiHasCFnParamP(ps)) ? mapPut(tbl, xaFfiExtAlienName(d), ps) : tbl));
   }
 }
 
@@ -1160,7 +1229,57 @@ function xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty) {
   throw new Error(("FFI error in call to extern-c " + (extName + (" parameter " + (String(idx) + (": ffi-callback signature mismatch (got " + (xaFfiSigTypeKey(nth(2n, cb), nth(3n, cb)) + (", expected " + (xaFfiSigTypeKey(expPs, expRty) + ")")))))))));
 }
 
-/** Check one `extern-c` call's arguments against any `(c-fn ...)` parameter types; `cb-env` maps locals to a callback or `t`. */
+/** Collect the possible result expressions of a cond with an unshadowed final `t` clause. */
+function xaFfiCbCondResults(cls, env, acc) {
+  if (((cls === null) || (!pairp(head(cls))))) {
+    return null;
+  } else {
+    const cl = head(cls);
+    const res = xaFfiLastElem(cl);
+    const out = cons(res, acc);
+    if ((tail(cls) === null)) {
+      if ((al_eq(head(cl), true) && (!env.has("t")))) {
+        return out;
+      } else {
+        return null;
+      }
+    } else {
+      return xaFfiCbCondResults(tail(cls), env, out);
+    }
+  }
+}
+
+/** Prove every possible result has one known callback ABI; nil means this flow cannot be checked. */
+function xaFfiCbProveLoop(stk, env, proven) {
+  if ((stk === null)) {
+    return proven;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    const cb = (al_truthy(xaFfiCbCanonP(e)) ? xaFfiCbDecode(e) : ((symbolp(e) && (!(e === null)) && env.has(String(e))) ? env.get(String(e)) : null));
+    if (pairp(cb)) {
+      if (((proven === null) ||
+        al_truthy(xaFfiSigsEqualP(nth(2n, cb), nth(3n, cb), nth(2n, proven), nth(3n, proven))))) {
+        return xaFfiCbProveLoop(rem, env, cb);
+      } else {
+        return null;
+      }
+    } else if ((pairp(e) && al_eq(head(e), sym("if")) && (xaFfiListLen(e) === 4n))) {
+      return xaFfiCbProveLoop(cons(nth(2n, e), cons(nth(3n, e), rem)), env, proven);
+    } else if ((pairp(e) && al_eq(head(e), sym("cond")))) {
+      const rs = xaFfiCbCondResults(tail(e), env, null);
+      if (al_truthy(rs)) {
+        return xaFfiCbProveLoop(xaRevPrepend(rs, rem), env, proven);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Require a proven callback ABI at each c-fn parameter, not merely an integer address. */
 function xaFfiCheckExtCallArgs(extName, args, params, idx, cbEnv) {
   if (((args === null) || (params === null))) {
     return true;
@@ -1170,22 +1289,13 @@ function xaFfiCheckExtCallArgs(extName, args, params, idx, cbEnv) {
     if (al_truthy(xaFfiCFnTyP(fty))) {
       const expPs = xaFfiCFnParams(fty);
       const expRty = xaFfiCFnRet(fty);
-      const local = ((symbolp(arg) && (!(arg === null)) && cbEnv.has(String(arg))) ? cbEnv.get(String(arg)) : null);
+      const cb = xaFfiCbProveLoop([arg], cbEnv, null);
       if ((al_truthy(xaFfiHeadIsP(arg, sym("lambda"))) || al_truthy(xaFfiHeadIsP(arg, sym("fn"))))) {
         throw new Error(("FFI error in call to extern-c " + (extName + (" parameter " + (String(idx) + ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")))));
-      } else if (al_truthy(xaFfiCbCanonP(arg))) {
-        const cb = xaFfiCbDecode(arg);
-        if (al_truthy(xaFfiSigsEqualP(nth(2n, cb), nth(3n, cb), expPs, expRty))) {
-          return xaFfiCheckExtCallArgs(extName, tail(args), tail(params), al_wrap((idx + 1n)), cbEnv);
-        } else {
-          return xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty);
-        }
-      } else if (pairp(local)) {
-        if (al_truthy(xaFfiSigsEqualP(nth(2n, local), nth(3n, local), expPs, expRty))) {
-          return xaFfiCheckExtCallArgs(extName, tail(args), tail(params), al_wrap((idx + 1n)), cbEnv);
-        } else {
-          return xaFfiCbMismatchErr(extName, idx, local, expPs, expRty);
-        }
+      } else if ((cb === null)) {
+        throw new Error(("FFI error in call to extern-c " + (extName + (" parameter " + (String(idx) + ": ffi-callback passed to c-fn parameter must be statically known on every path")))));
+      } else if ((!(al_truthy(xaFfiSigsEqualP(nth(2n, cb), nth(3n, cb), expPs, expRty))))) {
+        return xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty);
       } else {
         return xaFfiCheckExtCallArgs(extName, tail(args), tail(params), al_wrap((idx + 1n)), cbEnv);
       }
@@ -1195,27 +1305,24 @@ function xaFfiCheckExtCallArgs(extName, args, params, idx, cbEnv) {
   }
 }
 
-/** Extend `cb-env` with `let`/`let*` binders: callback-valued RHSs map to their descriptor, other binders map to `t`. */
-function xaFfiCbEnvBindLoop(bnds, curEnv, origEnv, seqP) {
+/** Pair each initializer with its actual lexical scope and record proven, immutable callback aliases. */
+function xaFfiCbEnvBindLoop(bnds, curEnv, origEnv, seqP, stk) {
   if ((pairp(bnds) === null)) {
-    return curEnv;
+    return cons(curEnv, stk);
   } else {
     const b = head(bnds);
     if ((pairp(b) && symbolp(head(b)) && (!(head(b) === null)) && pairp(tail(b)))) {
       const vn = String(head(b));
       const rhs = xaFfiLastElem(b);
       const lookupEnv = (al_truthy(seqP) ? curEnv : origEnv);
-      const rloc = (
-        (symbolp(rhs) && (!(rhs === null)) && lookupEnv.has(String(rhs)))
-          ? lookupEnv.get(String(rhs))
-          : null
-      );
-      const nenv = (al_truthy(xaFfiCbCanonP(rhs)) ? mapPut(curEnv, vn, xaFfiCbDecode(rhs)) : (pairp(rloc) ? mapPut(curEnv, vn, rloc) : mapPut(curEnv, vn, true)));
-      return xaFfiCbEnvBindLoop(tail(bnds), nenv, origEnv, seqP);
+      const mutated = curEnv.get(sym("ffi-mutated"));
+      const cb = (al_truthy(xaAvlGet(vn, mutated)) ? null : xaFfiCbProveLoop([rhs], lookupEnv, null));
+      const nenv = mapPut(curEnv, vn, (al_truthy(cb) ? cb : true));
+      return xaFfiCbEnvBindLoop(tail(bnds), nenv, origEnv, seqP, cons(cons(rhs, lookupEnv), stk));
     } else if ((symbolp(b) && (!(b === null)))) {
-      return xaFfiCbEnvBindLoop(tail(bnds), mapPut(curEnv, String(b), true), origEnv, seqP);
+      return xaFfiCbEnvBindLoop(tail(bnds), mapPut(curEnv, String(b), true), origEnv, seqP, stk);
     } else {
-      return xaFfiCbEnvBindLoop(tail(bnds), curEnv, origEnv, seqP);
+      return xaFfiCbEnvBindLoop(tail(bnds), curEnv, origEnv, seqP, stk);
     }
   }
 }
@@ -1266,7 +1373,11 @@ function xaFfiCheckCbCallsLoop(stk, extMap) {
     const cbEnv = tail(item);
     const rem = tail(stk);
     if ((pairp(e) === null)) {
-      return xaFfiCheckCbCallsLoop(rem, extMap);
+      if ((symbolp(e) && (!(e === null)) && extMap.has(String(e)) && (!cbEnv.has(String(e))))) {
+        throw new Error(("FFI error: extern-c with c-fn parameters requires a direct call: " + String(e)));
+      } else {
+        return xaFfiCheckCbCallsLoop(rem, extMap);
+      }
     } else {
       const hd = head(e);
       const args = tail(e);
@@ -1281,14 +1392,13 @@ function xaFfiCheckCbCallsLoop(stk, extMap) {
           return xaFfiCheckCbCallsLoop(rem, extMap);
         } else if ((al_equal(hn, "case") && pairp(args))) {
           return xaFfiCheckCbCallsLoop(cons(cons(head(args), cbEnv), xaFfiPushCaseBodies(tail(args), cbEnv, rem)), extMap);
-        } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+        } else if (al_equal(hn, "cond")) {
+          return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaLeafCondPush(args, null), cbEnv, rem), extMap);
+        } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
           pairp(args) &&
           al_truthy(xaFfiListLenOkP(head(args))))) {
-          const bnds = head(args);
-          const body = tail(args);
-          const nenv = xaFfiCbEnvBindLoop(bnds, cbEnv, cbEnv, al_equal(hn, "let*"));
-          const s1 = xaFfiPushEnvExprs(body, nenv, rem);
-          return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaFfiBndRhss(bnds, null), (al_equal(hn, "let*") ? nenv : cbEnv), s1), extMap);
+          const bound = xaFfiCbEnvBindLoop(head(args), cbEnv, cbEnv, al_equal(hn, "let*"), rem);
+          return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(tail(args), head(bound), tail(bound)), extMap);
         } else if ((al_equal(hn, "lambda") && pairp(args))) {
           return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(tail(args), xaFfiCbEnvUnbindParams(head(args), cbEnv), rem), extMap);
         } else if ((al_equal(hn, "mv-let") && pairp(args) && pairp(tail(args)))) {
@@ -1296,27 +1406,13 @@ function xaFfiCheckCbCallsLoop(stk, extMap) {
             cons(nth(1n, args), cbEnv),
             xaFfiPushEnvExprs(tail(tail(args)), xaFfiCbEnvUnbindParams(head(args), cbEnv), rem)
           ), extMap);
-        } else if (extMap.has(String(hd))) {
+        } else if ((extMap.has(String(hd)) && (!cbEnv.has(String(hd))))) {
           const _ok = xaFfiCheckExtCallArgs(String(hd), args, extMap.get(String(hd)), 0n, cbEnv);
           return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap);
         } else {
           return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap);
         }
       }
-    }
-  }
-}
-
-/** Collect the RHS expressions of a `let`/`let*` binding list (skipping malformed binders). */
-function xaFfiBndRhss(bnds, acc) {
-  if ((pairp(bnds) === null)) {
-    return reverse(acc);
-  } else {
-    const b = head(bnds);
-    if ((pairp(b) && pairp(tail(b)))) {
-      return xaFfiBndRhss(tail(bnds), cons(xaFfiLastElem(b), acc));
-    } else {
-      return xaFfiBndRhss(tail(bnds), acc);
     }
   }
 }
@@ -1346,9 +1442,27 @@ function xaFfiCmodEnvItemsLoop(names, funs, acc) {
       return xaFfiCmodEnvItemsLoop(tail(names), funs, acc);
     } else {
       const frec = tail(hit);
-      const env0 = xaFfiCbEnvUnbindParams(nth(2n, frec), new Map());
-      return xaFfiCmodEnvItemsLoop(tail(names), funs, xaFfiPushEnvExprs(nth(3n, frec), env0, acc));
+      const body = nth(3n, frec);
+      const env0 = xaFfiCbEnvUnbindParams(nth(2n, frec), xaFfiCbBodyEnv(body));
+      return xaFfiCmodEnvItemsLoop(tail(names), funs, xaFfiPushEnvExprs(body, env0, acc));
     }
+  }
+}
+
+/** Conservatively forget aliases of any names assigned within the same function or top-level body. */
+function xaFfiCbBodyEnv(body) {
+  return mapPut(new Map(), sym("ffi-mutated"), xaTypScanMsetLoop(body, null));
+}
+
+/** Check all functions and top-level expressions when callbacks or typed externs require analysis. */
+function xaFfiCheckCallbackCallSites(mod, exts, cbs) {
+  const extMap = xaFfiExternParamsMapLoop(exts, new Map());
+  if (((cbs === null) && (al_len(extMap) === 0n))) {
+    return true;
+  } else {
+    const tops = xaCmodXcmtops(mod);
+    const fitems = xaFfiCmodEnvItemsLoop(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), null);
+    return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(tops, xaFfiCbBodyEnv(tops), fitems), extMap);
   }
 }
 
@@ -1361,14 +1475,19 @@ function xaFfiLastElem(xs) {
   }
 }
 
-/**
- * Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
- * functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
- */
+/** Reject callbacks outside object mode and check targets and call sites before dead code can be removed. */
 function xaFfiCheckCallbacksEarly(mod) {
   const cbs = head(xaFfiCollectCallbacksFull(mod));
+  const ffi = xaCmodFfi(mod);
+  const exts = (pairp(ffi) ? head(ffi) : null);
   if ((cbs === null)) {
-    return true;
+    if ((exts === null)) {
+      return true;
+    } else {
+      return xaFfiCheckCallbackCallSites(mod, exts, null);
+    }
+  } else if ((!al_truthy(xaCmodOutObjP(mod)))) {
+    throw new Error("FFI error: ffi-callback requires --out-obj <path.o>");
   } else {
     const td = xaCmodTargetDesc(mod);
     const isa = ((td === null) ? null : xaTgtIsa(td));
@@ -1376,11 +1495,7 @@ function xaFfiCheckCallbacksEarly(mod) {
     const ftypes = ((tt === null) ? null : head(tt));
     const stypes = ((tt === null) ? null : head(tail(tt)));
     const _v = xaFfiValidateCallbacksLoop(cbs, mod, isa, xaCmodXcmfuns(mod), ftypes, stypes, null);
-    const ffi = xaCmodFfi(mod);
-    const exts = (pairp(ffi) ? head(ffi) : null);
-    const extMap = xaFfiExternParamsMapLoop(exts, new Map());
-    const fitems = xaFfiCmodEnvItemsLoop(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), null);
-    return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaCmodXcmtops(mod), new Map(), fitems), extMap);
+    return xaFfiCheckCallbackCallSites(mod, exts, cbs);
   }
 }
 
@@ -1425,15 +1540,7 @@ function xaFfiValidateMod(mod) {
       const stypes = ((tt === null) ? null : head(tail(tt)));
       const _t3 = xaFfiValidateExportsLoop(exps, mod, isa, symPfx, xaCmodXcmfuns(mod), ftypes, stypes, xaCmodUtbl(mod), t2);
       const _t4 = xaFfiValidateCallbacksLoop(cbs, mod, isa, xaCmodXcmfuns(mod), ftypes, stypes, xaCmodUtbl(mod));
-      const _t5 = (
-        ((exts === null) && (cbs === null))
-          ? true
-          : (() => {
-            const extMap = xaFfiExternParamsMapLoop(exts, new Map());
-            const fitems = xaFfiCmodEnvItemsLoop(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), null);
-            return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaCmodXcmtops(mod), new Map(), fitems), extMap);
-          })()
-      );
+      const _t5 = (((exts === null) && (cbs === null)) ? true : xaFfiCheckCallbackCallSites(mod, exts, cbs));
       return mod;
     }
   }
@@ -1513,7 +1620,7 @@ function xaFfiTypeToC99(ty) {
   }
 }
 
-/** Test whether `s` is a C99 or C++ keyword that cannot be used bare as a parameter name in a header. */
+/** Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes. */
 function xaFfiCKeywordP(s) {
   return xaFfiStrInP(s, [
     "auto",
@@ -1569,8 +1676,107 @@ function xaFfiCKeywordP(s) {
     "catch",
     "throw",
     "using",
-    "nullptr"
+    "nullptr",
+    "alignas",
+    "alignof",
+    "and",
+    "and_eq",
+    "asm",
+    "bitand",
+    "bitor",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "compl",
+    "concept",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "const_cast",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "decltype",
+    "dynamic_cast",
+    "explicit",
+    "export",
+    "friend",
+    "mutable",
+    "noexcept",
+    "not",
+    "not_eq",
+    "or",
+    "or_eq",
+    "reinterpret_cast",
+    "requires",
+    "static_assert",
+    "static_cast",
+    "thread_local",
+    "typeid",
+    "wchar_t",
+    "xor",
+    "xor_eq",
+    "NULL",
+    "offsetof",
+    "max_align_t",
+    "ptrdiff_t",
+    "size_t",
+    "nullptr_t",
+    "intptr_t",
+    "uintptr_t",
+    "intmax_t",
+    "uintmax_t",
+    "rsize_t"
   ]);
+}
+
+/** Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`. */
+function xaFfiCStdintNameP(s) {
+  const p = xaFfiInternalSymPrefix(s, ["uint_fast", "int_fast", "uint_least", "int_least", "uint", "int"]);
+  return (
+    al_truthy(p)
+      ? xaFfiStrInP(al_sub(s, al_len(p), al_len(s)), ["8_t", "16_t", "32_t", "64_t"])
+      : null
+  );
+}
+
+/** Reject implementation-reserved names and standard header macros that could change a declaration. */
+function xaFfiCHeaderReservedP(s) {
+  return (
+    (al_at(s, 0n) === 95n)
+      ? true
+      : al_or(
+        xaFfiCKeywordP(s),
+        () => al_or(
+          xaFfiCStdintNameP(s),
+          () => xaFfiInternalSymPrefix(s, [
+            "ALIEN_FFI_",
+            "INT8_",
+            "INT16_",
+            "INT32_",
+            "INT64_",
+            "UINT8_",
+            "UINT16_",
+            "UINT32_",
+            "UINT64_",
+            "INT_LEAST",
+            "UINT_LEAST",
+            "INT_FAST",
+            "UINT_FAST",
+            "INTPTR_",
+            "UINTPTR_",
+            "INTMAX_",
+            "UINTMAX_",
+            "PTRDIFF_",
+            "SIG_ATOMIC_",
+            "SIZE_",
+            "RSIZE_",
+            "WCHAR_",
+            "WINT_"
+          ])
+        )
+      )
+  );
 }
 
 /** Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes. */
@@ -1592,7 +1798,7 @@ function xaFfiCParamName(raw, idx) {
       : ("arg" + String(idx))
   );
   const s1 = (al_truthy(xaFfiCIdentStartP(al_at(s0, 0n))) ? s0 : ("p_" + s0));
-  if (al_truthy(xaFfiCKeywordP(s1))) {
+  if (al_truthy(xaFfiCHeaderReservedP(s1))) {
     return ("p_" + s1);
   } else {
     return s1;
@@ -1672,8 +1878,18 @@ function xaFfiC99ParamsLoop(ps, idx, seen, acc) {
   return xaFfiC99ParamsLoopCb(ps, idx, seen, null, acc);
 }
 
+/** Generate a numbered callback typedef identifier, leaving user-exported names available unchanged. */
+function xaFfiNextCbTypedef(pfx, idx, exports) {
+  const nm = (pfx + ("cb_" + (String(idx) + "_t")));
+  if (exports.has(nm)) {
+    return xaFfiNextCbTypedef(pfx, al_wrap((idx + 1n)), exports);
+  } else {
+    return cons(nm, al_wrap((idx + 1n)));
+  }
+}
+
 /** Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`. */
-function xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev) {
+function xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev, exports) {
   if ((ps === null)) {
     return [cbMap, idx, linesRev];
   } else {
@@ -1683,30 +1899,31 @@ function xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev) {
       const crty = xaFfiCFnRet(ty);
       const key = xaFfiSigTypeKey(cps, crty);
       if (cbMap.has(key)) {
-        return xaFfiCollectCbTypedefsParams(tail(ps), pfx, cbMap, idx, linesRev);
+        return xaFfiCollectCbTypedefsParams(tail(ps), pfx, cbMap, idx, linesRev, exports);
       } else {
-        const tdName = (pfx + ("cb_" + (String(idx) + "_t")));
+        const td = xaFfiNextCbTypedef(pfx, idx, exports);
+        const tdName = head(td);
         const retC = xaFfiTypeToC99(crty);
         const psC = xaFfiC99ParamsLoop(cps, 0n, new Map(), "");
         const sep = (((al_len(retC) > 0n) && (al_at(retC, al_wrap((al_len(retC) - 1n))) === 42n)) ? "" : " ");
         const line = ("typedef " + (retC + (sep + ("(*" + (tdName + (")(" + (psC + ");\n")))))));
-        return xaFfiCollectCbTypedefsParams(tail(ps), pfx, mapPut(cbMap, key, tdName), al_wrap((idx + 1n)), cons(line, linesRev));
+        return xaFfiCollectCbTypedefsParams(tail(ps), pfx, mapPut(cbMap, key, tdName), tail(td), cons(line, linesRev), exports);
       }
     } else {
-      return xaFfiCollectCbTypedefsParams(tail(ps), pfx, cbMap, idx, linesRev);
+      return xaFfiCollectCbTypedefsParams(tail(ps), pfx, cbMap, idx, linesRev, exports);
     }
   }
 }
 
 /** Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations. */
-function xaFfiCollectCbTypedefsDecls(decls, pfx, cbMap, idx, linesRev) {
+function xaFfiCollectCbTypedefsDecls(decls, pfx, cbMap, idx, linesRev, exports) {
   if ((decls === null)) {
     return [cbMap, idx, linesRev];
   } else {
     const d = head(decls);
     const ps = nth(3n, d);
-    const res = xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev);
-    return xaFfiCollectCbTypedefsDecls(tail(decls), pfx, nth(0n, res), nth(1n, res), nth(2n, res));
+    const res = xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev, exports);
+    return xaFfiCollectCbTypedefsDecls(tail(decls), pfx, nth(0n, res), nth(1n, res), nth(2n, res), exports);
   }
 }
 
@@ -1740,6 +1957,20 @@ function xaFfiJoinStrs(xs, acc) {
   }
 }
 
+/** Record public C export names and reject names that cannot be spelled unchanged in a portable header. */
+function xaFfiHeaderExportNames(exports, seen) {
+  if ((exports === null)) {
+    return seen;
+  } else {
+    const nm = xaFfiExpCSym(head(exports));
+    if (al_truthy(xaFfiCHeaderReservedP(nm))) {
+      throw new Error(("FFI error: cannot emit header for reserved C/C++ export name: " + nm));
+    } else {
+      return xaFfiHeaderExportNames(tail(exports), mapPut(seen, nm, true));
+    }
+  }
+}
+
 /** Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports. */
 function xaFfiEmitHeaderExt(exports, externs, libPfx) {
   const pfx = ((libPfx === null) ? "" : libPfx);
@@ -1751,8 +1982,9 @@ function xaFfiEmitHeaderExt(exports, externs, libPfx) {
         ? ("ALIEN_FFI_" + (xaFfiUpperAscii(pfx) + "_EXPORTS_H"))
         : "ALIEN_FFI_EXPORTS_H"
     );
-    const cbR1 = xaFfiCollectCbTypedefsDecls(externs, pfx, new Map(), 0n, null);
-    const cbR2 = xaFfiCollectCbTypedefsDecls(exports, pfx, nth(0n, cbR1), nth(1n, cbR1), nth(2n, cbR1));
+    const exportNames = xaFfiHeaderExportNames(exports, new Map());
+    const cbR1 = xaFfiCollectCbTypedefsDecls(externs, pfx, new Map(), 0n, null, exportNames);
+    const cbR2 = xaFfiCollectCbTypedefsDecls(exports, pfx, nth(0n, cbR1), nth(1n, cbR1), nth(2n, cbR1), exportNames);
     const cbMap = nth(0n, cbR2);
     const cbLines = reverse(nth(2n, cbR2));
     const cbSec = (
@@ -1935,12 +2167,54 @@ function xaFfiClassifyArgs(params, td, nfixed) {
   }
 }
 
+/** Clang's modulemap lexer retains escapes in header names; reject ambiguous path bytes rather than changing the lookup path. */
+function xaFfiModulemapPathSafeP(path, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(path, i);
+    return (
+      (c >= 32n)
+        ? (
+          (!(c === 127n))
+            ? (
+              (!(c === 34n))
+                ? ((!(c === 92n)) ? xaFfiModulemapPathSafeP(path, al_wrap((i + 1n)), n) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
 /** Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`. */
 function xaFfiEmitModulemap(modName, hdrFile) {
-  if ((xaFfiCIdentP(modName) === null)) {
+  if (((!al_truthy(xaFfiCIdentP(modName))) ||
+    al_truthy(xaFfiStrInP(modName, [
+      "module",
+      "explicit",
+      "framework",
+      "extern",
+      "export",
+      "export_as",
+      "use",
+      "requires",
+      "header",
+      "umbrella",
+      "textual",
+      "private",
+      "exclude",
+      "link",
+      "config_macros",
+      "conflict"
+    ])))) {
     throw new Error(("FFI error: invalid modulemap module name: " + String(modName)));
   } else if (((stringp(hdrFile) === null) || (al_len(hdrFile) === 0n))) {
     throw new Error("FFI error: modulemap header path must be a non-empty string");
+  } else if ((!(al_truthy(xaFfiModulemapPathSafeP(hdrFile, 0n, al_len(hdrFile)))))) {
+    throw new Error("FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes");
   } else {
     return ("module " + (modName + (" {\n  header \"" + (hdrFile + "\"\n  export *\n}\n"))));
   }
