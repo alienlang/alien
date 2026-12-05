@@ -1,7 +1,9 @@
-;;; tests/ml/m12_bh1_fused_plan_test.aln -- CPU_FUSED few-row column split: parity and speedup gate
+;;; tests/ml/m12_bh1_fused_plan_test.aln -- compiled CPU plan parity and speedup gate
 ;;;
 ;;; A CPU_FUSED program with fewer rows than pool threads (every rank-1 program is one row) used
-;;; to run on thread 0 alone. Programs without row sums now split each row into 64-column chunks.
+;;; to run on thread 0 alone; programs without row sums now split each row into 64-column chunks.
+;;; Compiled-plan GEMM / BMM ops used the row-sharded engine while the GEMM / BMM verbs moved to
+;;; the 2-D tiled one (rt_gemm.h); plans now use the verb engine as well.
 ;;; This gate checks, on a 1-thread and an 8-thread daemon:
 ;;;   1. Parity: for 1 x 70001 (scalar tail), 1 x 32768, 2 x 65536, 3 x 33344, 5 x 13120 and
 ;;;      16 x 4096 a ten-instruction program (matrix, column and row inputs, a splatted literal,
@@ -10,7 +12,10 @@
 ;;;   2. Speedup: over 5 interleaved rounds the best 8-thread median of 1 x 4194304 is at most 0.6 of
 ;;;      the best 1-thread median (the whole-row executor runs on one thread, ratio about 1.0).
 ;;;      Skipped when the host offers fewer than 4 pool threads or ALIEN_M12_NO_PERF=1 (sanitized daemons).
-;;;   3. Zero leaked handles on both daemons.
+;;;   3. Plan GEMM / BMM == the standalone verb bit for bit on covered and fallback shapes (decode
+;;;      rows, N < 64, transposes), and an 8-thread plan BMM 4 x 256^3 takes at most 1.5 x the verb
+;;;      (the old plan engine measured about 3.5 x; skipped with the speedup gate).
+;;;   4. Zero leaked handles on both daemons.
 ;;;
 ;;; Run from the repo root (ALIEN_M12_RT_BIN=<daemon> tests a prebuilt, sanitized or scalar build;
 ;;; add ALIEN_M12_NO_PERF=1 for sanitized daemons, whose instrumentation cost hides the speedup):
@@ -249,6 +254,83 @@
                  (fx<= (fx* t8 10) (fx* t1 6)))))
 
 ;; ---------------------------------------------------------------------------
+;; Compiled-plan GEMM / BMM on the GEMM verb's engine
+;; ---------------------------------------------------------------------------
+
+;; The plan op line and the standalone verb line of one product (nb == 0 is GEMM).
+(def- mm-line ((nb i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (a-ref str) (b-ref str)) -> str
+  (if (fx= nb 0)
+    (cat "GEMM " a-ref " " b-ref " " (str m) " " (str n) " " (str k) " " (str ta) " " (str tb))
+    (cat "BMM " a-ref " " b-ref " " (str nb) " " (str m) " " (str n) " " (str k) " " (str ta) " " (str tb))))
+
+;; Operands of one product: A (nb x m x k) and B (nb x k x n), nb counted as 1 for GEMM.
+(def- mm-inputs! ((sess rt/RtSession) (nb i64) (m i64) (n i64) (k i64)) -> (list i64) (!io !net !try)
+  (let ((bb (if (fx= nb 0) 1 nb)))
+    (list (wave! sess "sin" (fx* bb (fx* m k)) 5) (wave! sess "cos" (fx* bb (fx* k n)) 13))))
+
+;; Creates the one-op plan of a product on inputs p:0 and p:1.
+(def- mm-plan! ((sess rt/RtSession) (nb i64) (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> i64 (!io !fs !net !try)
+  (let ((line (mm-line nb m n k ta tb "p:0" "p:1")))
+    (assert-ok line (rt/rt-plan-create sess 2 (list 0) (list line)))))
+
+;; Plan output == standalone verb output, bit for bit, for one product on sess.
+(def- mm-parity-case! ((sess rt/RtSession) (c (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nb (nth 0 c)) (m (nth 1 c)) (n (nth 2 c)) (k (nth 3 c)) (ta (nth 4 c)) (tb (nth 5 c))
+         (ins (mm-inputs! sess nb m n k))
+         (pid (mm-plan! sess nb m n k ta tb))
+         (outs (assert-ok "mm PLAN_RUN" (rt/rt-plan-run sess pid ins nil)))
+         (pv (take-bytes! sess (car outs)))
+         (vh (rpc-handle! sess (mm-line nb m n k ta tb (str (nth 0 ins)) (str (nth 1 ins)))))
+         (vv (take-bytes! sess vh))
+         (tag (cat (if (fx= nb 0) "GEMM " (cat "BMM " (str nb) " x ")) (str m) " x " (str n) " x " (str k)
+                   " ta=" (str ta) " tb=" (str tb))))
+    (assert-ok "mm PLAN_FREE" (rt/rt-plan-free sess pid))
+    (free-all! sess ins)
+    (assert-bytes-eq! (cat tag ": plan == verb") vv pv)))
+
+;; Runs mm-parity-case! over cases on sess.
+(def- mm-parity-loop! ((sess rt/RtSession) (cases (list (list i64)))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cases)
+    t
+    (let ((_c (mm-parity-case! sess (car cases))))
+      (mm-parity-loop! sess (cdr cases)))))
+
+;; Times reps standalone verb calls of line (a fresh output each), consing wall times onto acc.
+(def- time-verb! ((sess rt/RtSession) (line str) (reps i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= reps 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (h (rpc-handle! sess line))
+           (t1 (sys-time-ns)))
+      (free-all! sess (list h))
+      (time-verb! sess line (fx- reps 1) (cons (fx- t1 t0) acc)))))
+
+;; Interleaves plan and verb timing rounds, returning the best medians as (plan . verb) in ns.
+(def- mm-best! ((sess rt/RtSession) (pid i64) (ins (list i64)) (line str) (rounds i64) (tp i64) (tv i64))
+  -> (pair i64 i64) (!io !net !try)
+  (if (fx<= rounds 0)
+    (cons tp tv)
+    (let* ((a (median-ns! sess pid ins 9))
+           (_w (time-verb! sess line 2 nil))
+           (b (nth 4 (sort-i64 (time-verb! sess line 9 nil) nil))))
+      (mm-best! sess pid ins line (fx- rounds 1) (if (fx< a tp) a tp) (if (fx< b tv) b tv)))))
+
+;; BMM 4 x 256 x 256 x 256 in a plan is at most 1.5 x the standalone BMM verb (the old plan
+;; engine measured about 3.5 x).
+(def- mm-speed-case! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((ins (mm-inputs! sess 4 256 256 256))
+         (pid (mm-plan! sess 4 256 256 256 0 0))
+         (line (mm-line 4 256 256 256 0 0 (str (nth 0 ins)) (str (nth 1 ins))))
+         (best (mm-best! sess pid ins line 5 1000000000000000 1000000000000000))
+         (tp (car best))
+         (tv (cdr best)))
+    (print (cat "  BMM 4 x 256^3 best median: plan " (ms-str tp) ", verb " (ms-str tv)))
+    (assert-ok "mm speed PLAN_FREE" (rt/rt-plan-free sess pid))
+    (free-all! sess ins)
+    (assert-true (cat "plan BMM " (ms-str tp) " exceeds 1.5 x the BMM verb " (ms-str tv))
+                 (fx<= (fx* tp 2) (fx* tv 3)))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -264,6 +346,12 @@
                   (parity-loop! s1 s8 (list (cons 1 70001) (cons 1 32768) (cons 2 65536) (cons 3 33344)
                                             (cons 5 13120) (cons 16 4096)))
                   (print "[PASS] CPU_FUSED few-row column split == eager composition, 1 thread == 8 threads, bitwise")
+                  (mm-parity-loop! s8 (list (list 0 256 256 256 0 0) (list 0 129 200 77 0 0) (list 0 1 512 512 0 0)
+                                            (list 0 256 63 256 0 0) (list 0 5 64 17 0 0) (list 0 70 96 40 1 0)
+                                            (list 0 70 96 40 0 1) (list 2 256 256 256 0 0) (list 4 37 100 33 0 0)
+                                            (list 3 8 64 16 0 0) (list 2 33 80 20 1 1)))
+                  (mm-parity-loop! s1 (list (list 0 256 256 256 0 0) (list 2 64 128 64 0 0)))
+                  (print "[PASS] compiled-plan GEMM / BMM == GEMM / BMM verb (1 and 8 threads, covered and fallback shapes), bitwise")
                   (cond
                     ((equal (sh/getenv "ALIEN_M12_NO_PERF") "1")
                      (print "[SKIP] CPU_FUSED speedup: ALIEN_M12_NO_PERF=1 (sanitized daemon)"))
@@ -272,7 +360,9 @@
                     (t
                     (progn
                       (speedup-case! s1 s8 1 4194304)
-                      (print "[PASS] CPU_FUSED 1 x 4194304 uses the pool (8 threads <= 0.6 x 1 thread)"))))
+                      (print "[PASS] CPU_FUSED 1 x 4194304 uses the pool (8 threads <= 0.6 x 1 thread)")
+                      (mm-speed-case! s8)
+                      (print "[PASS] compiled-plan BMM 4 x 256^3 runs on the verb engine (plan <= 1.5 x verb)"))))
                   (assert-true "1-thread daemon active_handles == 0" (fx= (info-int! s1 "active_handles") 0))
                   (assert-true "8-thread daemon active_handles == 0" (fx= (info-int! s8 "active_handles") 0))
                   (print "[PASS] 0 leaked handles on both daemons")
