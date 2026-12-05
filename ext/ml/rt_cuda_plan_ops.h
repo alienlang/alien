@@ -4579,13 +4579,15 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
     CUdeviceptr p_claim = base + a_cnt + 8u;
     bool ok = rt_pr_memset32(st, base + a_cnt, 0u, 4u, errcode, errbuf, errsz) &&
               (p_cnt == base + a_cnt || rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz));
-    if (ok && need_zero) {
-        ok = rt_pr_memset32(st, p_grads, 0u, gbytes / 4u, errcode, errbuf, errsz);
-        /* Only an executed clear proves the window zero; a recorded one runs with every replay. */
-        if (ok && ps && !st->cu.is_capturing) {
-            ps->dirty = false;
+    if (ok && need_zero) ok = rt_pr_memset32(st, p_grads, 0u, gbytes / 4u, errcode, errbuf, errsz);
+    /* Only an executed clear proves the window zero; inside a capture mark dirty if moved/zeroed. */
+    if (ok && ps) {
+        if (!st->cu.is_capturing) {
+            if (need_zero) ps->dirty = false;
             ps->zoff = a_grads;
             ps->zbytes = gbytes;
+        } else if (need_zero || ps->zoff != a_grads || ps->zbytes != gbytes) {
+            ps->dirty = true;
         }
     }
     /* The plan's pre-capture warm-up only reserves buffers: the first graph launch applies the update. */
@@ -4633,7 +4635,10 @@ static bool rt_cuda_tbe_bwd_direct(RtState *st, RtSlot *w, RtSlot *acc, const Rt
                                    int mode, bool in_place, int sr_mode,
                                    uint64_t *out_w_h, uint64_t *out_acc_h,
                                    char *errcode, char *errbuf, size_t errsz) {
-    if (!w || !acc || !dout || !w->is_cuda || !acc->is_cuda)
+    /* Validate dtypes before the out-of-place copies: ca is an f32 slot sized from acc->numel, so a
+     * wider acc would overflow it and a narrower one would be reinterpreted as f32. */
+    if (!w || !acc || !dout || !w->is_cuda || !acc->is_cuda || acc->dtype != DT_F32 ||
+        (w->dtype != DT_F32 && w->dtype != DT_BF16 && w->dtype != DT_F16))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA TBE_BWD_ADAGRAD args");
     if (in_place)
         return rt_cuda_op_tbe_bwd_adagrad(st, w, acc, dout, ro, idx, bo, psw, B, T, D, lr, eps, wd,
@@ -4643,11 +4648,15 @@ static bool rt_cuda_tbe_bwd_direct(RtState *st, RtSlot *w, RtSlot *acc, const Rt
     if (ws < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
     int as = rt_alloc_slot_ex(st, DT_F32, acc->numel, false, &ah, errbuf, errsz);
     if (as < 0) { rt_free_slot_idx(st, ws); return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", ""); }
-    /* Re-resolve: the allocations never move slots, but keep the pointers explicit. */
+    /* Re-resolve: the allocations never move slots, but keep the pointers explicit. cuMemcpyDtoDAsync_v2
+     * is an optional driver export (NULL on drivers without it): rt_cuda_plan_copy_d2d falls back to a
+     * synchronous copy instead of calling through a NULL pointer. */
     RtSlot *cw = &st->slots[ws], *ca = &st->slots[as];
-    bool ok = (w->nbytes == 0 || st->cu.cuMemcpyDtoDAsync_v2(cw->dev_ptr, w->dev_ptr, w->nbytes, st->cu.stream) == CUDA_SUCCESS) &&
-              (acc->nbytes == 0 || st->cu.cuMemcpyDtoDAsync_v2(ca->dev_ptr, acc->dev_ptr, acc->nbytes, st->cu.stream) == CUDA_SUCCESS);
+    bool ok = rt_cuda_plan_copy_d2d(st, cw->dev_ptr, w->dev_ptr, w->nbytes) == CUDA_SUCCESS &&
+              rt_cuda_plan_copy_d2d(st, ca->dev_ptr, acc->dev_ptr, acc->nbytes) == CUDA_SUCCESS;
     if (!ok) {
+        /* The first copy may still be in flight: drain before the slots return to the pool. */
+        if (!st->cu.is_capturing) (void)rt_cuda_sync(st);
         rt_free_slot_idx(st, ws); rt_free_slot_idx(st, as);
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "TBE_BWD_ADAGRAD state copy failed");
     }
