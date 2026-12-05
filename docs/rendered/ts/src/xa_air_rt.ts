@@ -3454,7 +3454,9 @@ export function xaAirRtStepExpr(form: unknown, kstk: unknown, st: unknown): unkn
         return xaAirRtApplyKVal(cons(tail(fr), "f64"), kstk, st);
       }
     } else if (al_equal(hd, "arch-id")) {
-      const aid = (al_equal(xaAirRtStTarget(st), "aarch64") ? 1n : 0n);
+      const tg = xaAirRtStTarget(st);
+      const ch = xaAirRtTargetChain(tg);
+      const aid = (al_equal(tg, "aarch64") ? 1n : ((al_truthy(xaAirRtInListP("android", ch)) && al_truthy(xaAirRtInListP("aarch64", ch))) ? 1n : 0n));
       return xaAirRtApplyKVal(cons([sym("imm-i"), aid], "i64"), kstk, st);
     } else if (al_equal(hd, "alloca")) {
       const sz = nth(1n, form);
