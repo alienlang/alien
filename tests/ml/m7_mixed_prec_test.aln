@@ -723,10 +723,12 @@
            (scaled-loss (car vg))
            (inv-s (f64/ 1.0 (mp/gradscaler-scale scaler)))
            (true-loss (ops/t-mul scaled-loss (ten/tensor-full '() 'f32 inv-s)))
-           (unscaled-grads (mp/grad-scaler-unscale-grads scaler (cdr vg)))
-           (upd (mp/mp-adamw-step params unscaled-grads opt-st 0.05 0.9 0.999 1.0e-8 0.01))
+           (step-res (assert-ok "guarded GradScaler AdamW step"
+                       (xrt/ml-grad-scaler-adamw-step! sess scaler params (cdr vg) opt-st 0.05 0.9 0.999 1.0e-8 0.01)))
+           (upd (car step-res))
            (new-p (car upd))
            (new-opt (cdr upd))
+           (_fg (assert-eq "finite gradients advance AdamW" step (opt/adamstate-step new-opt)))
            (n (length ks))
            (outs-expr (cons true-loss
                             (append (map-vals-by-keys new-p ks)
@@ -747,7 +749,7 @@
            (_fr-l (assert-ok "free step loss" (rt/rt-free sess (ten/tensor-rt-handle loss-rt))))
            (found-inf (mp/grad-scaler-has-nonfinite-p (list (list loss-val))))
            (_fin (assert-eq (cat "step " (str step) " loss finite") nil found-inf))
-           (next-scaler (mp/grad-scaler-update scaler found-inf))
+           (next-scaler (cdr step-res))
            (next-p (map-from-keys-vals ks p-list (map)))
            (next-opt (opt/make-adamstate (opt/adamstate-step new-opt)
                                          (map-from-keys-vals ks m-list (map))

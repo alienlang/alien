@@ -13,7 +13,13 @@
   (import exp.ml.runtime :as rt)
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
-  (export ml-upload-tensor! ml-to-host-list! ml-run!
+  (import exp.ml.ops :as ops)
+  (import exp.ml.autograd :as ag)
+  (import exp.ml.optim :as opt)
+  (import exp.ml.mixed_precision :as mp)
+  (import exp.ml.cuda_fuse_lower :as fz)
+  (import exp.ml.cuda_mem_plan :as mem)
+  (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
           ml-plan-compile! ml-plan-run! ml-plan-free!)
 
@@ -392,7 +398,9 @@
     (has-cublas-gemm-ex bool)
     (cuda-arch sym)
     (kcache any)
-    (kcache-synced bool))
+    (kcache-synced bool)
+    (fz any)
+    (plan-memory bool))
 
   ;; Emits one op line into LowerState and returns (cons reg-ref new-state).
   (def- emit-op ((st LowerState) (line str)) -> (pair str LowerState)
@@ -407,7 +415,9 @@
                                  (lowerstate-has-cublas-gemm-ex st)
                                  (lowerstate-cuda-arch st)
                                  (lowerstate-kcache st)
-                                 (lowerstate-kcache-synced st))))
+                                 (lowerstate-kcache-synced st)
+                                 (lowerstate-fz st)
+                                 (lowerstate-plan-memory st))))
       (cons ref st1)))
 
   ;; Records a 120-bit Tensor ID -> ref mapping in LowerState.
@@ -421,7 +431,9 @@
                      (lowerstate-has-cublas-gemm-ex st)
                      (lowerstate-cuda-arch st)
                      (lowerstate-kcache st)
-                     (lowerstate-kcache-synced st)))
+                     (lowerstate-kcache-synced st)
+                     (lowerstate-fz st)
+                     (lowerstate-plan-memory st)))
 
   ;; Records a preloaded CUDA kernel key -> kid mapping in LowerState.
   (def- kcache-put ((st LowerState) (key str) (kid i64)) -> LowerState
@@ -434,7 +446,9 @@
                      (lowerstate-has-cublas-gemm-ex st)
                      (lowerstate-cuda-arch st)
                      (put (lowerstate-kcache st) key kid)
-                     (lowerstate-kcache-synced st)))
+                     (lowerstate-kcache-synced st)
+                     (lowerstate-fz st)
+                     (lowerstate-plan-memory st)))
 
   ;; Replaces LowerState kcache with the daemon's loaded PTX kernel map and marks synced.
   (def- kcache-set-synced ((st LowerState) (kc any)) -> LowerState
@@ -447,7 +461,9 @@
                      (lowerstate-has-cublas-gemm-ex st)
                      (lowerstate-cuda-arch st)
                      kc
-                     t))
+                     t
+                     (lowerstate-fz st)
+                     (lowerstate-plan-memory st)))
 
   ;; Formats a COPY_STRIDED batch op line (handling rank-0 scalars as shape (1)).
   (def- fmt-copy-strided ((in-ref str)
@@ -863,7 +879,7 @@
        (if (cops/cuda-op-unary-supported-p arg1 arg2)
          (cons 'ok (cops/cuda-op-unary-kernel arg1 arg2))
          (cons 'err (cat "ml-run!: CUDA unary unsupported op/dtype: " (str arg1) "/" (str arg2)))))
-      ((eq family 'binary)
+      ((or (eq family 'binary) (eq family 'binary-exact))
        (if (cops/cuda-op-binary-supported-p arg1 arg2)
          (cons 'ok (cops/cuda-op-binary-kernel arg1 arg2))
          (cons 'err (cat "ml-run!: CUDA binary unsupported op/dtype: " (str arg1) "/" (str arg2)))))
@@ -903,6 +919,7 @@
        (if (cops/cuda-op-bmm-supported-p arg1)
          (cons 'ok (cops/cuda-op-bmm-kernel arg1 nil nil))
          (cons 'err (cat "ml-run!: CUDA bmm unsupported dtype: " (str arg1)))))
+      ((eq family 'fused) (fz/fz-build-kernel arg1))
       (t (cons 'err (cat "ml-run!: unknown CUDA op family: " (str family))))))
 
   ;; Returns t iff dt is a 16-bit half-precision float dtype (bf16 or f16).
@@ -914,7 +931,7 @@
     (cond
       ((eq family 'arange)       (cat "cuda_op_arange_" (str arg1)))
       ((eq family 'unary)        (cat "cuda_op_unary_" (str arg1) "_" (str arg2)))
-      ((eq family 'binary)       (cat "cuda_op_binary_" (str arg1) "_" (str arg2)))
+      ((or (eq family 'binary) (eq family 'binary-exact)) (cat "cuda_op_binary_" (str arg1) "_" (str arg2)))
       ((eq family 'where)        (cat "cuda_op_where_" (str arg1)))
       ((eq family 'cast)         (cat "cuda_op_cast_" (str arg1) "_" (str arg2)))
       ((eq family 'copy-strided) (cat "cuda_op_copy_strided_" (str arg1) "_r" (str arg2)))
@@ -925,6 +942,7 @@
       ((eq family 'scatter-add)  (cat "cuda_op_scatter_add_" (str arg1) "_" (str arg2)))
       ((eq family 'gemm)         (cat "cuda_op_gemm_" (str arg1) "_nn"))
       ((eq family 'bmm)          (cat "cuda_op_bmm_" (str arg1) "_nn"))
+      ((eq family 'fused)        (fz/fzplan-name arg1))
       (t "")))
 
   ;; Looks up a CUDA op kernel in LowerState kcache (syncing loaded daemon kernels once per batch).
@@ -934,26 +952,36 @@
                              (family sym)
                              (arg1 any)
                              (arg2 any)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((ename (cuda-op-entry-name family arg1 arg2))
+    (let* ((entry (cuda-op-entry-name family arg1 arg2))
+           (planned (lowerstate-plan-memory st))
+           (ename (if planned (mem/alias-ready-entry family entry) entry))
+           (fallback-key (if (equal entry ename) ename (cat "unaliased:" ename)))
            (st0 (if (lowerstate-kcache-synced st)
                   st
                   (let ((rl (rt/rt-kernel-list sess)))
                     (if (eq (car rl) 'ok)
                       (kcache-set-synced st (cdr rl))
                       (kcache-set-synced st (lowerstate-kcache st))))))
-           (kc (lowerstate-kcache st0)))
-      (if (and (fx> (len ename) 0) (has kc ename))
-        (cons 'ok (cons (get kc ename) st0))
+           (kc (lowerstate-kcache st0))
+           (cached (or (get kc ename) (get kc fallback-key))))
+      (if (and cached (fx> cached 0))
+        (cons 'ok (cons cached st0))
         (let ((rk (build-cuda-op-kernel family arg1 arg2)))
           (if (eq (car rk) 'err)
             (cons 'err (cons (cdr rk) st0))
             (let* ((gir (ir/gir-with-checked (cdr rk) nil))
-                   (rl (rt/rt-kernel-load-arch sess gir (lowerstate-cuda-arch st0))))
+                   (specialized (if planned (mem/alias-ready-kernel family ename gir) (cons 'ok gir)))
+                   (aliased (eq (car specialized) 'ok))
+                   (load-name (if aliased ename entry))
+                   (kid0 (get kc load-name))
+                   (kernel (if aliased (cdr specialized) gir))
+                   (rl (if (and kid0 (fx> kid0 0)) (cons 'ok kid0) (rt/rt-kernel-load-arch sess kernel (lowerstate-cuda-arch st0)))))
               (if (eq (car rl) 'err)
                 (cons 'err (cons (cdr rl) st0))
                 (let* ((kid (cdr rl))
-                       (st1 (kcache-put st0 ename kid)))
-                  (cons 'ok (cons kid st1))))))))))
+                       (st1 (kcache-put st0 load-name kid))
+                       (st2 (if aliased st1 (kcache-put st1 fallback-key kid))))
+                  (cons 'ok (cons kid st2))))))))))
 
   ;; Formats an async unchecked batch KERNEL_LAUNCH line for kid with grid/block dims and arg tokens.
   (def- fmt-cuda-launch ((kid i64)
@@ -1039,7 +1067,10 @@
                                  (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (if (half-dt-p dt)
       (cons 'ok (emit-op st (fmt-copy-strided in-ref in-off shape in-strides out-numel out-off out-strides)))
-      (let ((ra (cuda-alloc-uninit dt out-numel st)))
+      (let* ((full-cover (and (fx= out-off 0) (fx= (sh/shape-numel shape) out-numel)))
+             (ra (if full-cover
+                   (cuda-alloc-uninit dt out-numel st)
+                   (cuda-alloc-zero dt out-numel st))))
         (if (eq (car ra) 'err)
           ra
           (let* ((out-ref (car (cdr ra)))
@@ -1116,12 +1147,13 @@
                            (a-ref str)
                            (b-ref str)
                            (numel i64)
+                           (same-shape bool)
                            (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (if (half-dt-p in-dt)
       (let* ((ea (emit-op st (cat "CAST f32 " a-ref)))
              (eb (emit-op (cdr ea) (cat "CAST f32 " b-ref)))
              (mid-out-dt (if (half-dt-p out-dt) 'f32 out-dt))
-             (r-f32 (cuda-emit-binary! sess op 'f32 mid-out-dt (car ea) (car eb) numel (cdr eb))))
+             (r-f32 (cuda-emit-binary! sess op 'f32 mid-out-dt (car ea) (car eb) numel same-shape (cdr eb))))
         (cond
           ((eq (car r-f32) 'err) r-f32)
           ((half-dt-p out-dt)
@@ -1129,7 +1161,12 @@
           (t r-f32)))
       (let* ((in-dt-s (str in-dt))
              (out-dt-s (str out-dt))
-             (rk (cuda-ensure-kernel! sess st (cat "binary:" (str op) ":" in-dt-s) 'binary op in-dt)))
+             (key (cat "binary:" (str op) ":" in-dt-s))
+             (original (cuda-ensure-kernel! sess st key 'binary op in-dt))
+             (rk (if (and (eq (car original) 'ok) (lowerstate-plan-memory st) same-shape (eq in-dt out-dt)
+                          (s/starts-with a-ref "r:") (s/starts-with b-ref "r:"))
+                   (cuda-ensure-kernel! sess (cdr (cdr original)) key 'binary-exact op in-dt)
+                   original)))
         (if (eq (car rk) 'err)
           rk
           (let* ((kid (car (cdr rk)))
@@ -1306,6 +1343,13 @@
            (if (eq (car rf) 'err)
              (cons 'err (cons (cdr rf) st))
              (cons 'ok (emit-op st (cat "FILL " dt-s " " (str numel) " " (cdr rf)))))))
+        ;; All f16-representable indices and integers through 2^24 are exact in f32.
+        ((and (eq op 'arange) (half-dt-p dt)
+              (or (eq dt 'f16) (fx<= (car attrs) 16777217)))
+         (let* ((n (car attrs))
+                (r (cuda-emit-arange! sess 'f32 n st)))
+           (if (eq (car r) 'err) r
+             (cuda-emit-cast! sess 'f32 dt (car (cdr r)) n (cdr (cdr r))))))
         ((eq op 'arange)
          (cuda-emit-arange! sess dt (car attrs) st))
         ((or (eq op 'contiguous) (eq op 'reshape))
@@ -1338,7 +1382,10 @@
         ((or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
              (eq op 'pow) (eq op 'max) (eq op 'min)
              (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge))
-         (cuda-emit-binary! sess op (ten/tensor-dtype (car ins)) dt (car in-refs) (car (cdr in-refs)) numel st))
+         (let* ((shape (ten/tensor-shape tn))
+                (same-shape (and (equal shape (ten/tensor-shape (car ins)))
+                                 (equal shape (ten/tensor-shape (cadr ins))))))
+           (cuda-emit-binary! sess op (ten/tensor-dtype (car ins)) dt (car in-refs) (cadr in-refs) numel same-shape st)))
         ((eq op 'where)
          (cuda-emit-where! sess dt (car in-refs) (car (cdr in-refs)) (car (cdr (cdr in-refs))) numel st))
         ((or (eq op 'matmul) (eq op 'bmm))
@@ -1360,29 +1407,38 @@
                  (if use-cublas
                    (cons 'ok (emit-op st (cat "GEMM " (car in-refs) " " (car (cdr in-refs)) " "
                                               (str m) " " (str n) " " (str k) " 0 0")))
-                   (let ((rk (cuda-ensure-kernel! sess st (cat "gemm:" dt-s ":nn") 'gemm dt nil)))
+                   (let* ((half-p (half-dt-p dt))
+                          (e-a (if half-p (emit-op st (cat "CAST f32 " (car in-refs))) (cons (car in-refs) st)))
+                          (e-b (if half-p (emit-op (cdr e-a) (cat "CAST f32 " (car (cdr in-refs)))) (cons (car (cdr in-refs)) (cdr e-a))))
+                          (work-dt (if half-p 'f32 dt))
+                          (work-dt-s (str work-dt))
+                          (rk (cuda-ensure-kernel! sess (cdr e-b) (cat "gemm:" work-dt-s ":nn") 'gemm work-dt nil)))
                      (if (eq (car rk) 'err)
                        rk
                        (let* ((kid (car (cdr rk)))
                               (st1 (cdr (cdr rk)))
-                              (ra (cuda-alloc-uninit dt (fx* m n) st1)))
+                              (ra (cuda-alloc-uninit work-dt (fx* m n) st1)))
                          (if (eq (car ra) 'err)
                            ra
                            (let* ((out-ref (car (cdr ra)))
                                   (st2 (cdr (cdr ra))))
                              (if (or (fx<= m 0) (fx<= n 0))
-                               (cons 'ok (cons out-ref st2))
+                               (if half-p
+                                 (cons 'ok (emit-op st2 (cat "CAST " dt-s " " out-ref)))
+                                 (cons 'ok (cons out-ref st2)))
                                (let* ((b2 (cops/cuda-op-block-2d))
                                       (gd (cops/cuda-op-grid-2d m n b2 b2))
                                       (bd (list b2 b2 1))
-                                      (args (list (cat "r:" dt-s ":" (car in-refs))
-                                                  (cat "r:" dt-s ":" (car (cdr in-refs)))
-                                                  (cat "w:" dt-s ":" out-ref)
+                                      (args (list (cat "r:" work-dt-s ":" (car e-a))
+                                                  (cat "r:" work-dt-s ":" (car e-b))
+                                                  (cat "w:" work-dt-s ":" out-ref)
                                                   (cat "s:i64:" (str m))
                                                   (cat "s:i64:" (str n))
                                                   (cat "s:i64:" (str k))))
                                       (em (emit-op st2 (fmt-cuda-launch kid gd bd args))))
-                                 (cons 'ok (cons out-ref (cdr em)))))))))))
+                                 (if half-p
+                                   (cons 'ok (emit-op (cdr em) (cat "CAST " dt-s " " out-ref)))
+                                   (cons 'ok (cons out-ref (cdr em))))))))))))
                  (let ((ra-bc (cuda-maybe-bcast-matmul-op! sess dt (car in-refs) (ten/tensor-shape a) bsh m k st)))
                    (if (eq (car ra-bc) 'err)
                      ra-bc
@@ -1396,30 +1452,39 @@
                            (if use-cublas
                              (cons 'ok (emit-op st1 (cat "BMM " a-ref " " b-ref " "
                                                          (str nb) " " (str m) " " (str n) " " (str k) " 0 0")))
-                             (let ((rk (cuda-ensure-kernel! sess st1 (cat "bmm:" dt-s ":nn") 'bmm dt nil)))
+                             (let* ((half-p (half-dt-p dt))
+                                    (e-a (if half-p (emit-op st1 (cat "CAST f32 " a-ref)) (cons a-ref st1)))
+                                    (e-b (if half-p (emit-op (cdr e-a) (cat "CAST f32 " b-ref)) (cons b-ref (cdr e-a))))
+                                    (work-dt (if half-p 'f32 dt))
+                                    (work-dt-s (str work-dt))
+                                    (rk (cuda-ensure-kernel! sess (cdr e-b) (cat "bmm:" work-dt-s ":nn") 'bmm work-dt nil)))
                                (if (eq (car rk) 'err)
                                  rk
                                  (let* ((kid (car (cdr rk)))
                                         (st2 (cdr (cdr rk)))
-                                        (ra (cuda-alloc-uninit dt (fx* nb (fx* m n)) st2)))
+                                        (ra (cuda-alloc-uninit work-dt (fx* nb (fx* m n)) st2)))
                                    (if (eq (car ra) 'err)
                                      ra
                                      (let* ((out-ref (car (cdr ra)))
                                             (st3 (cdr (cdr ra))))
                                        (if (or (fx<= nb 0) (fx<= m 0) (fx<= n 0))
-                                         (cons 'ok (cons out-ref st3))
+                                         (if half-p
+                                           (cons 'ok (emit-op st3 (cat "CAST " dt-s " " out-ref)))
+                                           (cons 'ok (cons out-ref st3)))
                                          (let* ((b2 (cops/cuda-op-block-2d))
                                                 (gd (cops/cuda-op-grid-3d nb m n b2 b2))
                                                 (bd (list b2 b2 1))
-                                                (args (list (cat "r:" dt-s ":" a-ref)
-                                                            (cat "r:" dt-s ":" b-ref)
-                                                            (cat "w:" dt-s ":" out-ref)
+                                                (args (list (cat "r:" work-dt-s ":" (car e-a))
+                                                            (cat "r:" work-dt-s ":" (car e-b))
+                                                            (cat "w:" work-dt-s ":" out-ref)
                                                             (cat "s:i64:" (str nb))
                                                             (cat "s:i64:" (str m))
                                                             (cat "s:i64:" (str n))
                                                             (cat "s:i64:" (str k))))
                                                 (em (emit-op st3 (fmt-cuda-launch kid gd bd args))))
-                                           (cons 'ok (cons out-ref (cdr em)))))))))))))))))))))
+                                           (if half-p
+                                             (cons 'ok (emit-op (cdr em) (cat "CAST " dt-s " " out-ref)))
+                                             (cons 'ok (cons out-ref (cdr em))))))))))))))))))))))
         ((or (eq op 'sum) (eq op 'reduce-max))
          (let* ((src (car ins))
                 (axis (car attrs))
@@ -1442,45 +1507,49 @@
                     (d1 (cdr dims))
                     (alen (car d1))
                     (inner (car (cdr d1)))
-                    (out-n (fx* outer inner))
-                    (half-p (half-dt-p dt))
-                    (e-in (if half-p (emit-op st (cat "CAST f32 " (car in-refs))) (cons (car in-refs) st)))
-                    (work-ref (car e-in))
-                    (st-w (cdr e-in))
-                    (work-dt (if half-p 'f32 dt))
-                    (work-dt-s (str work-dt))
-                    (fl-red-p (or (eq work-dt 'f32) (eq work-dt 'f64)))
-                    (use-blk (and fl-red-p (fx>= alen 128) (fx< out-n 256)))
-                    (use-warp (and (not use-blk) fl-red-p (fx>= alen 32) (fx< out-n 64)))
-                    (rfam (cond (use-blk 'reduce-block) (use-warp 'reduce-warp) (t 'reduce-axis)))
-                    (rk (cuda-ensure-kernel! sess st-w (cat "reduce:" (str rfam) ":" (str rop-sym) ":" work-dt-s) rfam rop-sym work-dt)))
-               (if (eq (car rk) 'err)
-                 rk
-                 (let* ((kid (car (cdr rk)))
-                        (st1 (cdr (cdr rk)))
-                        (ra (cuda-alloc-uninit work-dt out-n st1)))
-                   (if (eq (car ra) 'err)
-                     ra
-                     (let* ((out-ref (car (cdr ra)))
-                            (st2 (cdr (cdr ra))))
-                       (if (or (fx<= out-n 0) (fx<= inner 0))
-                         (if half-p
-                           (cons 'ok (emit-op st2 (cat "CAST " dt-s " " out-ref)))
-                           (cons 'ok (cons out-ref st2)))
-                         (let* ((bx (cond (use-blk 128) (use-warp 32) (t (cops/cuda-op-block-1d))))
-                                (gd (if (or use-blk use-warp)
-                                      (list out-n 1 1)
-                                      (cops/cuda-op-grid-1d out-n bx)))
-                                (bd (list bx 1 1))
-                                (args (list (cat "r:" work-dt-s ":" work-ref)
-                                            (cat "w:" work-dt-s ":" out-ref)
-                                            (cat "s:i64:" (str outer))
-                                            (cat "s:i64:" (str alen))
-                                            (cat "s:i64:" (str inner))))
-                                (em (emit-op st2 (fmt-cuda-launch kid gd bd args))))
-                           (if half-p
-                             (cons 'ok (emit-op (cdr em) (cat "CAST " dt-s " " out-ref)))
-                             (cons 'ok (cons out-ref (cdr em))))))))))))))
+                    (out-n (fx* outer inner)))
+               (if (and (eq rop-sym 'max) (fx<= alen 0))
+                 (cons 'err (cons "ml-run!: reduce max requires axis_len > 0" st))
+                 (let* ((half-p (half-dt-p dt))
+                        (e-in (if half-p (emit-op st (cat "CAST f32 " (car in-refs))) (cons (car in-refs) st)))
+                        (work-ref (car e-in))
+                        (st-w (cdr e-in))
+                        (work-dt (if half-p 'f32 dt))
+                        (work-dt-s (str work-dt))
+                        (fl-red-p (or (eq work-dt 'f32) (eq work-dt 'f64)))
+                        (use-blk (and fl-red-p (or (and (fx>= alen 128) (fx< out-n 256))
+                                                   (and (fx= inner 1) (fx>= alen 256)))))
+                        (use-warp (and (not use-blk) fl-red-p (fx>= alen 32)
+                                       (or (fx= inner 1) (fx< out-n 64))))
+                        (rfam (cond (use-blk 'reduce-block) (use-warp 'reduce-warp) (t 'reduce-axis)))
+                        (rk (cuda-ensure-kernel! sess st-w (cat "reduce:" (str rfam) ":" (str rop-sym) ":" work-dt-s) rfam rop-sym work-dt)))
+                   (if (eq (car rk) 'err)
+                     rk
+                     (let* ((kid (car (cdr rk)))
+                            (st1 (cdr (cdr rk)))
+                            (ra (cuda-alloc-uninit work-dt out-n st1)))
+                       (if (eq (car ra) 'err)
+                         ra
+                         (let* ((out-ref (car (cdr ra)))
+                                (st2 (cdr (cdr ra))))
+                           (if (or (fx<= out-n 0) (fx<= inner 0))
+                             (if half-p
+                               (cons 'ok (emit-op st2 (cat "CAST " dt-s " " out-ref)))
+                               (cons 'ok (cons out-ref st2)))
+                             (let* ((bx (cond (use-blk 128) (use-warp 32) (t (cops/cuda-op-block-1d))))
+                                    (gd (if (or use-blk use-warp)
+                                          (list out-n 1 1)
+                                          (cops/cuda-op-grid-1d out-n bx)))
+                                    (bd (list bx 1 1))
+                                    (args (list (cat "r:" work-dt-s ":" work-ref)
+                                                (cat "w:" work-dt-s ":" out-ref)
+                                                (cat "s:i64:" (str outer))
+                                                (cat "s:i64:" (str alen))
+                                                (cat "s:i64:" (str inner))))
+                                    (em (emit-op st2 (fmt-cuda-launch kid gd bd args))))
+                               (if half-p
+                                 (cons 'ok (emit-op (cdr em) (cat "CAST " dt-s " " out-ref)))
+                                 (cons 'ok (cons out-ref (cdr em))))))))))))))))
         ((eq op 'gather)
          (let* ((tbl (car ins))
                 (idx (car (cdr ins)))
@@ -1614,7 +1683,7 @@
                         (if (eq (car r3) 'err)
                           r3
                           (let* ((r-col (car (cdr r3)))
-                                 (r4 (cuda-emit-binary! sess 'gt 'i32 'bool r-col r-row n2 (cdr (cdr r3)))))
+                                 (r4 (cuda-emit-binary! sess 'gt 'i32 'bool r-col r-row n2 nil (cdr (cdr r3)))))
                             (if (eq (car r4) 'err)
                               r4
                               (let* ((r-cond (car (cdr r4)))
@@ -1624,6 +1693,68 @@
                                      (r-zero (car e6)))
                                 (cuda-emit-where! sess dt r-cond r-ninf r-zero n2 (cdr e6)))))))))))))))
         (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st))))))
+
+  ;; Allocates one uninitialized output register per stored extra output (tensor . _), memoizing each.
+  (def- cuda-alloc-stored-loop ((sms (list any)) (numel i64) (st LowerState) (acc (list str))) -> (pair (list str) LowerState)
+    (if (null sms)
+      (cons (reverse acc) st)
+      (let* ((x (cdr (car sms)))
+             (em (emit-op st (cat "ALLOC " (str (ten/tensor-dtype x)) " " (str numel)))))
+        (cuda-alloc-stored-loop (cdr sms) numel (memo-put (cdr em) (ten/tensor-id x) (car em)) (cons (car em) acc)))))
+
+  ;; Lowers a planned fused elementwise group: loads its kernel, lowers its leaves, then emits ALLOCs + one
+  ;; launch that also writes every stored member. Returns (skip . st) when the kernel cannot be built or loaded.
+  (def- cuda-lower-fused! ((sess rt/RtSession) (plan any) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((name (fz/fzplan-name plan))
+           (st0 (if (lowerstate-kcache-synced st)
+                  st
+                  (let ((rl (rt/rt-kernel-list sess)))
+                    (kcache-set-synced st (if (eq (car rl) 'ok) (cdr rl) (lowerstate-kcache st))))))
+           (kc (lowerstate-kcache st0))
+           (ename (if (lowerstate-plan-memory st0) (mem/alias-ready-entry 'fused name) name))
+           (known (or (map-get-or kc ename nil) (map-get-or kc name nil)))
+           (rk (cond
+                 ((and (not (null known)) (fx< known 0)) (cons 'err "fused kernel failed earlier in this batch"))
+                 ((and (null known) (not (fz/fz-kernel-budget-ok-p kc))) (cons 'err "fused kernel budget exhausted"))
+                 (t (cuda-ensure-kernel! sess st0 "" 'fused plan nil)))))
+      (if (eq (car rk) 'err)
+        ;; Remember the failure for this batch (-1) and lower the root op by op.
+        (cons 'skip (if (null known) (kcache-put st0 ename -1) st0))
+        (let* ((kid (car (cdr rk)))
+               (ri (lower-tensor-list! sess (fz/fzplan-leaves plan) (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((refs (car (cdr ri)))
+                   (numel (fz/fzplan-numel plan))
+                   (ra (cuda-alloc-uninit (fz/fzplan-out-dt plan) numel (cdr (cdr ri)))))
+              (if (eq (car ra) 'err)
+                ra
+                (let* ((out-ref (car (cdr ra)))
+                       (rs (cuda-alloc-stored-loop (fz/fzplan-stored plan) numel (cdr (cdr ra)) nil))
+                       (st2 (cdr rs)))
+                  (if (fx<= numel 0)
+                    (cons 'ok (cons out-ref st2))
+                    (let* ((bx (fz/fzplan-block plan))
+                           (args (fz/fz-plan-launch-args plan refs out-ref (car rs)))
+                           (em (emit-op st2 (fmt-cuda-launch kid (cops/cuda-op-grid-1d numel bx) (list bx 1 1) args))))
+                      (cons 'ok (cons out-ref (cdr em)))))))))))))
+
+  ;; Lowers a resolved view chain as a zero-copy alias of its base ref or one collapsed copy_strided.
+  (def- cuda-lower-view-plan! ((sess rt/RtSession) (tn ten/Tensor) (vp any) (key any) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rb (lower-node! sess (car (cdr vp)) st)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((bref (car (cdr rb)))
+              (st1 (cdr (cdr rb))))
+          (if (eq (car vp) 'alias)
+            (cons 'ok (cons bref (memo-put st1 key bref)))
+            (let* ((d (cdr (cdr vp)))
+                   (shp (car d))
+                   (rc (cuda-emit-copy-strided! sess (ten/tensor-dtype tn) bref (car (cdr (cdr d))) shp (car (cdr d))
+                                                (sh/shape-numel shp) 0 (sh/shape-contiguous-strides shp) st1)))
+              (if (eq (car rc) 'err)
+                rc
+                (cons 'ok (cons (car (cdr rc)) (memo-put (cdr (cdr rc)) key (car (cdr rc))))))))))))
 
   ;; Returns (cons base-tensor t) iff tn is an un-memoized last-2-dim transpose op; else (cons tn nil).
   (def- unwrap-last2-transpose ((tn ten/Tensor) (memo any)) -> (pair ten/Tensor bool)
@@ -1851,7 +1982,9 @@
                                               (lowerstate-has-cublas-gemm-ex st)
                                               (lowerstate-cuda-arch st)
                                               (lowerstate-kcache st)
-                                              (lowerstate-kcache-synced st))))
+                                              (lowerstate-kcache-synced st)
+                                              (lowerstate-fz st)
+                                              (lowerstate-plan-memory st))))
                    (cons 'ok (cons href st1))))))))
         ((and (pairp (ten/tensor-node tn)) (eq (car (ten/tensor-node tn)) 'op))
          (let* ((node (ten/tensor-node tn))
@@ -1869,9 +2002,24 @@
                        (eq op 'expand)
                        (let ((snode (ten/tensor-node (car inputs))))
                          (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill)))))
+                ;; cuda_fuse_lower: identity folds, fused elementwise groups, collapsed/zero-copy view chains.
+                (fz-on (and (lowerstate-is-cuda st) (not (null (lowerstate-fz st)))))
+                (fz-fold (if fz-on (fz/fz-alias-fold tn) nil))
+                (fz-plan (if (and fz-on (null fz-fold)) (fz/fz-plan-group tn (lowerstate-fz st) (lowerstate-memo st)) nil))
+                (fz-res (if (null fz-plan) nil (cuda-lower-fused! sess fz-plan st)))
+                ;; A skipped fused group keeps its synced kernel cache (with the failure recorded) for op-by-op lowering.
+                (st (if (and (not (null fz-res)) (eq (car fz-res) 'skip)) (cdr fz-res) st))
+                (fz-view (if (and fz-on (null fz-fold) (null fz-plan)) (fz/fz-view-plan tn (lowerstate-memo st)) nil))
                 ;; CPU only: (a-src b-src) when a matmul operand is a plain 2D transpose view.
                 (tsrc (gemm-trans-sources op inputs st)))
            (cond
+             ((not (null fz-fold))
+              (let ((r (lower-node! sess fz-fold st)))
+                (if (eq (car r) 'err) r (cons 'ok (cons (car (cdr r)) (memo-put (cdr (cdr r)) key (car (cdr r))))))))
+             ((and (not (null fz-res)) (not (eq (car fz-res) 'skip)))
+              (if (eq (car fz-res) 'err) fz-res (cons 'ok (cons (car (cdr fz-res)) (memo-put (cdr (cdr fz-res)) key (car (cdr fz-res)))))))
+             ((not (null fz-view))
+              (cuda-lower-view-plan! sess tn fz-view key st))
              (expand-fill-p
               (let* ((sattrs (car (cdr (cdr (cdr (ten/tensor-node (car inputs)))))))
                      (rf (format-fill-scalar dt (car sattrs))))
@@ -1976,7 +2124,9 @@
                                               (lowerstate-has-cublas-gemm-ex st)
                                               (lowerstate-cuda-arch st)
                                               (lowerstate-kcache st)
-                                              (lowerstate-kcache-synced st))))
+                                              (lowerstate-kcache-synced st)
+                                          (lowerstate-fz st)
+                                              (lowerstate-plan-memory st))))
                    (cons 'ok (cons href st1))))))))
         (t (cons 'err (cons "ml-run!: unknown tensor node" st))))))
 
@@ -2037,7 +2187,12 @@
         (wrap-output-tensors (cdr outs) (cdr hs) (cons rt-t acc)))))
 
   ;; Lowers lazy Tensor DAGs into one transactional BATCH_RUN and returns (ok . (list Tensor)).
+  ;; On --backend cuda, cuda_fuse_lower fusion is on unless ALIEN_ML_FUSE=0 is set in the environment.
   (def ml-run! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (ml-run-fused! sess outputs donate-tensors 'env))
+
+  ;; ml-run! with an explicit fusion mode: t (fuse), nil (op-by-op lowering) or 'env (ALIEN_ML_FUSE switch).
+  (def ml-run-fused! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor)) (fuse any)) -> (pair sym any) (!io !fs !net !try)
     (let ((rd (collect-donate-handles donate-tensors nil)))
       (if (eq (car rd) 'err)
         rd
@@ -2049,7 +2204,11 @@
                    (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
                    (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
                    (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-                   (st0 (make-lowerstate nil 0 (map) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) nil))
+                   (env (if is-cuda (fz/fz-env-read) ""))
+                   (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
+                   (fz-ctx (if (and is-cuda fuse-p) (fz/fz-use-counts outputs) nil))
+                   (planned (and is-cuda (mem/planning-enabled!)))
+                   (st0 (make-lowerstate nil 0 (map) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) nil fz-ctx planned))
                    (rl (lower-tensor-list! sess outputs st0 nil)))
               (if (eq (car rl) 'err)
                 (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
@@ -2062,11 +2221,62 @@
                       (cons 'err (car (cdr er))))
                     (let* ((out-regs (car (cdr er)))
                            (st2 (cdr (cdr er)))
-                           (rb (rt/rt-batch-run sess donate-hs out-regs (reverse (lowerstate-ops st2))))
+                           (_fs (if is-cuda
+                                  (fz/fz-stats-append! (fz/fz-env-lookup env "ALIEN_ML_FUSE_STATS")
+                                                       "ml-run!" (lowerstate-ops st2) (lowerstate-kcache st2))
+                                  nil))
+                           (_fd (if is-cuda (fz/fz-dump-ops! (fz/fz-env-lookup env "ALIEN_ML_FUSE_DUMP") (reverse (lowerstate-ops st2)) (lowerstate-kcache st2)) nil))
+                           (ops (reverse (lowerstate-ops st2)))
+                           (batch (if planned (mem/rewrite-batch ops out-regs (lowerstate-kcache st2)) (cons out-regs ops)))
+                           (rb (rt/rt-batch-run sess donate-hs (car batch) (cdr batch)))
                            (_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
                       (if (eq (car rb) 'err)
                         rb
                         (cons 'ok (wrap-output-tensors outputs (cdr rb) nil)))))))))))))
+
+  ;; Reduces each nonempty gradient to a nonfinite flag, then combines it with the prior flags.
+  (def- accumulate-nonfinite ((flag ten/Tensor) (grad ten/Tensor)) -> ten/Tensor
+    (if (fx= (ten/tensor-numel grad) 0)
+      flag
+      (let* ((gdt (ten/tensor-dtype grad))
+             (inf (if (eq gdt 'f64)
+                    (ten/tensor-scalar-f64 (num/f64-inf))
+                    (ten/tensor-scalar-f32 (num/f64-inf))))
+             (finite (ops/t-lt (ops/t-abs grad) inf))
+             (bad (ops/t-where finite (ten/tensor-scalar-f32 0.0) (ten/tensor-scalar-f32 1.0))))
+        (ops/t-max flag (ops/t-reduce-max bad nil nil)))))
+
+  ;; Materializes and downloads only one scalar flag for the entire gradient tree.
+  (def- nonfinite-grads! ((sess rt/RtSession) (grads any)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((flag (ag/tree-fold accumulate-nonfinite (ten/tensor-scalar-f32 0.0) grads))
+           (r (ml-run! sess (list flag) nil)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((flag-tensor (car (cdr r)))
+               (download (ml-to-host-list! sess flag-tensor))
+               (freed (rt/rt-free sess (ten/tensor-rt-handle flag-tensor))))
+          (cond
+            ((eq (car download) 'err) download)
+            ((eq (car freed) 'err) freed)
+            (t (cons 'ok (f64= (car (cdr download)) 1.0))))))))
+
+  ;; Unscales into f32 and gates AdamW on the runtime's finite check. Returns ((params . state) . scaler).
+  ;; On success finite updates are lazy, ready for ml-run!. Overflow returns the original params and state.
+  (def ml-grad-scaler-adamw-step! ((sess rt/RtSession) (scaler mp/GradScaler)
+                                   (master-params any) (scaled-grads any) (state opt/AdamState)
+                                   (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((grads-f32 (ag/tree-map mp/autocast-cast-out scaled-grads))
+           (unscaled (mp/grad-scaler-unscale-grads scaler grads-f32))
+           (checked (nonfinite-grads! sess unscaled)))
+      (if (eq (car checked) 'err)
+        checked
+        (let* ((found-inf (cdr checked))
+               (next (mp/grad-scaler-update scaler found-inf))
+               (update (if found-inf
+                         (cons master-params state)
+                         (mp/mp-adamw-step master-params unscaled state lr beta1 beta2 eps wd))))
+          (cons 'ok (cons update next))))))
 
   ;; Compiled daemon-side PLAN_CREATE handle with output metadata and captured constant handles.
   (struct RtPlan
@@ -2128,7 +2338,7 @@
                (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
                (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
                (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-               (st0 (make-lowerstate nil 0 (cdr sm) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) nil))
+               (st0 (make-lowerstate nil 0 (cdr sm) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) nil nil nil))
                (rl (lower-tensor-list! sess outputs st0 nil)))
           (if (eq (car rl) 'err)
             (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))

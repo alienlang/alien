@@ -1,12 +1,22 @@
 #include "rt_common.h"
 #include "rt_cublas.h"
+#include "rt_cublaslt.h"
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
 #include "rt_tbe_ops.h"
 #include "rt_dist.h"
+#include "rt_cuda_flash_attn.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
 #include "rt_cuda_plan_ops.h"
+#include "rt_cuda_streams.h"
+#include "rt_cuda_xform_ops.h"
+#include "rt_cuda_recsys_v2.h"
+#include "rt_cuda_optim.h"
+#include "rt_cuda_quant.h"
+#include "rt_cuda_paged_attn.h"
+#include "rt_cuda_sampling.h"
+#include "rt_cuda_quant_w4_turbo.h"
 #include "rt_shm.h"
 
 /* Forward decl for 64-bit async stream fill */
@@ -15,7 +25,8 @@ static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, u
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     if (numel == 0) return true;
     void *params[3] = { &dst, &val, &numel };
-    unsigned int gx = (unsigned int)((numel + 255ULL) / 256ULL);
+    uint64_t work = (numel >> 1) > 0 ? (numel >> 1) : 1ULL;
+    unsigned int gx = rt_cuda_grid_1d_capped(work, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_fill_u64, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -24,6 +35,47 @@ static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, u
     }
     st->cuda_launches++;
     return true;
+}
+
+#define RT_IO_CHUNK_BYTES (16ULL * 1024ULL * 1024ULL)
+
+static bool rt_read_fd_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool rt_cuda_download_to_fd(RtState *st, CUdeviceptr dev_ptr, size_t nbytes, int bfd) {
+    if (nbytes == 0) return true;
+    size_t chunk_sz = nbytes < RT_IO_CHUNK_BYTES ? nbytes : RT_IO_CHUNK_BYTES;
+    uint8_t *tmp = (uint8_t *)malloc(chunk_sz);
+    if (!tmp) return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < nbytes) {
+        size_t take = nbytes - off;
+        if (take > chunk_sz) take = chunk_sz;
+        if (st->cu.cuMemcpyDtoH_v2(tmp, dev_ptr + (CUdeviceptr)off, take) != CUDA_SUCCESS) {
+            ok = false;
+            break;
+        }
+        if (!rt_write_file_all(bfd, tmp, take)) {
+            ok = false;
+            break;
+        }
+        off += take;
+    }
+    free(tmp);
+    return ok;
 }
 
 static volatile sig_atomic_t g_stop = 0;
@@ -53,8 +105,10 @@ static bool rt_write_file_all(int fd, const void *buf, size_t len) {
 }
 
 static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len) {
-    int fd = (dirfd >= 0) ? openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                          : open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    /* O_NONBLOCK: a FIFO planted under the blob name must not wedge the
+     * single-threaded daemon in open(); the S_ISREG check below rejects it. */
+    int fd = (dirfd >= 0) ? openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                          : open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat sb;
     if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 ||
@@ -450,6 +504,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     for (int i = 0; i < RT_MAX_BLOBS; ++i) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
+    rt_cuda_streams_sync_comm(st);
     rt_dist_cleanup_all(st);
     rt_pool_destroy(&st->pool);
     rt_kernels_cleanup(st);
@@ -561,6 +616,7 @@ static void send_ok_raw(int fd, uint64_t req_id, const char *payload) {
 
 static void send_err(int fd, uint64_t req_id, int op_idx, const char *code, const char *msg) {
     char buf[1024];
+    bool cap_aborted = g_wire_st && rt_cgraph_abort_capture(g_wire_st);
     if (rt_wire_poisoned()) code = "ERR_SESSION_POISONED";
     int n = snprintf(buf, sizeof(buf), "ERR %" PRIu64 " %d ", req_id, op_idx);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return;
@@ -570,6 +626,7 @@ static void send_err(int fd, uint64_t req_id, int op_idx, const char *code, cons
     rt_wire_append_clean(buf, cap, &pos, code ? code : "ERR_INTERNAL");
     if (pos + 1 < cap) buf[pos++] = ' ';
     rt_wire_append_clean(buf, cap, &pos, msg ? msg : "error");
+    if (cap_aborted) rt_wire_append_clean(buf, cap, &pos, " (CUDA Graph capture aborted)");
     buf[pos++] = '\n';
     (void)send_all(fd, buf, pos);
 }
@@ -1520,6 +1577,128 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                                    rt_lookup_handle(st, hbo), spsw,
                                    B, T, D, (int)bits, (int)mode, out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "CUDA_VEC_BIN") == 0) {
+        if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_VEC_BIN expects 3 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_VEC_BIN requires CUDA"); return false; }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        return rt_cuda_vec_bin(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                               out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_VEC_BCAST") == 0) {
+        if (ntoks != 8) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_VEC_BCAST expects 7 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_VEC_BCAST requires CUDA"); return false; }
+        int mode = 0, swap = 0;
+        int64_t rows = 0, cols = 0;
+        if (!rt_parse_int(toks[2], &mode) || !rt_parse_int(toks[3], &swap) ||
+            !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &cols)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_VEC_BCAST dims"); return false;
+        }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[7], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        return rt_cuda_vec_bcast(st, toks[1], (int32_t)mode, (int32_t)swap, rows, cols,
+                                 rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                                 out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_VEC_UNARY") == 0) {
+        if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_VEC_UNARY expects 2 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_VEC_UNARY requires CUDA"); return false; }
+        uint64_t h = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        return rt_cuda_vec_unary(st, toks[1], rt_lookup_handle(st, h), out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_TRIL_MASK") == 0) {
+        if (ntoks != 2) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_TRIL_MASK expects 1 arg"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_TRIL_MASK requires CUDA"); return false; }
+        int64_t s = 0;
+        if (!rt_parse_i64(toks[1], &s)) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_TRIL_MASK arg"); return false; }
+        return rt_cuda_vec_tril_mask(st, s, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_COPY_STRIDED_F32") == 0) {
+        if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 expects 8 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 requires CUDA"); return false; }
+        uint64_t h = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        RtSlot *s = rt_lookup_handle(st, h);
+        int64_t rank = 0, in_off = 0, out_numel = 0, out_off = 0;
+        if (!rt_parse_i64(toks[2], &rank) || rank < 1 || rank > 8 ||
+            !rt_parse_i64(toks[3], &in_off) || !rt_parse_i64(toks[6], &out_numel) || out_numel < 0 || !rt_parse_i64(toks[7], &out_off)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_F32 ints"); return false;
+        }
+        int64_t shape[8], in_st[8], out_st[8];
+        if (!parse_i64_csv(toks[4], (int)rank, shape) ||
+            !parse_i64_csv(toks[5], (int)rank, in_st) ||
+            !parse_i64_csv(toks[8], (int)rank, out_st)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_F32 shape/strides"); return false;
+        }
+        int64_t iter_n = 1;
+        bool iter_ok = true;
+        for (int d = 0; d < (int)rank; ++d) {
+            if (shape[d] < 0 || __builtin_mul_overflow(iter_n, shape[d], &iter_n)) { iter_ok = false; break; }
+        }
+        bool dense_cover = iter_ok && rt_strided_dense_cover((int)rank, shape, out_st, out_off, out_numel, iter_n);
+        int out_slot = rt_alloc_slot_ex(st, DT_F32, out_numel, !dense_cover, out_h, errbuf, errsz);
+        if (out_slot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        if (!rt_cuda_vec_copy_row_strided_into(st, s, &st->slots[out_slot], (int)rank, in_off,
+                                               shape, in_st, out_off, out_st, errcode, errbuf, errsz)) {
+            rt_free_slot_idx(st, out_slot);
+            *out_h = 0;
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(verb, "CUDA_COPY_STRIDED_INTO_F32") == 0) {
+        if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_INTO_F32 expects 8 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_INTO_F32 requires CUDA"); return false; }
+        uint64_t hin = 0, hout = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hin, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hout, errcode, errbuf, errsz)) return false;
+        RtSlot *sin = rt_lookup_handle(st, hin);
+        RtSlot *sout = rt_lookup_handle(st, hout);
+        int64_t rank = 0, in_off = 0, out_off = 0;
+        if (!rt_parse_i64(toks[3], &rank) || rank < 1 || rank > 8 ||
+            !rt_parse_i64(toks[4], &in_off) || !rt_parse_i64(toks[7], &out_off)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_INTO_F32 ints"); return false;
+        }
+        int64_t shape[8], in_st[8], out_st[8];
+        if (!parse_i64_csv(toks[5], (int)rank, shape) ||
+            !parse_i64_csv(toks[6], (int)rank, in_st) ||
+            !parse_i64_csv(toks[8], (int)rank, out_st)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_INTO_F32 shape/strides"); return false;
+        }
+        *out_h = 0;
+        return rt_cuda_vec_copy_row_strided_into(st, sin, sout, (int)rank, in_off,
+                                                 shape, in_st, out_off, out_st, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_REDUCE_ROW_F32") == 0) {
+        if (ntoks != 5) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 expects 4 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 requires CUDA"); return false; }
+        uint64_t h = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        int64_t rows = 0, cols = 0;
+        if (!rt_parse_i64(toks[3], &rows) || !rt_parse_i64(toks[4], &cols)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_REDUCE_ROW_F32 dims"); return false;
+        }
+        return rt_cuda_vec_reduce_row(st, toks[1], rt_lookup_handle(st, h), rows, cols,
+                                      out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "CUDA_SOFTMAX_ROW_F32") == 0) {
+        if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 expects 3 args"); return false; }
+        if (!st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 requires CUDA"); return false; }
+        uint64_t h = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        int64_t rows = 0, cols = 0;
+        if (!rt_parse_i64(toks[2], &rows) || !rt_parse_i64(toks[3], &cols)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CUDA_SOFTMAX_ROW_F32 dims"); return false;
+        }
+        return rt_cuda_vec_softmax_row(st, rt_lookup_handle(st, h), rows, cols,
+                                       out_h, errcode, errbuf, errsz);
+    }
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1540,7 +1719,11 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "ARGSORT") == 0 || strcmp(v, "BUCKETIZE") == 0 ||
            strcmp(v, "UNIQUE_CONSECUTIVE") == 0 ||
            strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0 ||
-           strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0;
+           strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0 ||
+           strcmp(v, "CUDA_VEC_BIN") == 0 || strcmp(v, "CUDA_VEC_BCAST") == 0 ||
+           strcmp(v, "CUDA_VEC_UNARY") == 0 || strcmp(v, "CUDA_TRIL_MASK") == 0 ||
+           strcmp(v, "CUDA_COPY_STRIDED_F32") == 0 || strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 ||
+           strcmp(v, "CUDA_REDUCE_ROW_F32") == 0 || strcmp(v, "CUDA_SOFTMAX_ROW_F32") == 0;
 }
 
 static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
@@ -1553,8 +1736,8 @@ static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
  * BATCH_RUN Execution with Prevalidation, Last-Use Recycling & Poisoning
  * ------------------------------------------------------------------------- */
 
-#define MAX_BATCH_OPS 8192
-#define MAX_BATCH_HANDLES 1024
+#define MAX_BATCH_OPS 65536
+#define MAX_BATCH_HANDLES 4096
 
 static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                                  char *raw, size_t raw_len, bool free_raw) {
@@ -1564,7 +1747,27 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
         return;
     }
 
-    static char *lines[MAX_BATCH_OPS + 8];
+    char **lines = (char **)malloc((size_t)(MAX_BATCH_OPS + 8) * sizeof(char *));
+    char **toks = (char **)malloc((size_t)(MAX_BATCH_HANDLES + 8) * sizeof(char *));
+    uint64_t *donate_h = NULL;
+    uint64_t *out_regs = NULL;
+    bool *reg_is_out = NULL;
+    int *last_use = NULL;
+    char *(*op_toks)[64] = NULL;
+    int *op_ntoks = NULL;
+    int *expire_head = NULL;
+    int *expire_next = NULL;
+    uint64_t *reg_h = NULL;
+    char *out_buf = NULL;
+    uint64_t k = 0;
+
+    if (!lines || !toks) {
+        free(lines); free(toks);
+        if (free_raw) free(raw);
+        send_err(fd, req_id, 0, "ERR_OOM", "OOM allocating batch parse buffers");
+        return;
+    }
+
     int nlines = 0;
     char *p = raw;
     while (*p && nlines < MAX_BATCH_OPS + 8) {
@@ -1575,33 +1778,34 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
         p = nl + 1;
     }
     if (nlines < 3) {
-        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "batch blob too short");
-        return;
+        goto cleanup;
     }
 
-    static char *toks[MAX_BATCH_HANDLES + 8];
     /* Line 0: DONATE <nd> [h...] */
     int nt = split_ws(lines[0], toks, MAX_BATCH_HANDLES + 8);
     uint64_t nd = 0;
     if (nt < 2 || strcmp(toks[0], "DONATE") != 0 || !rt_parse_u64(toks[1], &nd) ||
         nd > MAX_BATCH_HANDLES || nt != (int)nd + 2) {
-        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed DONATE line");
-        return;
+        goto cleanup;
     }
-    static uint64_t donate_h[MAX_BATCH_HANDLES];
+    if (nd > 0) {
+        donate_h = (uint64_t *)malloc((size_t)nd * sizeof(uint64_t));
+        if (!donate_h) {
+            send_err(fd, req_id, 0, "ERR_OOM", "OOM allocating donate_h");
+            goto cleanup;
+        }
+    }
     for (uint64_t i = 0; i < nd; ++i) {
         if (!rt_parse_u64(toks[2 + i], &donate_h[i]) || !rt_lookup_handle(st, donate_h[i])) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid donate handle");
-            return;
+            goto cleanup;
         }
         for (uint64_t j = 0; j < i; ++j) {
             if (donate_h[j] == donate_h[i]) {
-                if (free_raw) free(raw);
                 send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
-                return;
+                goto cleanup;
             }
         }
     }
@@ -1611,70 +1815,77 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     uint64_t no = 0;
     if (nt < 2 || strcmp(toks[0], "OUTPUTS") != 0 || !rt_parse_u64(toks[1], &no) ||
         no > MAX_BATCH_HANDLES || nt != (int)no + 2) {
-        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed OUTPUTS line");
-        return;
+        goto cleanup;
     }
-    static uint64_t out_regs[MAX_BATCH_HANDLES];
+    if (no > 0) {
+        out_regs = (uint64_t *)malloc((size_t)no * sizeof(uint64_t));
+        if (!out_regs) {
+            send_err(fd, req_id, 0, "ERR_OOM", "OOM allocating out_regs");
+            goto cleanup;
+        }
+    }
     for (uint64_t i = 0; i < no; ++i) {
         if (!rt_parse_u64(toks[2 + i], &out_regs[i])) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_PARSE", "bad output reg index");
-            return;
+            goto cleanup;
         }
         for (uint64_t j = 0; j < i; ++j) {
             if (out_regs[j] == out_regs[i]) {
-                if (free_raw) free(raw);
                 send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate output reg index");
-                return;
+                goto cleanup;
             }
         }
     }
 
     /* Line 2: NOPS <k> */
     nt = split_ws(lines[2], toks, 8);
-    uint64_t k = 0;
     if (nt != 2 || strcmp(toks[0], "NOPS") != 0 || !rt_parse_u64(toks[1], &k) ||
         k > MAX_BATCH_OPS || (uint64_t)(nlines - 3) != k) {
-        if (free_raw) free(raw);
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed NOPS line or op count mismatch");
-        return;
+        goto cleanup;
     }
 
-    static bool reg_is_out[MAX_BATCH_OPS];
-    static int last_use[MAX_BATCH_OPS];
-    memset(reg_is_out, 0, k * sizeof(bool));
+    size_t k_alloc = k > 0 ? (size_t)k : 1;
+    reg_is_out = (bool *)calloc(k_alloc, sizeof(bool));
+    last_use = (int *)malloc(k_alloc * sizeof(int));
+    op_toks = (char *(*)[64])malloc(k_alloc * sizeof(*op_toks));
+    op_ntoks = (int *)malloc(k_alloc * sizeof(int));
+    expire_head = (int *)malloc(k_alloc * sizeof(int));
+    expire_next = (int *)malloc(k_alloc * sizeof(int));
+    reg_h = (uint64_t *)calloc(k_alloc, sizeof(uint64_t));
+    size_t out_cap = (size_t)no * 22u + 16u;
+    out_buf = (char *)malloc(out_cap);
+    if (!reg_is_out || !last_use || !op_toks || !op_ntoks || !expire_head || !expire_next || !reg_h || !out_buf) {
+        send_err(fd, req_id, 0, "ERR_OOM", "OOM allocating batch tables");
+        goto cleanup;
+    }
+
     for (uint64_t i = 0; i < k; ++i) last_use[i] = (int)i;
     for (uint64_t i = 0; i < no; ++i) {
         if (out_regs[i] >= k) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "output reg out of range");
-            return;
+            goto cleanup;
         }
         reg_is_out[out_regs[i]] = true;
     }
 
     /* Prevalidate all ops & compute last_use before running op 0 */
-    static char *op_toks[MAX_BATCH_OPS][64];
-    static int op_ntoks[MAX_BATCH_OPS];
     for (uint64_t i = 0; i < k; ++i) {
         op_ntoks[i] = split_ws(lines[3 + i], op_toks[i], 64);
         if (op_ntoks[i] < 1) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "ERR_PARSE", "empty op line");
-            return;
+            goto cleanup;
         }
         const char *v = op_toks[i][0];
         if (strcmp(v, "EPOCH_KEEP") == 0 || strcmp(v, "KV_POOL_ALLOC") == 0 ||
             strcmp(v, "KV_POOL_APPLY") == 0) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "BATCH_FORBIDDEN", "top-level verb forbidden inside BATCH_RUN");
-            return;
+            goto cleanup;
         }
         if (!is_compute_verb(v) && strcmp(v, "KERNEL_LAUNCH") != 0 && strcmp(v, "FAIL_TEST") != 0) {
-            if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "ERR_PARSE", "unknown batch op verb");
-            return;
+            goto cleanup;
         }
         /* Scan tokens for kernel slice args (r|w):<dtype>:(h|r):<val> BEFORE plain h:<handle> / r:<reg> */
         for (int t = 1; t < op_ntoks[i]; ++t) {
@@ -1692,16 +1903,14 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
             if (strncmp(ref, "h:", 2) == 0) {
                 uint64_t h = 0;
                 if (!rt_parse_u64(ref + 2, &h) || !rt_lookup_handle(st, h)) {
-                    if (free_raw) free(raw);
                     send_err(fd, req_id, (int)i, "ERR_STALE_HANDLE", "invalid handle in batch op");
-                    return;
+                    goto cleanup;
                 }
             } else if (strncmp(ref, "r:", 2) == 0) {
                 uint64_t r = 0;
                 if (!rt_parse_u64(ref + 2, &r) || r >= i) {
-                    if (free_raw) free(raw);
                     send_err(fd, req_id, (int)i, "ERR_INVALID_ARG", "invalid reg ref in batch op");
-                    return;
+                    goto cleanup;
                 }
                 last_use[r] = (int)i;
             }
@@ -1710,8 +1919,6 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
 
     /* Bucket each non-output register by its final consumer. Iterating the
      * buckets costs O(k), rather than scanning every older register at each op. */
-    static int expire_head[MAX_BATCH_OPS];
-    static int expire_next[MAX_BATCH_OPS];
     for (uint64_t i = 0; i < k; ++i) expire_head[i] = -1;
     for (int j = (int)k - 1; j >= 0; --j) {
         if (!reg_is_out[j]) {
@@ -1721,9 +1928,23 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
         }
     }
 
+    /* Large batches: refuse up front if peak live registers exceed free slot capacity. */
+    if (k > 8192) {
+        int live = 0, peak = 0;
+        for (uint64_t i = 0; i < k; ++i) {
+            if (++live > peak) peak = live;
+            for (int j = expire_head[i]; j >= 0; j = expire_next[j]) --live;
+        }
+        int free_slots = RT_MAX_SLOTS - 1 - st->active_handles;
+        if (peak > free_slots) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "batch needs up to %d live registers but only %d slots are free", peak, free_slots);
+            send_err(fd, req_id, 0, "ERR_OOM", msg);
+            goto cleanup;
+        }
+    }
+
     /* Execute ops 0..k-1 */
-    static uint64_t reg_h[MAX_BATCH_OPS];
-    memset(reg_h, 0, k * sizeof(uint64_t));
     char errcode[64];
     char errbuf[256];
     bool mutated_external = false;
@@ -1829,6 +2050,10 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                 }
             }
         } else {
+            if (strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 && op_ntoks[i] >= 3 &&
+                strncmp(op_toks[i][2], "h:", 2) == 0) {
+                mutated_external = true;
+            }
             step_ok = exec_compute_op(st, op_toks[i], op_ntoks[i], true, reg_h, (int)i,
                                       &out_h, errcode, errbuf, sizeof(errbuf));
         }
@@ -1882,35 +2107,49 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     }
 
     /* Set owner_epoch = st->epoch_depth on outputs and format response */
-    static char out_buf[MAX_BATCH_HANDLES * 22 + 16];
     size_t pos = 0;
     out_buf[0] = '\0';
     for (uint64_t i = 0; i < no; ++i) {
         uint64_t oh = reg_h[out_regs[i]];
         RtSlot *os = rt_lookup_handle(st, oh);
         if (os) os->epoch = st->epoch_depth;
-        int w = snprintf(out_buf + pos, sizeof(out_buf) - pos, "%s%" PRIu64,
+        int w = snprintf(out_buf + pos, out_cap - pos, "%s%" PRIu64,
                          i == 0 ? "" : " ", oh);
-        if (w > 0 && pos + (size_t)w < sizeof(out_buf)) pos += (size_t)w;
+        if (w > 0 && pos + (size_t)w < out_cap) pos += (size_t)w;
     }
 
-    if (free_raw) free(raw);
     send_ok(fd, req_id, out_buf);
-    return;
+    goto cleanup;
 
 batch_failed:
     if (st->is_cuda && !did_commit_sync && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
-    if (free_raw) free(raw);
-    if (mutated_external || st->poisoned) {
+    /* Mid-capture, kernel writes to external handles were only recorded, never executed, and
+     * send_err aborts the capture: that is not a mutation that requires poisoning. */
+    if ((mutated_external && !st->cu.is_capturing) || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED",
                  errbuf[0] ? errbuf : "post-mutation batch failure");
     } else {
         send_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
     }
+
+cleanup:
+    free(out_buf);
+    free(reg_h);
+    free(expire_next);
+    free(expire_head);
+    free(op_ntoks);
+    free(op_toks);
+    free(last_use);
+    free(reg_is_out);
+    free(out_regs);
+    free(donate_h);
+    free(toks);
+    free(lines);
+    if (free_raw) free(raw);
 }
 
 static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob_id) {
@@ -2065,6 +2304,81 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
 
+    if (strcmp(verb, "EPOCH_POP") == 0) {
+        if (st->epoch_depth <= 0) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "epoch_depth already 0");
+            return true;
+        }
+        char *p_ep = rest;
+        while (*p_ep == ' ' || *p_ep == '\t') p_ep++;
+        if (!*p_ep) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
+            return true;
+        }
+        char *cnt_tok = p_ep;
+        while (*p_ep && *p_ep != ' ' && *p_ep != '\t') p_ep++;
+        if (*p_ep) *p_ep++ = '\0';
+        uint64_t nkeep = 0;
+        if (!rt_parse_u64(cnt_tok, &nkeep) || nkeep > (uint64_t)RT_MAX_SLOTS) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
+            return true;
+        }
+        uint64_t *keep_h = NULL;
+        if (nkeep > 0) {
+            keep_h = (uint64_t *)malloc((size_t)nkeep * sizeof(uint64_t));
+            if (!keep_h) {
+                send_err(fd, req_id, 0, "ERR_OOM", "OOM allocating EPOCH_POP keep list");
+                return true;
+            }
+        }
+        uint64_t parsed = 0;
+        while (*p_ep) {
+            while (*p_ep == ' ' || *p_ep == '\t') p_ep++;
+            if (!*p_ep) break;
+            char *htok = p_ep;
+            while (*p_ep && *p_ep != ' ' && *p_ep != '\t') p_ep++;
+            if (*p_ep) *p_ep++ = '\0';
+            if (parsed >= nkeep) {
+                free(keep_h);
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
+                return true;
+            }
+            if (!rt_parse_u64(htok, &keep_h[parsed]) || !rt_lookup_handle(st, keep_h[parsed])) {
+                free(keep_h);
+                send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid keep handle");
+                return true;
+            }
+            parsed++;
+        }
+        if (parsed != nkeep) {
+            free(keep_h);
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
+            return true;
+        }
+        int cur_epoch = st->epoch_depth;
+        st->epoch_depth--;
+        for (uint64_t i = 0; i < nkeep; ++i) {
+            RtSlot *s = rt_lookup_handle(st, keep_h[i]);
+            if (s && s->epoch == cur_epoch) s->epoch = st->epoch_depth;
+        }
+        free(keep_h);
+        int freed = 0;
+        for (int i = 1; i <= st->last_new_slot; ++i) {
+            if (st->slots[i].in_use && st->slots[i].epoch >= cur_epoch) {
+                rt_free_slot_idx(st, i);
+                freed++;
+            }
+        }
+        if (st->poisoned) {
+            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during epoch_pop");
+            return true;
+        }
+        char payload[32];
+        snprintf(payload, sizeof(payload), "%d", freed);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+
     char *toks[256];
     toks[0] = t0;
     toks[1] = t1;
@@ -2077,6 +2391,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     if (strcmp(verb, "INFO") == 0) {
         char payload[PATH_MAX * 2 + 1024];
+        size_t vram_free = 0, vram_total = 0;
+        if (st->is_cuda && st->cu.cuMemGetInfo_v2 && !st->cu.is_capturing) {
+            (void)st->cu.cuMemGetInfo_v2(&vram_free, &vram_total);
+        }
+        int live_graphs = 0;
+        for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
         snprintf(payload, sizeof(payload),
                  "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
                  "active_handles=%d active_blobs=%d epoch_depth=%d "
@@ -2084,6 +2404,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
+                 "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  "cpu_threads=%d session_dir=%s cache_dir=%s",
                  st->is_cuda ? "cuda" : "cpu",
                  st->is_cuda ? st->device_id : 0,
@@ -2098,6 +2419,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->last_batch_ms,
+                 vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
+                 st->deterministic ? 1 : 0, st->cublas.n_ws,
                  rt_pool_default_threads(), st->session_dir, st->cache_dir);
         send_ok(fd, req_id, payload);
         return true;
@@ -2114,44 +2437,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
-    if (strcmp(verb, "EPOCH_POP") == 0) {
-        if (st->epoch_depth <= 0) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "epoch_depth already 0");
+    if (strcmp(verb, "SET_DETERMINISTIC") == 0) {
+        if (ntoks != 4 || (strcmp(toks[3], "0") != 0 && strcmp(toks[3], "1") != 0)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SET_DETERMINISTIC expects 0 or 1");
             return true;
         }
-        uint64_t nkeep = 0;
-        if (ntoks < 4 || !rt_parse_u64(toks[3], &nkeep) || nkeep > 240 || ntoks != (int)nkeep + 4) {
-            send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
+        if (st->is_cuda && st->cu.is_capturing) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SET_DETERMINISTIC is not allowed during CUDA Graph capture");
             return true;
         }
-        uint64_t keep_h[240];
-        for (uint64_t i = 0; i < nkeep; ++i) {
-            if (!rt_parse_u64(toks[4 + i], &keep_h[i]) || !rt_lookup_handle(st, keep_h[i])) {
-                send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid keep handle");
-                return true;
-            }
-        }
-        int cur_epoch = st->epoch_depth;
-        st->epoch_depth--;
-        for (uint64_t i = 0; i < nkeep; ++i) {
-            RtSlot *s = rt_lookup_handle(st, keep_h[i]);
-            if (s && s->epoch == cur_epoch) s->epoch = st->epoch_depth;
-        }
-        int freed = 0;
-        for (int i = 1; i <= st->last_new_slot; ++i) {
-            if (st->slots[i].in_use && st->slots[i].epoch >= cur_epoch) {
-                rt_free_slot_idx(st, i);
-                freed++;
-            }
-        }
-        if (st->poisoned) {
-            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during epoch_pop");
-
-            return true;
-        }
-        char payload[32];
-        snprintf(payload, sizeof(payload), "%d", freed);
-        send_ok(fd, req_id, payload);
+        st->deterministic = toks[3][0] == '1';
+        send_ok(fd, req_id, NULL);
         return true;
     }
     if (strcmp(verb, "EPOCH_KEEP") == 0) {
@@ -2239,7 +2535,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     if (strcmp(verb, "SYNC") == 0) {
         if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed");
+            send_err(fd, req_id, 0,
+                     st->poisoned ? "ERR_SESSION_POISONED" : "ERR_INVALID_ARG",
+                     st->poisoned ? "cuStreamSynchronize failed"
+                                  : "SYNC is not allowed during CUDA Graph capture");
             return true;
         }
         send_ok(fd, req_id, NULL);
@@ -2420,17 +2719,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         bool wok = true;
         if (s->nbytes > 0) {
             if (s->is_cuda) {
-                uint8_t *tmp = (uint8_t *)malloc(s->nbytes);
-                if (!tmp) {
-                    wok = false;
-                } else {
-                    if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
-                        wok = false;
-                    } else {
-                        wok = rt_write_file_all(bfd, tmp, s->nbytes);
-                    }
-                    free(tmp);
-                }
+                wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
             } else {
                 wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
             }
@@ -2460,44 +2749,73 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown blob_id");
             return true;
         }
-        uint8_t *data = NULL;
-        size_t len = 0;
-        bool ok = rt_read_file_all(st->dir_fd, b->name, &data, &len);
+        int ufd = openat(st->dir_fd, b->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         rt_blob_unlink(st, b);
-        if (!ok) {
-            send_err(fd, req_id, 0, "ERR_IO", "failed to read upload blob");
+        if (ufd < 0) {
+            send_err(fd, req_id, 0, "ERR_IO", "failed to open upload blob");
             return true;
         }
+        struct stat usb;
+        if (fstat(ufd, &usb) != 0 || !S_ISREG(usb.st_mode) || usb.st_size < 0 ||
+            (uint64_t)usb.st_size > RT_MAX_TENSOR_BLOB_BYTES) {
+            close(ufd);
+            send_err(fd, req_id, 0, "ERR_IO", "failed to stat upload blob");
+            return true;
+        }
+        size_t len = (size_t)usb.st_size;
         size_t expected = 0;
         if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &expected) || len != expected) {
-            free(data);
+            close(ufd);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "upload byte size mismatch");
             return true;
         }
         uint64_t h = 0;
         char errbuf[256];
-        int slot = rt_alloc_slot(st, dt, numel, &h, errbuf, sizeof(errbuf));
+        int slot = rt_alloc_slot_ex(st, dt, numel, false, &h, errbuf, sizeof(errbuf));
         if (slot < 0) {
-            free(data);
+            close(ufd);
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", errbuf);
             return true;
         }
         RtSlot *s = &st->slots[slot];
+        bool uok = true;
+        bool cuda_err = false;
         if (len > 0) {
             if (s->is_cuda) {
-                CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, data, len);
-                if (r != CUDA_SUCCESS) {
-                    free(data);
-                    rt_free_slot_idx(st, slot);
-                    send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
-                             "cuMemcpyHtoD_v2 failed");
-                    return true;
+                size_t chunk_sz = len < RT_IO_CHUNK_BYTES ? len : RT_IO_CHUNK_BYTES;
+                uint8_t *tmp = (uint8_t *)malloc(chunk_sz);
+                if (!tmp) {
+                    uok = false;
+                } else {
+                    size_t off = 0;
+                    while (off < len) {
+                        size_t take = len - off;
+                        if (take > chunk_sz) take = chunk_sz;
+                        if (!rt_read_fd_exact(ufd, tmp, take)) {
+                            uok = false;
+                            break;
+                        }
+                        if (rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr + (CUdeviceptr)off, tmp, take) != CUDA_SUCCESS) {
+                            uok = false;
+                            cuda_err = true;
+                            break;
+                        }
+                        off += take;
+                    }
+                    free(tmp);
                 }
             } else {
-                memcpy(s->host_ptr, data, len);
+                uok = rt_read_fd_exact(ufd, s->host_ptr, len);
             }
         }
-        free(data);
+        close(ufd);
+        if (!uok) {
+            rt_free_slot_idx(st, slot);
+            send_err(fd, req_id, 0,
+                     st->poisoned ? "ERR_SESSION_POISONED" : (cuda_err ? "ERR_CUDA" : "ERR_IO"),
+                     cuda_err ? "cuMemcpyHtoD_v2 failed" : "upload read failed");
+            return true;
+        }
         char payload[64];
         snprintf(payload, sizeof(payload), "%" PRIu64, h);
         send_ok(fd, req_id, payload);
@@ -2524,7 +2842,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_IO", errbuf);
             return true;
         }
-        int bfd = openat(st->dir_fd, b->name, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+        int bfd = openat(st->dir_fd, b->name, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (bfd < 0) {
             rt_blob_unlink(st, b);
             send_err(fd, req_id, 0, "ERR_IO", "failed to open download blob");
@@ -2533,17 +2851,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         bool wok = true;
         if (s->nbytes > 0) {
             if (s->is_cuda) {
-                uint8_t *tmp = (uint8_t *)malloc(s->nbytes);
-                if (!tmp) {
-                    wok = false;
-                } else {
-                    if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
-                        wok = false;
-                    } else {
-                        wok = rt_write_file_all(bfd, tmp, s->nbytes);
-                    }
-                    free(tmp);
-                }
+                wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
             } else {
                 wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
             }
@@ -2947,6 +3255,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
+        rt_cuda_streams_sync_comm(st);
         if (!rt_dist_destroy(pg_id, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
@@ -3059,8 +3368,31 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     {
         char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
-        int dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+        /* S18: W4 turbo stages its capture-time state before CGRAPH_BEGIN starts capturing. */
+        if (ntoks == 3 && strcmp(verb, "CGRAPH_BEGIN") == 0 && st->is_cuda && !st->cu.is_capturing) {
+            rt_cuda_w4_turbo_prepare_capture(st);
+        }
+        /* Extension dispatch chain: every verb belongs to one disjoint family. */
+        int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
                                           errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_xform_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                     errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_sampling_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                        errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_optim_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                     errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_paged_attn_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                          errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_quant_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                   errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                       errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_recsys_v2_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                                         errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cublaslt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
         if (dr != 0) {
             if (dr > 0) {
                 send_ok(fd, req_id, ext_payload[0] ? ext_payload : NULL);
@@ -3152,6 +3484,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     st->handle_seed &= RT_HANDLE_GEN_MASK;
+    const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
+    st->deterministic = env_det && strcmp(env_det, "1") == 0;
 
     char errbuf[256] = {0};
     if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
@@ -3254,6 +3588,7 @@ int main(int argc, char **argv) {
             }
         }
         free(buf);
+        (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture (S7) */
         close(cli_fd);
         cli_fd = -1;
         if (!running) break;
