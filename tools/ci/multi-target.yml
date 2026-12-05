@@ -206,6 +206,7 @@ jobs:
           #include <signal.h>
           #include <sys/resource.h>
           #include <fcntl.h>
+          #include <pthread.h>
           _Static_assert(sizeof(struct stat) == 144, "stat size");
           _Static_assert(offsetof(struct stat, st_mode) == 4 && offsetof(struct stat, st_nlink) == 6, "stat mode");
           _Static_assert(offsetof(struct stat, st_ino) == 8 && offsetof(struct stat, st_uid) == 16, "stat ino");
@@ -230,6 +231,7 @@ jobs:
           _Static_assert(SIGUSR1 == 30 && SIGUSR2 == 31, "signals 2");
           _Static_assert(RLIMIT_NPROC == 7 && RLIMIT_NOFILE == 8 && RLIMIT_MEMLOCK == 6 && RLIMIT_AS == 5, "rlimit");
           _Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, "at");
+          _Static_assert(PTHREAD_CREATE_DETACHED == 2 && sizeof(pthread_attr_t) <= 64, "pthread attr");
           int main(void) { return 0; }
           EOF
           clang -std=c11 -Wall -Wextra -Werror layout.c -o layout && ./layout
