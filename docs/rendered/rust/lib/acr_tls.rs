@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 421 fns, 12 structs | 63 effectful]
+// [Alien pure view (rust) | 422 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2736,6 +2736,17 @@ pub mod acr_tls {
         )
     }
 
+    /// ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+    /// y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+    /// or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+    // local
+    fn ed_decode_self_check() -> bool {
+        (
+            (!(ed_decode_point(concat(bytes_byte(3), zero_bytes(31)))).is_none()) &&
+            ed_decode_point(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")).is_none()
+        )
+    }
+
     /// Encode Ed25519 point to 32 bytes.
     // local
     fn ed_encode_point(pt: Vec<Field>) -> String {
@@ -4503,10 +4514,14 @@ pub mod acr_tls {
                                                                                 if (tls_shared_secret(priv_, concat(bytes_byte(1), zero_bytes(31)))).is_none() {
                                                                                     if (tls_hrr_random() == sha256("HelloRetryRequest")) {
                                                                                         if al_truthy(ed_window_self_check()) {
-                                                                                            if al_truthy(tls_post_hs_self_check()) {
-                                                                                                if al_truthy(https_self_check()) {
-                                                                                                    if al_truthy(tls_cert_msg_self_check()) {
-                                                                                                        (if al_truthy(tls_aes_alpn_self_check()) { x509_self_check() } else { None })
+                                                                                            if al_truthy(ed_decode_self_check()) {
+                                                                                                if al_truthy(tls_post_hs_self_check()) {
+                                                                                                    if al_truthy(https_self_check()) {
+                                                                                                        if al_truthy(tls_cert_msg_self_check()) {
+                                                                                                            (if al_truthy(tls_aes_alpn_self_check()) { x509_self_check() } else { None })
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
                                                                                                     } else {
                                                                                                         None
                                                                                                     }

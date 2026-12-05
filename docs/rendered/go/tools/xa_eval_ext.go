@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1317 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1327 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -4763,6 +4763,16 @@ func xaeEffListTypeArgP(xs any, effset any) bool {
 	}
 }
 
+// True for a non-empty proper list of effect symbols such as `(!io !fs)` or `(!io !e)` (shape only).
+func xaeEffListShapeP(x any) bool {
+	return alAnd(pairp(x), func() any { return xaeEffListElemsShapeP(x) })
+}
+
+// True when a lowercased parameter string from a declaration header is an `!e` effect parameter.
+func xaeTparamIsEffP(s string) bool {
+	return ((alLen(s) > 1) && (alAt(s, 0) == 33))
+}
+
 // Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
 // a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 func xaeEffTypeArgP(x any, effset any) bool {
@@ -4782,38 +4792,77 @@ func xaeEffTypeArgP(x any, effset any) bool {
 	}
 }
 
-// Validates one argument of a user-declared parameterized type, allowing an effect argument where an
-// effect-parameterized header binds one and rejecting an undeclared effect variable.
-func xaeValidateTarg(x any, smap any, tpset any, effset any) any {
-	if alTruthy(xaeEffArgShapeP(x)) {
-		if alTruthy(xaeEffTypeArgP(x, effset)) {
-			return true
+// Validates one positional argument of a user-declared parameterized type against its formal parameter kind.
+// Effect slots of a type alias are checked lazily, as the compiler's alias expander does: an argument is validated
+// only where the expanded body uses it (an unused `(Phantom i64)` is accepted, while `(Handler i64)` fails once the
+// expansion substitutes `i64` into its `fn` effect clause). Effect slots of a nominal struct/data accept one effect
+// symbol or a non-empty effect list, and value slots reject every effect argument.
+func xaeValidateTargPos(x any, fp any, isAlias any, tname string, smap any, tpset any, effset any) any {
+	if (fp == nil) {
+		if alTruthy(xaeEffArgShapeP(x)) {
+			if alTruthy(xaeEffTypeArgP(x, effset)) {
+				return true
+			} else {
+				return xaeRaise(alCat("Type error: unknown effect ", stringDowncase(alStr(x))))
+			}
 		} else {
-			return xaeRaise(alCat("Type error: unknown effect ", stringDowncase(alStr(x))))
+			return xaeValidateTypeExpr(x, smap, tpset, effset, true, nil)
+		}
+	} else if alTruthy(xaeTparamIsEffP(fp)) {
+		if alTruthy(isAlias) {
+			return true
+		} else if (x == nil) {
+			return xaeRaise("Type error: invalid type argument nil")
+		} else if alTruthy(xaeEffArgShapeP(x)) {
+			if alTruthy(xaeEffTypeArgP(x, effset)) {
+				return true
+			} else {
+				return xaeRaise(alCat("Type error: unknown effect ", stringDowncase(alStr(x))))
+			}
+		} else {
+			return xaeRaise(alCat("Type error: type ", tname, " expects an effect argument for ", fp, ", got ", xaeFormatSexp(x)))
 		}
 	} else {
 		return xaeValidateTypeExpr(x, smap, tpset, effset, true, nil)
 	}
 }
 
-// Validates every argument of a user-declared parameterized type against type and effect scopes.
-func xaeValidateTargList(xs any, smap any, tpset any, effset any) any {
+// Validates every positional argument of a user-declared parameterized type against its formal parameters.
+func xaeValidateTargListPos(xs any, dparams any, isAlias any, tname string, smap any, tpset any, effset any) any {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
-		xaeValidateTarg(alHead(xs), smap, tpset, effset)
-		return xaeValidateTargList(alTail(xs), smap, tpset, effset)
+		xaeValidateTargPos(
+			alHead(xs),
+			func() any { if pairp(dparams) { return alHead(dparams) }; return nil }(),
+			isAlias,
+			tname,
+			smap,
+			tpset,
+			effset,
+		)
+		return xaeValidateTargListPos(
+			alTail(xs),
+			func() any { if pairp(dparams) { return alTail(dparams) }; return nil }(),
+			isAlias,
+			tname,
+			smap,
+			tpset,
+			effset,
+		)
 	} else {
 		return xaeRaise("Type error: malformed type argument list")
 	}
 }
 
-// Shape-only mirror of xae-validate-targ-list for the !-annotation pass, where no effect scope is known yet.
+// Shape-only mirror of xae-validate-targ-list-pos for the !-annotation pass, where no declaration table is known yet.
 func xaeValidateTargListShape(xs any) any {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
-		if alTruthy(xaeEffArgShapeP(alHead(xs))) {
+		if ((alHead(xs) == nil) ||
+			alTruthy(xaeEffArgShapeP(alHead(xs))) ||
+			alTruthy(xaeEffListShapeP(alHead(xs)))) {
 			_ = true
 		} else {
 			xaeValidateTypeExprBangsIn(alHead(xs), nil, nil)
@@ -5078,6 +5127,11 @@ func xaeLookupTdeclArity(nm string, smap XaeSymMap) any {
 	} else {
 		return nil
 	}
+}
+
+// Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type.
+func xaeLookupTdeclParams(nm string, smap XaeSymMap) any {
+	return alGet(smap, alSym(alCat("__typ_params:", nm)))
 }
 
 // Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
@@ -5401,7 +5455,15 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 					if (!(n == ar)) {
 						return xaeRaise(alCat("Type error: type ", s, " expects ", alStr(ar), func() any { if (ar == 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(n)))
 					} else {
-						return xaeValidateTargList(args, smap, tpset, effset)
+						return xaeValidateTargListPos(
+							args,
+							xaeLookupTdeclParams(s, smap),
+							(!(xaeLookupAlias(s, smap) == nil)),
+							s,
+							smap,
+							tpset,
+							effset,
+						)
 					}
 				} else if alTruthy(xaeKnownTypeSymP(hd)) {
 					return xaeRaise(alCat("Type error: type ", s, " expects 0 type arguments, got ", alStr(n)))
@@ -5449,20 +5511,136 @@ func xaeExpandTypeListIn(xs any, smap any, tpset any, submap any, visiting any, 
 	}
 }
 
-// Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause, so an
-// effect-parameterized alias such as `(type (Handler !e) (fn (i64) i64 !e))` expands to its caller's concrete effects.
+// Substitutes effect parameters across a parenthesized effect list, splicing substituted lists and dropping `()` / `!pure`.
+func xaeSubstEffList(xs any, submap any, acc any) any {
+	if (xs == nil) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return reverse(acc)
+		}
+	} else {
+		sv := xaeSubstEff(alHead(xs), submap)
+		if ((sv == nil) || (symbolp(sv) && alEqual(stringDowncase(alStr(sv)), "!pure"))) {
+			return xaeSubstEffList(alTail(xs), submap, acc)
+		} else if (pairp(sv) && (xaeProperListLenLoop(sv, 0) >= 0)) {
+			return xaeSubstEffList(alTail(xs), submap, xaeRevAppend(reverse(sv), acc))
+		} else {
+			return xaeSubstEffList(alTail(xs), submap, alCons(sv, acc))
+		}
+	}
+}
+
+// Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause or effect list,
+// flattening nested capability lists and dropping pure identities (`()`, `!pure`).
 func xaeSubstEff(eff any, submap any) any {
-	if (symbolp(eff) && (!(eff == nil)) && alTruthy(xaeSymBangP(eff))) {
+	if (eff == nil) {
+		return nil
+	} else if (symbolp(eff) && alTruthy(xaeSymBangP(eff))) {
 		s := stringDowncase(alStr(eff))
 		if alHas(submap, s) {
 			return alHead(alGet(submap, s))
 		} else {
 			return eff
 		}
-	} else if pairp(eff) {
-		return alCons(xaeSubstEff(alHead(eff), submap), xaeSubstEff(alTail(eff), submap))
+	} else if (pairp(eff) && (xaeProperListLenLoop(eff, 0) >= 0)) {
+		return xaeSubstEffList(eff, submap, nil)
 	} else {
 		return eff
+	}
+}
+
+// True for one effect item the compiler's xa-fn-eff-syntax-p accepts: `!x` with no `/`, naming a capability, an
+// effect variable or (only when pure-ok) `!pure`, but never a `!vec`-style container sigil.
+func xaeAliasEffItemOkP(x any, pureOk bool) bool {
+	return alAnd(
+		symbolp(x),
+		func() any {
+			return alAnd(
+				(!(x == nil)),
+				func() any {
+					return func() any {
+						raw := alStr(x)
+						n := alLen(raw)
+						return alAnd(
+							(n > 1),
+							func() any {
+								return alAnd(
+									(alAt(raw, 0) == 33),
+									func() any {
+										return alAnd(
+											(stringFind(raw, "/", 0) < 0),
+											func() any {
+												return func() any {
+													low := stringDowncase(alSub(raw, 1, n))
+													if alEqual(low, "pure") {
+														return pureOk
+													} else {
+														return alOr(xaeCapNameValidP(low), func() any { return (!alTruthy(xaeTypeFbipBaseP(low))) })
+													}
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
+// True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`).
+func xaeAliasEffListOkP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else {
+		return alAnd(xaeAliasEffItemOkP(alHead(xs), nil), func() any { return xaeAliasEffListOkP(alTail(xs)) })
+	}
+}
+
+// Mirror of the compiler's xa-fn-eff-syntax-p: `()`, `!pure`, `!cap`, `!e`, or a proper list of `!cap`/`!e`.
+func xaeAliasEffSyntaxP(eff any) bool {
+	if (eff == nil) {
+		return true
+	} else if symbolp(eff) {
+		return xaeAliasEffItemOkP(eff, true)
+	} else if pairp(eff) {
+		return xaeAliasEffListOkP(eff)
+	} else {
+		return nil
+	}
+}
+
+// Substitutes a `(fn (A ...) R eff)` effect clause during alias expansion and, like the compiler's xa-ta-sub-eff,
+// rejects a substituted clause that is no longer effect syntax: `(Wrap2 !pure)` with
+// `(type (Wrap2 !e) (Handler (!io !e)))` leaves `(!io !pure)`, and `(Handler i64)` leaves `i64`.
+func xaeSubstFnEff(eff any, submap any) any {
+	se := xaeSubstEff(eff, submap)
+	if (alEqual(se, eff) || alTruthy(xaeAliasEffSyntaxP(se))) {
+		return se
+	} else {
+		return xaeRaise("Type error: a type alias effect parameter needs an effect argument")
+	}
+}
+
+// Substitutes effect parameters element by element inside an effect-list type argument such as `(!io !e)`, keeping
+// each bound value verbatim (no splicing and no `!pure` dropping), exactly as the compiler expands alias arguments.
+func xaeSubstEffElems(xs any, submap any, acc any) any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		k := func() any { if (symbolp(x) && (!(x == nil)) && alTruthy(xaeSymBangP(x))) { return stringDowncase(alStr(x)) }; return "" }()
+		return xaeSubstEffElems(
+			alTail(xs),
+			submap,
+			alCons(func() any { if ((alLen(k) > 0) && alHas(submap, k)) { return alHead(alGet(submap, k)) }; return x }(), acc),
+		)
 	}
 }
 
@@ -5536,7 +5714,7 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 				} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && (alTail(alTail(alTail(args))) == nil)) {
 					eparams, _pszs, psz, b1 := xaeExpandTypeListIn(alHead(args), smap, tpset, submap, visiting, b0, nil, nil, 0)
 					eret, rsz, b2 := xaeExpandTypeIn(alHead(alTail(args)), smap, tpset, submap, visiting, b1)
-					return alValues([]any{hd, eparams, eret, xaeSubstEff(nth(2, args), submap)}, alWrap((2 + alWrap((psz + rsz)))), b2)
+					return alValues([]any{hd, eparams, eret, xaeSubstFnEff(nth(2, args), submap)}, alWrap((2 + alWrap((psz + rsz)))), b2)
 				} else {
 					return alValues(texpr, 1, b0)
 				}
@@ -5557,6 +5735,14 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 					return alValues(func() any { if symbolp(et) { return []any{hd, et} }; return et }(), alWrap((1 + esz)), b1)
 				} else {
 					return alValues(texpr, 1, b0)
+				}
+			} else if alTruthy(xaeEffArgShapeP(hd)) {
+				se := xaeSubstEffElems(texpr, submap, nil)
+				sz := func() any { if pairp(se) { return alWrap((1 + xaeProperListLenLoop(se, 0))) }; return 1 }()
+				if (budget < sz) {
+					return xaeRaise("Type error: type alias expansion limit exceeded")
+				} else {
+					return alValues(se, sz, alWrap((budget - sz)))
 				}
 			} else {
 				arec := func() any { if alTruthy(xaeSymBangP(hd)) { return nil }; return xaeLookupAlias(hs, smap) }()
@@ -6058,13 +6244,16 @@ func xaeTypeExprP(expr any, smap any, tpset any) any {
 	}
 }
 
-// Shape check for the arguments of a user-declared parameterized type, where an effect argument such as
-// `!io`, `!pure`, or a header-bound `!e` stands in for an effect parameter.
+// Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
+// (`!io`, `!pure`, `!e`, and on aliases `()` / `(!io !fs)`) in effect-parameter positions.
 func xaeTargListP(xs any, smap any, tpset any) bool {
 	if (xs == nil) {
 		return true
 	} else if (pairp(xs) &&
-		(alTruthy(xaeEffArgShapeP(alHead(xs))) || alTruthy(xaeTypeExprP(alHead(xs), smap, tpset)))) {
+		((alHead(xs) == nil) ||
+			alTruthy(xaeEffArgShapeP(alHead(xs))) ||
+			alTruthy(xaeEffListShapeP(alHead(xs))) ||
+			alTruthy(xaeTypeExprP(alHead(xs), smap, tpset)))) {
 		return xaeTargListP(alTail(xs), smap, tpset)
 	} else {
 		return nil
@@ -7537,13 +7726,26 @@ func xaeCollectSymStrs(xs any, acc XaeStrList) XaeStrList {
 	}
 }
 
-// Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
-func xaeSmapAddAllTparams(smap XaeSymMap, tps XaeStrList) XaeSymMap {
+// Keeps only value type-parameter strings (excluding `!e` effect parameters) for the implicit `__all_tparams` scope.
+func xaeFilterValTparams(tps XaeStrList, acc XaeStrList) XaeStrList {
 	if (tps == nil) {
+		return reverse(acc)
+	} else {
+		return xaeFilterValTparams(
+			alTail(tps),
+			func() any { if alTruthy(xaeTparamIsEffP(alHead(tps))) { return acc }; return alCons(alHead(tps), acc) }(),
+		)
+	}
+}
+
+// Records generic struct/data value type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
+func xaeSmapAddAllTparams(smap XaeSymMap, tps XaeStrList) XaeSymMap {
+	vtps := xaeFilterValTparams(tps, nil)
+	if (vtps == nil) {
 		return smap
 	} else {
 		cur := alMapGetOr(smap, alSym("__all_tparams"), map[any]any{})
-		return alPut(smap, alSym("__all_tparams"), xaeTparamSet(tps, cur))
+		return alPut(smap, alSym("__all_tparams"), xaeTparamSet(vtps, cur))
 	}
 }
 
@@ -7678,7 +7880,10 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		tpset := xaeTparamSet(tparams, map[any]any{})
 		sname := alSym(nstr)
 		smap := xaeGenvStructs(genv)
-		smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nstr)), ntparams), tparams)
+		smap0 := xaeSmapAddAllTparams(
+			alPut(alPut(smap, alSym(alCat("__typ_decl:", nstr)), ntparams), alSym(alCat("__typ_params:", nstr)), tparams),
+			tparams,
+		)
 		r2 := alTail(args)
 		rawFields := xaeDefstructRawFields(r2, tpset, smap0)
 		_fchk := xaeValidateFields(rawFields, "Struct error", nstr, map[any]any{})
@@ -8005,7 +8210,10 @@ func xaeEvalData(args any, genv any) (any, any) {
 			_sclash := func() any { if (alGet(smap, alSym(alCat("__stype:", tlow))) == nil) { return true }; return xaeRaise(alCat("Data error: type ", tlow, " conflicts with existing struct type")) }()
 			tpredsym := alSym(alCat(tlow, "-p"))
 			_rtp := xaeChkReservedName(tpredsym)
-			smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alAt(hinfo, 2))
+			smap0 := xaeSmapAddAllTparams(
+				alPut(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alSym(alCat("__typ_params:", tlow)), alAt(hinfo, 2)),
+				alAt(hinfo, 2),
+			)
 			_vchk := xaeDataPrecheckLoop(tlow, alTail(args), 0)
 			vspecs := xaeDataValidateLoop(
 				tlow,
@@ -8090,7 +8298,7 @@ func xaeEvalType(args any, genv any) any {
 		} else if (!(decl == nil)) {
 			return xaeRaise(alCat("Type error: duplicate type definition ", aname))
 		} else {
-			smap1 := alPut(alPut(smap, alSym(alCat("__typ_decl:", aname)), ntparams), alSym(alCat("__typ_alias:", aname)), []any{tparams, rhs})
+			smap1 := alPut(alPut(alPut(smap, alSym(alCat("__typ_decl:", aname)), ntparams), alSym(alCat("__typ_params:", aname)), tparams), alSym(alCat("__typ_alias:", aname)), []any{tparams, rhs})
 			_cyc := xaeAliasCheckDfs(aname, map[any]any{}, map[any]any{}, smap1)
 			_val := xaeValidateAndExpandRetType(
 				rhs,
@@ -18433,7 +18641,10 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					} else {
 						return xaePrescanCollectLoop(
 							alTail(forms),
-							xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), tps),
+							xaeSmapAddAllTparams(
+								alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), reverse(tps)),
+								tps,
+							),
 							alPut(sdSeen, nm, true),
 							alSeen,
 							alNames,
@@ -18456,7 +18667,7 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					} else if alHas(sdSeen, nm) {
 						return xaeRaise(alCat("Type error: duplicate type definition ", nm))
 					} else {
-						sm1 := alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_alias:", nm)), []any{tps, rhs})
+						sm1 := alPut(alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), tps), alSym(alCat("__typ_alias:", nm)), []any{tps, rhs})
 						return xaePrescanCollectLoop(alTail(forms), sm1, sdSeen, alPut(alSeen, nm, true), alCons(nm, alNames))
 					}
 				}
@@ -18967,7 +19178,7 @@ func xaePvShapeFormC(hn any, args any) any {
 	}
 }
 
-// declarations (type names, binder heads): every symbol is checked as a binder name
+// declarations (type names, binder heads): every symbol is checked as a binder name, skipping normalized `(quote <f64>)` literals.
 func xaePvDecl(d any) any {
 	if symbolp(d) {
 		if alTruthy(xaePvBadBindP(alStr(d), nil)) {
@@ -18975,6 +19186,12 @@ func xaePvDecl(d any) any {
 		} else {
 			return true
 		}
+	} else if (pairp(d) &&
+		alEq(alHead(d), alSym("quote")) &&
+		pairp(alTail(d)) &&
+		(alTail(alTail(d)) == nil) &&
+		f64p(alHead(alTail(d)))) {
+		return true
 	} else if pairp(d) {
 		return xaePvDeclList(d)
 	} else {
@@ -31905,10 +32122,120 @@ func xaeParityT7Types() any {
 																																																																																																																																																																																																																																																																																																																			"(struct RawP (x i64) (y i64)) (def f ((v (vec i64 3))) v) (f (make-rawp 1 2))",
 																																																																																																																																																																																																																																																																																																																		),
 																																																																																																																																																																																																																																																																																																																		func() any {
-																																																																																																																																																																																																																																																																																																																			return xaeCheckEval(
-																																																																																																																																																																																																																																																																																																																				"t9b-vecn-boxed-struct-parity",
-																																																																																																																																																																																																																																																																																																																				"(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))",
-																																																																																																																																																																																																																																																																																																																				[]any{3, 3},
+																																																																																																																																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																																																																																																																																				xaeCheckEval(
+																																																																																																																																																																																																																																																																																																																					"t9b-vecn-boxed-struct-parity",
+																																																																																																																																																																																																																																																																																																																					"(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))",
+																																																																																																																																																																																																																																																																																																																					[]any{3, 3},
+																																																																																																																																																																																																																																																																																																																				),
+																																																																																																																																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																																																																																																																																						xaeAssertRun(
+																																																																																																																																																																																																																																																																																																																							"t9b-alias-eff-empty-list-and-subst",
+																																																																																																																																																																																																																																																																																																																							"(type (Handler !e) (fn (i64) i64 !e))\n       (type (Wrap !e) (fn (i64) i64 (!io !e)))\n       (type (Wrap2 !e) (Handler (!io !e)))\n       (def f1 ((h (Handler ()))) -> (Handler ()) h)\n       (def f2 ((h (Handler (!io !fs)))) -> (Handler (!io !fs)) h)\n       (def f3 ((h (Wrap !pure))) -> i64 (funcall h 41))\n       (def f4 ((h (Wrap ()))) -> i64 (funcall h 41))\n       (def f5 ((h (Wrap (!fs !net)))) -> i64 (funcall h 41))\n       (def f6 ((h (Wrap2 !fs))) -> i64 (funcall h 41))\n       (let ((inc (lambda ((x i64)) -> i64 (+ x 1))))\n         (list (funcall (f1 inc) 41) (funcall (f2 inc) 41) (f3 inc) (f4 inc) (f5 inc) (f6 inc)))",
+																																																																																																																																																																																																																																																																																																																							[]any{42, 42, 42, 42, 42, 42},
+																																																																																																																																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																						),
+																																																																																																																																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																									"t9b-alias-nested-pure-eff-rejected",
+																																																																																																																																																																																																																																																																																																																									"(type (Handler !e) (fn (i64) i64 !e)) (type (Wrap2 !e) (Handler (!io !e))) (def f ((h (Wrap2 !pure))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																									"Type error: a type alias effect parameter needs an effect argument",
+																																																																																																																																																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																								),
+																																																																																																																																																																																																																																																																																																																								func() any {
+																																																																																																																																																																																																																																																																																																																									return alAnd(
+																																																																																																																																																																																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																											"t9b-alias-val-in-used-eff-slot-rejected",
+																																																																																																																																																																																																																																																																																																																											"(type (Handler !e) (fn (i64) i64 !e)) (def f ((h (Handler i64))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																											"Type error: a type alias effect parameter needs an effect argument",
+																																																																																																																																																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																										),
+																																																																																																																																																																																																																																																																																																																										func() any {
+																																																																																																																																																																																																																																																																																																																											return alAnd(
+																																																																																																																																																																																																																																																																																																																												xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																													"t9b-nominal-val-in-eff-slot-rejected",
+																																																																																																																																																																																																																																																																																																																													"(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router i64))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																													"Type error: type router expects an effect argument for !e, got i64",
+																																																																																																																																																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																												),
+																																																																																																																																																																																																																																																																																																																												func() any {
+																																																																																																																																																																																																																																																																																																																													return alAnd(
+																																																																																																																																																																																																																																																																																																																														xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																															"t9b-nominal-eff-in-val-slot-rejected",
+																																																																																																																																																																																																																																																																																																																															"(struct (Box a) (v a)) (def f ((b (Box !io))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																															"Type error: uniqueness annotation ! is only allowed at top level",
+																																																																																																																																																																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																														),
+																																																																																																																																																																																																																																																																																																																														func() any {
+																																																																																																																																																																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																																	"t9b-nominal-swapped-args-rejected",
+																																																																																																																																																																																																																																																																																																																																	"(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e)))) (def f ((p (Pipe !io i64))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																																	"Type error: uniqueness annotation ! is only allowed at top level",
+																																																																																																																																																																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																																),
+																																																																																																																																																																																																																																																																																																																																func() any {
+																																																																																																																																																																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																																																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																																			"t9b-nominal-empty-eff-rejected",
+																																																																																																																																																																																																																																																																																																																																			"(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router ()))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																																			"Type error: invalid type argument nil",
+																																																																																																																																																																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																																		),
+																																																																																																																																																																																																																																																																																																																																		func() any {
+																																																																																																																																																																																																																																																																																																																																			return alAnd(
+																																																																																																																																																																																																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																																																																																																																																																																																																					"t9b-nominal-list-eff-accepted",
+																																																																																																																																																																																																																																																																																																																																					"(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router (!io !fs)))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																																					1,
+																																																																																																																																																																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																																				),
+																																																																																																																																																																																																																																																																																																																																				func() any {
+																																																																																																																																																																																																																																																																																																																																					return alAnd(
+																																																																																																																																																																																																																																																																																																																																						xaeAssertRun(
+																																																																																																																																																																																																																																																																																																																																							"t9b-alias-val-in-unused-eff-slot-accepted",
+																																																																																																																																																																																																																																																																																																																																							"(type (Phantom !e) i64) (def f ((x (Phantom i64))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																																							1,
+																																																																																																																																																																																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																																						),
+																																																																																																																																																																																																																																																																																																																																						func() any {
+																																																																																																																																																																																																																																																																																																																																							return alAnd(
+																																																																																																																																																																																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																																																																																																																																																																																									"t9b-vecn-float-len-type-err",
+																																																																																																																																																																																																																																																																																																																																									"(def f ((v (f64-vec 4.0))) -> i64 1) 1",
+																																																																																																																																																																																																																																																																																																																																									"Type error: type f64-vec expects 0 type arguments, got 1",
+																																																																																																																																																																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																																																																																																																																																																								),
+																																																																																																																																																																																																																																																																																																																																								func() any {
+																																																																																																																																																																																																																																																																																																																																									return xaeAssertRun(
+																																																																																																																																																																																																																																																																																																																																										"t9b-f64-ret-refinement-lit",
+																																																																																																																																																																																																																																																																																																																																										"(def f ((x f64)) -> (f64 (f64> result 0.0)) x) (f 1.5)",
+																																																																																																																																																																																																																																																																																																																																										1.5,
+																																																																																																																																																																																																																																																																																																																																										xaeMakeEnvCt(),
+																																																																																																																																																																																																																																																																																																																																									)
+																																																																																																																																																																																																																																																																																																																																								},
+																																																																																																																																																																																																																																																																																																																																							)
+																																																																																																																																																																																																																																																																																																																																						},
+																																																																																																																																																																																																																																																																																																																																					)
+																																																																																																																																																																																																																																																																																																																																				},
+																																																																																																																																																																																																																																																																																																																																			)
+																																																																																																																																																																																																																																																																																																																																		},
+																																																																																																																																																																																																																																																																																																																																	)
+																																																																																																																																																																																																																																																																																																																																},
+																																																																																																																																																																																																																																																																																																																															)
+																																																																																																																																																																																																																																																																																																																														},
+																																																																																																																																																																																																																																																																																																																													)
+																																																																																																																																																																																																																																																																																																																												},
+																																																																																																																																																																																																																																																																																																																											)
+																																																																																																																																																																																																																																																																																																																										},
+																																																																																																																																																																																																																																																																																																																									)
+																																																																																																																																																																																																																																																																																																																								},
+																																																																																																																																																																																																																																																																																																																							)
+																																																																																																																																																																																																																																																																																																																						},
+																																																																																																																																																																																																																																																																																																																					)
+																																																																																																																																																																																																																																																																																																																				},
 																																																																																																																																																																																																																																																																																																																			)
 																																																																																																																																																																																																																																																																																																																		},
 																																																																																																																																																																																																																																																																																																																	)

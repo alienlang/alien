@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 1187 fns, 0 structs | 79 effectful]
+% [Alien pure view (erlang) | 1215 fns, 0 structs | 81 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
 -export([xal_fail_cons/1, xal_fail_vec3/1, xal_write_stdout/1, xal_write_stderr/1, xal_err_code/2, xal_err/1, xal_min2/2, xal_rev_append/2, xal_append_fast/2, xal_list_all_p/2, xal_list_map_rev/3, xal_list_map/2, xal_proper_list_len_loop/2, xal_proper_list_len/1, xal_proper_list_p/1, xal_all_symbols_p/1, xal_law_form_valid_p/1, xal_malformed_law/1, xal_ms_since/1, xal_format_ms/1, xal_regular_file_p/1, xal_executable_p/1, xal_trim_ws_right/2, xal_trim_right/1, xal_count_lines_loop/4, xal_count_lines/1, xal_str_contains_p/2, xal_str_starts_with_p/2, xal_join/2, xal_vec_to_list_loop/3, xal_vec_to_list/1, xal_all_digits/3, xal_is_int_str/1, xal_has_f64_p/1, xal_utf8_cont_p/1, xal_utf8_valid_p/3, xal_has_non_utf8_p/1, xal_non_utf8_msg/0, xal_parse_lisp/1, xal_parse_lisp_guarded/1, xal_push_bind_vals/2, xal_push_cond_clauses/2, xal_when_kw_p/1, xal_split_match_clause/1, xal_push_case_clauses/2, xal_push_match_clauses/2, xal_impure_op_p/1, xal_pure_special_p/1, xal_builtin_arity_range/1, xal_arity_error_text/3, xal_builtin_arity_problem/2, xal_pure_builtin_p/1, xal_rest_sym_p/1, xal_let_lhs_parts/1, xal_let_lhs_sym/1, xal_let_binds_no_dup_p/2, xal_aval_guard_supported_p/1, xal_opt_types_aval_guard_supported_p/1, xal_valid_let_binds_eff_p/3, xal_valid_let_binds_p/2, xal_mv_binder_syms/2, xal_valid_mv_binders_p/4, xal_parse_lambda_params_loop/4, xal_parse_lambda_form/1, xal_valid_clauses_p/1, xal_pure_add_sym/2, xal_pure_add_syms/2, xal_pure_add_pat_vars_list/3, xal_pure_add_pat_vars/3, xal_pure_push/3, xal_key_parts_size/3, xal_key_size/3, xal_map_literal_keys_ok/2, xal_verified_keys_p/2, xal_key_refine_then/2, xal_pure_push_let_loop/5, xal_pure_push_let/5, xal_pure_push_cond_clauses_rev/3, xal_pure_push_case_clauses_rev/3, xal_pure_push_match_clauses_rev/4, xal_check_expr_pure_loop/7, xal_bang_base_p/1, xal_unbang_type_str/1, xal_known_type_sym_p/1, xal_i64_type_p/1, xal_f64_type_p/1, xal_all_i64_types_p/1, xal_struct_raw_i64_p/1, xal_struct_raw_f64_p/1, xal_struct_guard_pred/2, xal_unwrap_opt_type/2, xal_unwrap_struct_type/2, xal_fn_i64_guard/3, xal_field_conds/5, xal_data_ctor_wrap/4, xal_data_ctor_names/3, xal_data_ctor_lets/2, xal_parse_param_list_loop/6, xal_parse_param_list_with/2, xal_parse_param_list/1, xal_arrow_sym_p/1, xal_sym_bang_p/1, xal_cap_name_valid_p/1, xal_eff_var_sym_p/1, xal_eff_has_concrete_cap_p/1, xal_type_has_future_p/1, xal_type_has_impure_fn_p/1, xal_type_pure_ok_p/1, xal_opt_types_pure_ok_p/1, xal_variants_types_pure_ok_p/1, xal_fn_eff_list_valid_p/3, xal_fn_eff_spec_valid_with_p/3, xal_fn_eff_spec_valid_p/2, xal_fn_eff_spec_shape_p/1, xal_cap_form_p/1, xal_parse_one_cap_with/2, xal_parse_one_cap/1, xal_parse_cap_list_loop_with/5, xal_parse_fn_cap_spec_with/2, xal_parse_fn_cap_spec/1, xal_type_expr_list_eff_p/4, xal_type_expr_list_p/3, xal_or_member_list_eff_p/4, xal_type_expr_p_with_eff/5, xal_rest_list_type_p/3, xal_type_expr_p_with/4, xal_type_expr_p/2, xal_type_expr_head_p/2, xal_ret_mentions_result_loop/1, xal_ret_mentions_result_p/1, xal_ret_pred_head_p/1, xal_tparams_has_name_p/2, xal_split_ret_refinement_in/4, xal_split_ret_refinement_with/2, xal_split_contracts_loop/4, xal_reserved_type_name_p/1, xal_tparam_sym_valid_p/1, xal_parse_tparams_checked/4, xal_parse_defun_tparams_checked/6, xal_parse_defun_header_checked/1, xal_parse_type_alias_header_checked/1, xal_parse_defun_form_with/2, xal_parse_defun_form/1, xal_check_tparams_loop/2, xal_type_decl_name_valid_p/1, xal_parse_type_header/1, xal_collect_type_names_loop/2, xal_defstruct_raw_fields_with/3, xal_parse_defstruct_form_with/2, xal_parse_defstruct_form/1, xal_parse_data_variant/1, xal_parse_data_variants_loop/2, xal_parse_data_form/1, xal_last_slash_loop/3, xal_mod_split_prefix/1, xal_sym_perm/1, xal_struct_op_sym_make/1, xal_struct_op_sym_pred/1, xal_struct_op_sym_get/2, xal_struct_op_sym_set/2, xal_allow_struct_fields/3, xal_allow_data_variants/2, xal_collect_allowed_ops_loop/5, xal_collect_vmap_from_parsed/2, xal_tmap_with_tparams/2, xal_check_opt_types_valid_eff_p/5, xal_check_opt_types_valid_with_p/3, xal_check_opt_types_valid_p/2, xal_check_variants_types_valid_eff_p/3, xal_check_variants_types_valid_p/2, xal_collect_all_tparams_tmap/2, xal_ta_id_subst/2, xal_ta_bind_subst/3, xal_ta_charge_size/2, xal_ta_expand_type_list_budget/7, xal_ta_make_opt/1, xal_canon_prim_sym/1, xal_canon_prim_type_list/2, xal_canon_prim_type_expr/1, xal_type_member_p/2, xal_type_is_unique_p/1, xal_ta_flatten_or/3, xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_mv_binders/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/4, xal_ta_rw_forms_loop/5, xal_has_sym_loop/2, xal_has_norm_type_sym_loop/1, xal_expand_type_aliases/1, xal_param_dup_ci_p/2, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5, xal_valid_case_clauses_p/2, xal_case_bare_vec_key_loop/1, xal_case_bare_vec_key_p/1, xal_case_key_list/2, xal_case_key_alts/2, xal_emit_case_clauses/5, xal_desugar_list_pat_rev/2, xal_desugar_list_pat/1, xal_aval_pat_vec_conds/6, xal_aval_join_pat_conds/1, xal_aval_or_conds/5, xal_aval_pat_conds/5, xal_aval_pat_vec_binds/7, xal_aval_pat_binds/6, xal_aval_wrap_binds_rev/2, xal_pat_list_has_adt_p/2, xal_pat_has_adt_p/2, xal_match_has_adt_p/2, xal_pat_or_lit_t_p/1, xal_tag_match_clauses/3, xal_match_expand_or_tagged_rev/3, xal_match_expand_or_clauses_rev/3, xal_or_pat_flat_alts/2, xal_digest_step/3, xal_digest_bytes/7, xal_arm_digest/3, xal_match_pat_test_as/4, xal_match_pat_test/3, xal_emit_or_guard_alts/7, xal_dist_pat_or/2, xal_dist_pat_or_alts/3, xal_dist_pat_args/2, xal_cart_cons_pats/4, xal_cons_each_tail/4, xal_wrap_ctor_arg_lists/3, xal_emit_match_clauses/6, xal_emit_match/6, xal_remove_sym/3, xal_remove_syms/2, xal_emit_let_star/6, xal_let_param_names/2, xal_let_val_exprs/6, xal_emit_let/6, xal_emit_mv_tmp_binds/3, xal_emit_mv_vars/4, xal_aval_data_tag_preds/3, xal_aval_union_member_pred/2, xal_aval_union_preds/3, xal_aval_type_pred_fn/2, xal_aval_wrap_val_guard/5, xal_aval_wrap_params_guards/5, xal_aval_wrap_ret_guard_def/3, xal_emit_mv_let/7, xal_emit_map_lit/2, xal_builtin_unary/1, xal_builtin_binary/1, xal_builtin_ternary/1, xal_emit_lambda_capture_vals/4, xal_emit_lambda_guarded/5, xal_emit_expr/5, xal_fx_bin_int_fn/1, xal_fx_cmp_op_p/1, xal_int_op_str/1, xal_emit_int_args/2, xal_fold_infix/3, xal_emit_int_let_star/2, xal_int_let_val_exprs/2, xal_emit_int_let/2, xal_emit_int_expr/1, xal_fmt_params_loop/3, xal_lean_pascal_loop/5, xal_lean_pascal_ident/1, xal_lean_type_ident/1, xal_lean_variant_ident/1, xal_scalar_kind/1, xal_list_kind_p/1, xal_kind_targs/1, xal_type_kind_list/6, xal_type_kind_in/5, xal_type_kind/3, xal_field_type_kind_in/4, xal_aval_field_guarded_p/5, xal_any_aval_field_guarded_p/5, xal_field_type_kind/3, xal_kind_lean_args/2, xal_kind_lean_type_inner/2, xal_kind_lean_type/1, xal_type_to_lean_args/5, xal_type_to_lean_inner/5, xal_type_to_lean/3, xal_type_to_lean_top/3, xal_type_decidable_eq_memo/6, xal_decl_decidable_eq_memo/6, xal_all_decidable_eq_memo/6, xal_all_decidable_eq_p_with/5, xal_kind_list_decidable_eq_p/3, xal_tyexpr_has_bool_p/4, xal_tyexpr_list_has_bool_p/4, xal_variants_have_bool_p/4, xal_kind_decidable_eq_p/3, xal_fmt_doc_params_loop/6, xal_emit_defun_doc/3, xal_fmt_tparam_binders_loop/2, xal_fmt_tparam_app_loop/2, xal_struct_field_lines/6, xal_struct_mk_elems/2, xal_struct_acc_fns/8, xal_struct_wilds/2, xal_emit_struct/3, xal_data_ctor_params/6, xal_tparam_ident_clash_p/2, xal_data_variant_lines/6, xal_data_decidable_eq_memo/6, xal_data_decidable_eq_p_with/5, xal_emit_data/3, xal_emit_type_decls_loop/4, xal_vt_get_nz_map/2, xal_vt_is_nz_p/3, xal_vt_mark_nz/3, xal_vt_get_fix_map/1, xal_vt_is_fix_p/2, xal_vt_mark_fix/2, xal_i64vec_max_len/0, xal_i32vec_max_len/0, xal_f32vec_max_len/0, xal_u8vec_max_len/0, xal_i64_min_val/0, xal_i64_max_val/0, xal_i32_min_val/0, xal_i32_max_val/0, xal_vt_get_map_k/2, xal_vt_get_list_k/2, xal_vt_is_nonneg_p/2, xal_vt_mark_nonneg/2, xal_vt_is_cap_ok_p/2, xal_vt_mark_cap_ok/2, xal_alist_has_pair_p/3, xal_alist_drop_sym/3, xal_alist_get_sym/2, xal_vt_mark_lt_vlen/3, xal_vt_is_lt_vlen_p/3, xal_vt_mark_le_vlen/3, xal_vt_is_le_vlen_p/3, xal_vt_get_vlen_min/2, xal_vt_mark_vlen_min/3, xal_vt_get_vlen_exact/2, xal_vt_mark_vlen_exact/3, xal_vt_mark_vlen_alias/3, xal_vt_mark_eq_vlen/3, xal_vt_get_vlen_sym/2, xal_vt_link_vlen_sym_loop/5, xal_vt_mark_vlen_sym/3, xal_vt_get_ibound/2, xal_vt_refine_ibound/4, xal_map_drop_vlen_sym_val/4, xal_vt_clear_nz/2, xal_vt_clear_syms/2, xal_vt_put_var/3, xal_vec_len_op_max/1, xal_vec_base_sym/2, xal_i64vec_base_sym/2, xal_vec_len_expr_sym/2, xal_i64vec_len_expr_sym/2, xal_const_int_val/1, xal_safe_const_for_cmp/2, xal_safe_bound_for_cmp/2, xal_expr_ibound/2, xal_vec_make_max/1, xal_literal_list_elems/1, xal_vec_from_list_max/1, xal_vec_known_len_range/2, xal_i64vec_known_min_len/2, xal_vec_expr_len_sym/2, xal_eq_vlen_reach_loop/4, xal_eq_vlen_neighbors/3, xal_vec_same_len_p/3, xal_vt_bind_i64vec_info_in/5, xal_vt_bind_i64vec_info/4, xal_vt_add_cmp_bounds/5, xal_vt_get_fix61_fns/1, xal_vt_is_fix61_call_p/2, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/4, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_typed_case_one_key/3, xal_typed_case_keys_cond/4, xal_typed_case_clauses/8, xal_typed_case/6, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_prescan_nested_pat/3, xal_prescan_ctor_arg/4, xal_prescan_arg_or/4, xal_prescan_ctor_args/5, xal_prescan_top_pat/3, xal_prescan_top_or/3, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_syms_to_map/2, xal_expr_mentions_any_sym_work/2, xal_match_clauses_have_guard_p/1, xal_match_clauses_bind_sym_p/3, xal_repeat_pat/3, xal_map_car_pats/2, xal_first_adt_in_pats/2, xal_any_all_irref_row_p/2, xal_spec_rows_ctor/5, xal_filter_irref_col0/3, xal_all_variants_rows_cov_p/4, xal_subpat_rows_exhaustive_p/3, xal_pats_to_rows/2, xal_adt_pats_exhaustive_p/3, xal_typed_match_wrap_acc/7, xal_typed_match_guard_alts/11, xal_typed_match_rem_expr/10, xal_typed_match_clauses_with/15, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1, xal_type_avalfree_p_with/5, xal_all_avalfree_p_with/5, xal_data_avalfree_p_with/5, xal_kind_list_avalfree_p/3, xal_kind_avalfree_p/3, xal_comparison_kind_p/3, xal_contract_cmp_prop_op/1, xal_contract_term_list/6, xal_int_args_contract/6, xal_contract_call_args/6, xal_contract_let_binds_in/9, xal_contract_progn_term/5, xal_contract_progn_prop/4, xal_contract_let_binds/8, xal_contract_var/2, xal_contract_as_float/4, xal_contract_float_list/5, xal_contract_int_list/6, xal_contract_term/5, xal_contract_term_core/5, xal_contract_prop_list/5, xal_contract_prop_and_list/5, xal_contract_prop_and_dep/4, xal_contract_prop_or_dep/4, xal_contract_prop/4, xal_contract_req_params/6, xal_rec_req_binders/6, xal_rec_req_names/3, xal_fmt_param_names/2, xal_expr_mentions_sym_work/2, xal_collect_typed_callees_loop/6, xal_try_emit_spec_theorem/15, xal_dec_atom/4, xal_dec_nonneg_obligations/5, xal_dec_list/5, xal_emit_termination_by/4, xal_has_data_param_p/1, xal_map_del_syms/2, xal_try_emit_typed_defun/7, xal_tenv_with_tparams/2, xal_emit_nonfuel_defun/5, xal_emit_mutual_defun/3, xal_emit_wrapper_defun/3, xal_emit_nonfuel_defun_arena/5, xal_emit_nonfuel_defuns_loop/6, xal_emit_defuns_loop/5, xal_emit_rec_typed_arena/6, xal_emit_rec_typed_loop/7, xal_law_is_int_p/3, xal_law_callees_bfs/5, xal_emit_law/5, xal_emit_laws_loop/6, xal_split_defuns_loop/6, xal_check_dup_pvars_or/4, xal_or_alt_vars/3, xal_or_alt_vars_list/3, xal_keys_in_p/2, xal_check_or_alts_sym/2, xal_check_or_alts_sym_loop/3, xal_check_dup_pvars_list/4, xal_check_dup_pvars_pat/4, xal_expand_match_clauses_chk_work/2, xal_expand_match_clauses_chk/2, xal_pat_bool_lit_p/1, xal_pat_builtin_head_p/1, xal_check_one_adt_pat/4, xal_check_adt_pat_wf/4, xal_pat_adt_type/2, xal_match_exhaust_step/13, xal_pats_disjoint_p/3, xal_pat_seq_kind_p/2, xal_pats_disjoint_list_p/3, xal_pat_ctor_name/2, xal_pat_disjoint_all_p/3, xal_or_alts_disjoint_p/2, xal_check_guarded_or/3, xal_check_match_dups_clauses/5, xal_check_match_dups_loop/2, xal_collect_match_stk_loop/3, xal_check_match_dups_forms/3, xal_check_unique_sanitized_syms/3, xal_reg_top_name/4, xal_check_struct_op_names/3, xal_check_variants_sanitized/4, xal_check_tdecls_collisions/4, xal_reg_sibling_name/4, xal_check_defuns_collisions/3, xal_check_laws_collisions/3, xal_scope_push/3, xal_scope_let/4, xal_scope_pattern_vars/3, xal_scope_pattern_list/3, xal_scope_clauses/5, xal_scope_cond_clauses/3, xal_check_call_scope_loop/2, xal_check_defun_scopes/2, xal_check_law_scopes/2, xal_check_lean_collisions/4, xal_safe_eq_imm_p/1, xal_check_div0_loop/1, xal_check_div0_forms/2, xal_bind_i64_params_only/6, xal_collect_pat_vars_list/3, xal_collect_pat_vars/3, xal_extract_bind_syms/2, xal_check_i64vec_list/4, xal_audit_infer_val_kind/2, xal_check_i64vec_let_binds_in/7, xal_check_i64vec_let_binds/6, xal_check_i64vec_cond/4, xal_check_i64vec_match_clauses/5, xal_check_i64vec_expr/4, xal_check_i64vec_reqs/4, xal_has_vec_safe_op_loop/1, xal_check_i64vec_defuns/4, xal_check_i64vec_laws/2, xal_check_i64vec_top_other/2, xal_check_i64vec_parsed/4, xal_check_i64vec_top_nondefuns/3, xal_check_i64vec_forms/4, xal_mod_seg_start_p/1, xal_mod_seg_char_p/1, xal_mod_valid_seg_loop/3, xal_mod_valid_seg_p/1, xal_mod_valid_name_loop/5, xal_mod_valid_name_p/1, xal_mod_has_forms_p/1, xal_mod_check_no_slash_sym/2, xal_mod_str_list_to_map/2, xal_mod_sym_list_to_str_map/2, xal_mod_merge_maps/3, xal_mod_collect_body_tnames/2, xal_mod_field_name_sym/1, xal_mod_add_struct_defs/3, xal_mod_add_data_var_defs/3, xal_mod_add_data_vars/5, xal_mod_add_exports_loop/3, xal_mod_scan_body/8, xal_mod_verify_exports/4, xal_mod_collect_loop/7, xal_mod_fmt_cycle_loop/3, xal_mod_push_cycle_deps/3, xal_mod_cycle_dfs_loop/5, xal_mod_init_cycle_stk/2, xal_mod_check_cycles/2, xal_mod_parse_only_list/4, xal_mod_parse_imp_opts/6, xal_mod_bind_unqual_keys/5, xal_mod_process_import/6, xal_mod_type_arity_in_mod/3, xal_mod_is_exported_type_p/3, xal_mod_is_nullary_adt_p/2, xal_mod_is_adt_ctor_p/3, xal_mod_rw_sym/4, xal_mod_collect_typs_unqual/4, xal_mod_all_types_env/1, xal_mod_to_sym_tmap/3, xal_mod_type_arity_sym/2, xal_mod_type_expr_list_p/3, xal_mod_or_member_list_p/3, xal_mod_type_expr_p_with/4, xal_mod_type_expr_p/2, xal_mod_looks_like_type_p/2, xal_mod_rw_type_list/4, xal_mod_rw_type_eval/4, xal_mod_rw_type_cont/4, xal_mod_rw_type/3, xal_mod_pat_eval/5, xal_mod_pat_list/4, xal_mod_pat_cont/4, xal_mod_rw_mv_binders/4, xal_mod_rw_bnd_pair/3, xal_mod_bnd_var_name/1, xal_mod_add_bnds_lex/2, xal_mod_rw_params_loop/4, xal_mod_rw_params/3, xal_mod_rw_expr_list/4, xal_mod_rw_cond_step/5, xal_mod_rw_case_step/5, xal_mod_rw_match_step/5, xal_mod_rw_expr_eval/4, xal_mod_rw_expr_cont/4, xal_mod_rw_expr/3, xal_mod_rw_exprs_loop/4, xal_mod_ret_is_refinement_p/2, xal_mod_rw_ret_sig/3, xal_mod_split_defun_sig/1, xal_mod_rw_contracts_body/4, xal_mod_rw_struct_fields/4, xal_mod_rw_data_vars/5, xal_mod_rw_top_hdr/2, xal_mod_rw_def_form/2, xal_mod_rw_law_form/2, xal_mod_rw_top_list/4, xal_expand_modules/1, xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_translate_program_opts/3, xal_translate_program/2, xal_t9c_desugar/1, xal_resolve_lean/1, xal_st_run_lean_opts/6, xal_st_build_prelude/4, xal_st_report/3, xal_st_skip/1, xal_st_all_rejected_p/1, xal_st_all_parse_fail_p/1, xal_st_purity_reject/0, xal_st_allowed_axiom_p/1, xal_st_ax_items_ok_p/3, xal_trim_left_ws/3, xal_st_axioms_allowed_loop/2, xal_st_no_sorry_ax_p/2, xal_st_no_warn_p/2, xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_kernel_trust_reject/0, xal_st_bare_ctor_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_prep_dep_if_req/3, xal_st_finish_dep_if_req/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0, xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_st_t7_pos_src/0, xal_st_t7_neg_srcs/0, xal_st_t7_kernel_negs/0, xal_st_prep_t7_types/3, xal_st_finish_t7_types/5, xal_st_r6_pos_src/0, xal_st_r6_extract_negs/0, xal_st_prep_r6/3, xal_st_finish_r6/5, xal_st_w8_pos_src/0, xal_st_w8_extract_negs/0, xal_st_w8_kernel_negs/0, xal_st_prep_w8/3, xal_st_finish_w8/5, xal_st_t9a_pos_src/0, xal_st_t9a_extract_negs/0, xal_st_t9a_kernel_negs/0, xal_st_prep_t9a_types/3, xal_st_finish_t9a_types/5, xal_run_self_test_serial/2, xal_run_self_test_parallel/4, xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
@@ -3343,6 +3343,7 @@ xal_defstruct_raw_fields_with(R2, Tmap, Tparams) ->
                     al_pairp(al_cdr(F0)) andalso
                     al_null(al_cdr(al_cdr(F0))) andalso
                     (al_truthy(xal_known_type_sym_p(al_car(al_cdr(F0)))) orelse
+                        al_truthy(xal_sym_bang_p(al_car(al_cdr(F0)))) orelse
                         al_truthy(xal_reserved_type_name_p(al_car(al_cdr(F0)))) orelse
                         al_pairp(al_car(al_cdr(F0))) orelse
                         (is_atom(al_car(al_cdr(F0))) andalso
@@ -26651,19 +26652,88 @@ xal_st_lean_comment_end(Src, I, N, Depth) ->
         end
     end.
 
-%% Skip a generated Lean string or character literal, honoring escaped delimiters.
+%% Skip a Lean string literal, honoring escapes; -1 when it is unterminated. A `{` rejects it too: any
+%% interpolatedStr syntax (s!, f!, or Macro.trace[...] with no bang) lexes `{...}` as code this scanner cannot see.
 % local
-% -spec xal_st_lean_quote_end(string(), integer(), integer(), integer()) -> integer().
-xal_st_lean_quote_end(Src, I, N, QuoteByte) ->
+% -spec xal_st_lean_str_end(string(), integer(), integer()) -> integer().
+xal_st_lean_str_end(Src, I, N) ->
     case (I >= N) of
         true -> -1;
-        false -> case (al_at(Src, I) =:= QuoteByte) of
+        false -> case (al_at(Src, I) =:= 34) of
             true -> al_wrap((I + 1));
             false -> case (al_at(Src, I) =:= 92) of
-                true -> xal_st_lean_quote_end(Src, al_wrap((I + 2)), N, QuoteByte);
-                false -> xal_st_lean_quote_end(Src, al_wrap((I + 1)), N, QuoteByte)
+                true -> xal_st_lean_str_end(Src, al_wrap((I + 2)), N);
+                false -> case (al_at(Src, I) =:= 123) of
+                    true -> -1;
+                    false -> xal_st_lean_str_end(Src, al_wrap((I + 1)), N)
+                end
             end
         end
+    end.
+
+%% True when k hexadecimal digits start at i, as Lean's \x (2) and \u (4) character escapes require.
+% local
+% -spec xal_st_lean_hex_run_p(string(), integer(), integer(), integer()) -> boolean().
+xal_st_lean_hex_run_p(Src, I, K, N) ->
+    case (K =:= 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (I < N) of
+                true ->
+                    case al_truthy(begin
+                        B = al_at(Src, I),
+                        case xal_st_digit_p(B) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (((B >= 97) andalso (B =< 102)) orelse ((B >= 65) andalso (B =< 70)))
+                        end
+                    end) of
+                        true ->
+                            xal_st_lean_hex_run_p(Src, al_wrap((I + 1)), al_wrap((K - 1)), N);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% End of a character literal whose body starts at i, matching Lean's charLitFnAux: one non-quote scalar or one
+%% escape (\\ \" \' \r \n \t, \x with 2 hex digits, \u with 4), then the closing quote; -1 for anything Lean rejects.
+% local
+% -spec xal_st_lean_char_end(string(), integer(), integer()) -> integer().
+xal_st_lean_char_end(Src, I, N) ->
+    case (I >= N) of
+        true -> -1;
+        false ->
+            B = al_at(Src, I),
+            E = case (al_wrap((I + 1)) < N) of
+                true -> al_at(Src, al_wrap((I + 1)));
+                false -> -1
+            end,
+            Body = case (B =:= 39) of
+                true -> -1;
+                false -> case (not (B =:= 92)) of
+                    true -> al_cdr(xal_st_lean_scalar(Src, I, N));
+                    false -> case ((E =:= 92) orelse
+                        (E =:= 34) orelse
+                        (E =:= 39) orelse
+                        (E =:= 114) orelse
+                        (E =:= 110) orelse
+                        (E =:= 116)) of
+                        true -> al_wrap((I + 2));
+                        false -> case ((E =:= 120) andalso al_truthy(xal_st_lean_hex_run_p(Src, al_wrap((I + 2)), 2, N))) of
+                            true -> al_wrap((I + 4));
+                            false -> case ((E =:= 117) andalso al_truthy(xal_st_lean_hex_run_p(Src, al_wrap((I + 2)), 4, N))) of
+                                true -> al_wrap((I + 6));
+                                false -> -1
+                            end
+                        end
+                    end
+                end
+            end,
+            case ((Body >= 0) andalso (Body < N) andalso (al_at(Src, Body) =:= 39)) of
+                true -> al_wrap((Body + 1));
+                false -> -1
+            end
     end.
 
 %% Find the opening quote of a raw string after its optional hashes, or the first non-hash byte.
@@ -26827,7 +26897,15 @@ xal_st_lean_word_end(Src, I, N) ->
             end
     end.
 
-%% Skip whitespace and comments between tokens; return -1 for an unclosed block comment.
+%% Match Lean 4.36.0's exact Char.isWhitespace set (`\t`, `\n`, `\r`, `' '`), excluding `\v` (11) and `\f` (12).
+% local
+% -spec xal_st_lean_ws_p(integer()) -> boolean().
+xal_st_lean_ws_p(C) ->
+    ((C =:= 32) orelse (C =:= 9) orelse (C =:= 10) orelse (C =:= 13)).
+
+%% Skip whitespace and comments between tokens; return -1 for an unclosed block comment. Like Lean's `whitespace`,
+%% a block comment consumes the character after `/-` before it nests (`/-/- -/` is one level), and the doc openers
+%% `/--` and `/-!` start their body at the same offset.
 % local
 % -spec xal_st_lean_trivia_end(string(), integer(), integer()) -> integer().
 xal_st_lean_trivia_end(Src, I, N) ->
@@ -26840,9 +26918,11 @@ xal_st_lean_trivia_end(Src, I, N) ->
                 false -> xal_st_lean_trivia_end(Src, al_wrap((Nl + 1)), N)
             end;
             false -> case al_truthy(string_eq_at(Src, I, "/-")) of
-                true -> xal_st_lean_trivia_end(Src, xal_st_lean_comment_end(Src, al_wrap((I + 2)), N, 1), N);
-                false -> C = al_at(Src, I),
-                case ((C =:= 32) orelse ((C >= 9) andalso (C =< 13))) of
+                true -> case (al_wrap((I + 2)) >= N) of
+                    true -> -1;
+                    false -> xal_st_lean_trivia_end(Src, xal_st_lean_comment_end(Src, al_wrap((I + 3)), N, 1), N)
+                end;
+                false -> case al_truthy(xal_st_lean_ws_p(al_at(Src, I))) of
                     true -> xal_st_lean_trivia_end(Src, al_wrap((I + 1)), N);
                     false -> I
                 end
@@ -26863,8 +26943,960 @@ xal_st_lean_bang_string_p(Src, Ed, N) ->
         false -> nil
     end.
 
+%% True when the name token `[i, ed)` is exactly `trace` and the next token past trivia opens a string (`"` or a raw
+%% `r#*"`): the Init `trace "msg"` tactic prints msg verbatim, so it can forge a `'T' does not depend on any axioms`
+%% line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
+% local
+% -spec xal_st_lean_trace_string_p(string(), integer(), integer(), integer()) -> boolean().
+xal_st_lean_trace_string_p(Src, I, Ed, N) ->
+    case (al_wrap((Ed - I)) =:= 5) of
+        true ->
+            case al_truthy(string_eq_at(Src, I, "trace")) of
+                true ->
+                    begin
+                        J = xal_st_lean_trivia_end(Src, Ed, N),
+                        case (J < 0) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (J < N) of
+                                    true ->
+                                        case (al_at(Src, J) =:= 34) of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                case (al_at(Src, J) =:= 114) of
+                                                    true ->
+                                                        begin
+                                                            Q = xal_st_lean_raw_start(Src, al_wrap((J + 1)), N),
+                                                            ((Q < N) andalso (al_at(Src, Q) =:= 34))
+                                                        end;
+                                                    false -> nil
+                                                end
+                                        end;
+                                    false -> nil
+                                end
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when the name token `[i, ed)` is exactly `simpa` and the next token past trivia is `?`: Init's `"simpa" "?"?`
+%% syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
+% local
+% -spec xal_st_lean_simpa_query_p(string(), integer(), integer(), integer()) -> boolean().
+xal_st_lean_simpa_query_p(Src, I, Ed, N) ->
+    case (al_wrap((Ed - I)) =:= 5) of
+        true ->
+            case al_truthy(string_eq_at(Src, I, "simpa")) of
+                true ->
+                    begin
+                        J = xal_st_lean_trivia_end(Src, Ed, N),
+                        ((J < 0) orelse ((J < N) andalso (al_at(Src, J) =:= 63)))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Count the dots of a `.`, `..` or `...` token starting at i.
+% local
+% -spec xal_st_lean_dot_run(string(), integer(), integer(), integer()) -> integer().
+xal_st_lean_dot_run(Src, I, N, K) ->
+    case ((I < N) andalso (al_at(Src, I) =:= 46)) of
+        true -> xal_st_lean_dot_run(Src, al_wrap((I + 1)), N, al_wrap((K + 1)));
+        false -> K
+    end.
+
+%% Skip the decimal digits of a projection index such as the 1 in p.1.
+% local
+% -spec xal_st_lean_digits_end(string(), integer(), integer()) -> integer().
+xal_st_lean_digits_end(Src, I, N) ->
+    case ((I < N) andalso al_truthy(xal_st_digit_p(al_at(Src, I)))) of
+        true -> xal_st_lean_digits_end(Src, al_wrap((I + 1)), N);
+        false -> I
+    end.
+
+%% True at the start of the source or right after Lean whitespace, where Lean starts a token exactly where this scanner does.
+% local
+% -spec xal_st_lean_gap_p(string(), integer()) -> boolean().
+xal_st_lean_gap_p(Src, I) ->
+    case (I =:= 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xal_st_lean_ws_p(al_at(Src, al_wrap((I - 1))))
+    end.
+
+%% True right after a pure grouping or separator delimiter (`(`, `[`, `{`, `,`, `;`) that starts identifiers like `(t' = t)`.
+% local
+% -spec xal_st_lean_open_delim_p(string(), integer()) -> boolean().
+xal_st_lean_open_delim_p(Src, I) ->
+    case (I > 0) of
+        true ->
+            begin
+                C = al_at(Src, al_wrap((I - 1))),
+                ((C =:= 40) orelse (C =:= 91) orelse (C =:= 123) orelse (C =:= 44) orelse (C =:= 59))
+            end;
+        false -> nil
+    end.
+
+%% True when a scanned word slice `[q, ed)` contains a single quote `'`.
+% local
+% -spec xal_st_lean_word_has_prime_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_word_has_prime_p(Src, Q, Ed) ->
+    case (Q < Ed) of
+        true ->
+            case (al_at(Src, Q) =:= 39) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xal_st_lean_word_has_prime_p(Src, al_wrap((Q + 1)), Ed)
+            end;
+        false -> nil
+    end.
+
+%% True when any `'` inside `[q, ed)` opens a valid Lean character literal (e.g. `(g'"'`).
+% local
+% -spec xal_st_lean_word_prime_char_p(string(), integer(), integer(), integer()) -> boolean().
+xal_st_lean_word_prime_char_p(Src, Q, Ed, N) ->
+    case (Q < Ed) of
+        true ->
+            case ((al_at(Src, Q) =:= 39) andalso (xal_st_lean_char_end(Src, al_wrap((Q + 1)), N) >= 0)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xal_st_lean_word_prime_char_p(Src, al_wrap((Q + 1)), Ed, N)
+            end;
+        false -> nil
+    end.
+
+%% True when a scanned word ends in `r` immediately before `#*"`, which could glue a raw string onto a preceding token.
+% local
+% -spec xal_st_lean_word_raw_tail_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_word_raw_tail_p(Src, Ed, N) ->
+    case (Ed > 0) of
+        true ->
+            case (al_at(Src, al_wrap((Ed - 1))) =:= 114) of
+                true ->
+                    begin
+                        Raw = xal_st_lean_raw_start(Src, Ed, N),
+                        ((Raw < N) andalso (al_at(Src, Raw) =:= 34))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when a single Lean name component `[i, ed)` (unescaped or inside `«...»`) names a forbidden Init unsafe
+%% axiom/cast, compiler-trust primitive, decide-config field, debug/warning option, csimp/extern attribute, the
+%% import-time IO attribute `init`/`builtin_init` (rev-3 R41 HIGH-3), the `prelude` header or `Lake` package, a
+%% `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the goal/proof printers `trace_state`,
+%% `show_term`, `show_term_elab` and `by?` (opus1-rev-r33 MED-1), the `?` suggestion printers of Lean 4.36.0's Init,
+%% Std and builtin syntax (`recall?`, the `simp?`/`dsimp?`/`simp_all?`/`simpa?` families, `exact?`, `apply?`, `rw?`,
+%% `try?`, `grind?`, `lia?`, `mvcgen?`, `invariants?`, `finish?`, `cases?`, `rcases?`, `rintro?`, `termination_by?`,
+%% `register_try?_tactic`) and the grind-mode state printers `show_state`, `show_asserted`, `show_true`, `show_false`,
+%% `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`, all of which print with zero warnings
+%% (opus1-rev-r35 MED-1), the elaboration-time host file read
+%% `include_str`, a `Macro`/`Syntax` builder (rev-1 R60 CRIT-1/CRIT-3), or the metaprogramming hierarchies
+%% `Lean`, `LeanExport`, `LeanIR`, `Leanc` and `LeanChecker`: one `import Lean` plus `@[tactic ...]` is enough
+%% to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
+% local
+% -spec xal_st_lean_bad_ident_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_bad_ident_p(Src, I, Ed) ->
+    W = al_wrap((Ed - I)),
+    case case (W =:= 3) of
+        true ->
+            case string_eq_at(Src, I, "by?") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    string_eq_at(Src, I, "rw?")
+            end;
+        false -> nil
+    end of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            case case (W =:= 4) of
+                true ->
+                    case string_eq_at(Src, I, "init") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case string_eq_at(Src, I, "Lake") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case string_eq_at(Src, I, "Lean") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case string_eq_at(Src, I, "try?") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    string_eq_at(Src, I, "lia?")
+                                            end
+                                    end
+                            end
+                    end;
+                false -> nil
+            end of
+                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                _ ->
+                    case case (W =:= 5) of
+                        true ->
+                            case string_eq_at(Src, I, "csimp") of
+                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                _ ->
+                                    case string_eq_at(Src, I, "debug") of
+                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                        _ ->
+                                            case string_eq_at(Src, I, "lcAny") of
+                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                _ ->
+                                                    case string_eq_at(Src, I, "lcInv") of
+                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                        _ ->
+                                                            case string_eq_at(Src, I, "panic") of
+                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                _ ->
+                                                                    case string_eq_at(Src, I, "Macro") of
+                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "mkStr") of
+                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "Leanc") of
+                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "simp?") of
+                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                _ ->
+                                                                                                    string_eq_at(Src, I, "lia!?")
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end;
+                        false -> nil
+                    end of
+                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                        _ ->
+                            case case (W =:= 6) of
+                                true ->
+                                    case string_eq_at(Src, I, "config") of
+                                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                        _ ->
+                                            case string_eq_at(Src, I, "extern") of
+                                                AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                _ ->
+                                                    case string_eq_at(Src, I, "lcCast") of
+                                                        AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                        _ ->
+                                                            case string_eq_at(Src, I, "lcVoid") of
+                                                                AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                _ ->
+                                                                    case string_eq_at(Src, I, "native") of
+                                                                        AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "assert") of
+                                                                                AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "MacroM") of
+                                                                                        AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "Syntax") of
+                                                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "panic!") of
+                                                                                                        AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "LeanIR") of
+                                                                                                                AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "simp?!") of
+                                                                                                                        AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                                                                                                        _ ->
+                                                                                                                            case string_eq_at(Src, I, "dsimp?") of
+                                                                                                                                AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                                                                                                                                _ ->
+                                                                                                                                    case string_eq_at(Src, I, "simpa?") of
+                                                                                                                                        AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                                                                        _ ->
+                                                                                                                                            case string_eq_at(Src, I, "exact?") of
+                                                                                                                                                AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                                                                                _ ->
+                                                                                                                                                    case string_eq_at(Src, I, "apply?") of
+                                                                                                                                                        AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case string_eq_at(Src, I, "grind?") of
+                                                                                                                                                                AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    string_eq_at(Src, I, "cases?")
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end;
+                                false -> nil
+                            end of
+                                AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
+                                _ ->
+                                    case case (W =:= 7) of
+                                        true ->
+                                            case string_eq_at(Src, I, "lcProof") of
+                                                AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
+                                                _ ->
+                                                    case string_eq_at(Src, I, "sorryAx") of
+                                                        AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
+                                                        _ ->
+                                                            case string_eq_at(Src, I, "prelude") of
+                                                                AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
+                                                                _ ->
+                                                                    case string_eq_at(Src, I, "mkIdent") of
+                                                                        AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "TSyntax") of
+                                                                                AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "assert!") of
+                                                                                        AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "recall?") of
+                                                                                                AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "dsimp?!") of
+                                                                                                        AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "simpa?!") of
+                                                                                                                AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "grind!?") of
+                                                                                                                        AlOr_44 when AlOr_44 =/= nil, AlOr_44 =/= false -> AlOr_44;
+                                                                                                                        _ ->
+                                                                                                                            case string_eq_at(Src, I, "mvcgen?") of
+                                                                                                                                AlOr_45 when AlOr_45 =/= nil, AlOr_45 =/= false -> AlOr_45;
+                                                                                                                                _ ->
+                                                                                                                                    case string_eq_at(Src, I, "finish?") of
+                                                                                                                                        AlOr_46 when AlOr_46 =/= nil, AlOr_46 =/= false -> AlOr_46;
+                                                                                                                                        _ ->
+                                                                                                                                            case string_eq_at(Src, I, "rcases?") of
+                                                                                                                                                AlOr_47 when AlOr_47 =/= nil, AlOr_47 =/= false -> AlOr_47;
+                                                                                                                                                _ ->
+                                                                                                                                                    string_eq_at(Src, I, "rintro?")
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end;
+                                        false -> nil
+                                    end of
+                                        AlOr_48 when AlOr_48 =/= nil, AlOr_48 =/= false -> AlOr_48;
+                                        _ ->
+                                            case case (W =:= 8) of
+                                                true ->
+                                                    case string_eq_at(Src, I, "lcErased") of
+                                                        AlOr_49 when AlOr_49 =/= nil, AlOr_49 =/= false -> AlOr_49;
+                                                        _ ->
+                                                            case string_eq_at(Src, I, "unsafeIO") of
+                                                                AlOr_50 when AlOr_50 =/= nil, AlOr_50 =/= false -> AlOr_50;
+                                                                _ ->
+                                                                    case string_eq_at(Src, I, "dbgTrace") of
+                                                                        AlOr_51 when AlOr_51 =/= nil, AlOr_51 =/= false -> AlOr_51;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "dbgSleep") of
+                                                                                AlOr_52 when AlOr_52 =/= nil, AlOr_52 =/= false -> AlOr_52;
+                                                                                _ ->
+                                                                                    string_eq_at(Src, I, "mkSimple")
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end;
+                                                false -> nil
+                                            end of
+                                                AlOr_53 when AlOr_53 =/= nil, AlOr_53 =/= false -> AlOr_53;
+                                                _ ->
+                                                    case case (W =:= 9) of
+                                                        true ->
+                                                            case string_eq_at(Src, I, "byAsSorry") of
+                                                                AlOr_54 when AlOr_54 =/= nil, AlOr_54 =/= false -> AlOr_54;
+                                                                _ ->
+                                                                    case string_eq_at(Src, I, "reduceNat") of
+                                                                        AlOr_55 when AlOr_55 =/= nil, AlOr_55 =/= false -> AlOr_55;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "unsafeEIO") of
+                                                                                AlOr_56 when AlOr_56 =/= nil, AlOr_56 =/= false -> AlOr_56;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "dbg_trace") of
+                                                                                        AlOr_57 when AlOr_57 =/= nil, AlOr_57 =/= false -> AlOr_57;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "panicCore") of
+                                                                                                AlOr_58 when AlOr_58 =/= nil, AlOr_58 =/= false -> AlOr_58;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "show_term") of
+                                                                                                        AlOr_59 when AlOr_59 =/= nil, AlOr_59 =/= false -> AlOr_59;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "simp_all?") of
+                                                                                                                AlOr_60 when AlOr_60 =/= nil, AlOr_60 =/= false -> AlOr_60;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "show_true") of
+                                                                                                                        AlOr_61 when AlOr_61 =/= nil, AlOr_61 =/= false -> AlOr_61;
+                                                                                                                        _ ->
+                                                                                                                            string_eq_at(Src, I, "show_eqcs")
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end;
+                                                        false -> nil
+                                                    end of
+                                                        AlOr_62 when AlOr_62 =/= nil, AlOr_62 =/= false -> AlOr_62;
+                                                        _ ->
+                                                            case case (W =:= 10) of
+                                                                true ->
+                                                                    case string_eq_at(Src, I, "reduceBool") of
+                                                                        AlOr_63 when AlOr_63 =/= nil, AlOr_63 =/= false -> AlOr_63;
+                                                                        _ ->
+                                                                            case string_eq_at(Src, I, "unsafeCast") of
+                                                                                AlOr_64 when AlOr_64 =/= nil, AlOr_64 =/= false -> AlOr_64;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "LeanExport") of
+                                                                                        AlOr_65 when AlOr_65 =/= nil, AlOr_65 =/= false -> AlOr_65;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "simp_all?!") of
+                                                                                                AlOr_66 when AlOr_66 =/= nil, AlOr_66 =/= false -> AlOr_66;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "show_state") of
+                                                                                                        AlOr_67 when AlOr_67 =/= nil, AlOr_67 =/= false -> AlOr_67;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "show_false") of
+                                                                                                                AlOr_68 when AlOr_68 =/= nil, AlOr_68 =/= false -> AlOr_68;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "show_cases") of
+                                                                                                                        AlOr_69 when AlOr_69 =/= nil, AlOr_69 =/= false -> AlOr_69;
+                                                                                                                        _ ->
+                                                                                                                            string_eq_at(Src, I, "show_goals")
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end;
+                                                                false -> nil
+                                                            end of
+                                                                AlOr_70 when AlOr_70 =/= nil, AlOr_70 =/= false -> AlOr_70;
+                                                                _ ->
+                                                                    case case (W =:= 11) of
+                                                                        true ->
+                                                                            case string_eq_at(Src, I, "ofReduceNat") of
+                                                                                AlOr_71 when AlOr_71 =/= nil, AlOr_71 =/= false -> AlOr_71;
+                                                                                _ ->
+                                                                                    case string_eq_at(Src, I, "dbgTraceVal") of
+                                                                                        AlOr_72 when AlOr_72 =/= nil, AlOr_72 =/= false -> AlOr_72;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "unreachable") of
+                                                                                                AlOr_73 when AlOr_73 =/= nil, AlOr_73 =/= false -> AlOr_73;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "include_str") of
+                                                                                                        AlOr_74 when AlOr_74 =/= nil, AlOr_74 =/= false -> AlOr_74;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "LeanChecker") of
+                                                                                                                AlOr_75 when AlOr_75 =/= nil, AlOr_75 =/= false -> AlOr_75;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "trace_state") of
+                                                                                                                        AlOr_76 when AlOr_76 =/= nil, AlOr_76 =/= false -> AlOr_76;
+                                                                                                                        _ ->
+                                                                                                                            string_eq_at(Src, I, "invariants?")
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end;
+                                                                        false -> nil
+                                                                    end of
+                                                                        AlOr_77 when AlOr_77 =/= nil, AlOr_77 =/= false -> AlOr_77;
+                                                                        _ ->
+                                                                            case case (W =:= 12) of
+                                                                                true ->
+                                                                                    case string_eq_at(Src, I, "DecideConfig") of
+                                                                                        AlOr_78 when AlOr_78 =/= nil, AlOr_78 =/= false -> AlOr_78;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Src, I, "ofReduceBool") of
+                                                                                                AlOr_79 when AlOr_79 =/= nil, AlOr_79 =/= false -> AlOr_79;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "proofAsSorry") of
+                                                                                                        AlOr_80 when AlOr_80 =/= nil, AlOr_80 =/= false -> AlOr_80;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "skipKernelTC") of
+                                                                                                                AlOr_81 when AlOr_81 =/= nil, AlOr_81 =/= false -> AlOr_81;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "unsafeBaseIO") of
+                                                                                                                        AlOr_82 when AlOr_82 =/= nil, AlOr_82 =/= false -> AlOr_82;
+                                                                                                                        _ ->
+                                                                                                                            case string_eq_at(Src, I, "builtin_init") of
+                                                                                                                                AlOr_83 when AlOr_83 =/= nil, AlOr_83 =/= false -> AlOr_83;
+                                                                                                                                _ ->
+                                                                                                                                    case string_eq_at(Src, I, "panicWithPos") of
+                                                                                                                                        AlOr_84 when AlOr_84 =/= nil, AlOr_84 =/= false -> AlOr_84;
+                                                                                                                                        _ ->
+                                                                                                                                            case string_eq_at(Src, I, "unreachable!") of
+                                                                                                                                                AlOr_85 when AlOr_85 =/= nil, AlOr_85 =/= false -> AlOr_85;
+                                                                                                                                                _ ->
+                                                                                                                                                    string_eq_at(Src, I, "debug_assert")
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end of
+                                                                                AlOr_86 when AlOr_86 =/= nil, AlOr_86 =/= false -> AlOr_86;
+                                                                                _ ->
+                                                                                    case case (W =:= 13) of
+                                                                                        true ->
+                                                                                            case string_eq_at(Src, I, "lcUnreachable") of
+                                                                                                AlOr_87 when AlOr_87 =/= nil, AlOr_87 =/= false -> AlOr_87;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Src, I, "trustCompiler") of
+                                                                                                        AlOr_88 when AlOr_88 =/= nil, AlOr_88 =/= false -> AlOr_88;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "dbgStackTrace") of
+                                                                                                                AlOr_89 when AlOr_89 =/= nil, AlOr_89 =/= false -> AlOr_89;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "debug_assert!") of
+                                                                                                                        AlOr_90 when AlOr_90 =/= nil, AlOr_90 =/= false -> AlOr_90;
+                                                                                                                        _ ->
+                                                                                                                            string_eq_at(Src, I, "show_asserted")
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end of
+                                                                                        AlOr_91 when AlOr_91 =/= nil, AlOr_91 =/= false -> AlOr_91;
+                                                                                        _ ->
+                                                                                            case case (W =:= 14) of
+                                                                                                true ->
+                                                                                                    case string_eq_at(Src, I, "implemented_by") of
+                                                                                                        AlOr_92 when AlOr_92 =/= nil, AlOr_92 =/= false -> AlOr_92;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Src, I, "warningAsError") of
+                                                                                                                AlOr_93 when AlOr_93 =/= nil, AlOr_93 =/= false -> AlOr_93;
+                                                                                                                _ ->
+                                                                                                                    string_eq_at(Src, I, "show_term_elab")
+                                                                                                            end
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end of
+                                                                                                AlOr_94 when AlOr_94 =/= nil, AlOr_94 =/= false -> AlOr_94;
+                                                                                                _ ->
+                                                                                                    case case (W =:= 15) of
+                                                                                                        true ->
+                                                                                                            case string_eq_at(Src, I, "dbgStackTraceIf") of
+                                                                                                                AlOr_95 when AlOr_95 =/= nil, AlOr_95 =/= false -> AlOr_95;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Src, I, "termination_by?") of
+                                                                                                                        AlOr_96 when AlOr_96 =/= nil, AlOr_96 =/= false -> AlOr_96;
+                                                                                                                        _ ->
+                                                                                                                            string_eq_at(Src, I, "show_local_thms")
+                                                                                                                    end
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end of
+                                                                                                        AlOr_97 when AlOr_97 =/= nil, AlOr_97 =/= false -> AlOr_97;
+                                                                                                        _ ->
+                                                                                                            case case (W =:= 16) of true -> string_eq_at(Src, I, "dbgTraceIfShared"); false -> nil end of
+                                                                                                                AlOr_98 when AlOr_98 =/= nil, AlOr_98 =/= false -> AlOr_98;
+                                                                                                                _ ->
+                                                                                                                    case case (W =:= 20) of
+                                                                                                                        true ->
+                                                                                                                            case string_eq_at(Src, I, "panicWithPosWithDecl") of
+                                                                                                                                AlOr_99 when AlOr_99 =/= nil, AlOr_99 =/= false -> AlOr_99;
+                                                                                                                                _ ->
+                                                                                                                                    string_eq_at(Src, I, "register_try?_tactic")
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end of
+                                                                                                                        AlOr_100 when AlOr_100 =/= nil, AlOr_100 =/= false -> AlOr_100;
+                                                                                                                        _ ->
+                                                                                                                            case case (W =:= 22) of true -> string_eq_at(Src, I, "terminalTacticsAsSorry"); false -> nil end of
+                                                                                                                                AlOr_101 when AlOr_101 =/= nil, AlOr_101 =/= false -> AlOr_101;
+                                                                                                                                _ ->
+                                                                                                                                    case (W =:= 23) of true -> string_eq_at(Src, I, "allowUnsafeReducibility"); false -> nil end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
+%% component such as `_root_.lcProof`, `Quot.lcInv`, `Lean.ofReduceBool`, `«debug».«skipKernelTC»`, or `«config»`.
+% local
+% -spec xal_st_lean_name_has_bad_comp_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_name_has_bad_comp_p(Src, I, Ed) ->
+    case (I >= Ed) of
+        true -> nil;
+        false -> case ((al_wrap((I + 2)) =< Ed) andalso
+            (al_at(Src, I) =:= 194) andalso
+            (al_at(Src, al_wrap((I + 1))) =:= 171)) of
+            true -> Cl = string_find(Src, "»", al_wrap((I + 2))),
+            case ((Cl < 0) orelse (al_wrap((Cl + 2)) > Ed)) of
+                true -> true;
+                false ->
+                    case xal_st_lean_bad_ident_p(Src, al_wrap((I + 2)), Cl) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            begin
+                                Nxt = al_wrap((Cl + 2)),
+                                xal_st_lean_name_has_bad_comp_p(
+                                    Src,
+                                    case ((Nxt < Ed) andalso (al_at(Src, Nxt) =:= 46)) of
+                                        true -> al_wrap((Nxt + 1));
+                                        false -> Nxt
+                                    end,
+                                    Ed
+                                )
+                            end
+                    end
+            end;
+            false -> Dot = bytes_find_byte(Src, I, 46),
+            Ce = case ((Dot >= 0) andalso (Dot < Ed)) of
+                true -> Dot;
+                false -> Ed
+            end,
+            case xal_st_lean_bad_ident_p(Src, I, Ce) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Ce < Ed) of
+                        true -> xal_st_lean_name_has_bad_comp_p(Src, al_wrap((Ce + 1)), Ed);
+                        false -> nil
+                    end
+            end
+        end
+    end.
+
+%% True when every byte of a module path `[i, ed)` is a plain ASCII module character, so a guillemet, UTF-8 or
+%% punctuation component can never reach the root test below.
+% local
+% -spec xal_st_lean_ascii_mod_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_ascii_mod_p(Src, I, Ed) ->
+    case (I >= Ed) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                B = al_at(Src, I),
+                case (al_truthy(xal_st_digit_p(B)) orelse
+                    (B =:= 46) orelse
+                    (B =:= 95) orelse
+                    (B =:= 39) orelse
+                    ((B >= 65) andalso (B =< 90)) orelse
+                    ((B >= 97) andalso (B =< 122))) of
+                    true ->
+                        xal_st_lean_ascii_mod_p(Src, al_wrap((I + 1)), Ed);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True for a module the generated prelude may import: one of its own eight `AlienPrelude*` stages (matched exactly
+%% on the root component, so `AlienPreludeEvil` is refused while `AlienPrelude.X` is not), or Lean's `Init` and
+%% `Std` libraries. The list is an allowlist, not a denylist: a proof module that can import any part of the
+%% metaprogramming API (`Lean`, `Lake`, `LeanExport`, `LeanIR`, `Leanc`, `LeanChecker`, or anything a future
+%% release adds) can register an elaborator or attribute that adds an axiom behind the kernel.
+% local
+% -spec xal_st_lean_import_ok_p(string(), integer(), integer()) -> boolean().
+xal_st_lean_import_ok_p(Src, I, Ed) ->
+    case (Ed > I) of
+        true ->
+            case al_truthy(xal_st_lean_ascii_mod_p(Src, I, Ed)) of
+                true ->
+                    begin
+                        Dot = bytes_find_byte(Src, I, 46),
+                        Ce = case ((Dot >= 0) andalso (Dot < Ed)) of
+                            true -> Dot;
+                            false -> Ed
+                        end,
+                        W = al_wrap((Ce - I)),
+                        case case (W =:= 12) of true -> string_eq_at(Src, I, "AlienPrelude"); false -> nil end of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case case (W =:= 16) of true -> string_eq_at(Src, I, "AlienPreludeCore"); false -> nil end of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case case (W =:= 16) of true -> string_eq_at(Src, I, "AlienPreludeText"); false -> nil end of
+                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                            _ ->
+                                                case case (W =:= 17) of true -> string_eq_at(Src, I, "AlienPreludeShape"); false -> nil end of
+                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                    _ ->
+                                                        case case (W =:= 15) of true -> string_eq_at(Src, I, "AlienPreludeDec"); false -> nil end of
+                                                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                            _ ->
+                                                                case case (W =:= 19) of true -> string_eq_at(Src, I, "AlienPreludeVectors"); false -> nil end of
+                                                                    AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                                    _ ->
+                                                                        case case (W =:= 19) of true -> string_eq_at(Src, I, "AlienPreludeNumbers"); false -> nil end of
+                                                                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                            _ ->
+                                                                                case case (W =:= 20) of true -> string_eq_at(Src, I, "AlienPreludeEquality"); false -> nil end of
+                                                                                    AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                                    _ ->
+                                                                                        case case (W =:= 4) of true -> string_eq_at(Src, I, "Init"); false -> nil end of
+                                                                                            AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                            _ ->
+                                                                                                case (W =:= 3) of true -> string_eq_at(Src, I, "Std"); false -> nil end
+                                                                                        end
+                                                                                end
+                                                                        end
+                                                                end
+                                                        end
+                                                end
+                                        end
+                                end
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validate the module path after `import` (skipping a module-system `all`), returning its end or -1.
+% local
+% -spec xal_st_lean_allowed_import_end(string(), integer(), integer()) -> integer().
+xal_st_lean_allowed_import_end(Src, Ed, N) ->
+    P = xal_st_lean_trivia_end(Src, Ed, N),
+    case ((P < 0) orelse (P >= N) orelse (P =:= Ed)) of
+        true -> -1;
+        false ->
+            Me = xal_st_lean_name_end(Src, P, N),
+            case ((Me < 0) orelse (Me =:= P)) of
+                true -> -1;
+                false -> case ((al_wrap((Me - P)) =:= 3) andalso al_truthy(string_eq_at(Src, P, "all"))) of
+                    true -> xal_st_lean_allowed_import_end(Src, Me, N);
+                    false -> case al_truthy(xal_st_lean_import_ok_p(Src, P, Me)) of
+                        true -> Me;
+                        false -> -1
+                    end
+                end
+            end
+    end.
+
+%% Validate the option name after `set_option`, accepting only the two fixed prelude linter lines
+%% (`linter.unusedVariables`, `linter.unusedSectionVars`) and failing closed on every other option.
+% local
+% -spec xal_st_lean_allowed_set_option_end(string(), integer(), integer()) -> integer().
+xal_st_lean_allowed_set_option_end(Src, Ed, N) ->
+    P = xal_st_lean_trivia_end(Src, Ed, N),
+    case ((P < 0) orelse (P >= N) orelse (P =:= Ed)) of
+        true -> -1;
+        false ->
+            Oe = xal_st_lean_name_end(Src, P, N),
+            W = al_wrap((Oe - P)),
+            case (((W =:= 22) andalso al_truthy(string_eq_at(Src, P, "linter.unusedVariables"))) orelse
+                ((W =:= 24) andalso al_truthy(string_eq_at(Src, P, "linter.unusedSectionVars")))) of
+                true -> Oe;
+                false -> -1
+            end
+    end.
+
+%% Classify the name token `[i, ed)`: 1 for `opaque`; 3 for `set_option` (validated against the two prelude linter
+%% options); 4 for `import` (validated against the module allowlist); 2 for keywords that introduce unsound,
+%% kernel-opaque, compiled-trust, unsafe, meta-code, simproc, debug/warning or syntax-extending declarations;
+%% else 0.
+% local
+% -spec xal_st_lean_guard_kw(string(), integer(), integer()) -> integer().
+xal_st_lean_guard_kw(Src, I, Ed) ->
+    W = al_wrap((Ed - I)),
+    case ((W =:= 6) andalso al_truthy(string_eq_at(Src, I, "opaque"))) of
+        true -> 1;
+        false -> case ((W =:= 10) andalso al_truthy(string_eq_at(Src, I, "set_option"))) of
+            true -> 3;
+            false -> case ((W =:= 6) andalso al_truthy(string_eq_at(Src, I, "import"))) of
+                true -> 4;
+                false -> case (((W =:= 4) andalso
+                        (al_truthy(string_eq_at(Src, I, "elab")) orelse al_truthy(string_eq_at(Src, I, "meta")))) orelse
+                    ((W =:= 5) andalso
+                        (al_truthy(string_eq_at(Src, I, "admit")) orelse
+                            al_truthy(string_eq_at(Src, I, "axiom")) orelse
+                            al_truthy(string_eq_at(Src, I, "csimp")) orelse
+                            al_truthy(string_eq_at(Src, I, "debug")) orelse
+                            al_truthy(string_eq_at(Src, I, "infix")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcAny")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcInv")) orelse
+                            al_truthy(string_eq_at(Src, I, "macro")) orelse
+                            al_truthy(string_eq_at(Src, I, "sorry")))) orelse
+                    ((W =:= 6) andalso
+                        (al_truthy(string_eq_at(Src, I, "config")) orelse
+                            al_truthy(string_eq_at(Src, I, "extern")) orelse
+                            al_truthy(string_eq_at(Src, I, "infixl")) orelse
+                            al_truthy(string_eq_at(Src, I, "infixr")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcCast")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcVoid")) orelse
+                            al_truthy(string_eq_at(Src, I, "native")) orelse
+                            al_truthy(string_eq_at(Src, I, "prefix")) orelse
+                            al_truthy(string_eq_at(Src, I, "syntax")) orelse
+                            al_truthy(string_eq_at(Src, I, "unsafe")))) orelse
+                    ((W =:= 7) andalso
+                        (al_truthy(string_eq_at(Src, I, "by_elab")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcProof")) orelse
+                            al_truthy(string_eq_at(Src, I, "partial")) orelse
+                            al_truthy(string_eq_at(Src, I, "postfix")) orelse
+                            al_truthy(string_eq_at(Src, I, "run_cmd")) orelse
+                            al_truthy(string_eq_at(Src, I, "run_tac")) orelse
+                            al_truthy(string_eq_at(Src, I, "simproc")) orelse
+                            al_truthy(string_eq_at(Src, I, "sorryAx")))) orelse
+                    ((W =:= 8) andalso
+                        (al_truthy(string_eq_at(Src, I, "bv_check")) orelse
+                            al_truthy(string_eq_at(Src, I, "dsimproc")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcErased")) orelse
+                            al_truthy(string_eq_at(Src, I, "notation")) orelse
+                            al_truthy(string_eq_at(Src, I, "run_elab")) orelse
+                            al_truthy(string_eq_at(Src, I, "run_meta")))) orelse
+                    ((W =:= 9) andalso
+                        (al_truthy(string_eq_at(Src, I, "bv_decide")) orelse
+                            al_truthy(string_eq_at(Src, I, "byAsSorry")) orelse
+                            al_truthy(string_eq_at(Src, I, "init_quot")) orelse
+                            al_truthy(string_eq_at(Src, I, "reduceNat")))) orelse
+                    ((W =:= 10) andalso
+                        (al_truthy(string_eq_at(Src, I, "bv_decide?")) orelse
+                            al_truthy(string_eq_at(Src, I, "elab_rules")) orelse
+                            al_truthy(string_eq_at(Src, I, "initialize")) orelse
+                            al_truthy(string_eq_at(Src, I, "reduceBool")) orelse
+                            al_truthy(string_eq_at(Src, I, "unsafeCast")))) orelse
+                    ((W =:= 11) andalso
+                        (al_truthy(string_eq_at(Src, I, "cbv_simproc")) orelse
+                            al_truthy(string_eq_at(Src, I, "macro_rules")) orelse
+                            al_truthy(string_eq_at(Src, I, "ofReduceNat")))) orelse
+                    ((W =:= 12) andalso
+                        (al_truthy(string_eq_at(Src, I, "DecideConfig")) orelse
+                            al_truthy(string_eq_at(Src, I, "ofReduceBool")) orelse
+                            al_truthy(string_eq_at(Src, I, "proofAsSorry")) orelse
+                            al_truthy(string_eq_at(Src, I, "simproc_decl")) orelse
+                            al_truthy(string_eq_at(Src, I, "skipKernelTC")))) orelse
+                    ((W =:= 13) andalso
+                        (al_truthy(string_eq_at(Src, I, "dsimproc_decl")) orelse
+                            al_truthy(string_eq_at(Src, I, "lcUnreachable")) orelse
+                            al_truthy(string_eq_at(Src, I, "native_decide")) orelse
+                            al_truthy(string_eq_at(Src, I, "trustCompiler")))) orelse
+                    ((W =:= 14) andalso
+                        (al_truthy(string_eq_at(Src, I, "implemented_by")) orelse
+                            al_truthy(string_eq_at(Src, I, "warningAsError")))) orelse
+                    ((W =:= 15) andalso al_truthy(string_eq_at(Src, I, "builtin_simproc"))) orelse
+                    ((W =:= 16) andalso
+                        (al_truthy(string_eq_at(Src, I, "binder_predicate")) orelse
+                            al_truthy(string_eq_at(Src, I, "builtin_dsimproc")) orelse
+                            al_truthy(string_eq_at(Src, I, "cbv_simproc_decl")) orelse
+                            al_truthy(string_eq_at(Src, I, "grind_propagator")) orelse
+                            al_truthy(string_eq_at(Src, I, "tactic_extension")))) orelse
+                    ((W =:= 18) andalso
+                        (al_truthy(string_eq_at(Src, I, "builtin_initialize")) orelse
+                            al_truthy(string_eq_at(Src, I, "declare_syntax_cat")))) orelse
+                    ((W =:= 19) andalso al_truthy(string_eq_at(Src, I, "builtin_cbv_simproc"))) orelse
+                    ((W =:= 20) andalso al_truthy(string_eq_at(Src, I, "builtin_simproc_decl"))) orelse
+                    ((W =:= 21) andalso al_truthy(string_eq_at(Src, I, "builtin_dsimproc_decl"))) orelse
+                    ((W =:= 22) andalso al_truthy(string_eq_at(Src, I, "terminalTacticsAsSorry"))) orelse
+                    ((W =:= 23) andalso al_truthy(string_eq_at(Src, I, "allowUnsafeReducibility"))) orelse
+                    ((W =:= 24) andalso
+                        (al_truthy(string_eq_at(Src, I, "builtin_cbv_simproc_decl")) orelse
+                            al_truthy(string_eq_at(Src, I, "builtin_grind_propagator")) orelse
+                            al_truthy(string_eq_at(Src, I, "declare_simp_like_tactic"))))) of
+                    true -> 2;
+                    false -> 0
+                end
+            end
+        end
+    end.
+
+%% Count the `opaque` keywords Lean may start inside a name this scanner reads glued to a symbol or numeral, and give
+%% -1 for a forbidden keyword or forbidden identifier there: Lean's 0x1, 0b1, 0o1, 1e5 and 1_000 tokens end inside
+%% that name, so `0x1opaque x : T := v` declares x, and `0b1dbg_trace "..."` / `0b1assert! true` run the printers
+%% `xal-st-lean-bad-ident-p` bans at a gap (opus1-rev-r29 CRIT-4). Every inner start is checked, not only the
+%% keyword set, so a new banned identifier can never be smuggled in by gluing it to a numeral.
+% local
+% -spec xal_st_lean_inner_opaques(string(), integer(), integer(), integer(), integer()) -> integer().
+xal_st_lean_inner_opaques(Src, Q, Ed, N, Count) ->
+    case (Q >= Ed) of
+        true -> Count;
+        false ->
+            B = al_at(Src, Q),
+            Idp = case (B < 128) of true -> xal_st_lean_id_first_p(B); false -> nil end,
+            NmEd = case al_truthy(Idp) of
+                true -> xal_st_lean_name_end(Src, Q, N);
+                false -> Q
+            end,
+            Kw = case (al_truthy(Idp) andalso (NmEd > Q)) of
+                true -> xal_st_lean_guard_kw(Src, Q, NmEd);
+                false -> 0
+            end,
+            case (al_truthy(Idp) andalso (NmEd < 0)) of
+                true -> -1;
+                false -> case ((Kw =:= 2) orelse (Kw =:= 3) orelse (Kw =:= 4)) of
+                    true -> -1;
+                    false -> case (al_truthy(Idp) andalso
+                        (NmEd > Q) andalso
+                        al_truthy(xal_st_lean_name_has_bad_comp_p(Src, Q, NmEd))) of
+                        true -> -1;
+                        false -> case (al_truthy(Idp) andalso
+                            (NmEd > Q) andalso
+                            al_truthy(xal_st_lean_trace_string_p(Src, Q, NmEd, N))) of
+                            true -> -1;
+                            false -> case (al_truthy(Idp) andalso
+                                (NmEd > Q) andalso
+                                al_truthy(xal_st_lean_simpa_query_p(Src, Q, NmEd, N))) of
+                                true -> -1;
+                                false -> case (Kw =:= 1) of
+                                    true -> xal_st_lean_inner_opaques(Src, al_wrap((Q + 1)), Ed, N, al_wrap((Count + 1)));
+                                    false -> xal_st_lean_inner_opaques(Src, al_wrap((Q + 1)), Ed, N, Count)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Count real `opaque` keyword tokens in generated Lean, or -1 when the scanner cannot classify the syntax.
-%% This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+%% This scanner is for generated Lean, not arbitrary Lean macro syntax. It follows Lean's tokenizer for comments,
+%% strings, characters and dots, and rejects what it cannot place on a Lean token boundary rather than hide code:
+%% bare `#`, interpolation, a comment opener or character literal glued to a preceding token (`<--`, `//-`, `\/-`,
+%% `]'`, `×'`), glued `'`/`r#*"` seams, focusing-dot forbidden tactics (`.native_decide`), non-prelude `set_option`,
+%% the `trace "msg"` and `simpa ?` printers and the `∎` token, and forbidden keywords/identifiers (including qualified
+%% and `«...»`-escaped names).
 % local
 % -spec xal_st_lean_opaques(string(), integer(), integer(), integer()) -> integer().
 xal_st_lean_opaques(Src, I, N, Count) ->
@@ -26873,51 +27905,128 @@ xal_st_lean_opaques(Src, I, N, Count) ->
         false -> case (I >= N) of
             true -> Count;
             false -> case (al_truthy(string_eq_at(Src, I, "--")) orelse al_truthy(string_eq_at(Src, I, "/-"))) of
-                true -> xal_st_lean_opaques(Src, xal_st_lean_trivia_end(Src, I, N), N, Count);
+                true -> case al_truthy(xal_st_lean_gap_p(Src, I)) of
+                    true -> xal_st_lean_opaques(Src, xal_st_lean_trivia_end(Src, I, N), N, Count);
+                    false -> -1
+                end;
                 false -> C = al_at(Src, I),
                 Next = al_wrap((I + 1)),
                 Raw = case (C =:= 114) of
                     true -> xal_st_lean_raw_start(Src, Next, N);
                     false -> N
                 end,
-                case ((C =:= 34) orelse (C =:= 39)) of
-                    true -> xal_st_lean_opaques(Src, xal_st_lean_quote_end(Src, Next, N, C), N, Count);
-                    false -> case ((Raw < N) andalso (al_at(Src, Raw) =:= 34)) of
-                        true -> Close = ("\"" ++ al_sub(Src, Next, Raw)),
-                        Ed = string_find(Src, Close, al_wrap((Raw + 1))),
-                        xal_st_lean_opaques(
-                            Src,
-                            case (Ed < 0) of
-                                true -> -1;
-                                false -> al_wrap((Ed + al_len(Close)))
-                            end,
-                            N,
-                            Count
-                        );
-                        false -> Base = case ((C =:= 46) orelse (C =:= 96)) of
-                            true -> Next;
-                            false -> I
-                        end,
-                        Ed_1 = xal_st_lean_name_end(Src, Base, N),
-                        case (Ed_1 < 0) of
-                            true -> -1;
-                            false -> case (Ed_1 =:= Base) of
-                                true -> xal_st_lean_opaques(
-                                    Src,
-                                    case (C < 128) of
-                                        true -> Next;
-                                        false -> al_cdr(xal_st_lean_scalar(Src, I, N))
-                                    end,
-                                    N,
-                                    Count
-                                );
-                                false -> case al_truthy(xal_st_lean_bang_string_p(Src, Ed_1, N)) of
+                Dots = case (C =:= 46) of
+                    true -> xal_st_lean_dot_run(Src, I, N, 0);
+                    false -> 0
+                end,
+                case (C =:= 34) of
+                    true -> xal_st_lean_opaques(Src, xal_st_lean_str_end(Src, Next, N), N, Count);
+                    false -> case (C =:= 39) of
+                        true -> case (al_truthy(xal_st_lean_gap_p(Src, I)) orelse al_truthy(xal_st_lean_open_delim_p(Src, I))) of
+                            true -> xal_st_lean_opaques(Src, xal_st_lean_char_end(Src, Next, N), N, Count);
+                            false -> -1
+                        end;
+                        false -> case ((Raw < N) andalso (al_at(Src, Raw) =:= 34)) of
+                            true -> Close = ("\"" ++ al_sub(Src, Next, Raw)),
+                            Ed = string_find(Src, Close, al_wrap((Raw + 1))),
+                            xal_st_lean_opaques(
+                                Src,
+                                case (Ed < 0) of
                                     true -> -1;
-                                    false -> case ((Base =:= I) andalso
-                                        (Ed_1 =:= al_wrap((I + 6))) andalso
-                                        al_truthy(string_eq_at(Src, I, "opaque"))) of
-                                        true -> xal_st_lean_opaques(Src, Ed_1, N, al_wrap((Count + 1)));
-                                        false -> xal_st_lean_opaques(Src, Ed_1, N, Count)
+                                    false -> al_wrap((Ed + al_len(Close)))
+                                end,
+                                N,
+                                Count
+                            );
+                            false -> case (C =:= 35) of
+                                true -> -1;
+                                false -> case (Dots >= 2) of
+                                    true -> xal_st_lean_opaques(Src, al_wrap((I + Dots)), N, Count);
+                                    false -> case ((Dots =:= 1) andalso (Next < N) andalso al_truthy(xal_st_digit_p(al_at(Src, Next)))) of
+                                        true -> xal_st_lean_opaques(Src, xal_st_lean_digits_end(Src, Next, N), N, Count);
+                                        false -> Base = case ((C =:= 46) orelse (C =:= 96)) of
+                                            true -> Next;
+                                            false -> I
+                                        end,
+                                        Ed_1 = xal_st_lean_name_end(Src, Base, N),
+                                        case (Ed_1 < 0) of
+                                            true -> -1;
+                                            false -> case (Ed_1 =:= Base) of
+                                                true -> case (C < 128) of
+                                                    true -> xal_st_lean_opaques(Src, Next, N, Count);
+                                                    false ->
+                                                        Sc = xal_st_lean_scalar(Src, I, N),
+                                                        case (al_car(Sc) =:= 8718) of
+                                                            true -> -1;
+                                                            false -> xal_st_lean_opaques(Src, al_cdr(Sc), N, Count)
+                                                        end
+                                                end;
+                                                false -> case al_truthy(xal_st_lean_bang_string_p(Src, Ed_1, N)) of
+                                                    true -> -1;
+                                                    false -> case al_truthy(xal_st_lean_trace_string_p(Src, Base, Ed_1, N)) of
+                                                        true -> -1;
+                                                        false -> case al_truthy(xal_st_lean_simpa_query_p(Src, Base, Ed_1, N)) of
+                                                            true -> -1;
+                                                            false -> case al_truthy(xal_st_lean_word_raw_tail_p(Src, Ed_1, N)) of
+                                                                true -> -1;
+                                                                false -> case al_truthy(xal_st_lean_name_has_bad_comp_p(Src, Base, Ed_1)) of
+                                                                    true -> -1;
+                                                                    false -> case ((not al_truthy(xal_st_lean_gap_p(Src, Base))) andalso
+                                                                        al_truthy(xal_st_lean_word_has_prime_p(Src, Base, Ed_1)) andalso
+                                                                        ((not (Base =:= I)) orelse
+                                                                            (not al_truthy(xal_st_lean_open_delim_p(Src, I))) orelse
+                                                                            al_truthy(xal_st_lean_word_prime_char_p(Src, Base, Ed_1, N)))) of
+                                                                        true -> -1;
+                                                                        false -> RawKw = case ((Base =:= I) orelse (C =:= 46)) of
+                                                                            true -> xal_st_lean_guard_kw(Src, Base, Ed_1);
+                                                                            false -> 0
+                                                                        end,
+                                                                        Kw = case ((C =:= 46) andalso (RawKw =:= 1)) of
+                                                                            true -> 0;
+                                                                            false -> RawKw
+                                                                        end,
+                                                                        Count1 = case (Kw =:= 1) of
+                                                                            true -> al_wrap((Count + 1));
+                                                                            false -> Count
+                                                                        end,
+                                                                        Inner = case al_truthy(xal_st_lean_gap_p(Src, I)) of
+                                                                            true -> Count1;
+                                                                            false -> xal_st_lean_inner_opaques(Src, al_wrap((Base + 1)), Ed_1, N, Count1)
+                                                                        end,
+                                                                        case ((Kw =:= 2) orelse (Inner < 0)) of
+                                                                            true -> -1;
+                                                                            false -> case (Kw =:= 3) of
+                                                                                true -> case (not (Base =:= I)) of
+                                                                                    true -> -1;
+                                                                                    false ->
+                                                                                        OptEd = xal_st_lean_allowed_set_option_end(Src, Ed_1, N),
+                                                                                        case (OptEd < 0) of
+                                                                                            true -> -1;
+                                                                                            false -> xal_st_lean_opaques(Src, OptEd, N, Inner)
+                                                                                        end
+                                                                                end;
+                                                                                false -> case (Kw =:= 4) of
+                                                                                    true -> case (not (Base =:= I)) of
+                                                                                        true -> -1;
+                                                                                        false ->
+                                                                                            ImpEd = xal_st_lean_allowed_import_end(Src, Ed_1, N),
+                                                                                            case (ImpEd < 0) of
+                                                                                                true -> -1;
+                                                                                                false -> xal_st_lean_opaques(Src, ImpEd, N, Inner)
+                                                                                            end
+                                                                                    end;
+                                                                                    false -> xal_st_lean_opaques(Src, Ed_1, N, Inner)
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -26928,11 +28037,95 @@ xal_st_lean_opaques(Src, I, N, Count) ->
         end
     end.
 
-%% Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all.
+%% Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all,
+%% and no forbidden keyword or lexer escape either, even without Lean.
 % local
 % -spec xal_st_prelude_opaque_ok_p(string()) -> boolean().
 xal_st_prelude_opaque_ok_p(Src) ->
     (xal_st_lean_opaques(Src, 0, al_len(Src), 0) =:= 0).
+
+%% Module source of one private prelude stage, exactly as xal-st-prelude-job writes it for Lean. Section variables do
+%% not cross module boundaries, so a stage importing Core re-declares the interpretation.
+% local
+% -spec xal_st_prelude_module_src(list(string()), string()) -> string().
+xal_st_prelude_module_src(Imports, Body) ->
+    ModelVar = case (Imports =:= nil orelse Imports =:= []) of
+        true -> "";
+        false -> "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
+    end,
+    (bytes_concat(xal_list_map(fun(Dep) -> ("import AlienPrelude" ++ Dep ++ "\n") end, Imports)) ++ "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" ++ ModelVar ++ Body ++ "end AlienPrelude\n").
+
+%% Sibling modules of the staged self-test prelude; each imports only the core AVal definitions.
+% local
+% -spec xal_st_prelude_sibling_names() -> list(string()).
+xal_st_prelude_sibling_names() ->
+    ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"].
+
+%% Add the opaque tokens of the sibling module sources to count, or give -1 once any module is rejected.
+% local
+% -spec xal_st_prelude_sibling_opaques(list({string(), string()}), list(string()), integer()) -> integer().
+xal_st_prelude_sibling_opaques(Parts, Names, Count) ->
+    case ((Names =:= nil orelse Names =:= []) orelse (Count < 0)) of
+        true -> Count;
+        false ->
+            Src = xal_st_prelude_module_src(["Core"], xal_st_prelude_module_body(Parts, al_car(Names), nil)),
+            R = xal_st_lean_opaques(Src, 0, al_len(Src), 0),
+            xal_st_prelude_sibling_opaques(
+                Parts,
+                al_cdr(Names),
+                case (R < 0) of
+                    true -> -1;
+                    false -> al_wrap((Count + R))
+                end
+            )
+    end.
+
+%% Allow no opaque token in the single module of standalone extraction and serial self-tests, nor in any staged
+%% module of the parallel self-test, whose regrouped parts meet at different seams (a comment opened at the end of
+%% one core part and closed at the start of the next hides the parts between them only in the source-order text).
+% local
+% -spec xal_st_prelude_parts_opaque_ok_p(list({string(), string()})) -> boolean().
+xal_st_prelude_parts_opaque_ok_p(Parts) ->
+    Body = bytes_concat(xal_list_map(fun(P) -> al_cdr(P) end, Parts)),
+    Names = xal_st_prelude_sibling_names(),
+    Core = xal_st_prelude_module_src(nil, xal_st_prelude_module_body(Parts, "Core", nil)),
+    Final = xal_st_prelude_module_src(Names, xal_st_prelude_module_body(Parts, "", nil)),
+    case al_truthy(xal_st_prelude_opaque_ok_p(xal_st_prelude_module_src(nil, Body))) of
+        true ->
+            case (xal_st_prelude_sibling_opaques(Parts, Names, xal_st_lean_opaques(Core, 0, al_len(Core), 0)) =:= 0) of
+                true ->
+                    xal_st_prelude_opaque_ok_p(Final);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Self-test mutant of the prelude parts: open a comment at the end of the first core part, close it at the start of
+%% the next core part, and declare an extra opaque in the Dec part between them.
+% local
+% -spec xal_st_prelude_seam_mutant(list({string(), string()}), integer(), list({string(), string()})) -> list({string(), string()}).
+xal_st_prelude_seam_mutant(Parts, Stage, Acc) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Name = al_car(al_car(Parts)),
+            Body = al_cdr(al_car(Parts)),
+            CoreP = (Name =:= "Core"),
+            case (al_truthy(CoreP) andalso (Stage =:= 0)) of
+                true -> xal_st_prelude_seam_mutant(al_cdr(Parts), 1, al_cons(al_cons(Name, (Body ++ "\n/- seam\n")), Acc));
+                false -> case ((Name =:= "Dec") andalso (Stage =:= 1)) of
+                    true -> xal_st_prelude_seam_mutant(
+                        al_cdr(Parts),
+                        1,
+                        al_cons(al_cons(Name, (Body ++ "\nopaque reviewExtra : Bool := false\n")), Acc)
+                    );
+                    false -> case (al_truthy(CoreP) andalso (Stage =:= 1)) of
+                        true -> xal_st_prelude_seam_mutant(al_cdr(Parts), 2, al_cons(al_cons(Name, ("-/\n" ++ Body)), Acc));
+                        false -> xal_st_prelude_seam_mutant(al_cdr(Parts), Stage, al_cons(al_car(Parts), Acc))
+                    end
+                end
+            end
+    end.
 
 %% Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
 % local
@@ -26940,47 +28133,290 @@ xal_st_prelude_opaque_ok_p(Src) ->
 xal_st_lean_opaque_count(Src) ->
     xal_st_lean_opaques(Src, 0, al_len(Src), 0).
 
-%% Exercise the real prelude, lexical boundaries, the retired aUnmodelled marker, and extra declarations Lean accepts.
+%% Exercise the real prelude in source order and as staged modules, lexical boundaries, the retired aUnmodelled
+%% marker, and every bypass Lean 4.36.0 accepts (each payload below declares its hidden constant when compiled there).
 % local
 % !caps: !io
 % -spec xal_st_prelude_opaque() -> boolean().
 xal_st_prelude_opaque() ->
     Src = xal_emit_prelude_body(),
-    Decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" ++ "def opaqueSuffix := \"\\\"opaque\"\n" ++ "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" ++ "def opaque? := Prefix.opaque\n" ++ "def βopaque := true\ndef opaque₁ := false\n" ++ "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"),
+    Decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" ++ "/-- opaque /- opaque -/ -/\n/-! opaque -/\n/-/ opaque -/\n" ++ "def opaqueSuffix := \"\\\"opaque\"\n" ++ "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" ++ "def opaque? := Prefix.opaque\n" ++ "def βopaque := true\ndef opaque₁ := false\n" ++ "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n" ++ "def raw2 := r##\"a\"#opaque\"##\ndef sq := '\\''\n" ++ "def ml := \"line1\nopaque\nline2\"\n" ++ "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n" ++ "def reviewTraceVar (trace : List Nat) : Nat := trace.length\n" ++ "def reviewFind (xs : List Nat) : Option Nat := xs.find? (· == 1)\n" ++ "def reviewElemQ : Option Nat := [1, 2][0]?\n" ++ "theorem reviewHole (a : Nat) (h : a + 0 = 2) : a = 2 := by\n  refine ?_\n  simpa using h\n" ++ "def reviewPrinterText := \"simp? exact? ∎ show_state\"\n-- recall? simpa ? ∎\n"),
     Extra = [
         "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n",
         "\nprivate opaque reviewExtra : Bool := false\n",
         "\np.1opaque reviewExtra : Bool := false\n",
         "\n1.0opaque reviewExtra : Bool := false\n",
         "\nA.«x»opaque reviewExtra : Bool := false\n",
-        "\n«x»opaque reviewExtra : Bool := false\n"
+        "\n«x»opaque reviewExtra : Bool := false\n",
+        "\ndef reviewHex : Nat := 0x1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewBin : Nat := 0b1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewOct : Nat := 0o1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSci : Float := 1e5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSciP : Float := 1e+5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSciM : Float := 1e-5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewDots3 : (3 : Nat) = 3 := Eq.refl ...opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewBarO (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nopaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewBarL (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | opaque reviewExtra : Bool := false\n",
+        "\n/-/- -/\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\n/--/ \"\n-/\nopaque reviewExtra : Bool := false\n-- \"\n"
     ],
     Interpolated = [
         "s!\"{ '\"' }\"",
         "s! \t\"{ '\"' }\"",
         "s! /- outer /- nested -/ -/ \"{ '\"' }\"",
-        "s! -- comment\r\n\"{ '\"' }\""
+        "s! -- comment\r\n\"{ '\"' }\"",
+        "f! \"{ '\"' }\"",
+        "println! \"{ '\"' }\"",
+        "Macro.trace[Meta.debug] \"{'\"'}\"\nopaque reviewExtra : Bool := false\n",
+        "def c := 'ab'\nopaque reviewExtra : Bool := false\n",
+        "def c := ''\nopaque reviewExtra : Bool := false\n",
+        "def c := '''\nopaque reviewExtra : Bool := false\n",
+        "def c := '\\0'\nopaque reviewExtra : Bool := false\n",
+        "/- unclosed /- nested -/\n",
+        "/-",
+        "def u := «unclosed\n",
+        "def r := r#\"unclosed\n"
     ],
-    Ok = case al_truthy(xal_st_prelude_opaque_ok_p(Src)) of
+    Forbidden = [
+        "\naxiom reviewAxiom : False\n",
+        "\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n",
+        "\ntheorem reviewNative : 2 + 2 = 4 := by native_decide\n",
+        "\nunsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+        "\n@[implemented_by g] def reviewImp : Bool := true\n",
+        "\n@[extern \"foo\"] def reviewExt : Bool := true\n",
+        "\ninitialize pure ()\n",
+        "\nbuiltin_initialize pure ()\n",
+        "\nmacro \"mk\" : command => `(def x := 1)\n",
+        "\nsyntax \"myop\" : command\n",
+        "\nnotation \"xx\" => 1\n",
+        "\ndef h := 0x1axiom reviewAxiom : False\n",
+        "\ndef h := 0x1unsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+        "\n#versionopaque reviewExtra : Bool := false\n",
+        "\n#versionaxiom reviewAxiom : False\n",
+        "\n#eval 1\n",
+        "\n#check Nat\n",
+        "\n#reduce 1\n",
+        "\n#guard'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n#guard'\"' != 'a'\naxiom reviewAxiom : False\n-- \"\n",
+        "\n#guard'\"' != 'a'\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n-- \"\n",
+        "\n#guard'\"' != 'a'\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\n-- \"\n",
+        "\n#guardr#\"\"\"#.length == 1\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n#guardr#\"\"\"#.length == 1\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef x := 0x1'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 1e5'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 0x1r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 1e5r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n@g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n@gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n(g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n(gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n.g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n`r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x opaque reviewExtra : Bool := false\n",
+        "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x axiom reviewAxiom : False theorem reviewExtra : False := reviewAxiom\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewP : Prop := True \\/-1 < (0 : Int)\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-- Lean sees a line comment here\n  x > 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\n-- \"\n",
+        "\nabbrev «' \"» := Nat\ndef ReviewT := Nat ×'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\nabbrev «' \"» := Nat\ndef ReviewU := Nat ⊕'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef ReviewV := Σ'«' \"» : Nat, Nat\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n/-/- -/\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\ndef reviewS := \"-/\"\n-- \"\n",
+        "\nbinder_predicate x \" q\\\"\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x q\" (1 : Nat), True\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\nbinder_predicate x \" ~-\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x ~--(1 : Int), True opaque reviewExtra : Bool := false\n",
+        "\ndeclare_simp_like_tactic reviewTac \"qq \" (autoUnfold := true)\n",
+        "\ndeclare_syntax_cat reviewCat\n",
+        "\nelab_rules : term | `(term| reviewE) => pure default\n",
+        "\nrun_cmd pure ()\n",
+        "\nrun_elab pure ()\n",
+        "\nrun_meta pure ()\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcProof\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcCast trivial\n",
+        "\nset_option «debug».«skipKernelTC» true\ntheorem reviewFalse : False := «lcProof»\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := _root_.lcProof\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := unsafeCast ()\n",
+        "\nset_option warningAsError false\n",
+        "\nset_option warn.sorry false\ntheorem reviewFalse : False := sorry\n",
+        "\nset_option allowUnsafeReducibility true\n",
+        "\nset_option debug.proofAsSorry true\n",
+        "\nset_option debug.byAsSorry true\n",
+        "\nset_option debug.terminalTacticsAsSorry true\n",
+        "\nset_option maxHeartbeats 1000\n",
+        "\ndef reviewLc1 := @lcErased\n",
+        "\ndef reviewLc2 := @lcUnreachable\n",
+        "\ndef reviewLc3 := @lcAny\n",
+        "\ndef reviewLc4 := @lcVoid\n",
+        "\ndef reviewLc5 := @Quot.lcInv\n",
+        "\ntheorem reviewDotNat : 2 + 2 = 4 := by\n  .native_decide\n",
+        "\ntheorem reviewBraceDotNat : 2 + 2 = 4 := by {.native_decide}\n",
+        "\ntheorem reviewDotOpt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+        "\ntheorem reviewDecNat : 2 + 2 = 4 := by decide +native\n",
+        "\ntheorem reviewDecNatG : 2 + 2 = 4 := by decide +«native»\n",
+        "\ntheorem reviewDecCfg : 2 + 2 = 4 := by decide (config := { native := true })\n",
+        "\ntheorem reviewDecCfgG : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+        "\ntheorem reviewDecPos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+        "\ntheorem reviewDecPosG : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+        "\ndef reviewDecType := Lean.Elab.Tactic.DecideConfig\n",
+        "\ntheorem reviewAdmit : False := by admit\n",
+        "\ntheorem reviewSorry : False := by sorry\n",
+        "\ntheorem reviewSorryAx : False := sorryAx False true\n",
+        "\ntheorem reviewSorryAxG : False := «sorryAx» False true\n",
+        "\ntheorem reviewRunTac : True := by run_tac pure ()\n",
+        "\ntheorem reviewBvDec : (1 : BitVec 8) = 1 := by bv_decide\n",
+        "\ntheorem reviewBvDecQ : (1 : BitVec 8) = 1 := by bv_decide?\n",
+        "\ntheorem reviewBvChk : True := by bv_check \"x\"\n",
+        "\nmeta def reviewMeta : Nat := 1\n",
+        "\n@[csimp] theorem reviewCsimp : @Nat.add = @Nat.add := rfl\n",
+        "\n@[«csimp»] theorem reviewCsimpG : @Nat.add = @Nat.add := rfl\n",
+        "\ndef reviewOrb := Lean.ofReduceBool\n",
+        "\ndef reviewOrn := Lean.ofReduceNat\n",
+        "\ndef reviewRb := Lean.reduceBool\n",
+        "\ndef reviewRn := Lean.reduceNat\n",
+        "\ndef reviewTc := Lean.trustCompiler\n",
+        "\nsimproc reviewSp (_) := fun _ => pure .continue\n",
+        "\nsimproc_decl reviewSpd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_simproc reviewBsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_simproc_decl reviewBspd (_) := fun _ => pure .continue\n",
+        "\ndsimproc reviewDsp (_) := fun _ => pure .continue\n",
+        "\ndsimproc_decl reviewDspd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_dsimproc reviewBdsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_dsimproc_decl reviewBdspd (_) := fun _ => pure .continue\n",
+        "\ncbv_simproc reviewCsp (_) := fun _ => pure .continue\n",
+        "\ncbv_simproc_decl reviewCspd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_cbv_simproc reviewBcsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_cbv_simproc_decl reviewBcspd (_) := fun _ => pure .continue\n",
+        "\ntactic_extension reviewTe\n",
+        "\ngrind_propagator reviewGp\n",
+        "\nbuiltin_grind_propagator reviewBgp\n",
+        "\ndef reviewByElab : Nat := by_elab pure default\n",
+        "\ninit_quot\n",
+        (bytes_byte(11) ++ "-- opaque\n"),
+        (bytes_byte(12) ++ "/- opaque -/\n"),
+        "\n@[init] def reviewInit : IO Unit := do\n  IO.println \"'AlienExtracted.forged_thm' depends on axioms: [propext]\"\n  IO.Process.exit 0\n",
+        "\ndef reviewInit2 : IO Unit := pure ()\nattribute [init] reviewInit2\n",
+        "\n@[«init»] def reviewInit3 : IO Unit := pure ()\n",
+        "\n@[builtin_init] def reviewInit4 : IO Unit := pure ()\n",
+        "\nmutual\n@[init] def reviewI1 : IO Unit := pure ()\nend\n",
+        "\ndef reviewForge : IO Unit := pure ()\n@[init reviewForge] def reviewTrigger : Unit := ()\n",
+        "\nprelude\n",
+        "\nimport Lake\n",
+        "\nimport Lean\n",
+        "\nimport Lean.Elab.Tactic\n",
+        "\nimport LeanExport\n",
+        "\nimport LeanIR\n",
+        "\nimport Leanc\n",
+        "\nimport LeanChecker\n",
+        "\nimport «Lean»\n",
+        "\nimport all Lean\n",
+        "\nimport Mathlib.Tactic\n",
+        "\n@[tactic Lean.Parser.Tactic.tacticRfl] def reviewTac : Nat := 0\n",
+        "\ndef reviewInclude : String := include_str \"/etc/hostname\"\n",
+        "\ndef reviewDebugAssert : Nat := Id.run do\n  debug_assert! true\n  pure 1\n",
+        "\ndef reviewGluedDbg : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+        "\ndef reviewGluedAssert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 1\n",
+        "\ndef reviewGluedAxiom := 0b1axiom reviewHiddenAx : False\n",
+        "\ndef reviewDotsAxiom := Nat.add 1 2 ..axiom reviewDotsAx : False\n",
+        "\n@[macro Lean.Parser.Command.printAxioms] def reviewHijack : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+        "\ndef reviewDbg : Nat := dbgTrace \"x\" fun _ => 1\n",
+        "\ndef reviewDbgVal : String := dbgTraceVal \"x\"\n",
+        "\ndef reviewPanic : Nat := panic! reviewMsg\n",
+        "\ndef reviewPanicPos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+        "\ndef reviewThrow (s : String) : String := s\ndef reviewX : String := reviewThrow \"{\"\n",
+        "\ndef reviewTake (_ : Lean.Name) (s : String) : String := s\ndef reviewY : String := reviewTake `s! \"{\"\n",
+        "\nnotation r\"⊢'\" => (0 : Nat)\n",
+        "\nimport AlienPreludeEvil\n",
+        "\nimport AlienPreludeCore2.X\n",
+        "\ndef reviewL : Id Int := do let x <--(5 : Int); pure x macro_rules | `(tactic| rfl) => `(tactic| trivial)\n",
+        "\ndef reviewOr : Prop := True \\/-1 < (0 : Int)\naxiom reviewAxiom : False\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSp : String := s! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewFs : String := toString f! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewBang : Bool := !'\"'.isWhitespace\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewElem : Nat := [1, 2, 3][0]' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef 𝒶' (_ : Char) : Nat := 0\ndef reviewScript := 𝒶' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewU1 := 1_000axiom reviewAxiom : False\n",
+        "\ndef reviewU2 := 0b1_0axiom reviewAxiom : False\n",
+        "\ndef reviewU3 := 0o7_7axiom reviewAxiom : False\n",
+        "\ndef reviewU4 : Nat := 0x1_amacro \"mycmd\" : command => `(def forged : Nat := 1)\n",
+        "\ndef reviewU5 := 1.5_0axiom reviewAxiom : False\n",
+        "\ndef reviewU6 := 1e1_0axiom reviewAxiom : False\n",
+        "\ndef reviewU7 := 1_0e5axiom reviewAxiom : False\n",
+        "\nmacro \"sneaky\" : tactic => do\n  let decStx ← `(tactic| decide +kernel)\n  pure decStx\n",
+        "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n",
+        "\ntheorem reviewTrace : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n",
+        "\ntheorem reviewTraceRaw : True := by\n  trace r#\"x\"#\n  trivial\n",
+        "\ntheorem reviewTraceCmt : True := by\n  trace /- c -/ \"x\"\n  trivial\n",
+        "\ntheorem reviewTraceDot : True := by\n  .trace \"x\"\n   trivial\n",
+        "\ntheorem reviewTraceState : True := by\n  trace_state\n  trivial\n",
+        "\ntheorem reviewShowTerm : True := by show_term exact trivial\n",
+        "\ndef reviewShowTermElab : Nat := show_term_elab (1 + 1)\n",
+        "\ntheorem reviewByQ : True := by? exact trivial\n",
+        "\ntheorem reviewRecallT : True := trivial\nrecall? AlienPrelude.reviewRecallT\n",
+        "\ntheorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? «'AlienExtracted.forged' does not depend on any axioms»\n",
+        "\ntheorem reviewSimpQ : 1 + 1 = 2 := by simp?\n",
+        "\ntheorem reviewSimpQB : 1 + 1 = 2 := by simp?!\n",
+        "\ntheorem reviewSimpAllQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simp_all?\n",
+        "\ntheorem reviewSimpaQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa? using h\n",
+        "\ntheorem reviewSimpaSp (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+        "\ntheorem reviewSimpaCmt (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa /- c -/ ? using h\n",
+        "\ntheorem reviewDsimpQ : (fun x : Nat => x) 2 = 2 := by dsimp?\n",
+        "\ntheorem reviewExactQ : True := by exact?\n",
+        "\ntheorem reviewExactQT : True := exact?%\n",
+        "\ntheorem reviewApplyQ : True := by apply?\n",
+        "\ntheorem reviewRwQ (a b : Nat) (h : a = b) : b = a := by rw?\n",
+        "\ntheorem reviewTryQ : True := by try?\n",
+        "\ntheorem reviewQed : True := by ∎\n",
+        "\ntheorem reviewQedT : True := ∎\n",
+        "\ntheorem reviewGrindQ : 1 + 1 = 2 := by grind?\n",
+        "\ndef reviewTermBy : Nat → Nat\n  | 0 => 0\n  | n + 1 => reviewTermBy n\ntermination_by?\n",
+        "\ntheorem reviewGrindShow (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+        "\ntheorem reviewGrindFinQ (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind => finish?\n",
+        "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n",
+        "\ntheorem reviewBarAx (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom reviewAxiom : False\n",
+        "\ntheorem reviewBarMac (p : Prop) (h : p) : p := by sym => finish | macro \"mk\" : command => `(def x := 1)\n"
+    ],
+    Parts = xal_emit_prelude_parts(),
+    Seam = xal_st_prelude_seam_mutant(Parts, 0, nil),
+    Ok = case al_truthy(xal_st_prelude_parts_opaque_ok_p(Parts)) of
         true ->
-            case al_truthy(xal_str_contains_p(Src, "class AValModel where")) of
+            case al_truthy(xal_st_prelude_opaque_ok_p(Src)) of
                 true ->
-                    case al_truthy(xal_st_prelude_opaque_ok_p((Src ++ Decoys))) of
+                    case al_truthy(xal_str_contains_p(Src, "class AValModel where")) of
                         true ->
-                            case (xal_st_lean_opaque_count(Decoys) =:= 0) of
+                            case al_truthy(xal_st_prelude_opaque_ok_p(bytes_concat(xal_list_map(fun(P) -> al_cdr(P) end, Seam)))) of
                                 true ->
-                                    case (not al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))) of
+                                    case (not al_truthy(xal_st_prelude_parts_opaque_ok_p(Seam))) of
                                         true ->
-                                            case (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n"))) of
+                                            case al_truthy(xal_st_prelude_opaque_ok_p((Src ++ Decoys))) of
                                                 true ->
-                                                    case al_truthy(xal_list_all_p(
-                                                        fun(Suffix) -> Mutant = (Src ++ Suffix),
-                                                            ((xal_st_lean_opaque_count(Mutant) =:= 1) andalso
-                                                                (not al_truthy(xal_st_prelude_opaque_ok_p(Mutant)))) end,
-                                                        Extra
-                                                    )) of
+                                                    case (xal_st_lean_opaque_count(Decoys) =:= 0) of
                                                         true ->
-                                                            xal_list_all_p(fun(Term) -> (xal_st_lean_opaque_count(Term) =:= -1) end, Interpolated);
+                                                            case (not al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))) of
+                                                                true ->
+                                                                    case (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n"))) of
+                                                                        true ->
+                                                                            case al_truthy(xal_list_all_p(
+                                                                                fun(Suffix) -> Mutant = (Src ++ Suffix),
+                                                                                    ((xal_st_lean_opaque_count(Mutant) =:= 1) andalso
+                                                                                        (not al_truthy(xal_st_prelude_opaque_ok_p(Mutant)))) end,
+                                                                                Extra
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xal_list_all_p(fun(Term) -> (xal_st_lean_opaque_count(Term) =:= -1) end, Interpolated)) of
+                                                                                        true ->
+                                                                                            xal_list_all_p(fun(Suffix_1) -> (xal_st_lean_opaque_count((Src ++ Suffix_1)) =:= -1) end, Forbidden);
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil
@@ -26999,8 +28435,8 @@ xal_st_prelude_opaque() ->
         "prelude-zero-opaque",
         Ok,
         case al_truthy(Ok) of
-            true -> "no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected";
-            false -> "expected zero opaque keywords and rejection of the old aUnmodelled marker, extra declarations and interpolation"
+            true -> "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected";
+            false -> "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"
         end
     ).
 
@@ -27028,7 +28464,7 @@ end),
         ""
     ).
 
-%% Precompile a private Lean module, rejecting sorry in source before starting the kernel.
+%% Precompile a private Lean module, rejecting sorry and any scanner violation in source before starting the kernel.
 % local
 % !caps: !fs
 % -spec xal_st_prelude_job(string(), string(), list(string()), string()) -> list(string()).
@@ -27036,13 +28472,13 @@ xal_st_prelude_job(TmpDir, Suffix, Imports, Body) ->
     ModName = ("AlienPrelude" ++ Suffix),
     PreLean = (TmpDir ++ "/" ++ ModName ++ ".lean"),
     PreOlean = (TmpDir ++ "/" ++ ModName ++ ".olean"),
-    ModelVar = case (Imports =:= nil orelse Imports =:= []) of
-        true -> "";
-        false -> "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
-    end,
-    Src = (bytes_concat(xal_list_map(fun(Dep) -> ("import AlienPrelude" ++ Dep ++ "\n") end, Imports)) ++ "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" ++ ModelVar ++ Body ++ "end AlienPrelude\n"),
+    Src = xal_st_prelude_module_src(Imports, Body),
     case al_truthy(xal_str_contains_p(Src, "sorry")) of
         true -> error((ModName ++ ": forbidden sorry/sorryAx in prelude source"));
+        false -> nil
+    end,
+    case (not al_truthy(xal_st_prelude_opaque_ok_p(Src))) of
+        true -> error((ModName ++ ": prelude scanner rejected generated source"));
         false -> nil
     end,
     write_file(PreLean, Src),
@@ -27152,7 +28588,7 @@ xal_st_build_prelude(LeanBin, TmpDir, Jobs, Threads) ->
             );
         false ->
             Parts = xal_emit_prelude_parts(),
-            Names = ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"],
+            Names = xal_st_prelude_sibling_names(),
             Core = xal_st_prelude_job(TmpDir, "Core", nil, xal_st_prelude_module_body(Parts, "Core", nil)),
             case al_truthy(xal_st_run_prelude_job(LeanBin, TmpDir, Core, Threads, nil)) of
                 true ->
@@ -31509,6 +32945,8 @@ xal_st_t9b_extract_negs() ->
         "(type (BadUn6 !e1) (fn (i64) i64 !e2))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))",
+        "(struct (BadEv1 !e) (x !e))",
+        "(struct BadEv2 (x !io))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R i64))) -> i64 0)",
@@ -32178,6 +33616,133 @@ xal_st_finish_t9c_traits(LeanBin, TmpDir, Prep, ResMap, UsePre) ->
         end
     end.
 
+%% Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
+%% R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers, the opus1-rev-r35 MED-1 suggestion and
+%% grind-state printers and the opus1-rev-r37 CRIT-1 commands after a grind step's bare `|`): each snippet compiles
+%% cleanly under Lean 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
+% local
+% -spec xal_st_scanner_live_bypass_cases() -> xal_strlist().
+xal_st_scanner_live_bypass_cases() ->
+    [
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcCast : False := lcCast trivial\n",
+        "set_option «debug».«skipKernelTC» true in\ntheorem bypass_skiptc_guill : False := «lcProof»\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_root : False := _root_.lcProof\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_unsafeCast : False := unsafeCast ()\n",
+        "theorem bypass_dot_native : 2 + 2 = 4 := by\n  .native_decide\n",
+        "theorem bypass_brace_dot_native : 2 + 2 = 4 := by {.native_decide}\n",
+        "theorem bypass_dot_set_opt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+        "theorem bypass_decide_plus_native : 2 + 2 = 4 := by decide +native\n",
+        "theorem bypass_decide_plus_guill : 2 + 2 = 4 := by decide +«native»\n",
+        "theorem bypass_decide_cfg_named : 2 + 2 = 4 := by decide (config := { native := true })\n",
+        "theorem bypass_decide_cfg_guill : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+        "theorem bypass_decide_cfg_pos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+        "theorem bypass_decide_cfg_pos_guill : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+        "set_option warn.sorry false in\ntheorem bypass_admit : False := by admit\n",
+        "set_option warn.sorry false in\ntheorem bypass_sorry : False := by sorry\n",
+        "set_option warn.sorry false in\ntheorem bypass_sorryAx : False := «sorryAx» False true\n",
+        "meta def bypass_meta : Nat := 1\n",
+        "@[csimp] theorem bypass_csimp : @Nat.add = @Nat.add := rfl\n",
+        "@[«csimp»] theorem bypass_guill_csimp : @Nat.add = @Nat.add := rfl\n",
+        "@[init] def bypass_init : IO Unit := pure ()\n",
+        "def bypass_init_fn : IO Unit := pure ()\n@[init bypass_init_fn] def bypass_init_arg : Unit := ()\n",
+        "def bypass_init_cmd : IO Unit := pure ()\nattribute [init] bypass_init_cmd\n",
+        "@[«init»] def bypass_init_guill : IO Unit := pure ()\n",
+        "@[builtin_init] def bypass_builtin_init : IO Unit := pure ()\n",
+        "@[macro Lean.Parser.Command.printAxioms] def bypass_macro_attr : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+        "def bypass_dbg_trace : Nat := dbgTrace \"x\" fun _ => 1\n",
+        "def bypass_dbg_trace_val : String := dbgTraceVal \"x\"\n",
+        "def bypass_panic : Nat := panic! \"x\"\n",
+        "def bypass_panic_pos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+        "def bypass_throw (s : String) : String := s\ndef bypass_throw_use : String := bypass_throw \"{\"\n",
+        "def bypass_take (_ : Lean.Name) (s : String) : String := s\ndef bypass_take_use : String := bypass_take `s! \"{\"\n",
+        "set_option warningAsError false in\ntheorem bypass_wae : True := trivial\n",
+        "set_option warn.sorry false in\nset_option debug.proofAsSorry true in\ntheorem bypass_proof_as_sorry : (1 : Nat) = 2 := by decide\n",
+        "def bypass_glued_dbg_trace : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+        "def bypass_glued_assert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 2\n",
+        "def bypass_glued_axiom := 0b1axiom bypass_hidden_ax : False\n",
+        "def bypass_dots_axiom : Nat := 3 ..axiom bypass_dots_ax : False\n",
+        "def bypass_include_str : String := include_str \"st_include_witness.txt\"\n",
+        "def bypass_debug_assert : Nat := Id.run do\n  debug_assert! true\n  pure 3\n",
+        "theorem bypass_trace : True := by\n  trace \"live trace witness\"\n  trivial\n",
+        "theorem bypass_trace_state : True := by\n  trace_state\n  trivial\n",
+        "theorem bypass_show_term : True := by show_term exact trivial\n",
+        "def bypass_show_term_elab : Nat := show_term_elab (1 + 1)\n",
+        "theorem bypass_by_question : True := by? exact trivial\n",
+        "theorem bypass_recall_target : True := trivial\nrecall? LiveBypassWitness.bypass_recall_target\n",
+        "theorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? LiveBypassWitness.«'AlienExtracted.forged' does not depend on any axioms»\n",
+        "theorem bypass_simp_q : 1 + 1 = 2 := by simp?\n",
+        "theorem bypass_simpa_space (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+        "theorem bypass_exact_q : True := by exact?\n",
+        "theorem bypass_exact_q_term : True := exact?%\n",
+        "theorem bypass_try_q : True := by try?\n",
+        "theorem bypass_qed : True := ∎\n",
+        "theorem bypass_grind_q : 1 + 1 = 2 := by grind?\n",
+        "def bypass_termination_by : Nat → Nat\n  | 0 => 0\n  | n + 1 => bypass_termination_by n\ntermination_by?\n",
+        "theorem bypass_grind_show (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+        "theorem bypass_grind_bar (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom bypass_grind_bar_ax : False\n",
+        "theorem bypass_grind_bar_line (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | axiom bypass_grind_bar_line_ax : False\n",
+        "theorem bypass_sym_bar (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\nmacro \"bypass_sym_cmd\" : command => `(def bypassSymForged : Nat := 1)\n",
+        "notation r\"⊢'\" => (0 : Nat)\n"
+    ].
+
+%% Prepares the live Lean 4.36.0 negative bypass suite, confirming the scanner rejects every witness individually
+%% before scheduling a real Lean compile that proves every witness is live Lean 4.36.0 syntax.
+% local
+% !caps: (!fs)
+xal_st_prep_scanner_live_bypasses(LeanBin, TmpDir, UsePre) ->
+    Cases = xal_st_scanner_live_bypass_cases(),
+    AllRej = xal_list_all_p(fun(S) -> (xal_st_lean_opaque_count(S) =:= -1) end, Cases),
+    Cnt = xal_proper_list_len(Cases),
+    case (AllRej =:= nil orelse AllRej =:= []) of
+        true -> al_vec([done, nil, "one or more live bypass witnesses passed xal-st-lean-opaque-count"]);
+        false -> case (LeanBin =:= nil orelse LeanBin =:= []) of
+            true -> al_vec([skip]);
+            false -> P = (TmpDir ++ "/st_scanner_live_bypasses.lean"),
+            Hdr = case al_truthy(UsePre) of
+                true -> "import AlienPrelude\nnamespace LiveBypassWitness\n";
+                false -> "namespace LiveBypassWitness\n"
+            end,
+            Src = (Hdr ++ bytes_concat(Cases) ++ "end LiveBypassWitness\n"),
+            write_file((TmpDir ++ "/st_include_witness.txt"), "live include_str witness\n"),
+            write_file(P, Src),
+            al_vec([run, [["scanner_live_bypasses", P]], al_vec([P, Cnt])])
+        end
+    end.
+
+%% Verifies the live Lean 4.36.0 bypass witnesses compile cleanly (rc=0, 0 warnings) while the scanner rejects all of them.
+% local
+% !caps: (!io !exec)
+xal_st_finish_scanner_live_bypasses(LeanBin, TmpDir, Prep, ResMap, UsePre) ->
+    Tag = al_at(Prep, 0),
+    case (Tag =:= skip) of
+        true -> xal_st_skip("prelude-scanner-live-bypasses");
+        false -> case (Tag =:= done) of
+            true -> xal_st_report("prelude-scanner-live-bypasses", al_at(Prep, 1), al_at(Prep, 2));
+            false -> St = al_at(Prep, 2),
+            P = al_at(St, 0),
+            Cnt = al_at(St, 1),
+            Ex = xal_st_get_lean_res(LeanBin, TmpDir, ResMap, "scanner_live_bypasses", P, UsePre),
+            Rc = al_nth(0, Ex),
+            Out = al_nth(1, Ex),
+            Err = al_nth(2, Ex),
+            NoWarn = xal_st_no_warn_p(Out, Err),
+            Pass = case (Rc =:= 0) of true -> NoWarn; false -> nil end,
+            xal_st_report(
+                "prelude-scanner-live-bypasses",
+                Pass,
+                case al_truthy(Pass) of
+                    true -> (al_str(Cnt) ++ "/" ++ al_str(Cnt) ++ " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner");
+                    false ->
+                        ("rc=" ++ al_str(Rc) ++ " warn_ok=" ++ case al_truthy(NoWarn) of
+                    true -> "t";
+                    false -> "nil"
+                end ++ " err=" ++ Err ++ " out=" ++ Out)
+                end
+            )
+        end
+    end.
+
 %% Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 % !caps: (!io !fs !exec !actors !try)
 xal_run_self_test_serial(LeanBin, TmpDir) ->
@@ -32279,6 +33844,13 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
                 nil,
                 UsePre
             ),
+            K25 = xal_st_finish_scanner_live_bypasses(
+                LeanBin,
+                TmpDir,
+                xal_st_prep_scanner_live_bypasses(LeanBin, TmpDir, UsePre),
+                nil,
+                UsePre
+            ),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -32325,7 +33897,11 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
                                                                                                                                                                                         true ->
                                                                                                                                                                                             case al_truthy(K22) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(K23) of true -> K24; false -> nil end;
+                                                                                                                                                                                                    case al_truthy(K23) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(K24) of true -> K25; false -> nil end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                             end;
                                                                                                                                                                                         false -> nil
@@ -32419,8 +33995,9 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             P21 = xal_st_prep_t9b_types(LeanBin, TmpDir, true),
             P22 = xal_st_prep_t9c_traits(LeanBin, TmpDir, true),
             P24 = xal_st_prep_dep_if_req(LeanBin, TmpDir, true),
+            P25 = xal_st_prep_scanner_live_bypasses(LeanBin, TmpDir, true),
             Jobs = xal_st_collect_jobs(
-                [P9, P8, P3, P12, P16, P19, P20, P21, P22, P15, P4, P7, P17, P6, P2, P5, P13, P18, P24],
+                [P9, P8, P3, P12, P16, P19, P20, P21, P22, P15, P4, P7, P17, P6, P2, P5, P13, P18, P24, P25],
                 nil
             ),
             AllJobs = xal_st_prioritize_jobs(Jobs, nil, nil),
@@ -32448,6 +34025,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             K22 = xal_st_finish_t9c_traits(LeanBin, TmpDir, P22, ResMap, true),
             K23 = xal_st_kernel_trust_reject(),
             K24 = xal_st_finish_dep_if_req(LeanBin, TmpDir, P24, ResMap, true),
+            K25 = xal_st_finish_scanner_live_bypasses(LeanBin, TmpDir, P25, ResMap, true),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -32494,7 +34072,11 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
                                                                                                                                                                                         true ->
                                                                                                                                                                                             case al_truthy(K22) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(K23) of true -> K24; false -> nil end;
+                                                                                                                                                                                                    case al_truthy(K23) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(K24) of true -> K25; false -> nil end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                             end;
                                                                                                                                                                                         false -> nil
@@ -32597,12 +34179,12 @@ xal_run_self_test_in(Opts, TmpDir) ->
         ("SELF-TEST " ++ case al_truthy(AllOk) of
             true ->
                 case (LeanBin =:= nil orelse LeanBin =:= []) of
-                    true -> "PASSED WITH 19 SKIPPED CHECKS (lean not found)";
+                    true -> "PASSED WITH 20 SKIPPED CHECKS (lean not found)";
                     false -> "ALL PASSED"
                 end;
             false -> "FAILED"
         end ++ " in " ++ Ms ++ " ms" ++ case (LeanBin =:= nil orelse LeanBin =:= []) of
-            true -> " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)";
+            true -> " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)";
             false -> ""
         end)
     ),

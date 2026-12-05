@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1187 fns, 0 structs | 79 effectful]
+// [Alien pure view (ts) | 1215 fns, 0 structs | 81 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4077,6 +4077,7 @@ export function xalDefstructRawFieldsWith(r2: unknown, tmap: unknown, tparams: u
       pairp(tail(f0)) &&
       (tail(tail(f0)) === null) &&
       (al_truthy(xalKnownTypeSymP(head(tail(f0)))) ||
+        al_truthy(xalSymBangP(head(tail(f0)))) ||
         al_truthy(xalReservedTypeNameP(head(tail(f0)))) ||
         pairp(head(tail(f0))) ||
         (symbolp(head(tail(f0))) && (xalLastSlashLoop(al_str(head(tail(f0))), 0n, -1n) >= 0n)) ||
@@ -24979,17 +24980,66 @@ function xalStLeanCommentEnd(src: string, i: bigint, n: bigint, depth: bigint): 
   }
 }
 
-/** Skip a generated Lean string or character literal, honoring escaped delimiters. */
+/**
+ * Skip a Lean string literal, honoring escapes; -1 when it is unterminated. A `{` rejects it too: any
+ * interpolatedStr syntax (s!, f!, or Macro.trace[...] with no bang) lexes `{...}` as code this scanner cannot see.
+ */
 // local
-function xalStLeanQuoteEnd(src: string, i: bigint, n: bigint, quoteByte: bigint): bigint {
+function xalStLeanStrEnd(src: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return -1n;
-  } else if ((al_at(src, i) === quoteByte)) {
+  } else if ((al_at(src, i) === 34n)) {
     return al_wrap((i + 1n));
   } else if ((al_at(src, i) === 92n)) {
-    return xalStLeanQuoteEnd(src, al_wrap((i + 2n)), n, quoteByte);
+    return xalStLeanStrEnd(src, al_wrap((i + 2n)), n);
+  } else if ((al_at(src, i) === 123n)) {
+    return -1n;
   } else {
-    return xalStLeanQuoteEnd(src, al_wrap((i + 1n)), n, quoteByte);
+    return xalStLeanStrEnd(src, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when k hexadecimal digits start at i, as Lean's \x (2) and \u (4) character escapes require. */
+// local
+function xalStLeanHexRunP(src: string, i: bigint, k: bigint, n: bigint): boolean {
+  return (
+    (k === 0n)
+      ? true
+      : (
+        (i < n)
+          ? (
+            al_truthy((() => {
+              const b = al_at(src, i);
+              return al_or(
+                xalStDigitP(b),
+                () => ((al_bool((b >= 97n)) && al_bool((b <= 102n))) || (al_bool((b >= 65n)) && al_bool((b <= 70n))))
+              );
+            })())
+              ? xalStLeanHexRunP(src, al_wrap((i + 1n)), al_wrap((k - 1n)), n)
+              : null
+          )
+          : null
+      )
+  );
+}
+
+/**
+ * End of a character literal whose body starts at i, matching Lean's charLitFnAux: one non-quote scalar or one
+ * escape (\\ \" \' \r \n \t, \x with 2 hex digits, \u with 4), then the closing quote; -1 for anything Lean rejects.
+ */
+// local
+function xalStLeanCharEnd(src: string, i: bigint, n: bigint): bigint {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const b = al_at(src, i);
+    const e = ((al_wrap((i + 1n)) < n) ? al_at(src, al_wrap((i + 1n))) : -1n);
+    const body = ((b === 39n) ? -1n : ((!(b === 92n)) ? tail(xalStLeanScalar(src, i, n)) : (((e === 92n) || (e === 34n) || (e === 39n) || (e === 114n) || (e === 110n) || (e === 116n)) ? al_wrap((i + 2n)) : (((e === 120n) && al_truthy(xalStLeanHexRunP(src, al_wrap((i + 2n)), 2n, n))) ? al_wrap((i + 4n)) : (((e === 117n) && al_truthy(xalStLeanHexRunP(src, al_wrap((i + 2n)), 4n, n))) ? al_wrap((i + 6n)) : -1n)))));
+    if (((body >= 0n) && (body < n) && (al_at(src, body) === 39n))) {
+      return al_wrap((body + 1n));
+    } else {
+      return -1n;
+    }
   }
 }
 
@@ -25156,7 +25206,20 @@ function xalStLeanWordEnd(src: string, i: bigint, n: bigint): bigint {
   }
 }
 
-/** Skip whitespace and comments between tokens; return -1 for an unclosed block comment. */
+/** Match Lean 4.36.0's exact Char.isWhitespace set (`\t`, `\n`, `\r`, `' '`), excluding `\v` (11) and `\f` (12). */
+// local
+function xalStLeanWsP(c: bigint): boolean {
+  return (
+    al_bool((c === 32n)) ||
+    (al_bool((c === 9n)) || (al_bool((c === 10n)) || al_bool((c === 13n))))
+  );
+}
+
+/**
+ * Skip whitespace and comments between tokens; return -1 for an unclosed block comment. Like Lean's `whitespace`,
+ * a block comment consumes the character after `/-` before it nests (`/-/- -/` is one level), and the doc openers
+ * `/--` and `/-!` start their body at the same offset.
+ */
 // local
 function xalStLeanTriviaEnd(src: string, i: bigint, n: bigint): bigint {
   if (((i < 0n) || (i >= n))) {
@@ -25169,10 +25232,13 @@ function xalStLeanTriviaEnd(src: string, i: bigint, n: bigint): bigint {
       return xalStLeanTriviaEnd(src, al_wrap((nl + 1n)), n);
     }
   } else if (al_truthy(stringEqAt(src, i, "/-"))) {
-    return xalStLeanTriviaEnd(src, xalStLeanCommentEnd(src, al_wrap((i + 2n)), n, 1n), n);
+    if ((al_wrap((i + 2n)) >= n)) {
+      return -1n;
+    } else {
+      return xalStLeanTriviaEnd(src, xalStLeanCommentEnd(src, al_wrap((i + 3n)), n, 1n), n);
+    }
   } else {
-    const c = al_at(src, i);
-    if (((c === 32n) || ((c >= 9n) && (c <= 13n)))) {
+    if (al_truthy(xalStLeanWsP(al_at(src, i)))) {
       return xalStLeanTriviaEnd(src, al_wrap((i + 1n)), n);
     } else {
       return i;
@@ -25194,8 +25260,795 @@ function xalStLeanBangStringP(src: string, ed: bigint, n: bigint): boolean {
 }
 
 /**
+ * True when the name token `[i, ed)` is exactly `trace` and the next token past trivia opens a string (`"` or a raw
+ * `r#*"`): the Init `trace "msg"` tactic prints msg verbatim, so it can forge a `'T' does not depend on any axioms`
+ * line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
+ */
+// local
+function xalStLeanTraceStringP(src: string, i: bigint, ed: bigint, n: bigint): boolean {
+  return (
+    (al_wrap((ed - i)) === 5n)
+      ? (
+        al_truthy(stringEqAt(src, i, "trace"))
+          ? (() => {
+            const j = xalStLeanTriviaEnd(src, ed, n);
+            return (
+              (j < 0n)
+                ? true
+                : (
+                  (j < n)
+                    ? (
+                      (al_at(src, j) === 34n)
+                        ? true
+                        : (
+                          (al_at(src, j) === 114n)
+                            ? (() => {
+                              const q = xalStLeanRawStart(src, al_wrap((j + 1n)), n);
+                              return (al_bool((q < n)) && al_bool((al_at(src, q) === 34n)));
+                            })()
+                            : null
+                        )
+                    )
+                    : null
+                )
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when the name token `[i, ed)` is exactly `simpa` and the next token past trivia is `?`: Init's `"simpa" "?"?`
+ * syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
+ */
+// local
+function xalStLeanSimpaQueryP(src: string, i: bigint, ed: bigint, n: bigint): boolean {
+  return (
+    (al_wrap((ed - i)) === 5n)
+      ? (
+        al_truthy(stringEqAt(src, i, "simpa"))
+          ? (() => {
+            const j = xalStLeanTriviaEnd(src, ed, n);
+            return (al_bool((j < 0n)) || (al_bool((j < n)) && al_bool((al_at(src, j) === 63n))));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Count the dots of a `.`, `..` or `...` token starting at i. */
+// local
+function xalStLeanDotRun(src: string, i: bigint, n: bigint, k: bigint): bigint {
+  if (((i < n) && (al_at(src, i) === 46n))) {
+    return xalStLeanDotRun(src, al_wrap((i + 1n)), n, al_wrap((k + 1n)));
+  } else {
+    return k;
+  }
+}
+
+/** Skip the decimal digits of a projection index such as the 1 in p.1. */
+// local
+function xalStLeanDigitsEnd(src: string, i: bigint, n: bigint): bigint {
+  if (((i < n) && al_truthy(xalStDigitP(al_at(src, i))))) {
+    return xalStLeanDigitsEnd(src, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** True at the start of the source or right after Lean whitespace, where Lean starts a token exactly where this scanner does. */
+// local
+function xalStLeanGapP(src: string, i: bigint): boolean {
+  return ((i === 0n) ? true : xalStLeanWsP(al_at(src, al_wrap((i - 1n)))));
+}
+
+/** True right after a pure grouping or separator delimiter (`(`, `[`, `{`, `,`, `;`) that starts identifiers like `(t' = t)`. */
+// local
+function xalStLeanOpenDelimP(src: string, i: bigint): boolean {
+  return (
+    (i > 0n)
+      ? (() => {
+        const c = al_at(src, al_wrap((i - 1n)));
+        return (
+          al_bool((c === 40n)) ||
+          (
+            al_bool((c === 91n)) ||
+            (al_bool((c === 123n)) || (al_bool((c === 44n)) || al_bool((c === 59n))))
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** True when a scanned word slice `[q, ed)` contains a single quote `'`. */
+// local
+function xalStLeanWordHasPrimeP(src: string, q: bigint, ed: bigint): boolean {
+  return (
+    (q < ed)
+      ? ((al_at(src, q) === 39n) ? true : xalStLeanWordHasPrimeP(src, al_wrap((q + 1n)), ed))
+      : null
+  );
+}
+
+/** True when any `'` inside `[q, ed)` opens a valid Lean character literal (e.g. `(g'"'`). */
+// local
+function xalStLeanWordPrimeCharP(src: string, q: bigint, ed: bigint, n: bigint): boolean {
+  return (
+    (q < ed)
+      ? (
+        ((al_at(src, q) === 39n) && (xalStLeanCharEnd(src, al_wrap((q + 1n)), n) >= 0n))
+          ? true
+          : xalStLeanWordPrimeCharP(src, al_wrap((q + 1n)), ed, n)
+      )
+      : null
+  );
+}
+
+/** True when a scanned word ends in `r` immediately before `#*"`, which could glue a raw string onto a preceding token. */
+// local
+function xalStLeanWordRawTailP(src: string, ed: bigint, n: bigint): boolean {
+  return (
+    (ed > 0n)
+      ? (
+        (al_at(src, al_wrap((ed - 1n))) === 114n)
+          ? (() => {
+            const raw = xalStLeanRawStart(src, ed, n);
+            return (al_bool((raw < n)) && al_bool((al_at(src, raw) === 34n)));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when a single Lean name component `[i, ed)` (unescaped or inside `«...»`) names a forbidden Init unsafe
+ * axiom/cast, compiler-trust primitive, decide-config field, debug/warning option, csimp/extern attribute, the
+ * import-time IO attribute `init`/`builtin_init` (rev-3 R41 HIGH-3), the `prelude` header or `Lake` package, a
+ * `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the goal/proof printers `trace_state`,
+ * `show_term`, `show_term_elab` and `by?` (opus1-rev-r33 MED-1), the `?` suggestion printers of Lean 4.36.0's Init,
+ * Std and builtin syntax (`recall?`, the `simp?`/`dsimp?`/`simp_all?`/`simpa?` families, `exact?`, `apply?`, `rw?`,
+ * `try?`, `grind?`, `lia?`, `mvcgen?`, `invariants?`, `finish?`, `cases?`, `rcases?`, `rintro?`, `termination_by?`,
+ * `register_try?_tactic`) and the grind-mode state printers `show_state`, `show_asserted`, `show_true`, `show_false`,
+ * `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`, all of which print with zero warnings
+ * (opus1-rev-r35 MED-1), the elaboration-time host file read
+ * `include_str`, a `Macro`/`Syntax` builder (rev-1 R60 CRIT-1/CRIT-3), or the metaprogramming hierarchies
+ * `Lean`, `LeanExport`, `LeanIR`, `Leanc` and `LeanChecker`: one `import Lean` plus `@[tactic ...]` is enough
+ * to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
+ */
+// local
+function xalStLeanBadIdentP(src: string, i: bigint, ed: bigint): boolean {
+  const w = al_wrap((ed - i));
+  return al_or(
+    ((w === 3n) ? al_or(stringEqAt(src, i, "by?"), () => stringEqAt(src, i, "rw?")) : null),
+    () => al_or(
+      (
+        (w === 4n)
+          ? al_or(
+            stringEqAt(src, i, "init"),
+            () => al_or(
+              stringEqAt(src, i, "Lake"),
+              () => al_or(
+                stringEqAt(src, i, "Lean"),
+                () => al_or(stringEqAt(src, i, "try?"), () => stringEqAt(src, i, "lia?"))
+              )
+            )
+          )
+          : null
+      ),
+      () => al_or(
+        (
+          (w === 5n)
+            ? al_or(
+              stringEqAt(src, i, "csimp"),
+              () => al_or(
+                stringEqAt(src, i, "debug"),
+                () => al_or(
+                  stringEqAt(src, i, "lcAny"),
+                  () => al_or(
+                    stringEqAt(src, i, "lcInv"),
+                    () => al_or(
+                      stringEqAt(src, i, "panic"),
+                      () => al_or(
+                        stringEqAt(src, i, "Macro"),
+                        () => al_or(
+                          stringEqAt(src, i, "mkStr"),
+                          () => al_or(
+                            stringEqAt(src, i, "Leanc"),
+                            () => al_or(stringEqAt(src, i, "simp?"), () => stringEqAt(src, i, "lia!?"))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+            : null
+        ),
+        () => al_or(
+          (
+            (w === 6n)
+              ? al_or(
+                stringEqAt(src, i, "config"),
+                () => al_or(
+                  stringEqAt(src, i, "extern"),
+                  () => al_or(
+                    stringEqAt(src, i, "lcCast"),
+                    () => al_or(
+                      stringEqAt(src, i, "lcVoid"),
+                      () => al_or(
+                        stringEqAt(src, i, "native"),
+                        () => al_or(
+                          stringEqAt(src, i, "assert"),
+                          () => al_or(
+                            stringEqAt(src, i, "MacroM"),
+                            () => al_or(
+                              stringEqAt(src, i, "Syntax"),
+                              () => al_or(
+                                stringEqAt(src, i, "panic!"),
+                                () => al_or(
+                                  stringEqAt(src, i, "LeanIR"),
+                                  () => al_or(
+                                    stringEqAt(src, i, "simp?!"),
+                                    () => al_or(
+                                      stringEqAt(src, i, "dsimp?"),
+                                      () => al_or(
+                                        stringEqAt(src, i, "simpa?"),
+                                        () => al_or(
+                                          stringEqAt(src, i, "exact?"),
+                                          () => al_or(
+                                            stringEqAt(src, i, "apply?"),
+                                            () => al_or(stringEqAt(src, i, "grind?"), () => stringEqAt(src, i, "cases?"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+              : null
+          ),
+          () => al_or(
+            (
+              (w === 7n)
+                ? al_or(
+                  stringEqAt(src, i, "lcProof"),
+                  () => al_or(
+                    stringEqAt(src, i, "sorryAx"),
+                    () => al_or(
+                      stringEqAt(src, i, "prelude"),
+                      () => al_or(
+                        stringEqAt(src, i, "mkIdent"),
+                        () => al_or(
+                          stringEqAt(src, i, "TSyntax"),
+                          () => al_or(
+                            stringEqAt(src, i, "assert!"),
+                            () => al_or(
+                              stringEqAt(src, i, "recall?"),
+                              () => al_or(
+                                stringEqAt(src, i, "dsimp?!"),
+                                () => al_or(
+                                  stringEqAt(src, i, "simpa?!"),
+                                  () => al_or(
+                                    stringEqAt(src, i, "grind!?"),
+                                    () => al_or(
+                                      stringEqAt(src, i, "mvcgen?"),
+                                      () => al_or(
+                                        stringEqAt(src, i, "finish?"),
+                                        () => al_or(stringEqAt(src, i, "rcases?"), () => stringEqAt(src, i, "rintro?"))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+                : null
+            ),
+            () => al_or(
+              (
+                (w === 8n)
+                  ? al_or(
+                    stringEqAt(src, i, "lcErased"),
+                    () => al_or(
+                      stringEqAt(src, i, "unsafeIO"),
+                      () => al_or(
+                        stringEqAt(src, i, "dbgTrace"),
+                        () => al_or(stringEqAt(src, i, "dbgSleep"), () => stringEqAt(src, i, "mkSimple"))
+                      )
+                    )
+                  )
+                  : null
+              ),
+              () => al_or(
+                (
+                  (w === 9n)
+                    ? al_or(
+                      stringEqAt(src, i, "byAsSorry"),
+                      () => al_or(
+                        stringEqAt(src, i, "reduceNat"),
+                        () => al_or(
+                          stringEqAt(src, i, "unsafeEIO"),
+                          () => al_or(
+                            stringEqAt(src, i, "dbg_trace"),
+                            () => al_or(
+                              stringEqAt(src, i, "panicCore"),
+                              () => al_or(
+                                stringEqAt(src, i, "show_term"),
+                                () => al_or(
+                                  stringEqAt(src, i, "simp_all?"),
+                                  () => al_or(stringEqAt(src, i, "show_true"), () => stringEqAt(src, i, "show_eqcs"))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                    : null
+                ),
+                () => al_or(
+                  (
+                    (w === 10n)
+                      ? al_or(
+                        stringEqAt(src, i, "reduceBool"),
+                        () => al_or(
+                          stringEqAt(src, i, "unsafeCast"),
+                          () => al_or(
+                            stringEqAt(src, i, "LeanExport"),
+                            () => al_or(
+                              stringEqAt(src, i, "simp_all?!"),
+                              () => al_or(
+                                stringEqAt(src, i, "show_state"),
+                                () => al_or(
+                                  stringEqAt(src, i, "show_false"),
+                                  () => al_or(stringEqAt(src, i, "show_cases"), () => stringEqAt(src, i, "show_goals"))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                      : null
+                  ),
+                  () => al_or(
+                    (
+                      (w === 11n)
+                        ? al_or(
+                          stringEqAt(src, i, "ofReduceNat"),
+                          () => al_or(
+                            stringEqAt(src, i, "dbgTraceVal"),
+                            () => al_or(
+                              stringEqAt(src, i, "unreachable"),
+                              () => al_or(
+                                stringEqAt(src, i, "include_str"),
+                                () => al_or(
+                                  stringEqAt(src, i, "LeanChecker"),
+                                  () => al_or(stringEqAt(src, i, "trace_state"), () => stringEqAt(src, i, "invariants?"))
+                                )
+                              )
+                            )
+                          )
+                        )
+                        : null
+                    ),
+                    () => al_or(
+                      (
+                        (w === 12n)
+                          ? al_or(
+                            stringEqAt(src, i, "DecideConfig"),
+                            () => al_or(
+                              stringEqAt(src, i, "ofReduceBool"),
+                              () => al_or(
+                                stringEqAt(src, i, "proofAsSorry"),
+                                () => al_or(
+                                  stringEqAt(src, i, "skipKernelTC"),
+                                  () => al_or(
+                                    stringEqAt(src, i, "unsafeBaseIO"),
+                                    () => al_or(
+                                      stringEqAt(src, i, "builtin_init"),
+                                      () => al_or(
+                                        stringEqAt(src, i, "panicWithPos"),
+                                        () => al_or(stringEqAt(src, i, "unreachable!"), () => stringEqAt(src, i, "debug_assert"))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                          : null
+                      ),
+                      () => al_or(
+                        (
+                          (w === 13n)
+                            ? al_or(
+                              stringEqAt(src, i, "lcUnreachable"),
+                              () => al_or(
+                                stringEqAt(src, i, "trustCompiler"),
+                                () => al_or(
+                                  stringEqAt(src, i, "dbgStackTrace"),
+                                  () => al_or(stringEqAt(src, i, "debug_assert!"), () => stringEqAt(src, i, "show_asserted"))
+                                )
+                              )
+                            )
+                            : null
+                        ),
+                        () => al_or(
+                          (
+                            (w === 14n)
+                              ? al_or(
+                                stringEqAt(src, i, "implemented_by"),
+                                () => al_or(stringEqAt(src, i, "warningAsError"), () => stringEqAt(src, i, "show_term_elab"))
+                              )
+                              : null
+                          ),
+                          () => al_or(
+                            (
+                              (w === 15n)
+                                ? al_or(
+                                  stringEqAt(src, i, "dbgStackTraceIf"),
+                                  () => al_or(stringEqAt(src, i, "termination_by?"), () => stringEqAt(src, i, "show_local_thms"))
+                                )
+                                : null
+                            ),
+                            () => al_or(
+                              ((w === 16n) ? stringEqAt(src, i, "dbgTraceIfShared") : null),
+                              () => al_or(
+                                (
+                                  (w === 20n)
+                                    ? al_or(
+                                      stringEqAt(src, i, "panicWithPosWithDecl"),
+                                      () => stringEqAt(src, i, "register_try?_tactic")
+                                    )
+                                    : null
+                                ),
+                                () => al_or(
+                                  ((w === 22n) ? stringEqAt(src, i, "terminalTacticsAsSorry") : null),
+                                  () => ((w === 23n) ? stringEqAt(src, i, "allowUnsafeReducibility") : null)
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
+ * component such as `_root_.lcProof`, `Quot.lcInv`, `Lean.ofReduceBool`, `«debug».«skipKernelTC»`, or `«config»`.
+ */
+// local
+function xalStLeanNameHasBadCompP(src: string, i: bigint, ed: bigint): boolean {
+  if ((i >= ed)) {
+    return null;
+  } else if (((al_wrap((i + 2n)) <= ed) &&
+    (al_at(src, i) === 194n) &&
+    (al_at(src, al_wrap((i + 1n))) === 171n))) {
+    const cl = stringFind(src, "»", al_wrap((i + 2n)));
+    if (((cl < 0n) || (al_wrap((cl + 2n)) > ed))) {
+      return true;
+    } else {
+      return al_or(
+        xalStLeanBadIdentP(src, al_wrap((i + 2n)), cl),
+        () => (() => {
+          const nxt = al_wrap((cl + 2n));
+          return xalStLeanNameHasBadCompP(src, (((nxt < ed) && (al_at(src, nxt) === 46n)) ? al_wrap((nxt + 1n)) : nxt), ed);
+        })()
+      );
+    }
+  } else {
+    const dot = bytesFindByte(src, i, 46n);
+    const ce = (((dot >= 0n) && (dot < ed)) ? dot : ed);
+    return al_or(
+      xalStLeanBadIdentP(src, i, ce),
+      () => ((ce < ed) ? xalStLeanNameHasBadCompP(src, al_wrap((ce + 1n)), ed) : null)
+    );
+  }
+}
+
+/**
+ * True when every byte of a module path `[i, ed)` is a plain ASCII module character, so a guillemet, UTF-8 or
+ * punctuation component can never reach the root test below.
+ */
+// local
+function xalStLeanAsciiModP(src: string, i: bigint, ed: bigint): boolean {
+  return (
+    (i >= ed)
+      ? true
+      : (() => {
+        const b = al_at(src, i);
+        return (
+          al_truthy(al_or(
+            xalStDigitP(b),
+            () => (
+              al_bool((b === 46n)) ||
+              (
+                al_bool((b === 95n)) ||
+                (
+                  al_bool((b === 39n)) ||
+                  ((al_bool((b >= 65n)) && al_bool((b <= 90n))) || (al_bool((b >= 97n)) && al_bool((b <= 122n))))
+                )
+              )
+            )
+          ))
+            ? xalStLeanAsciiModP(src, al_wrap((i + 1n)), ed)
+            : null
+        );
+      })()
+  );
+}
+
+/**
+ * True for a module the generated prelude may import: one of its own eight `AlienPrelude*` stages (matched exactly
+ * on the root component, so `AlienPreludeEvil` is refused while `AlienPrelude.X` is not), or Lean's `Init` and
+ * `Std` libraries. The list is an allowlist, not a denylist: a proof module that can import any part of the
+ * metaprogramming API (`Lean`, `Lake`, `LeanExport`, `LeanIR`, `Leanc`, `LeanChecker`, or anything a future
+ * release adds) can register an elaborator or attribute that adds an axiom behind the kernel.
+ */
+// local
+function xalStLeanImportOkP(src: string, i: bigint, ed: bigint): boolean {
+  return (
+    (ed > i)
+      ? (
+        al_truthy(xalStLeanAsciiModP(src, i, ed))
+          ? (() => {
+            const dot = bytesFindByte(src, i, 46n);
+            const ce = (((dot >= 0n) && (dot < ed)) ? dot : ed);
+            const w = al_wrap((ce - i));
+            return al_or(
+              ((w === 12n) ? stringEqAt(src, i, "AlienPrelude") : null),
+              () => al_or(
+                ((w === 16n) ? stringEqAt(src, i, "AlienPreludeCore") : null),
+                () => al_or(
+                  ((w === 16n) ? stringEqAt(src, i, "AlienPreludeText") : null),
+                  () => al_or(
+                    ((w === 17n) ? stringEqAt(src, i, "AlienPreludeShape") : null),
+                    () => al_or(
+                      ((w === 15n) ? stringEqAt(src, i, "AlienPreludeDec") : null),
+                      () => al_or(
+                        ((w === 19n) ? stringEqAt(src, i, "AlienPreludeVectors") : null),
+                        () => al_or(
+                          ((w === 19n) ? stringEqAt(src, i, "AlienPreludeNumbers") : null),
+                          () => al_or(
+                            ((w === 20n) ? stringEqAt(src, i, "AlienPreludeEquality") : null),
+                            () => al_or(
+                              ((w === 4n) ? stringEqAt(src, i, "Init") : null),
+                              () => ((w === 3n) ? stringEqAt(src, i, "Std") : null)
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Validate the module path after `import` (skipping a module-system `all`), returning its end or -1. */
+// local
+function xalStLeanAllowedImportEnd(src: string, ed: bigint, n: bigint): bigint {
+  const p = xalStLeanTriviaEnd(src, ed, n);
+  if (((p < 0n) || (p >= n) || (p === ed))) {
+    return -1n;
+  } else {
+    const me = xalStLeanNameEnd(src, p, n);
+    if (((me < 0n) || (me === p))) {
+      return -1n;
+    } else if (((al_wrap((me - p)) === 3n) && al_truthy(stringEqAt(src, p, "all")))) {
+      return xalStLeanAllowedImportEnd(src, me, n);
+    } else if (al_truthy(xalStLeanImportOkP(src, p, me))) {
+      return me;
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * Validate the option name after `set_option`, accepting only the two fixed prelude linter lines
+ * (`linter.unusedVariables`, `linter.unusedSectionVars`) and failing closed on every other option.
+ */
+// local
+function xalStLeanAllowedSetOptionEnd(src: string, ed: bigint, n: bigint): bigint {
+  const p = xalStLeanTriviaEnd(src, ed, n);
+  if (((p < 0n) || (p >= n) || (p === ed))) {
+    return -1n;
+  } else {
+    const oe = xalStLeanNameEnd(src, p, n);
+    const w = al_wrap((oe - p));
+    if ((((w === 22n) && al_truthy(stringEqAt(src, p, "linter.unusedVariables"))) ||
+      ((w === 24n) && al_truthy(stringEqAt(src, p, "linter.unusedSectionVars"))))) {
+      return oe;
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * Classify the name token `[i, ed)`: 1 for `opaque`; 3 for `set_option` (validated against the two prelude linter
+ * options); 4 for `import` (validated against the module allowlist); 2 for keywords that introduce unsound,
+ * kernel-opaque, compiled-trust, unsafe, meta-code, simproc, debug/warning or syntax-extending declarations;
+ * else 0.
+ */
+// local
+function xalStLeanGuardKw(src: string, i: bigint, ed: bigint): bigint {
+  const w = al_wrap((ed - i));
+  if (((w === 6n) && al_truthy(stringEqAt(src, i, "opaque")))) {
+    return 1n;
+  } else if (((w === 10n) && al_truthy(stringEqAt(src, i, "set_option")))) {
+    return 3n;
+  } else if (((w === 6n) && al_truthy(stringEqAt(src, i, "import")))) {
+    return 4n;
+  } else if ((((w === 4n) && (al_truthy(stringEqAt(src, i, "elab")) || al_truthy(stringEqAt(src, i, "meta")))) ||
+    ((w === 5n) &&
+      (al_truthy(stringEqAt(src, i, "admit")) ||
+        al_truthy(stringEqAt(src, i, "axiom")) ||
+        al_truthy(stringEqAt(src, i, "csimp")) ||
+        al_truthy(stringEqAt(src, i, "debug")) ||
+        al_truthy(stringEqAt(src, i, "infix")) ||
+        al_truthy(stringEqAt(src, i, "lcAny")) ||
+        al_truthy(stringEqAt(src, i, "lcInv")) ||
+        al_truthy(stringEqAt(src, i, "macro")) ||
+        al_truthy(stringEqAt(src, i, "sorry")))) ||
+    ((w === 6n) &&
+      (al_truthy(stringEqAt(src, i, "config")) ||
+        al_truthy(stringEqAt(src, i, "extern")) ||
+        al_truthy(stringEqAt(src, i, "infixl")) ||
+        al_truthy(stringEqAt(src, i, "infixr")) ||
+        al_truthy(stringEqAt(src, i, "lcCast")) ||
+        al_truthy(stringEqAt(src, i, "lcVoid")) ||
+        al_truthy(stringEqAt(src, i, "native")) ||
+        al_truthy(stringEqAt(src, i, "prefix")) ||
+        al_truthy(stringEqAt(src, i, "syntax")) ||
+        al_truthy(stringEqAt(src, i, "unsafe")))) ||
+    ((w === 7n) &&
+      (al_truthy(stringEqAt(src, i, "by_elab")) ||
+        al_truthy(stringEqAt(src, i, "lcProof")) ||
+        al_truthy(stringEqAt(src, i, "partial")) ||
+        al_truthy(stringEqAt(src, i, "postfix")) ||
+        al_truthy(stringEqAt(src, i, "run_cmd")) ||
+        al_truthy(stringEqAt(src, i, "run_tac")) ||
+        al_truthy(stringEqAt(src, i, "simproc")) ||
+        al_truthy(stringEqAt(src, i, "sorryAx")))) ||
+    ((w === 8n) &&
+      (al_truthy(stringEqAt(src, i, "bv_check")) ||
+        al_truthy(stringEqAt(src, i, "dsimproc")) ||
+        al_truthy(stringEqAt(src, i, "lcErased")) ||
+        al_truthy(stringEqAt(src, i, "notation")) ||
+        al_truthy(stringEqAt(src, i, "run_elab")) ||
+        al_truthy(stringEqAt(src, i, "run_meta")))) ||
+    ((w === 9n) &&
+      (al_truthy(stringEqAt(src, i, "bv_decide")) ||
+        al_truthy(stringEqAt(src, i, "byAsSorry")) ||
+        al_truthy(stringEqAt(src, i, "init_quot")) ||
+        al_truthy(stringEqAt(src, i, "reduceNat")))) ||
+    ((w === 10n) &&
+      (al_truthy(stringEqAt(src, i, "bv_decide?")) ||
+        al_truthy(stringEqAt(src, i, "elab_rules")) ||
+        al_truthy(stringEqAt(src, i, "initialize")) ||
+        al_truthy(stringEqAt(src, i, "reduceBool")) ||
+        al_truthy(stringEqAt(src, i, "unsafeCast")))) ||
+    ((w === 11n) &&
+      (al_truthy(stringEqAt(src, i, "cbv_simproc")) ||
+        al_truthy(stringEqAt(src, i, "macro_rules")) ||
+        al_truthy(stringEqAt(src, i, "ofReduceNat")))) ||
+    ((w === 12n) &&
+      (al_truthy(stringEqAt(src, i, "DecideConfig")) ||
+        al_truthy(stringEqAt(src, i, "ofReduceBool")) ||
+        al_truthy(stringEqAt(src, i, "proofAsSorry")) ||
+        al_truthy(stringEqAt(src, i, "simproc_decl")) ||
+        al_truthy(stringEqAt(src, i, "skipKernelTC")))) ||
+    ((w === 13n) &&
+      (al_truthy(stringEqAt(src, i, "dsimproc_decl")) ||
+        al_truthy(stringEqAt(src, i, "lcUnreachable")) ||
+        al_truthy(stringEqAt(src, i, "native_decide")) ||
+        al_truthy(stringEqAt(src, i, "trustCompiler")))) ||
+    ((w === 14n) &&
+      (al_truthy(stringEqAt(src, i, "implemented_by")) ||
+        al_truthy(stringEqAt(src, i, "warningAsError")))) ||
+    ((w === 15n) && al_truthy(stringEqAt(src, i, "builtin_simproc"))) ||
+    ((w === 16n) &&
+      (al_truthy(stringEqAt(src, i, "binder_predicate")) ||
+        al_truthy(stringEqAt(src, i, "builtin_dsimproc")) ||
+        al_truthy(stringEqAt(src, i, "cbv_simproc_decl")) ||
+        al_truthy(stringEqAt(src, i, "grind_propagator")) ||
+        al_truthy(stringEqAt(src, i, "tactic_extension")))) ||
+    ((w === 18n) &&
+      (al_truthy(stringEqAt(src, i, "builtin_initialize")) ||
+        al_truthy(stringEqAt(src, i, "declare_syntax_cat")))) ||
+    ((w === 19n) && al_truthy(stringEqAt(src, i, "builtin_cbv_simproc"))) ||
+    ((w === 20n) && al_truthy(stringEqAt(src, i, "builtin_simproc_decl"))) ||
+    ((w === 21n) && al_truthy(stringEqAt(src, i, "builtin_dsimproc_decl"))) ||
+    ((w === 22n) && al_truthy(stringEqAt(src, i, "terminalTacticsAsSorry"))) ||
+    ((w === 23n) && al_truthy(stringEqAt(src, i, "allowUnsafeReducibility"))) ||
+    ((w === 24n) &&
+      (al_truthy(stringEqAt(src, i, "builtin_cbv_simproc_decl")) ||
+        al_truthy(stringEqAt(src, i, "builtin_grind_propagator")) ||
+        al_truthy(stringEqAt(src, i, "declare_simp_like_tactic")))))) {
+    return 2n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Count the `opaque` keywords Lean may start inside a name this scanner reads glued to a symbol or numeral, and give
+ * -1 for a forbidden keyword or forbidden identifier there: Lean's 0x1, 0b1, 0o1, 1e5 and 1_000 tokens end inside
+ * that name, so `0x1opaque x : T := v` declares x, and `0b1dbg_trace "..."` / `0b1assert! true` run the printers
+ * `xal-st-lean-bad-ident-p` bans at a gap (opus1-rev-r29 CRIT-4). Every inner start is checked, not only the
+ * keyword set, so a new banned identifier can never be smuggled in by gluing it to a numeral.
+ */
+// local
+function xalStLeanInnerOpaques(src: string, q: bigint, ed: bigint, n: bigint, count: bigint): bigint {
+  if ((q >= ed)) {
+    return count;
+  } else {
+    const b = al_at(src, q);
+    const idp = ((b < 128n) ? xalStLeanIdFirstP(b) : null);
+    const nmEd = (al_truthy(idp) ? xalStLeanNameEnd(src, q, n) : q);
+    const kw = ((al_truthy(idp) && (nmEd > q)) ? xalStLeanGuardKw(src, q, nmEd) : 0n);
+    if ((al_truthy(idp) && (nmEd < 0n))) {
+      return -1n;
+    } else if (((kw === 2n) || (kw === 3n) || (kw === 4n))) {
+      return -1n;
+    } else if ((al_truthy(idp) && (nmEd > q) && al_truthy(xalStLeanNameHasBadCompP(src, q, nmEd)))) {
+      return -1n;
+    } else if ((al_truthy(idp) && (nmEd > q) && al_truthy(xalStLeanTraceStringP(src, q, nmEd, n)))) {
+      return -1n;
+    } else if ((al_truthy(idp) && (nmEd > q) && al_truthy(xalStLeanSimpaQueryP(src, q, nmEd, n)))) {
+      return -1n;
+    } else if ((kw === 1n)) {
+      return xalStLeanInnerOpaques(src, al_wrap((q + 1n)), ed, n, al_wrap((count + 1n)));
+    } else {
+      return xalStLeanInnerOpaques(src, al_wrap((q + 1n)), ed, n, count);
+    }
+  }
+}
+
+/**
  * Count real `opaque` keyword tokens in generated Lean, or -1 when the scanner cannot classify the syntax.
- * This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+ * This scanner is for generated Lean, not arbitrary Lean macro syntax. It follows Lean's tokenizer for comments,
+ * strings, characters and dots, and rejects what it cannot place on a Lean token boundary rather than hide code:
+ * bare `#`, interpolation, a comment opener or character literal glued to a preceding token (`<--`, `//-`, `\/-`,
+ * `]'`, `×'`), glued `'`/`r#*"` seams, focusing-dot forbidden tactics (`.native_decide`), non-prelude `set_option`,
+ * the `trace "msg"` and `simpa ?` printers and the `∎` token, and forbidden keywords/identifiers (including qualified
+ * and `«...»`-escaped names).
  */
 // local
 function xalStLeanOpaques(src: string, i: bigint, n: bigint, count: bigint): bigint {
@@ -25204,39 +26057,200 @@ function xalStLeanOpaques(src: string, i: bigint, n: bigint, count: bigint): big
   } else if ((i >= n)) {
     return count;
   } else if ((al_truthy(stringEqAt(src, i, "--")) || al_truthy(stringEqAt(src, i, "/-")))) {
-    return xalStLeanOpaques(src, xalStLeanTriviaEnd(src, i, n), n, count);
+    if (al_truthy(xalStLeanGapP(src, i))) {
+      return xalStLeanOpaques(src, xalStLeanTriviaEnd(src, i, n), n, count);
+    } else {
+      return -1n;
+    }
   } else {
     const c = al_at(src, i);
     const next = al_wrap((i + 1n));
     const raw = ((c === 114n) ? xalStLeanRawStart(src, next, n) : n);
-    if (((c === 34n) || (c === 39n))) {
-      return xalStLeanOpaques(src, xalStLeanQuoteEnd(src, next, n, c), n, count);
+    const dots = ((c === 46n) ? xalStLeanDotRun(src, i, n, 0n) : 0n);
+    if ((c === 34n)) {
+      return xalStLeanOpaques(src, xalStLeanStrEnd(src, next, n), n, count);
+    } else if ((c === 39n)) {
+      if ((al_truthy(xalStLeanGapP(src, i)) || al_truthy(xalStLeanOpenDelimP(src, i)))) {
+        return xalStLeanOpaques(src, xalStLeanCharEnd(src, next, n), n, count);
+      } else {
+        return -1n;
+      }
     } else if (((raw < n) && (al_at(src, raw) === 34n))) {
       const close = ("\"" + al_sub(src, next, raw));
       const ed = stringFind(src, close, al_wrap((raw + 1n)));
       return xalStLeanOpaques(src, ((ed < 0n) ? -1n : al_wrap((ed + al_len(close)))), n, count);
+    } else if ((c === 35n)) {
+      return -1n;
+    } else if ((dots >= 2n)) {
+      return xalStLeanOpaques(src, al_wrap((i + dots)), n, count);
+    } else if (((dots === 1n) && (next < n) && al_truthy(xalStDigitP(al_at(src, next))))) {
+      return xalStLeanOpaques(src, xalStLeanDigitsEnd(src, next, n), n, count);
     } else {
       const base = (((c === 46n) || (c === 96n)) ? next : i);
       const ed = xalStLeanNameEnd(src, base, n);
       if ((ed < 0n)) {
         return -1n;
       } else if ((ed === base)) {
-        return xalStLeanOpaques(src, ((c < 128n) ? next : tail(xalStLeanScalar(src, i, n))), n, count);
+        if ((c < 128n)) {
+          return xalStLeanOpaques(src, next, n, count);
+        } else {
+          const sc = xalStLeanScalar(src, i, n);
+          if ((head(sc) === 8718n)) {
+            return -1n;
+          } else {
+            return xalStLeanOpaques(src, tail(sc), n, count);
+          }
+        }
       } else if (al_truthy(xalStLeanBangStringP(src, ed, n))) {
         return -1n;
-      } else if (((base === i) && (ed === al_wrap((i + 6n))) && al_truthy(stringEqAt(src, i, "opaque")))) {
-        return xalStLeanOpaques(src, ed, n, al_wrap((count + 1n)));
+      } else if (al_truthy(xalStLeanTraceStringP(src, base, ed, n))) {
+        return -1n;
+      } else if (al_truthy(xalStLeanSimpaQueryP(src, base, ed, n))) {
+        return -1n;
+      } else if (al_truthy(xalStLeanWordRawTailP(src, ed, n))) {
+        return -1n;
+      } else if (al_truthy(xalStLeanNameHasBadCompP(src, base, ed))) {
+        return -1n;
+      } else if (((!(al_truthy(xalStLeanGapP(src, base)))) &&
+        al_truthy(xalStLeanWordHasPrimeP(src, base, ed)) &&
+        ((!(base === i)) ||
+          (!(al_truthy(xalStLeanOpenDelimP(src, i)))) ||
+          al_truthy(xalStLeanWordPrimeCharP(src, base, ed, n))))) {
+        return -1n;
       } else {
-        return xalStLeanOpaques(src, ed, n, count);
+        const rawKw = (((base === i) || (c === 46n)) ? xalStLeanGuardKw(src, base, ed) : 0n);
+        const kw = (((c === 46n) && (rawKw === 1n)) ? 0n : rawKw);
+        const count1 = ((kw === 1n) ? al_wrap((count + 1n)) : count);
+        const inner = (
+          al_truthy(xalStLeanGapP(src, i))
+            ? count1
+            : xalStLeanInnerOpaques(src, al_wrap((base + 1n)), ed, n, count1)
+        );
+        if (((kw === 2n) || (inner < 0n))) {
+          return -1n;
+        } else if ((kw === 3n)) {
+          if ((!(base === i))) {
+            return -1n;
+          } else {
+            const optEd = xalStLeanAllowedSetOptionEnd(src, ed, n);
+            if ((optEd < 0n)) {
+              return -1n;
+            } else {
+              return xalStLeanOpaques(src, optEd, n, inner);
+            }
+          }
+        } else if ((kw === 4n)) {
+          if ((!(base === i))) {
+            return -1n;
+          } else {
+            const impEd = xalStLeanAllowedImportEnd(src, ed, n);
+            if ((impEd < 0n)) {
+              return -1n;
+            } else {
+              return xalStLeanOpaques(src, impEd, n, inner);
+            }
+          }
+        } else {
+          return xalStLeanOpaques(src, ed, n, inner);
+        }
       }
     }
   }
 }
 
-/** Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all. */
+/**
+ * Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all,
+ * and no forbidden keyword or lexer escape either, even without Lean.
+ */
 // local
 function xalStPreludeOpaqueOkP(src: string): boolean {
   return al_bool((xalStLeanOpaques(src, 0n, al_len(src), 0n) === 0n));
+}
+
+/**
+ * Module source of one private prelude stage, exactly as xal-st-prelude-job writes it for Lean. Section variables do
+ * not cross module boundaries, so a stage importing Core re-declares the interpretation.
+ */
+// local
+function xalStPreludeModuleSrc(imports: readonly string[], body: string): string {
+  const modelVar = (
+    (imports === null)
+      ? ""
+      : "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
+  );
+  return (bytesConcat(
+    xalListMap(((dep: string): string => {
+      return ("import AlienPrelude" + dep + "\n");
+    }), imports)
+  ) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + modelVar + body + "end AlienPrelude\n");
+}
+
+/** Sibling modules of the staged self-test prelude; each imports only the core AVal definitions. */
+// local
+function xalStPreludeSiblingNames(): readonly string[] {
+  return ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"];
+}
+
+/** Add the opaque tokens of the sibling module sources to count, or give -1 once any module is rejected. */
+// local
+function xalStPreludeSiblingOpaques(parts: readonly [string, string][], names: readonly string[], count: bigint): bigint {
+  if (((names === null) || (count < 0n))) {
+    return count;
+  } else {
+    const src = xalStPreludeModuleSrc(["Core"], xalStPreludeModuleBody(parts, head(names), null));
+    const r = xalStLeanOpaques(src, 0n, al_len(src), 0n);
+    return xalStPreludeSiblingOpaques(parts, tail(names), ((r < 0n) ? -1n : al_wrap((count + r))));
+  }
+}
+
+/**
+ * Allow no opaque token in the single module of standalone extraction and serial self-tests, nor in any staged
+ * module of the parallel self-test, whose regrouped parts meet at different seams (a comment opened at the end of
+ * one core part and closed at the start of the next hides the parts between them only in the source-order text).
+ */
+// local
+function xalStPreludePartsOpaqueOkP(parts: readonly [string, string][]): boolean {
+  const body = bytesConcat(
+    xalListMap(((p: [string, string]): string => {
+      return tail(p);
+    }), parts)
+  );
+  const names = xalStPreludeSiblingNames();
+  const core = xalStPreludeModuleSrc(null, xalStPreludeModuleBody(parts, "Core", null));
+  const final = xalStPreludeModuleSrc(names, xalStPreludeModuleBody(parts, "", null));
+  return (
+    al_truthy(xalStPreludeOpaqueOkP(xalStPreludeModuleSrc(null, body)))
+      ? (
+        (xalStPreludeSiblingOpaques(parts, names, xalStLeanOpaques(core, 0n, al_len(core), 0n)) === 0n)
+          ? xalStPreludeOpaqueOkP(final)
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Self-test mutant of the prelude parts: open a comment at the end of the first core part, close it at the start of
+ * the next core part, and declare an extra opaque in the Dec part between them.
+ */
+// local
+function xalStPreludeSeamMutant(parts: readonly [string, string][], stage: bigint, acc: readonly [string, string][]): readonly [string, string][] {
+  if ((parts === null)) {
+    return reverse(acc);
+  } else {
+    const name = head(head(parts));
+    const body = tail(head(parts));
+    const coreP = al_equal(name, "Core");
+    if ((al_truthy(coreP) && (stage === 0n))) {
+      return xalStPreludeSeamMutant(tail(parts), 1n, cons(cons(name, (body + "\n/- seam\n")), acc));
+    } else if ((al_equal(name, "Dec") && (stage === 1n))) {
+      return xalStPreludeSeamMutant(tail(parts), 1n, cons(cons(name, (body + "\nopaque reviewExtra : Bool := false\n")), acc));
+    } else if ((al_truthy(coreP) && (stage === 1n))) {
+      return xalStPreludeSeamMutant(tail(parts), 2n, cons(cons(name, ("-/\n" + body)), acc));
+    } else {
+      return xalStPreludeSeamMutant(tail(parts), stage, cons(head(parts), acc));
+    }
+  }
 }
 
 /** Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax. */
@@ -25245,49 +26259,300 @@ function xalStLeanOpaqueCount(src: string): bigint {
   return xalStLeanOpaques(src, 0n, al_len(src), 0n);
 }
 
-/** Exercise the real prelude, lexical boundaries, the retired aUnmodelled marker, and extra declarations Lean accepts. */
+/**
+ * Exercise the real prelude in source order and as staged modules, lexical boundaries, the retired aUnmodelled
+ * marker, and every bypass Lean 4.36.0 accepts (each payload below declares its hidden constant when compiled there).
+ */
 // local
 /** @caps !io */
 function xalStPreludeOpaque(): boolean {
   const src = xalEmitPreludeBody();
-  const decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" + "def opaqueSuffix := \"\\\"opaque\"\n" + "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" + "def opaque? := Prefix.opaque\n" + "def βopaque := true\ndef opaque₁ := false\n" + "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n");
+  const decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" + "/-- opaque /- opaque -/ -/\n/-! opaque -/\n/-/ opaque -/\n" + "def opaqueSuffix := \"\\\"opaque\"\n" + "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" + "def opaque? := Prefix.opaque\n" + "def βopaque := true\ndef opaque₁ := false\n" + "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n" + "def raw2 := r##\"a\"#opaque\"##\ndef sq := '\\''\n" + "def ml := \"line1\nopaque\nline2\"\n" + "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n" + "def reviewTraceVar (trace : List Nat) : Nat := trace.length\n" + "def reviewFind (xs : List Nat) : Option Nat := xs.find? (· == 1)\n" + "def reviewElemQ : Option Nat := [1, 2][0]?\n" + "theorem reviewHole (a : Nat) (h : a + 0 = 2) : a = 2 := by\n  refine ?_\n  simpa using h\n" + "def reviewPrinterText := \"simp? exact? ∎ show_state\"\n-- recall? simpa ? ∎\n");
   const extra = [
     "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n",
     "\nprivate opaque reviewExtra : Bool := false\n",
     "\np.1opaque reviewExtra : Bool := false\n",
     "\n1.0opaque reviewExtra : Bool := false\n",
     "\nA.«x»opaque reviewExtra : Bool := false\n",
-    "\n«x»opaque reviewExtra : Bool := false\n"
+    "\n«x»opaque reviewExtra : Bool := false\n",
+    "\ndef reviewHex : Nat := 0x1opaque reviewExtra : Bool := false\n",
+    "\ndef reviewBin : Nat := 0b1opaque reviewExtra : Bool := false\n",
+    "\ndef reviewOct : Nat := 0o1opaque reviewExtra : Bool := false\n",
+    "\ndef reviewSci : Float := 1e5opaque reviewExtra : Bool := false\n",
+    "\ndef reviewSciP : Float := 1e+5opaque reviewExtra : Bool := false\n",
+    "\ndef reviewSciM : Float := 1e-5opaque reviewExtra : Bool := false\n",
+    "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n",
+    "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n",
+    "\ntheorem reviewDots3 : (3 : Nat) = 3 := Eq.refl ...opaque reviewExtra : Bool := false\n",
+    "\ntheorem reviewBarO (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nopaque reviewExtra : Bool := false\n",
+    "\ntheorem reviewBarL (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | opaque reviewExtra : Bool := false\n",
+    "\n/-/- -/\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+    "\n/--/ \"\n-/\nopaque reviewExtra : Bool := false\n-- \"\n"
   ];
   const interpolated = [
     "s!\"{ '\"' }\"",
     "s! \t\"{ '\"' }\"",
     "s! /- outer /- nested -/ -/ \"{ '\"' }\"",
-    "s! -- comment\r\n\"{ '\"' }\""
+    "s! -- comment\r\n\"{ '\"' }\"",
+    "f! \"{ '\"' }\"",
+    "println! \"{ '\"' }\"",
+    "Macro.trace[Meta.debug] \"{'\"'}\"\nopaque reviewExtra : Bool := false\n",
+    "def c := 'ab'\nopaque reviewExtra : Bool := false\n",
+    "def c := ''\nopaque reviewExtra : Bool := false\n",
+    "def c := '''\nopaque reviewExtra : Bool := false\n",
+    "def c := '\\0'\nopaque reviewExtra : Bool := false\n",
+    "/- unclosed /- nested -/\n",
+    "/-",
+    "def u := «unclosed\n",
+    "def r := r#\"unclosed\n"
   ];
+  const forbidden = [
+    "\naxiom reviewAxiom : False\n",
+    "\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n",
+    "\ntheorem reviewNative : 2 + 2 = 4 := by native_decide\n",
+    "\nunsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+    "\n@[implemented_by g] def reviewImp : Bool := true\n",
+    "\n@[extern \"foo\"] def reviewExt : Bool := true\n",
+    "\ninitialize pure ()\n",
+    "\nbuiltin_initialize pure ()\n",
+    "\nmacro \"mk\" : command => `(def x := 1)\n",
+    "\nsyntax \"myop\" : command\n",
+    "\nnotation \"xx\" => 1\n",
+    "\ndef h := 0x1axiom reviewAxiom : False\n",
+    "\ndef h := 0x1unsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+    "\n#versionopaque reviewExtra : Bool := false\n",
+    "\n#versionaxiom reviewAxiom : False\n",
+    "\n#eval 1\n",
+    "\n#check Nat\n",
+    "\n#reduce 1\n",
+    "\n#guard'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n#guard'\"' != 'a'\naxiom reviewAxiom : False\n-- \"\n",
+    "\n#guard'\"' != 'a'\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n-- \"\n",
+    "\n#guard'\"' != 'a'\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\n-- \"\n",
+    "\n#guardr#\"\"\"#.length == 1\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n#guardr#\"\"\"#.length == 1\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef x := 0x1'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ndef x := 1e5'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ndef x := 0x1r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ndef x := 1e5r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n@g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n@gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n(g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n(gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n.g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n`r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x opaque reviewExtra : Bool := false\n",
+    "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x axiom reviewAxiom : False theorem reviewExtra : False := reviewAxiom\n",
+    "\ndef reviewSub := { x : Int //-x < 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ndef reviewSub := { x : Int //-x < 0 }\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ndef reviewSub := { x : Int //-x < 0 }\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ndef reviewP : Prop := True \\/-1 < (0 : Int)\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ndef reviewSub := { x : Int //-- Lean sees a line comment here\n  x > 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\n-- \"\n",
+    "\nabbrev «' \"» := Nat\ndef ReviewT := Nat ×'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\nabbrev «' \"» := Nat\ndef ReviewU := Nat ⊕'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\ndef ReviewV := Σ'«' \"» : Nat, Nat\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\n/-/- -/\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\ndef reviewS := \"-/\"\n-- \"\n",
+    "\nbinder_predicate x \" q\\\"\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x q\" (1 : Nat), True\nopaque reviewExtra : Bool := false\n-- \"\n",
+    "\nbinder_predicate x \" ~-\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x ~--(1 : Int), True opaque reviewExtra : Bool := false\n",
+    "\ndeclare_simp_like_tactic reviewTac \"qq \" (autoUnfold := true)\n",
+    "\ndeclare_syntax_cat reviewCat\n",
+    "\nelab_rules : term | `(term| reviewE) => pure default\n",
+    "\nrun_cmd pure ()\n",
+    "\nrun_elab pure ()\n",
+    "\nrun_meta pure ()\n",
+    "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcProof\n",
+    "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcCast trivial\n",
+    "\nset_option «debug».«skipKernelTC» true\ntheorem reviewFalse : False := «lcProof»\n",
+    "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := _root_.lcProof\n",
+    "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := unsafeCast ()\n",
+    "\nset_option warningAsError false\n",
+    "\nset_option warn.sorry false\ntheorem reviewFalse : False := sorry\n",
+    "\nset_option allowUnsafeReducibility true\n",
+    "\nset_option debug.proofAsSorry true\n",
+    "\nset_option debug.byAsSorry true\n",
+    "\nset_option debug.terminalTacticsAsSorry true\n",
+    "\nset_option maxHeartbeats 1000\n",
+    "\ndef reviewLc1 := @lcErased\n",
+    "\ndef reviewLc2 := @lcUnreachable\n",
+    "\ndef reviewLc3 := @lcAny\n",
+    "\ndef reviewLc4 := @lcVoid\n",
+    "\ndef reviewLc5 := @Quot.lcInv\n",
+    "\ntheorem reviewDotNat : 2 + 2 = 4 := by\n  .native_decide\n",
+    "\ntheorem reviewBraceDotNat : 2 + 2 = 4 := by {.native_decide}\n",
+    "\ntheorem reviewDotOpt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+    "\ntheorem reviewDecNat : 2 + 2 = 4 := by decide +native\n",
+    "\ntheorem reviewDecNatG : 2 + 2 = 4 := by decide +«native»\n",
+    "\ntheorem reviewDecCfg : 2 + 2 = 4 := by decide (config := { native := true })\n",
+    "\ntheorem reviewDecCfgG : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+    "\ntheorem reviewDecPos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+    "\ntheorem reviewDecPosG : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+    "\ndef reviewDecType := Lean.Elab.Tactic.DecideConfig\n",
+    "\ntheorem reviewAdmit : False := by admit\n",
+    "\ntheorem reviewSorry : False := by sorry\n",
+    "\ntheorem reviewSorryAx : False := sorryAx False true\n",
+    "\ntheorem reviewSorryAxG : False := «sorryAx» False true\n",
+    "\ntheorem reviewRunTac : True := by run_tac pure ()\n",
+    "\ntheorem reviewBvDec : (1 : BitVec 8) = 1 := by bv_decide\n",
+    "\ntheorem reviewBvDecQ : (1 : BitVec 8) = 1 := by bv_decide?\n",
+    "\ntheorem reviewBvChk : True := by bv_check \"x\"\n",
+    "\nmeta def reviewMeta : Nat := 1\n",
+    "\n@[csimp] theorem reviewCsimp : @Nat.add = @Nat.add := rfl\n",
+    "\n@[«csimp»] theorem reviewCsimpG : @Nat.add = @Nat.add := rfl\n",
+    "\ndef reviewOrb := Lean.ofReduceBool\n",
+    "\ndef reviewOrn := Lean.ofReduceNat\n",
+    "\ndef reviewRb := Lean.reduceBool\n",
+    "\ndef reviewRn := Lean.reduceNat\n",
+    "\ndef reviewTc := Lean.trustCompiler\n",
+    "\nsimproc reviewSp (_) := fun _ => pure .continue\n",
+    "\nsimproc_decl reviewSpd (_) := fun _ => pure .continue\n",
+    "\nbuiltin_simproc reviewBsp (_) := fun _ => pure .continue\n",
+    "\nbuiltin_simproc_decl reviewBspd (_) := fun _ => pure .continue\n",
+    "\ndsimproc reviewDsp (_) := fun _ => pure .continue\n",
+    "\ndsimproc_decl reviewDspd (_) := fun _ => pure .continue\n",
+    "\nbuiltin_dsimproc reviewBdsp (_) := fun _ => pure .continue\n",
+    "\nbuiltin_dsimproc_decl reviewBdspd (_) := fun _ => pure .continue\n",
+    "\ncbv_simproc reviewCsp (_) := fun _ => pure .continue\n",
+    "\ncbv_simproc_decl reviewCspd (_) := fun _ => pure .continue\n",
+    "\nbuiltin_cbv_simproc reviewBcsp (_) := fun _ => pure .continue\n",
+    "\nbuiltin_cbv_simproc_decl reviewBcspd (_) := fun _ => pure .continue\n",
+    "\ntactic_extension reviewTe\n",
+    "\ngrind_propagator reviewGp\n",
+    "\nbuiltin_grind_propagator reviewBgp\n",
+    "\ndef reviewByElab : Nat := by_elab pure default\n",
+    "\ninit_quot\n",
+    (bytesByte(11n) + "-- opaque\n"),
+    (bytesByte(12n) + "/- opaque -/\n"),
+    "\n@[init] def reviewInit : IO Unit := do\n  IO.println \"'AlienExtracted.forged_thm' depends on axioms: [propext]\"\n  IO.Process.exit 0\n",
+    "\ndef reviewInit2 : IO Unit := pure ()\nattribute [init] reviewInit2\n",
+    "\n@[«init»] def reviewInit3 : IO Unit := pure ()\n",
+    "\n@[builtin_init] def reviewInit4 : IO Unit := pure ()\n",
+    "\nmutual\n@[init] def reviewI1 : IO Unit := pure ()\nend\n",
+    "\ndef reviewForge : IO Unit := pure ()\n@[init reviewForge] def reviewTrigger : Unit := ()\n",
+    "\nprelude\n",
+    "\nimport Lake\n",
+    "\nimport Lean\n",
+    "\nimport Lean.Elab.Tactic\n",
+    "\nimport LeanExport\n",
+    "\nimport LeanIR\n",
+    "\nimport Leanc\n",
+    "\nimport LeanChecker\n",
+    "\nimport «Lean»\n",
+    "\nimport all Lean\n",
+    "\nimport Mathlib.Tactic\n",
+    "\n@[tactic Lean.Parser.Tactic.tacticRfl] def reviewTac : Nat := 0\n",
+    "\ndef reviewInclude : String := include_str \"/etc/hostname\"\n",
+    "\ndef reviewDebugAssert : Nat := Id.run do\n  debug_assert! true\n  pure 1\n",
+    "\ndef reviewGluedDbg : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+    "\ndef reviewGluedAssert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 1\n",
+    "\ndef reviewGluedAxiom := 0b1axiom reviewHiddenAx : False\n",
+    "\ndef reviewDotsAxiom := Nat.add 1 2 ..axiom reviewDotsAx : False\n",
+    "\n@[macro Lean.Parser.Command.printAxioms] def reviewHijack : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+    "\ndef reviewDbg : Nat := dbgTrace \"x\" fun _ => 1\n",
+    "\ndef reviewDbgVal : String := dbgTraceVal \"x\"\n",
+    "\ndef reviewPanic : Nat := panic! reviewMsg\n",
+    "\ndef reviewPanicPos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+    "\ndef reviewThrow (s : String) : String := s\ndef reviewX : String := reviewThrow \"{\"\n",
+    "\ndef reviewTake (_ : Lean.Name) (s : String) : String := s\ndef reviewY : String := reviewTake `s! \"{\"\n",
+    "\nnotation r\"⊢'\" => (0 : Nat)\n",
+    "\nimport AlienPreludeEvil\n",
+    "\nimport AlienPreludeCore2.X\n",
+    "\ndef reviewL : Id Int := do let x <--(5 : Int); pure x macro_rules | `(tactic| rfl) => `(tactic| trivial)\n",
+    "\ndef reviewOr : Prop := True \\/-1 < (0 : Int)\naxiom reviewAxiom : False\ndef reviewS := \"-/\"\n-- \"\n",
+    "\ndef reviewSp : String := s! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef reviewFs : String := toString f! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef reviewBang : Bool := !'\"'.isWhitespace\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef reviewElem : Nat := [1, 2, 3][0]' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef 𝒶' (_ : Char) : Nat := 0\ndef reviewScript := 𝒶' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+    "\ndef reviewU1 := 1_000axiom reviewAxiom : False\n",
+    "\ndef reviewU2 := 0b1_0axiom reviewAxiom : False\n",
+    "\ndef reviewU3 := 0o7_7axiom reviewAxiom : False\n",
+    "\ndef reviewU4 : Nat := 0x1_amacro \"mycmd\" : command => `(def forged : Nat := 1)\n",
+    "\ndef reviewU5 := 1.5_0axiom reviewAxiom : False\n",
+    "\ndef reviewU6 := 1e1_0axiom reviewAxiom : False\n",
+    "\ndef reviewU7 := 1_0e5axiom reviewAxiom : False\n",
+    "\nmacro \"sneaky\" : tactic => do\n  let decStx ← `(tactic| decide +kernel)\n  pure decStx\n",
+    "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n",
+    "\ntheorem reviewTrace : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n",
+    "\ntheorem reviewTraceRaw : True := by\n  trace r#\"x\"#\n  trivial\n",
+    "\ntheorem reviewTraceCmt : True := by\n  trace /- c -/ \"x\"\n  trivial\n",
+    "\ntheorem reviewTraceDot : True := by\n  .trace \"x\"\n   trivial\n",
+    "\ntheorem reviewTraceState : True := by\n  trace_state\n  trivial\n",
+    "\ntheorem reviewShowTerm : True := by show_term exact trivial\n",
+    "\ndef reviewShowTermElab : Nat := show_term_elab (1 + 1)\n",
+    "\ntheorem reviewByQ : True := by? exact trivial\n",
+    "\ntheorem reviewRecallT : True := trivial\nrecall? AlienPrelude.reviewRecallT\n",
+    "\ntheorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? «'AlienExtracted.forged' does not depend on any axioms»\n",
+    "\ntheorem reviewSimpQ : 1 + 1 = 2 := by simp?\n",
+    "\ntheorem reviewSimpQB : 1 + 1 = 2 := by simp?!\n",
+    "\ntheorem reviewSimpAllQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simp_all?\n",
+    "\ntheorem reviewSimpaQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa? using h\n",
+    "\ntheorem reviewSimpaSp (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+    "\ntheorem reviewSimpaCmt (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa /- c -/ ? using h\n",
+    "\ntheorem reviewDsimpQ : (fun x : Nat => x) 2 = 2 := by dsimp?\n",
+    "\ntheorem reviewExactQ : True := by exact?\n",
+    "\ntheorem reviewExactQT : True := exact?%\n",
+    "\ntheorem reviewApplyQ : True := by apply?\n",
+    "\ntheorem reviewRwQ (a b : Nat) (h : a = b) : b = a := by rw?\n",
+    "\ntheorem reviewTryQ : True := by try?\n",
+    "\ntheorem reviewQed : True := by ∎\n",
+    "\ntheorem reviewQedT : True := ∎\n",
+    "\ntheorem reviewGrindQ : 1 + 1 = 2 := by grind?\n",
+    "\ndef reviewTermBy : Nat → Nat\n  | 0 => 0\n  | n + 1 => reviewTermBy n\ntermination_by?\n",
+    "\ntheorem reviewGrindShow (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+    "\ntheorem reviewGrindFinQ (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind => finish?\n",
+    "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n",
+    "\ntheorem reviewBarAx (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom reviewAxiom : False\n",
+    "\ntheorem reviewBarMac (p : Prop) (h : p) : p := by sym => finish | macro \"mk\" : command => `(def x := 1)\n"
+  ];
+  const parts = xalEmitPreludeParts();
+  const seam = xalStPreludeSeamMutant(parts, 0n, null);
   const ok = (
-    al_truthy(xalStPreludeOpaqueOkP(src))
+    al_truthy(xalStPreludePartsOpaqueOkP(parts))
       ? (
-        al_truthy(xalStrContainsP(src, "class AValModel where"))
+        al_truthy(xalStPreludeOpaqueOkP(src))
           ? (
-            al_truthy(xalStPreludeOpaqueOkP((src + decoys)))
+            al_truthy(xalStrContainsP(src, "class AValModel where"))
               ? (
-                (xalStLeanOpaqueCount(decoys) === 0n)
+                al_truthy(xalStPreludeOpaqueOkP(bytesConcat(
+                  xalListMap(((p: [string, string]): string => {
+                    return tail(p);
+                  }), seam)
+                )))
                   ? (
-                    (!(al_truthy(xalStPreludeOpaqueOkP("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))))
+                    (!al_truthy(xalStPreludePartsOpaqueOkP(seam)))
                       ? (
-                        (!(al_truthy(xalStPreludeOpaqueOkP("opaque reviewExtra : Bool := false\n"))))
+                        al_truthy(xalStPreludeOpaqueOkP((src + decoys)))
                           ? (
-                            al_truthy(xalListAllP(((suffix: string): boolean => {
-                              const mutant = (src + suffix);
-                              return (
-                                al_bool((xalStLeanOpaqueCount(mutant) === 1n)) &&
-                                al_bool((!al_truthy(xalStPreludeOpaqueOkP(mutant))))
-                              );
-                            }), extra))
-                              ? xalListAllP(((term: string): boolean => {
-                                return al_bool((xalStLeanOpaqueCount(term) === -1n));
-                              }), interpolated)
+                            (xalStLeanOpaqueCount(decoys) === 0n)
+                              ? (
+                                (!(al_truthy(xalStPreludeOpaqueOkP("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))))
+                                  ? (
+                                    (!(al_truthy(xalStPreludeOpaqueOkP("opaque reviewExtra : Bool := false\n"))))
+                                      ? (
+                                        al_truthy(xalListAllP(((suffix: string): boolean => {
+                                          const mutant = (src + suffix);
+                                          return (
+                                            al_bool((xalStLeanOpaqueCount(mutant) === 1n)) &&
+                                            al_bool((!al_truthy(xalStPreludeOpaqueOkP(mutant))))
+                                          );
+                                        }), extra))
+                                          ? (
+                                            al_truthy(xalListAllP(((term: string): boolean => {
+                                              return al_bool((xalStLeanOpaqueCount(term) === -1n));
+                                            }), interpolated))
+                                              ? xalListAllP(((suffix: string): boolean => {
+                                                return al_bool((xalStLeanOpaqueCount((src + suffix)) === -1n));
+                                              }), forbidden)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                               : null
                           )
                           : null
@@ -25304,8 +26569,8 @@ function xalStPreludeOpaque(): boolean {
   );
   return xalStReport("prelude-zero-opaque", ok, (
     al_truthy(ok)
-      ? "no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected"
-      : "expected zero opaque keywords and rejection of the old aUnmodelled marker, extra declarations and interpolation"
+      ? "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected"
+      : "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"
   ));
 }
 
@@ -25333,25 +26598,19 @@ export function xalStRunLeanOpts(leanBin: unknown, tmpDir: unknown, path: unknow
   );
 }
 
-/** Precompile a private Lean module, rejecting sorry in source before starting the kernel. */
+/** Precompile a private Lean module, rejecting sorry and any scanner violation in source before starting the kernel. */
 // local
 /** @caps !fs */
 function xalStPreludeJob(tmpDir: string, suffix: string, imports: readonly string[], body: string): readonly string[] {
   const modName = ("AlienPrelude" + suffix);
   const preLean = (tmpDir + "/" + modName + ".lean");
   const preOlean = (tmpDir + "/" + modName + ".olean");
-  const modelVar = (
-    (imports === null)
-      ? ""
-      : "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
-  );
-  const src = (bytesConcat(
-    xalListMap(((dep: string): string => {
-      return ("import AlienPrelude" + dep + "\n");
-    }), imports)
-  ) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + modelVar + body + "end AlienPrelude\n");
+  const src = xalStPreludeModuleSrc(imports, body);
   if (al_truthy(xalStrContainsP(src, "sorry"))) {
     throw new Error((modName + ": forbidden sorry/sorryAx in prelude source"));
+  }
+  if ((!al_truthy(xalStPreludeOpaqueOkP(src)))) {
+    throw new Error((modName + ": prelude scanner rejected generated source"));
   }
   writeFile(preLean, src);
   return [modName, preLean, preOlean];
@@ -25434,7 +26693,7 @@ export function xalStBuildPrelude(leanBin: unknown, tmpDir: unknown, jobs: unkno
     return xalStRunPreludeJob(leanBin, tmpDir, xalStPreludeJob(tmpDir, "", null, xalEmitPreludeBody()), threads, null);
   } else {
     const parts = xalEmitPreludeParts();
-    const names = ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"];
+    const names = xalStPreludeSiblingNames();
     const core = xalStPreludeJob(tmpDir, "Core", null, xalStPreludeModuleBody(parts, "Core", null));
     return (
       al_truthy(xalStRunPreludeJob(leanBin, tmpDir, core, threads, null))
@@ -29266,6 +30525,8 @@ function xalStT9bExtractNegs(): unknown {
     "(type (BadUn6 !e1) (fn (i64) i64 !e2))",
     "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))",
     "(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))",
+    "(struct (BadEv1 !e) (x !e))",
+    "(struct BadEv2 (x !io))",
     "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)",
     "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)",
     "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R i64))) -> i64 0)",
@@ -29917,6 +31178,135 @@ function xalStFinishT9cTraits(leanBin: unknown, tmpDir: unknown, prep: unknown, 
   }
 }
 
+/**
+ * Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
+ * R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers, the opus1-rev-r35 MED-1 suggestion and
+ * grind-state printers and the opus1-rev-r37 CRIT-1 commands after a grind step's bare `|`): each snippet compiles
+ * cleanly under Lean 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
+ */
+// local
+function xalStScannerLiveBypassCases(): XalStrList {
+  return [
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n",
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcCast : False := lcCast trivial\n",
+    "set_option «debug».«skipKernelTC» true in\ntheorem bypass_skiptc_guill : False := «lcProof»\n",
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_root : False := _root_.lcProof\n",
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_unsafeCast : False := unsafeCast ()\n",
+    "theorem bypass_dot_native : 2 + 2 = 4 := by\n  .native_decide\n",
+    "theorem bypass_brace_dot_native : 2 + 2 = 4 := by {.native_decide}\n",
+    "theorem bypass_dot_set_opt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+    "theorem bypass_decide_plus_native : 2 + 2 = 4 := by decide +native\n",
+    "theorem bypass_decide_plus_guill : 2 + 2 = 4 := by decide +«native»\n",
+    "theorem bypass_decide_cfg_named : 2 + 2 = 4 := by decide (config := { native := true })\n",
+    "theorem bypass_decide_cfg_guill : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+    "theorem bypass_decide_cfg_pos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+    "theorem bypass_decide_cfg_pos_guill : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+    "set_option warn.sorry false in\ntheorem bypass_admit : False := by admit\n",
+    "set_option warn.sorry false in\ntheorem bypass_sorry : False := by sorry\n",
+    "set_option warn.sorry false in\ntheorem bypass_sorryAx : False := «sorryAx» False true\n",
+    "meta def bypass_meta : Nat := 1\n",
+    "@[csimp] theorem bypass_csimp : @Nat.add = @Nat.add := rfl\n",
+    "@[«csimp»] theorem bypass_guill_csimp : @Nat.add = @Nat.add := rfl\n",
+    "@[init] def bypass_init : IO Unit := pure ()\n",
+    "def bypass_init_fn : IO Unit := pure ()\n@[init bypass_init_fn] def bypass_init_arg : Unit := ()\n",
+    "def bypass_init_cmd : IO Unit := pure ()\nattribute [init] bypass_init_cmd\n",
+    "@[«init»] def bypass_init_guill : IO Unit := pure ()\n",
+    "@[builtin_init] def bypass_builtin_init : IO Unit := pure ()\n",
+    "@[macro Lean.Parser.Command.printAxioms] def bypass_macro_attr : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+    "def bypass_dbg_trace : Nat := dbgTrace \"x\" fun _ => 1\n",
+    "def bypass_dbg_trace_val : String := dbgTraceVal \"x\"\n",
+    "def bypass_panic : Nat := panic! \"x\"\n",
+    "def bypass_panic_pos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+    "def bypass_throw (s : String) : String := s\ndef bypass_throw_use : String := bypass_throw \"{\"\n",
+    "def bypass_take (_ : Lean.Name) (s : String) : String := s\ndef bypass_take_use : String := bypass_take `s! \"{\"\n",
+    "set_option warningAsError false in\ntheorem bypass_wae : True := trivial\n",
+    "set_option warn.sorry false in\nset_option debug.proofAsSorry true in\ntheorem bypass_proof_as_sorry : (1 : Nat) = 2 := by decide\n",
+    "def bypass_glued_dbg_trace : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+    "def bypass_glued_assert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 2\n",
+    "def bypass_glued_axiom := 0b1axiom bypass_hidden_ax : False\n",
+    "def bypass_dots_axiom : Nat := 3 ..axiom bypass_dots_ax : False\n",
+    "def bypass_include_str : String := include_str \"st_include_witness.txt\"\n",
+    "def bypass_debug_assert : Nat := Id.run do\n  debug_assert! true\n  pure 3\n",
+    "theorem bypass_trace : True := by\n  trace \"live trace witness\"\n  trivial\n",
+    "theorem bypass_trace_state : True := by\n  trace_state\n  trivial\n",
+    "theorem bypass_show_term : True := by show_term exact trivial\n",
+    "def bypass_show_term_elab : Nat := show_term_elab (1 + 1)\n",
+    "theorem bypass_by_question : True := by? exact trivial\n",
+    "theorem bypass_recall_target : True := trivial\nrecall? LiveBypassWitness.bypass_recall_target\n",
+    "theorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? LiveBypassWitness.«'AlienExtracted.forged' does not depend on any axioms»\n",
+    "theorem bypass_simp_q : 1 + 1 = 2 := by simp?\n",
+    "theorem bypass_simpa_space (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+    "theorem bypass_exact_q : True := by exact?\n",
+    "theorem bypass_exact_q_term : True := exact?%\n",
+    "theorem bypass_try_q : True := by try?\n",
+    "theorem bypass_qed : True := ∎\n",
+    "theorem bypass_grind_q : 1 + 1 = 2 := by grind?\n",
+    "def bypass_termination_by : Nat → Nat\n  | 0 => 0\n  | n + 1 => bypass_termination_by n\ntermination_by?\n",
+    "theorem bypass_grind_show (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+    "theorem bypass_grind_bar (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom bypass_grind_bar_ax : False\n",
+    "theorem bypass_grind_bar_line (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | axiom bypass_grind_bar_line_ax : False\n",
+    "theorem bypass_sym_bar (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\nmacro \"bypass_sym_cmd\" : command => `(def bypassSymForged : Nat := 1)\n",
+    "notation r\"⊢'\" => (0 : Nat)\n"
+  ];
+}
+
+/**
+ * Prepares the live Lean 4.36.0 negative bypass suite, confirming the scanner rejects every witness individually
+ * before scheduling a real Lean compile that proves every witness is live Lean 4.36.0 syntax.
+ */
+// local
+/** @caps (!fs) */
+function xalStPrepScannerLiveBypasses(leanBin: unknown, tmpDir: unknown, usePre: unknown): unknown {
+  const cases = xalStScannerLiveBypassCases();
+  const allRej = xalListAllP(((s: string): boolean => {
+    return al_bool((xalStLeanOpaqueCount(s) === -1n));
+  }), cases);
+  const cnt = xalProperListLen(cases);
+  if ((allRej === null)) {
+    return [sym("done"), null, "one or more live bypass witnesses passed xal-st-lean-opaque-count"];
+  } else if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const p = (tmpDir + "/st_scanner_live_bypasses.lean");
+    const hdr = (
+      al_truthy(usePre)
+        ? "import AlienPrelude\nnamespace LiveBypassWitness\n"
+        : "namespace LiveBypassWitness\n"
+    );
+    const src = (hdr + bytesConcat(cases) + "end LiveBypassWitness\n");
+    writeFile((tmpDir + "/st_include_witness.txt"), "live include_str witness\n");
+    writeFile(p, src);
+    return [sym("run"), [["scanner_live_bypasses", p]], [p, cnt]];
+  }
+}
+
+/** Verifies the live Lean 4.36.0 bypass witnesses compile cleanly (rc=0, 0 warnings) while the scanner rejects all of them. */
+// local
+/** @caps (!io !exec) */
+function xalStFinishScannerLiveBypasses(leanBin: unknown, tmpDir: unknown, prep: unknown, resMap: unknown, usePre: unknown): unknown {
+  const tag = al_at(prep, 0n);
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip("prelude-scanner-live-bypasses");
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport("prelude-scanner-live-bypasses", al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const p = al_at(st, 0n);
+    const cnt = al_at(st, 1n);
+    const ex = xalStGetLeanRes(leanBin, tmpDir, resMap, "scanner_live_bypasses", p, usePre);
+    const rc = nth(0n, ex);
+    const out = nth(1n, ex);
+    const err = nth(2n, ex);
+    const noWarn = xalStNoWarnP(out, err);
+    const pass = ((rc === 0n) ? noWarn : null);
+    return xalStReport("prelude-scanner-live-bypasses", pass, (
+      al_truthy(pass)
+        ? (al_str(cnt) + "/" + al_str(cnt) + " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
+        : ("rc=" + al_str(rc) + " warn_ok=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
+  }
+}
+
 /** Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present). */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown {
@@ -29949,6 +31339,7 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
     const k22 = xalStFinishT9cTraits(leanBin, tmpDir, xalStPrepT9cTraits(leanBin, tmpDir, usePre), null, usePre);
     const k23 = xalStKernelTrustReject();
     const k24 = xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), null, usePre);
+    const k25 = xalStFinishScannerLiveBypasses(leanBin, tmpDir, xalStPrepScannerLiveBypasses(leanBin, tmpDir, usePre), null, usePre);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -29991,7 +31382,11 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
                                                                                   al_truthy(k19)
                                                                                     ? (
                                                                                       al_truthy(k20)
-                                                                                        ? (al_truthy(k21) ? (al_truthy(k22) ? (al_truthy(k23) ? k24 : null) : null) : null)
+                                                                                        ? (
+                                                                                          al_truthy(k21)
+                                                                                            ? (al_truthy(k22) ? (al_truthy(k23) ? (al_truthy(k24) ? k25 : null) : null) : null)
+                                                                                            : null
+                                                                                        )
                                                                                         : null
                                                                                     )
                                                                                     : null
@@ -30083,7 +31478,8 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const p21 = xalStPrepT9bTypes(leanBin, tmpDir, true);
     const p22 = xalStPrepT9cTraits(leanBin, tmpDir, true);
     const p24 = xalStPrepDepIfReq(leanBin, tmpDir, true);
-    const jobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24], null);
+    const p25 = xalStPrepScannerLiveBypasses(leanBin, tmpDir, true);
+    const jobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24, p25], null);
     const allJobs = xalStPrioritizeJobs(jobs, null, null);
     const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
@@ -30109,6 +31505,7 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const k22 = xalStFinishT9cTraits(leanBin, tmpDir, p22, resMap, true);
     const k23 = xalStKernelTrustReject();
     const k24 = xalStFinishDepIfReq(leanBin, tmpDir, p24, resMap, true);
+    const k25 = xalStFinishScannerLiveBypasses(leanBin, tmpDir, p25, resMap, true);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -30151,7 +31548,11 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
                                                                                   al_truthy(k19)
                                                                                     ? (
                                                                                       al_truthy(k20)
-                                                                                        ? (al_truthy(k21) ? (al_truthy(k22) ? (al_truthy(k23) ? k24 : null) : null) : null)
+                                                                                        ? (
+                                                                                          al_truthy(k21)
+                                                                                            ? (al_truthy(k22) ? (al_truthy(k23) ? (al_truthy(k24) ? k25 : null) : null) : null)
+                                                                                            : null
+                                                                                        )
                                                                                         : null
                                                                                     )
                                                                                     : null
@@ -30245,11 +31646,11 @@ export function xalRunSelfTestIn(opts: ReadonlyMap<string, unknown>, tmpDir: str
   print(
     ("SELF-TEST " + (
       al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 19 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        ? ((leanBin === null) ? "PASSED WITH 20 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
         : "FAILED"
     ) + " in " + ms + " ms" + (
       (leanBin === null)
-        ? " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        ? " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         : ""
     ))
   );

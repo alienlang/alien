@@ -9649,13 +9649,13 @@ def xac_typed_vec_head_p(s: str) -> bool:
         )
     )
 
-# Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
-# (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+# Check whether every argument of a user-declared parameterized type parses, allowing effect arguments
+# (`(Router !io)`, `(Router !pure)`, `(Router !e)`, `(Handler ())`, `(Handler (!io !fs))`) where bound.
 def xac_targ_list_p(xs: Any, tmap: XacStrIntMap) -> bool:
     if (xs is None):
         return True
     elif (pairp(xs) and
-        (al_truthy(xac_fn_eff_sym_p(head(xs), True)) or al_truthy(xac_type_expr_p(head(xs), tmap)))):
+        (al_truthy(xac_fn_eff_syntax_p(head(xs))) or al_truthy(xac_type_expr_p(head(xs), tmap)))):
         return xac_targ_list_p(tail(xs), tmap)
     else:
         return None

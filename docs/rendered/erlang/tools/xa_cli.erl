@@ -12188,15 +12188,14 @@ xac_typed_vec_head_p(S) ->
         (S =:= "i32-vec") orelse
         (S =:= "u8-vec")).
 
-%% Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
-%% (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+%% Check whether every argument of a user-declared parameterized type parses, allowing effect arguments
+%% (`(Router !io)`, `(Router !pure)`, `(Router !e)`, `(Handler ())`, `(Handler (!io !fs))`) where bound.
 % -spec xac_targ_list_p(any(), xac_strintmap()) -> boolean().
 xac_targ_list_p(Xs, Tmap) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
         false -> case ((is_list(Xs) andalso Xs =/= []) andalso
-            (al_truthy(xac_fn_eff_sym_p(al_car(Xs), true)) orelse
-                al_truthy(xac_type_expr_p(al_car(Xs), Tmap)))) of
+            (al_truthy(xac_fn_eff_syntax_p(al_car(Xs))) orelse al_truthy(xac_type_expr_p(al_car(Xs), Tmap)))) of
             true -> xac_targ_list_p(al_cdr(Xs), Tmap);
             false -> nil
         end

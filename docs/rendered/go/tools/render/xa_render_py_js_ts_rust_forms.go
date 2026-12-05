@@ -1955,7 +1955,7 @@ func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
 	kw := xarEnvKw(env)
 	cname := xarLookupPascalIn(snameRaw, env, stbl, kw, lang)
 	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
-	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
+	stblTp := xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang)
 	tgenPy := func() any { if (tvars == nil) { return "" }; return alCat("(Generic[", stringJoin(tvars, ", "), "])") }()
 	tgenBr := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
 	fields := xarStructFieldsCtx(
@@ -3611,7 +3611,7 @@ func xarRenderDataEnv(form any, env any, stbl any, lang any) any {
 	kw := xarEnvKw(env)
 	tname := xarLookupPascalIn(tnameRaw, env, stbl, kw, lang)
 	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
-	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
+	stblTp := xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang)
 	variants := alTail(alTail(form))
 	cm := xarEnvCurmod(env)
 	dkey := func() any { if (cm == nil) { return tlow }; return alCat(cm, "/", tlow) }()
@@ -3636,7 +3636,7 @@ func xarRenderTypeAliasEnv(form any, env any, stbl any, lang any) any {
 	kw := xarEnvKw(env)
 	cname := xarLookupPascalIn(tnameRaw, env, stbl, kw, lang)
 	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
-	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
+	stblTp := xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang)
 	rhs := xarRenderTypeIn(targetTy, lang, kw, env, stblTp)
 	if alEqual(lang, "py") {
 		tgen := func() any { if (tvars == nil) { return "" }; return alCat("[", stringJoin(tvars, ", "), "]") }()

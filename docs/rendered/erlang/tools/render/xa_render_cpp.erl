@@ -6714,7 +6714,7 @@ xar_cpp_render_defstruct_env(Form, Env, Stbl, FwdTypes, BoxSet) ->
     Tdecl = xar_cpp_fmt_tparams_decl_opts(Tvars, (not al_truthy(WasFwd)), nil),
     TdeclCtor = xar_cpp_fmt_tparams_decl(Tvars, nil),
     Tuse = xar_cpp_fmt_tparams_use(Tvars),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     Fields = xar_struct_fields_ctx(
         Form,
         StblTp,
@@ -7012,7 +7012,7 @@ xar_cpp_render_data_env(Form, Env, Stbl, FwdTypes, BoxSet) ->
     DeclNames = xar_cpp_data_decl_names(Vs, Tname, Cm, Stbl, Kw, SingleSame, nil),
     WasFwd = ((not (FwdTypes =:= nil orelse FwdTypes =:= [])) andalso maps:is_key(Tlow, FwdTypes)),
     {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env, Stbl, DeclNames),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     TdeclDef = xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil),
     IsRec = case (not al_truthy(SingleSame)) of
         true ->
@@ -7050,7 +7050,7 @@ xar_cpp_render_type_alias_env(Form, Env, Stbl) ->
     Cname = xar_cpp_decl_pascal(TnameRaw, xar_env_curmod(Env), Stbl, Kw),
     {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env, Stbl, [Cname]),
     Tdecl = xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     Rhs = xar_cpp_render_type_tp(al_car(al_cdr(al_cdr(Form))), Kw, Env, StblTp, Tpset),
     (Tdecl ++ "using " ++ Cname ++ " = " ++ Rhs ++ ";\n\n").
 
