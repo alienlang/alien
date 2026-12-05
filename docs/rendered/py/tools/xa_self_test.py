@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 652 fns, 0 structs | 317 effectful]
+# [Alien pure view (python) | 653 fns, 0 structs | 317 effectful]
 # effects: sys-exec=118, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1139,9 +1139,10 @@ def xat_hdr_sym(hdr, allow_eff):
 def xat_def_hdr_sym(hdr):
     return xat_hdr_sym(hdr, True)
 
-# Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+# Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
+# (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
 def xat_type_hdr_sym(hdr):
-    return xat_hdr_sym(hdr, None)
+    return xat_hdr_sym(hdr, True)
 
 # Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 def xat_hdr_tparams_map_loop(tps, acc):
@@ -2444,7 +2445,7 @@ def xat_phase0_t7_selfcheck():
     ok_tnames = xat_collect_type_names_loop(ok_forms, None)
     ok_tdecls = xat_map_put_list({}, ok_tnames)
     bad_tr_forms = xa_std_parse_lisp(("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n" + "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n" + "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"))
-    bad_st_forms = xa_std_parse_lisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !e) i64)\n" + "(struct (xa-t7-bad-se !e) (x i64))\n" + "(data (xa-t7-bad-de !e) (xa-c i64))\n"))
+    bad_st_forms = xa_std_parse_lisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !io) i64)\n" + "(struct (xa-t7-bad-se !vec) (x i64))\n" + "(data (xa-t7-bad-de !dyn) (xa-c i64))\n"))
     bad_cap_forms = xa_std_parse_lisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n")
     bad_uniq_forms = xa_std_parse_lisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n")
     bad_empty_forms = xa_std_parse_lisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n")
@@ -2541,6 +2542,46 @@ def xat_phase0_t9a_selfcheck():
     else:
         return None
 
+# Verify the Phase 0 auditor handles Wave-T9B forms (effect-parameterized struct/data/type headers and
+# length-indexed vector annotations) while still catching body bugs and rejecting concrete capability binders.
+def xat_phase0_t9b_selfcheck():
+    ok_src = ("(type (xa-t9b-handler !e) (fn (i64) i64 !e))\n" + "(type xa-t9b-v4 (f64-vec 4))\n" + "(struct (xa-s-t9b !e) (h (fn (i64) i64 !e)) (v (f64-vec 4)))\n" + "(data (xa-d-t9b !e) (xa-t9b-mk (f (fn () i64 !e))))\n" + "(def (xa-t9b-run !e) ((s (xa-s-t9b !e)) (x i64)) -> i64 !e (funcall (xa-s-t9b-h s) x))\n" + "(def xa-t9b-lanes ((v (f64-vec 4)) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n" + "  (fx+ (f64-vec-len v) (fx+ (len w) (i64-vec-len b))))\n" + "(def xa-t9b-use ((s (xa-s-t9b !io)) (v xa-t9b-v4) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n" + "  (fx+ (xa-t9b-run s 1) (xa-t9b-lanes v w b)))\n")
+    ok_forms = xa_std_parse_lisp(ok_src)
+    ok_tnames = xat_collect_type_names_loop(ok_forms, None)
+    ok_tdecls = xat_map_put_list({}, ok_tnames)
+    bad_forms = xa_std_parse_lisp("(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n")
+    bad_hdr_tnames = xat_collect_type_names_loop(xa_std_parse_lisp(("(struct (xa-s-t9b-bad !io) (x i64))\n" + "(type (xa-t9b-bad-u !vec) i64)\n" + "(struct (xa-s-t9b-dup !e !e) (x i64))\n")), None)
+    ok_ar, ok_names = xat_collect_arities_loop(ok_forms, {}, None, ok_tdecls)
+    bad_ar, _bn = xat_collect_arities_loop(bad_forms, {}, None, {})
+    ok_iss = xat_static_audit(ok_forms, ok_ar)
+    ok_tr = xat_audit_tail_rec(ok_forms)
+    ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None))
+    bad_iss = xat_static_audit(bad_forms, bad_ar)
+    if (not (ok_iss is None)):
+        return ("t9b positive static issues: " + string_join(ok_iss, ", "))
+    elif (not (ok_tr is None)):
+        return ("t9b positive false non-tail: " + head(ok_tr))
+    elif (not (ok_ns is None)):
+        return ("t9b positive false ns: " + head(ok_ns))
+    elif (member("xa-s-t9b", ok_tnames) is None):
+        return "t9b dropped an effect-parameterized struct type name"
+    elif (member("xa-t9b-handler", ok_tnames) is None):
+        return "t9b dropped an effect-parameterized type alias name"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9b-run", -1), 2)):
+        return "t9b miscounted the arity of a def taking an effect-parameterized struct"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9b-lanes", -1), 3)):
+        return "t9b miscounted the arity of a def taking length-indexed vector parameters"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "make-xa-s-t9b", -1), 2)):
+        return "t9b miscounted the constructor arity of an effect-parameterized struct"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-s-t9b-h", -1), 1)):
+        return "t9b lost a field accessor of an effect-parameterized struct"
+    elif (not (bad_hdr_tnames is None)):
+        return "t9b accepted a concrete capability, uniqueness, or duplicate effect binder in a type header"
+    elif (member("xa-t9b-bad-ub:unbound:qq", bad_iss) is None):
+        return "t9b missed an unbound variable in a length-indexed vector def body"
+    else:
+        return None
+
 # Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
@@ -2610,9 +2651,14 @@ def xat_run_phase0(cfg):
                     w12_sc = xat_phase0_wave12_selfcheck()
                     t7_sc = xat_phase0_t7_selfcheck()
                     t9a_sc = xat_phase0_t9a_selfcheck()
+                    t9b_sc = xat_phase0_t9b_selfcheck()
                     obj_err = (
                         None
-                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc) or al_truthy(t9a_sc))
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc))
                         else xat_objdump_selfcheck()
                     )
                     embed_err = (
@@ -2621,6 +2667,7 @@ def xat_run_phase0(cfg):
                             al_truthy(w12_sc) or
                             al_truthy(t7_sc) or
                             al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
                             al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
                     )
@@ -2633,6 +2680,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave T7 auditor self-check: " + t7_sc)
                     elif (not (t9a_sc is None)):
                         return ("Phase 0 Wave T9A auditor self-check: " + t9a_sc)
+                    elif (not (t9b_sc is None)):
+                        return ("Phase 0 Wave T9B auditor self-check: " + t9b_sc)
                     elif al_truthy(obj_err):
                         return ("Phase 0 objdump sanity self-check: " + obj_err)
                     elif al_truthy(embed_err):

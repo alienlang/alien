@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 696 fns, 0 structs | 195 effectful]
+// [Alien pure view (go) | 697 fns, 0 structs | 195 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 package alien
 
@@ -4474,7 +4474,14 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 							return alPut(alPut(mstTr, 7, um1), 8, alWrap((ptok + 1)))
 						} else if ((depth == alWrap((bdepth + 4))) &&
 							alTruthy(isSym) &&
-							(alEqual(tok, "!unique") || alEqual(tok, "!vec") || alEqual(tok, "!map")) &&
+							(alEqual(tok, "!unique") ||
+								alEqual(tok, "!vec") ||
+								alEqual(tok, "!map") ||
+								alEqual(tok, "!i64-vec") ||
+								alEqual(tok, "!f64-vec") ||
+								alEqual(tok, "!f32-vec") ||
+								alEqual(tok, "!i32-vec") ||
+								alEqual(tok, "!u8-vec")) &&
 							(alAt(mstTr, 8) == 2)) {
 							k := alWrap((pc - 1))
 							um0 := alAt(mstTr, 7)
@@ -9804,6 +9811,9 @@ func xalXifTypListP(xs any) bool {
 }
 
 // Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
+// A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
+// 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
+// reaching the compiler's own interface validation.
 func xalXifValidMetaP(m string) bool {
 	r := tryParseLisp(m)
 	if (!(alEq(alAt(r, 0), alSym("ok")))) {
@@ -9888,12 +9898,37 @@ func xalXifValidMetaP(m string) bool {
 																(nth(2, f) < 6401000) &&
 																(alMod(alWrap((nth(2, f) - 1000)), 64) == 0))
 														} else if alEqual(h, "__xa_type_meta") {
-															return ((xalListLen(f) == 5) &&
-																stringp(nth(1, f)) &&
-																(alLen(nth(1, f)) > 0) &&
-																numberp(nth(2, f)) &&
-																(!(f64p(nth(2, f)))) &&
-																(nth(2, f) >= 0))
+															return alAnd(
+																(xalListLen(f) == 5),
+																func() any {
+																	return alAnd(
+																		stringp(nth(1, f)),
+																		func() any {
+																			return alAnd(
+																				(alLen(nth(1, f)) > 0),
+																				func() any {
+																					return alAnd(
+																						numberp(nth(2, f)),
+																						func() any {
+																							return alAnd(
+																								(!(f64p(nth(2, f)))),
+																								func() any {
+																									return alAnd(
+																										(nth(2, f) >= 0),
+																										func() any {
+																											return alAnd(xalXifStrListP(nth(3, f)), func() any { return (xalListLen(nth(3, f)) == nth(2, f)) })
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
 														} else if alEqual(h, "__xa_mod_meta") {
 															return alAnd(
 																(xalListLen(f) == 6),
@@ -15255,7 +15290,7 @@ func xalRunSelfTestT9aTypes() any {
 	stubBare := "(def bare-rest (a &rest xs) nil)"
 	stubPid := "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)"
 	stubUnion := "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)"
-	metaUnion := "(__xa_type_meta \"u\" 0 (or i64 str) nil)"
+	metaUnion := "(__xa_type_meta \"u\" 0 nil (or i64 str))"
 	srcRest := "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n"
 	srcRest2 := "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n"
 	srcRest3 := "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n"
@@ -15312,6 +15347,82 @@ func xalRunSelfTestT9aTypes() any {
 			return "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change"
 		} else if ((!alTruthy(mp1)) || (!alTruthy(mp2)) || alEqual(kp1, kp2)) {
 			return "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change"
+		} else {
+			return xalRunSelfTestT9bTypes()
+		}
+	}
+}
+
+// Verify XIF1 stub validation/serialization, XSG8 arity and uniqueness scanning, and header-key invalidation for the
+// Wave-T9B surface types: effect-parameterized struct/data/type headers and length-indexed vectors, plus a
+// real cross-unit `(type (Handler !e) ...)` alias pulled through the XIF closure by a sibling stub.
+func xalRunSelfTestT9bTypes() any {
+	stubEff := "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) nil)"
+	stubVecn := "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> (u8-vec 2) nil)"
+	stubUvecn := "(def mut ((v (!f64-vec 4)) (w (!vec i64 3))) -> (!u8-vec 2) nil)"
+	metaEff := "(__xa_type_meta \"handler\" 1 (\"!e\") (fn (i64) i64 !e))"
+	metaEffBad := "(__xa_type_meta \"handler\" 1 (fn (i64) i64 !e) nil)"
+	metaStruct := "(__xa_struct_meta \"router\" 1 ((h (fn (i64) i64 !e))))"
+	srcEff := "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) !e r)\n"
+	srcEff2 := "(def (route !e) ((r (Router !io)) (x i64)) -> (Router !e) !e r)\n"
+	srcVecn := "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n"
+	srcVecn2 := "(def lanes ((v (f64-vec 8)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n"
+	srcVecn3 := "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (fx+ 1 (f64-vec-len v)))\n"
+	srcUvecn := "(def mut ((v (!f64-vec 4)) (x i64)) -> i64 (f64-vec-len v))\n"
+	srcStruct := "(struct (Router !e) (h (fn (i64) i64 !e)))\n"
+	srcStruct2 := "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))\n"
+	xifTxt := alCat("XIF1\nT route lanes mut\n", "M ", metaEff, "\n", "M ", metaStruct, "\n", "S route 2 ", stubEff, "\n", "S lanes 2 ", stubVecn, "\n", "S mut 2 ", stubUvecn, "\n")
+	dfEff := alAt(xalScanSigs(srcEff), 0)
+	dfVecn := alAt(xalScanSigs(srcVecn), 0)
+	imapH := alPut(alPut(alPut(map[any]any{}, 0, []any{[]any{"handler"}, []any{metaEff}, nil}), 1, []any{
+		nil,
+		nil,
+		[]any{[]any{"use-h", 2, "(def (use-h !e) ((f (Handler !e)) (x i64)) -> i64 !e nil)"}},
+	}), 2, []any{nil, nil, nil})
+	ictxH := xalXifContext(imapH, 3, map[any]any{})
+	txtH := xalXifTextFor(2, bytesConcat([]any{bytesU32(5), "use-h"}), "", "", ictxH)
+	uqUvecn := alAt(xalScanSigs(srcUvecn), 8)
+	rec, perr := xalXifParse(xifTxt)
+	if alTruthy(perr) {
+		return alCat("Self-test failed: T9B interface parse: ", perr)
+	} else if (!(alTruthy(xalXifValidStubP("route", stubEff)) &&
+		alTruthy(xalXifValidStubP("lanes", stubVecn)) &&
+		alTruthy(xalXifValidStubP("mut", stubUvecn)) &&
+		alTruthy(xalXifValidMetaP(metaEff)) &&
+		alTruthy(xalXifValidMetaP(metaStruct)))) {
+		return "Self-test failed: XIF1 rejected a T9B effect-parameterized / length-indexed stub or meta"
+	} else if alTruthy(xalXifValidMetaP(metaEffBad)) {
+		return "Self-test failed: XIF1 accepted a __xa_type_meta with tparams and target swapped"
+	} else if ((stringFind(txtH, alCat("(xif-meta ", alCat(metaEff, ")")), 0) < 0) ||
+		(stringFind(txtH, "(xif-sig \"use-h\" 2 ", 0) < 0)) {
+		return "Self-test failed: XIF closure did not pull the cross-unit (type (Handler !e) ...) alias meta"
+	} else if (!((xalListLen(alAt(rec, 2)) == 3) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 0), "route") &&
+		(alAt(alHead(alAt(rec, 2)), 1) == 2) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 2), stubEff))) {
+		return "Self-test failed: XIF1 did not round-trip the T9B effect-parameterized stub"
+	} else if (!((alMapGetOr(dfEff, "route", -1) == 2) && (alMapGetOr(dfVecn, "lanes", -1) == 2))) {
+		return "Self-test failed: XSG8 sig scan miscounted (Router !e) / (f64-vec N) parameters"
+	} else if (!(alMapGetOr(uqUvecn, "mut", -1) == 1)) {
+		return "Self-test failed: XSG8 sig scan lost the unique mask of a (!f64-vec N) parameter"
+	} else {
+		ke1, me1 := xalIfaceHeaderKey(srcEff, "e1")
+		ke2, me2 := xalIfaceHeaderKey(srcEff2, "e2")
+		kv1, mv1 := xalIfaceHeaderKey(srcVecn, "v1")
+		kv2, mv2 := xalIfaceHeaderKey(srcVecn2, "v2")
+		kv3, mv3 := xalIfaceHeaderKey(srcVecn3, "v3")
+		ks1, ms1 := xalIfaceHeaderKey(srcStruct, "s1")
+		ks2, ms2 := xalIfaceHeaderKey(srcStruct2, "s2")
+		if ((!alTruthy(me1)) || (!alTruthy(me2)) || alEqual(ke1, ke2)) {
+			return "Self-test failed: xal-iface-header-key missed (Router !e) -> (Router !io) change"
+		} else if ((!alTruthy(mv1)) || (!alTruthy(mv2)) || alEqual(kv1, kv2)) {
+			return "Self-test failed: xal-iface-header-key missed (f64-vec 4) -> (f64-vec 8) change"
+		} else if (!(alTruthy(mv3) && alEqual(kv1, kv3) && (!(alEqual(kv1, "v1"))))) {
+			return "Self-test failed: xal-iface-header-key changed on a length-indexed body-only edit"
+		} else if (!alTruthy(ms1)) {
+			return "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free"
+		} else if ((!alTruthy(ms2)) || alEqual(ks1, ks2)) {
+			return "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change"
 		} else {
 			return nil
 		}

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review H2: a non-predicate builtin such as f64-vec-len must not narrow its argument to the
+;; bottom type, which used to erase the length index and let a provably out-of-range index through.
+(def bad-oob ((v (f64-vec 4))) -> f64 (if (f64-vec-len v) (f64-vec-ref v 999) 0.0))
+
+(def main () -> i64 0)

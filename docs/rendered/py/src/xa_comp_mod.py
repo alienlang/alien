@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 875 fns, 0 structs | 107 effectful]
+# [Alien pure view (python) | 877 fns, 0 structs | 107 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4236,18 +4236,53 @@ def xa_xif_params_typed_p(ps):
     else:
         return xa_xif_params_typed_p(tail(ps))
 
+# True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+# its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
+# a parameterized container.
+def xa_xif_lenvec_head_p(hs):
+    return (
+        al_equal(hs, "f64-vec") or
+        (
+            al_equal(hs, "i64-vec") or
+            (
+                al_equal(hs, "f32-vec") or
+                (
+                    al_equal(hs, "i32-vec") or
+                    (
+                        al_equal(hs, "u8-vec") or
+                        (
+                            al_equal(hs, "!f64-vec") or
+                            (
+                                al_equal(hs, "!i64-vec") or
+                                (al_equal(hs, "!f32-vec") or (al_equal(hs, "!i32-vec") or al_equal(hs, "!u8-vec")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
+# predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+def xa_xif_len_index_p(x):
+    return (numberp(x) and (al_bool((f64p(x) is None)) and al_bool((x >= 0))))
+
 # Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 # `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
 # round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 # a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 # (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-# predicate, and only the predicate mentions `result`.
+# predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
+# type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
+# genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
 def xa_xif_strip_ret_ref(rawret, fntpset):
     if (pairp(rawret) and
         al_truthy(xa_proper_list_p(rawret)) and
         pairp(tail(rawret)) and
         (tail(tail(rawret)) is None) and
-        pairp(nth(1, rawret))):
+        pairp(nth(1, rawret)) and
+        (xa_xif_len_index_p(nth(1, rawret)) is None)):
         t0 = head(rawret)
         p0 = nth(1, rawret)
         res_is_tp = (al_bool((not (fntpset is None))) and al_bool((not (xa_sb_has_p("result", fntpset) is None))))
@@ -4749,6 +4784,9 @@ def xa_xif_record_xu(name, pu, mod):
         return mod
 
 # Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+# A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
+# its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
+# `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
 def xa_xif_raw_has_param_p(stk, stypes):
     if (stk is None):
         return None
@@ -4770,6 +4808,8 @@ def xa_xif_raw_has_param_p(stk, stypes):
                 al_equal(hs, "tuple") or
                 al_equal(hs, "future") or
                 al_equal(hs, "values")):
+                return True
+            elif al_truthy(xa_xif_lenvec_head_p(hs)):
                 return True
             elif al_equal(hs, "struct"):
                 return xa_xif_raw_has_param_p(rem, stypes)
