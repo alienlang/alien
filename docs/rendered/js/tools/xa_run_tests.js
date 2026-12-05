@@ -1696,6 +1696,7 @@ function xrtCompilerModules() {
     "src/xa_acr_links.aln",
     "src/xa_acr_runtime.aln",
     "src/xa_acr_dirty_io.aln",
+    "src/xa_acr_dirty_io_pool.aln",
     "src/xa_acr_reactor.aln",
     "src/xa_acr_par.aln",
     "src/xa_acr_pass.aln",

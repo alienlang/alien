@@ -1049,6 +1049,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_acr_links",
         "xa_acr_runtime",
         "xa_acr_dirty_io",
+        "xa_acr_dirty_io_pool",
         "xa_acr_reactor",
         "xa_acr_par",
         "xa_acr_pass",
