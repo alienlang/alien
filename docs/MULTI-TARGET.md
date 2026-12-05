@@ -58,10 +58,18 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 ```
 
 Static validation rules:
-- All C symbol names and `--lib-prefix` must match `^[A-Za-z_][A-Za-z0-9_]*$`, with zero collisions across `export-c`, `extern-c`, lifecycle exports, and `main`/`_start`.
+- All C symbol names and `--lib-prefix` must match `^[A-Za-z_][A-Za-z0-9_]*$`, with zero collisions across `export-c`, `extern-c`, lifecycle exports, and `main`/`_start` (`__start` on Darwin, which prepends `_` to every symbol).
+- Reserved export names: an `export-c` name, and every lifecycle export a `--lib-prefix` generates (`<pfx>alien_*`), is rejected at compile time (`<name> is reserved: <why>`) when it
+  - starts with an internal runtime namespace the object defines its own routines under: `rt_`, `xa_`, or `acr_`;
+  - starts with `_` at all (`_foo`, `_`, `_9`, `__foo`, `_Foo`): C99 7.1.3 reserves leading-underscore file-scope identifiers, and Apple Mach-O prepends one more `_`, so `_foo` would be emitted as `__foo`;
+  - is in the `pthread_` namespace, or is a libc/libSystem symbol the Alien runtime imports;
+  - is a core libc/libm/loader name whose global definition would interpose it process-wide (`malloc`, `free`, `memcpy`, `strlen`, `exit`, `errno`, `getauxval`, `dlopen`, `printf`, `syscall`, `setjmp`, `_init`, `_fini`, and the rest of `xa-ffi-libc-reserved-p` in [`src/xa_ffi_abi.aln`](../src/xa_ffi_abi.aln)).
+  - `_start` and `main` keep their collision diagnostic (`collides with reserved symbol _start`), and `extern-c` imports are not restricted: Alien code may still call `malloc` or `getauxval`.
 - Duplicate `extern-c` declarations for the same C symbol must have identical C signatures.
 - Register-only C ABI in v1: at most 6 GPR + 8 FPR parameters on x86-64, and 8 GPR + 8 FPR parameters on AArch64.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
+
+**x86-64 host `gs:` around `extern-c` calls:** Alien code addresses its Thread Context through `gs:`, so on x86-64 a `--lib` object, and a standalone `--out-obj` program whose host set `gs:` before Alien `main` (for example in a C constructor), swap the host `gs:` base back in for the duration of every `extern-c` call (`wrgsbase`, or `arch_prctl(ARCH_SET_GS)` when the kernel or CPU lacks FSGSBASE), in the main thread and in every spawned actor thread. A standalone `--out-obj` program whose host never set `gs:` (the glibc default: x86-64 libc keeps its TLS in `fs:`) skips both swaps, so its `extern-c` calls cost the same as a plain C call, and C code called from Alien then sees the Alien Thread Context in `gs:`, which it must leave unchanged. AArch64 keeps the Thread Context in `x28` and never touches `TPIDR_EL0` around C calls.
 
 ### `!ffi` Capability & Security Boundaries
 
