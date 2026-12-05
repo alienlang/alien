@@ -13185,7 +13185,7 @@ pub fn xa_air_opt_selftest() -> Val {
         ), "l-unpriv-callrt-no-eff-forge"),
         xa_air_opt_st_check({
             let er = xa_air_opt_blks_rpo_opt(vec![], None, None);
-            (head(er).is_none() && (tail(er).len() == 0))
+            (head(er).is_none() && (xa_air_opt_rn_count(tail(er)) == 0))
         }, "rpo-empty-blocks")
     ];
     let fails = xa_air_opt_st_collect_fails(checks, None);

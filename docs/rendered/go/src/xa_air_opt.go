@@ -16060,7 +16060,7 @@ func xaAirOptSelftest() any {
 		xaAirOptStCheck(
 			func() any {
 				er := xaAirOptBlksRpoOpt([]any{}, nil, nil)
-				return ((alHead(er) == nil) && (alLen(alTail(er)) == 0))
+				return ((alHead(er) == nil) && (xaAirOptRnCount(alTail(er)) == 0))
 			}(),
 			"rpo-empty-blocks",
 		),
