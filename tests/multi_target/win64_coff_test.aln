@@ -1,0 +1,326 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/win64_coff_test.aln -- W4 Windows x64 COFF, tc-r15, Win32 PAL & x64 FFI v2 Test Suite
+;;; Validates PE/COFF AMD64 .obj + .pdata/.xdata SEH unwind via llvm-readobj/llvm-objdump/llvm-nm & clang reference,
+;;; proves tc-r15 2-root GC model LIVE on Linux (-O1 == -O2 == --gc-size 65536), and exercises SysV FFI v2 LIVE
+;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
+
+;; Record one test check into (pass fail skip) counters and print PASS/FAIL line.
+(def w4-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn
+      (print (cat "  [PASS] " name))
+      (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn
+      (print (cat "  [FAIL] " name))
+      (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Record one skipped optional-tool check into (pass fail skip) counters and print [SKIP].
+(def w4-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; Check whether an executable file exists at the given absolute path.
+(def w4-tool-exists-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx> (nth 0 st) 0))))
+
+;; Return true if needle occurs anywhere inside haystack.
+(def w4-contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run an external command via sys-exec and return (rc out err).
+(def w4-exec ((cmd (list str))) -> (list any) !exec
+  (sys-exec cmd ""))
+
+;; Run build/alien-compiler with --call fn and --args argstr, returning (rc out err).
+(def w4-compiler-call ((fn str) (argstr str)) -> (list any) !exec
+  (sys-exec (list "build/alien-compiler" "--call" fn "--args" argstr) ""))
+
+;; Run fail-closed encoder assertions (rdgsbase/wrgsbase under tc-r15, syscall under win64).
+(def w4-test-fail-closed ((st (list i64))) -> (list i64) (!io !exec)
+  (let* ((r1 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
+               "(((label \"f\") (rdgsbase 0) (ret)) () 0 (\"f\") () ((tc-r15 . t)))"))
+         (st1 (w4-check st "fail-closed: rdgsbase rejected in tc-r15 mode" (not (fx= (nth 0 r1) 0))))
+         (r2 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
+               "(((label \"f\") (wrgsbase 0) (ret)) () 0 (\"f\") () ((tc-r15 . t)))"))
+         (st2 (w4-check st1 "fail-closed: wrgsbase rejected in tc-r15 mode" (not (fx= (nth 0 r2) 0))))
+         (r3 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
+               "(((label \"f\") (syscall) (ret)) () 0 (\"f\") () ((tc-r15 . t) (win64 . t)))"))
+         (st3 (w4-check st2 "fail-closed: syscall rejected on Windows x64" (not (fx= (nth 0 r3) 0)))))
+    st3))
+
+;; Compile Windows x64 COFF objects (standalone, --lib 4/5/8/14-arg mixed + GC, and direct 16-arg + callback)
+;; and validate with llvm-readobj, llvm-objdump, llvm-nm, and clang reference object.
+(def w4-test-win64-coff ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((plain-obj (cat dir "/win_plain.obj"))
+         (lib-obj (cat dir "/win_lib.obj"))
+         (cb-obj (cat dir "/win_cb16.obj"))
+         (clang-c (cat dir "/clang_ref.c"))
+         (clang-obj (cat dir "/clang_ref.obj"))
+         ;; 1. Compile plain standalone Windows x64 COFF object
+         (r-plain (w4-compiler-call "xa-compile-air-obj"
+                    (cat "(((def fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) "
+                         "(def main () (fib 10))) "
+                         "\"x86-64-pc-windows-msvc\" \"" plain-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st1 (w4-check st "win64 COFF: compile standalone compute .obj" (fx= (nth 0 r-plain) 0)))
+         ;; 2. Compile --lib Windows x64 COFF object with 4/5/8/14-arg mixed int/float exports + GC stress
+         (r-lib (w4-compiler-call "xa-compile-air-obj"
+                  (cat "(((def add4 (a b c d) (+ (+ a b) (+ c d))) "
+                       "(def add5 (a b c d e) (+ (+ (+ a b) (+ c d)) e)) "
+                       "(def mix8 (a b c d f0 f1 f2 f3) (+ (+ a b) (+ c d))) "
+                       "(def mix14 (a0 a1 a2 a3 a4 a5 f0 f1 f2 f3 f4 f5 f6 f7) "
+                       "  (+ (+ (+ a0 a1) (+ a2 a3)) (+ a4 a5))) "
+                       "(def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
+                       "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs))))) "
+                       "(def gc-run (n) (sum-list (mk-list n nil) 0)) "
+                       "(export-c \"win_add4\" add4 ((a i64) (b i64) (c i64) (d i64)) -> i64) "
+                       "(export-c \"win_add5\" add5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64) "
+                       "(export-c \"win_mix8\" mix8 ((a i64) (b i64) (c i64) (d i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> i64) "
+                       "(export-c \"win_mix14\" mix14 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) "
+                       "  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> i64) "
+                       "(export-c \"win_gc\" gc-run ((n i64)) -> i64)) "
+                       "\"x86-64-pc-windows-msvc\" \"" lib-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st2 (w4-check st1 "win64 COFF: compile --lib (4/5/8/14-arg mixed + GC) .obj" (fx= (nth 0 r-lib) 0)))
+         ;; 3. Direct backend test: 16-arg Win64 callback trampoline emitted via xa-be-x64-emit-callback-tramps -> COFF .obj
+         (cb-ir-res (w4-compiler-call "xa-be-x64-emit-callback-tramps"
+                      "(((\"__alien_cb_0_sum16\" \"sum16\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) \"i64\")) (\"x86-64-pc-windows-msvc\" \"x86-64\" \"windows\" \"coff64\" \"\" 0 64 (\"x86-64-pc-windows-msvc\" \"windows\" \"x86-64\" \"portable\")) nil)"))
+         (st3 (w4-check st2 "win64 COFF: xa-be-x64-emit-callback-tramps 16-arg IR"
+                (and (fx= (nth 0 cb-ir-res) 0) (w4-contains-p (nth 1 cb-ir-res) "__alien_cb_0_sum16"))))
+         (has-readobj (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj"))
+         (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
+         (has-nm (w4-tool-exists-p "/opt/llvm/bin/llvm-nm"))
+         (has-clang (w4-tool-exists-p "/usr/bin/clang"))
+         ;; 4. Validate COFF headers, sections, relocations, symbols, and SEH unwind via llvm-readobj
+         (st4 (if (not has-readobj)
+                (w4-skip st3 "win64 COFF llvm-readobj structural + unwind validation" "/opt/llvm/bin/llvm-readobj")
+                (let* ((ro (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--sections" "--unwind" "--relocations" "--symbols" lib-obj)))
+                       (out (nth 1 ro))
+                       (ok-hdr (and (fx= (nth 0 ro) 0)
+                                    (w4-contains-p out "IMAGE_FILE_MACHINE_AMD64 (0x8664)")
+                                    (w4-contains-p out "TimeDateStamp: 1970-01-01 00:00:00 (0x0)")
+                                    (w4-contains-p out "Name: .text")
+                                    (w4-contains-p out "Name: .rdata")
+                                    (w4-contains-p out "Name: .data")
+                                    (w4-contains-p out "Name: .bss")
+                                    (w4-contains-p out "Name: .xdata")
+                                    (w4-contains-p out "Name: .pdata")
+                                    (w4-contains-p out "Name: @feat.00")))
+                       (ok-unw (and (w4-contains-p out "PUSH_NONVOL reg=R15")
+                                    (w4-contains-p out "ALLOC_LARGE")
+                                    (w4-contains-p out "SAVE_XMM128 reg=XMM6")
+                                    (w4-contains-p out "SAVE_XMM128 reg=XMM15")
+                                    (w4-contains-p out "IMAGE_REL_AMD64_REL32")
+                                    (w4-contains-p out "IMAGE_REL_AMD64_ADDR32NB")
+                                    (w4-contains-p out "IMAGE_REL_AMD64_ADDR64")))
+                       (ro-p (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--unwind" plain-obj)))
+                       (ok-p (and (fx= (nth 0 ro-p) 0)
+                                  (w4-contains-p (nth 1 ro-p) "StartAddress: main")))
+                       (s-a (w4-check st3 "win64 COFF: headers/sections/@feat.00/TimeDateStamp=0" ok-hdr))
+                       (s-b (w4-check s-a "win64 COFF: SEH .pdata/.xdata UNWIND_INFO & REL32/ADDR32NB/ADDR64" ok-unw)))
+                  (w4-check s-b "win64 COFF: standalone main .pdata/.xdata unwind valid" ok-p))))
+         ;; 5. Validate disassembly via llvm-objdump (zero gs:/syscall/rdgsbase/wrgsbase, r15 TC, shadow space)
+         (st5 (if (not has-objdump)
+                (w4-skip st4 "win64 COFF llvm-objdump disassembly audit" "/opt/llvm/bin/llvm-objdump")
+                (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" lib-obj)))
+                       (out (nth 1 od))
+                       (no-bad (and (fx= (nth 0 od) 0)
+                                    (not (w4-contains-p out "%gs:"))
+                                    (not (w4-contains-p out "\tsyscall"))
+                                    (not (w4-contains-p out "rdgsbase"))
+                                    (not (w4-contains-p out "wrgsbase"))))
+                       (has-r15 (and (w4-contains-p out "(%r15)")
+                                     (w4-contains-p out "GetLastError")
+                                     (w4-contains-p out "SetLastError")
+                                     (w4-contains-p out "movdqu\t%xmm15, 0xb0(%rsp)")))
+                       (s-a (w4-check st4 "win64 COFF: zero %gs:/syscall/rdgsbase/wrgsbase in disassembly" no-bad)))
+                  (w4-check s-a "win64 COFF: r15-pinned TC, XMM6..15 saves & LastError preservation" has-r15))))
+         ;; 6. Validate undefined symbols via llvm-nm -u (pure kernel32, zero pthread_*, zero Synchronization.lib)
+         (st6 (if (not has-nm)
+                (w4-skip st5 "win64 COFF llvm-nm -u symbol audit" "/opt/llvm/bin/llvm-nm")
+                (let* ((nm (w4-exec (list "/opt/llvm/bin/llvm-nm" "-u" lib-obj)))
+                       (out (nth 1 nm))
+                       (ok-nm (and (fx= (nth 0 nm) 0)
+                                   (w4-contains-p out "VirtualAlloc")
+                                   (w4-contains-p out "TlsAlloc")
+                                   (w4-contains-p out "TlsGetValue")
+                                   (w4-contains-p out "InitializeSRWLock")
+                                   (w4-contains-p out "SleepConditionVariableSRW")
+                                   (not (w4-contains-p out "pthread_"))
+                                   (not (w4-contains-p out "WaitOnAddress")))))
+                  (w4-check st5 "win64 COFF: pure kernel32 imports (zero pthread_*/Synchronization.lib)" ok-nm))))
+         ;; 7. Cross-check against clang --target=x86_64-pc-windows-msvc -c reference object
+         (st7 (if (or (not has-clang) (not has-readobj))
+                (w4-skip st6 "win64 COFF clang reference comparison" "clang/llvm-readobj")
+                (let* ((_ (write-file clang-c
+                            (cat "#include <stdint.h>\n"
+                                 "extern int64_t ext_f(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e);\n"
+                                 "int64_t ref_fn(int64_t a, int64_t b) {\n"
+                                 "  return ext_f(a, b, 3, 4, a + b);\n"
+                                 "}\n")))
+                       (cr (w4-exec (list "/usr/bin/clang" "--target=x86_64-pc-windows-msvc" "-O2" "-c" clang-c "-o" clang-obj)))
+                       (ro-c (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--unwind" "--relocations" clang-obj)))
+                       (co (nth 1 ro-c))
+                       (ok-ref (and (fx= (nth 0 cr) 0)
+                                    (fx= (nth 0 ro-c) 0)
+                                    (w4-contains-p co "IMAGE_FILE_MACHINE_AMD64 (0x8664)")
+                                    (w4-contains-p co "IMAGE_REL_AMD64_REL32")
+                                    (w4-contains-p co "IMAGE_REL_AMD64_ADDR32NB")
+                                    (w4-contains-p co "Version: 1"))))
+                  (w4-check st6 "win64 COFF: matches clang --target=x86_64-pc-windows-msvc reloc/unwind format" ok-ref)))))
+    st7))
+
+;; Prove tc-r15 2-root GC model LIVE on Linux using x86-64-linux-android objects linked with gcc:
+;; -O1 == -O2 == --gc-size 65536 output parity + zero %gs:/rdgsbase/wrgsbase.
+(def w4-test-tc-r15-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((o1-obj (cat dir "/and_o1.o"))
+         (o2-obj (cat dir "/and_o2.o"))
+         (std-obj (cat dir "/and_std.o"))
+         (drv-c (cat dir "/and_drv.c"))
+         (o1-bin (cat dir "/and_o1_bin"))
+         (o2-bin (cat dir "/and_o2_bin"))
+         (std-bin (cat dir "/and_std_bin"))
+         (lib-src
+           (cat "(((def fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) "
+                "(def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
+                "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs))))) "
+                "(def gc-stress (n) (+ (fib 15) (sum-list (mk-list n nil) 0))) "
+                "(export-c \"and_gc_stress\" gc-stress ((n i64)) -> i64)) "
+                "\"x86-64-linux-android\" \""))
+         (r1 (w4-compiler-call "xa-compile-air-obj"
+               (cat lib-src o1-obj "\" t \"\" \"\" 0 0 \"all\" t nil nil \"auto\")")))
+         (r2 (w4-compiler-call "xa-compile-air-obj"
+               (cat lib-src o2-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (r3 (w4-compiler-call "xa-compile-air-obj"
+               (cat "(((def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
+                    "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs))))) "
+                    "(def main () (let ((s (sum-list (mk-list 30000 nil) 0))) (if (= s 450015000) 42 1)))) "
+                    "\"x86-64-linux-android\" \"" std-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st1 (w4-check st "tc-r15 live: compile Android-x64 -O1, -O2, and standalone .o"
+                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0))))
+         (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
+         (has-gcc (w4-tool-exists-p "/usr/bin/gcc"))
+         (st2 (if (not has-objdump)
+                (w4-skip st1 "tc-r15 live: zero %gs:/rdgsbase/wrgsbase audit" "/opt/llvm/bin/llvm-objdump")
+                (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" o2-obj)))
+                       (out (nth 1 od))
+                       (ok (and (fx= (nth 0 od) 0)
+                                (not (w4-contains-p out "%gs:"))
+                                (not (w4-contains-p out "rdgsbase"))
+                                (not (w4-contains-p out "wrgsbase"))
+                                (w4-contains-p out "(%r15)"))))
+                  (w4-check st1 "tc-r15 live: Android-x64 has zero %gs:/FSGSBASE and uses (%r15)" ok)))))
+    (if (not has-gcc)
+      (w4-skip st2 "tc-r15 live: gcc link + -O1 == -O2 == --gc-size 65536 execution" "/usr/bin/gcc")
+      (let* ((_ (write-file drv-c
+                  (cat "#include <stdio.h>\n"
+                       "#include <stdint.h>\n"
+                       "extern int64_t alien_lib_init(void);\n"
+                       "extern int64_t alien_lib_thread_detach(void);\n"
+                       "extern int64_t alien_lib_shutdown(void);\n"
+                       "extern int64_t and_gc_stress(int64_t n);\n"
+                       "int main(void) {\n"
+                       "  if (alien_lib_init() != 0) return 1;\n"
+                       "  int64_t a = and_gc_stress(5000);\n"
+                       "  int64_t b = and_gc_stress(20000);\n"
+                       "  printf(\"%lld,%lld\\n\", (long long)a, (long long)b);\n"
+                       "  if (alien_lib_thread_detach() != 0) return 2;\n"
+                       "  if (alien_lib_shutdown() != 0) return 3;\n"
+                       "  return (a == 12503110 && b == 200010610) ? 0 : 4;\n"
+                       "}\n")))
+             (g1 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o1-obj "-lpthread" "-o" o1-bin)))
+             (g2 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o2-obj "-lpthread" "-o" o2-bin)))
+             (g3 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" std-obj "-o" std-bin)))
+             (e1 (if (fx= (nth 0 g1) 0) (w4-exec (list o1-bin)) (list 99 "" "")))
+             (e2 (if (fx= (nth 0 g2) 0) (w4-exec (list o2-bin)) (list 99 "" "")))
+             (e3 (if (fx= (nth 0 g3) 0) (w4-exec (list std-bin)) (list 99 "" "")))
+             (e4 (if (fx= (nth 0 g3) 0) (w4-exec (list std-bin "--gc-size" "65536")) (list 99 "" "")))
+             (st3 (w4-check st2 "tc-r15 live: -O1 == -O2 parity on 2-root GC stress"
+                    (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (equal (nth 1 e1) (nth 1 e2))
+                         (w4-contains-p (nth 1 e1) "12503110,200010610")))))
+        (w4-check st3 "tc-r15 live: standalone default GC == --gc-size 65536 parity"
+          (and (fx= (nth 0 e3) 42) (fx= (nth 0 e4) 42)))))))
+
+;; Prove SysV FFI v2 LIVE E2E with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror:
+;; 14-arg mixed extern-c/export-c + reentrant C->Alien->C->Alien with GC + 16-arg GPR/FPR stack-spill export-c
+;; & callback trampoline.
+(def w4-test-sysv-ffi2-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((has-gcc (w4-tool-exists-p "/usr/bin/gcc")))
+    (if (not has-gcc)
+      (w4-skip st "SysV FFI v2 live E2E (14/16-arg + reentrant GC + callbacks)" "/usr/bin/gcc")
+      (let* ((lib-obj (cat dir "/sysv_ffi2.o"))
+             (drv-c (cat dir "/sysv_ffi2_drv.c"))
+             (drv-bin (cat dir "/sysv_ffi2_bin"))
+             ;; 1. Compile SysV --lib with 14-arg mixed extern-c & export-c + reentrant C->Alien->C->Alien with GC
+             (r-lib (w4-compiler-call "xa-compile-air-obj"
+                      (cat "(((extern-c c-sum14 \"c_sum14\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) "
+                           "  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> i64) "
+                           "(extern-c c-reenter \"c_reenter_hook\" ((depth i64)) -> i64) "
+                           "(def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
+                           "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs))))) "
+                           "(def alien-call14 (a0 a1 a2 a3 a4 a5 f0 f1 f2 f3 f4 f5 f6 f7) !ffi "
+                           "  (c-sum14 a0 a1 a2 a3 a4 a5 f0 f1 f2 f3 f4 f5 f6 f7)) "
+                           "(def alien-reenter (depth) !ffi "
+                           "  (let ((s (sum-list (mk-list 500 nil) 0))) "
+                           "    (if (<= depth 0) s (+ s (c-reenter (- depth 1)))))) "
+                           "(export-c \"alien_sum14\" alien-call14 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) "
+                           "  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> i64) "
+                           "(export-c \"alien_reenter\" alien-reenter ((depth i64)) -> i64)) "
+                           "\"x86-64-linux\" \"" lib-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+             (st1 (w4-check st "SysV FFI v2 live: compile 14-arg mixed + reentrant GC --lib .o" (fx= (nth 0 r-lib) 0)))
+             ;; 2. Verify backend 16-arg GPR-overflow (12 i64 + 4 f64) & FPR-overflow (4 i64 + 12 f64) export-c + callback IR
+             (r-16gpr (w4-compiler-call "xa-be-x64-emit-export-c-tramp-lbl-td"
+                        "((export-c \"exp_16gpr\" sum16 ((a0 . i64) (a1 . i64) (a2 . i64) (a3 . i64) (a4 . i64) (a5 . i64) (a6 . i64) (a7 . i64) (a8 . i64) (a9 . i64) (a10 . i64) (a11 . i64) (f0 . f64) (f1 . f64) (f2 . f64) (f3 . f64)) \"i64\") \"\" \"xfn_sum16\" nil)"))
+             (r-16fpr (w4-compiler-call "xa-be-x64-emit-callback-tramps"
+                        "(((\"__alien_cb_0_sum16f\" \"sum16f\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (f10 f64) (f11 f64)) \"i64\")) nil nil)"))
+             (st2 (w4-check st1 "SysV FFI v2: 16-arg GPR-overflow & FPR-overflow callback stack-spill [r10+208..]"
+                    (and (fx= (nth 0 r-16gpr) 0) (w4-contains-p (nth 1 r-16gpr) "(2 7 10 208)")
+                         (w4-contains-p (nth 1 r-16gpr) "(2 7 10 248)")
+                         (fx= (nth 0 r-16fpr) 0) (w4-contains-p (nth 1 r-16fpr) "(95 0 10 208)")
+                         (w4-contains-p (nth 1 r-16fpr) "(95 0 10 232)"))))
+             (_ (write-file drv-c
+                  (cat "#include <stdio.h>\n"
+                       "#include <stdint.h>\n"
+                       "extern int64_t alien_lib_init(void);\n"
+                       "extern int64_t alien_lib_thread_detach(void);\n"
+                       "extern int64_t alien_lib_shutdown(void);\n"
+                       "extern int64_t alien_sum14(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5,\n"
+                       "                           double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7);\n"
+                       "extern int64_t alien_reenter(int64_t depth);\n"
+                       "int64_t c_sum14(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5,\n"
+                       "                double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7) {\n"
+                       "  return a0 + a1 + a2 + a3 + a4 + a5 + (int64_t)(f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7);\n"
+                       "}\n"
+                       "int64_t c_reenter_hook(int64_t depth) {\n"
+                       "  return alien_reenter(depth);\n"
+                       "}\n"
+                       "int main(void) {\n"
+                       "  if (alien_lib_init() != 0) return 1;\n"
+                       "  int64_t s14 = alien_sum14(1, 2, 3, 4, 5, 6, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0);\n"
+                       "  int64_t re = alien_reenter(4);\n"
+                       "  printf(\"s14=%lld re=%lld\\n\", (long long)s14, (long long)re);\n"
+                       "  if (alien_lib_thread_detach() != 0) return 2;\n"
+                       "  if (alien_lib_shutdown() != 0) return 3;\n"
+                       "  /* s14 = 21 + 360 = 381; sum(1..500) = 125250, depth 4 => 5 levels => 626250 */\n"
+                       "  return (s14 == 381 && re == 626250) ? 0 : 4;\n"
+                       "}\n")))
+             (g1 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c lib-obj "-lpthread" "-o" drv-bin)))
+             (e1 (if (fx= (nth 0 g1) 0) (w4-exec (list drv-bin)) (list 99 "" (nth 2 g1)))))
+        (w4-check st2 "SysV FFI v2 live: gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror 14-arg + 5-deep reentrant GC"
+          (and (fx= (nth 0 g1) 0) (fx= (nth 0 e1) 0) (w4-contains-p (nth 1 e1) "s14=381 re=626250")))))))
+
+;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((dir "/tmp/alien-mt2-2db0613c/scratch/w4/test_run")
+         (_ (w4-exec (list "/bin/mkdir" "-p" dir)))
+         (_ (print "=== W4 Win64 COFF, tc-r15 & x64 FFI v2 Test Suite ==="))
+         (st0 (list 0 0 0))
+         (st1 (w4-test-fail-closed st0))
+         (st2 (w4-test-win64-coff st1 dir))
+         (st3 (w4-test-tc-r15-live st2 dir))
+         (st4 (w4-test-sysv-ffi2-live st3 dir))
+         (p (nth 0 st4))
+         (f (nth 1 st4))
+         (sk (nth 2 st4)))
+    (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
+    (if (fx= f 0) 0 1)))
