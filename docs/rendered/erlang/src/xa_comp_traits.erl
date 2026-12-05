@@ -9386,7 +9386,11 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-read-u8") orelse
                     (Nm =:= "ffi-write-u8") orelse
                     (Nm =:= "ffi-memcpy") orelse
+                    (Nm =:= "ffi-copy-at") orelse
                     (Nm =:= "ffi-memset") orelse
+                    (Nm =:= "ffi-find-json-special") orelse
+                    (Nm =:= "ffi-skip-json-ws") orelse
+                    (Nm =:= "ffi-span-eq") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse
