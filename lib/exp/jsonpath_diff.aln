@@ -1,0 +1,125 @@
+;;; Internal to exp.jsonpath. Structural comparison helpers, diff interning, and bounded LCS over interned IDs.
+
+(module exp.jsonpath_diff
+  (export keys-in? vec-range Intern intern-new fresh-id
+          intern-key intern-str intern-big big-fixnum? keys-missing
+          array-edits diff-nest-msg)
+  (import exp.jsonpath_lex :as lex)
+
+  ;; True when every name in ks is a member of m.
+  (def- (keys-in? a) ((ks (list str)) (m (map str a))) -> bool
+    (cond
+      ((null ks) t)
+      ((has m (car ks)) (keys-in? (cdr ks) m))
+      (t nil)))
+
+  ;; Prepends the elements xs[lo, hi) in order to tail.
+  (def- (vec-range a) ((xs (vec a)) (lo i64) (hi i64) (tail (list a))) -> (list a)
+    (if (fx<= hi lo) tail (vec-range xs lo (fx- hi 1) (cons (at xs (fx- hi 1)) tail))))
+
+  ;; Hash-consing table of one diff step: strings, JBig digits and structural keys map to dense ids, so identical values
+  ;; share an id and no value's text is ever built (a container key lists only the ids of its children).
+  (struct Intern (strs (map str i64)) (bigs (map str i64)) (keys (map str i64)) (next i64))
+
+  ;; Empty interning table.
+  (def- intern-new () -> Intern
+    (make-intern (map) (map) (map) 0))
+
+  ;; A fresh id, equal to no other value (NaN, and containers with more than 65,536 children).
+  (def- fresh-id ((tab Intern)) -> (values i64 Intern)
+    (values (intern-next tab) (intern-with-next tab (fx+ (intern-next tab) 1))))
+
+  ;; Id of a structural key.
+  (def- intern-key ((k str) (tab Intern)) -> (values i64 Intern)
+    (let ((ks (intern-keys tab)))
+      (if (has ks k)
+        (values (get ks k) tab)
+        (values (intern-next tab) (make-intern (intern-strs tab) (intern-bigs tab) (put ks k (intern-next tab)) (fx+ (intern-next tab) 1))))))
+
+  ;; Id of a string value or member name (the string itself is the key, never copied).
+  (def- intern-str ((x str) (tab Intern)) -> (values i64 Intern)
+    (let ((ss (intern-strs tab)))
+      (if (has ss x)
+        (values (get ss x) tab)
+        (values (intern-next tab) (make-intern (put ss x (intern-next tab)) (intern-bigs tab) (intern-keys tab) (fx+ (intern-next tab) 1))))))
+
+  ;; Id of JBig digits that do not denote a fixnum.
+  (def- intern-big ((d str) (tab Intern)) -> (values i64 Intern)
+    (let ((bs (intern-bigs tab)))
+      (if (has bs d)
+        (values (get bs d) tab)
+        (values (intern-next tab) (make-intern (intern-strs tab) (put bs d (intern-next tab)) (intern-keys tab) (fx+ (intern-next tab) 1))))))
+
+  ;; True when JBig text d is valid and denotes a fixnum (so it is identical to a JInt).
+  (def- big-fixnum? ((d str)) -> bool
+    (and (fx<= (len d) 20) (lex/big-text-ok? d)
+         (let ((v (int d))) (and (>= v (- -1 (lex/fix-max))) (<= v (lex/fix-max))))))
+
+  ;; Names in ks (in order) that are not members of m.
+  (def- (keys-missing a) ((ks (list str)) (m (map str a)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) (reverse acc))
+      ((has m (car ks)) (keys-missing (cdr ks) m acc))
+      (t (keys-missing (cdr ks) m (cons (car ks) acc)))))
+
+  ;; Reports that the diff's container nesting cap has been reached.
+  (def- diff-nest-msg () -> str
+    "jsonpath: diff nesting exceeds 1024 levels")
+
+  ;; Returns the shared prefix and edit codes for the middle; cap LCS at four million cells.
+  (def- array-edits ((a i64-vec) (b i64-vec)) -> (values i64 (list i64))
+    (let* ((n (len a))
+           (m (len b))
+           (pre (common-prefix a b 0 n m))
+           (suf (common-suffix a b 0 (fx- n pre) (fx- m pre) n m))
+           (n2 (fx- (fx- n pre) suf))
+           (m2 (fx- (fx- m pre) suf)))
+      (values pre
+        (if (and (fx> n2 0) (fx> m2 0) (fx<= (fx* (fx+ n2 1) (fx+ m2 1)) 4000000))
+          (lcs-codes a b pre n2 m2)
+          (append (repeat-code 1 n2 nil) (repeat-code 2 m2 nil))))))
+
+  ;; Length of the common prefix of a[0, n) and b[0, m) starting at i.
+  (def- common-prefix ((a i64-vec) (b i64-vec) (i i64) (n i64) (m i64)) -> i64
+    (if (and (fx< i n) (fx< i m) (fx= (i64-vec-ref a i) (i64-vec-ref b i))) (common-prefix a b (fx+ i 1) n m) i))
+
+  ;; Length k of the common suffix, bounded by the lengths na and nb left after the prefix.
+  (def- common-suffix ((a i64-vec) (b i64-vec) (k i64) (na i64) (nb i64) (n i64) (m i64)) -> i64
+    (if (and (fx< k na) (fx< k nb) (fx= (i64-vec-ref a (fx- (fx- n 1) k)) (i64-vec-ref b (fx- (fx- m 1) k))))
+      (common-suffix a b (fx+ k 1) na nb n m)
+      k))
+
+  ;; List of k copies of code c prepended to acc.
+  (def- repeat-code ((c i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0) acc (repeat-code c (fx- k 1) (cons c acc))))
+
+  ;; Edit codes (0 keep, 1 remove a-element, 2 add b-element) of an LCS of a[off, off+n) and b[off, off+m).
+  (def- lcs-codes ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64)) -> (list i64)
+    (let ((tab (lcs-fill a b off n m (fx- n 1) (fx- m 1) (i64-vec-make (fx* (fx+ n 1) (fx+ m 1)) 0))))
+      (reverse (lcs-walk a b off n m tab 0 0 nil))))
+
+  ;; Fills tab[i * (m + 1) + j] with the LCS length of a[off+i, off+n) and b[off+j, off+m), bottom-right first.
+  (def- lcs-fill ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (i i64) (j i64) (tab !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< i 0) tab)
+      ((fx< j 0) (lcs-fill a b off n m (fx- i 1) (fx- m 1) tab))
+      (t
+       (let* ((w (fx+ m 1))
+              (k (fx+ (fx* i w) j))
+              (v (if (fx= (i64-vec-ref a (fx+ off i)) (i64-vec-ref b (fx+ off j)))
+                   (fx+ (i64-vec-ref tab (fx+ k (fx+ w 1))) 1)
+                   (let ((down (i64-vec-ref tab (fx+ k w)))
+                         (right (i64-vec-ref tab (fx+ k 1))))
+                     (if (fx>= down right) down right)))))
+         (lcs-fill a b off n m i (fx- j 1) (i64-vec-set tab k v))))))
+
+  ;; Reads an edit script off the filled table from (i, j), consing codes onto acc in reverse.
+  (def- lcs-walk ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (tab i64-vec) (i i64) (j i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((and (fx>= i n) (fx>= j m)) acc)
+      ((fx>= i n) (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))
+      ((fx>= j m) (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
+      ((fx= (i64-vec-ref a (fx+ off i)) (i64-vec-ref b (fx+ off j))) (lcs-walk a b off n m tab (fx+ i 1) (fx+ j 1) (cons 0 acc)))
+      ((fx>= (i64-vec-ref tab (fx+ (fx* (fx+ i 1) (fx+ m 1)) j)) (i64-vec-ref tab (fx+ (fx* i (fx+ m 1)) (fx+ j 1))))
+       (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
+      (t (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc))))))

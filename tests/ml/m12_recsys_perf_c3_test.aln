@@ -196,8 +196,32 @@
 ;; Gate 0: --caps none --no-shake purity probe
 ;; ---------------------------------------------------------------------------
 
+;; Collects lib/exp/ml/recsys_serve*.aln: the public module plus every internal helper sub-module it imports.
+(def- recsys-serve-sources ((names (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) (reverse acc))
+    ((and (strx/starts-with (car names) "recsys_serve") (strx/ends-with (car names) ".aln"))
+     (recsys-serve-sources (cdr names) (cons (cat "lib/exp/ml/" (car names)) acc)))
+    (t (recsys-serve-sources (cdr names) acc))))
+
+;; Returns t iff x is equal to an element of xs.
+(def- has-str-p ((xs (list str)) (x str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) t)
+    (t (has-str-p (cdr xs) x))))
+
+;; Asserts no file in paths contains a !dyn annotation, returning the number of files checked.
+(def- assert-no-dyn ((paths (list str)) (n i64)) -> i64 (!fs-ro !try)
+  (if (null paths)
+    n
+    (progn
+      (assert-true (cat (car paths) " has 0 !dyn") (fx< (string-find (read-file (car paths)) "!dyn" 0) 0))
+      (assert-no-dyn (cdr paths) (fx+ n 1)))))
+
 ;; Compiles and runs a probe calling every new entry point of exp.ml.recsys_serve (and exp.ml.serve_pool)
-;; under --caps none --no-shake, and checks both modules carry zero !dyn annotations.
+;; under --caps none --no-shake, and checks recsys_serve (with all its recsys_serve_*.aln helper sub-modules)
+;; and serve_pool carry zero !dyn annotations.
 (def- gate0 ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmpdir "caps_c3_probe.aln"))
          (bin (sh/path-join tmpdir "caps_c3_probe"))
@@ -223,9 +247,12 @@
          (_c (assert-eq (cat "caps-none --no-shake compile: " (at rc 2)) 0 (at rc 0)))
          (rr (sh/exec-cmd (list bin "--call" "main") ""))
          (_r (assert-eq (cat "caps-none probe run: " (at rr 2)) 0 (at rr 0))))
-    (assert-true "recsys_serve.aln has 0 !dyn" (fx< (string-find (read-file "lib/exp/ml/recsys_serve.aln") "!dyn" 0) 0))
+    (let ((srcs (recsys-serve-sources (sys-readdir "lib/exp/ml") nil)))
+      (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/exp/ml/recsys_serve.aln"))
+      (assert-true "recsys_serve helper sub-modules are scanned" (fx> (assert-no-dyn srcs 0) 1)))
     (assert-true "serve_pool.aln has 0 !dyn" (fx< (string-find (read-file "lib/exp/ml/serve_pool.aln") "!dyn" 0) 0))
-    (print "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn")
+    (print (cat "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn"
+                " (recsys_serve*.aln incl. helper sub-modules)"))
     t))
 
 ;; ---------------------------------------------------------------------------
