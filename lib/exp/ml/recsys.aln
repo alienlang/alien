@@ -1398,7 +1398,10 @@
                              (q3 (ten/t-reshape (ten/t-contiguous q-raw) (list bs h dq)))
                              (k3 (ten/t-reshape (ten/t-contiguous k-raw) (list bs h dq)))
                              (v3 (ten/t-reshape (ten/t-contiguous v-raw) (list bs h dv)))
-                             (av3 (ops/t-hstu-attn q3 k3 v3 offs fast-bias 1.0 0 (hstucfg-causal-p cfg) s)))
+                             ;; CR1-W7 begin
+                             (av3 (ops/t-hstu-attn q3 k3 v3 offs fast-bias 1.0 0 (hstucfg-causal-p cfg) s))
+                             ;; CR1-W7 end
+                             )
                         (ten/t-reshape av3 (list b s hdv)))
                       (let* ((v (ten/t-transpose (ten/t-reshape (ten/t-contiguous v-raw) (list b s h dv)) 1 2))
                              (q (ten/t-transpose (ten/t-reshape (ten/t-contiguous q-raw) (list b s h dq)) 1 2))
@@ -1532,6 +1535,17 @@
   (def- hstu-jagged-trunc-mask ((offsets ten/Tensor) (l i64) (max-s i64)) -> ten/Tensor
     (ops/t-padded-to-jagged (ops/t-jagged-to-padded (ten/tensor-ones (list l 1) 'f32) offsets max-s 0.0)
                             offsets l))
+
+  ;; Runs the no-bias jagged stack for daemon or lazy offsets that may hold segments longer than max-s.
+  ;; Rows the padded path truncates are zeroed before layer 0 and after the last layer by selection (never
+  ;; by multiplying with 0), so Inf/NaN in a truncated row cannot reach the outputs, loss or gradients.
+  (def- hstu-jagged-trunc-forward ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
+                                   (jagged-x ten/Tensor) (offsets ten/Tensor) (l i64) (max-s i64)) -> ten/Tensor
+    (let* ((valid (ops/t-gt (hstu-jagged-trunc-mask offsets l max-s) (ten/tensor-full '() 'f32 0.0)))
+           (zeros (ten/tensor-zeros (ten/tensor-shape jagged-x) 'f32))
+           (x0 (ops/t-where valid jagged-x zeros))
+           (y (hstu-jagged-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) x0 offsets nil)))
+      (ops/t-where valid y zeros)))
   ;; CR1-W7 end
 
   ;; CR1-W7 begin
@@ -1539,9 +1553,11 @@
   ;; every layer on the jagged rows with fused attention over the real offsets (no padding); anything else
   ;; (attn-mask, non-causal, qk-dim != v-dim, B = 0, other bias shapes) goes through
   ;; jagged_to_padded/padded_to_jagged. Host offsets with a segment longer than max_seq_len (truncated by the
-  ;; padded path) or offsets[0] != 0 / offsets[B] != L also take the padded path. For daemon or lazy offsets
-  ;; the no-bias fused result is multiplied by the truncation row mask (exact padded semantics, causal rows
-  ;; below max_seq_len never see truncated keys); with a bias the fused op fails closed on such offsets.
+  ;; padded path) or offsets[0] != 0 / offsets[B] != L also take the padded path. Daemon or lazy offsets
+  ;; must satisfy offsets[0] = 0 and offsets[B] = L (the fused op fails closed otherwise, bias or not). With
+  ;; them and no bias, truncated rows are zeroed by selection before and after the stack (exact padded
+  ;; semantics, causal rows below max_seq_len never see truncated keys); with a bias the fused op fails
+  ;; closed on segments longer than max_seq_len.
   ;; CR1-W7 end
   (def hstu-jagged-forward ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                             (jagged-x ten/Tensor) (offsets ten/Tensor)
@@ -1556,10 +1572,9 @@
                         (hstu-jagged-fast-p cfg jagged-x offsets rel-bias-opt fast-bias attn-mask-opt)))
            (hmax (if fast-p (hstu-host-offsets-max offsets l ml) 0)))
       (if (and fast-p (fx<= hmax ml))
-        (let ((y (hstu-jagged-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) jagged-x offsets fast-bias)))
-          (if (and (null fast-bias) (fx< hmax 0))
-            (ops/t-mul y (hstu-jagged-trunc-mask offsets l ml))
-            y))
+        (if (and (null fast-bias) (fx< hmax 0))
+          (hstu-jagged-trunc-forward cfg params prefix jagged-x offsets l ml)
+          (hstu-jagged-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) jagged-x offsets fast-bias))
         ;; CR1-W7 end
         (let* ((padded (ops/t-jagged-to-padded jagged-x offsets ml 0.0))
                (out-pad (hstu-stack-fwd cfg params prefix padded rel-bias-opt attn-mask-opt)))
