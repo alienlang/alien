@@ -31,12 +31,13 @@
 ;; Pure Lean source scanning
 ;; ---------------------------------------------------------------------------
 
-;; True for bytes that may continue a Lean identifier (ASCII alnum, `_`, `'`, `!`, `?`, `.`, or any UTF-8 byte).
+;; True for bytes that may continue a Lean name component (ASCII alnum, `_`, `'`, `!`, `?`, or any UTF-8 byte).
+;; `.` is a boundary, so dotted escape hatches such as `Lean.ofReduceBool` or `_root_.sorry` are still caught.
 (def- ident-byte-p ((b i64)) -> bool
   (or (and (fx>= b 48) (fx<= b 57))
       (and (fx>= b 65) (fx<= b 90))
       (and (fx>= b 97) (fx<= b 122))
-      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx= b 46) (fx>= b 128)))
+      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
 
 ;; Skip a nested `/- ... -/` block comment starting after its opener; returns the index after the closer.
 (def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
@@ -102,15 +103,29 @@
                      (fx+ acc 1)
                      acc))))
 
-;; Names declared by lines that start with `theorem `, in source order.
+;; Drop leading declaration modifiers and attributes (`private`, `protected`, `noncomputable`, `@[...]`).
+(def- skip-modifiers ((ws (list str))) -> (list str)
+  (cond
+    ((null ws) nil)
+    ((or (equal (car ws) "private") (equal (car ws) "protected") (equal (car ws) "noncomputable")
+         (s/starts-with (car ws) "@["))
+     (skip-modifiers (cdr ws)))
+    (t ws)))
+
+;; Declared name when a code line declares a `theorem` or `lemma` (after any modifiers), else nil.
+(def- decl-name ((ln str)) -> (? str)
+  (let ((ws (skip-modifiers (s/split-ws (s/trim ln)))))
+    (if (and (pairp ws) (pairp (cdr ws))
+             (or (equal (car ws) "theorem") (equal (car ws) "lemma")))
+      (car (cdr ws))
+      nil)))
+
+;; Names of every `theorem` / `lemma` declared in comment-stripped code lines, in source order.
 (def- theorem-names ((lines (list str)) (acc (list str))) -> (list str)
   (if (null lines)
     (reverse acc)
-    (let ((ln (car lines)))
-      (if (s/starts-with ln "theorem ")
-        (let ((ws (s/split-ws ln)))
-          (theorem-names (cdr lines) (if (pairp (cdr ws)) (cons (car (cdr ws)) acc) acc)))
-        (theorem-names (cdr lines) acc)))))
+    (let ((nm (decl-name (car lines))))
+      (theorem-names (cdr lines) (if (null nm) acc (cons nm acc))))))
 
 ;; The first `namespace X` name in the module, or "" when absent.
 (def- namespace-of ((lines (list str))) -> str
@@ -153,7 +168,7 @@
      (let* ((i (fx+ (s/index-of ln "[") 1))
             (j (s/index-of ln "]"))
             (items (if (fx> j i) (s/split-str (sub ln i j) ", ") nil)))
-       (std-axioms-p items)))
+       (and (fx> j i) (std-axioms-p items))))
     (t nil)))
 
 ;; Count report lines and reject any line that is neither a standard-axiom report nor blank.
@@ -181,11 +196,10 @@
     (cons (check (cat path " exists") nil "missing" tally) 0)
     (let* ((src (read-file path))
            (code (strip-lean src))
-           (lines (s/split-lines src))
-           (names (theorem-names lines nil))
+           (names (theorem-names (s/split-lines code) nil))
            (n-thm (len names))
-           (bad-words (list "sorry" "admit" "axiom" "native_decide" "unsafe" "implemented_by"
-                            "extern" "ofReduceBool" "import"))
+           (bad-words (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "unsafe" "partial"
+                            "implemented_by" "extern" "ofReduceBool" "trustCompiler" "import"))
            (hits (forbidden-hits code bad-words ""))
            (dashes (count-em-dash src 0 0))
            (t1 (check (cat path " has 0 sorry/admit/axiom/native_decide/unsafe/import in code")
@@ -198,9 +212,9 @@
 ;; Run `lean` on one module (zero diagnostics) and audit `#print axioms` for every theorem.
 (def- lean-audit ((lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((src (read-file path))
-         (lines (s/split-lines src))
-         (names (theorem-names lines nil))
-         (ns (namespace-of lines))
+         (code-lines (s/split-lines (strip-lean src)))
+         (names (theorem-names code-lines nil))
+         (ns (namespace-of code-lines))
          (r (sh/exec-timeout (lean-timeout-secs) nil (list lean path) ""))
          (diag (s/trim (cat (at r 1) (at r 2))))
          (t1 (check (cat "lean " path " (0 errors, 0 warnings)")
@@ -246,15 +260,17 @@
                     (fx>= total (min-total-theorems)) (str total) (car st)))
          (self-dashes (if (sh/file-p self) (count-em-dash (read-file self) 0 0) 0))
          (t2 (check (cat self " has 0 em dashes") (fx= self-dashes 0) (str self-dashes) t1))
+         (lean-flag (not (null (member "--lean" args))))
          (lean-arg (flag-value args "--lean"))
          (lean
            (cond
-             ((null lean-arg) (sh/find-lean))
-             ((sh/exec-p lean-arg) lean-arg)
-             (t nil)))
+             (lean-flag (if (and (not (null lean-arg)) (sh/exec-p lean-arg)) lean-arg nil))
+             (t (sh/find-lean))))
          (t3 (cond
-              ((and (not (null lean-arg)) (null lean))
-               (check (cat "--lean " lean-arg) nil "not an executable file" t2))
+              ((and lean-flag (null lean-arg))
+               (check "--lean" nil "missing path argument" t2))
+              ((and lean-flag (null lean))
+               (check (cat "--lean " (if (null lean-arg) "" lean-arg)) nil "not an executable file" t2))
               ((null lean)
                (progn
                  (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")

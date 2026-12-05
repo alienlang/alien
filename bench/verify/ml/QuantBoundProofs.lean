@@ -497,8 +497,18 @@ theorem q4_offset_fits (n ng halfG row g i : Nat) (hchk : n * (ng * halfG) ≤ I
 /-- Worker row partition `[n * t / T, n * (t + 1) / T)`. -/
 def rowLo (n T t : Nat) : Nat := n * t / T
 
-/-- Consecutive workers share their boundary: the partition is contiguous. -/
-theorem partition_contiguous (n T t : Nat) : rowLo n T (t + 1) = n * (t + 1) / T := rfl
+/-- Discrete intermediate value: a value between `f 0` and `f T` falls in some step `[f t, f (t+1))`. -/
+theorem exists_step (f : Nat → Nat) (row : Nat) :
+    ∀ T, f 0 ≤ row → row < f T → ∃ t, t < T ∧ f t ≤ row ∧ row < f (t + 1) := by
+  intro T
+  induction T with
+  | zero => intro h0 hT; omega
+  | succ T ih =>
+    intro h0 hT
+    by_cases hlt : row < f T
+    · obtain ⟨t, ht, h1, h2⟩ := ih h0 hlt
+      exact ⟨t, by omega, h1, h2⟩
+    · exact ⟨T, by omega, by omega, hT⟩
 
 /-- Each worker's range is well formed, and later workers start after earlier ones end. -/
 theorem partition_monotone (n T t t' : Nat) (h : t ≤ t') : rowLo n T t ≤ rowLo n T t' :=
@@ -508,6 +518,13 @@ theorem partition_monotone (n T t t' : Nat) (h : t ≤ t') : rowLo n T t ≤ row
 theorem partition_covers (n T : Nat) (hT : 0 < T) : rowLo n T 0 = 0 ∧ rowLo n T T = n := by
   unfold rowLo
   exact ⟨by simp, Nat.mul_div_cancel n hT⟩
+
+/-- Coverage: every row `< n` is owned by some worker `t < T`, i.e. lies in
+    `[rowLo t, rowLo (t + 1))`, so no row is skipped by the pool. -/
+theorem partition_every_row_owned (n T row : Nat) (hT : 0 < T) (hr : row < n) :
+    ∃ t, t < T ∧ rowLo n T t ≤ row ∧ row < rowLo n T (t + 1) := by
+  have hc := partition_covers n T hT
+  exact exists_step (rowLo n T) row T (by omega) (by omega)
 
 /-- Disjointness: a row owned by worker `t` is not owned by any later worker `t' > t`. -/
 theorem partition_disjoint (n T t t' row : Nat) (h : t < t')
