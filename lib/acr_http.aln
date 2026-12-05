@@ -2743,44 +2743,87 @@
           (vec (car result) (cdr result) t))
         (vec nil nil nil))))
 
+  ;; Pops the first non-expired idle socket for an origin, closing any expired entries found.
+  (def- pool-pop-live ((entries (list (pair i64 i64))) (now i64)) -> (pair (? i64) (list (pair i64 i64))) !io
+    (cond
+      ((null entries) (cons nil nil))
+      ((fx<= (cdr (car entries)) now)
+       (progn
+         (net/acr-tcp-close (car (car entries)))
+         (pool-pop-live (cdr entries) now)))
+      (t (cons (car (car entries)) (cdr entries)))))
+
   ;; Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+  ;; Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+  ;; full-origin checkin still enforce exact per-entry expiry immediately.
   (def- pool-actor-loop ((limit i64) (idle-ns i64) (old-idle HttpPoolIdle) (old-pending HttpPoolPending)
-                         (hits i64) (misses i64)) -> sym (!io !actors)
+                         (hits i64) (misses i64) (sweep-cnt i64)) -> sym (!io !actors)
     (let* ((got (recv-timeout 1000))
            (now (net/acr-monotonic-ns))
-           (idle (pool-expire-idle old-idle (map-keys old-idle) now nil))
-           (pending (pool-expire-pending old-pending (map-keys old-pending) now nil)))
+           (sweep-due (or (null got) (fx>= sweep-cnt 63)))
+           (next-sweep (if sweep-due 0 (fx+ sweep-cnt 1)))
+           (idle (if (and sweep-due (fx> (len old-idle) 0))
+                   (pool-expire-idle old-idle (map-keys old-idle) now nil)
+                   old-idle))
+           (pending (if (and sweep-due (fx> (len old-pending) 0))
+                      (pool-expire-pending old-pending (map-keys old-pending) now nil)
+                      old-pending)))
       (match (if (null got) nil (cdr got))
         ((HttpPoolCheckout reply-to nonce key deadline)
-          (let* ((entries (get-or idle key nil))
-                 (cached (if (or (null entries) (fx>= now deadline)) nil (car entries)))
-                 (rest
-                   (cond
-                     ((null cached) idle)
-                     ((null (cdr entries)) (del idle key))
-                     (t (put idle key (cdr entries))))))
-            (send reply-to (HttpPoolSocket (self) nonce (if (null cached) nil (car cached))))
-            (pool-actor-loop limit idle-ns rest
-             (if (null cached) pending (put pending reply-to (cons (car cached) deadline))) hits misses)))
+         (let* ((entries (get-or idle key nil))
+                (popped (if (or (null entries) (fx>= now deadline))
+                          (cons nil entries)
+                          (pool-pop-live entries now)))
+                (cached (car popped))
+                (rem-entries (cdr popped))
+                (rest
+                  (cond
+                    ((null entries) idle)
+                    ((null rem-entries) (del idle key))
+                    ((and (null cached) (fx>= now deadline)) idle)
+                    (t (put idle key rem-entries))))
+                (prev-pend (if (null cached) nil (get-or pending reply-to nil))))
+           (if (and (not (null prev-pend)) (fx<= (cdr prev-pend) now))
+             (net/acr-tcp-close (car prev-pend))
+             nil)
+           (send reply-to (HttpPoolSocket (self) nonce cached))
+           (pool-actor-loop limit idle-ns rest
+             (if (null cached) pending (put pending reply-to (cons cached deadline)))
+             hits misses next-sweep)))
         ((HttpPoolClaim reply-to)
-         (pool-actor-loop limit idle-ns idle (del pending reply-to) hits misses))
+         (pool-actor-loop limit idle-ns idle (del pending reply-to) hits misses next-sweep))
         ((HttpPoolCheckin reply-to nonce key fd hit miss)
          (let* ((entries (get-or idle key nil))
-                (retain (and (not (null fd)) (fx> idle-ns 0) (fx< (len entries) limit)))
-                (next-idle (if retain (put idle key (cons (cons fd (fx+ now idle-ns)) entries)) idle)))
+                (live (if (and (not (null fd)) (fx> idle-ns 0) (fx>= (len entries) limit))
+                        (pool-expire-entries entries now nil)
+                        entries))
+                (retain (and (not (null fd)) (fx> idle-ns 0) (fx< (len live) limit)))
+                (next-idle
+                  (cond
+                    (retain (put idle key (cons (cons fd (fx+ now idle-ns)) live)))
+                    ((and (not (null entries)) (null live)) (del idle key))
+                    ((and (not (null entries)) (fx< (len live) (len entries))) (put idle key live))
+                    (t idle))))
            (if (and (not (null fd)) (not retain)) (net/acr-tcp-close fd) nil)
            (send reply-to (HttpPoolReturned (self) nonce))
-           (pool-actor-loop limit idle-ns next-idle pending (if hit (fx+ hits 1) hits) (if miss (fx+ misses 1) misses))))
+           (pool-actor-loop limit idle-ns next-idle pending
+             (if hit (fx+ hits 1) hits) (if miss (fx+ misses 1) misses) next-sweep)))
         ((HttpPoolStats reply-to nonce)
-         (send reply-to (HttpPoolCounts (self) nonce
-                          (map 'hits hits 'misses misses 'idle (pool-idle-count idle (map-keys idle)))))
-         (pool-actor-loop limit idle-ns idle pending hits misses))
+         (let* ((s-idle (if (and (not sweep-due) (fx> (len idle) 0))
+                          (pool-expire-idle idle (map-keys idle) now nil)
+                          idle))
+                (s-pending (if (and (not sweep-due) (fx> (len pending) 0))
+                             (pool-expire-pending pending (map-keys pending) now nil)
+                             pending)))
+           (send reply-to (HttpPoolCounts (self) nonce
+                            (map 'hits hits 'misses misses 'idle (pool-idle-count s-idle (map-keys s-idle)))))
+           (pool-actor-loop limit idle-ns s-idle s-pending hits misses 0)))
         ((HttpPoolStop reply-to nonce)
          (pool-expire-idle idle (map-keys idle) now t)
          (pool-expire-pending pending (map-keys pending) now t)
          (send reply-to (HttpPoolStopped (self) nonce))
          'stopped)
-        (_ (pool-actor-loop limit idle-ns idle pending hits misses)))))
+        (_ (pool-actor-loop limit idle-ns idle pending hits misses next-sweep)))))
 
   ;; Rejects caller-controlled framing and connection headers, including case aliases and lists.
   (def- (pool-headers-safe-p k u) ((headers (map k u)) (keys (list k))) -> bool
@@ -2822,7 +2865,7 @@
               ((or (fx<= max-idle-per-host 0) (fx< idle-timeout-ms 0)) 0)
               ((fx> idle-timeout-ms 86400000) 86400000)
               (t idle-timeout-ms))))
-      (spawn (lambda () (pool-actor-loop max-idle-per-host (fx* idle-ms 1000000) (map) (map) 0 0)) nil)))
+      (spawn (lambda () (pool-actor-loop max-idle-per-host (fx* idle-ms 1000000) (map) (map) 0 0 0)) nil)))
 
   ;; Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
   (def- (pool-request-impl k u) ((pool (pid HttpPoolCmd)) (host str) (port i64) (method str) (path str)
