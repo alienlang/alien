@@ -885,9 +885,10 @@
                     (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                   (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
               (ret (load i64 (i64->ptr hout_i) 0)))))
-        ;; Android: no runtime threads until Bionic pthread support lands (Batch D). The raw clone trampoline would
-        ;; overwrite Bionic's TPIDR_EL0 / leave tc-r15 threads without a TCB, so report -ENOSYS: the pool falls back
-        ;; to running every task on the caller and spawn raises its catchable "clone" error.
+        ;; Android: caller-owned-stack runtime threads are never raw-cloned (the clone trampoline would overwrite
+        ;; Bionic's TPIDR_EL0 / leave tc-r15 threads without a TCB), so report -ENOSYS. The pool starts its workers
+        ;; through Bionic pthread_create instead (rt_pal_thread_spawn_tc); actor and node threads are compile-time
+        ;; denied on Android (!actors).
         (android (ret -38))
         (portable
           (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
@@ -945,6 +946,25 @@
                 (call-ext-raw-void "pthread_setspecific" 0 key tc)
                 (store i64 op 24 1)))
             (ret)))
+        ;; Android: same packet protocol on a Bionic pthread (stack limit via pthread_getattr_np + pthread_attr_getstack).
+        (android
+          (let* ((pp ptr (i64->ptr pkt))
+                 (op ptr (i64->ptr out_buf))
+                 (entry_fn i64 (load i64 pp 0))
+                 (arg i64 (load i64 pp 8))
+                 (tc i64 (load i64 pp 16)))
+            (call-ext-raw-void "free" 0 pkt)
+            (store i64 op 0 entry_fn)
+            (store i64 op 8 arg)
+            (store i64 op 16 tc)
+            (store i64 op 24 0)
+            (let ((slim i64 (call "rt_pal_stack_limit_raw")))
+              (store i64 (i64->ptr (+ tc 504)) 0 slim))
+            (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+              (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+                (call-ext-raw-void "pthread_setspecific" 0 key tc)
+                (store i64 op 24 1)))
+            (ret)))
         (portable (ret))))
 
     ;; Clear --lib pthread TLS binding on worker thread exit if it was bound by rt_pal_pthread_trampoline_prep.
@@ -956,11 +976,16 @@
             (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
               (call-ext-raw-void "pthread_setspecific" 0 key 0)))
           (ret))
+        (android
+          (if (!= tls_bound 0)
+            (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+              (call-ext-raw-void "pthread_setspecific" 0 key 0)))
+          (ret))
         (portable (ret))))
 
-    ;; Fail-closed placeholder for the Apple pthread start routine. Object writers that append the machine-level
-    ;; rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) drop this routine first
-    ;; (xa-air-rt-pal-drop-fallback-tramp); anywhere it survives, a spawned thread aborts the process instead
+    ;; Fail-closed placeholder for the Apple / Android pthread start routine. Object writers that append the machine-level
+    ;; rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir / xa-air-rt-pal-x64-pthread-tramp-ir) drop this
+    ;; routine first (xa-air-rt-pal-drop-fallback-tramp); anywhere it survives, a spawned thread aborts the process instead
     ;; of silently never running its entry.
     (routine "rt_pal_pthread_trampoline" ((pkt i64)) -> (i64)
       (attrs noguard no-tc)
@@ -968,11 +993,14 @@
         (apple
           (call-ext-raw-void "abort" 0)
           (ret 0))
+        (android
+          (call-ext-raw-void "abort" 0)
+          (ret 0))
         (portable (ret 0))))
 
-    ;; GC-safe worker thread spawn on Apple: detached thread with an 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags},
-    ;; launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) so pthread
-    ;; owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
+    ;; GC-safe worker thread spawn on Apple and Android: detached thread with an 8 MiB pthread stack, 32-byte start packet
+    ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
+    ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -998,6 +1026,44 @@
               ;; Detached (PTHREAD_CREATE_DETACHED = 2) with an 8 MiB stack: nobody joins these threads, so
               ;; libSystem reclaims the stack and thread record as soon as the start routine returns.
               (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 2)
+              (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
+                (if (!= rc2 0)
+                  (progn
+                    (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+                    (call-ext-raw-void "free" 0 pkt)
+                    (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
+                (let ((rc3 i64 (call-ext-raw "pthread_create" 0 out_tid attr_i
+                                 (sym-addr "rt_pal_pthread_trampoline") pkt)))
+                  (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+                  (if (!= rc3 0)
+                    (progn
+                      (call-ext-raw-void "free" 0 pkt)
+                      (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
+                  (ret 0))))))
+        ;; Android: Bionic pthread_create, never raw clone (app seccomp policy; Bionic owns TPIDR_EL0 and the x86-64
+        ;; TCB). The machine-level start routine never writes TPIDR_EL0, %gs or arch_prctl (tc-r15 on x86-64).
+        (android
+          ;; The trampoline calls these AIR helpers by label: reference them so the runtime shaker keeps them,
+          ;; and reject them as thread entries.
+          (if (or (== entry_fn (sym-addr "rt_pal_pthread_trampoline_prep"))
+                  (== entry_fn (sym-addr "rt_pal_pthread_trampoline_fini")))
+            (ret -22))
+          (let ((pkt i64 (call-ext-raw "malloc" 0 32)))
+            (if (== pkt 0) (ret -12)) ;; -PAL_ENOMEM
+            (let ((pp ptr (i64->ptr pkt)))
+              (store i64 pp 0 entry_fn)
+              (store i64 pp 8 arg)
+              (store i64 pp 16 tc)
+              (store i64 pp 24 0))
+            (let* ((attr_i i64 (ptr->i64 (alloca 64)))
+                   (rc1 i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+              (if (!= rc1 0)
+                (progn
+                  (call-ext-raw-void "free" 0 pkt)
+                  (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
+              ;; Bionic PTHREAD_CREATE_DETACHED is 1 (libSystem uses 2); Bionic reclaims the 8 MiB stack and thread
+              ;; record when the start routine returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic (alloca 64).
+              (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1)
               (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
                 (if (!= rc2 0)
                   (progn
@@ -3467,7 +3533,8 @@
 ;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
 ;; x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
 ;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
-;; free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple objects only.
+;; free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
+;; only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
 (def xa-air-rt-pal-a64-pthread-tramp-ir ()
   (list
     (list 'lbl "rt_pal_pthread_trampoline")
@@ -3512,8 +3579,45 @@
     (list 'movz 0 0 0)
     (list 'ret)))
 
+;; Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
+;; start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
+;; sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
+;; ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
+;; store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
+;; registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+(def xa-air-rt-pal-x64-pthread-tramp-ir ()
+  (list
+    (list 0 "rt_pal_pthread_trampoline")
+    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
+    ;; rsp+0..31: unpacked {entry, arg, tc, tls_bound} (rsp 16-byte aligned after the 6 pushes and this sub).
+    (list 12 4 40)
+    (list 1 6 4)
+    (list 9 "rt_pal_pthread_trampoline_prep")
+    (list 2 15 4 16)
+    (list 3 15 0 15)
+    (list 2 12 15 16)
+    (list 2 13 15 24)
+    (list 4 3 7) (list 4 14 7)
+    (list 2 0 4 0)
+    (list 2 7 4 8)
+    (list 20 0)
+    (list 1 5 4)
+    (list 20 0)
+    (list 59 0)
+    (list 11 4 16)
+    (list 2 10 4 16)
+    (list 4 11 1)
+    (list 3 10 192 11)
+    (list 2 7 4 24)
+    (list 9 "rt_pal_pthread_trampoline_fini")
+    (list 11 4 40)
+    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+    (list 163 0 0)
+    (list 21)))
+
 ;; Drop the fail-closed AIR rt_pal_pthread_trampoline from a lowered runtime function list, for object writers
-;; that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) under the same label.
+;; that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
+;; under the same label.
 (def xa-air-rt-pal-drop-fallback-tramp (fns acc)
   (cond
     ((null fns) (reverse acc))

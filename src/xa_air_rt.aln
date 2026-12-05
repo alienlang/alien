@@ -2543,8 +2543,15 @@
             (if (xa-air-err-p fr)
               (error (cdr fr))
               (xa-air-rt-apply-k-val (cons (cdr fr) "f64") kstk st))))
+         ;; arch-id: 1 on the legacy "aarch64" ISA string and on aarch64-linux-android (whose raw openat calls need the
+         ;; arm64 uapi O_DIRECTORY / O_NOFOLLOW encodings), 0 elsewhere.
          ((equal hd "arch-id")
-          (let ((aid (if (equal (xa-air-rt-st-target st) "aarch64") 1 0)))
+          (let* ((tg (xa-air-rt-st-target st))
+                 (ch (xa-air-rt-target-chain tg))
+                 (aid (cond
+                        ((equal tg "aarch64") 1)
+                        ((and (xa-air-rt-in-list-p "android" ch) (xa-air-rt-in-list-p "aarch64" ch)) 1)
+                        (t 0))))
             (xa-air-rt-apply-k-val (cons (list 'imm-i aid) "i64") kstk st)))
          ((equal hd "alloca")
           (let ((sz (nth 1 form)))
