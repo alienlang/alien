@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 450 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 453 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -40,6 +40,58 @@ pub fn xa_tr_zenc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 pub fn xa_tr_zenc(s: Val) -> Val {
     let low = string_downcase(s);
     xa_tr_zenc_loop(low, 0, low.len(), "")
+}
+
+/// Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+pub fn xa_tr_hex_val(c: Val) -> Val {
+    if ((c >= 48) && (c <= 57)) {
+        (c - 48)
+    } else if ((c >= 97) && (c <= 102)) {
+        (c - 87)
+    } else {
+        -1
+    }
+}
+
+/// Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
+/// with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
+pub fn xa_tr_zdec_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else if (!(al_at(s, i) == 122)) {
+        xa_tr_zdec_loop(s, (i + 1), n, concat(acc, (&s[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    } else if (((i + 1) < n) && (al_at(s, (i + 1)) == 122)) {
+        xa_tr_zdec_loop(s, (i + 2), n, concat(acc, "z"))
+    } else if ((i + 2) >= n) {
+        None
+    } else {
+        let hi = xa_tr_hex_val(al_at(s, (i + 1)));
+        let lo = xa_tr_hex_val(al_at(s, (i + 2)));
+        if ((hi < 0) || (lo < 0)) {
+            None
+        } else {
+            xa_tr_zdec_loop(s, (i + 3), n, concat(acc, bytes_byte(((hi * 16) + lo))))
+        }
+    }
+}
+
+/// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
+/// (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
+/// the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+pub fn xa_tr_helper_trait(nm: Val) -> Val {
+    if ((nm.len() > 11) &&
+        (al_at(nm, 0) == 95) &&
+        (al_at(nm, 4) == 116) &&
+        ((&nm[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_impl_")) {
+        let e = string_find(nm, "_", 11);
+        if (e < 12) {
+            None
+        } else {
+            xa_tr_zdec_loop((&nm[11..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, (e - 11), "")
+        }
+    } else {
+        None
+    }
 }
 
 /// Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when

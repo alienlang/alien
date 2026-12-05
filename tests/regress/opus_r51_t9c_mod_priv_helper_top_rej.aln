@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-Rev3 R51 (8feb546f follow-up): the methods of a trait a module does not export are private members of the
+;; module (t9c_mod_private_method_rej), but its impl helpers `__xat_impl_<trait>_<type>_<method>` stayed callable by
+;; their mangled names from anywhere: top-level code called m's private `cmp` at i64 directly. Module privacy now
+;; checks a helper reference as the trait it implements, so the call is rejected like a call of m/cmp.
+(module m
+  (export go)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (def go ((n i64)) -> i64 (cmp n 1)))
+(import m)
+(def main () (list (go 5) (__xat_impl_mz2ford_i64_cmp 5 1)))

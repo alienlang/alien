@@ -12144,6 +12144,15 @@ def xa_air_rt_core_vec_io_routines():
             sym("->"),
             [sym("val")],
             [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 1], 0]
+                ],
+                [sym("call-void"), "rt_sb_cap_err"]
+            ],
+            [
                 sym("let"),
                 [
                     [sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]],
