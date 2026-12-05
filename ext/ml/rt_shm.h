@@ -33,7 +33,11 @@
 #define RT_SHM_MIN_CAP (64u * 1024u)
 #define RT_SHM_MAX_CAP (32u * 1024u * 1024u)
 #define RT_SHM_DEFAULT_CAP (4u * 1024u * 1024u)
+#if defined(RT_HAS_TSAN)
+#define RT_SHM_SPIN_ITERS 0
+#else
 #define RT_SHM_SPIN_ITERS 8000
+#endif
 
 #define RT_SHM_BIN_UPLOAD 0x01u
 #define RT_SHM_BIN_DOWNLOAD 0x02u
@@ -273,9 +277,13 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const
             memcpy(s->host_ptr, req + RT_SHM_BIN_HDR, expected);
         }
     }
-    char out[64];
-    snprintf(out, sizeof(out), "OK %" PRIu64 "\n", h);
-    return rt_shm_write_text(resp, resp_cap, out);
+    /* A negotiated ring always has room for this fixed-size unsigned reply. */
+    char out[32] = "OK ";
+    size_t len = 3u + rt_fmt_u64(out + 3, h);
+    out[len++] = '\n';
+    if (len > resp_cap) len = resp_cap;
+    memcpy(resp, out, len);
+    return (uint32_t)len;
 }
 
 /* Handles binary zero-copy tensor download directly into SHM resp_buf:
@@ -373,13 +381,10 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         uint32_t last_seq = st->shm_last_req_seq;
         uint32_t cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
 
-        /* Phase 1: adaptive spin (~8000 iterations) before parking in cross-process futex. */
-        if (cur_seq == last_seq) {
-            for (int i = 0; i < RT_SHM_SPIN_ITERS; ++i) {
-                rt_cpu_relax();
-                cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
-                if (cur_seq != last_seq) break;
-            }
+        /* Phase 1: bounded pause-spin before parking. TSan parks immediately. */
+        for (int i = 0; i < RT_SHM_SPIN_ITERS && cur_seq == last_seq && !*stop_flag; ++i) {
+            rt_cpu_relax();
+            cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
         }
 
         /* Phase 2: futex sleep in 50 ms increments so client death or SIGTERM exits cleanly. */
