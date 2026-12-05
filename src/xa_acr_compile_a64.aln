@@ -758,9 +758,8 @@
                   (acr-data (cons (list 'align8)
                               (xa-be-a64-x86data-to-a64-loop
                                 (xa-acr-a64-patch-max-frame data-norm mf nil) nil)))
-                  (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-                  (data-forms (xa-append-fast rt-data (xa-append-fast acr-data udata))))
-             (xa-be-a64-par-merge-packed-opts code-chunks data-forms 0 nil))))))))
+                  (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil)))
+             (xa-be-a64-link-acr-packed code-chunks rt-data (xa-append-fast acr-data udata)))))))))
 
 ;;; ============================================================================
 ;;; 6. Public Entrypoints & AArch64 Pipeline Self-Test
