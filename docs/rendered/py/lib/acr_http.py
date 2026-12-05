@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 9 structs | 100 effectful]
+# [Alien pure view (python) | 188 fns, 9 structs | 104 effectful]
 # effects: spawn=10
 from __future__ import annotations
 from dataclasses import dataclass
@@ -186,14 +186,16 @@ AcrHttp__HttpConnMsg = AcrHttp__HttpConnUnmodelled
 type AcrHttp__HttpsTracked = AcrHttp__HttpConnMsg | AcrHttp__TlsStreamCmd
 
 # Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-# (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
-# socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
-type AcrHttp__HttpsReaperMsg = list[str | int | Pid[AcrHttp__HttpsTracked] | Pid[AcrHttp__TlsStreamCmd] | Pid[sup.Supnotice]]
+# (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+# The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+# the reaper spawns.
+type AcrHttp__HttpsReaperMsg = list[str | int | Pid[AcrHttp__HttpsTracked] | Pid[AcrHttp__TlsStreamCmd] | Pid[sup.Supnotice] | sup.Suppid]
 
 # Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
-# list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
-# build those commands with cons so the wire list keeps one closed-union element type.
-type AcrHttp__HttpReaperMsg = int | list[str | int | Pid[AcrHttp__HttpConnMsg] | Pid[sup.Supnotice]]
+# list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
+# and (list 'stop reply-to). Typed senders build those commands with cons so the wire list keeps one
+# closed-union element type.
+type AcrHttp__HttpReaperMsg = int | list[str | int | Pid[AcrHttp__HttpConnMsg] | Pid[sup.Supnotice] | sup.Suppid]
 
 # The manager transfers idle sockets; callers perform all connect/write/read operations.
 @dataclass(frozen=True)
@@ -2486,11 +2488,12 @@ def acr_http__acr_http_router_typed[V, W](routes: list[AcrHttp__Route[V, W]]) ->
         method = acr_http__route_method(r)
         path = acr_http__route_path(r)
         action = acr_http__route_handler(r)
+        any_method = al_equal(method, "*")
         return (lambda req: (
             lambda rq:
                 (
                     action(req)
-                    if (al_truthy(acr_http__route_method_ok_p(method, rq.get(sym(":method")))) and
+                    if ((al_truthy(any_method) or al_equal(method, rq.get(sym(":method")))) and
                         al_equal(path, rq.get(sym(":path"))))
                     else acr_http__acr_http_text(404, "Not Found")
                 )
@@ -2897,6 +2900,71 @@ def acr_http__reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], int], d
                 else:
                     return acr_http__reaper_await_downs(active, deadline_ns)
 
+# Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
+# that a concurrent stop's own drain request is answered at once (this drain has just covered it).
+# local
+# !caps: !actors
+def acr_http__reaper_drain_finish[H](held: list[H]) -> bool:
+    if (held is None):
+        return True
+    else:
+        msg = (sym("held") if al_num_eq(0, 1) else head(held))
+        if (pairp(msg) and al_eq(head(msg), sym("drain"))):
+            send(nth(2, msg), [sym("reaper-drained"), self()])
+        else:
+            send(self(), msg)
+        return acr_http__reaper_drain_finish(tail(held))
+
+# Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
+# 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
+# twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
+# exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+# Returns the updated active map.
+# local
+# !caps: (!io !actors)
+def acr_http__reaper_drain[M, A, H](active: dict[Pid[M], int], pending: int, acked: list[A], deadline_ns: int, held: list[H]) -> dict[Pid[M], int]:
+    rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000)
+    if ((pending <= 0) or (rem_ms <= 0)):
+        acr_http__reaper_drain_finish(reverse(held))
+        return active
+    else:
+        got = recv_timeout(rem_ms)
+        if (got is None):
+            acr_http__reaper_drain_finish(reverse(held))
+            return active
+        else:
+            msg = tail(got)
+            if (numberp(msg) and (not f64p(msg))):
+                net.acr_tcp_close(msg)
+                return acr_http__reaper_drain(active, pending, acked, deadline_ns, held)
+            elif (pairp(msg) and (al_eq(head(msg), sym("accept")) or al_eq(head(msg), sym("accept-fd")))):
+                net.acr_tcp_close(nth(1, msg))
+                return acr_http__reaper_drain(active, pending, acked, deadline_ns, held)
+            elif (pairp(msg) and al_eq(head(msg), sym("drained"))):
+                from_ = nth(1, msg)
+                if al_truthy(member(from_, acked)):
+                    return acr_http__reaper_drain(active, pending, acked, deadline_ns, held)
+                else:
+                    return acr_http__reaper_drain(active, al_wrap((pending - 1)), cons(from_, acked), deadline_ns, held)
+            elif (pairp(msg) and al_eq(head(msg), sym("closed"))):
+                cpid = nth(1, msg)
+                return acr_http__reaper_drain((map_del(active, cpid) if (cpid in active) else active), pending, acked, deadline_ns, held)
+            elif (pairp(msg) and al_eq(head(msg), sym("down"))):
+                cpid = nth(1, msg)
+                if (cpid in active):
+                    cfd = active.get(cpid)
+                    if ((not al_eq(nth(2, msg), sym("normal"))) and (cfd >= 0)):
+                        net.acr_tcp_close(cfd)
+                    return acr_http__reaper_drain(map_del(active, cpid), pending, acked, deadline_ns, held)
+                else:
+                    return acr_http__reaper_drain(active, pending, acked, deadline_ns, held)
+            elif (pairp(msg) and al_eq(head(msg), sym("track-writer"))):
+                wpid = nth(1, msg)
+                monitor(wpid)
+                return acr_http__reaper_drain(map_put(active, wpid, -1), pending, acked, deadline_ns, held)
+            else:
+                return acr_http__reaper_drain(active, pending, acked, deadline_ns, cons(msg, held))
+
 # Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 # and immediately closes any client fd whose connection actor crashed before normal cleanup.
 # local
@@ -2926,6 +2994,10 @@ def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str,
             return acr_http__conn_reaper_loop(handler, cfg, reaper_self, map_del(active, cpid))
         else:
             return acr_http__conn_reaper_loop(handler, cfg, reaper_self, active)
+    elif (pairp(msg) and al_eq(head(msg), sym("drain"))):
+        next_active = acr_http__reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None)
+        send(nth(2, msg), [sym("reaper-drained"), reaper_self])
+        return acr_http__conn_reaper_loop(handler, cfg, reaper_self, next_active)
     elif (pairp(msg) and al_eq(head(msg), sym("stop"))):
         acr_http__reaper_kill_all(active, map_keys(active))
         acr_http__reaper_await_downs(active, (sys_time_ns() + 2000000000))
@@ -2934,14 +3006,35 @@ def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str,
     else:
         return acr_http__conn_reaper_loop(handler, cfg, reaper_self, active)
 
-# Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+# True once listener handle lfd has been closed (acr-http-stop closes every listener before its acceptors drain).
+# A zero-byte read only borrows the handle, never touching the socket: "" while it is open, nil once closed.
+# local
+# !caps: !io
+def acr_http__listener_closed_p(lfd: int) -> bool:
+    return al_bool((net.acr_tcp_read_opt(lfd, 0, 0) is None))
+
+# A drained acceptor holds no socket and only waits for the supervisor to terminate it.
+# local
+# !caps: !actors
+def acr_http__acceptor_park() -> str:
+    _m = recv()
+    return acr_http__acceptor_park()
+
+# Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. It drains on its own
+# once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
+# the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
 # local
 # !caps: (!io !actors)
 def acr_http__accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> str:
     cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
     if (not (cfd is None)):
         send(reaper, cfd)
-    return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
+        return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
+    elif al_truthy(acr_http__listener_closed_p(lfd)):
+        send(reaper, cons(sym("drained"), cons(self(), None)))
+        return acr_http__acceptor_park()
+    else:
+        return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
 
 # Closes every listener acquired by this server, including partial groups on bind failure.
 # local
@@ -3033,7 +3126,8 @@ def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str
                 sym(":listeners"): listeners,
                 sym(":port"): bound_port,
                 sym(":sup"): sup_pid,
-                sym(":reaper"): reaper
+                sym(":reaper"): reaper,
+                sym(":acceptors"): al_len(accept_listeners)
             })
             __xar_msg = recv_timeout(5000)  # recv-match
             if __xar_msg is None:
@@ -3076,7 +3170,10 @@ def acr_http__acr_http_port[V](handle: dict[str, V]) -> int:
     h = (sym("handle") if al_num_eq(0, 1) else handle)
     return h.get(sym(":port"))
 
-# Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+# Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+# Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
+# learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
+# accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
 # !caps: (!io !actors)
 def acr_http__acr_http_stop[V](handle0: dict[str, V]) -> bool:
     handle = (sym("handle") if al_num_eq(0, 1) else handle0)
@@ -3084,11 +3181,23 @@ def acr_http__acr_http_stop[V](handle0: dict[str, V]) -> bool:
     lfd = handle.get(sym(":lfd"))
     reaper = handle.get(sym(":reaper"))
     me = self()
-    send(sup_pid, [sym("stop"), me])
+    send(
+        reaper,
+        [sym("drain"), (handle.get(sym(":acceptors")) if (sym(":acceptors") in handle) else 1), me]
+    )
     if (sym(":listeners") in handle):
         acr_http__close_http_listeners(handle.get(sym(":listeners")))
     else:
         net.acr_tcp_close(lfd)
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p] if (_xa_m0 == sym("reaper-drained") and al_equal(p, reaper)):
+                True
+    send(sup_pid, [sym("stop"), me])
     acceptors_stopped = (
         lambda __xar_msg:
             (
@@ -3413,6 +3522,10 @@ def acr_http__https_reaper_loop[V, W](cert_der: str, priv_seed: str, handler: Ca
             return acr_http__https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_del(active, cpid))
         else:
             return acr_http__https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
+    elif (pairp(msg) and al_eq(head(msg), sym("drain"))):
+        next_active = acr_http__reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None)
+        send(nth(2, msg), [sym("reaper-drained"), reaper_self])
+        return acr_http__https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, next_active)
     elif (pairp(msg) and al_eq(head(msg), sym("stop"))):
         acr_http__reaper_kill_all(active, map_keys(active))
         acr_http__https_reaper_await_downs(active, (sys_time_ns() + 2000000000))
@@ -3423,14 +3536,19 @@ def acr_http__https_reaper_loop[V, W](cert_der: str, priv_seed: str, handler: Ca
 
 # Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
 # happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
-# cannot hold up every other connection for the handshake timeout.
+# cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
 # local
 # !caps: (!io !actors)
 def acr_http__https_accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpsReaperMsg], poll_ms: int) -> str:
     cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
     if (not (cfd is None)):
         send(reaper, cons(sym("accept-fd"), cons(cfd, None)))
-    return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
+        return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
+    elif al_truthy(acr_http__listener_closed_p(lfd)):
+        send(reaper, cons(sym("drained"), cons(self(), None)))
+        return acr_http__acceptor_park()
+    else:
+        return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
 
 # Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 # local
@@ -3475,7 +3593,13 @@ def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[st
                     )(__xar_msg[1])
                 )
         )(recv_timeout(5000))
-        return acr_http__hrec({sym(":lfd"): lfd, sym(":port"): bound_port, sym(":sup"): sup_pid, sym(":reaper"): reaper})
+        return acr_http__hrec({
+            sym(":lfd"): lfd,
+            sym(":port"): bound_port,
+            sym(":sup"): sup_pid,
+            sym(":reaper"): reaper,
+            sym(":acceptors"): 1
+        })
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 # Returned server handle works with acr-http-port and acr-http-stop.
