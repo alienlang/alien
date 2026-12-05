@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 428 fns, 12 structs | 61 effectful]
+// [Alien pure view (go) | 430 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -182,7 +182,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -7081,6 +7081,25 @@ func tlsOptFlag(opts map[AlSym]string, key AlSym) bool {
 // clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
 // !caps: (!io !fs-ro)
 func acrTlsAcceptOpts(lfd int64, certDer string, key string, opts map[AlSym]string) *TLSConnection {
+	cfg := acrTlsServerCfgOpts(certDer, key, opts)
+	timeout := tlsOptMs(opts, alSym("timeout-ms"), 10000)
+	if ((cfg == nil) || (timeout < 0)) {
+		return nil
+	} else {
+		fd := acrTcpAccept(lfd, timeout)
+		if (fd == nil) {
+			return nil
+		} else {
+			return tlsServerHs(fd, cfg, tlsDeadline(timeout))
+		}
+	}
+}
+
+// Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+// client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+// acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+// !caps: (!io !fs-ro)
+func acrTlsServerCfgOpts(certDer string, key string, opts map[AlSym]string) *TLSServerCfg {
 	kindS := alMapGetOr(opts, alSym("key-kind"), "ed25519")
 	kind := func() any {
 		if alEqual(kindS, "p256") {
@@ -7108,17 +7127,16 @@ func acrTlsAcceptOpts(lfd int64, certDer string, key string, opts map[AlSym]stri
 		(alTruthy(required) && (roots == nil))) {
 		return nil
 	} else {
-		fd := acrTcpAccept(lfd, timeout)
-		if (fd == nil) {
-			return nil
-		} else {
-			return tlsServerHs(
-				fd,
-				makeTlsservercfg([]any{certDer}, key, kind, tlsAlpnCsv(alpnS, 0, nil), roots, required, pref),
-				tlsDeadline(timeout),
-			)
-		}
+		return makeTlsservercfg([]any{certDer}, key, kind, tlsAlpnCsv(alpnS, 0, nil), roots, required, pref)
 	}
+}
+
+// Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+// accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+// timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+// !caps: (!io !fs-ro)
+func acrTlsAcceptFdOpts(fd int64, cfg TLSServerCfg, timeoutMs int64) *TLSConnection {
+	return tlsServerHs(fd, cfg, tlsDeadline(timeoutMs))
 }
 
 // Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
