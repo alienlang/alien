@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 309 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 310 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3615,7 +3615,6 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_map", "string", "map"],
         [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         [sym("data"), "rt_d_type_slice", "string", "slice"],
-        [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         [sym("data"), "rt_d_type_f64", "string", "f64"],
         [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4087,7 +4086,6 @@ def xa_air_rt_core_io_err_routines():
                         [sym("if"), [sym("=="), sym("kind"), 168], [sym("ret"), [sym("data"), "rt_d_type_map"]]],
                         [sym("if"), [sym("=="), sym("kind"), 184], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 200], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
-                        [sym("if"), [sym("=="), sym("kind"), 208], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
                         [sym("if"), [sym("=="), sym("kind"), 216], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
                         [sym("if"), [sym("=="), sym("kind"), 248], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 56], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -13206,18 +13204,6 @@ def xa_air_rt_bclo_table():
         ["bytes_skip_ws", 2],
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
-        ["bytes_find_byte_in", 4],
-        ["bytes_find_json_special", 3],
-        ["bytes_skip_json_ws", 3],
-        ["strbuf_new", 1],
-        ["strbufp", 1],
-        ["strbuf_len", 1],
-        ["strbuf_to_str", 1],
-        ["strbuf_clear", 1],
-        ["strbuf_push_byte", 2],
-        ["strbuf_push_str", 2],
-        ["strbuf_push_i64", 2],
-        ["strbuf_push_slice", 4],
         ["bytes_i64_at", 2],
         ["slice", 3],
         ["slicep", 1],
@@ -13813,21 +13799,25 @@ def xa_air_rt_pal_data_label_set(ds, m):
     else:
         return xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), True, m))
 
-# Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-# strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-# references them, so they never enter a static binary.
-def xa_air_rt_drop_pal_data(forms, pal_m, acc):
+# Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+def xa_air_rt_pal_ffi_str_p(nm):
+    return (al_bool((al_len(nm) >= 9)) and al_equal(al_sub(nm, 0, 9), "rt_d_ffi_"))
+
+# Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+# targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+def xa_air_rt_drop_pal_data(forms, pal_m, keep_ffi, acc):
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
-        return xa_air_rt_drop_pal_data(tail(forms), pal_m, (
+        return xa_air_rt_drop_pal_data(tail(forms), pal_m, keep_ffi, (
             acc
             if (pairp(f) and
                 al_equal(xa_air_rt_kw_str(head(f)), "data") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                al_truthy(xa_sb_has_p(nth(1, f), pal_m)))
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m)) and
+                (not (al_truthy(keep_ffi) and al_truthy(xa_air_rt_pal_ffi_str_p(nth(1, f))))))
             else cons(f, acc)
         ))
 
@@ -13880,7 +13870,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
     kept_forms = (
-        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), None)
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), al_bool((not (xa_sb_get("rt_ffi_trap_msg", visited) is None))), None)
         if al_truthy(xa_air_rt_static_target_p(target))
         else kept_forms0
     )
