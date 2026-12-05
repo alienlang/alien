@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 892 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 898 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15415,6 +15415,108 @@ pub fn xa_air_h2l_emit_fx_divmod(is_div: Val, wa_op: Val, wb_op: Val, a_const: V
     }
 }
 
+/// Split a positive integer into `(s . q)` with `n = 2^s * q` and `q` odd.
+pub fn xa_air_h2l_odd_split(n: Val, s: i64) -> Val {
+    if (al_mod(n, 2) == 0) {
+        xa_air_h2l_odd_split(al_div(n, 2), al_wrap((s + 1)))
+    } else {
+        cons(s, n)
+    }
+}
+
+/// One Newton step `x * (2 - q*x) mod 2^64` per call (operands kept non-negative), doubling the correct low
+/// bits of the inverse of odd `q`; the seed `q` is right to 3 bits, so 5 steps reach 64.
+pub fn xa_air_h2l_u64_inv_loop(q: Val, x: Val, k: i64) -> Val {
+    if (k <= 0) {
+        x
+    } else {
+        let w = bigint("18446744073709551616");
+        let qx = al_mod((q * x), w);
+        let f = al_mod(((w + 2) - qx), w);
+        xa_air_h2l_u64_inv_loop(q, al_mod((x * f), w), al_wrap((k - 1)))
+    }
+}
+
+/// The inverse of odd `q` modulo 2^64, in signed i64 form for an `imm-i` operand.
+pub fn xa_air_h2l_u64_inv(q: Val) -> Val {
+    let x = xa_air_h2l_u64_inv_loop(q, q, 5);
+    if (x >= bigint("9223372036854775808")) {
+        (x - bigint("18446744073709551616"))
+    } else {
+        x
+    }
+}
+
+/// `(x . d)` when operand `m` (unsubstituted, so it still names the dividend's `h.fx.mod`) is the result of
+/// `(h.fx.mod x C)` for a variable dividend `x` (after substitution) and a constant C whose |C| = d has an odd
+/// factor of at least 3 (powers of two keep their cheaper mask lowering), else nil.
+pub fn xa_air_h2l_fxmod_def(m_orig: Val, m_op: Val, valtbl: Val, blocks: Val, subst: Val) -> Val {
+    if ((!(al_eq(xa_air_v_op_tag(m_orig), sym("var")))) || (!(m_orig == m_op))) {
+        None
+    } else {
+        let ve = xa_air_v_val_entry(xa_air_v_op_arg1(m_orig), valtbl);
+        if (ve.is_none() ||
+            (!((nth(5, ve)).to_string() == "h.fx.mod")) ||
+            (nth(3, ve) < 0) ||
+            (nth(4, ve) < 0)) {
+            None
+        } else {
+            let iargs = xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(xa_air_v_blk_at(blocks, nth(3, ve))), nth(4, ve)));
+            if (!(pairp(iargs) && pairp(tail(iargs)))) {
+                None
+            } else {
+                let c = xa_air_h2l_const_fixnum(head(tail(iargs)), valtbl, blocks);
+                let cv = (if c.is_none() { 0 } else { tail(c) });
+                let d = (if (cv < 0) { (0 - cv) } else { cv });
+                let x = head(xa_air_h2l_subst_ops(vec![head(iargs)], subst));
+                if ((d > 2) && al_eq(xa_air_v_op_tag(x), sym("var")) && (tail(xa_air_h2l_odd_split(d, 0)) > 1)) {
+                    cons(x, d)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// `(x . d)` when an `h.fx.eq` compares a qualifying `(h.fx.mod x C)` result (xa-air-h2l-fxmod-def) with the
+/// constant 0, on either side, else nil.
+pub fn xa_air_h2l_fx_eq0_mod(orig_args: Val, args: Val, a_const: Val, b_const: Val, valtbl: Val, blocks: Val, subst: Val) -> Val {
+    if (!(pairp(args) && pairp(tail(args)) && pairp(orig_args) && pairp(tail(orig_args)))) {
+        None
+    } else if ((!b_const.is_none()) && (tail(b_const) == 0) && a_const.is_none()) {
+        xa_air_h2l_fxmod_def(head(orig_args), head(args), valtbl, blocks, subst)
+    } else if ((!a_const.is_none()) && (tail(a_const) == 0) && b_const.is_none()) {
+        xa_air_h2l_fxmod_def(head(tail(orig_args)), head(tail(args)), valtbl, blocks, subst)
+    } else {
+        None
+    }
+}
+
+/// Lower `(fx= (fxmod x C) 0)` to a multiply divisibility test on the dividend (the `h.fx.mod`, which dominates the
+/// compare, already checked x's fixnum tag; its value goes dead when the compare was its only use). With |C| = d =
+/// 2^s * q, q odd: x' = x + K*d (K*d = ceil(2^60/d)*d) is a non-negative u64 below 2^62 and d | x iff d | x', and
+/// d | x' iff rotr64(x' * q^-1 mod 2^64, s) <=u floor((2^64 - 1) / d).
+pub fn xa_air_h2l_emit_fx_divisible(x: Val, d: Val, dst: Val, st: Val) -> Val {
+    let sq = xa_air_h2l_odd_split(d, 0);
+    let s = head(sq);
+    let kd = (al_div((1152921504606846975 + d), d) * d);
+    let xb = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![x], st);
+    let xu = xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), head(xb)], vec![sym("imm-i"), 3]], tail(xb));
+    let xp = xa_air_h2l_emit_fresh("i64", "l.add", vec![vec![sym("var"), head(xu)], vec![sym("imm-i"), kd]], tail(xu));
+    let pr = xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(xp)], vec![sym("imm-i"), xa_air_h2l_u64_inv(tail(sq))]], tail(xp));
+    let rr = if (s == 0) {
+        pr
+    } else {
+        {
+            let lo = xa_air_h2l_emit_fresh("i64", "l.shr", vec![vec![sym("var"), head(pr)], vec![sym("imm-i"), s]], tail(pr));
+            let hi = xa_air_h2l_emit_fresh("i64", "l.shl", vec![vec![sym("var"), head(pr)], vec![sym("imm-i"), al_wrap((64 - s))]], tail(lo));
+            xa_air_h2l_emit_fresh("i64", "l.or", vec![vec![sym("var"), head(lo)], vec![sym("var"), head(hi)]], tail(hi))
+        }
+    };
+    xa_air_h2l_emit_dst(dst, "b1", "l.ule", vec![vec![sym("var"), head(rr)], vec![sym("imm-i"), al_div(bigint("18446744073709551615"), d)]], None, tail(rr))
+}
+
 /// Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
 /// integer operations.
 pub fn xa_air_h2l_emit_fx(op: Val, a_op: Val, b_op: Val, dst: Val, attrs: Val, a_fix: Val, b_fix: Val, a_const: Val, b_const: Val, st: Val) -> Val {
@@ -18012,7 +18114,14 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
             } else {
                 xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
             };
-            if (!gai.is_none()) {
+            let dvp = if ((op == "h.fx.eq") && (!dst.is_none())) {
+                xa_air_h2l_fx_eq0_mod(orig_args, args, a_const, b_const, valtbl, blocks, xa_air_h2l_st_subst(st0))
+            } else {
+                None
+            };
+            if (!dvp.is_none()) {
+                xa_air_h2l_emit_fx_divisible(head(dvp), tail(dvp), dst, st0)
+            } else if (!gai.is_none()) {
                 xa_air_h2l_emit_gen_arith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
             } else if (!gci.is_none()) {
                 xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)

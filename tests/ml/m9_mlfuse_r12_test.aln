@@ -48,13 +48,13 @@
                 ", got " (format-sexp actual)))))
 
 ;; Unwraps (ok . val) or raises an error.
-(def- assert-ok ((msg str) (res (pair sym any))) -> any
+(def- assert-ok ((msg str) (res any)) -> any
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "ASSERTION FAILED [" msg "]: expected ok, got " (format-sexp res)))))
 
 ;; Asserts that res is (err . _) and returns the error message.
-(def- assert-err ((msg str) (res (pair sym any))) -> any
+(def- assert-err ((msg str) (res any)) -> any
   (if (and (pairp res) (eq (car res) 'err))
     (cdr res)
     (error (cat "ASSERTION FAILED [" msg "]: expected err, got " (format-sexp res)))))

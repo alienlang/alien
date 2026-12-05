@@ -96,7 +96,13 @@ xa_air_rt_w2s_data() ->
         [data, "rt_d_w2s_iso_inv_rep", "string", "Isolated sandbox invalid reply"],
         [data, "rt_d_w2s_iso_mal_rep", "string", "Isolated sandbox malformed reply"],
         [data, "rt_d_w2s_iso_rep_big", "string", "Isolated sandbox reply too large"],
-        [data, "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"]
+        [data, "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"],
+        [
+            data,
+            "rt_d_w2s_jit_cache",
+            "bytes",
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ]
     ].
 
 %% Returns Wave 2 Sandbox abort/unwind guards (lock cleanup, rt_fatal_str, rt_b_error),
@@ -1156,6 +1162,37 @@ xa_air_rt_w2s_jit_helpers() ->
         ],
         [
             routine,
+            "rt_w2s_jit_cache_cells",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_cache"]], 2], 16]]
+        ],
+        [
+            routine,
+            "rt_w2s_host_export_cached",
+            [[cell, i64], [name_cstr, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [slot, i64, ['+', [call, "rt_w2s_jit_cache_cells"], cell]],
+                    [c, i64, ['load-acq', i64, ['i64->ptr', slot], 0]]
+                ],
+                ['if', ['!=', c, 0], [ret, ['i64->val', c]]],
+                [
+                    'let',
+                    [[clo, val, [call, "rt_find_export", ['sym-addr', "xa_exports_table"], name_cstr]]],
+                    ['if', ['!=', ['val->i64', clo], 0], ['store-rel', i64, ['i64->ptr', slot], 0, ['val->i64', clo]]],
+                    [ret, clo]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_jit_lookup_sym",
             [[symtab, i64], [name_cstr, i64]],
             '->',
@@ -1181,6 +1218,97 @@ xa_air_rt_w2s_jit_helpers() ->
         [
             routine,
             "rt_build_jit_symalist",
+            nil,
+            '->',
+            [val],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let*',
+                        [[slot, i64, [call, "rt_w2s_jit_cache_cells"]], [c, i64, ['load-acq', i64, ['i64->ptr', slot], 0]]],
+                        ['if', ['!=', c, 0], [ret, ['i64->val', c]]],
+                        ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w2s_symalist_heap"]],
+                        [
+                            'let',
+                            [[p, i64, [call, "rt_w2s_symalist_perm"]]],
+                            ['if', ['==', p, 0], [tailcall, "rt_w2s_symalist_heap"]],
+                            [
+                                'let-mv',
+                                [[old, i64], [ok, b1]],
+                                [cas, i64, ['i64->ptr', slot], 0, 0, p],
+                                ['if', ok, [ret, ['i64->val', p]]],
+                                [ret, ['i64->val', old]]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [tailcall, "rt_w2s_symalist_heap"]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_symalist_perm",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, ['sym-addr', "rt_jit_symtab"]], [total, i64, 0]],
+                [
+                    while,
+                    ['!=', [load, i64, ['i64->ptr', cur], 0], 0],
+                    [
+                        'let',
+                        [[n, i64, [call, "rt_w2s_cstr_len", [load, i64, ['i64->ptr', cur], 0]]]],
+                        ['if', ['u>', ['-', n, 1], 67108863], [ret, 0]],
+                        ['set!', total, ['+', total, ['+', ['and', ['+', n, 24], -8], 48]]]
+                    ],
+                    ['set!', cur, ['+', cur, 16]]
+                ],
+                ['if', ['==', total, 0], [ret, 7]],
+                [
+                    'let',
+                    [[p, i64, [call, "rt_perm_alloc_try", total]], [acc, i64, 7]],
+                    ['if', ['==', p, 0], [ret, 0]],
+                    ['set!', cur, ['sym-addr', "rt_jit_symtab"]],
+                    [
+                        while,
+                        ['!=', [load, i64, ['i64->ptr', cur], 0], 0],
+                        [
+                            'let*',
+                            [
+                                [nm, i64, [load, i64, ['i64->ptr', cur], 0]],
+                                [n, i64, [call, "rt_w2s_cstr_len", nm]],
+                                [sbytes, i64, ['and', ['+', n, 24], -8]],
+                                [sp, ptr, ['i64->ptr', p]],
+                                [pair, i64, ['+', p, sbytes]],
+                                [pp, ptr, ['i64->ptr', pair]]
+                            ],
+                            [store, i64, sp, 0, ['or', [shl, sbytes, 8], 16]],
+                            [store, i64, sp, 8, n],
+                            [store, i64, sp, ['-', sbytes, 8], 0],
+                            [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', nm], n],
+                            [store, i64, pp, 0, 6152],
+                            [store, i64, pp, 8, ['or', p, 2]],
+                            [store, i64, pp, 16, [shl, [load, i64, ['i64->ptr', cur], 8], 3]],
+                            [store, i64, pp, 24, 6152],
+                            [store, i64, pp, 32, ['or', pair, 1]],
+                            [store, i64, pp, 40, acc],
+                            ['set!', acc, ['or', ['+', pair, 24], 1]],
+                            ['set!', p, ['+', pair, 48]]
+                        ],
+                        ['set!', cur, ['+', cur, 16]]
+                    ],
+                    [ret, acc]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_symalist_heap",
             nil,
             '->',
             [val],
@@ -2994,8 +3122,8 @@ xa_air_rt_w2s_sb_routines() ->
                         val,
                         [
                             call,
-                            "rt_find_export",
-                            ['sym-addr', "xa_exports_table"],
+                            "rt_w2s_host_export_cached",
+                            8,
                             ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
                     ]
@@ -3229,8 +3357,8 @@ xa_air_rt_w2s_sb_routines() ->
                         val,
                         [
                             call,
-                            "rt_find_export",
-                            ['sym-addr', "xa_exports_table"],
+                            "rt_w2s_host_export_cached",
+                            8,
                             ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
                     ]
@@ -3463,8 +3591,8 @@ xa_air_rt_w2s_sb_routines() ->
                                 val,
                                 [
                                     call,
-                                    "rt_find_export",
-                                    ['sym-addr', "xa_exports_table"],
+                                    "rt_w2s_host_export_cached",
+                                    16,
                                     ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_sb"]], 2], 16]
                                 ]
                             ]
