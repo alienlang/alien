@@ -117,6 +117,9 @@
     (same "max" 5.0 (at stats 4))
     (same "fitted center" 2.5 (at fitted 5))
     (same "fitted population scale" (f64sqrt 2.75) (at fitted 6))
+    (same "strict-consumable fit matches" fitted (fp/fit-dense-params-value config stats))
+    (same "strict-consumable fit diagnostic" "dense fit: invalid parameters or empty finite sample"
+          (fp/fit-dense-params-value (f64-vec-from-list (list 0.0)) stats))
     (same "multi-chunk count" 12345.0 (at big-stats 0))
     (same "multi-chunk mean" 5.0 (at big-stats 1))
     (same "multi-chunk M2" 0.0 (at big-stats 2))
@@ -124,13 +127,24 @@
     (same "bucketize" (list 1 0 3 0 2 3) (list (at iv 0) (at iv 1) (at iv 2) (at iv 3) (at iv 4) (at iv 5)))
     (rejected "ERR_INVALID_ARG" (prep/quantile-boundaries! sess h 0))))
 
-;; Nonempty counts must align with IDs; nil still selects unit frequencies.
+;; Nonempty counts must align with IDs; negative counts/min-count/limits and non-positive OOV fail closed.
 (def- test-vocab-counts () -> bool !try
-  (let ((short (xa-try (lambda () (fp/vocab-build-ref (list 10 20) (list 5) 2))))
-        (long (xa-try (lambda () (fp/vocab-build-ref (list 10) (list 5 2) 2)))))
+  (let* ((short (xa-try (lambda () (fp/vocab-build-ref (list 10 20) (list 5) 2))))
+         (long (xa-try (lambda () (fp/vocab-build-ref (list 10) (list 5 2) 2))))
+         (neg-cnt (xa-try (lambda () (fp/vocab-build-ref (list 10 20) (list -1 5) 0))))
+         (neg-min (xa-try (lambda () (fp/vocab-build-ref (list 10 20) (list 1 2) -1))))
+         (v (fp/vocab-build-ref (list 10 20) nil 1))
+         (zero-oov-hit (xa-try (lambda () (fp/vocab-remap-ref v 10 0 (cons 0 0)))))
+         (bad-seed-hit (xa-try (lambda () (fp/vocab-remap-ref v 10 4 (cons -1 0)))))
+         (neg-slice (xa-try (lambda () (fp/list-slice-ref (list 1 2 3) -1 nil nil)))))
     (same "short vocab counts rejected" 'err (at short 0))
     (same "long vocab counts rejected" 'err (at long 0))
-    (same "default vocab unit frequencies" 2 (car (fp/vocab-build-ref (list 10 20) nil 1)))))
+    (same "negative vocab count rejected" 'err (at neg-cnt 0))
+    (same "negative vocab min-count rejected" 'err (at neg-min 0))
+    (same "non-positive OOV rejected on in-vocab hit" 'err (at zero-oov-hit 0))
+    (same "invalid seed rejected on in-vocab hit" 'err (at bad-seed-hit 0))
+    (same "negative list-slice limit rejected" 'err (at neg-slice 0))
+    (same "default vocab unit frequencies" 2 (car v))))
 
 ;; Checks both cross arities, vocab threshold/dedup, and stale vocab handles.
 (def- test-categorical ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
