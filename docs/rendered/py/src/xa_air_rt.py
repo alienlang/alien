@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 313 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 325 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3629,6 +3629,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_map", "string", "map"],
         [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         [sym("data"), "rt_d_type_slice", "string", "slice"],
+        [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         [sym("data"), "rt_d_type_f64", "string", "f64"],
         [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4100,6 +4101,7 @@ def xa_air_rt_core_io_err_routines():
                         [sym("if"), [sym("=="), sym("kind"), 168], [sym("ret"), [sym("data"), "rt_d_type_map"]]],
                         [sym("if"), [sym("=="), sym("kind"), 184], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 200], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
+                        [sym("if"), [sym("=="), sym("kind"), 208], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
                         [sym("if"), [sym("=="), sym("kind"), 216], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
                         [sym("if"), [sym("=="), sym("kind"), 248], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 56], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -12980,17 +12982,26 @@ def xa_air_rt_core_fn_lbl_map():
     m0 = xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(xa_air_rt_core_mod("x86-64")), {})
     return xa_sb_put("rt_gc_entry", ["rt_gc_entry", None, 0], m0)
 
-# Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-def xa_air_rt_full_merged_forms():
-    data_list = [
+# Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+# prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+def xa_air_rt_full_data_forms():
+    return xa_air_rt_full_data_forms_pal(xa_air_rt_pal_data())
+
+# `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+def xa_air_rt_full_data_forms_pal(pal):
+    return xa_air_rt_flatten_data([
         xa_air_rt_core_data(),
         xa_air_rt_w1n_data(),
         xa_air_rt_w1d_data(),
         xa_air_rt_w1s_data(),
         xa_air_rt_w2s_data(),
         xa_air_rt_w2p_data(),
-        xa_air_rt_pal_data()
-    ]
+        pal
+    ], None)
+
+# Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+def xa_air_rt_full_merged_forms():
+    dlist = xa_air_rt_full_data_forms()
     routine_lists = [
         xa_air_rt_core_routines(),
         xa_air_rt_w1n_routines(),
@@ -13000,7 +13011,6 @@ def xa_air_rt_full_merged_forms():
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
     ]
-    dlist = xa_air_rt_flatten_data(data_list, None)
     routines = xa_air_rt_merge_routine_groups(routine_lists, None)
     return xa_append_fast(dlist, routines)
 
@@ -13248,6 +13258,18 @@ def xa_air_rt_bclo_table():
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
         ["bytes_find_non_ascii", 2],
+        ["bytes_find_byte_in", 4],
+        ["bytes_find_json_special", 3],
+        ["bytes_skip_json_ws", 3],
+        ["strbuf_new", 1],
+        ["strbufp", 1],
+        ["strbuf_len", 1],
+        ["strbuf_to_str", 1],
+        ["strbuf_clear", 1],
+        ["strbuf_push_byte", 2],
+        ["strbuf_push_str", 2],
+        ["strbuf_push_i64", 2],
+        ["strbuf_push_slice", 4],
         ["bytes_i64_at", 2],
         ["slice", 3],
         ["slicep", 1],
@@ -13332,7 +13354,34 @@ def xa_air_rt_bclo_table():
         ["hmac_sha256", 2],
         ["xa_jit_sandbox_isolated", -1]
     ], m0)
-    return m1
+    m2 = xa_air_rt_bclo_add_specs([
+        ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+        ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+        ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+        ["ffi_read_str", 2, "rt_ffi_read_str"],
+        ["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+        ["ffi_read_i64", 2, "rt_ffi_read_i64"],
+        ["ffi_write_i64", 3, "rt_ffi_write_i64"],
+        ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        ["ffi_read_u8", 2, "rt_ffi_read_u8"],
+        ["ffi_write_u8", 3, "rt_ffi_write_u8"],
+        ["ffi_memcpy", 3, "rt_ffi_memcpy"],
+        ["ffi_memset", 3, "rt_ffi_memset"],
+        ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+        ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+        ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+        ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+        ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"],
+        ["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
+        ["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        ["sys_fd_read_ptr", 3],
+        ["sys_fd_read_exact_ptr", 3],
+        ["sys_fd_write_ptr", 3],
+        ["sys_fd_read_bytes", 2],
+        ["sys_fd_write_bytes", 4]
+    ], m1)
+    return m2
 
 # Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 # starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
@@ -13844,35 +13893,39 @@ def xa_air_rt_pal_data_label_set(ds, m):
     else:
         return xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), True, m))
 
-# Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-# strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-# references them, so they never enter a static binary.
-def xa_air_rt_drop_pal_data(forms, pal_m, acc):
+# Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+def xa_air_rt_pal_ffi_str_p(nm):
+    return (al_bool((al_len(nm) >= 9)) and al_equal(al_sub(nm, 0, 9), "rt_d_ffi_"))
+
+# Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
+def xa_air_rt_pal_nonffi_label_set(ds, m):
+    if (ds is None):
+        return m
+    else:
+        nm = nth(1, head(ds))
+        return xa_air_rt_pal_nonffi_label_set(tail(ds), (m if al_truthy(xa_air_rt_pal_ffi_str_p(nm)) else xa_sb_put(nm, True, m)))
+
+# Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+# targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+def xa_air_rt_drop_pal_data(forms, pal_m, keep_ffi, acc):
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
-        return xa_air_rt_drop_pal_data(tail(forms), pal_m, (
+        return xa_air_rt_drop_pal_data(tail(forms), pal_m, keep_ffi, (
             acc
             if (pairp(f) and
                 al_equal(xa_air_rt_kw_str(head(f)), "data") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                al_truthy(xa_sb_has_p(nth(1, f), pal_m)))
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m)) and
+                (not (al_truthy(keep_ffi) and al_truthy(xa_air_rt_pal_ffi_str_p(nth(1, f))))))
             else cons(f, acc)
         ))
 
-# Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-# data on static targets), keeping complete signatures and function label map for lowering and lookup.
-def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, index):
-    forms = xa_air_rt_full_merged_forms_for(target)
-    maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
-    body_m = nth(0, maps)
-    alias_m = nth(1, maps)
-    sigs = nth(2, maps)
-    err_roots = nth(3, maps)
-    lbl_map = xa_air_rt_add_tramp_lbls(nth(4, maps))
-    core_roots = [
+# Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+def xa_air_rt_shake_core_roots():
+    return [
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
@@ -13902,7 +13955,21 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
         "rt_arena_unwind_to",
         "rt_alloc_clo"
     ]
-    wl0 = xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)))
+
+# Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+# data on static targets), keeping complete signatures and function label map for lowering and lookup.
+def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, index):
+    forms = xa_air_rt_full_merged_forms_for(target)
+    maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
+    body_m = nth(0, maps)
+    alias_m = nth(1, maps)
+    sigs = nth(2, maps)
+    err_roots = nth(3, maps)
+    lbl_map = xa_air_rt_add_tramp_lbls(nth(4, maps))
+    wl0 = xa_rev_prepend(
+        err_roots,
+        xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(extra_roots, u_refs))
+    )
     bclo_tbl = xa_air_rt_bclo_table()
     visited = (
         xa_air_rt_raw_worklist_indexed(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
@@ -13911,7 +13978,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
     kept_forms = (
-        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), None)
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), al_bool((not (xa_sb_get("rt_ffi_trap_msg", visited) is None))), None)
         if al_truthy(xa_air_rt_static_target_p(target))
         else kept_forms0
     )
@@ -15229,4 +15296,97 @@ def xa_air_rt_raw_live_data(data, visited, acc):
     else:
         item = head(data)
         return xa_air_rt_raw_live_data(tail(data), visited, (cons(item, acc) if al_truthy(xa_sb_has_p(head(item), visited)) else acc))
+
+# Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+# (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+# Keep live data forms in `visited` while skipping unconditionally dropped PAL labels (`pal-m`) and
+# gating `rt_d_ffi_*` diagnostic strings on `rt_ffi_trap_msg` reachability (matching `xa-air-rt-drop-pal-data`).
+def xa_air_rt_live_data_forms(forms, pal_m, visited, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        lbl = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
+        if (stringp(lbl) and
+            (al_truthy(xa_sb_has_p(lbl, pal_m)) or
+                (not al_truthy(xa_sb_has_p(lbl, visited))) or
+                (al_truthy(xa_air_rt_pal_ffi_str_p(lbl)) and
+                    (not al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))))):
+            return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
+        else:
+            dr = xa_air_parse_data(f)
+            if al_truthy(xa_air_err_p(dr)):
+                raise RuntimeError(tail(dr))
+            elif (al_truthy(xa_sb_has_p(head(tail(dr)), visited)) and
+                ((not al_truthy(xa_air_rt_pal_ffi_str_p(head(tail(dr))))) or
+                    al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))):
+                return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, cons(tail(dr), acc))
+            else:
+                return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
+
+# The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+# data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+# finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+def xa_air_rt_static_data_items(forms, pal_m, tbl, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        lbl = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
+        if (stringp(lbl) and al_truthy(xa_sb_has_p(lbl, pal_m))):
+            return xa_air_rt_static_data_items(tail(forms), pal_m, tbl, acc)
+        else:
+            dr = xa_air_parse_data(f)
+            if al_truthy(xa_air_err_p(dr)):
+                raise RuntimeError(tail(dr))
+            else:
+                return xa_air_rt_static_data_items(tail(forms), pal_m, tbl, cons(cons(tail(dr), reverse(tail(xa_air_rt_scan_sexp_bclos([tail(dr)], tbl, {}, None)))), acc))
+
+# Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded (gating `rt_d_ffi_*`
+# strings on `rt_ffi_trap_msg` reachability), in order. Returns (records . per-record-closure-lists).
+def xa_air_rt_live_data_items(items, visited, acc, bacc):
+    if (items is None):
+        return cons(reverse(acc), reverse(bacc))
+    else:
+        it = head(items)
+        lbl = head(head(it))
+        if (al_truthy(xa_sb_has_p(lbl, visited)) and
+            ((not al_truthy(xa_air_rt_pal_ffi_str_p(lbl))) or
+                al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))):
+            return xa_air_rt_live_data_items(tail(items), visited, cons(head(it), acc), cons(tail(it), bacc))
+        else:
+            return xa_air_rt_live_data_items(tail(items), visited, acc, bacc)
+
+# `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+# (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+def xa_air_rt_bclo_refs_from_lists(fn_lists, data_lists):
+    r0 = xa_air_rt_merge_fn_bclo_lists(fn_lists, {}, None)
+    r1 = xa_air_rt_merge_fn_bclo_lists(data_lists, head(r0), tail(r0))
+    return reverse(tail(r1))
+
+# Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+def xa_air_rt_named_forms(rforms):
+    if ((rforms is None) or (not stringp(head(rforms)))):
+        return rforms
+    else:
+        return xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), {}), None)
+
+# Index the merged raw routine forms by routine name.
+def xa_air_rt_index_forms_by_name(forms, m):
+    if (forms is None):
+        return m
+    else:
+        nm = xa_air_rt_routine_name(head(forms))
+        return xa_air_rt_index_forms_by_name(tail(forms), (xa_sb_put(nm, head(forms), m) if stringp(nm) else m))
+
+# Look every name up in the form index, raising on a name that is not a runtime routine.
+def xa_air_rt_names_to_forms(names, m, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        f = xa_sb_get_val(head(names), m)
+        if (f is None):
+            raise RuntimeError(("xa-air-rt: unknown runtime routine " + head(names)))
+        else:
+            return xa_air_rt_names_to_forms(tail(names), m, cons(f, acc))
 

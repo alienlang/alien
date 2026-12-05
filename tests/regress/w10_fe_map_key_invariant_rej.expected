@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to both expected (map ? ?), got (map str (or i64 str))

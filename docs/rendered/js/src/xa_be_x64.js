@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 890 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 897 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1033,6 +1033,7 @@ function xaBeX64RtFixedArityB(rtName) {
         al_equal(rtName, "rt_b_send") ||
         al_equal(rtName, "rt_b_sys_rename") ||
         al_equal(rtName, "rt_b_sys_exec") ||
+        al_equal(rtName, "rt_b_sys_fd_read_bytes") ||
         al_equal(rtName, "rt_b_slice_ref") ||
         al_equal(rtName, "rt_b_slice_eq"))) {
         return 2n;
@@ -1040,8 +1041,13 @@ function xaBeX64RtFixedArityB(rtName) {
         al_equal(rtName, "rt_b_string_eq_at") ||
         al_equal(rtName, "rt_b_string_find") ||
         al_equal(rtName, "rt_b_slice") ||
-        al_equal(rtName, "rt_b_shm_ring_call"))) {
+        al_equal(rtName, "rt_b_shm_ring_call") ||
+        al_equal(rtName, "rt_b_sys_fd_read_ptr") ||
+        al_equal(rtName, "rt_b_sys_fd_read_exact_ptr") ||
+        al_equal(rtName, "rt_b_sys_fd_write_ptr"))) {
         return 3n;
+      } else if (al_equal(rtName, "rt_b_sys_fd_write_bytes")) {
+        return 4n;
       } else if ((al_equal(rtName, "rt_b_sys_argv") ||
         al_equal(rtName, "rt_b_sys_time_ns") ||
         al_equal(rtName, "rt_b_sys_getcwd") ||
@@ -1184,8 +1190,11 @@ function xaBeX64RtFixedArity2(rtName) {
         al_equal(rtName, "rt_f64_box") ||
         al_equal(rtName, "rt_f64_box_slow") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
-        al_equal(rtName, "rt_fbip_reverse"))) {
+        al_equal(rtName, "rt_fbip_reverse") ||
+        al_equal(rtName, "rt_ffi_alloc_buf"))) {
         return 1n;
+      } else if (al_equal(rtName, "rt_ffi_free_buf")) {
+        return 2n;
       } else if ((al_equal(rtName, "rt_fbip_vec_set") || al_equal(rtName, "rt_fbip_map_put"))) {
         return 3n;
       } else {
@@ -8786,6 +8795,8 @@ function xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMa
     return xaBeX64EmitXmmBinopEx(99n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
   } else if ((al_equal(opstr, "v.mul") && al_equal(ety, "f64") && (lanes === 2n))) {
     return xaBeX64EmitXmmBinopEx(100n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
+  } else if ((al_equal(opstr, "v.add") && al_equal(ety, "i8") && (lanes === 16n))) {
+    return xaBeX64EmitXmmBinopEx(179n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else if ((al_equal(opstr, "v.cmpeq") && al_equal(ety, "i8") && (lanes === 16n))) {
     return xaBeX64EmitXmmBinopEx(82n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else {
@@ -9514,6 +9525,8 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
         return 169n;
       } else if (al_equal(ety, "i32")) {
         return 154n;
+      } else if (al_equal(ety, "i8")) {
+        return 179n;
       } else {
         return null;
       }
@@ -14301,8 +14314,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + String(idx)), errs);
-    } else if (((op < 0n) || (op > 178n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return cons(("opcode out of range 0..178 at #" + String(idx)), errs);
+    } else if (((op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return cons(("opcode out of range 0..179 at #" + String(idx)), errs);
     } else if (((op === 177n) || (op === 178n))) {
       if (al_truthy(xaBeX64ChkRegP(nth(1n, ins)))) {
         return errs;
@@ -14473,7 +14486,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
       (op === 168n) ||
       (op === 169n) ||
       (op === 170n) ||
-      (op === 173n))) {
+      (op === 173n) ||
+      (op === 179n))) {
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) {
         return errs;
       } else {
@@ -16295,6 +16309,39 @@ function xaBeX64PeepFoldLeasibLoad(ins, ins1) {
 }
 
 /**
+ * Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
+ * overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
+ */
+// local
+/** @param {bigint} d @param {bigint} fuel */
+function xaBeX64PeepFeedsFxGuardP(d, xs, fuel) {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 25n) && ((nth(1n, ins) === d) || (nth(2n, ins) === d)))) {
+      return true;
+    } else if ((((op === 13n) || (op === 31n)) && (nth(1n, ins) === d) && al_equal(nth(2n, ins), 7n))) {
+      return true;
+    } else if (((op === 0n) ||
+      (op === 5n) ||
+      (op === 6n) ||
+      (op === 7n) ||
+      (op === 8n) ||
+      (op === 9n) ||
+      (op === 21n) ||
+      (op === 75n))) {
+      return null;
+    } else if (al_truthy(xaBeX64PeepOverwritesGprP(ins, d))) {
+      return null;
+    } else {
+      return xaBeX64PeepFeedsFxGuardP(d, tail(xs), al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/**
  * Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
  * exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
  * elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
@@ -16439,7 +16486,11 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
             );
           })()))) {
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
-        } else if (((!(d === 4n)) && (!(d === 5n)) && numberp(sc) && al_truthy(xaBeX64I32Fits(sc)))) {
+        } else if (((!(d === 4n)) &&
+          (!(d === 5n)) &&
+          numberp(sc) &&
+          al_truthy(xaBeX64I32Fits(sc)) &&
+          (!(al_truthy(xaBeX64PeepFeedsFxGuardP(d, r1, 4n)))))) {
           return xaBeX64PeepRunEx(cons([4n, d, sc], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
         } else if (((!(d === 4n)) &&
           (!(s === 4n)) &&
@@ -17766,6 +17817,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return live;
     }
@@ -17850,6 +17902,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 174n:
       case 175n:
       case 176n:
+      case 179n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -20642,6 +20695,7 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 174n:
         case 175n:
         case 176n:
+        case 179n:
         {
           return true;
         }
@@ -21837,6 +21891,7 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return 0n;
     }
@@ -22120,6 +22175,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return ins;
     }
@@ -31109,135 +31165,157 @@ function xaBeX64Selftest() {
   ], cons(mapPut(new Map(), 10n, true), new Map()), -1000000000n, null, null, null, null, null, null, [new Map(), new Map(), mapPut(new Map(), "xjta_0", true), null, true], new Map(), null);
   const p2CcwRax = xaBeX64CcwScanHot([[2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]], [cons(3n, -16n)], -16n, new Map(), new Map(), 0n, new Map(), new Map());
   const p2ExtTg = xaBeX64ExtTailLbls([[0n, 10n], [7n, "rt_tail_guard"], [0n, 20n], [7n, "xfn_other"]], new Map());
+  const p2FxguardConst = xaBeX64PeepRunEx([
+    [0n, "xfn_fxg_c"],
+    [10n, 2n, 7n],
+    [5n, "ne", 10n],
+    [1n, 1n, 2n],
+    [25n, 1n, 0n],
+    [13n, 1n, 7n],
+    [5n, "ne", 20n],
+    [148n, 6n, 2n, 0n, 0n, 0n],
+    [0n, 10n],
+    [21n],
+    [0n, 20n],
+    [75n]
+  ], cons(mapPut(mapPut(new Map(), 10n, true), 20n, true), new Map()), -1000000000n, null, null, null, null, null, null, null, new Map(), null);
   const peep2Ok = (
     (!(p2Mod === null))
       ? (
         (!al_truthy(xaAirErrP(p2Res)))
           ? (
-            al_truthy(xaBeX64IrHasExactOpP(p2MvTcst, [150n, 224n, 0n]))
+            al_truthy(xaBeX64IrHasExactOpP(p2FxguardConst, [1n, 1n, 2n]))
               ? (
-                (p2SwDropEt === null)
+                (!(al_truthy(xaBeX64IrHasExactOpP(p2FxguardConst, [4n, 1n, 7n]))))
                   ? (
-                    al_truthy(xaBeX64IrHasExactOpP(p2RiprPeep11, [1n, 0n, 11n]))
+                    al_truthy(xaBeX64IrHasExactOpP(p2MvTcst, [150n, 224n, 0n]))
                       ? (
-                        al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [1n, 0n, 7n]))
+                        (p2SwDropEt === null)
                           ? (
-                            (!(al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [4n, 0n, 0n]))))
+                            al_truthy(xaBeX64IrHasExactOpP(p2RiprPeep11, [1n, 0n, 11n]))
                               ? (
-                                (!(al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [163n, 0n, 0n]))))
+                                al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [1n, 0n, 7n]))
                                   ? (
-                                    al_truthy(xaBeX64SwFcCalleeOkP("xfn_sv", p2SvOnlyM, null))
+                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [4n, 0n, 0n]))))
                                       ? (
-                                        (!(al_truthy(xaBeX64SwFcCalleeOkP("xfn_mv", p2SvOnlyM, null))))
+                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DropInv, [163n, 0n, 0n]))))
                                           ? (
-                                            al_truthy(xaBeX64SwFcCalleeOkP("xfn_mv", p2SvOnlyM, true))
+                                            al_truthy(xaBeX64SwFcCalleeOkP("xfn_sv", p2SvOnlyM, null))
                                               ? (
-                                                (!(al_truthy(xaBeX64SwFcCalleeOkP("rt_cmp", p2SvOnlyM, true))))
+                                                (!(al_truthy(xaBeX64SwFcCalleeOkP("xfn_mv", p2SvOnlyM, null))))
                                                   ? (
-                                                    al_truthy(xaBeX64SwFcCalleeOkP("rt_b_vec_ref", p2SvOnlyM, null))
+                                                    al_truthy(xaBeX64SwFcCalleeOkP("xfn_mv", p2SvOnlyM, true))
                                                       ? (
-                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbRes, [0n, 99n]))))
+                                                        (!(al_truthy(xaBeX64SwFcCalleeOkP("rt_cmp", p2SvOnlyM, true))))
                                                           ? (
-                                                            al_equal(xaBeX64DropDeadBlks(p2DdbAddr, null), p2DdbAddr)
+                                                            al_truthy(xaBeX64SwFcCalleeOkP("rt_b_vec_ref", p2SvOnlyM, null))
                                                               ? (
-                                                                al_equal(xaBeX64DropDeadBlks(p2DdbRip17, null), p2DdbRip17)
+                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbRes, [0n, 99n]))))
                                                                   ? (
-                                                                    al_equal(xaBeX64DropDeadBlks(p2DdbQuad47, null), p2DdbQuad47)
+                                                                    al_equal(xaBeX64DropDeadBlks(p2DdbAddr, null), p2DdbAddr)
                                                                       ? (
-                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 10n]))))
+                                                                        al_equal(xaBeX64DropDeadBlks(p2DdbRip17, null), p2DdbRip17)
                                                                           ? (
-                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 20n]))))
+                                                                            al_equal(xaBeX64DropDeadBlks(p2DdbQuad47, null), p2DdbQuad47)
                                                                               ? (
-                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 30n]))
+                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 10n]))))
                                                                                   ? (
-                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [7n, 30n]))
+                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 20n]))))
                                                                                       ? (
-                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 99n]))))
+                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 30n]))
                                                                                           ? (
-                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [51n]))
+                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [7n, 30n]))
                                                                                               ? (
-                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 10n]))
+                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 99n]))))
                                                                                                   ? (
-                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
+                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [51n]))
                                                                                                       ? (
-                                                                                                        (!(p2CcwRax === null))
+                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 10n]))
                                                                                                           ? (
-                                                                                                            (!((nth(0n, p2CcwRax) & 1n) === 0n))
+                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
                                                                                                               ? (
-                                                                                                                (!p2ExtTg.has(10n))
+                                                                                                                (!(p2CcwRax === null))
                                                                                                                   ? (
-                                                                                                                    p2ExtTg.has(20n)
+                                                                                                                    (!((nth(0n, p2CcwRax) & 1n) === 0n))
                                                                                                                       ? (
-                                                                                                                        al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
+                                                                                                                        (!p2ExtTg.has(10n))
                                                                                                                           ? (
-                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
+                                                                                                                            p2ExtTg.has(20n)
                                                                                                                               ? (
-                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
+                                                                                                                                al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
                                                                                                                                   ? (
-                                                                                                                                    al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
+                                                                                                                                    (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
                                                                                                                                       ? (
-                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
+                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
                                                                                                                                           ? (
-                                                                                                                                            al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
+                                                                                                                                            al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
                                                                                                                                               ? (
-                                                                                                                                                (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
+                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
                                                                                                                                                   ? (
-                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
+                                                                                                                                                    al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
                                                                                                                                                       ? (
-                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
+                                                                                                                                                        (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
                                                                                                                                                           ? (
-                                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
+                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
                                                                                                                                                               ? (
-                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
+                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
                                                                                                                                                                   ? (
-                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
+                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
                                                                                                                                                                       ? (
-                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
+                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
                                                                                                                                                                           ? (
-                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
+                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
                                                                                                                                                                               ? (
-                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
+                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
                                                                                                                                                                                   ? (
-                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
+                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
                                                                                                                                                                                       ? (
-                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
+                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
                                                                                                                                                                                           ? (
-                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
+                                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
                                                                                                                                                                                               ? (
-                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
+                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
+                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
+                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                            pairp(nth(0n, p2RiprJitMv))
+                                                                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                pairp(nth(0n, p2RiprJitCh))
+                                                                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
+                                                                                                                                                                                                                                    pairp(nth(0n, p2RiprJitMv))
                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
+                                                                                                                                                                                                                                        pairp(nth(0n, p2RiprJitCh))
                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
+                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
+                                                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
-                                                                                                                                                                                                                                                                  ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                        (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
+                                                                                                                                                                                                                                                                          ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                  )
                                                                                                                                                                                                                                                                   : null
                                                                                                                                                                                                                                                               )
                                                                                                                                                                                                                                                               : null
@@ -31744,8 +31822,109 @@ function xaBeX64TrampEmitGsRestore(lprctl, ldone, acc) {
   return cons([0n, ldone], __th_13);
 }
 
-/** Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8]. */
-function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
+/** Count GPR and FPR argument slots required by an export-c parameter list, returning (ngpr . nfpr). */
+function xaBeX64TrampCountArgs(params, gi, fi) {
+  if ((params === null)) {
+    return cons(gi, fi);
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    if ((al_equal(fty, "f64") || al_equal(fty, "f32"))) {
+      return xaBeX64TrampCountArgs(tail(params), gi, al_wrap((fi + 1n)));
+    } else {
+      return xaBeX64TrampCountArgs(tail(params), al_wrap((gi + 1n)), fi);
+    }
+  }
+}
+
+/** Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40]. */
+function xaBeX64TrampSaveGprs(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const reg = nth(i, [7n, 6n, 2n, 1n, 8n, 9n]);
+    return xaBeX64TrampSaveGprs(al_wrap((i + 1n)), n, cons([3n, 4n, al_wrap((i * 8n)), reg], acc));
+  }
+}
+
+/** Save only the incoming C XMM argument registers (0..nfpr-1) into [rsp + 48..104]. */
+function xaBeX64TrampSaveFprs(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaBeX64TrampSaveFprs(al_wrap((i + 1n)), n, cons([96n, 4n, al_wrap((48n + al_wrap((i * 8n)))), i], acc));
+  }
+}
+
+/** Emit leaf-pure argument range checks without modifying any C argument register; jump to lslow on overflow. */
+function xaBeX64TrampLeafChkArgs(params, gi, lslow, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+    if (al_equal(fty, "i64")) {
+      const __th_1 = acc;
+      const __th_2 = cons([1n, 0n, reg], __th_1);
+      const __th_3 = cons([34n, 0n, 3n], __th_2);
+      const __th_4 = cons([36n, 0n, 3n], __th_3);
+      const __th_5 = cons([22n, 0n, reg], __th_4);
+      const __th_6 = cons([5n, "ne", lslow], __th_5);
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_6);
+    } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      const __th_1 = acc;
+      const __th_2 = cons([1n, 0n, reg], __th_1);
+      const __th_3 = cons([35n, 0n, 60n], __th_2);
+      const __th_4 = cons([28n, 0n, 0n], __th_3);
+      const __th_5 = cons([5n, "ne", lslow], __th_4);
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_5);
+    } else {
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, acc);
+    }
+  }
+}
+
+/** Tag validated leaf-pure C scalar arguments in-place in SysV GPRs (rdi..r9). */
+function xaBeX64TrampLeafTagArgs(params, gi, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+    if ((al_equal(fty, "i64") || al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), cons([34n, reg, 3n], acc));
+    } else if (al_equal(fty, "i32")) {
+      const __th_1 = acc;
+      const __th_2 = cons([145n, 32n, reg, reg], __th_1);
+      const __th_3 = cons([34n, reg, 3n], __th_2);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_3);
+    } else if (al_equal(fty, "u32")) {
+      const __th_1 = acc;
+      const __th_2 = cons([56n, reg, reg], __th_1);
+      const __th_3 = cons([34n, reg, 3n], __th_2);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_3);
+    } else if (al_equal(fty, "bool")) {
+      const __th_1 = acc;
+      const __th_2 = cons([141n, reg], __th_1);
+      const __th_3 = cons([28n, reg, reg], __th_2);
+      const __th_4 = cons([4n, 11n, 7n], __th_3);
+      const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
+      const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
+      const __th_7 = cons([1n, reg, 11n], __th_6);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_7);
+    } else {
+      throw new Error(("xa-be-x64-tramp-leaf-tag-args: unsupported type: " + fty));
+    }
+  }
+}
+
+/**
+ * Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8],
+ * inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
+ */
+function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, cSym, acc) {
   if ((params === null)) {
     return acc;
   } else {
@@ -31754,31 +31933,47 @@ function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
     const gcOff = al_wrap((-16n - al_wrap((idx * 8n))));
     const a0 = cons([2n, 10n, 5n, outerOff], acc);
     if (al_equal(fty, "i64")) {
+      const lDn = (".Ltramp_ai64_" + (cSym + ("_" + String(idx))));
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
-      const __th_3 = cons([9n, "rt_ffi_i64_to_val"], __th_2);
-      const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      const __th_3 = cons([1n, 0n, 7n], __th_2);
+      const __th_4 = cons([34n, 0n, 3n], __th_3);
+      const __th_5 = cons([1n, 11n, 0n], __th_4);
+      const __th_6 = cons([36n, 11n, 3n], __th_5);
+      const __th_7 = cons([22n, 7n, 11n], __th_6);
+      const __th_8 = cons([5n, "e", lDn], __th_7);
+      const __th_9 = cons([9n, "rt_ffi_i64_to_val"], __th_8);
+      const __th_10 = cons([0n, lDn], __th_9);
+      const __th_11 = cons([3n, 5n, gcOff, 0n], __th_10);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_11);
     } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      const lDn = (".Ltramp_au64_" + (cSym + ("_" + String(idx))));
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
-      const __th_3 = cons([9n, "rt_ffi_u64_to_val"], __th_2);
-      const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      const __th_3 = cons([1n, 11n, 7n], __th_2);
+      const __th_4 = cons([35n, 11n, 60n], __th_3);
+      const __th_5 = cons([1n, 0n, 7n], __th_4);
+      const __th_6 = cons([34n, 0n, 3n], __th_5);
+      const __th_7 = cons([28n, 11n, 11n], __th_6);
+      const __th_8 = cons([5n, "e", lDn], __th_7);
+      const __th_9 = cons([9n, "rt_ffi_u64_to_val"], __th_8);
+      const __th_10 = cons([0n, lDn], __th_9);
+      const __th_11 = cons([3n, 5n, gcOff, 0n], __th_10);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_11);
     } else if (al_equal(fty, "i32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([145n, 32n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_5);
     } else if (al_equal(fty, "u32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([56n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_5);
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
@@ -31787,26 +31982,26 @@ function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
       const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
       const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
       const __th_7 = cons([3n, 5n, gcOff, 11n], __th_6);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_7);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_7);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, al_wrap((48n + al_wrap((fi * 8n))))], __th_1);
       const __th_3 = cons([9n, "rt_ffi_box_f64"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, cSym, __th_4);
     } else if (al_equal(fty, "f32")) {
       const __th_1 = a0;
       const __th_2 = cons([114n, 0n, 10n, al_wrap((48n + al_wrap((fi * 8n))))], __th_1);
       const __th_3 = cons([116n, 0n, 0n], __th_2);
       const __th_4 = cons([9n, "rt_ffi_box_f64"], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, cSym, __th_5);
     } else if (al_equal(fty, "c-str")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([9n, "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_4);
     } else {
       throw new Error(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty));
     }
@@ -31836,22 +32031,49 @@ function xaBeX64TrampLoadAlienArgs(idx, n, acc) {
   }
 }
 
-/** Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0]. */
-function xaBeX64TrampUnmarshalRet(retTy, outerOff, acc) {
+/**
+ * Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
+ * inlining the fixnum fast path for i64/u64/c-ptr returns.
+ */
+function xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, acc) {
   if (al_equal(retTy, "void")) {
     return acc;
   } else if (al_equal(retTy, "i64")) {
+    const lSl = (".Ltramp_ri64s_" + cSym);
+    const lDn = (".Ltramp_ri64d_" + cSym);
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
-    const __th_3 = cons([9n, "rt_ffi_val_to_i64"], __th_2);
-    const __th_4 = cons([2n, 10n, 5n, outerOff], __th_3);
-    return cons([3n, 10n, 0n, 0n], __th_4);
+    const __th_3 = cons([1n, 11n, 7n], __th_2);
+    const __th_4 = cons([4n, 10n, 7n], __th_3);
+    const __th_5 = cons([28n, 11n, 10n], __th_4);
+    const __th_6 = cons([5n, "ne", lSl], __th_5);
+    const __th_7 = cons([1n, 0n, 7n], __th_6);
+    const __th_8 = cons([36n, 0n, 3n], __th_7);
+    const __th_9 = cons([7n, lDn], __th_8);
+    const __th_10 = cons([0n, lSl], __th_9);
+    const __th_11 = cons([9n, "rt_ffi_val_to_i64"], __th_10);
+    const __th_12 = cons([0n, lDn], __th_11);
+    const __th_13 = cons([2n, 10n, 5n, outerOff], __th_12);
+    return cons([3n, 10n, 0n, 0n], __th_13);
   } else if ((al_equal(retTy, "u64") || al_equal(retTy, "c-ptr"))) {
+    const lSl = (".Ltramp_ru64s_" + cSym);
+    const lDn = (".Ltramp_ru64d_" + cSym);
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
-    const __th_3 = cons([9n, "rt_ffi_val_to_u64"], __th_2);
-    const __th_4 = cons([2n, 10n, 5n, outerOff], __th_3);
-    return cons([3n, 10n, 0n, 0n], __th_4);
+    const __th_3 = cons([1n, 11n, 7n], __th_2);
+    const __th_4 = cons([4n, 10n, 7n], __th_3);
+    const __th_5 = cons([28n, 11n, 10n], __th_4);
+    const __th_6 = cons([5n, "ne", lSl], __th_5);
+    const __th_7 = cons([10n, 7n, 0n], __th_6);
+    const __th_8 = cons([5n, "l", lSl], __th_7);
+    const __th_9 = cons([1n, 0n, 7n], __th_8);
+    const __th_10 = cons([36n, 0n, 3n], __th_9);
+    const __th_11 = cons([7n, lDn], __th_10);
+    const __th_12 = cons([0n, lSl], __th_11);
+    const __th_13 = cons([9n, "rt_ffi_val_to_u64"], __th_12);
+    const __th_14 = cons([0n, lDn], __th_13);
+    const __th_15 = cons([2n, 10n, 5n, outerOff], __th_14);
+    return cons([3n, 10n, 0n, 0n], __th_15);
   } else if (al_equal(retTy, "i32")) {
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
@@ -31890,13 +32112,19 @@ function xaBeX64TrampUnmarshalRet(retTy, outerOff, acc) {
   }
 }
 
-/** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
-function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
+/**
+ * Emit x86-64 C-ABI export trampoline IR with optional TC-free leaf-pure fast path (leaf-lbl),
+ * non-reentrant fast path (TC[70040]==0 && TC[70072]==0), and inline TC[70064] cleanup guard.
+ */
+function xaBeX64EmitExportCTrampLblOpts(exportDecl, libPfx, alienFnLbl, leafLbl) {
   const cSym = xaFfiExpCSym(exportDecl);
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : String(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = String(xaFfiExpRet(exportDecl));
   const nparams = xaListLen(params);
+  const argCnts = xaBeX64TrampCountArgs(params, 0n, 0n);
+  const ngpr = head(argCnts);
+  const nfpr = tail(argCnts);
   const mSlots = ((nparams > 0n) ? nparams : 1n);
   const baseOff = al_wrap((-16n - al_wrap((mSlots * 8n))));
   const outerOff = al_wrap((baseOff - 120n));
@@ -31904,8 +32132,21 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
   const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
+  const lSlow = (".Ltramp_slow_" + cSym);
   const lFail = (".Ltramp_fail_" + cSym);
-  const lCatch = (".Ltramp_catch_" + cSym);
+  const lReentIn = (".Ltramp_rin_" + cSym);
+  const lBody = (".Ltramp_body_" + cSym);
+  const lClrF = (".Ltramp_clrf_" + cSym);
+  const lClrR = (".Ltramp_clrr_" + cSym);
+  const lClnF = (".Ltramp_clnf_" + cSym);
+  const lClnR = (".Ltramp_clnr_" + cSym);
+  const lClrExf = (".Ltramp_cexf_" + cSym);
+  const lClrExr = (".Ltramp_cexr_" + cSym);
+  const lReentEx = (".Ltramp_rex_" + cSym);
+  const lEpiOk = (".Ltramp_epok_" + cSym);
+  const lCatchF = (".Ltramp_catf_" + cSym);
+  const lCatchR = (".Ltramp_catr_" + cSym);
+  const lEpiEr = (".Ltramp_eper_" + cSym);
   const lPrOk = (".Ltramp_prok_" + cSym);
   const lDnOk = (".Ltramp_dnok_" + cSym);
   const lPrEr = (".Ltramp_prer_" + cSym);
@@ -31913,31 +32154,44 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const lCbZero = (".Ltramp_cbz_" + cSym);
   const lCbChk = (".Ltramp_cbc_" + cSym);
   const lCbPush = (".Ltramp_cbp_" + cSym);
-  const a0 = [
-    [9n, "rt_lib_enter"],
-    [96n, 4n, 104n, 7n],
-    [96n, 4n, 96n, 6n],
-    [96n, 4n, 88n, 5n],
-    [96n, 4n, 80n, 4n],
-    [96n, 4n, 72n, 3n],
-    [96n, 4n, 64n, 2n],
-    [96n, 4n, 56n, 1n],
-    [96n, 4n, 48n, 0n],
-    [3n, 4n, 40n, 9n],
-    [3n, 4n, 32n, 8n],
-    [3n, 4n, 24n, 1n],
-    [3n, 4n, 16n, 2n],
-    [3n, 4n, 8n, 6n],
-    [3n, 4n, 0n, 7n],
-    [12n, 4n, 152n],
-    [18n, 15n],
-    [18n, 14n],
-    [18n, 13n],
-    [18n, 12n],
-    [18n, 5n],
-    [18n, 3n],
-    [0n, cSym]
-  ];
+  const aLeaf = (
+    stringp(leafLbl)
+      ? (() => {
+        const lf0 = (() => {
+          const __th_1 = [[0n, cSym]];
+          const __th_2 = cons([16n, 11n, "rt_lib_init_state"], __th_1);
+          const __th_3 = cons([10n, 11n, 1n], __th_2);
+          const __th_4 = cons([5n, "ne", lSlow], __th_3);
+          const __th_5 = cons([16n, 11n, "rt_lib_err_active"], __th_4);
+          const __th_6 = cons([28n, 11n, 11n], __th_5);
+          return cons([5n, "ne", lSlow], __th_6);
+        })();
+        const lf1 = xaBeX64TrampLeafChkArgs(params, 0n, lSlow, lf0);
+        const lf2 = xaBeX64TrampLeafTagArgs(params, 0n, lf1);
+        const lf3 = cons([9n, leafLbl], lf2);
+        const lf4 = (al_equal(retTy, "void") ? lf3 : (al_equal(retTy, "i64") ? cons([36n, 0n, 3n], lf3) : (al_equal(retTy, "bool") ? (() => {
+          const __th_1 = lf3;
+          const __th_2 = cons([10n, 0n, 7n], __th_1);
+          const __th_3 = cons([140n, "ne", 0n], __th_2);
+          return cons([141n, 0n], __th_3);
+        })() : lf3)));
+        return cons([0n, lSlow], cons([21n], lf4));
+      })()
+      : [[0n, cSym]]
+  );
+  const a0Pre = (() => {
+    const __th_1 = aLeaf;
+    const __th_2 = cons([18n, 3n], __th_1);
+    const __th_3 = cons([18n, 5n], __th_2);
+    const __th_4 = cons([18n, 12n], __th_3);
+    const __th_5 = cons([18n, 13n], __th_4);
+    const __th_6 = cons([18n, 14n], __th_5);
+    const __th_7 = cons([18n, 15n], __th_6);
+    return cons([12n, 4n, 152n], __th_7);
+  })();
+  const a0G = xaBeX64TrampSaveGprs(0n, ((ngpr > 6n) ? 6n : ngpr), a0Pre);
+  const a0F = xaBeX64TrampSaveFprs(0n, ((nfpr > 8n) ? 8n : nfpr), a0G);
+  const a0 = cons([9n, "rt_lib_enter"], a0F);
   const a1 = (() => {
     const __th_1 = a0;
     const __th_2 = cons([10n, 0n, 0n], __th_1);
@@ -31949,83 +32203,170 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_8 = cons([71n, 70032n, 2n], __th_7);
     const __th_9 = cons([70n, 12n, 70016n], __th_8);
     const __th_10 = cons([70n, 13n, 70024n], __th_9);
-    const __th_11 = cons([70n, 11n, 70040n], __th_10);
-    const __th_12 = cons([11n, 11n, 1n], __th_11);
-    const __th_13 = cons([71n, 70040n, 11n], __th_12);
-    const __th_14 = cons([4n, 3n, 7n], __th_13);
-    const __th_15 = cons([4n, 14n, 7n], __th_14);
-    const __th_16 = cons([4n, 15n, 7n], __th_15);
-    const __th_17 = cons([1n, 10n, 4n], __th_16);
-    const __th_18 = cons([20n, 0n], __th_17);
-    const __th_19 = cons([1n, 5n, 4n], __th_18);
-    const __th_20 = cons([20n, mSlots], __th_19);
-    const __th_21 = cons([12n, 4n, frameSz], __th_20);
-    return cons([3n, 5n, outerOff, 10n], __th_21);
+    const __th_11 = cons([4n, 3n, 7n], __th_10);
+    const __th_12 = cons([4n, 14n, 7n], __th_11);
+    const __th_13 = cons([4n, 15n, 7n], __th_12);
+    const __th_14 = cons([1n, 10n, 4n], __th_13);
+    const __th_15 = cons([20n, 0n], __th_14);
+    const __th_16 = cons([1n, 5n, 4n], __th_15);
+    const __th_17 = cons([20n, mSlots], __th_16);
+    const __th_18 = cons([12n, 4n, frameSz], __th_17);
+    return cons([3n, 5n, outerOff, 10n], __th_18);
   })();
   const a2 = xaBeX64TrampNilSlots(0n, mSlots, a1);
-  const a3 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a2);
+  const a3 = (() => {
+    const __th_1 = a2;
+    const __th_2 = cons([70n, 11n, 70040n], __th_1);
+    const __th_3 = cons([70n, 1n, 70072n], __th_2);
+    const __th_4 = cons([25n, 11n, 1n], __th_3);
+    const __th_5 = cons([28n, 11n, 11n], __th_4);
+    const __th_6 = cons([5n, "ne", lReentIn], __th_5);
+    const __th_7 = cons([142n, 10n, 136n, 0n], __th_6);
+    const __th_8 = cons([150n, 70040n, 1n], __th_7);
+    const __th_9 = cons([70n, 11n, 70048n], __th_8);
+    const __th_10 = cons([28n, 11n, 11n], __th_9);
+    const __th_11 = cons([5n, "e", lClrF], __th_10);
+    const __th_12 = cons([9n, "rt_ffi_clear_last_err"], __th_11);
+    const __th_13 = cons([0n, lClrF], __th_12);
+    const __th_14 = cons([70n, 11n, 320n], __th_13);
+    const __th_15 = cons([3n, 5n, al_wrap((baseOff - 16n)), 11n], __th_14);
+    const __th_16 = cons([70n, 11n, 504n], __th_15);
+    const __th_17 = cons([3n, 5n, al_wrap((baseOff - 24n)), 11n], __th_16);
+    const __th_18 = cons([70n, 11n, 65496n], __th_17);
+    const __th_19 = cons([3n, 5n, al_wrap((baseOff - 80n)), 11n], __th_18);
+    const __th_20 = cons([70n, 11n, 216n], __th_19);
+    const __th_21 = cons([3n, 5n, al_wrap((baseOff - 96n)), 11n], __th_20);
+    const __th_22 = cons([71n, 344n, 5n], __th_21);
+    const __th_23 = cons([71n, 352n, 4n], __th_22);
+    const __th_24 = cons([15n, 11n, lCatchF], __th_23);
+    const __th_25 = cons([71n, 360n, 11n], __th_24);
+    const __th_26 = cons([70n, 2n, 0n], __th_25);
+    const __th_27 = cons([11n, 2n, 8704n], __th_26);
+    const __th_28 = cons([142n, 2n, 0n, 0n], __th_27);
+    const __th_29 = cons([3n, 2n, 8n, 5n], __th_28);
+    const __th_30 = cons([3n, 2n, 16n, 4n], __th_29);
+    const __th_31 = cons([15n, 0n, "rt_bad_ret"], __th_30);
+    const __th_32 = cons([3n, 2n, 24n, 0n], __th_31);
+    const __th_33 = cons([71n, 208n, 2n], __th_32);
+    const __th_34 = cons([7n, lBody], __th_33);
+    const __th_35 = cons([0n, lReentIn], __th_34);
+    const __th_36 = cons([142n, 10n, 136n, 1n], __th_35);
+    const __th_37 = cons([70n, 11n, 70040n], __th_36);
+    const __th_38 = cons([11n, 11n, 1n], __th_37);
+    return cons([71n, 70040n, 11n], __th_38);
+  })();
+  const a3r = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a3);
   const a4 = (() => {
-    const __th_1 = a3;
+    const __th_1 = a3r;
     const __th_2 = cons([150n, 63392n, 0n], __th_1);
     const __th_3 = cons([150n, 320n, 3n], __th_2);
     const __th_4 = cons([150n, 200n, 0n], __th_3);
     const __th_5 = cons([150n, 224n, 0n], __th_4);
-    const __th_6 = cons([150n, 70048n, 0n], __th_5);
-    const __th_7 = cons([71n, 344n, 5n], __th_6);
-    const __th_8 = cons([71n, 352n, 4n], __th_7);
-    const __th_9 = cons([15n, 11n, lCatch], __th_8);
-    const __th_10 = cons([71n, 360n, 11n], __th_9);
-    const __th_11 = cons([70n, 1n, 208n], __th_10);
-    const __th_12 = cons([10n, 1n, 0n], __th_11);
-    const __th_13 = cons([5n, "e", lCbZero], __th_12);
-    const __th_14 = cons([14n, 2n, 1n, 32n], __th_13);
-    const __th_15 = cons([70n, 0n, 0n], __th_14);
-    const __th_16 = cons([11n, 0n, 63392n], __th_15);
-    const __th_17 = cons([22n, 2n, 0n], __th_16);
-    const __th_18 = cons([5n, "ne", lCbChk], __th_17);
-    const __th_19 = cons([70n, 2n, 0n], __th_18);
-    const __th_20 = cons([11n, 2n, 66624n], __th_19);
-    const __th_21 = cons([7n, lCbPush], __th_20);
-    const __th_22 = cons([0n, lCbChk], __th_21);
-    const __th_23 = cons([70n, 0n, 0n], __th_22);
-    const __th_24 = cons([11n, 0n, 69632n], __th_23);
-    const __th_25 = cons([22n, 2n, 0n], __th_24);
-    const __th_26 = cons([5n, "ae", "rt_err_catch_depth"], __th_25);
-    const __th_27 = cons([7n, lCbPush], __th_26);
-    const __th_28 = cons([0n, lCbZero], __th_27);
-    const __th_29 = cons([70n, 2n, 0n], __th_28);
-    const __th_30 = cons([11n, 2n, 8704n], __th_29);
-    const __th_31 = cons([0n, lCbPush], __th_30);
-    const __th_32 = cons([3n, 2n, 0n, 1n], __th_31);
-    const __th_33 = cons([3n, 2n, 8n, 5n], __th_32);
-    const __th_34 = cons([3n, 2n, 16n, 4n], __th_33);
-    const __th_35 = cons([15n, 0n, "rt_bad_ret"], __th_34);
-    const __th_36 = cons([3n, 2n, 24n, 0n], __th_35);
-    return cons([71n, 208n, 2n], __th_36);
+    const __th_6 = cons([70n, 11n, 70048n], __th_5);
+    const __th_7 = cons([28n, 11n, 11n], __th_6);
+    const __th_8 = cons([5n, "e", lClrR], __th_7);
+    const __th_9 = cons([9n, "rt_ffi_clear_last_err"], __th_8);
+    const __th_10 = cons([0n, lClrR], __th_9);
+    const __th_11 = cons([71n, 344n, 5n], __th_10);
+    const __th_12 = cons([71n, 352n, 4n], __th_11);
+    const __th_13 = cons([15n, 11n, lCatchR], __th_12);
+    const __th_14 = cons([71n, 360n, 11n], __th_13);
+    const __th_15 = cons([70n, 1n, 208n], __th_14);
+    const __th_16 = cons([10n, 1n, 0n], __th_15);
+    const __th_17 = cons([5n, "e", lCbZero], __th_16);
+    const __th_18 = cons([14n, 2n, 1n, 32n], __th_17);
+    const __th_19 = cons([70n, 0n, 0n], __th_18);
+    const __th_20 = cons([11n, 0n, 63392n], __th_19);
+    const __th_21 = cons([22n, 2n, 0n], __th_20);
+    const __th_22 = cons([5n, "ne", lCbChk], __th_21);
+    const __th_23 = cons([70n, 2n, 0n], __th_22);
+    const __th_24 = cons([11n, 2n, 66624n], __th_23);
+    const __th_25 = cons([7n, lCbPush], __th_24);
+    const __th_26 = cons([0n, lCbChk], __th_25);
+    const __th_27 = cons([70n, 0n, 0n], __th_26);
+    const __th_28 = cons([11n, 0n, 69632n], __th_27);
+    const __th_29 = cons([22n, 2n, 0n], __th_28);
+    const __th_30 = cons([5n, "ae", "rt_err_catch_depth"], __th_29);
+    const __th_31 = cons([7n, lCbPush], __th_30);
+    const __th_32 = cons([0n, lCbZero], __th_31);
+    const __th_33 = cons([70n, 2n, 0n], __th_32);
+    const __th_34 = cons([11n, 2n, 8704n], __th_33);
+    const __th_35 = cons([0n, lCbPush], __th_34);
+    const __th_36 = cons([3n, 2n, 0n, 1n], __th_35);
+    const __th_37 = cons([3n, 2n, 8n, 5n], __th_36);
+    const __th_38 = cons([3n, 2n, 16n, 4n], __th_37);
+    const __th_39 = cons([15n, 0n, "rt_bad_ret"], __th_38);
+    const __th_40 = cons([3n, 2n, 24n, 0n], __th_39);
+    const __th_41 = cons([71n, 208n, 2n], __th_40);
+    return cons([0n, lBody], __th_41);
   })();
-  const a5 = xaBeX64TrampMarshalArgs(params, 0n, 0n, 0n, outerOff, a4);
+  const a5 = xaBeX64TrampMarshalArgs(params, 0n, 0n, 0n, outerOff, cSym, a4);
   const a6 = xaBeX64TrampLoadAlienArgs(0n, nparams, a5);
   const a7 = (() => {
     const __th_1 = a6;
     const __th_2 = cons([9n, alienFn], __th_1);
     return cons([3n, 5n, -16n, 0n], __th_2);
   })();
-  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, a7);
+  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7);
   const a9 = (() => {
     const __th_1 = a8;
-    const __th_2 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_1);
-    return cons([9n, "rt_ffi_cleanup_unwind"], __th_2);
+    const __th_2 = cons([2n, 10n, 5n, outerOff], __th_1);
+    const __th_3 = cons([2n, 11n, 10n, 136n], __th_2);
+    const __th_4 = cons([28n, 11n, 11n], __th_3);
+    const __th_5 = cons([5n, "ne", lReentEx], __th_4);
+    const __th_6 = cons([70n, 11n, 70064n], __th_5);
+    const __th_7 = cons([28n, 11n, 11n], __th_6);
+    const __th_8 = cons([5n, "e", lClnF], __th_7);
+    const __th_9 = cons([163n, 7n, 7n], __th_8);
+    const __th_10 = cons([9n, "rt_ffi_cleanup_unwind"], __th_9);
+    const __th_11 = cons([0n, lClnF], __th_10);
+    const __th_12 = cons([70n, 11n, 70048n], __th_11);
+    const __th_13 = cons([28n, 11n, 11n], __th_12);
+    const __th_14 = cons([5n, "e", lClrExf], __th_13);
+    const __th_15 = cons([9n, "rt_ffi_clear_last_err"], __th_14);
+    const __th_16 = cons([0n, lClrExf], __th_15);
+    const __th_17 = cons([150n, 208n, 0n], __th_16);
+    return cons([150n, 224n, 0n], __th_17);
   })();
-  const a10 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a9);
+  const a9b = ((nparams > 6n) ? cons([150n, 200n, 0n], a9) : a9);
+  const a9c = (() => {
+    const __th_1 = a9b;
+    const __th_2 = cons([2n, 11n, 5n, al_wrap((baseOff - 16n))], __th_1);
+    const __th_3 = cons([71n, 320n, 11n], __th_2);
+    const __th_4 = cons([2n, 11n, 5n, al_wrap((baseOff - 24n))], __th_3);
+    const __th_5 = cons([71n, 504n, 11n], __th_4);
+    const __th_6 = cons([2n, 11n, 5n, al_wrap((baseOff - 80n))], __th_5);
+    const __th_7 = cons([71n, 65496n, 11n], __th_6);
+    const __th_8 = cons([2n, 11n, 5n, al_wrap((baseOff - 96n))], __th_7);
+    const __th_9 = cons([71n, 216n, 11n], __th_8);
+    const __th_10 = cons([71n, 70016n, 12n], __th_9);
+    const __th_11 = cons([71n, 70024n, 13n], __th_10);
+    const __th_12 = cons([150n, 70040n, 0n], __th_11);
+    const __th_13 = cons([2n, 10n, 5n, outerOff], __th_12);
+    const __th_14 = cons([7n, lEpiOk], __th_13);
+    const __th_15 = cons([0n, lReentEx], __th_14);
+    const __th_16 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_15);
+    const __th_17 = cons([70n, 11n, 70064n], __th_16);
+    const __th_18 = cons([22n, 11n, 7n], __th_17);
+    const __th_19 = cons([5n, "e", lClnR], __th_18);
+    const __th_20 = cons([9n, "rt_ffi_cleanup_unwind"], __th_19);
+    return cons([0n, lClnR], __th_20);
+  })();
+  const a10 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a9c);
   const a11 = (() => {
     const __th_1 = a10;
-    const __th_2 = cons([150n, 70048n, 0n], __th_1);
-    const __th_3 = cons([71n, 70016n, 12n], __th_2);
-    const __th_4 = cons([71n, 70024n, 13n], __th_3);
-    const __th_5 = cons([70n, 11n, 70040n], __th_4);
-    const __th_6 = cons([12n, 11n, 1n], __th_5);
-    const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_2 = cons([70n, 11n, 70048n], __th_1);
+    const __th_3 = cons([28n, 11n, 11n], __th_2);
+    const __th_4 = cons([5n, "e", lClrExr], __th_3);
+    const __th_5 = cons([9n, "rt_ffi_clear_last_err"], __th_4);
+    const __th_6 = cons([0n, lClrExr], __th_5);
+    const __th_7 = cons([71n, 70016n, 12n], __th_6);
+    const __th_8 = cons([71n, 70024n, 13n], __th_7);
+    const __th_9 = cons([70n, 11n, 70040n], __th_8);
+    const __th_10 = cons([12n, 11n, 1n], __th_9);
+    const __th_11 = cons([71n, 70040n, 11n], __th_10);
+    const __th_12 = cons([2n, 10n, 5n, outerOff], __th_11);
+    return cons([0n, lEpiOk], __th_12);
   })();
   const a12 = xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11);
   const a13 = (al_equal(retTy, "void") ? a12 : (al_equal(retTy, "f64") ? cons([95n, 0n, 10n, 0n], a12) : (al_equal(retTy, "f32") ? cons([114n, 0n, 10n, 0n], a12) : cons([2n, 0n, 10n, 0n], a12))));
@@ -32041,9 +32382,40 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_9 = cons([19n, 3n], __th_8);
     return cons([21n], __th_9);
   })();
-  const a15 = (() => {
+  const a15f = (() => {
     const __th_1 = a14;
-    const __th_2 = cons([0n, lCatch], __th_1);
+    const __th_2 = cons([0n, lCatchF], __th_1);
+    const __th_3 = cons([4n, 3n, 7n], __th_2);
+    const __th_4 = cons([4n, 14n, 7n], __th_3);
+    const __th_5 = cons([4n, 15n, 7n], __th_4);
+    const __th_6 = cons([1n, 7n, 0n], __th_5);
+    const __th_7 = cons([9n, "rt_ffi_set_last_err_val"], __th_6);
+    const __th_8 = cons([2n, 7n, 5n, al_wrap((baseOff - 80n))], __th_7);
+    const __th_9 = cons([4n, 6n, 1n], __th_8);
+    const __th_10 = cons([9n, "rt_arena_unwind_to_depth"], __th_9);
+    const __th_11 = cons([163n, 7n, 7n], __th_10);
+    const __th_12 = cons([9n, "rt_ffi_cleanup_unwind"], __th_11);
+    const __th_13 = cons([150n, 208n, 0n], __th_12);
+    const __th_14 = cons([150n, 63392n, 0n], __th_13);
+    const __th_15 = cons([150n, 200n, 0n], __th_14);
+    const __th_16 = cons([150n, 224n, 0n], __th_15);
+    const __th_17 = cons([2n, 11n, 5n, al_wrap((baseOff - 16n))], __th_16);
+    const __th_18 = cons([71n, 320n, 11n], __th_17);
+    const __th_19 = cons([2n, 11n, 5n, al_wrap((baseOff - 24n))], __th_18);
+    const __th_20 = cons([71n, 504n, 11n], __th_19);
+    const __th_21 = cons([2n, 11n, 5n, al_wrap((baseOff - 80n))], __th_20);
+    const __th_22 = cons([71n, 65496n, 11n], __th_21);
+    const __th_23 = cons([2n, 11n, 5n, al_wrap((baseOff - 96n))], __th_22);
+    const __th_24 = cons([71n, 216n, 11n], __th_23);
+    const __th_25 = cons([71n, 70016n, 12n], __th_24);
+    const __th_26 = cons([71n, 70024n, 13n], __th_25);
+    const __th_27 = cons([150n, 70040n, 0n], __th_26);
+    const __th_28 = cons([2n, 10n, 5n, outerOff], __th_27);
+    return cons([7n, lEpiEr], __th_28);
+  })();
+  const a15 = (() => {
+    const __th_1 = a15f;
+    const __th_2 = cons([0n, lCatchR], __th_1);
     const __th_3 = cons([4n, 3n, 7n], __th_2);
     const __th_4 = cons([4n, 14n, 7n], __th_3);
     const __th_5 = cons([4n, 15n, 7n], __th_4);
@@ -32064,7 +32436,8 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_5 = cons([70n, 11n, 70040n], __th_4);
     const __th_6 = cons([12n, 11n, 1n], __th_5);
     const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_8 = cons([2n, 10n, 5n, outerOff], __th_7);
+    return cons([0n, lEpiEr], __th_8);
   })();
   const a18 = xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17);
   const a19 = (() => {
@@ -32107,6 +32480,11 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   return reverse(a23);
 }
 
+/** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
+function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
+  return xaBeX64EmitExportCTrampLblOpts(exportDecl, libPfx, alienFnLbl, null);
+}
+
 /** Emit x86-64 C-ABI export trampoline IR for one export-c declaration per §§5.3-5.4. */
 function xaBeX64EmitExportCTramp(exportDecl, libPfx) {
   return xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, String(xaFfiExpAlienFn(exportDecl)));
@@ -32130,9 +32508,18 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
     [0n, "rt_lib_enter"],
     [18n, 3n],
     [12n, 4n, 16n],
+    [16n, 0n, "rt_lib_init_state"],
+    [10n, 0n, 1n],
+    [5n, "ne", ".Lrt_lib_enter_slow"],
+    [16n, 7n, "rt_lib_tc_key"],
+    [9n, "pthread_getspecific"],
+    [10n, 0n, 0n],
+    [5n, "ne", ".Lrt_lib_enter_got"],
+    [0n, ".Lrt_lib_enter_slow"],
     [9n, "rt_lib_attach_tc"],
     [10n, 0n, 0n],
     [5n, "e", ".Lrt_lib_enter_fail"],
+    [0n, ".Lrt_lib_enter_got"],
     [1n, 3n, 0n],
     [16n, 11n, "rt_has_fsgsbase"],
     [10n, 11n, 0n],
@@ -32961,7 +33348,7 @@ function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
     const __th_2 = cons([9n, alienFn], __th_1);
     return cons([3n, 5n, -16n, 0n], __th_2);
   })();
-  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, a7);
+  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7);
   const a9 = (() => {
     const __th_1 = a8;
     const __th_2 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_1);
@@ -33088,12 +33475,7 @@ function xaBeX64EmitExportCTrampLblTd(exportDecl, libPfx, flbl, td) {
   } else if (al_truthy(tcR15P)) {
     return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, true);
   } else {
-    const cnts = xaBeX64CountParamTys(params, 0n, 0n);
-    if (((head(cnts) <= 6n) && (tail(cnts) <= 8n))) {
-      return xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, flbl);
-    } else {
-      return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, null);
-    }
+    return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, null);
   }
 }
 

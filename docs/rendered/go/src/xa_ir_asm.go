@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 396 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 397 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -438,6 +438,8 @@ func xaOpIdP(op string) int64 {
 		return 153
 	} else if alEqual(op, "paddd-xx") {
 		return 154
+	} else if alEqual(op, "paddb-xx") {
+		return 179
 	} else if alEqual(op, "pshufd-xxi") {
 		return 155
 	} else if alEqual(op, "pshufb-xx") {
@@ -2185,7 +2187,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179:
 		return nil
 	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
@@ -3078,7 +3080,7 @@ func xaGcdRegpos(op any) any {
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
-	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176:
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179:
 		return nil
 	default:
 		return alSym("unk")
@@ -4481,6 +4483,8 @@ func xaGasInst(ins any) any {
 		return xaGasXx("  punpckhqdq ", nth(1, ins), nth(2, ins))
 	case 154:
 		return xaGasXx("  paddd ", nth(1, ins), nth(2, ins))
+	case 179:
+		return xaGasXx("  paddb ", nth(1, ins), nth(2, ins))
 	case 155:
 		return xaCat5(
 			"  pshufd ",
@@ -4862,7 +4866,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160:
+	case 152, 153, 154, 158, 159, 160, 179:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
@@ -5364,6 +5368,8 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncXxRaw(102, 109, nth(1, ins), nth(2, ins), acc)
 	case 154:
 		return xaEncXxRaw(102, 254, nth(1, ins), nth(2, ins), acc)
+	case 179:
+		return xaEncXxRaw(102, 252, nth(1, ins), nth(2, ins), acc)
 	case 155:
 		return xaEncXxiRaw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 156:
@@ -8470,6 +8476,21 @@ func xaObjX64OptGet(opts any, key any, defval any) any {
 	}
 }
 
+// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+func xaObjX64ApplySymNames(syms any, nameM any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(syms)
+		hit := func() any { if (nameM == nil) { return nil }; return alGet(nameM, nth(0, s)) }()
+		return xaObjX64ApplySymNames(
+			alTail(syms),
+			nameM,
+			alCons(func() any { if stringp(hit) { return []any{nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), hit} }; return s }(), acc),
+		)
+	}
+}
+
 // Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
 func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
 	ncode := xaNormInsts(codeInsts)
@@ -8492,7 +8513,9 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 		xaObjX64MkSecSyms(rtBssLabels, alSym("bss"), bssSize, alSym("obj"), nil),
 	)
 	extM := xaObjX64StrSet(extSyms, map[any]any{})
-	textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+	symNames := xaObjX64OptGet(opts, alSym("sym-names"), nil)
+	textSyms0 := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+	textSyms := func() any { if (symNames == nil) { return textSyms0 }; return xaObjX64ApplySymNames(textSyms0, symNames, nil) }()
 	dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
 	localDefs := append(textSyms, append(dataSyms, bssSyms))
 	symM := xaObjX64SymMap(localDefs, map[any]any{})
