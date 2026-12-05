@@ -2981,12 +2981,13 @@
                  (mut1 (xa-cc-mut-mark-call pvals pu mut)))
             (xa-cc-mut-cont nil mut1 kstk state))
           (let ((tidx (xa-uq-upd-target-idx bhn (xa-list-len pvals))))
-            (if (>= tidx 0)
-              (let ((tp (nth tidx pvals)))
-                (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
-                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
-                (xa-cc-mut-cont nil mut kstk state)))))))))
+            (cond
+              ((>= tidx 0)
+               (let ((tp (nth tidx pvals)))
+                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state)))
+              ((and (equal bhn "send") (equal (xa-list-len pvals) 2))
+               (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state))
+              (t (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
@@ -19696,15 +19697,126 @@
 (def xa-gtyp-open-uv-p (d)
   (and (pairp d) (equal (car d) "uv")))
 
+;; Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
+;; unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+(def xa-gtyp-init-dyn (st0 wlim w)
+  (cons (if (null st0) nil (xa-avl-put " ?st0" st0 nil)) (if (null wlim) 1 w)))
+
+;; True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
+;; function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
+(def xa-gtyp-eff-opaque-atom-ok-p (s)
+  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
+    (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
+    (xa-str-in s "vec" "list" "pvec" "map" "pair" "tuple" "future" "__err__")))
+
+;; Builtin generic container constructors whose type arguments alone determine effect opacity.
+(def xa-gtyp-eff-opaque-builtin-g-p (nm)
+  (xa-str-in nm "vec" "list" "pvec" "map" "pair" "tuple" "pid" "future"))
+
+;; True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`).
+(def xa-gtyp-tparams-has-eff-p (tps)
+  (cond
+    ((null tps) nil)
+    ((and (stringp (car tps)) (> (len (car tps)) 0) (equal (at (car tps) 0) 33)) t)
+    (t (xa-gtyp-tparams-has-eff-p (cdr tps)))))
+
+;; Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
+;; nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
+;; checked directly on the worklist).
+(def xa-gtyp-eff-opaque-tmap (tps acc)
+  (if (null tps)
+    acc
+    (xa-gtyp-eff-opaque-tmap (cdr tps) (xa-avl-put (car tps) "i64" acc))))
+
+;; Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
+;; already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
+;; effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
+(def xa-gtyp-eff-opaque-nom-expand (nm targs has-args rem st0 seen)
+  (if (xa-sb-has-p nm seen)
+    (cons nil (cons rem seen))
+    (let ((tm (if (null st0) nil (xa-sb-get-val (cat " ?typmeta:" nm) st0))))
+      (cond
+        ((null tm) (cons t nil))
+        ((and (null has-args) (> (nth 0 tm) 0)) (cons t nil))
+        ((xa-gtyp-tparams-has-eff-p (nth 1 tm)) (cons t nil))
+        ((and has-args (< (xa-list-len targs) (nth 0 tm))) (cons t nil))
+        (t
+         (let* ((tmap (if has-args (xa-gtyp-eff-opaque-tmap (nth 1 tm) nil) nil))
+                (rawts (if (nth 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)))
+                (ftys (xa-gtyp-raw-list rawts tmap st0 nil))
+                (seen1 (xa-sb-put nm t seen)))
+           (cons nil (cons (xa-rev-prepend ftys rem) seen1))))))))
+
+;; Explicit-stack structural test whether a type term may carry an effect that runtime guards cannot see: a
+;; function type (bare `"fn"` or `("fn" ...)`), an effect argument (`(Router !io)` and `(Router !pure)` share one
+;; runtime layout), a type/unification variable, or a nominal `struct`/`data` type whose declared fields/payloads
+;; transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
+;; (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
+;; member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
+(def xa-gtyp-eff-opaque-p (stk subst st0 seen n)
+  (if (null stk)
+    nil
+    (let ((t0 (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((> n (* 4 (xa-gtyp-size-lim))) t)
+        ((null t0) (xa-gtyp-eff-opaque-p rem subst st0 seen (+ n 1)))
+        ((stringp t0)
+         (cond
+           ((xa-gtyp-eff-opaque-atom-ok-p t0) (xa-gtyp-eff-opaque-p rem subst st0 seen (+ n 1)))
+           ((xa-typ-is-struct-p t0)
+            (let ((er (xa-gtyp-eff-opaque-nom-expand (sub t0 7 (len t0)) nil nil rem st0 seen)))
+              (if (car er) t (xa-gtyp-eff-opaque-p (car (cdr er)) subst st0 (cdr (cdr er)) (+ n 1)))))
+           (t t)))
+        ((null (pairp t0)) t)
+        ((xa-str-in (car t0) "eff" "tp" "uv" "fn" "poly") t)
+        ((or (equal (car t0) "g") (equal (car t0) "m"))
+         (let* ((nm (nth 1 t0))
+                (targs (nth 2 t0))
+                (lits (xa-nth-safe 3 t0))
+                (s1 (xa-rev-prepend targs (if (pairp lits) (xa-rev-prepend lits rem) rem))))
+           (if (xa-gtyp-eff-opaque-builtin-g-p nm)
+             (xa-gtyp-eff-opaque-p s1 subst st0 seen (+ n 1))
+             (let ((er (xa-gtyp-eff-opaque-nom-expand nm targs t s1 st0 seen)))
+               (if (car er) t (xa-gtyp-eff-opaque-p (car (cdr er)) subst st0 (cdr (cdr er)) (+ n 1)))))))
+        ((equal (car t0) "h")
+         (let ((lits (xa-nth-safe 2 t0)))
+           (if (pairp lits)
+             (xa-gtyp-eff-opaque-p (xa-rev-prepend lits rem) subst st0 seen (+ n 1))
+             t)))
+        ((or (equal (car t0) "or") (equal (car t0) "values"))
+         (xa-gtyp-eff-opaque-p (xa-rev-prepend (nth 1 t0) rem) subst st0 seen (+ n 1)))
+        ((equal (car t0) "?")
+         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) rem) subst st0 seen (+ n 1)))
+        ((equal (car t0) "u")
+         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst st0 seen (+ n 1)))
+        ((equal (car t0) "vn")
+         (xa-gtyp-eff-opaque-p (cons (nth 2 t0) rem) subst st0 seen (+ n 1)))
+        (t t)))))
+
+;; Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+;; is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+;; union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
+(def xa-gtyp-gradual-union-ok-p (da db subst)
+  (let ((st0 (xa-sb-get-val " ?st0" subst)))
+    (cond
+      ((and (or (null da) (equal da "__err__")) (xa-gtyp-or-p db))
+       (null (xa-gtyp-eff-opaque-p (list db) subst st0 nil 0)))
+      ((and (or (null db) (equal db "__err__")) (xa-gtyp-or-p da))
+       (null (xa-gtyp-eff-opaque-p (list da) subst st0 nil 0)))
+      (t nil))))
+
 ;; Invariance guard for a container's type argument: a closed union may only meet an identical union
 ;; there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
 ;; is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
-;; sides identical, so union-keyed containers reach every generic builtin and user generic.
+;; sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+;; meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
 (def xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
       ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
+      ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
@@ -19713,11 +19825,13 @@
 ;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
 ;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
 ;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-;; narrower expected element stays rejected.
+;; narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+;; (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
+      ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
@@ -24596,7 +24710,7 @@
          (ptypes (xa-gtyp-raw-list rawps ptmap st0 nil))
          (env0 (xa-gtyp-env-bind-params (nth 2 frec) ptypes (cons nil nil)))
          (state (xa-gtyp-make-state fn funs ft2 st0 (get msets fn) grtbl t sktmap wlim))
-         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w)))))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (xa-gtyp-init-dyn st0 wlim w))))
     (cons (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil) (if (null wlim) w (cdr (cdr er))))))
 
 ;; Copies the entries named in `ks` from `src` over `dst`.
@@ -25915,7 +26029,7 @@
 (def xa-gtyp-infer-one (fn params body ptypes sktmap funs ft2 st0 mset grtbl wlim w)
   (let* ((env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
          (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl t sktmap wlim))
-         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w))))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (xa-gtyp-init-dyn st0 wlim w)))
          (w1 (if (null wlim) w (cdr (cdr er))))
          (inf0 (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil))
          (inf
@@ -26066,7 +26180,7 @@
                (mset (get msets fn))
                (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
                (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl nil sktmap wlim))
-               (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
+               (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (xa-gtyp-init-dyn st0 wlim w))))
           (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
 ;; Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
@@ -26094,7 +26208,7 @@
     (if (null tops)
       t
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))
-             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
+             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (xa-gtyp-init-dyn st0 wlim w3))))
         t))))
 
 ;; Inference keeps the postorder of the full dependency graph, even through non-inferred definitions. Fixpoint rounds

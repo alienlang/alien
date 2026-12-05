@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 394 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 400 fns, 0 structs | 51 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6845,9 +6845,11 @@ def xav_vk_fx_mask_loop(vk: int, mask: int, r: int) -> int:
         return xav_vk_fx_mask_loop((vk if al_num_eq((mask & xav_bit(r)), 0) else xav_vk_set(vk, r, 1)), mask, al_wrap((r + 1)))
 
 # Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-# frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+# frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
+# pointers (`aux >> 32`, field 8) of state `st`.
 def xav_fx_vk_mask(mask: int, st: list[Any]) -> int:
-    return xav_fx_vk_mask_loop((mask & ((12336 ^ 65535) & ((nth(3, st) & 65535) ^ 65535))), nth(10, st), 0)
+    deny = (12336 | ((nth(3, st) & 65535) | ((nth(8, st) >> 32) & 65535)))
+    return xav_fx_vk_mask_loop((mask & (deny ^ 65535)), nth(10, st), 0)
 
 # Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
 def xav_fx_vk_mask_loop(mask: int, fpm: XaiFpMap, r: int) -> int:
@@ -8491,7 +8493,9 @@ def xav_air_negative_tests():
         xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, True, [0, "xfn_aneg145"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [28, 0, 0], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2, True, [0, "xfn_aneg146"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [10, 0, 7], [5, "ne", 9], [148, 1, 0, 0, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2, True, [0, "xfn_aneg147"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [10, 0, 64], [5, "e", 9], [148, 1, 0, 0, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
-        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, True, [0, "xfn_aneg148"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [4, 0, 7], [28, 7, 7], [5, "ne", 9], [148, 1, 0, 7, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, True, [0, "xfn_aneg148"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [4, 0, 7], [28, 7, 7], [5, "ne", 9], [148, 1, 0, 7, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2, True, [0, "xfn_aneg149"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -24], [14, 1, 0, -1], [13, 1, 7], [5, "ne", 9], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 1, 5, -24], [2, 2, 1, 8], [3, 5, -24, 2], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2, True, [0, "xfn_aneg150"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -24], [14, 1, 0, -1], [13, 1, 7], [5, "ne", 9], [4, 11, 1], [37, 1, 11], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
@@ -8996,6 +9000,14 @@ def xav_air_neg_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-zero-guard-copy-clobbered",
             "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-untag-ptr",
+            "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-untag-imul-launder",
+            "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 
@@ -9040,6 +9052,11 @@ def xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: int, verbose):
 def xav_air_funcall_mv_path() -> str:
     return "tests/regress/sol1_r5_funcall_mv.aln"
 
+# Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
+# results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
+def xav_air_mulfx_path() -> str:
+    return "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
+
 # Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 def xav_air_self_test_targets() -> XaiStrPairList:
     return [
@@ -9052,7 +9069,7 @@ def xav_air_self_test_targets() -> XaiStrPairList:
 
 # Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 def xav_st_crash_res(kind, msg: str):
-    if (al_eq(kind, sym("neg-air")) or al_eq(kind, sym("gcd"))):
+    if (al_eq(kind, sym("neg-air")) or al_eq(kind, sym("gcd")) or al_eq(kind, sym("sh"))):
         return [None, 0, 0, None, msg]
     elif al_eq(kind, sym("enc")):
         return [None, msg, None]
@@ -9090,8 +9107,8 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
     else:
         return None
 
-# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-# the positive MIR fixtures and module-shape checks) using shared runtime tables.
+# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
+# injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
 # !caps: (!fs !exec !try)
 def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     kind = al_at(job, 0)
@@ -9115,6 +9132,10 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     elif al_eq(kind, sym("gcd")):
         cases = xav_gcd_unit_cases()
         ok, ncnt, logs, err = xav_run_gcd_units_rt_loop(cases, comp, 0, verbose, None)
+        return [ok, ncnt, xav_list_len(cases), logs, err]
+    elif al_eq(kind, sym("sh")):
+        cases = xav_sh_unit_cases()
+        ok, ncnt, logs, err = xav_run_sh_units_rt_loop(cases, comp, rt_tbls, 0, verbose, None)
         return [ok, ncnt, xav_list_len(cases), logs, err]
     elif al_eq(kind, sym("enc")):
         ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
@@ -9322,19 +9343,25 @@ def xav_collect_air_o2_loop(targets: XaiStrPairList, rmap, tot_af: int, tot_mf: 
                 print(("  [OK] " + tail(ent) + " AIR -O2: air_fns=" + str(al_at(r, 2)) + " mir_fns=" + str(al_at(r, 3)) + " mir_insts=" + str(al_at(r, 4))))
             return xav_collect_air_o2_loop(tail(targets), rmap, al_wrap((tot_af + al_at(r, 2))), al_wrap((tot_mf + al_at(r, 3))), al_wrap((tot_mi + al_at(r, 4))), verbose)
 
-# Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
-# AIR part HEAD, the gcd unit count and the encoder part REST.
+# Final self-test summary: fail when the xa-gcd-run unit job `rg` or the stub-hoist pass unit job `rs` failed
+# (printing their logs), else join the AIR part HEAD, both unit counts and the encoder part REST.
 # !caps: !io
-def xav_st_gcd_summary(rg, head_2: str, rest: str):
+def xav_st_gcd_summary(rg, rs, head_2: str, rest: str):
     if (rg is None):
         return (None, "xa-gcd-run unit checks: missing worker result")
+    elif (rs is None):
+        return (None, "stub-hoist unit checks: missing worker result")
     else:
         if pairp(al_at(rg, 3)):
             xav_print_lines(al_at(rg, 3))
+        if pairp(al_at(rs, 3)):
+            xav_print_lines(al_at(rs, 3))
         if (al_at(rg, 0) is None):
             return (None, str(al_at(rg, 4)))
+        elif (al_at(rs, 0) is None):
+            return (None, str(al_at(rs, 4)))
         else:
-            return (True, (head_2 + " gcd_units=" + str(al_at(rg, 1)) + "/" + str(al_at(rg, 2)) + " " + rest))
+            return (True, (head_2 + " gcd_units=" + str(al_at(rg, 1)) + "/" + str(al_at(rg, 2)) + " sh_units=" + str(al_at(rs, 1)) + "/" + str(al_at(rs, 2)) + " " + rest))
 
 # Collect one positive AIR regression source's (`tag`: reg_n22, reg_r3) AIR/M4b/AIR-O2 results from `rmap` and add
 # them to the running totals.
@@ -9371,7 +9398,7 @@ def xav_collect_air_reg_tailfall(rmap, af: int, mf: int, mi: int, verbose):
             print(("  [OK] reg_tailfall AIR m4b: air_fns=" + str(al_at(r2, 2)) + " mir_fns=" + str(al_at(r2, 3)) + " mir_insts=" + str(al_at(r2, 4))))
         return (True, al_wrap((af + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((mf + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), al_wrap((mi + al_wrap((al_at(r1, 4) + al_at(r2, 4))))), None)
 
-# Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+# Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
 # !caps: !io
 def xav_collect_air_regs(rmap, af: int, mf: int, mi: int, verbose):
     ok1, af1, mf1, mi1, err1 = xav_collect_air_reg(rmap, "reg_n22", af, mf, mi, verbose)
@@ -9382,7 +9409,11 @@ def xav_collect_air_regs(rmap, af: int, mf: int, mi: int, verbose):
         if (ok2 is None):
             return (None, af2, mf2, mi2, err2)
         else:
-            return xav_collect_air_reg_tailfall(rmap, af2, mf2, mi2, verbose)
+            ok3, af3, mf3, mi3, err3 = xav_collect_air_reg(rmap, "reg_mulfx", af2, mf2, mi2, verbose)
+            if (ok3 is None):
+                return (None, af3, mf3, mi3, err3)
+            else:
+                return xav_collect_air_reg_tailfall(rmap, af3, mf3, mi3, verbose)
 
 # Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 # --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -9456,8 +9487,314 @@ def xav_run_gcd_units_rt_loop(cases, comp: str, cnt: int, verbose, logs_rev):
                 else logs_rev
             ))
 
-# Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
-# fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+# Counted two-slot frame prologue shared by the stub-hoist pass units: `push-i 2` and two nil-initialized GC slots.
+def xav_sh_pro2() -> list[Any]:
+    return [[0, "xfn_p"], [18, 5], [1, 5, 4], [20, 2], [20, 7], [20, 7], [12, 4, 16]]
+
+# Stub-hoist pass units `(name gc-count mir hoisted-p)` over verifier-clean functions. The six fixnum-guard hazards
+# (a GC-root or raw-area store above `test r, 7`, an `or`/`and`/reload guard split, a copy across an implied
+# `test f, f` guard) must stay unrewritten, and two `sete`-function copies whose implied proof an in-block write
+# kills (a `cmov` of the flag, a reload of the copied register) must still hoist.
+def xav_sh_unit_cases() -> list[Any]:
+    return [
+        [
+            "sh-fx-groot",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 0, 7],
+                [4, 11, 3],
+                [37, 0, 11],
+                [13, 0, 7],
+                [5, "e", ".Ls"],
+                [142, 5, -24, 7],
+                [9, "rt_b_cons"],
+                [7, ".Lt"],
+                [0, ".Ls"],
+                [3, 5, -24, 0],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [9, "rt_b_cons"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            None
+        ],
+        [
+            "sh-fx-or",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 6, 7],
+                [4, 11, 3],
+                [37, 6, 11],
+                [1, 0, 7],
+                [25, 0, 6],
+                [13, 0, 7],
+                [5, "e", ".Ls"],
+                [4, 8, 7],
+                [9, "rt_b_cons"],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [4, 8, 16],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [3, 5, -24, 6],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            None
+        ],
+        [
+            "sh-fx-and",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 6, 7],
+                [4, 11, 3],
+                [37, 6, 11],
+                [1, 0, 6],
+                [31, 0, 7],
+                [28, 0, 0],
+                [5, "ne", ".Ls"],
+                [3, 5, -24, 6],
+                [9, "rt_b_cons"],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [4, 8, 16],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [9, "rt_b_cons"],
+                [7, ".Lend"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            None
+        ],
+        [
+            "sh-fx-rld",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [3, 5, -24, 7],
+                [2, 1, 5, -24],
+                [13, 1, 7],
+                [5, "e", ".Ls"],
+                [4, 8, 7],
+                [9, "rt_b_cons"],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [4, 8, 16],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [2, 0, 5, -24],
+                [4, 11, 3],
+                [37, 0, 11],
+                [3, 5, -16, 0],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            None
+        ],
+        [
+            "sh-fx-impl2",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 6, 7],
+                [4, 11, 3],
+                [37, 6, 11],
+                [1, 1, 6],
+                [31, 1, 7],
+                [140, "e", 2],
+                [141, 2],
+                [7, ".L2"],
+                [0, ".L2"],
+                [28, 2, 2],
+                [5, "ne", ".Ls"],
+                [4, 8, 7],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [1, 8, 6],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [3, 5, -24, 8],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            None
+        ],
+        [
+            "sh-fx-rawslot",
+            4,
+            [
+                [0, "xfn_p"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 4],
+                [20, 7],
+                [20, 7],
+                [20, 7],
+                [20, 7],
+                [12, 4, 16],
+                [0, ".L1"],
+                [1, 0, 7],
+                [4, 11, 3],
+                [37, 0, 11],
+                [13, 0, 7],
+                [5, "e", ".Ls"],
+                [3, 5, -56, 6],
+                [9, "rt_b_cons"],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [3, 5, -56, 0],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [4, 2, 8],
+                [2, 1, 5, -56],
+                [3, 5, -40, 1],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ],
+            None
+        ],
+        [
+            "sh-sete-cmov",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 6, 7],
+                [4, 11, 3],
+                [37, 6, 11],
+                [1, 1, 6],
+                [31, 1, 7],
+                [140, "e", 2],
+                [141, 2],
+                [7, ".L2"],
+                [0, ".L2"],
+                [76, "ne", 2, 7],
+                [28, 2, 2],
+                [5, "ne", ".Ls"],
+                [4, 8, 7],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [1, 8, 7],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [3, 5, -24, 8],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            True
+        ],
+        [
+            "sh-sete-reload",
+            2,
+            xav_append_fast(xav_sh_pro2(), [
+                [0, ".L1"],
+                [1, 6, 7],
+                [4, 11, 3],
+                [37, 6, 11],
+                [1, 1, 6],
+                [31, 1, 7],
+                [140, "e", 2],
+                [141, 2],
+                [7, ".L2"],
+                [0, ".L2"],
+                [2, 6, 5, -16],
+                [28, 2, 2],
+                [5, "ne", ".Ls"],
+                [4, 8, 7],
+                [7, ".Lend"],
+                [0, ".Ls"],
+                [1, 8, 6],
+                [7, ".Lt"],
+                [0, ".Lt"],
+                [3, 5, -24, 8],
+                [9, "rt_b_cons"],
+                [0, ".Lend"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            True
+        ]
+    ]
+
+# One MIR function wrapped as the xa-air-mir-dump form the verifier checks (frame metadata `gc-count`, 80, guarded).
+def xav_sh_dump(mir: list[Any], ngc: int) -> list[Any]:
+    return [sym("xa-air-mir-dump"), "sh", None, None, [["xfn_p", ngc, 80, True, mir, None]]]
+
+# Check one stub-hoist pass unit end to end: the fixture verifies, the live compiler's `xa-be-x64-stub-hoist` output
+# still verifies, and the pass rewrote the fixture exactly when expected. Returns nil or an error message.
+# !caps: (!exec !try)
+def xav_sh_unit_err(c, comp: str, rt_tbls: list[Any]) -> str | None:
+    name = nth(0, c)
+    ngc = nth(1, c)
+    mir = nth(2, c)
+    ok0, msg0, _a0, _f0, _i0 = xav_verify_air_form_rt(xav_sh_dump(mir, ngc), rt_tbls)
+    if (ok0 is None):
+        return (name + ": fixture is not verifier-clean (" + msg0 + ")")
+    else:
+        okc, out = xav_run_cmd([comp, "--call", "xa-be-x64-stub-hoist", "--args", ("(" + str(mir) + " nil nil -1000000000)")], name)
+        if (okc is None):
+            return (name + ": " + out)
+        else:
+            pr = xa_try((lambda : parse_lisp(out)))
+            if (not (vecp(pr) and
+                al_eq(al_at(pr, 0), sym("ok")) and
+                pairp(al_at(pr, 1)) and
+                pairp(head(al_at(pr, 1))))):
+                return (name + ": unreadable stub-hoist output " + xav_trunc(out, 120))
+            else:
+                res = head(al_at(pr, 1))
+                hoisted = al_bool((not al_equal(res, mir)))
+                ok1, msg1, _a1, _f1, _i1 = xav_verify_air_form_rt(xav_sh_dump(res, ngc), rt_tbls)
+                if (ok1 is None):
+                    return (name + ": stub-hoist output fails verification: " + msg1)
+                elif (not al_eq(hoisted, nth(3, c))):
+                    return (name + ": stub-hoist " + ("rewrote" if al_truthy(hoisted) else "refused") + " the fixture (expected " + ("a hoist" if al_truthy(nth(3, c)) else "no rewrite") + ")")
+                else:
+                    return None
+
+# Run every stub-hoist pass unit against the compiler, collecting log lines instead of printing (worker-safe):
+# (values ok-p passed logs err), failing on the first mismatch.
+# !caps: (!exec !try)
+def xav_run_sh_units_rt_loop(cases, comp: str, rt_tbls: list[Any], cnt: int, verbose, logs_rev):
+    if (cases is None):
+        return (True, cnt, reverse(logs_rev), None)
+    else:
+        e = xav_sh_unit_err(head(cases), comp, rt_tbls)
+        if (not (e is None)):
+            return (None, cnt, reverse(logs_rev), ("stub-hoist unit " + e))
+        else:
+            return xav_run_sh_units_rt_loop(tail(cases), comp, rt_tbls, al_wrap((cnt + 1)), verbose, (
+                cons(("  [OK] " + nth(0, head(cases)) + " -> output verifies"), logs_rev)
+                if al_truthy(verbose)
+                else logs_rev
+            ))
+
+# Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+# AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
+# cross-check in parallel LPT order.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     rt_tbls = xav_make_rt_tables()
@@ -9502,10 +9839,14 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air-o2"), "air:reg_r3:o2", r3_lp, "reg_r3_air_o2"],
         [sym("air"), "air:reg_tailfall:air", tf_lp, "reg_tailfall_air", None],
         [sym("air"), "air:reg_tailfall:m4b", tf_lp, "reg_tailfall_m4b", True],
+        [sym("air"), "air:reg_mulfx:air", xav_air_mulfx_path(), "reg_mulfx_air", None],
+        [sym("air"), "air:reg_mulfx:m4b", xav_air_mulfx_path(), "reg_mulfx_m4b", True],
+        [sym("air-o2"), "air:reg_mulfx:o2", xav_air_mulfx_path(), "reg_mulfx_air_o2"],
         [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         [sym("gcd"), "gcd"],
+        [sym("sh"), "sh"],
         [sym("neg-air"), "neg:air"]
     ]
     rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs)
@@ -9535,12 +9876,13 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                         if (al_at(renc, 0) is None):
                             return (None, ("encoder cross-check failed: " + al_at(renc, 1)))
                         else:
-                            return xav_st_gcd_summary(rmap.get("gcd"), ("targets=5x2+4xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2))), al_at(renc, 1))
+                            return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+4xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2))), al_at(renc, 1))
 
 # The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-# the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+# the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
+# and stub-hoist pass units.
 def xav_self_test_usage() -> str:
-    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + 8 regress + " + str(xav_list_len(xav_air_negative_tests())) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd units & encoder cross-check")
+    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + 11 regress + " + str(xav_list_len(xav_air_negative_tests())) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd + " + str(xav_list_len(xav_sh_unit_cases())) + " stub-hoist units & encoder cross-check")
 
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io

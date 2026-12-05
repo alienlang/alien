@@ -6685,7 +6685,61 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal ax "Classical.choice")
       (equal ax "Quot.sound")))
 
-;; Parse and validate a comma-separated Lean 4 axiom list against the allowed axiom whitelist.
+;; Advance past LF, CR, or CRLF at nl to the start index of the following line.
+(def- xac-next-line-pos ((s str) (nl i64) (n i64)) -> i64
+  (cond
+    ((fx>= nl n) n)
+    ((and (fx= (at s nl) 13) (fx< (fx+ nl 1) n) (fx= (at s (fx+ nl 1)) 10))
+     (fx+ nl 2))
+    (t (fx+ nl 1))))
+
+;; Verify every byte in a reported Lean theorem name is printable non-whitespace without brackets or double quotes.
+(def- xac-axiom-thm-name-ok-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (fx<= c 32) (fx= c 127) (fx= c 91) (fx= c 93) (fx= c 34))
+        nil
+        (xac-axiom-thm-name-ok-loop s (fx+ i 1) n)))))
+
+;; Check whether a continuation line starts with horizontal whitespace and holds non-whitespace content.
+(def- xac-axiom-cont-line-p ((line str)) -> bool
+  (and (fx> (len line) 0)
+       (or (fx= (at line 0) 32) (fx= (at line 0) 9))
+       (fx> (len (xac-trim line)) 0)))
+
+;; Join bounded indented continuation lines from the opening '[' tail through the closing ']', failing closed on malformed wraps.
+(def- xac-collect-axiom-body ((text str) (seg str) (pos i64) (n i64) (cont-rem i64) (tname str) (acc xac-StrList)) -> (xac-Result any)
+  (let ((nested-lb (xac-str-find-from seg "[" 0))
+        (rb (xac-str-find-from seg "]" 0)))
+    (cond
+      ((fx>= nested-lb 0)
+       (cons nil (cat "malformed Lean axiom report: nested '[' in " tname)))
+      ((fx>= rb 0)
+       (if (not (fx= (fx+ rb 1) (len seg)))
+         (cons nil (cat "malformed Lean axiom report: trailing text after ']' in " tname))
+         (let ((body (bytes-concat (reverse (cons (sub seg 0 rb) acc)))))
+           (cons t (cons body pos)))))
+      ((fx<= cont-rem 0)
+       (cons nil (cat "malformed Lean axiom report: too many continuation lines in " tname)))
+      ((fx>= pos n)
+       (cons nil (cat "malformed Lean axiom report: unclosed '[' in " tname)))
+      (t
+       (let* ((nl2 (xac-find-nl text pos n))
+              (cln (sub text pos nl2))
+              (nxt2 (xac-next-line-pos text nl2 n)))
+         (if (not (xac-axiom-cont-line-p cln))
+           (cons nil (cat "malformed Lean axiom report: unclosed '[' in " tname))
+           (xac-collect-axiom-body text cln nxt2 n (fx- cont-rem 1) tname (cons "\n" (cons seg acc)))))))))
+
+;; Check whether a trimmed axiom token contains embedded ASCII whitespace (e.g. a missing comma).
+(def- xac-has-ws-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xac-ws-byte-p (at s i)) t)
+    (t (xac-has-ws-loop s (fx+ i 1) n))))
+
+;; Parse and validate a non-empty comma-separated Lean 4 axiom list against the allowed axiom whitelist.
 (def xac-split-check-axioms-loop ((s str) (i i64) (n i64) (acc-ok bool)) -> any
   (if (fx> i n)
     acc-ok
@@ -6694,48 +6748,56 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (item (xac-trim (sub s i end)))
            (nxt (if (fx< comma 0) (fx+ n 1) (fx+ comma 1))))
       (cond
-        ((fx= (len item) 0) (xac-split-check-axioms-loop s nxt n acc-ok))
+        ((fx= (len item) 0) (cons nil ""))
+        ((xac-has-ws-loop item 0 (len item)) (cons nil " "))
         ((xac-allowed-axiom-p item) (xac-split-check-axioms-loop s nxt n t))
         (t (cons nil item))))))
 
-;; Extract the single-quoted theorem name from a Lean 4 '#print axioms' output line.
+;; Extract the column-0 single-quoted theorem name ending at pos from a Lean 4 '#print axioms' output line.
 (def xac-extract-quoted-thm ((line str) (pos i64)) -> any
-  (let ((q1 (xac-str-find-from line "'" 0)))
-    (if (or (fx< q1 0) (fx>= q1 pos))
-      nil
-      (let ((q2 (xac-str-find-from line "'" (fx+ q1 1))))
-        (if (or (fx< q2 0) (fx>= q2 pos))
-          nil
-          (sub line (fx+ q1 1) q2))))))
+  (if (or (fx<= pos 1) (fx>= pos (len line)) (not (fx= (at line 0) 39)) (not (fx= (at line pos) 39)))
+    nil
+    (let ((tname (sub line 1 pos)))
+      (if (xac-axiom-thm-name-ok-loop tname 0 (len tname))
+        tname
+        nil))))
 
-;; Parse all '#print axioms' lines from Lean 4 output, rejecting malformed reports or forbidden axioms.
+;; Parse all '#print axioms' lines (including bounded multi-line wrapped lists) from Lean 4 output, rejecting malformed reports or forbidden axioms.
 (def xac-scan-axiom-lines ((text str) (i i64) (n i64) (reported xac-StrSet)) -> (xac-Result any)
   (if (fx>= i n)
     (cons t reported)
     (let* ((nl (xac-find-nl text i n))
            (line (sub text i nl))
-           (nxt (if (fx< nl n) (fx+ nl 1) n))
+           (nxt (xac-next-line-pos text nl n))
            (dep-pos (xac-str-find-from line "' depends on axioms: [" 0))
            (noax-pos (xac-str-find-from line "' does not depend on any axioms" 0)))
       (cond
+        ((fx= (len (xac-trim line)) 0)
+         (xac-scan-axiom-lines text nxt n reported))
         ((fx>= dep-pos 0)
-         (let* ((tname (xac-extract-quoted-thm line (fx+ dep-pos 1)))
-                (lb (fx+ dep-pos 22))
-                (rb (xac-str-find-from line "]" lb)))
-           (if (or (null tname) (fx< rb 0))
-             (cons nil (cat "malformed Lean axiom report: " line))
-             (let* ((ax-body (sub line lb rb))
-                    (chk (xac-split-check-axioms-loop ax-body 0 (len ax-body) nil)))
-               (if (not (eq chk t))
-                 (cons nil (cat "forbidden Lean axiom in " tname ": " (if (pairp chk) (cdr chk) ax-body)))
-                 (xac-scan-axiom-lines text nxt n (put reported tname t)))))))
-        ((fx>= noax-pos 0)
-         (let ((tname (xac-extract-quoted-thm line (fx+ noax-pos 1))))
+         (let ((tname (xac-extract-quoted-thm line dep-pos)))
            (if (null tname)
+             (cons nil (cat "malformed Lean axiom report: " line))
+             (xac-let-ok ((collected (xac-collect-axiom-body text (sub line (fx+ dep-pos 22) (len line)) nxt n 8 tname nil)))
+               (let* ((ax-body (car collected))
+                      (next-i (cdr collected))
+                      (chk (xac-split-check-axioms-loop ax-body 0 (len ax-body) nil)))
+                 (if (not (eq chk t))
+                   (cond
+                     ((and (pairp chk) (fx= (len (cdr chk)) 0))
+                      (cons nil (cat "malformed Lean axiom report: empty axiom entry in " tname)))
+                     ((and (pairp chk) (equal (cdr chk) " "))
+                      (cons nil (cat "malformed Lean axiom report: missing comma in " tname)))
+                     (t
+                      (cons nil (cat "forbidden Lean axiom in " tname ": " (if (pairp chk) (cdr chk) ax-body)))))
+                   (xac-scan-axiom-lines text next-i n (put reported tname t))))))))
+        ((fx>= noax-pos 0)
+         (let ((tname (xac-extract-quoted-thm line noax-pos)))
+           (if (or (null tname) (not (fx= (fx+ noax-pos 31) (len line))))
              (cons nil (cat "malformed Lean axiom report: " line))
              (xac-scan-axiom-lines text nxt n (put reported tname t)))))
         (t
-         (xac-scan-axiom-lines text nxt n reported))))))
+         (cons nil (cat "malformed Lean axiom report: " line)))))))
 
 ;; Verify that every expected theorem in mod-name appeared in Lean 4's '#print axioms' output.
 (def xac-check-all-thms-reported ((mod-name str) (thm-names xac-StrList) (reported xac-StrSet)) -> (xac-Result any)

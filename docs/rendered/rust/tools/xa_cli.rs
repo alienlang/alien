@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 555 fns, 0 structs | 209 effectful]
+// [Alien pure view (rust) | 560 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9849,7 +9849,85 @@ pub fn xac_allowed_axiom_p(ax: String) -> bool {
     ((ax == "propext") || ((ax == "Classical.choice") || (ax == "Quot.sound")))
 }
 
-/// Parse and validate a comma-separated Lean 4 axiom list against the allowed axiom whitelist.
+/// Advance past LF, CR, or CRLF at nl to the start index of the following line.
+// local
+fn xac_next_line_pos(s: String, nl: i64, n: i64) -> i64 {
+    if (nl >= n) {
+        n
+    } else if ((al_at(s, nl) == 13) && (al_wrap((nl + 1)) < n) && (al_at(s, al_wrap((nl + 1))) == 10)) {
+        al_wrap((nl + 2))
+    } else {
+        al_wrap((nl + 1))
+    }
+}
+
+/// Verify every byte in a reported Lean theorem name is printable non-whitespace without brackets or double quotes.
+// local
+fn xac_axiom_thm_name_ok_loop(s: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if ((c <= 32) || (c == 127) || (c == 91) || (c == 93) || (c == 34)) {
+            None
+        } else {
+            xac_axiom_thm_name_ok_loop(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Check whether a continuation line starts with horizontal whitespace and holds non-whitespace content.
+// local
+fn xac_axiom_cont_line_p(line: String) -> bool {
+    (
+        (line.len() > 0) &&
+        (((al_at(line, 0) == 32) || (al_at(line, 0) == 9)) && (xac_trim(line).len() > 0))
+    )
+}
+
+/// Join bounded indented continuation lines from the opening '[' tail through the closing ']', failing closed on malformed wraps.
+// local
+fn xac_collect_axiom_body(text: String, seg: String, pos: i64, n: i64, cont_rem: i64, tname: String, acc: XacStrList) -> XacResult<Val> {
+    let nested_lb = xac_str_find_from(seg, "[", 0);
+    let rb = xac_str_find_from(seg, "]", 0);
+    if (nested_lb >= 0) {
+        cons(None, concat("malformed Lean axiom report: nested '[' in ", tname))
+    } else if (rb >= 0) {
+        if (!(al_wrap((rb + 1)) == seg.len())) {
+            cons(None, concat("malformed Lean axiom report: trailing text after ']' in ", tname))
+        } else {
+            let body = bytes_concat(reverse(cons((&seg[0..rb] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)));
+            cons(true, cons(body, pos))
+        }
+    } else if (cont_rem <= 0) {
+        cons(None, concat("malformed Lean axiom report: too many continuation lines in ", tname))
+    } else if (pos >= n) {
+        cons(None, concat("malformed Lean axiom report: unclosed '[' in ", tname))
+    } else {
+        let nl2 = xac_find_nl(text, pos, n);
+        let cln = (&text[pos..nl2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let nxt2 = xac_next_line_pos(text, nl2, n);
+        if (!al_truthy(xac_axiom_cont_line_p(cln))) {
+            cons(None, concat("malformed Lean axiom report: unclosed '[' in ", tname))
+        } else {
+            xac_collect_axiom_body(text, cln, nxt2, n, al_wrap((cont_rem - 1)), tname, cons("\n", cons(seg, acc)))
+        }
+    }
+}
+
+/// Check whether a trimmed axiom token contains embedded ASCII whitespace (e.g. a missing comma).
+// local
+fn xac_has_ws_loop(s: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(xac_ws_byte_p(al_at(s, i))) {
+        true
+    } else {
+        xac_has_ws_loop(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Parse and validate a non-empty comma-separated Lean 4 axiom list against the allowed axiom whitelist.
 pub fn xac_split_check_axioms_loop(s: String, i: i64, n: i64, acc_ok: bool) -> Val {
     if (i > n) {
         acc_ok
@@ -9859,7 +9937,9 @@ pub fn xac_split_check_axioms_loop(s: String, i: i64, n: i64, acc_ok: bool) -> V
         let item = xac_trim((&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let nxt = (if (comma < 0) { al_wrap((n + 1)) } else { al_wrap((comma + 1)) });
         if (item.len() == 0) {
-            xac_split_check_axioms_loop(s, nxt, n, acc_ok)
+            cons(None, "")
+        } else if al_truthy(xac_has_ws_loop(item, 0, item.len())) {
+            cons(None, " ")
         } else if al_truthy(xac_allowed_axiom_p(item)) {
             xac_split_check_axioms_loop(s, nxt, n, true)
         } else {
@@ -9868,58 +9948,66 @@ pub fn xac_split_check_axioms_loop(s: String, i: i64, n: i64, acc_ok: bool) -> V
     }
 }
 
-/// Extract the single-quoted theorem name from a Lean 4 '#print axioms' output line.
+/// Extract the column-0 single-quoted theorem name ending at pos from a Lean 4 '#print axioms' output line.
 pub fn xac_extract_quoted_thm(line: String, pos: i64) -> Val {
-    let q1 = xac_str_find_from(line, "'", 0);
-    if ((q1 < 0) || (q1 >= pos)) {
+    if ((pos <= 1) || (pos >= line.len()) || (!(al_at(line, 0) == 39)) || (!(al_at(line, pos) == 39))) {
         None
     } else {
-        let q2 = xac_str_find_from(line, "'", al_wrap((q1 + 1)));
-        if ((q2 < 0) || (q2 >= pos)) {
-            None
+        let tname = (&line[1..pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if al_truthy(xac_axiom_thm_name_ok_loop(tname, 0, tname.len())) {
+            tname
         } else {
-            (&line[al_wrap((q1 + 1))..q2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            None
         }
     }
 }
 
-/// Parse all '#print axioms' lines from Lean 4 output, rejecting malformed reports or forbidden axioms.
+/// Parse all '#print axioms' lines (including bounded multi-line wrapped lists) from Lean 4 output, rejecting malformed reports or forbidden axioms.
 pub fn xac_scan_axiom_lines(text: String, i: i64, n: i64, reported: XacStrSet) -> XacResult<Val> {
     if (i >= n) {
         cons(true, reported)
     } else {
         let nl = xac_find_nl(text, i, n);
         let line = (&text[i..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let nxt = (if (nl < n) { al_wrap((nl + 1)) } else { n });
+        let nxt = xac_next_line_pos(text, nl, n);
         let dep_pos = xac_str_find_from(line, "' depends on axioms: [", 0);
         let noax_pos = xac_str_find_from(line, "' does not depend on any axioms", 0);
-        if (dep_pos >= 0) {
-            let tname = xac_extract_quoted_thm(line, al_wrap((dep_pos + 1)));
-            let lb = al_wrap((dep_pos + 22));
-            let rb = xac_str_find_from(line, "]", lb);
-            if (tname.is_none() || (rb < 0)) {
+        if (xac_trim(line).len() == 0) {
+            xac_scan_axiom_lines(text, nxt, n, reported)
+        } else if (dep_pos >= 0) {
+            let tname = xac_extract_quoted_thm(line, dep_pos);
+            if tname.is_none() {
                 cons(None, concat("malformed Lean axiom report: ", line))
             } else {
-                let ax_body = (&line[lb..rb] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let chk = xac_split_check_axioms_loop(ax_body, 0, ax_body.len(), None);
-                if (!(al_eq(chk, true))) {
-                    cons(
-                        None,
-                        concat("forbidden Lean axiom in ", tname, ": ", (if pairp(chk) { tail(chk) } else { ax_body }))
-                    )
-                } else {
-                    xac_scan_axiom_lines(text, nxt, n, map_put(reported, tname, true))
-                }
+                xac_let_ok((collected(xac_collect_axiom_body(text, (&line[al_wrap((dep_pos + 22))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), nxt, n, 8, tname, None)))(), {
+                    let ax_body = head(collected);
+                    let next_i = tail(collected);
+                    let chk = xac_split_check_axioms_loop(ax_body, 0, ax_body.len(), None);
+                    if (!(al_eq(chk, true))) {
+                        if (pairp(chk) && (tail(chk).len() == 0)) {
+                            cons(None, concat("malformed Lean axiom report: empty axiom entry in ", tname))
+                        } else if (pairp(chk) && (tail(chk) == " ")) {
+                            cons(None, concat("malformed Lean axiom report: missing comma in ", tname))
+                        } else {
+                            cons(
+                                None,
+                                concat("forbidden Lean axiom in ", tname, ": ", (if pairp(chk) { tail(chk) } else { ax_body }))
+                            )
+                        }
+                    } else {
+                        xac_scan_axiom_lines(text, next_i, n, map_put(reported, tname, true))
+                    }
+                })
             }
         } else if (noax_pos >= 0) {
-            let tname = xac_extract_quoted_thm(line, al_wrap((noax_pos + 1)));
-            if tname.is_none() {
+            let tname = xac_extract_quoted_thm(line, noax_pos);
+            if (tname.is_none() || (!(al_wrap((noax_pos + 31)) == line.len()))) {
                 cons(None, concat("malformed Lean axiom report: ", line))
             } else {
                 xac_scan_axiom_lines(text, nxt, n, map_put(reported, tname, true))
             }
         } else {
-            xac_scan_axiom_lines(text, nxt, n, reported)
+            cons(None, concat("malformed Lean axiom report: ", line))
         }
     }
 }

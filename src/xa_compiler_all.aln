@@ -30372,12 +30372,27 @@
     ((equal op "h.num.eq") (list "l.eq" "rt_b_num_eq"))
     (t nil)))
 
+;; True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+;; tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+;; no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+;; alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+(def xa-air-h2l-mul-untag-p (w-op c trusted)
+  (and trusted (eq (car w-op) 'var) (not (= (mod c 8) 0))))
+
 ;; Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
-;; path on signed overflow.
-(def xa-air-h2l-emit-gen-arith-body (ovf-op is-mul wa-op wb-op a-const b-const oblk sblk src st)
+;; path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+;; `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+;; every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+(def xa-air-h2l-emit-gen-arith-body (ovf-op is-mul wa-op wb-op a-const b-const trusted oblk sblk src st)
   (let* ((lr (cond
                ((not is-mul) (list wa-op wb-op st))
+               ((and (not (null a-const)) (xa-air-h2l-mul-untag-p wb-op (cdr a-const) trusted))
+                (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wb-op (list 'imm-i 3)) st)))
+                  (list (list 'imm-i (* (cdr a-const) 8)) (list 'var (car sr)) (cdr sr))))
                ((not (null a-const)) (list (list 'imm-i (cdr a-const)) wb-op st))
+               ((and (not (null b-const)) (xa-air-h2l-mul-untag-p wa-op (cdr b-const) trusted))
+                (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st)))
+                  (list (list 'var (car sr)) (list 'imm-i (* (cdr b-const) 8)) (cdr sr))))
                ((not (null b-const)) (list wa-op (list 'imm-i (cdr b-const)) st))
                (t
                 (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st)))
@@ -30421,7 +30436,7 @@
                        (fblk (car brf))
                        (s0 (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brf))))
                   (xa-air-h2l-open-blk fblk nil nil s0))))
-         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const oblk sblk src st2))
+         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const (null ok-v) oblk sblk src st2))
          (rw (car bdr))
          (st5 (cdr bdr))
          (st6 (xa-air-h2l-open-blk oblk nil nil st5))
@@ -119106,27 +119121,26 @@ zD U2 ^ !zD0 #AA
            (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl (put seen i t) b1)))
         (51 (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
         ((5 6)
-          (let ((tgt (nth 2 ins)))
-            (cond
-              ((xa-be-x64-peep-local-lbl-p tgt)
-               (let ((ti (get lbl-pos tgt)))
-                 (if (null ti)
-                   nil
-                   (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) (cons ti wl) seen b1))))
-              ((xa-be-x64-sh-exit-ok-p kind dst (if (equal tgt "rt_sb_stack_err") 13360 65535))
-               (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
-              (t nil))))
+         (let* ((tgt (nth 2 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti))
+              (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             ((and (or (eq kind 'slot) (eq kind 'groot)) (not (equal tgt "rt_sb_stack_err"))) nil)
+             ((xa-be-x64-sh-exit-ok-p kind dst (if (equal tgt "rt_sb_stack_err") 13360 65535))
+              (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
+             (t nil))))
         ((7 8)
-          (let ((tgt (nth 1 ins)))
-            (cond
-              ((xa-be-x64-peep-local-lbl-p tgt)
-               (let ((ti (get lbl-pos tgt)))
-                 (if (null ti)
-                   nil
-                   (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m (cons ti wl) seen b1))))
-              ((xa-be-x64-sh-exit-ok-p kind dst (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
-               (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1))
-              (t nil))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti))
+              (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             ((xa-be-x64-sh-exit-ok-p kind dst (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
+              (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1))
+             (t nil))))
         (21
          (if (or (eq kind 'groot) (xa-be-x64-sh-exit-ok-p kind dst 61759))
            (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1)
@@ -119273,6 +119287,97 @@ zD U2 ^ !zD0 #AA
       (xa-be-x64-sh-lbl-pos iv (fx+ i 1) n
         (if (and (fx= (car ins) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (put m (nth 1 ins) i) m)))))
 
+;; Map every label defined in `iv` from index `i` onward (both local labels and non-local intra-function labels such as
+;; switch `xjta_*` / `xjtd_*` blocks) so CFG walks never mistake an internal target for an external exit.
+(def- xa-be-x64-sh-body-lbl-pos (iv i n (m !map)) -> map
+  (if (fx>= i n)
+    m
+    (let ((ins (vec-ref iv i)))
+      (xa-be-x64-sh-body-lbl-pos iv (fx+ i 1) n (if (fx= (car ins) 0) (put m (nth 1 ins) i) m)))))
+
+;; True when `iv` from index `i` contains `(140 "e" _)` (`sete`), the idiom that can seed fixnum-flag implications.
+(def xa-be-x64-sh-has-sete-p (iv i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (vec-ref iv i))) (and (fx= (car ins) 140) (equal (nth 1 ins) "e"))) t)
+    (t (xa-be-x64-sh-has-sete-p iv (fx+ i 1) n))))
+
+;; True when any move in `moves` stores a register into a frame slot (`mov [rbp + off], r`): alien-ir-verify carries
+;; fixnum provenance ('fx) through every aligned rbp slot, counted GC root or raw area alike, and a reload restores
+;; it, so such a store must stay below the fixnum-proving `test r, 7`.
+(def xa-be-x64-sh-moves-reg-store-p (moves)
+  (cond
+    ((null moves) nil)
+    ((let ((ins (car moves))) (and (fx= (car ins) 3) (fx= (nth 1 ins) 5))) t)
+    (t (xa-be-x64-sh-moves-reg-store-p (cdr moves)))))
+
+;; True when any move in `moves` copies or stores a register (`mov-rr` / `mov-mr`): only those can read the witness
+;; register an implied `test f, f` guard proves, since a slot load or an immediate never reads a register.
+(def xa-be-x64-sh-moves-read-reg-p (moves)
+  (cond
+    ((null moves) nil)
+    ((let ((op (car (car moves)))) (or (fx= op 1) (fx= op 3))) t)
+    (t (xa-be-x64-sh-moves-read-reg-p (cdr moves)))))
+
+;; True when the straight-line code from index `i` back toward the block start definitely writes register `r` (a
+;; plain move, load, lea, cmov or ALU write) or calls out before reaching any `(141 f)` that could complete a `sete`
+;; idiom for flag `f`: alien-ir-verify kills an implication `(f . w)` on every write of `f` or `w` and on every call,
+;; so with `r` = `f`, or `r` = a would-be witness `w`, no implied proof through it reaches the following `test f, f`.
+;; A label, a transfer or `(141 f)` ends the scan with nil (an implication may reach the test).
+(def xa-be-x64-sh-reg-killed-p (iv i r f)
+  (if (fx< i 0)
+    nil
+    (let* ((ins (vec-ref iv i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) nil)
+        ((fx= op 141) (if (fx= (nth 1 ins) f) nil (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f)))
+        ((or (fx= op 9) (fx= op 59)) t)
+        ((and (fx= op 76) (fx= (nth 2 ins) r)) t)
+        ((and (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 14) (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24)
+                  (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35)
+                  (fx= op 36) (fx= op 37))
+              (fx= (nth 1 ins) r))
+         t)
+        (t (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f))))))
+
+;; True when every register a `mov-rr` / `mov-mr` in `moves` reads is killed before the flag test at `fi`
+;; (xa-be-x64-sh-reg-killed-p), so none of them can be the witness of an implied proof on flag `f`.
+(def xa-be-x64-sh-srcs-killed-p (moves iv fi f)
+  (cond
+    ((null moves) t)
+    ((let* ((ins (car moves))
+            (op (car ins)))
+       (and (or (fx= op 1) (fx= op 3))
+            (not (xa-be-x64-sh-reg-killed-p iv (fx- fi 1) (if (fx= op 1) (nth 2 ins) (nth 3 ins)) f))))
+     nil)
+    (t (xa-be-x64-sh-srcs-killed-p (cdr moves) iv fi f))))
+
+;; True when inserting `moves` before flag setter `iv[fi]` would split a multi-instruction fixnum guard (`or + test 7`,
+;; `mov-rm + test 7`, `and 7 + test/cmp 0`), move a register store above a fixnum-proving `test r, 7`, or move a
+;; register copy/store above the `test f, f; jne` of a function holding the `sete` idiom when an implied fixnum proof
+;; may reach it through a register the move reads: only the `ne` edge carries one (alien-ir-verify
+;; xav-impl-guard-edge; `je` is never a hot arm of `test f, f`), and none survives an in-block write of `f` or of the
+;; witness (xa-be-x64-sh-reg-killed-p).
+(def xa-be-x64-sh-guard-hazard-p (iv fi moves has-sete-p)
+  (let* ((fs (vec-ref iv fi))
+         (op (car fs))
+         (prev (if (fx> fi 0) (vec-ref iv (fx- fi 1)) nil))
+         (pop (if (null prev) -1 (car prev))))
+    (cond
+      ((and (fx= op 13) (equal (nth 2 fs) 7))
+       (or (and (fx= pop 25) (fx= (nth 1 prev) (nth 1 fs)))
+           (and (fx= pop 2) (fx= (nth 1 prev) (nth 1 fs)) (fx= (nth 2 prev) 5))
+           (xa-be-x64-sh-moves-reg-store-p moves)))
+      ((or (and (fx= op 28) (fx= (nth 1 fs) (nth 2 fs)))
+           (and (fx= op 10) (equal (nth 2 fs) 0)))
+       (or (and (fx= pop 31) (fx= (nth 1 prev) (nth 1 fs)) (equal (nth 2 prev) 7))
+           (and has-sete-p (fx= op 28) (equal (nth 1 (vec-ref iv (fx+ fi 1))) "ne")
+                (xa-be-x64-sh-moves-read-reg-p moves)
+                (not (xa-be-x64-sh-reg-killed-p iv (fx- fi 1) (nth 1 fs) (nth 1 fs)))
+                (not (xa-be-x64-sh-srcs-killed-p moves iv fi (nth 1 fs))))))
+      (t nil))))
+
 ;; Index of the first local label after the entry label (the end of the straight-line entry prefix), or `n`.
 (def xa-be-x64-sh-first-lbl (iv i n)
   (cond
@@ -119281,9 +119386,9 @@ zD U2 ^ !zD0 #AA
     (t (xa-be-x64-sh-first-lbl iv (fx+ i 1) n))))
 
 ;; Collect rewrites `(list flag-idx jcc-idx moves lt)` for every `cmp/test; (5 cc Ls)` past the entry prefix whose
-;; stub moves leave the flag setter's inputs intact and are dead on the fall-through path. A candidate touching a
-;; location an earlier accepted candidate touches is skipped, so the rewrites stay independent.
-(def xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo touched acc)
+;; stub moves leave the flag setter's inputs intact, preserve fixnum-guard R1 patterns, and are dead on fall-through.
+;; A candidate touching a location an earlier accepted candidate touches is skipped, so rewrites stay independent.
+(def xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)
   (if (fx>= i n)
     (reverse acc)
     (let ((ins (vec-ref iv i)))
@@ -119298,12 +119403,14 @@ zD U2 ^ !zD0 #AA
                    (not (null (get lbl-pos (cdr sb))))
                    (fx= (fxand fm (xa-be-x64-sh-moves-wmask (car sb) 0)) 0)
                    (xa-be-x64-sh-moves-safe-p (car sb) safe-min)
+                   (not (xa-be-x64-sh-guard-hazard-p iv (fx- i 1) (car sb) has-sete-p))
                    (not (xa-be-x64-sh-any-key-p ks touched))
                    (xa-be-x64-sh-moves-dead-p (car sb) iv n lbl-pos (fx+ i 1) call-arity-m gc-lo))
-            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo (xa-be-x64-sh-put-keys ks touched)
+            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p
+              (xa-be-x64-sh-put-keys ks touched)
               (cons (list (fx- i 1) i (car sb) (cdr sb)) acc))
-            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo touched acc)))
-        (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo touched acc)))))
+            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)))
+        (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)))))
 
 ;; Rebuild the IR inserting each candidate's moves before its flag setter (`ins-m`) and retargeting its branch (`tgt-m`).
 (def xa-be-x64-sh-apply (iv i n ins-m tgt-m acc)
@@ -119354,12 +119461,13 @@ zD U2 ^ !zD0 #AA
     ir
     (let* ((iv (xa-air-list-to-vec ir))
            (n (vec-len iv))
-           (lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map)))
+           (body0 (xa-be-x64-gs-skip-lbls iv 0 n))
+           (lbl-pos (xa-be-x64-sh-body-lbl-pos iv body0 n (map)))
            (start (xa-be-x64-sh-first-lbl iv 1 n))
            (cands (if (fx>= start n)
                     nil
                     (xa-be-x64-sh-collect iv (fx+ start 1) n lbl-pos call-arity-m safe-min (xa-be-x64-sh-gc-lo iv n)
-                      (map) nil))))
+                      (xa-be-x64-sh-has-sete-p iv body0 n) (map) nil))))
       (if (null cands)
         ir
         (let ((ms (xa-be-x64-sh-maps cands (map) (map))))
@@ -119548,13 +119656,14 @@ zD U2 ^ !zD0 #AA
         (t (xa-be-x64-steady-prescan (cdr xs) ins stubs jccs flags))))))
 
 ;; True when `ins` lets the frame address escape: an rbp-based `lea` (base or SIB index), a register copy of rbp other
-;; than the teardown `mov rsp, rbp`, or rbp stored to memory.
+;; than the teardown `mov rsp, rbp`, or rbp stored to memory or thread context.
 (def xa-be-x64-sh-rbp-escape-p (ins)
   (case (car ins)
     (14 (fx= (nth 2 ins) 5))
     (148 (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
-    (3 (fx= (nth 3 ins) 5))
+    ((3 39 41 43 45 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
+    ((17 56 71 79) (fx= (nth 2 ins) 5))
     (else nil)))
 
 ;; Run the steady-state peephole passes a prescan mask selected: stub hoisting (with join-reload forwarding), then
@@ -119597,14 +119706,15 @@ zD U2 ^ !zD0 #AA
       ((9 59 18 20) t)
       (12 (fx= (nth 1 ins) 4))
       (11 (and (fx= (nth 1 ins) 4) (not (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0)))))
+      ((72 73) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
       ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93
-        120 132 135 137 138 139 141 143 148 163)
+        120 132 135 137 138 139 141 143 148 163 177)
        (fx= (nth 1 ins) 4))
       (else nil))))
 
 ;; Worklist walk over instruction indices reachable from the entry without crossing a frame push `(18 5)`: true when
-;; none of them grows the stack and every transfer is understood (local labels, external error/tail exits, returns).
+;; none of them grows the stack and every transfer is understood (body labels, external error/tail exits, returns).
 (def- xa-be-x64-gs-reach-ok-p (iv n lbl-pos wl (seen !map) budget)
   (cond
     ((null wl) t)
@@ -119626,17 +119736,19 @@ zD U2 ^ !zD0 #AA
         ((xa-be-x64-gs-push-rbp-p ins) (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))
         ((xa-be-x64-gs-grow-p ins) nil)
         ((or (fx= op 5) (fx= op 6))
-         (let ((tgt (nth 2 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) (cons ti wl) seen b1)))
-             (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) wl seen b1))))
+         (let* ((tgt (nth 2 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) wl seen b1)))))
         ((or (fx= op 7) (fx= op 8))
-         (let ((tgt (nth 1 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-reach-ok-p iv n lbl-pos (cons ti wl) seen b1)))
-             (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-reach-ok-p iv n lbl-pos (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1)))))
         ((or (fx= op 21) (and (fx= op 75) (xa-be-x64-sh-pause-exit-p iv i)))
          (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))
         ((fx= op 60) nil)
@@ -119676,11 +119788,12 @@ zD U2 ^ !zD0 #AA
         ((fx= op 51) (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl seen b1))
         ((or (fx= op 5) (fx= op 6) (fx= op 60)) nil)
         ((or (fx= op 7) (fx= op 8))
-         (let ((tgt (nth 1 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-flags-dead-p iv n lbl-pos (cons ti wl) seen b1)))
-             (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-flags-dead-p iv n lbl-pos (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1)))))
         ((or (fx= op 21) (and (fx= op 75) (xa-be-x64-sh-pause-exit-p iv i)))
          (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1))
         (t
@@ -119815,7 +119928,7 @@ zD U2 ^ !zD0 #AA
         (let ((ps (xa-be-x64-gs-pushes iv (fx+ g0 3) n nil)))
           (if (or (not (pairp ps)) (fx> (xa-list-len ps) 64))
             ir
-            (let ((lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map))))
+            (let ((lbl-pos (xa-be-x64-sh-body-lbl-pos iv (fx+ g0 3) n (map))))
               (if (and (xa-be-x64-gs-reach-ok-p iv n lbl-pos (list (fx+ g0 3)) (map) 4096)
                        (xa-be-x64-gs-clobber-ok-p ps iv n lbl-pos))
                 (xa-be-x64-gs-rebuild iv 0 n g0 nil)
@@ -121605,7 +121718,124 @@ zD U2 ^ !zD0 #AA
                       (eq (xa-be-x64-sh-slot-touch '(9 "rt_alloc") -16 t) 'use)
                       (null (xa-be-x64-sh-slot-touch '(9 "rt_alloc") -40 nil))))
          (grow-ok (and (xa-be-x64-gs-grow-p '(11 4 -8)) (xa-be-x64-gs-grow-p '(24 4 0)) (xa-be-x64-gs-grow-p '(14 4 4 -64))
+                       (xa-be-x64-gs-grow-p '(72 5 -16 4)) (xa-be-x64-gs-grow-p '(73 5 -16 4)) (xa-be-x64-gs-grow-p '(177 4))
+                       (xa-be-x64-sh-rbp-escape-p '(71 70056 5))
                        (not (xa-be-x64-gs-grow-p '(11 4 8)))))
+         ;; Non-local intra-function switch labels (`xjtd_*`) must be walked as internal CFG edges, never treated as
+         ;; external exits that kill raw slots / r11 / RFLAGS or hide stack growth before a frame push.
+         (nl-slot-in (list '(0 "xfn_nl_slot") '(18 5) '(1 5 4) '(20 0) '(12 4 48) '(3 5 -40 7)
+                           '(0 ".L1") '(10 6 0) '(5 "ne" ".Ls") '(10 2 10) '(5 "ae" "xjtd_0")
+                           '(3 5 -40 1) '(15 11 "xjtbl_0") '(44 11 11 2) '(60 11)
+                           '(0 ".Ls") '(3 5 -40 8) '(7 ".Lt")
+                           '(0 "xjtd_0") '(2 0 5 -40) '(1 4 5) '(19 5) '(21)
+                           '(0 ".Lt") '(2 0 5 -40) '(1 4 5) '(19 5) '(21)))
+         (nl-slot-ok (equal (xa-be-x64-stub-hoist nl-slot-in nil nil -1000000000) nl-slot-in))
+         (nl-r11-in (list '(0 "xfn_nl_r11") '(18 5) '(1 5 4) '(20 0) '(12 4 16)
+                          '(0 ".L1") '(10 6 0) '(5 "ne" ".Ls") '(7 "xjtd_0")
+                          '(0 ".Ls") '(4 11 999) '(7 ".Lt")
+                          '(0 "xjtd_0") '(1 0 11) '(1 4 5) '(19 5) '(21)
+                          '(0 ".Lt") '(1 0 11) '(1 4 5) '(19 5) '(21)))
+         (nl-r11-ok (equal (xa-be-x64-stub-hoist nl-r11-in nil nil -1000000000) nl-r11-in))
+         (nl-gs-call-in (list '(0 "xfn_nl_gsc") '(70 11 504) '(22 4 11) '(5 "be" "rt_sb_stack_err")
+                              '(10 2 10) '(5 "ae" "xjtd_0")
+                              '(18 5) '(1 5 4) '(20 0) '(12 4 16) '(9 "rt_b_cons") '(1 4 5) '(19 5) '(21)
+                              '(0 "xjtd_0") '(9 "rt_b_cons") '(21)))
+         (nl-gs-call-ok (equal (xa-be-x64-guard-sink nl-gs-call-in cmod0) nl-gs-call-in))
+         (nl-gs-fl-in (list '(0 "xfn_nl_gsf") '(70 11 504) '(22 4 11) '(5 "be" "rt_sb_stack_err")
+                            '(10 7 0) '(5 "e" ".Lret") '(10 6 5)
+                            '(18 5) '(1 5 4) '(20 0) '(7 "xjtd_0")
+                            '(0 "xjtd_0") '(76 "g" 0 7) '(1 4 5) '(19 5) '(21)
+                            '(0 ".Lret") '(4 0 0) '(21)))
+         (nl-gs-fl-ok (equal (xa-be-x64-guard-sink nl-gs-fl-in cmod0) nl-gs-fl-in))
+         ;; Fixnum-guard R1 preservation: never hoist a register store (counted GC-root or raw-area slot) above
+         ;; `test r, 7`, never split `or/mov-rm + test 7` or `and 7 + test/cmp 0`, and never hoist a register copy
+         ;; across the `ne` edge of a `sete`-backed `test f, f`.
+         (fx-groot-in (xa-append-fast gc-pro
+                        (list '(0 ".L1") '(1 0 7) '(4 11 3) '(37 0 11) '(13 0 7) '(5 "e" ".Ls")
+                              '(142 5 -24 7) '(9 "rt_b_cons") '(7 ".Lt")
+                              '(0 ".Ls") '(3 5 -24 0) '(7 ".Lt")
+                              '(0 ".Lt") '(9 "rt_b_cons") '(1 4 5) '(19 5) '(21))))
+         (fx-or-in (xa-append-fast gc-pro
+                     (list '(0 ".L1") '(1 0 7) '(25 0 6) '(13 0 7) '(5 "e" ".Ls")
+                           '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                           '(0 ".Ls") '(4 8 16) '(7 ".Lt")
+                           '(0 ".Lt") '(3 5 -24 6) '(9 "rt_b_cons")
+                           '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-and-in (xa-append-fast gc-pro
+                      (list '(0 ".L1") '(1 0 7) '(31 0 7) '(28 0 0) '(5 "ne" ".Ls")
+                            '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                            '(0 ".Ls") '(4 8 16) '(7 ".Lend")
+                            '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-rld-in (xa-append-fast gc-pro
+                      (list '(0 ".L1") '(3 5 -56 7) '(2 1 5 -56) '(13 1 7) '(5 "e" ".Ls")
+                            '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                            '(0 ".Ls") '(4 8 16) '(7 ".Lt")
+                            '(0 ".Lt") '(2 0 5 -56) '(9 "rt_b_cons")
+                            '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-impl-in (xa-append-fast gc-pro
+                       (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                             '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                             '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                             '(0 ".Lt") '(9 "rt_b_cons")
+                             '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; The implication reaching the `test f, f` through block-entry facts (the shape alien-ir-verify proves).
+         (fx-impl2-in (xa-append-fast gc-pro
+                        (list '(0 ".L1") '(1 6 7) '(4 11 3) '(37 6 11) '(1 1 6) '(31 1 7) '(140 "e" 2) '(141 2)
+                              '(7 ".L2") '(0 ".L2") '(28 2 2) '(5 "ne" ".Ls") '(4 8 7) '(7 ".Lend")
+                              '(0 ".Ls") '(1 8 6) '(7 ".Lt")
+                              '(0 ".Lt") '(3 5 -24 8) '(9 "rt_b_cons")
+                              '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; A register store into a raw-area slot ([rbp-56], count 4) is reloaded into a GC root on the taken path:
+         ;; alien-ir-verify tracks fixnum provenance through every aligned slot, so it must stay below `test r, 7`.
+         (fx-rawslot-in (list '(0 "xfn_p") '(18 5) '(1 5 4) '(20 4) '(20 7) '(20 7) '(20 7) '(20 7) '(12 4 16)
+                              '(0 ".L1") '(1 0 7) '(4 11 3) '(37 0 11) '(13 0 7) '(5 "e" ".Ls")
+                              '(3 5 -56 6) '(9 "rt_b_cons") '(7 ".Lend")
+                              '(0 ".Ls") '(3 5 -56 0) '(7 ".Lt")
+                              '(0 ".Lt") '(4 2 8) '(2 1 5 -56) '(3 5 -40 1) '(9 "rt_b_cons")
+                              '(0 ".Lend") '(1 4 5) '(19 5) '(21)))
+         (fx-guard-ok (and (equal (xa-be-x64-stub-hoist fx-groot-in nil nil -1000000000) fx-groot-in)
+                           (equal (xa-be-x64-stub-hoist fx-or-in nil nil -1000000000) fx-or-in)
+                           (equal (xa-be-x64-stub-hoist fx-and-in nil nil -1000000000) fx-and-in)
+                           (equal (xa-be-x64-stub-hoist fx-rld-in nil nil -1000000000) fx-rld-in)
+                           (equal (xa-be-x64-stub-hoist fx-impl-in nil nil -1000000000) fx-impl-in)
+                           (equal (xa-be-x64-stub-hoist fx-impl2-in nil nil -1000000000) fx-impl2-in)
+                           (equal (xa-be-x64-stub-hoist fx-rawslot-in nil nil -1000000000) fx-rawslot-in)))
+         ;; The `sete` refusal covers only the `ne` edge of `test f, f` and register copies/stores: a signed-ordering
+         ;; edge, or a slot load on the `ne` edge, carries no implied proof to lose and still hoists.
+         (fx-sete-g-in (xa-append-fast gc-pro
+                         (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                               '(28 2 2) '(5 "g" ".Ls") '(4 3 7) '(7 ".Lend")
+                               '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                               '(0 ".Lt") '(9 "rt_b_cons")
+                               '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-ld-in (xa-append-fast gc-pro
+                          (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                                '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                '(0 ".Ls") '(2 3 5 -24) '(7 ".Lt")
+                                '(0 ".Lt") '(9 "rt_b_cons")
+                                '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; An in-block `cmov` redefinition of the flag, or an in-block reload of the register the stub copies (the
+         ;; rt_ryu_shorten_slow shape), kills any implied proof the hoisted copy could lose.
+         (fx-sete-cmov-in (xa-append-fast gc-pro
+                            (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2) '(7 ".L2")
+                                  '(0 ".L2") '(76 "ne" 2 6) '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                  '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                                  '(0 ".Lt") '(9 "rt_b_cons")
+                                  '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-wk-in (xa-append-fast gc-pro
+                          (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2) '(7 ".L2")
+                                '(0 ".L2") '(2 0 5 -24) '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                                '(0 ".Lt") '(9 "rt_b_cons")
+                                '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-ok (and (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-g-in nil nil -1000000000)
+                            '(5 "g" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-ld-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-cmov-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-wk-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))))
          ;; Once the callee-saved remapper strips a frame (`fr` still framed), a jcc to a bare external tail block must
          ;; still be split so no cross-function jcc can be threaded.
          (xt-in (list '(0 "xfn_xt") '(28 7 7) '(5 "e" ".Ltail") '(4 0 7) '(21) '(0 ".Ltail") '(7 "rt_b_map_get")))
@@ -121623,6 +121853,12 @@ zD U2 ^ !zD0 #AA
       ((not raw-ok) 'stub-hoist-raw-slot)
       ((not sib-ok) 'slot-touch-sib-rbp)
       ((not grow-ok) 'guard-sink-rsp-write)
+      ((not nl-slot-ok) 'stub-hoist-nonlocal-slot)
+      ((not nl-r11-ok) 'stub-hoist-nonlocal-r11)
+      ((not nl-gs-call-ok) 'guard-sink-nonlocal-call)
+      ((not nl-gs-fl-ok) 'guard-sink-nonlocal-flags)
+      ((not fx-guard-ok) 'stub-hoist-fx-guard-r1)
+      ((not fx-sete-ok) 'stub-hoist-sete-narrow)
       ((not xt-ok) 'fix-ext-jcc-stripped-frame)
       (t t))))
 
@@ -158831,12 +159067,13 @@ zD U2 ^ !zD0 #AA
                  (mut1 (xa-cc-mut-mark-call pvals pu mut)))
             (xa-cc-mut-cont nil mut1 kstk state))
           (let ((tidx (xa-uq-upd-target-idx bhn (xa-list-len pvals))))
-            (if (>= tidx 0)
-              (let ((tp (nth tidx pvals)))
-                (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
-                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
-                (xa-cc-mut-cont nil mut kstk state)))))))))
+            (cond
+              ((>= tidx 0)
+               (let ((tp (nth tidx pvals)))
+                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state)))
+              ((and (equal bhn "send") (equal (xa-list-len pvals) 2))
+               (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state))
+              (t (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
@@ -175546,15 +175783,126 @@ zD U2 ^ !zD0 #AA
 (def xa-gtyp-open-uv-p (d)
   (and (pairp d) (equal (car d) "uv")))
 
+;; Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
+;; unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+(def xa-gtyp-init-dyn (st0 wlim w)
+  (cons (if (null st0) nil (xa-avl-put " ?st0" st0 nil)) (if (null wlim) 1 w)))
+
+;; True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
+;; function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
+(def xa-gtyp-eff-opaque-atom-ok-p (s)
+  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
+    (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
+    (xa-str-in s "vec" "list" "pvec" "map" "pair" "tuple" "future" "__err__")))
+
+;; Builtin generic container constructors whose type arguments alone determine effect opacity.
+(def xa-gtyp-eff-opaque-builtin-g-p (nm)
+  (xa-str-in nm "vec" "list" "pvec" "map" "pair" "tuple" "pid" "future"))
+
+;; True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`).
+(def xa-gtyp-tparams-has-eff-p (tps)
+  (cond
+    ((null tps) nil)
+    ((and (stringp (car tps)) (> (len (car tps)) 0) (equal (at (car tps) 0) 33)) t)
+    (t (xa-gtyp-tparams-has-eff-p (cdr tps)))))
+
+;; Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
+;; nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
+;; checked directly on the worklist).
+(def xa-gtyp-eff-opaque-tmap (tps acc)
+  (if (null tps)
+    acc
+    (xa-gtyp-eff-opaque-tmap (cdr tps) (xa-avl-put (car tps) "i64" acc))))
+
+;; Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
+;; already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
+;; effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
+(def xa-gtyp-eff-opaque-nom-expand (nm targs has-args rem st0 seen)
+  (if (xa-sb-has-p nm seen)
+    (cons nil (cons rem seen))
+    (let ((tm (if (null st0) nil (xa-sb-get-val (cat " ?typmeta:" nm) st0))))
+      (cond
+        ((null tm) (cons t nil))
+        ((and (null has-args) (> (nth 0 tm) 0)) (cons t nil))
+        ((xa-gtyp-tparams-has-eff-p (nth 1 tm)) (cons t nil))
+        ((and has-args (< (xa-list-len targs) (nth 0 tm))) (cons t nil))
+        (t
+         (let* ((tmap (if has-args (xa-gtyp-eff-opaque-tmap (nth 1 tm) nil) nil))
+                (rawts (if (nth 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)))
+                (ftys (xa-gtyp-raw-list rawts tmap st0 nil))
+                (seen1 (xa-sb-put nm t seen)))
+           (cons nil (cons (xa-rev-prepend ftys rem) seen1))))))))
+
+;; Explicit-stack structural test whether a type term may carry an effect that runtime guards cannot see: a
+;; function type (bare `"fn"` or `("fn" ...)`), an effect argument (`(Router !io)` and `(Router !pure)` share one
+;; runtime layout), a type/unification variable, or a nominal `struct`/`data` type whose declared fields/payloads
+;; transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
+;; (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
+;; member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
+(def xa-gtyp-eff-opaque-p (stk subst st0 seen n)
+  (if (null stk)
+    nil
+    (let ((t0 (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((> n (* 4 (xa-gtyp-size-lim))) t)
+        ((null t0) (xa-gtyp-eff-opaque-p rem subst st0 seen (+ n 1)))
+        ((stringp t0)
+         (cond
+           ((xa-gtyp-eff-opaque-atom-ok-p t0) (xa-gtyp-eff-opaque-p rem subst st0 seen (+ n 1)))
+           ((xa-typ-is-struct-p t0)
+            (let ((er (xa-gtyp-eff-opaque-nom-expand (sub t0 7 (len t0)) nil nil rem st0 seen)))
+              (if (car er) t (xa-gtyp-eff-opaque-p (car (cdr er)) subst st0 (cdr (cdr er)) (+ n 1)))))
+           (t t)))
+        ((null (pairp t0)) t)
+        ((xa-str-in (car t0) "eff" "tp" "uv" "fn" "poly") t)
+        ((or (equal (car t0) "g") (equal (car t0) "m"))
+         (let* ((nm (nth 1 t0))
+                (targs (nth 2 t0))
+                (lits (xa-nth-safe 3 t0))
+                (s1 (xa-rev-prepend targs (if (pairp lits) (xa-rev-prepend lits rem) rem))))
+           (if (xa-gtyp-eff-opaque-builtin-g-p nm)
+             (xa-gtyp-eff-opaque-p s1 subst st0 seen (+ n 1))
+             (let ((er (xa-gtyp-eff-opaque-nom-expand nm targs t s1 st0 seen)))
+               (if (car er) t (xa-gtyp-eff-opaque-p (car (cdr er)) subst st0 (cdr (cdr er)) (+ n 1)))))))
+        ((equal (car t0) "h")
+         (let ((lits (xa-nth-safe 2 t0)))
+           (if (pairp lits)
+             (xa-gtyp-eff-opaque-p (xa-rev-prepend lits rem) subst st0 seen (+ n 1))
+             t)))
+        ((or (equal (car t0) "or") (equal (car t0) "values"))
+         (xa-gtyp-eff-opaque-p (xa-rev-prepend (nth 1 t0) rem) subst st0 seen (+ n 1)))
+        ((equal (car t0) "?")
+         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) rem) subst st0 seen (+ n 1)))
+        ((equal (car t0) "u")
+         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst st0 seen (+ n 1)))
+        ((equal (car t0) "vn")
+         (xa-gtyp-eff-opaque-p (cons (nth 2 t0) rem) subst st0 seen (+ n 1)))
+        (t t)))))
+
+;; Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+;; is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+;; union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
+(def xa-gtyp-gradual-union-ok-p (da db subst)
+  (let ((st0 (xa-sb-get-val " ?st0" subst)))
+    (cond
+      ((and (or (null da) (equal da "__err__")) (xa-gtyp-or-p db))
+       (null (xa-gtyp-eff-opaque-p (list db) subst st0 nil 0)))
+      ((and (or (null db) (equal db "__err__")) (xa-gtyp-or-p da))
+       (null (xa-gtyp-eff-opaque-p (list da) subst st0 nil 0)))
+      (t nil))))
+
 ;; Invariance guard for a container's type argument: a closed union may only meet an identical union
 ;; there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
 ;; is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
-;; sides identical, so union-keyed containers reach every generic builtin and user generic.
+;; sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+;; meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
 (def xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
       ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
+      ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
@@ -175563,11 +175911,13 @@ zD U2 ^ !zD0 #AA
 ;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
 ;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
 ;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-;; narrower expected element stays rejected.
+;; narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+;; (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
+      ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
@@ -180446,7 +180796,7 @@ zD U2 ^ !zD0 #AA
          (ptypes (xa-gtyp-raw-list rawps ptmap st0 nil))
          (env0 (xa-gtyp-env-bind-params (nth 2 frec) ptypes (cons nil nil)))
          (state (xa-gtyp-make-state fn funs ft2 st0 (get msets fn) grtbl t sktmap wlim))
-         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w)))))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (xa-gtyp-init-dyn st0 wlim w))))
     (cons (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil) (if (null wlim) w (cdr (cdr er))))))
 
 ;; Copies the entries named in `ks` from `src` over `dst`.
@@ -181765,7 +182115,7 @@ zD U2 ^ !zD0 #AA
 (def xa-gtyp-infer-one (fn params body ptypes sktmap funs ft2 st0 mset grtbl wlim w)
   (let* ((env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
          (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl t sktmap wlim))
-         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w))))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (xa-gtyp-init-dyn st0 wlim w)))
          (w1 (if (null wlim) w (cdr (cdr er))))
          (inf0 (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil))
          (inf
@@ -181916,7 +182266,7 @@ zD U2 ^ !zD0 #AA
                (mset (get msets fn))
                (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
                (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl nil sktmap wlim))
-               (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
+               (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (xa-gtyp-init-dyn st0 wlim w))))
           (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
 ;; Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
@@ -181944,7 +182294,7 @@ zD U2 ^ !zD0 #AA
     (if (null tops)
       t
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))
-             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
+             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (xa-gtyp-init-dyn st0 wlim w3))))
         t))))
 
 ;; Inference keeps the postorder of the full dependency graph, even through non-inferred definitions. Fixpoint rounds

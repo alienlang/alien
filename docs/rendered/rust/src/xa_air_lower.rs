@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 902 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 903 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15755,13 +15755,33 @@ pub fn xa_air_h2l_gen_cmp_info(op: Val) -> Val {
     }
 }
 
+/// True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+/// tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+/// no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+/// alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+pub fn xa_air_h2l_mul_untag_p(w_op: Val, c: Val, trusted: Val) -> Val {
+    if al_truthy(trusted) {
+        (al_eq(head(w_op), sym("var")) && (!(al_mod(c, 8) == 0)))
+    } else {
+        None
+    }
+}
+
 /// Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
-/// path on signed overflow.
-pub fn xa_air_h2l_emit_gen_arith_body(ovf_op: Val, is_mul: Val, wa_op: Val, wb_op: Val, a_const: Val, b_const: Val, oblk: Val, sblk: Val, src: Val, st: Val) -> Val {
-    let lr = (if (!al_truthy(is_mul)) { vec![wa_op, wb_op, st] } else { (if (!a_const.is_none()) { vec![vec![sym("imm-i"), tail(a_const)], wb_op, st] } else { (if (!b_const.is_none()) { vec![wa_op, vec![sym("imm-i"), tail(b_const)], st] } else { {
+/// path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+/// `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+/// every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+pub fn xa_air_h2l_emit_gen_arith_body(ovf_op: Val, is_mul: Val, wa_op: Val, wb_op: Val, a_const: Val, b_const: Val, trusted: Val, oblk: Val, sblk: Val, src: Val, st: Val) -> Val {
+    let lr = (if (!al_truthy(is_mul)) { vec![wa_op, wb_op, st] } else { (if ((!a_const.is_none()) && al_truthy(xa_air_h2l_mul_untag_p(wb_op, tail(a_const), trusted))) { {
+        let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wb_op, vec![sym("imm-i"), 3]], st);
+        vec![vec![sym("imm-i"), (tail(a_const) * 8)], vec![sym("var"), head(sr)], tail(sr)]
+    } } else { (if (!a_const.is_none()) { vec![vec![sym("imm-i"), tail(a_const)], wb_op, st] } else { (if ((!b_const.is_none()) && al_truthy(xa_air_h2l_mul_untag_p(wa_op, tail(b_const), trusted))) { {
+        let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st);
+        vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), (tail(b_const) * 8)], tail(sr)]
+    } } else { (if (!b_const.is_none()) { vec![wa_op, vec![sym("imm-i"), tail(b_const)], st] } else { {
         let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st);
         vec![vec![sym("var"), head(sr)], wb_op, tail(sr)]
-    } }) }) });
+    } }) }) }) }) });
     let lhs = nth(0, lr);
     let rhs = nth(1, lr);
     let st1 = nth(2, lr);
@@ -15804,7 +15824,7 @@ pub fn xa_air_h2l_emit_gen_arith(info: Val, a_op: Val, b_op: Val, dst: Val, a_fi
             xa_air_h2l_open_blk(fblk, None, None, s0)
         }
     };
-    let bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, oblk, sblk, src, st2);
+    let bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, ok_v.is_none(), oblk, sblk, src, st2);
     let rw = head(bdr);
     let st5 = tail(bdr);
     let st6 = xa_air_h2l_open_blk(oblk, None, None, st5);
