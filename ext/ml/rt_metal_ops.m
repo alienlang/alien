@@ -1,8 +1,9 @@
 /* -------------------------------------------------------------------------
- * Standalone Apple Silicon Metal GPU backend implementation for Alien-ML
- * (not yet wired into alien_ml_rt.c daemon RPC dispatch; RtMetalCtx is
- * single-threaded and pooled buffers returned by rt_metal_alloc are
- * uninitialized).
+ * Apple Silicon Metal GPU backend implementation for Alien-ML, wired into the
+ * alien_ml_rt.c daemon through ext/ml/rt_metal_dispatch.h (`--device metal`).
+ * RtMetalCtx is single-threaded and pooled buffers returned by rt_metal_alloc
+ * are uninitialized. GEMM uses simdgroup_matrix kernels on Apple7+/Mac2 GPUs
+ * and falls back to the exact 16x16 kernels for tiny shapes or older GPUs.
  *
  * Compiles cleanly on macOS arm64 with:
  *   clang -fobjc-arc -framework Metal -framework Foundation -Wall -Wextra -Werror
@@ -66,8 +67,19 @@ enum {
     RT_METAL_K_ROPE_F32    = 7,
     RT_METAL_K_SOFTMAX_F32 = 8,
     RT_METAL_K_SDPA_F32    = 9,
-    RT_METAL_K_SWIGLU_F32  = 10
+    RT_METAL_K_SWIGLU_F32  = 10,
+    RT_METAL_K_ADD_F32     = 11,
+    RT_METAL_K_EMBED_F32   = 12,
+    RT_METAL_K_CAST_F32_F16 = 13,
+    RT_METAL_K_CAST_F16_F32 = 14,
+    RT_METAL_K_COPY_F32    = 15,
+    RT_METAL_K_GEMM_F32_SG = 16,
+    RT_METAL_K_GEMM_F16_SG = 17
 };
+
+_Static_assert(RT_METAL_K_GEMM_F32_SG == RT_METAL_BASE_KERNEL_COUNT,
+               "simdgroup GEMM kernels must follow the base kernel table");
+_Static_assert(RT_METAL_K_GEMM_F16_SG + 1 == RT_METAL_KERNEL_COUNT, "kernel table size mismatch");
 
 #define RT_METAL_SLOT_BITS 12
 #define RT_METAL_MAX_SLOTS (1u << RT_METAL_SLOT_BITS)
@@ -102,6 +114,8 @@ struct RtMetalCtx {
     char last_err[256];
     uint64_t max_buffer_bytes;
     bool unified_memory;
+    bool sg_available;
+    bool sg_enabled;
     uint64_t active_handles;
     uint64_t live_bytes;
     uint64_t pool_cached_bytes;
@@ -140,6 +154,7 @@ typedef struct {
     uint32_t S;
     uint32_t D;
     uint32_t bwd;
+    uint32_t pos_off;
 } RtMetalRopeParams;
 
 typedef struct {
@@ -156,11 +171,29 @@ typedef struct {
     uint32_t D;
     float scale;
     uint32_t causal;
+    uint32_t Sk_cap;
 } RtMetalSdpaParams;
 
 typedef struct {
     uint32_t n;
 } RtMetalElemParams;
+
+typedef struct {
+    uint32_t T;
+    uint32_t D;
+    uint32_t V;
+    uint32_t id_kind;
+} RtMetalEmbedParams;
+
+/* Mirrors MSL CopyParams: 4 x uint then 6 x ulong (8-byte aligned, 64 bytes). */
+typedef struct {
+    uint32_t n0, n1, n2, pad;
+    uint64_t src_off, src_s0, src_s1;
+    uint64_t dst_off, dst_s0, dst_s1;
+} RtMetalCopyParams;
+
+_Static_assert(sizeof(RtMetalCopyParams) == 64, "RtMetalCopyParams must match MSL CopyParams");
+_Static_assert(sizeof(RtMetalSdpaParams) == 36, "RtMetalSdpaParams must match MSL SdpaParams");
 
 static void rt_metal_set_err(RtMetalCtx *ctx, const char *msg) {
     if (!ctx) return;
@@ -194,10 +227,6 @@ static bool rt_metal_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
     return !__builtin_mul_overflow(a, b, out);
 }
 
-/* Shader loops step 32-bit indices by up to 512 (k += 32, j += 256, d_base += 256, tile * 16);
- * keep every looped extent below UINT32_MAX - 512 so no index can wrap and loop forever. */
-#define RT_METAL_MAX_DIM (UINT32_MAX - 512u)
-
 static bool rt_metal_dims_ok(uint64_t a, uint64_t b, uint64_t c) {
     return a <= RT_METAL_MAX_DIM && b <= RT_METAL_MAX_DIM && c <= RT_METAL_MAX_DIM;
 }
@@ -212,6 +241,30 @@ static RtMetalStatus rt_metal_commit_and_wait(RtMetalCtx *ctx, id<MTLCommandBuff
     }
     ctx->dispatches++;
     return RT_METAL_OK;
+}
+
+/* Disables fast math so every kernel keeps strict IEEE-754 semantics. */
+static void rt_metal_strict_math(MTLCompileOptions *opts) {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+#else
+    opts.fastMathEnabled = NO;
+#endif
+}
+
+/* simdgroup_matrix (SIMD-scoped matrix multiply) needs an Apple7+ or Mac2 family GPU. */
+static bool rt_metal_device_has_sg(id<MTLDevice> dev) {
+    if (@available(macOS 11.0, *)) {
+        return [dev supportsFamily:MTLGPUFamilyApple7] || [dev supportsFamily:MTLGPUFamilyMac2];
+    }
+    return false;
 }
 
 bool rt_metal_is_available(void) {
@@ -244,26 +297,23 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
             return RT_METAL_ERR_OOM;
         }
 
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-        }
-#else
-        opts.fastMathEnabled = NO;
-#endif
-
+        /* Attempt 0 compiles the full library (with simdgroup_matrix GEMM) on Apple7+/Mac2 GPUs;
+         * attempt 1 drops that section via ALIEN_NO_SIMDGROUP_MATRIX so older GPUs still work. */
+        bool sg_compiled = false;
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:rt_metal_msl_source()];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+        id<MTLLibrary> lib = nil;
+        for (int attempt = rt_metal_device_has_sg(dev) ? 0 : 1; attempt < 2 && lib == nil; ++attempt) {
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            rt_metal_strict_math(opts);
+            if (attempt == 1) opts.preprocessorMacros = @{ @"ALIEN_NO_SIMDGROUP_MATRIX" : @"1" };
+            err = nil;
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
 #if !RT_MTL_IS_ARC
-        [opts release];
+            [opts release];
 #endif
+            sg_compiled = (lib != nil && attempt == 0);
+        }
         if (lib == nil) {
             const char *msg = err ? err.localizedDescription.UTF8String : "MSL compile failed";
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg ? msg : "MSL compile failed");
@@ -315,9 +365,16 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
 #endif
 
         for (int i = 0; i < RT_METAL_KERNEL_COUNT; ++i) {
+            /* simdgroup GEMM pipelines are optional: any failure there only disables that path. */
+            bool optional = i >= RT_METAL_BASE_KERNEL_COUNT;
+            if (optional && !sg_compiled) continue;
             const char *kname = rt_metal_kernel_name(i);
             NSString *ns_name = [NSString stringWithUTF8String:kname];
             id<MTLFunction> fn = [clib newFunctionWithName:ns_name];
+            if (fn == nil && optional) {
+                sg_compiled = false;
+                continue;
+            }
             if (fn == nil) {
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "Missing MSL function: %s", kname);
                 rt_metal_destroy(ctx);
@@ -328,15 +385,28 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
 #if !RT_MTL_IS_ARC
             [fn release];
 #endif
+            if (pso == nil && optional) {
+                sg_compiled = false;
+                continue;
+            }
             if (pso == nil) {
                 const char *pmsg = perr ? perr.localizedDescription.UTF8String : "pipeline failed";
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s: %s", kname, pmsg ? pmsg : "");
                 rt_metal_destroy(ctx);
                 return RT_METAL_ERR_COMPILE;
             }
-            /* Shaders assume 32-lane simdgroups and up to 256-thread threadgroups. Fail closed
-             * on non-32-lane or narrow-TG GPUs instead of silently corrupting reductions. */
-            if (pso.threadExecutionWidth != 32u || pso.maxTotalThreadsPerThreadgroup < 256u) {
+            /* Shaders assume 32-lane simdgroups and up to 256-thread threadgroups (128 for the
+             * simdgroup GEMM). Fail closed on non-32-lane or narrow-TG GPUs instead of silently
+             * corrupting reductions; an unsuitable optional pipeline only disables its path. */
+            NSUInteger need_tg = optional ? 128u : 256u;
+            if (optional && (pso.threadExecutionWidth != 32u || pso.maxTotalThreadsPerThreadgroup < need_tg)) {
+#if !RT_MTL_IS_ARC
+                [pso release];
+#endif
+                sg_compiled = false;
+                continue;
+            }
+            if (pso.threadExecutionWidth != 32u || pso.maxTotalThreadsPerThreadgroup < need_tg) {
                 if (errbuf && errsz > 0) {
                     snprintf(errbuf, errsz,
                              "Metal GPU unsupported for %s (simdWidth=%lu maxTG=%lu, require 32 and >=256)",
@@ -355,6 +425,13 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
 #endif
         }
 
+        if (!sg_compiled) {
+            RT_MTL_RELEASE_PTR(ctx->pipelines_cf[RT_METAL_K_GEMM_F32_SG]);
+            RT_MTL_RELEASE_PTR(ctx->pipelines_cf[RT_METAL_K_GEMM_F16_SG]);
+        }
+        const char *no_sg = getenv("ALIEN_METAL_NO_SIMDGROUP");
+        ctx->sg_available = sg_compiled;
+        ctx->sg_enabled = sg_compiled && !(no_sg && strcmp(no_sg, "1") == 0);
         *out_ctx = ctx;
         return RT_METAL_OK;
     }
@@ -412,6 +489,8 @@ RtMetalStatus rt_metal_info(const RtMetalCtx *ctx, RtMetalInfo *out_info) {
     out_info->pool_hits           = ctx->pool_hits;
     out_info->pool_misses         = ctx->pool_misses;
     out_info->dispatches          = ctx->dispatches;
+    out_info->simdgroup_matrix    = ctx->sg_available;
+    out_info->simdgroup_enabled   = ctx->sg_enabled;
     return RT_METAL_OK;
 }
 
@@ -551,7 +630,7 @@ RtMetalStatus rt_metal_download(RtMetalCtx *ctx, uint64_t handle, void *dst, siz
     return RT_METAL_OK;
 }
 
-static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, size_t elem_bytes,
+static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, int sg_kidx, size_t elem_bytes,
                                         uint64_t h_a, uint64_t h_b, uint64_t h_c,
                                         uint32_t M, uint32_t N, uint32_t K,
                                         bool trans_a, bool trans_b) {
@@ -585,15 +664,20 @@ static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) return RT_METAL_ERR_EXEC;
 
+        /* simdgroup_matrix path: 64x64 tiles, 4 simdgroups (128 threads) per threadgroup. */
+        bool use_sg = ctx->sg_enabled && M >= 16u && N >= 16u && K >= 16u &&
+                      ctx->pipelines_cf[sg_kidx] != NULL;
+        if (use_sg) pso = RT_MTL_BORROW_PSO(ctx->pipelines_cf[sg_kidx]);
         RtMetalGemmParams p = { M, N, K, trans_a ? 1u : 0u, trans_b ? 1u : 0u };
         [enc setComputePipelineState:pso];
         [enc setBuffer:RT_MTL_BORROW_BUF(sa->buf_cf) offset:0 atIndex:0];
         [enc setBuffer:RT_MTL_BORROW_BUF(sb->buf_cf) offset:0 atIndex:1];
         [enc setBuffer:RT_MTL_BORROW_BUF(sc->buf_cf) offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 16u + 1u),
-                                   (NSUInteger)((M - 1u) / 16u + 1u), 1);
+        uint32_t tile = use_sg ? 64u : 16u;
+        MTLSize tg = use_sg ? MTLSizeMake(128, 1, 1) : MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / tile + 1u),
+                                   (NSUInteger)((M - 1u) / tile + 1u), 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -602,13 +686,13 @@ static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
 
 RtMetalStatus rt_metal_gemm_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
                                 uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b) {
-    return rt_metal_gemm_impl(ctx, RT_METAL_K_GEMM_F32, sizeof(float), h_a, h_b, h_c,
+    return rt_metal_gemm_impl(ctx, RT_METAL_K_GEMM_F32, RT_METAL_K_GEMM_F32_SG, sizeof(float), h_a, h_b, h_c,
                               M, N, K, trans_a, trans_b);
 }
 
 RtMetalStatus rt_metal_gemm_f16(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
                                 uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b) {
-    return rt_metal_gemm_impl(ctx, RT_METAL_K_GEMM_F16, sizeof(uint16_t), h_a, h_b, h_c,
+    return rt_metal_gemm_impl(ctx, RT_METAL_K_GEMM_F16, RT_METAL_K_GEMM_F16_SG, sizeof(uint16_t), h_a, h_b, h_c,
                               M, N, K, trans_a, trans_b);
 }
 
@@ -808,6 +892,12 @@ RtMetalStatus rt_metal_rmsnorm_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_w, 
 
 RtMetalStatus rt_metal_rope_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
                                 uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, bool bwd) {
+    return rt_metal_rope_ex_f32(ctx, h_x, h_cos, h_sin, h_y, rows, S, D, 0u, bwd);
+}
+
+RtMetalStatus rt_metal_rope_ex_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
+                                   uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D,
+                                   uint32_t pos_off, bool bwd) {
     RtMetalSlot *sx = rt_metal_resolve(ctx, h_x);
     RtMetalSlot *sc = rt_metal_resolve(ctx, h_cos);
     RtMetalSlot *ss = rt_metal_resolve(ctx, h_sin);
@@ -815,11 +905,12 @@ RtMetalStatus rt_metal_rope_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, u
     if (!sx || !sc || !ss || !sy) return RT_METAL_ERR_BAD_HANDLE;
     if (rows == 0 || D <= 1) return RT_METAL_OK;
     if (S == 0 || (D & 1u) != 0u) return RT_METAL_ERR_INVALID_ARG;
+    if (!rt_metal_dims_ok(rows, D, (uint64_t)pos_off + (uint64_t)S)) return RT_METAL_ERR_OVERFLOW;
     uint32_t half_d = D >> 1;
     uint64_t rd = 0, xy_bytes = 0, sh = 0, cs_bytes = 0, total = 0;
     if (!rt_metal_mul_u64(rows, D, &rd) ||
         !rt_metal_mul_u64(rd, sizeof(float), &xy_bytes) ||
-        !rt_metal_mul_u64(S, half_d, &sh) ||
+        !rt_metal_mul_u64((uint64_t)pos_off + (uint64_t)S, half_d, &sh) ||
         !rt_metal_mul_u64(sh, sizeof(float), &cs_bytes) ||
         !rt_metal_mul_u64(rows, half_d, &total)) {
         return RT_METAL_ERR_OVERFLOW;
@@ -838,7 +929,7 @@ RtMetalStatus rt_metal_rope_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, u
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) return RT_METAL_ERR_EXEC;
 
-        RtMetalRopeParams p = { rows, S, D, bwd ? 1u : 0u };
+        RtMetalRopeParams p = { rows, S, D, bwd ? 1u : 0u, pos_off };
         [enc setComputePipelineState:pso];
         [enc setBuffer:RT_MTL_BORROW_BUF(sx->buf_cf) offset:0 atIndex:0];
         [enc setBuffer:RT_MTL_BORROW_BUF(sc->buf_cf) offset:0 atIndex:1];
@@ -892,18 +983,26 @@ RtMetalStatus rt_metal_causal_sdpa_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h
                                        uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
                                        uint32_t Sq, uint32_t Sk, uint32_t D,
                                        float scale, bool causal) {
+    return rt_metal_sdpa_strided_f32(ctx, h_q, h_k, h_v, h_o, B, H, H_kv, Sq, Sk, Sk, D, scale, causal);
+}
+
+RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
+                                        uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
+                                        uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
+                                        float scale, bool causal) {
     RtMetalSlot *sq = rt_metal_resolve(ctx, h_q);
     RtMetalSlot *sk = rt_metal_resolve(ctx, h_k);
     RtMetalSlot *sv = rt_metal_resolve(ctx, h_v);
     RtMetalSlot *so = rt_metal_resolve(ctx, h_o);
     if (!sq || !sk || !sv || !so) return RT_METAL_ERR_BAD_HANDLE;
     if (B == 0 || H == 0 || Sq == 0 || D == 0) return RT_METAL_OK;
-    if (H_kv == 0 || (H % H_kv) != 0u) return RT_METAL_ERR_INVALID_ARG;
+    if (H_kv == 0 || (H % H_kv) != 0u || Sk > Sk_cap) return RT_METAL_ERR_INVALID_ARG;
+    if (!rt_metal_dims_ok(Sk_cap, 0, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t bh = 0, bh_kv = 0, q_elems = 0, kv_elems = 0, q_bytes = 0, kv_bytes = 0;
     if (!rt_metal_mul_u64(B, H, &bh) ||
         !rt_metal_mul_u64(B, H_kv, &bh_kv) ||
         !rt_metal_mul_u64(bh, Sq, &q_elems) || !rt_metal_mul_u64(q_elems, D, &q_elems) ||
-        !rt_metal_mul_u64(bh_kv, Sk, &kv_elems) || !rt_metal_mul_u64(kv_elems, D, &kv_elems) ||
+        !rt_metal_mul_u64(bh_kv, Sk_cap, &kv_elems) || !rt_metal_mul_u64(kv_elems, D, &kv_elems) ||
         !rt_metal_mul_u64(q_elems, sizeof(float), &q_bytes) ||
         !rt_metal_mul_u64(kv_elems, sizeof(float), &kv_bytes)) {
         return RT_METAL_ERR_OVERFLOW;
@@ -928,7 +1027,7 @@ RtMetalStatus rt_metal_causal_sdpa_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) return RT_METAL_ERR_EXEC;
 
-        RtMetalSdpaParams p = { B, H, H_kv, Sq, Sk, D, scale, causal ? 1u : 0u };
+        RtMetalSdpaParams p = { B, H, H_kv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk_cap };
         [enc setComputePipelineState:pso];
         [enc setBuffer:RT_MTL_BORROW_BUF(sq->buf_cf) offset:0 atIndex:0];
         [enc setBuffer:RT_MTL_BORROW_BUF(sk->buf_cf) offset:0 atIndex:1];
@@ -976,6 +1075,142 @@ RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_u
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
     }
+}
+
+/* Encodes one compute dispatch binding bufs[0..nbufs) then params at index nbufs, and waits. */
+static RtMetalStatus rt_metal_encode(RtMetalCtx *ctx, int kidx, RtMetalSlot *const *bufs, int nbufs,
+                                     const void *params, size_t psz, MTLSize grid, MTLSize tg) {
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = RT_MTL_BORROW_QUEUE(ctx->queue_cf);
+        id<MTLComputePipelineState> pso = RT_MTL_BORROW_PSO(ctx->pipelines_cf[kidx]);
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!cmd || !enc) return RT_METAL_ERR_EXEC;
+        [enc setComputePipelineState:pso];
+        for (int i = 0; i < nbufs; ++i) {
+            [enc setBuffer:RT_MTL_BORROW_BUF(bufs[i]->buf_cf) offset:0 atIndex:(NSUInteger)i];
+        }
+        [enc setBytes:params length:psz atIndex:(NSUInteger)nbufs];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        return rt_metal_commit_and_wait(ctx, cmd);
+    }
+}
+
+/* One 256-thread threadgroup per 256 elements of a 1D range (n >= 1). */
+static MTLSize rt_metal_grid_1d(uint64_t n) {
+    return MTLSizeMake((NSUInteger)((n - 1u) / 256u + 1u), 1, 1);
+}
+
+/* Resolves an elementwise op's handles and checks each holds n elements of the given sizes. */
+static RtMetalStatus rt_metal_elem_check(RtMetalCtx *ctx, RtMetalSlot **out, const uint64_t *hs,
+                                         const size_t *es, int nh, uint32_t n) {
+    for (int i = 0; i < nh; ++i) {
+        out[i] = rt_metal_resolve(ctx, hs[i]);
+        if (!out[i]) return RT_METAL_ERR_BAD_HANDLE;
+    }
+    if (!rt_metal_dims_ok(n, 0, 0)) return RT_METAL_ERR_OVERFLOW;
+    for (int i = 0; i < nh; ++i) {
+        if (out[i]->logical_bytes < (uint64_t)n * (uint64_t)es[i]) return RT_METAL_ERR_INVALID_ARG;
+    }
+    return RT_METAL_OK;
+}
+
+RtMetalStatus rt_metal_add_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_out, uint32_t n) {
+    RtMetalSlot *sl[3];
+    const uint64_t hs[3] = { h_a, h_b, h_out };
+    const size_t es[3] = { 4u, 4u, 4u };
+    RtMetalStatus st = rt_metal_elem_check(ctx, sl, hs, es, 3, n);
+    if (st != RT_METAL_OK || n == 0) return st;
+    RtMetalElemParams p = { n };
+    return rt_metal_encode(ctx, RT_METAL_K_ADD_F32, sl, 3, &p, sizeof(p), rt_metal_grid_1d(n),
+                           MTLSizeMake(256, 1, 1));
+}
+
+/* Shared body of the two cast directions (src/dst element sizes differ). */
+static RtMetalStatus rt_metal_cast_impl(RtMetalCtx *ctx, int kidx, uint64_t h_x, uint64_t h_y,
+                                        size_t es_x, size_t es_y, uint32_t n) {
+    RtMetalSlot *sl[2];
+    const uint64_t hs[2] = { h_x, h_y };
+    const size_t es[2] = { es_x, es_y };
+    RtMetalStatus st = rt_metal_elem_check(ctx, sl, hs, es, 2, n);
+    if (st != RT_METAL_OK || n == 0) return st;
+    if (sl[0] == sl[1]) return RT_METAL_ERR_INVALID_ARG;
+    RtMetalElemParams p = { n };
+    return rt_metal_encode(ctx, kidx, sl, 2, &p, sizeof(p), rt_metal_grid_1d(n), MTLSizeMake(256, 1, 1));
+}
+
+RtMetalStatus rt_metal_cast_f32_to_f16(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
+    return rt_metal_cast_impl(ctx, RT_METAL_K_CAST_F32_F16, h_x, h_y, 4u, 2u, n);
+}
+
+RtMetalStatus rt_metal_cast_f16_to_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
+    return rt_metal_cast_impl(ctx, RT_METAL_K_CAST_F16_F32, h_x, h_y, 2u, 4u, n);
+}
+
+RtMetalStatus rt_metal_embed_f32(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
+                                 uint32_t T, uint32_t D, uint32_t V, RtMetalIdKind id_kind) {
+    RtMetalSlot *st_ = rt_metal_resolve(ctx, h_table);
+    RtMetalSlot *si = rt_metal_resolve(ctx, h_ids);
+    RtMetalSlot *so = rt_metal_resolve(ctx, h_out);
+    if (!st_ || !si || !so) return RT_METAL_ERR_BAD_HANDLE;
+    if (id_kind != RT_METAL_ID_U32 && id_kind != RT_METAL_ID_I32 && id_kind != RT_METAL_ID_I64) {
+        return RT_METAL_ERR_INVALID_ARG;
+    }
+    if (T == 0 || D == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(T, D, V)) return RT_METAL_ERR_OVERFLOW;
+    uint64_t td = 0, vd = 0;
+    size_t id_bytes = (id_kind == RT_METAL_ID_I64) ? 8u : 4u;
+    if (!rt_metal_mul_u64(T, D, &td) || !rt_metal_mul_u64(V, D, &vd)) return RT_METAL_ERR_OVERFLOW;
+    if (td > (uint64_t)RT_METAL_MAX_DIM) return RT_METAL_ERR_OVERFLOW;
+    if (si->logical_bytes < (uint64_t)T * id_bytes || so->logical_bytes < td * 4u ||
+        st_->logical_bytes < vd * 4u || so == st_ || so == si) {
+        return RT_METAL_ERR_INVALID_ARG;
+    }
+    /* Shared storage: validate the ids on the host so a bad token fails deterministically. */
+    if (!rt_metal_embed_ids_ok([RT_MTL_BORROW_BUF(si->buf_cf) contents], T, V, id_kind)) {
+        rt_metal_set_err(ctx, "embed token id out of range [0, V)");
+        return RT_METAL_ERR_INVALID_ARG;
+    }
+    RtMetalSlot *sl[3] = { st_, si, so };
+    RtMetalEmbedParams p = { T, D, V, (uint32_t)id_kind };
+    return rt_metal_encode(ctx, RT_METAL_K_EMBED_F32, sl, 3, &p, sizeof(p), rt_metal_grid_1d(td),
+                           MTLSizeMake(256, 1, 1));
+}
+
+RtMetalStatus rt_metal_copy_strided_f32(RtMetalCtx *ctx, uint64_t h_src, uint64_t h_dst,
+                                        const RtMetalCopy3D *c) {
+    RtMetalSlot *ss = rt_metal_resolve(ctx, h_src);
+    RtMetalSlot *sd = rt_metal_resolve(ctx, h_dst);
+    if (!ss || !sd) return RT_METAL_ERR_BAD_HANDLE;
+    if (!c || ss == sd) return RT_METAL_ERR_INVALID_ARG;
+    RtMetalStatus st = rt_metal_copy3d_check(c, (uint64_t)(ss->logical_bytes / 4u),
+                                             (uint64_t)(sd->logical_bytes / 4u));
+    if (st != RT_METAL_OK || c->n0 == 0u || c->n1 == 0u || c->n2 == 0u) return st;
+    RtMetalSlot *sl[2] = { ss, sd };
+    RtMetalCopyParams p = { c->n0, c->n1, c->n2, 0u, c->src_off, c->src_s0, c->src_s1,
+                            c->dst_off, c->dst_s0, c->dst_s1 };
+    MTLSize grid = MTLSizeMake((NSUInteger)((c->n2 - 1u) / 32u + 1u), (NSUInteger)((c->n1 - 1u) / 4u + 1u),
+                               (NSUInteger)c->n0);
+    return rt_metal_encode(ctx, RT_METAL_K_COPY_F32, sl, 2, &p, sizeof(p), grid, MTLSizeMake(32, 4, 1));
+}
+
+RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable) {
+    if (!ctx) return RT_METAL_ERR_INVALID_ARG;
+    if (enable && !ctx->sg_available) return RT_METAL_ERR_UNAVAILABLE;
+    ctx->sg_enabled = enable;
+    return RT_METAL_OK;
+}
+
+bool rt_metal_simdgroup_active(const RtMetalCtx *ctx) {
+    return ctx ? ctx->sg_enabled : false;
+}
+
+void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes) {
+    RtMetalSlot *s = rt_metal_resolve(ctx, handle);
+    if (out_logical_bytes) *out_logical_bytes = s ? s->logical_bytes : 0u;
+    if (!s) return NULL;
+    return [RT_MTL_BORROW_BUF(s->buf_cf) contents];
 }
 
 #else /* !defined(__APPLE__): clean C11 unavailable stubs when compiled on Linux */
@@ -1098,6 +1333,64 @@ RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_u
                                   uint64_t h_out, uint32_t n) {
     (void)ctx; (void)h_gate; (void)h_up; (void)h_out; (void)n;
     return RT_METAL_ERR_UNAVAILABLE;
+}
+
+
+RtMetalStatus rt_metal_rope_ex_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
+                                   uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D,
+                                   uint32_t pos_off, bool bwd) {
+    (void)ctx; (void)h_x; (void)h_cos; (void)h_sin; (void)h_y; (void)rows; (void)S; (void)D;
+    (void)pos_off; (void)bwd;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
+                                        uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
+                                        uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
+                                        float scale, bool causal) {
+    (void)ctx; (void)h_q; (void)h_k; (void)h_v; (void)h_o; (void)B; (void)H; (void)H_kv;
+    (void)Sq; (void)Sk; (void)Sk_cap; (void)D; (void)scale; (void)causal;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_add_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_out, uint32_t n) {
+    (void)ctx; (void)h_a; (void)h_b; (void)h_out; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_embed_f32(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
+                                 uint32_t T, uint32_t D, uint32_t V, RtMetalIdKind id_kind) {
+    (void)ctx; (void)h_table; (void)h_ids; (void)h_out; (void)T; (void)D; (void)V; (void)id_kind;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_cast_f32_to_f16(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
+    (void)ctx; (void)h_x; (void)h_y; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_cast_f16_to_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
+    (void)ctx; (void)h_x; (void)h_y; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_copy_strided_f32(RtMetalCtx *ctx, uint64_t h_src, uint64_t h_dst,
+                                        const RtMetalCopy3D *c) {
+    (void)ctx; (void)h_src; (void)h_dst; (void)c;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable) {
+    (void)ctx; (void)enable;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+bool rt_metal_simdgroup_active(const RtMetalCtx *ctx) { (void)ctx; return false; }
+
+void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes) {
+    (void)ctx; (void)handle;
+    if (out_logical_bytes) *out_logical_bytes = 0;
+    return NULL;
 }
 
 #endif /* defined(__APPLE__) */

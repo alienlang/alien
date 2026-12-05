@@ -7,6 +7,7 @@
 /* CR1-W1 end */
 #include "rt_neon_ops.h"
 #include "rt_metal_ops.h"
+#include "rt_metal_dispatch.h"
 #include "rt_ops.h"
 #include "rt_gemm.h"
 /* CR1-W3 begin */
@@ -301,6 +302,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     RtSlot *s = &st->slots[slot];
     void *host_ptr = NULL;
     CUdeviceptr dev_ptr = 0;
+    uint64_t metal_h = 0;
     size_t alloc_bytes = nbytes > 0 ? nbytes : 1;
     /* CR1-W3 begin */
     bool from_arena = false;
@@ -311,6 +313,8 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
             snprintf(errbuf, errsz, "cuda device allocation failed");
             return -1;
         }
+    } else if (st->is_metal) {
+        if (!rt_mtl_slot_alloc(st, nbytes, zero_init, &host_ptr, &metal_h, errbuf, errsz)) return -1;
     } else {
         /* CR1-W3 begin */
         if (st->arena_bind_ptr != NULL && nbytes > 0 && nbytes == st->arena_bind_nbytes) {
@@ -355,6 +359,8 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->mmap_writable = false;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
+    s->is_metal = metal_h != 0;
+    s->metal_handle = metal_h;
     st->active_handles++;
     st->active_bytes += nbytes;
     if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
@@ -392,6 +398,8 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->host_ptr = NULL;
         s->arena_owned = false;
         if (st->arena_live_slots > 0) st->arena_live_slots--;
+    } else if (s->is_metal) {
+        rt_mtl_slot_free(st, s);
     } else if (s->host_ptr) {
         rt_host_free(st, s->host_ptr, s->alloc_bytes);
         s->host_ptr = NULL;
@@ -634,6 +642,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_dyn_emb_release_all();
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
+    rt_mtl_shutdown(st);
     rt_host_pool_drain(st);
     rt_batch_scratch_free();
     if (st->dir_fd >= 0) {
@@ -1187,6 +1196,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     const char *verb = toks[0];
+    int mtl_r = rt_mtl_exec_compute(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+    if (mtl_r != 0) return mtl_r > 0;
     /* Fused inference batches use CPU_* frequently. Skip the generic verb chain. */
     if (strncmp(verb, "CPU_", 4) == 0) {
         int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
@@ -3111,6 +3122,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                                           : "SYNC is not allowed during CUDA Graph capture");
                     return true;
                 }
+                if (!rt_mtl_sync(st)) {
+                    send_err(fd, req_id, 0, "ERR_METAL", rt_metal_last_error(st->metal));
+                    return true;
+                }
                 send_ok(fd, req_id, NULL);
                 return true;
             }
@@ -3312,6 +3327,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     int ntoks = 3 + nr;
+    if (rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)) return true;
 
     /* Fast path for standalone compute verbs (GEMM, QGEMM, EW_*, PAGED_ATTN, etc.). */
     if (is_compute_verb(verb) && !(verb[0] == 'T' && strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
@@ -4623,10 +4639,13 @@ int main(int argc, char **argv) {
                 return 1;
             }
             uint64_t dev_v = 0;
-            if (!rt_parse_u64(argv[++i], &dev_v) || dev_v > INT_MAX) {
+            const char *dev_be = NULL;
+            if (!rt_mtl_parse_device_name(argv[++i], &dev_be, &dev_v) &&
+                (!rt_parse_u64(argv[i], &dev_v) || dev_v > INT_MAX)) {
                 fprintf(stderr, "[alien-ml-rt] invalid --device value: %s\n", argv[i]);
                 return 1;
             }
+            if (dev_be) backend = dev_be;
             device_id = (int)dev_v;
             device_set = true;
         } else {
@@ -4636,11 +4655,12 @@ int main(int argc, char **argv) {
     }
     bool cpu = strcmp(backend, "cpu") == 0;
     bool cuda = strcmp(backend, "cuda") == 0;
-    if (!cpu && !cuda && strcmp(backend, "auto") != 0) {
+    bool metal = strcmp(backend, "metal") == 0;
+    if (!cpu && !cuda && !metal && strcmp(backend, "auto") != 0) {
         fprintf(stderr, "[alien-ml-rt] invalid --backend value: %s\n", backend);
         return 1;
     }
-    if (!device_set && !cpu) {
+    if (!device_set && !cpu && !metal) {
         const char *env_dev = getenv("ALIEN_ML_DEVICE_ID");
         if (env_dev && env_dev[0] != '\0') {
             uint64_t dev_v = 0;
@@ -4669,7 +4689,8 @@ int main(int argc, char **argv) {
     st->deterministic = env_det && strcmp(env_det, "1") == 0;
 
     char errbuf[256] = {0};
-    if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
+    if (metal && !rt_mtl_init(st, device_id, errbuf, sizeof(errbuf))) return rt_mtl_fail_no_metal(st, errbuf);
+    if (!cpu && !metal && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
         fprintf(stderr, "[alien-ml-rt] cuda init failed: %s\n", errbuf);
         free(st);
         return 1;
@@ -4714,7 +4735,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("READY %s %s %s\n", st->sock_path, st->session_dir, st->is_cuda ? "cuda" : "cpu");
+    printf("READY %s %s %s\n", st->sock_path, st->session_dir, rt_mtl_backend_name(st));
     fflush(stdout);
 
     g_wire_st = st;
