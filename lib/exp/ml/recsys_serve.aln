@@ -64,10 +64,10 @@
           RecommendCfg make-recommendcfg recommendcfg-p recommendcfg-ann-index recommendcfg-cand-slot
           recommendcfg-k-max recommendcfg-spec recommendcfg-fp-sparse-slots
           RecommendReq make-recommendreq recommendreq-p recommendreq-request-id recommendreq-query recommendreq-k
-          recommendreq-top-n recommendreq-filter-ids recommendreq-nprobe recommendreq-ef recommendreq-features
-          recommendreq-dense recommendreq-sparse
+          recommendreq-top-n recommendreq-filter-ids recommendreq-has-filter recommendreq-nprobe recommendreq-ef
+          recommendreq-features recommendreq-dense recommendreq-sparse
           parse-recommend-config-map parse-recommend-request build-recommend-items merge-context-bags
-          format-recommend-response
+          format-recommend-response recommend-path-wire-safe-p hstu-tail-seqs
           coalesce-predict-requests bucket-batch-size pad-dense-f32 pad-csr-offsets
           split-predict-outputs
           telemetry-init telemetry-record-batch telemetry-record-429
@@ -2709,8 +2709,9 @@
       (let ((r (plan-hstu-layer pref-map cfg l x rows n-seq st)))
         (plan-hstu-stack pref-map cfg (fx+ l 1) (car r) rows n-seq (cdr r)))))
 
-  ;; Compiles an HSTU ranker for b-bkt candidates over l-bkt history tokens (n-seq = b-bkt + 1 incl. padding).
-  ;; Inputs: p:0 dense [b, nd], p:1 history ids [l], p:2 token bag offsets [l+1], p:3 sequence offsets [b+2],
+  ;; Compiles an HSTU ranker for b-bkt candidates over l-bkt history tokens (n-seq = b-bkt + T, where
+  ;; T = (hstu-tail-seqs l-bkt max-seq-len) trailing padding sequences of at most max-seq-len tokens).
+  ;; Inputs: p:0 dense [b, nd], p:1 history ids [l], p:2 token bag offsets [l+1], p:3 sequence offsets [b+T+1],
   ;; p:4 last-token row ids [b], p:5 candidate ids [b], p:6 candidate bag offsets [b+1], p:7.. resident.
   (def compile-hstu-plan-spec ((cfg HstuServeCfg) (resident (list str)) (b-bkt i64) (l-bkt i64)) -> (list any)
     (let* ((d (hstuservecfg-d-model cfg))
@@ -2719,7 +2720,8 @@
            (tw (pref pref-map "tbe.w"))
            (ro (pref pref-map "tbe.row_offs"))
            (em-x (plan-emit (cons 0 nil) (cat "TBE_FWD " tw " " ro " p:1 p:2 none " (str l-bkt) " 1 " (str d) " 0")))
-           (r-h (plan-hstu-stack pref-map cfg 0 (car em-x) l-bkt (fx+ b-bkt 1) (cdr em-x)))
+           (n-seq (fx+ b-bkt (hstu-tail-seqs l-bkt (hstuservecfg-max-seq-len cfg))))
+           (r-h (plan-hstu-stack pref-map cfg 0 (car em-x) l-bkt n-seq (cdr em-x)))
            (em-u (plan-emit (cdr r-h) (cat "GATHER " (car r-h) " p:4 " (str l-bkt) " " (str d))))
            (em-c (plan-emit (cdr em-u) (cat "TBE_FWD " tw " " ro " p:5 p:6 none " (str b-bkt) " 1 " (str d) " 0")))
            (em-uc (plan-emit (cdr em-c) (cat "CONCAT2 " (car em-u) " " (car em-c) " " (str b-bkt) " "
@@ -2781,11 +2783,20 @@
   ;; HSTU Request Packing (padded jagged history + candidates)
   ;; ---------------------------------------------------------------------------
 
+  ;; Number of trailing padding sequences of an (l-bkt) HSTU bucket: enough sequences of at most max-s tokens to
+  ;; absorb the largest possible tail (below l-bkt / 2, since l-bkt is the smallest power of two >= l-min).
+  (def hstu-tail-seqs ((l-bkt i64) (max-s i64)) -> i64
+    (let* ((half (fx/ l-bkt 2))
+           (ms (if (fx< max-s 1) 1 max-s))
+           (t0 (fx/ (fx+ half (fx- ms 1)) ms)))
+      (if (fx< t0 1) 1 t0)))
+
   ;; Packs history and candidate IDs for HSTU items, returning
-  ;; (list hist-ids tok-offs seq-offs last-ids cand-ids cand-offs dense-rows b-bkt l-bkt):
-  ;; padding candidates get a one-token history (id 0), and the trailing padding sequence absorbs the
-  ;; remaining l-bkt tokens so every plan dimension depends only on the (b-bkt, l-bkt) bucket.
-  (def pack-hstu-batch ((items (list PredictItem)) (max-batch i64)) -> (list any)
+  ;; (list hist-ids tok-offs seq-offs last-ids cand-ids cand-offs b-bkt l-bkt) (dense rows: hstu-dense-rows):
+  ;; padding candidates get a one-token history (id 0), and the remaining l-bkt tokens are split over
+  ;; (hstu-tail-seqs l-bkt max-seq-len) trailing padding sequences of at most max-seq-len tokens (empty ones
+  ;; fill the rest), so every plan dimension depends only on the (b-bkt, l-bkt) bucket.
+  (def pack-hstu-batch ((items (list PredictItem)) (max-batch i64) (max-seq-len i64)) -> (list any)
     (let* ((b (len items))
            (b-bkt (bucket-batch-size b max-batch))
            (l-real (hstu-hist-len items 0))
@@ -2803,9 +2814,19 @@
            (cur2 (nth 1 pad))
            (tail-n (fx- l-bkt cur2))
            (hist3 (rev-prepend-i64 (repeat-i64 0 tail-n nil) hist2))
-           (seq-final (cons l-bkt (cons cur2 (nth 2 pad)))))
+           (n-tail (hstu-tail-seqs l-bkt max-seq-len))
+           (seq-final (cons l-bkt (hstu-tail-starts 0 n-tail cur2 (if (fx< max-seq-len 1) 1 max-seq-len) l-bkt
+                                                    (nth 2 pad)))))
       (list (reverse hist3) (iota-i64 0 l-bkt nil) (reverse seq-final) (reverse (nth 3 pad))
             (reverse (nth 4 pad)) (iota-i64 0 b-bkt nil) b-bkt l-bkt)))
+
+  ;; Pushes the start offsets of the n trailing padding sequences (chunks of at most max-s tokens from cur up
+  ;; to l-bkt, then empty sequences at l-bkt) onto the reversed sequence-offset list.
+  (def- hstu-tail-starts ((j i64) (n i64) (cur i64) (max-s i64) (l-bkt i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j n)
+      acc
+      (let ((s (fx+ cur (fx* j max-s))))
+        (hstu-tail-starts (fx+ j 1) n cur max-s l-bkt (cons (if (fx> s l-bkt) l-bkt s) acc)))))
 
   ;; Sums history lengths across items.
   (def- hstu-hist-len ((items (list PredictItem)) (acc i64)) -> i64
@@ -2933,6 +2954,7 @@
     (k i64)
     (top-n i64)
     (filter-ids (? (list i64)))
+    (has-filter bool)
     (nprobe i64)
     (ef i64)
     (features (map str any))
@@ -3016,7 +3038,13 @@
       (let ((r (if dense-p (parse-fp-dense (at v i)) (parse-fp-sparse (at v i)))))
         (if (eq (car r) 'err) r (parse-fp-list v (fx+ i 1) dense-p (cons (cdr r) acc))))))
 
-  ;; Parses a manifest / CLI recommend config map into (ok . RecommendCfg); ann-path overrides "ann_index".
+  ;; True iff an ANN index path can be embedded in a daemon V1 command line: no ASCII control byte (so no
+  ;; CR/LF/TAB command injection) and no space (the daemon tokenizes on whitespace).
+  (def recommend-path-wire-safe-p ((p str)) -> bool
+    (and (no-ctl-bytes-loop p 0 (len p)) (fx< (string-find p " " 0) 0)))
+
+  ;; Parses a manifest / CLI recommend config map into (ok . RecommendCfg); ann-path (the operator's CLI flag)
+  ;; overrides "ann_index". A manifest path must stay inside the bundle: relative, with no ".." segment.
   (def parse-recommend-config-map ((m any) (ann-path str) (num-sparse i64) (max-batch i64)) -> (pair sym any)
     (let* ((mm (if (mapp m) m (make-map)))
            (path (if (fx> (len ann-path) 0) ann-path (map-get-or mm "ann_index" "")))
@@ -3025,6 +3053,10 @@
            (fpm (map-get-or mm "featprep" nil)))
       (cond
         ((not (and (stringp path) (fx> (len path) 0))) (cons 'err "recommend: missing 'ann_index' path"))
+        ((not (recommend-path-wire-safe-p path))
+         (cons 'err "recommend: 'ann_index' must not contain whitespace or control characters"))
+        ((and (fx= (len ann-path) 0) (or (strx/starts-with path "/") (has-dotdot-seg-loop (strx/split-char path 47))))
+         (cons 'err "recommend: manifest 'ann_index' must be a relative path inside the bundle (no leading '/' or '..')"))
         ((not (int-in-range-p slot 0 (fx- num-sparse 1)))
          (cons 'err "recommend: 'candidate_feature' must index a ranker sparse feature"))
         ((not (int-in-range-p kmax 1 65536)) (cons 'err "recommend: 'k_max' must be in [1, 65536]"))
@@ -3098,7 +3130,8 @@
                   ((eq (car rf) 'err) rf)
                   ((eq (car rdn) 'err) rdn)
                   ((eq (car rsp) 'err) rsp)
-                  (t (cons 'ok (make-recommendreq rid (cdr rq) k top (cdr rf) np ef feats (cdr rdn) (cdr rsp)))))))))))))
+                  (t (cons 'ok (make-recommendreq rid (cdr rq) k top (cdr rf) (has m "filter_ids") np ef feats
+                                                  (cdr rdn) (cdr rsp)))))))))))))
 
   ;; Builds ranker items for the retrieved candidate IDs: each item copies the context dense row and bags and
   ;; places its candidate ID alone in the candidate slot.
@@ -3121,10 +3154,11 @@
                            (fp-bags (list (list i64)))) -> (list (list i64))
     (fill-fp-bags (pad-bags (if (null req-bags) nil req-bags) num-sparse 0 nil) fp-slots fp-bags))
 
-  ;; Pads or truncates bags to exactly n entries.
+  ;; Pads bags with empty bags to at least n entries. Extra bags are kept (never silently truncated), so the
+  ;; ranker's schema validation rejects a request carrying more bags than the model has sparse features.
   (def- pad-bags ((bags (list (list i64))) (n i64) (i i64) (acc (list (list i64)))) -> (list (list i64))
     (if (fx>= i n)
-      (reverse acc)
+      (append (reverse acc) bags)
       (pad-bags (if (null bags) nil (cdr bags)) n (fx+ i 1) (cons (if (null bags) nil (car bags)) acc))))
 
   ;; Writes featprep bags into their slots.
@@ -3133,18 +3167,41 @@
       bags
       (fill-fp-bags (replace-nth-bag bags (car slots) (car fbags) 0 nil) (cdr slots) (cdr fbags))))
 
-  ;; Inserts (score id ann) into a list sorted by descending score (stable for ties).
-  (def- insert-ranked ((x (list any)) (xs (list (list any)))) -> (list (list any))
-    (cond
-      ((null xs) (list x))
-      ((f64> (car x) (car (car xs))) (cons x xs))
-      (t (cons (car xs) (insert-ranked x (cdr xs))))))
+  ;; Ranking order of (score id ann idx) entries: higher score first, ties (and NaN) by retrieval rank idx.
+  (def- ranked-before-p ((a (list any)) (b (list any))) -> bool
+    (let ((sa (nth 0 a)) (sb (nth 0 b)))
+      (or (f64> sa sb) (and (not (f64> sb sa)) (fx< (nth 3 a) (nth 3 b))))))
 
-  ;; Sorts candidates by ranker score (task-0 logit) descending.
-  (def- rank-loop ((ids (list i64)) (anns (list f64)) (scores (list f64)) (acc (list (list any)))) -> (list (list any))
+  ;; Tail-recursively merges two ranked runs.
+  (def- merge-ranked ((a (list (list any))) (b (list (list any))) (acc (list (list any)))) -> (list (list any))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((ranked-before-p (car b) (car a)) (merge-ranked a (cdr b) (cons (car b) acc)))
+      (t (merge-ranked (cdr a) b (cons (car a) acc)))))
+
+  ;; Splits xs into alternating halves (tail-recursive).
+  (def- split-ranked ((xs (list (list any))) (a (list (list any))) (b (list (list any))))
+    -> (pair (list (list any)) (list (list any)))
+    (if (null xs) (cons a b) (split-ranked (cdr xs) b (cons (car xs) a))))
+
+  ;; O(K log K) merge sort (recursion depth log2 K); the idx tie-break makes the order stable.
+  (def- sort-ranked ((xs (list (list any)))) -> (list (list any))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-ranked xs nil nil)))
+        (merge-ranked (sort-ranked (car h)) (sort-ranked (cdr h)) nil))))
+
+  ;; Builds (score id ann idx) entries in retrieval order.
+  (def- rank-entries ((ids (list i64)) (anns (list f64)) (scores (list f64)) (i i64) (acc (list (list any))))
+    -> (list (list any))
     (if (or (null ids) (null scores))
-      acc
-      (rank-loop (cdr ids) (cdr anns) (cdr scores) (insert-ranked (list (car scores) (car ids) (car anns)) acc))))
+      (reverse acc)
+      (rank-entries (cdr ids) (cdr anns) (cdr scores) (fx+ i 1) (cons (list (car scores) (car ids) (car anns) i) acc))))
+
+  ;; Sorts candidates by ranker score (task-0 logit) descending, keeping retrieval order for ties.
+  (def- rank-loop ((ids (list i64)) (anns (list f64)) (scores (list f64))) -> (list (list any))
+    (sort-ranked (rank-entries ids anns scores 0 nil)))
 
   ;; Takes the first n entries.
   (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
@@ -3159,7 +3216,7 @@
   ;; Formats the /v1/recommend response: top-n candidates sorted by ranker score.
   (def format-recommend-response ((rid str) (ids (list i64)) (anns (list f64)) (scores (list f64)) (top-n i64)
                                   (version i64) (retrieval-us i64) (ranking-us i64)) -> str
-    (let ((ranked (take-n (rank-loop ids anns scores nil) top-n nil)))
+    (let ((ranked (take-n (rank-loop ids anns scores) top-n nil)))
       (cat "{\"request_id\":\"" (sjson/json-escape rid) "\",\"bundle_version\":" (str version)
            ",\"num_retrieved\":" (str (len ids))
            ",\"retrieval_us\":" (str retrieval-us) ",\"ranking_us\":" (str ranking-us)
