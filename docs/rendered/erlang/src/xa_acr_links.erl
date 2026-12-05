@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 3 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_links_data_forms/0, xa_acr_links_routines/0, xa_acr_links_expected_sigs/0]).
 
@@ -11,9 +11,9 @@ xa_acr_links_data_forms() ->
         [data, "acr_d_msg_killed", "string", "actor exited by signal\n"]
     ].
 
-%% Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-%% and reap-time link propagation.
-xa_acr_links_routines() ->
+%% Collect the locked link-list operations that manage peer pins and in-flight nodes.
+% local
+xa_acr_links_link_nodes() ->
     [
         [
             routine,
@@ -178,7 +178,13 @@ xa_acr_links_routines() ->
                 ],
                 [ret, 0]
             ]
-        ],
+        ]
+    ].
+
+%% Collect helpers to force a local exit or deliver a detached exit message.
+% local
+xa_acr_links_exit_delivery() ->
+    [
         [
             routine,
             "rt_acr_otp_force_exit",
@@ -369,7 +375,13 @@ xa_acr_links_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Collect local link, unlink, liveness and trap-exit entry points.
+% local
+xa_acr_links_link_api() ->
+    [
         [
             routine,
             "rt_acr_link",
@@ -629,7 +641,13 @@ xa_acr_links_routines() ->
                 ['call-void', "rt_spin_unlock", mlk],
                 [ret, ['if', ['!=', prev, 0], [true], [nil]]]
             ]
-        ],
+        ]
+    ].
+
+%% Collect the explicit exit-signal entry point and the reaper propagation hook.
+% local
+xa_acr_links_exit_propagation() ->
+    [
         [
             routine,
             "rt_acr_exit_signal",
@@ -855,7 +873,13 @@ xa_acr_links_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+% local
+xa_acr_links_remote_monitor_nodes() ->
+    [
         [
             routine,
             "rt_acr_conn_alloc",
@@ -1057,7 +1081,13 @@ xa_acr_links_routines() ->
                 ['call-void', "rt_spin_unlock", lk],
                 [ret, node]
             ]
-        ],
+        ]
+    ].
+
+%% Collect the encoding and authenticated delivery routines for remote DOWN messages.
+% local
+xa_acr_links_remote_monitor_delivery() ->
+    [
         [
             routine,
             "rt_acr_deliver_rmon_down",
@@ -1243,7 +1273,13 @@ xa_acr_links_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+% local
+xa_acr_links_remote_monitor_cleanup() ->
+    [
         [
             routine,
             "rt_acr_rmon_flush_node_gen",
@@ -1436,7 +1472,13 @@ xa_acr_links_routines() ->
                 [store, i64, ['i64->ptr', fl], 0, n],
                 ['call-void', "rt_spin_unlock", lk]
             ]
-        ],
+        ]
+    ].
+
+%% Collect the operations that attach, remove and purge incoming watchers.
+% local
+xa_acr_links_remote_watcher_registry() ->
+    [
         [
             routine,
             "rt_acr_rwatch_attach",
@@ -1693,7 +1735,13 @@ xa_acr_links_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Collect the reaper notification and outgoing demonitor routines.
+% local
+xa_acr_links_remote_watch_exit() ->
+    [
         [
             routine,
             "rt_acr_rwatch_on_exit",
@@ -1820,6 +1868,31 @@ xa_acr_links_routines() ->
             ]
         ]
     ].
+
+%% Return the ACR supervision and remote-monitor runtime routines in manifest order.
+xa_acr_links_routines() ->
+    xa_append_fast(
+        xa_acr_links_link_nodes(),
+        xa_append_fast(
+            xa_acr_links_exit_delivery(),
+            xa_append_fast(
+                xa_acr_links_link_api(),
+                xa_append_fast(
+                    xa_acr_links_exit_propagation(),
+                    xa_append_fast(
+                        xa_acr_links_remote_monitor_nodes(),
+                        xa_append_fast(
+                            xa_acr_links_remote_monitor_delivery(),
+                            xa_append_fast(
+                                xa_acr_links_remote_monitor_cleanup(),
+                                xa_append_fast(xa_acr_links_remote_watcher_registry(), xa_acr_links_remote_watch_exit())
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ).
 
 %% Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 xa_acr_links_expected_sigs() ->

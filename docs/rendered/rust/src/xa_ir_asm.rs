@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -889,6 +889,11 @@ pub fn xa_rt_epi_onto(acc: Val) -> Val {
 /// portable-runtime and AIR XAO data emitters).
 pub fn xa_rt_data_cstr(lbl: Val, text: Val, acc: Val) -> Val {
     xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
+}
+
+/// Emit a byte-addressed C string without padding; callers must align any following tagged objects.
+pub fn xa_rt_data_packed_cstr(lbl: Val, text: Val, acc: Val) -> Val {
+    xa_asm(acc, label(lbl), ascii(text), zero_bytes(1))
 }
 
 /// Emit a labeled 64-bit integer scalar word into .data.
@@ -4636,7 +4641,7 @@ pub fn xa_emit_gas_loop(insts: Vec<Val>, acc: XaIrStrList) -> String {
 /// Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
 pub fn xa_emit_gas(codeinsts: Vec<Val>, datainsts: Vec<Val>, bsssize: i64) -> String {
     let hdr = ".intel_syntax noprefix\n.text\n.global _start\n";
-    let ctxt = xa_emit_gas_loop(xa_norm_insts(codeinsts), None);
+    let ctxt = xa_emit_gas_loop(xa_x64_compact_tc_stores(xa_norm_insts(codeinsts)), None);
     let dhdr = "\n.data\n.p2align 3\n";
     let dtxt = xa_emit_gas_loop(xa_norm_insts(datainsts), None);
     let btxt = xa_cat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", bsssize.to_string(), "\n");

@@ -546,6 +546,7 @@ typedef struct {
     uint32_t   mismatch_epoch, mismatch_seq;
     bool       record_mismatch;
     bool       is_reload;
+    bool       mcache_evicted;     /* a capacity flush already ran this turn */
     AmEfWriter ef;
 } AmTurn;
 
@@ -686,6 +687,9 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *out);
 int  am_layout_run(AmApp *app);
 uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h);
 void am_mcache_flush(AmApp *app, uint32_t env_gen);
+/* Caches one host measurement. AM_ERR_OOM when the text exceeds cfg.mcache_pool_bytes, or when a
+ * second capacity flush in the same turn shows the frame's measurement working set exceeds the
+ * slab tier's cache (restarted layout rounds would only evict and re-request their own entries). */
 int  am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h);
 
 /* LIS move planner (EXP-MOBILE 4.2). old_pos[k] = old relative index of

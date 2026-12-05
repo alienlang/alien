@@ -10,7 +10,8 @@
 ;;; own `lean` run (zero diagnostics) and `#print axioms` audit. Regression (Neon R32 MED-1/MED-2): bypass files the
 ;;; pre-scan passes must fail the gate's static scan, and with `lean` each must also compile silently (exit 0, no
 ;;; output), so the rejection is the gate's doing.
-;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`; the gate locates lean itself (sh/find-lean).
+;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`. The gate runs with this driver's lean (`--lean`,
+;;; or the one sh/find-lean locates), so a lean outside the gate's own search path is used, never "lean not found".
 ;;; Run from the repo root:
 ;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean]
 
@@ -378,9 +379,13 @@
     tally
     (lean-all lean (cdr paths) (lean-audit lean (car paths) tally))))
 
-;; Run the canonical proof gate in mode flag on path: #(rc stdout stderr).
-(def- run-gate ((flag str) (path str)) -> (tuple i64 str str) (!fs-ro !exec)
-  (sh/exec-timeout (lean-timeout-secs) nil (list (gate-runner) (gate-script) flag path) ""))
+;; The proof gate argv for mode flag on path, forwarding this driver's lean binary (when it has one) as `--lean`.
+(def- gate-argv ((flag str) (path str) (lean (? str))) -> (list str)
+  (append (list (gate-runner) (gate-script) flag path) (if (null lean) nil (list "--lean" lean))))
+
+;; Run the canonical proof gate in mode flag on path with lean (nil: the gate locates its own): #(rc stdout stderr).
+(def- run-gate ((flag str) (path str) (lean (? str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout (lean-timeout-secs) nil (gate-argv flag path lean) ""))
 
 ;; Report detail for a gate run: its exit code and output, truncated.
 (def- gate-detail ((r (tuple i64 str str))) -> str
@@ -392,38 +397,38 @@
   (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[OK] " label ": "))))
 
 ;; The gate's static scan (`--scan-lean-file`, no lean needed) on every module.
-(def- gate-scan-all ((paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- gate-scan-all ((lean (? str)) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null paths)
     tally
-    (let ((r (run-gate "--scan-lean-file" (car paths))))
-      (gate-scan-all (cdr paths)
+    (let ((r (run-gate "--scan-lean-file" (car paths) lean)))
+      (gate-scan-all lean (cdr paths)
         (check (cat "proof gate --scan-lean-file " (car paths)) (gate-ok-p r (sh/basename (car paths)))
                (gate-detail r) tally)))))
 
 ;; The gate's full check (`--verify-acr-file`) on one module, then on a copy in tmp with one `#print axioms` per
 ;; theorem this driver found: the gate requires an audit for every public theorem and Lean output of exactly those
 ;; reports with standard axioms only, so a theorem the local token scan missed fails closed instead of going unaudited.
-(def- gate-lean-audit ((tmp str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def- gate-lean-audit ((tmp str) (lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((label (sh/basename path))
          (src (read-file path))
          (code (strip-lean src))
          (names (theorem-names code))
          (ns (namespace-of (s/split-lines code)))
-         (r1 (run-gate "--verify-acr-file" path))
+         (r1 (run-gate "--verify-acr-file" path lean))
          (t1 (check (cat "proof gate --verify-acr-file " path) (gate-ok-p r1 label) (gate-detail r1) tally))
          (probe (sh/path-join tmp label))
          (_w (write-file probe (axioms-probe src ns names)))
-         (r2 (run-gate "--verify-acr-file" probe)))
+         (r2 (run-gate "--verify-acr-file" probe lean)))
     (check (cat "proof gate --verify-acr-file " path " + one #print axioms per theorem (" (str (len names)) ")")
            (and (gate-ok-p r2 label) (fx> (len names) 0) (fx> (len ns) 0)
                 (s/contains (at r2 1) (cat " " (str (len names)) " axiom report(s) verified")))
            (gate-detail r2) t1)))
 
 ;; Gate-check every module with lean.
-(def- gate-lean-all ((tmp str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def- gate-lean-all ((tmp str) (lean str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (if (null paths)
     tally
-    (gate-lean-all tmp (cdr paths) (gate-lean-audit tmp (car paths) tally))))
+    (gate-lean-all tmp lean (cdr paths) (gate-lean-audit tmp lean (car paths) tally))))
 
 ;; True when plain `lean -DwarningAsError=true` compiles path silently: exit 0 and no output.
 (def- lean-silent-p ((lean str) (path str)) -> bool (!fs-ro !exec)
@@ -441,7 +446,7 @@
            (label (cat stem ".lean"))
            (path (sh/path-join tmp label))
            (_w (write-file path (probe-module (cdr (car cases)))))
-           (r (run-gate "--verify-acr-file" path))
+           (r (run-gate "--verify-acr-file" path lean))
            (rejected (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[REJECT] " label ": forbidden token(s) ["))))
            (live (or (null lean) (lean-silent-p lean path))))
       (r32-regression tmp lean (cdr cases)
@@ -461,7 +466,7 @@
          (_w1 (write-file path src))
          (live (or (null lean) (lean-silent-p lean path)))
          (_w2 (write-file path (axioms-probe src "AlienML.Probe" names)))
-         (r (run-gate "--verify-acr-file" path))
+         (r (run-gate "--verify-acr-file" path lean))
          (blind (and (null (member "hidden_thm" names)) (not (null (member "honest" names))))))
     (check (cat "proof gate coverage rejects a probe missing a theorem the local scan cannot see"
                 (if (null lean) "" " (plain lean compiles the module silently)"))
@@ -489,7 +494,8 @@
       ((and lean-flag (null lean-arg))
        (check "--lean" nil "missing path argument" t1))
       ((and lean-flag (null lean))
-       (check (cat "--lean " (if (null lean-arg) "" lean-arg)) nil "not an executable file" t1))
+       (check (cat "--lean " (if (null lean-arg) "" lean-arg)) nil
+              "not an absolute executable passing sh/find-lean's ownership and permission checks" t1))
       ((null lean)
        (progn
          (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")
@@ -497,7 +503,7 @@
       (t
        (let ((ver (sh/exec-timeout 60 nil (list lean "--version") "")))
          (print (cat "[INFO] using " lean ": " (s/trim (at ver 1))))
-         (gate-lean-all tmp (proof-files) (lean-all lean (proof-files) t1)))))))
+         (gate-lean-all tmp lean (proof-files) (lean-all lean (proof-files) t1)))))))
 
 ;; Entry point: static audit, the gate's static scan and the R32 regression always, Lean checks when `lean` exists;
 ;; exit 1 on any failure.
@@ -515,9 +521,13 @@
          (lean-arg (flag-value args "--lean"))
          (lean
            (cond
-             (lean-flag (if (and (not (null lean-arg)) (sh/exec-p lean-arg)) lean-arg nil))
+             (lean-flag (if (sh/safe-exe-p lean-arg) lean-arg nil))
              (t (sh/find-lean))))
-         (t3 (gate-scan-all (proof-files) t2))
+         (t3 (gate-scan-all lean (proof-files)
+               (check "proof gate argv forwards --lean"
+                      (equal (gate-argv "--verify-acr-file" "x.lean" "/opt/lean/bin/lean")
+                             (list (gate-runner) (gate-script) "--verify-acr-file" "x.lean" "--lean" "/opt/lean/bin/lean"))
+                      "" t2)))
          (t4 (sh/with-temp-dir "m13-lean"
                (lambda ((tmp str)) -> (pair i64 i64)
                  (lean-phase tmp require-lean lean-flag lean-arg lean t3)))))

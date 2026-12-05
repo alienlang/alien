@@ -133,9 +133,12 @@
     (+ (run "emit pulse_feed.ambc"
          (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
                "examples/mobile/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
-       (run "emit r15_textfield.ambc"
-         (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
-               "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc"))))))
+       (+ (run "emit r15_textfield.ambc"
+            (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                  "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
+          (run "emit r72_mcache_thrash.ambc"
+            (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                  "tests/mobile/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -369,7 +372,8 @@
                (append (list javac "-Xlint:all" "-Werror" "-d" classes)
                  (append (java-srcs)
                    (list "tests/mobile/AndroidCounterSmoke.java"
-                         "tests/mobile/AndroidPulseFeedSmoke.java")))))
+                         "tests/mobile/AndroidPulseFeedSmoke.java"
+                         "tests/mobile/AndroidBridgeHardening.java")))))
          (counter (cat assets "/counter.ambc"))
          (pulse (cat assets "/pulse_feed.ambc"))
          (f5 (if (and (= f1 0) (= f4 0))
@@ -403,8 +407,20 @@
          (bridge-obj (cat cross-dir "/obj-0.o"))
          (f10 (if (= f9 0)
                 (audit-object "Android JNI object format" bridge-obj "ELF 64-bit" "ARM aarch64")
+                1))
+         (f11 (if (and (= f1 0) (= f4 0))
+                (android-hardening java classes dev-dir counter)
+                1))
+         (f12 (if (and (= f2 0) (= f4 0))
+                (android-hardening java classes rel-dir counter)
                 1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 f10)))))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+
+;; Exercise malformed frames and callback rollback with JNI checking enabled for each build.
+(def- android-hardening ((java str) (classes str) (dir str) (counter str)) -> i64 (!io !exec)
+  (run (cat "Android bridge hardening -Xcheck:jni " (if (s/ends-with dir "/dev") "DEV" "RELEASE"))
+    (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir)
+          "-cp" classes "com.alien.mobile.AndroidBridgeHardening" counter)))
 
 ;; Return the parent directory of `path` by trimming the trailing path
 ;; component (including the separator). Returns "" if no slash is present.
@@ -476,6 +492,7 @@
       "tests/mobile/test_wave2_aot_reload.aln"
       "tests/mobile/test_r48_identity_regress.aln"
       "tests/mobile/r15_textfield.aln"
+      "tests/mobile/r72_mcache_thrash.aln"
       "bench/mobile/native_bench.aln"
       "bench/mobile/run_mobile_bench.aln"
       "bench/mobile/workloads/w1_flex500.aln"
@@ -519,6 +536,7 @@
         (list "ext/mobile/ios/AMUIKitMockRuntime.c")
         (list "ext/mobile/ios/test_ios_smoke.c")
         (list "tests/mobile/test_compact_slab.c")
+        (list "tests/mobile/test_r72_mcache_thrash.c")
         (list "bench/mobile/am_napi_addon.c")
         (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
 
@@ -632,6 +650,24 @@
                      "--file" "tests/mobile/test_r48_identity_regress.aln" "--bin" bin))))
     (+ f1 (if (= f1 0) (run "R48 identity regressions" (list bin "--call" "main")) 1))))
 
+;; R72 gate: a measurement working set larger than the slab tier's cache fails closed with AM_ERR_OOM
+;; instead of thrashing it (trapping UBSan + Valgrind, plus a release-mode run).
+(def- r72-mcache-suite ((dir str) (assets str)) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang))
+        (fixture (cat assets "/r72_mcache_thrash.ambc")))
+    (if (null clang-opt)
+      (progn (print "[SKIP] R72 mcache thrash suite: clang not found") 0)
+      (let* ((f1 (ubsan-valgrind clang-opt "R72 mcache thrash" (cat dir "/r72-ubsan")
+                   (cons "tests/mobile/test_r72_mcache_thrash.c" (core-srcs)) nil (list fixture)))
+             (rel (cat dir "/r72-release"))
+             (f2 (run "R72 mcache thrash release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core"
+                                 "tests/mobile/test_r72_mcache_thrash.c")
+                           (append (core-srcs) (list "-o" rel)))))
+             (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture)) 1)))
+        (+ f1 (+ f2 f3))))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -674,8 +710,9 @@
          (f11 (r15-sanitizer-suite r15 assets))
          (f12 (run "Mobile CLI integration"
                 (list "build/alien-run" "--no-cache" "tests/mobile/test_mobile_cli.aln" (cat root "/cli"))))
-         (f13 (r48-suite r48)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 f13))))))))))))))
+         (f13 (r48-suite r48))
+         (f14 (r72-mcache-suite r15 assets)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
