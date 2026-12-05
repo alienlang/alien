@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1311 fns, 0 structs | 150 effectful]
+// [Alien pure view (go) | 1315 fns, 0 structs | 151 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -9804,7 +9804,7 @@ func xaeXatDvarOwner(s AlSym, smap any) string {
 	}
 }
 
-// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 func xaeXatQuoteTy(args any) string {
 	if (!pairp(args)) {
 		return ""
@@ -10454,7 +10454,7 @@ func xaeXatAuditDefParts(body any, reqs any, ens any, decs any, sh any, rty stri
 	return true
 }
 
-// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 func xaeXatDepthCap() any {
 	return 16
 }
@@ -18123,14 +18123,15 @@ func xaeModRwDefHdrCons(hdr any, env any) any {
 	}
 }
 
-// Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
-func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
+// Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+// checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any {
 	if (forms == nil) {
 		if (stk == nil) {
-			return reverse(acc)
+			return alCons(reverse(acc), alAt(env, 4))
 		} else {
 			top := alHead(stk)
-			return xaeModRwTopList(outerTypes, alTail(top), alHead(top), alTail(stk), acc)
+			return xaeModRwTopListU(outerTypes, alTail(top), alHead(top), alTail(stk), acc)
 		}
 	} else {
 		f := alHead(forms)
@@ -18154,7 +18155,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					alHead(mfl),
 					func() any { if (alLen(alHead(mfl)) == 0) { return map[any]any{} }; return xaeMflCopyset(alTail(alTail(f)), alHead(mfl), map[any]any{}) }(),
 				}
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(alTail(f)),
 					menv,
@@ -18176,19 +18177,19 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					alAt(env, 9),
 					alAt(env, 10),
 				}
-				return xaeModRwTopList(outerTypes, alTail(forms), nenv, stk, acc)
+				return xaeModRwTopListU(outerTypes, alTail(forms), nenv, stk, acc)
 			} else if alEqual(hn, "export") {
 				if (curmod == nil) {
-					return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(f, acc))
+					return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(f, acc))
 				} else {
-					return xaeModRwTopList(outerTypes, alTail(forms), env, stk, acc)
+					return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, acc)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
 				cp := xaeModRwDefCopy(f, env)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -18207,7 +18208,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					mlex := xaeMacBindPs(ps, map[any]any{})
 					menv2 := func() any { if ((curmod == nil) && (alLen(alAt(env, 4)) == 0) && (alLen(alAt(env, 5)) == 0)) { return env }; return xaeModEnvMt(env) }()
 					nbody := xaeModRwExprs(alTail(alTail(alTail(f))), mlex, menv2)
-					return xaeModRwTopList(
+					return xaeModRwTopListU(
 						outerTypes,
 						alTail(forms),
 						env,
@@ -18225,7 +18226,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				_fchk := xaeValidateFields(fields, "Struct error", qname, map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 				nfs := xaeModRwStructFields(fields, tpset, env, nil)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -18237,7 +18238,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 				nvs := xaeModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -18252,7 +18253,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 					nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 					nrhs := xaeModRwType(nth(2, f), tpset, env)
-					return xaeModRwTopList(
+					return xaeModRwTopListU(
 						outerTypes,
 						alTail(forms),
 						env,
@@ -18263,20 +18264,25 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
 			} else if alEqual(hn, "trait") {
-				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(xaeModRwTraitForm(f, env), acc))
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwTraitForm(f, env), acc))
 			} else if alEqual(hn, "impl") {
-				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(xaeModRwImplForm(f, env), acc))
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwImplForm(f, env), acc))
 			} else {
 				rw := xaeModRwExpr(f, map[any]any{}, env)
 				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
-				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
 			}
 		} else {
 			rw := xaeModRwExpr(f, map[any]any{}, env)
 			outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
-			return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
+			return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
 		}
 	}
+}
+
+// Flattens modules and imports into top-level qualified forms, returning only the rewritten form list.
+func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
+	return alHead(xaeModRwTopListU(outerTypes, forms, env, stk, acc))
 }
 
 // Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
@@ -18538,8 +18544,8 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 	}
 }
 
-// Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
-func xaeExpandModulesWithPrivs(forms any) any {
+// Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+func xaeExpandModulesWithPrivsU(forms any) any {
 	outerTypes := xaeModPrescanTypes(forms, map[any]any{})
 	modExptyps := xaeModPrescanModExptyps(forms, map[any]any{})
 	col := xaeModCollectLoop(
@@ -18568,8 +18574,14 @@ func xaeExpandModulesWithPrivs(forms any) any {
 		alHead(topmfl),
 		map[any]any{},
 	}
-	rewritten := xaeModRwTopList(outerTypes, forms, env0, nil, nil)
-	return alCons(rewritten, privmap)
+	rwp := xaeModRwTopListU(outerTypes, forms, env0, nil, nil)
+	return []any{alHead(rwp), privmap, alTail(rwp)}
+}
+
+// Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
+func xaeExpandModulesWithPrivs(forms any) any {
+	r := xaeExpandModulesWithPrivsU(forms)
+	return alCons(alAt(r, 0), alAt(r, 1))
 }
 
 // Expands all module/import forms and immediately enforces module export privacy.
@@ -20306,8 +20318,8 @@ func xaeMacTagForms(xs any, inPg any, stk any) any {
 	}
 }
 
-// Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
-// compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+// Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+// diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 func xaeMacChkPrognDefmacro(stk any) any {
 	if (!pairp(stk)) {
 		return true
@@ -20319,6 +20331,8 @@ func xaeMacChkPrognDefmacro(stk any) any {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alTruthy(alHead(it)) && alEqual(hn, "defmacro")) {
 				return xaeRaise(alCat("defmacro must be a top-level form, not inside (progn ...): ", formatSexp(alHead(alTail(f)))))
+			} else if (alTruthy(alHead(it)) && (alEqual(hn, "trait") || alEqual(hn, "impl"))) {
+				return xaeRaise(alCat("Trait error: ", hn, " must be a top-level form, not inside (progn ...)"))
 			} else if (alEqual(hn, "module") && pairp(alTail(alTail(f)))) {
 				return xaeMacChkPrognDefmacro(xaeMacTagForms(alTail(alTail(f)), alHead(it), rem))
 			} else if alEqual(hn, "progn") {
@@ -21649,9 +21663,27 @@ func xaeMacChkFnClash(forms any, mset any) any {
 	}
 }
 
-// Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+// Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
+// checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacRunWaves(forms any, startId any, passNum any) any {
+func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual any) any {
+	seen2 := xaeTraitMacroNames(forms, seenMacs)
+	_tchk := func() any {
+		if alTruthy(xaeHasTraitP(forms)) {
+			if (alLen(seen2) > 0) {
+				xaeTraitChkMacros(forms, seen2)
+			} else {
+				_ = true
+			}
+			if (alLen(unqual) > 0) {
+				return xaeTraitChkUnqualImports(forms, unqual)
+			} else {
+				return true
+			}
+		} else {
+			return true
+		}
+	}()
 	if (!alTruthy(xaeHasDefmacroP(forms))) {
 		return forms
 	} else if (passNum >= 16) {
@@ -21674,9 +21706,15 @@ func xaeMacRunWaves(forms any, startId any, passNum any) any {
 	menv,
 	nil,
 )
-			return xaeMacRunWaves(nforms, nid, alWrap((passNum + 1)))
+			return xaeMacRunWavesAcc(nforms, nid, alWrap((passNum + 1)), seen2, unqual)
 		}
 	}
+}
+
+// Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeMacRunWaves(forms any, startId any, passNum any) any {
+	return xaeMacRunWavesAcc(forms, startId, passNum, map[any]any{}, map[any]any{})
 }
 
 // Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
@@ -24340,6 +24378,30 @@ func xaeTraitChkMacros(forms any, mset any) bool {
 	}
 }
 
+// Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
+func xaeTraitChkUnqualImports(forms any, unqual any) bool {
+	if ((!pairp(forms)) || (alLen(unqual) == 0)) {
+		return true
+	} else if (alEqual(xaeTopHead(alHead(forms)), "trait") &&
+		pairp(alTail(alHead(forms))) &&
+		pairp(alHead(alTail(alHead(forms)))) &&
+		symbolp(alHead(alHead(alTail(alHead(forms)))))) {
+		hit := xaeTraitMacroHitMs(
+			alTail(alTail(alHead(forms))),
+			stringDowncase(alStr(alHead(alHead(alTail(alHead(forms)))))),
+			unqual,
+		)
+		if (hit == nil) {
+			return xaeTraitChkUnqualImports(alTail(forms), unqual)
+		} else {
+			qn := alTail(alGet(unqual, alHead(hit)))
+			return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with imported ", qn, " in this unit"))
+		}
+	} else {
+		return xaeTraitChkUnqualImports(alTail(forms), unqual)
+	}
+}
+
 // Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -24350,12 +24412,14 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	hasmac := xaeHasDefmacroP(forms)
 	_pv0 := func() any { if alTruthy(hasmac) { return xaePviForms(forms) }; return xaePrevalidate(forms) }()
 	hasm := xaeModHasFormsP(forms)
-	mpr := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivs(forms) }; return alCons(forms, map[any]any{}) }()
-	expanded0 := alHead(mpr)
-	privmap := alTail(mpr)
+	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}} }()
+	expanded0 := alAt(mres, 0)
+	privmap := alAt(mres, 1)
+	unqual := alAt(mres, 2)
 	_pchk0 := func() any { if alTruthy(hasm) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
+	_tic := func() any { if ((alLen(unqual) > 0) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkUnqualImports(expanded0, unqual) }; return true }()
 	_tmac := func() any { if (alTruthy(hasmac) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, map[any]any{})) }; return true }()
-	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWaves(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0)) }; return expanded0 }()
+	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0, map[any]any{}, unqual)) }; return expanded0 }()
 	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))

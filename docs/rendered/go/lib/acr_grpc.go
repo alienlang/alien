@@ -127,6 +127,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -155,6 +156,8 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_grpc
 
@@ -740,16 +743,30 @@ func msUntil(deadline int64, now int64) int64 {
 	}
 }
 
+// Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
+// macro
+func grpcBeBytes(value any, width any) any {
+	octets := func(self any, i any, acc any) any {
+		if (i == width) {
+			return acc
+		} else {
+			v := func() any { if (i == 0) { return value }; return []any{alSym("fxshr"), value, (i * 8)} }()
+			return self(self, (i + 1), alCons([]any{alSym("bytes-byte"), []any{alSym("fxand"), v, 255}}, acc))
+		}
+	}
+	return alCons(alSym("cat"), octets(octets, 0, nil))
+}
+
 // Encode v as 4 big-endian bytes.
 // local
 func u32Be(v int64) string {
-	return alCat(bytesByte((alShr(v, 24) & 255)), bytesByte((alShr(v, 16) & 255)), bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255)))
+	return grpcBeBytes(v, 4)
 }
 
 // Encode v as 2 big-endian bytes.
 // local
 func u16Be(v int64) string {
-	return alCat(bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255)))
+	return grpcBeBytes(v, 2)
 }
 
 // Read a big-endian 16-bit integer at off.
@@ -4594,6 +4611,12 @@ func parseStatus(s string) int64 {
 	}
 }
 
+// Build a failed response for paths that have neither messages nor response metadata.
+// macro
+func grpcStreamError(code any, detail any) any {
+	return alQuasiquote(alList(alSym("make-grpcstreamresponse"), alUnquote(code), alUnquote(detail), nil, alList(alSym("map")), alList(alSym("map"))))
+}
+
 // Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
 // fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
 // local
@@ -4634,7 +4657,7 @@ func interpret(res h2.H2result) GrpcStreamResponse {
 		}
 	}
 	if false {
-		return makeGrpcstreamresponse(
+		return grpcStreamError(
 			func() any {
 				if (code == 8) {
 					return 1
@@ -4645,25 +4668,16 @@ func interpret(res h2.H2result) GrpcStreamResponse {
 				}
 			}(),
 			alCat("stream reset (HTTP/2 error ", alStr(code), ")"),
-			nil,
-			map[any]any{},
-			map[any]any{},
 		)
 	}
 	if false {
-		return makeGrpcstreamresponse(
-			14,
-			alCat("connection GOAWAY (HTTP/2 error ", alStr(code), ")"),
-			nil,
-			map[any]any{},
-			map[any]any{},
-		)
+		return grpcStreamError(14, alCat("connection GOAWAY (HTTP/2 error ", alStr(code), ")"))
 	}
 	if false {
 		if alEqual(detail, "request timeout") {
-			return makeGrpcstreamresponse(4, "deadline exceeded", nil, map[any]any{}, map[any]any{})
+			return grpcStreamError(4, "deadline exceeded")
 		} else {
-			return makeGrpcstreamresponse(14, detail, nil, map[any]any{}, map[any]any{})
+			return grpcStreamError(14, detail)
 		}
 	}
 	panic("non-exhaustive")
@@ -4877,7 +4891,7 @@ func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
 // !caps: (!io !actors)
 func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, timeoutMs int64) GrpcStreamResponse {
 	if (!alTruthy(grpcPathOk(path))) {
-		return makeGrpcstreamresponse(3, "invalid grpc request path", nil, map[any]any{}, map[any]any{})
+		return grpcStreamError(3, "invalid grpc request path")
 	} else {
 		wait := func() any { if (timeoutMs > 0) { return imin(timeoutMs, 86400000) }; return 3600000 }()
 		until := alWrap((net.acrMonotonicNs() + alWrap((wait * 1000000))))
@@ -4902,7 +4916,7 @@ func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, t
 func grpcCallStream(c GrpcClient, service string, method string, req string, md map[string]string, timeoutMs int64) GrpcStreamResponse {
 	_ = pb.grpcEncodeFrame(nil, req)
 	if false {
-		return makeGrpcstreamresponse(8, e, nil, map[any]any{}, map[any]any{})
+		return grpcStreamError(8, e)
 	}
 	if false {
 		return grpcCallRaw(c, alCat("/", service, "/", method), wire, md, timeoutMs)

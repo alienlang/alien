@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 598 fns, 0 structs | 236 effectful]
+// [Alien pure view (go) | 597 fns, 0 structs | 236 effectful]
 // effects: sys-exec=65, io=3
 package alien
 
@@ -2772,7 +2772,11 @@ func xacCompilerModules() XacStrList {
 		"xa_be_x64.aln",
 		"xa_be_a64.aln",
 		"xa_be_wasm.aln",
-		"xa_comp_analysis.aln",
+		"xa_comp_mac.aln",
+		"xa_comp_traits.aln",
+		"xa_comp_types.aln",
+		"xa_comp_o2.aln",
+		"xa_comp_caps.aln",
 		"xa_comp_mod.aln",
 		"xa_acr_driver.aln",
 		"xa_acr_x64_switch.aln",
@@ -4946,21 +4950,26 @@ func xacRunBuilt(opts XacOpts, binPath string, tmpBin bool, usedBackend string, 
 	}
 }
 
-// Compiler argv for an Apple --acr object: the AArch64 ACR object compiler (Mach-O, kqueue reactor, machine-level
-// pthread trampoline). iOS targets always build a library, like the stock object path.
+// Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+func xacAcrObjTargetP(opts XacOpts) bool {
+	return alOr(xacAppleTargetP(opts), func() any { return xacAndroidTargetP(opts) })
+}
+
+// Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
+func xacAcrObjKind(opts XacOpts) string {
+	if alTruthy(xacAppleTargetP(opts)) {
+		return "a Mach-O"
+	} else {
+		return "an ELF64"
+	}
+}
+
+// Compiler argv for an Apple or Android --acr object: the AArch64 ACR object compiler (Mach-O with the kqueue reactor on
+// Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
+// object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrList {
-	r0 := reverse(
-		[]any{
-			compiler,
-			"--call",
-			"xa-acr-compile-a64-obj-cli",
-			"--",
-			"--target",
-			xacTargetName(opts),
-			"--out-obj",
-			objPath,
-		},
-	)
+	entry := func() any { if alEqual(xacTargetName(opts), "x86-64-linux-android") { return "xa-acr-compile-x64-obj-cli" }; return "xa-acr-compile-a64-obj-cli" }()
+	r0 := reverse([]any{compiler, "--call", entry, "--", "--target", xacTargetName(opts), "--out-obj", objPath})
 	r1 := xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
 	r2 := xacPushOptKv(r1, "--lib-prefix", alGet(opts, "lib-prefix"))
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
@@ -4971,7 +4980,7 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrLis
 
 // Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 func xacObjCompileArgv(opts XacOpts, compiler string, objPath string) XacStrList {
-	if (alTruthy(alGet(opts, "acr")) && alTruthy(xacAppleTargetP(opts))) {
+	if (alTruthy(alGet(opts, "acr")) && alTruthy(xacAcrObjTargetP(opts))) {
 		return xacAppleAcrObjArgv(opts, compiler, objPath)
 	} else {
 		return xacStockObjCompileArgv(opts, compiler, objPath)
@@ -10319,9 +10328,11 @@ func xacPruneDefName(f any) any {
 	}
 }
 
-// Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-// Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
+// Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+// requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+// type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+// refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+func xacPruneMaybeContractP(f any) bool {
 	after := alTail(alTail(alTail(f)))
 	resTp := xacHdrResultTparamP(alHead(alTail(f)))
 	return alOr(
@@ -10337,7 +10348,7 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 								return alAnd(
 									pairp(alTail(after)),
 									func() any {
-										return xacRetHasRefinementP(alHead(alTail(after)), tmap, resTp)
+										return xacRetHasRefinementP(alHead(alTail(after)), map[any]any{}, resTp)
 									},
 								)
 							},
@@ -10355,62 +10366,37 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 	)
 }
 
-// Check whether a def may carry any contract using no extra user type map.
-func xacPruneMaybeContractP(f any) bool {
-	return xacPruneMaybeContractWith(f, map[any]any{})
-}
-
-// Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-func xacPruneCandidateWith(f any, tmap XacStrIntMap) bool {
-	return ((!(xacPruneDefName(f) == nil)) && (!(alTruthy(xacPruneMaybeContractWith(f, tmap)))))
-}
-
 // Is a module-body form a prunable candidate (a contract-free def)?
 func xacPruneCandidateP(f any) bool {
-	return xacPruneCandidateWith(f, map[any]any{})
-}
-
-// Build the initial type map for a module body by binding the module's own declared types unqualified.
-func xacPruneModTmap(mname string, baseTmap XacStrIntMap, mtyps XacModTypeMap) XacStrIntMap {
-	mt := alGet(mtyps, mname)
-	if (mt == nil) {
-		return baseTmap
-	} else {
-		return xacBindImportedTkeys(mapKeys(mt), mname, nil, true, baseTmap)
-	}
+	return ((!(xacPruneDefName(f) == nil)) && (!alTruthy(xacPruneMaybeContractP(f))))
 }
 
 // Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 // (module ...) forms; roots are every other form (module export lists excluded).
-func xacPruneSplitLoop(forms []any, cands []any, roots []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+func xacPruneSplitLoop(forms []any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (forms == nil) {
 		return alCons(cands, roots)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-			mname := stringDowncase(alStr(alHead(alTail(f))))
-			modT := xacPruneModTmap(mname, baseTmap, mtyps)
-			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots, mname, modT, mtyps)
-			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub), baseTmap, mtyps)
+		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots)
+			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub))
 		} else {
-			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots), baseTmap, mtyps)
+			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots))
 		}
 	}
 }
 
-// Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-func xacPruneSplitBody(body any, cands []any, roots []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+// Classify the forms of one module body for xac-prune-split-loop.
+func xacPruneSplitBody(body any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (!pairp(body)) {
 		return alCons(cands, roots)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, nt, mtyps)
-	} else if alTruthy(xacPruneCandidateWith(alHead(body), tmap)) {
-		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots, mname, tmap, mtyps)
+	} else if alTruthy(xacPruneCandidateP(alHead(body))) {
+		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
-		return xacPruneSplitBody(alTail(body), cands, roots, mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, roots)
 	} else {
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots))
 	}
 }
 
@@ -10468,32 +10454,25 @@ func xacPruneExportSyms(xs any, dropped XacStrSet, acc []any) []any {
 }
 
 // Rewrite one module body, dropping pruned candidate defs and their export entries.
-func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (!pairp(body)) {
 		return reverse(acc)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, nt, mtyps)
-	} else if (alTruthy(xacPruneCandidateWith(alHead(body), tmap)) &&
-		(!(alHas(kept, xacPruneDefName(alHead(body)))))) {
-		return xacPruneBody(alTail(body), kept, dropped, acc, mname, tmap, mtyps)
+	} else if (alTruthy(xacPruneCandidateP(alHead(body))) && (!(alHas(kept, xacPruneDefName(alHead(body)))))) {
+		return xacPruneBody(alTail(body), kept, dropped, acc)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
 		return xacPruneBody(
 			alTail(body),
 			kept,
 			dropped,
 			alCons(alCons(alSym("export"), xacPruneExportSyms(alTail(alHead(body)), dropped, nil)), acc),
-			mname,
-			tmap,
-			mtyps,
 		)
 	} else {
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, tmap, mtyps)
+		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc))
 	}
 }
 
 // Rewrite top-level forms with every module body pruned.
-func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -10502,17 +10481,7 @@ func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any
 			alTail(forms),
 			kept,
 			dropped,
-			alCons(func() any {
-				if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-					mname := stringDowncase(alStr(alHead(alTail(f))))
-					modT := xacPruneModTmap(mname, baseTmap, mtyps)
-					return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil, mname, modT, mtyps)))
-				} else {
-					return f
-				}
-			}(), acc),
-			baseTmap,
-			mtyps,
+			alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil))) }; return f }(), acc),
 		)
 	}
 }
@@ -10530,10 +10499,7 @@ func xacPruneDropped(names []string, kept XacStrSet, acc XacStrSet) XacStrSet {
 
 // Prune a parsed program: returns (cons pruned-forms dropped-count).
 func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
-	st := xacCollectModTdeclsState(forms, nil, map[any]any{}, map[any]any{})
-	baseT := alHead(st)
-	mtyps := alTail(st)
-	sp := xacPruneSplitLoop(forms, nil, nil, baseT, mtyps)
+	sp := xacPruneSplitLoop(forms, nil, nil)
 	cands := alHead(sp)
 	names0 := xacPruneScanSyms(alTail(sp), map[any]any{})
 	kept := xacPruneFix(cands, map[any]any{}, names0)
@@ -10541,7 +10507,7 @@ func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
 	if (mapKeys(dropped) == nil) {
 		return alCons(forms, 0)
 	} else {
-		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil, baseT, mtyps), alLen(mapKeys(dropped)))
+		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil), alLen(mapKeys(dropped)))
 	}
 }
 
@@ -13036,27 +13002,27 @@ func xacAcrConflictErr(opts XacOpts) any {
 		} else {
 			return nil
 		}
-	} else if (alTruthy(xacAppleTargetP(opts)) && (!alTruthy(xacObjModeP(opts)))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " builds a Mach-O object: use --out-obj (or --link-*)"))
-	} else if (alTruthy(xacAppleTargetP(opts)) &&
+	} else if (alTruthy(xacAcrObjTargetP(opts)) && (!alTruthy(xacObjModeP(opts)))) {
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " builds ", xacAcrObjKind(opts), " object: use --out-obj (or --link-*)"))
+	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		(alTruthy(alGet(opts, "acr-coop")) || alTruthy(alGet(opts, "acr-rt-qos")))) {
 		return alCons("compile", alCat("--acr-coop and --acr-rt-qos are not supported for ", alGet(opts, "target"), " ACR objects"))
-	} else if (alTruthy(xacAppleTargetP(opts)) &&
+	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		((!(alGet(opts, "acr-workers") == nil)) || alTruthy(alGet(opts, "no-actor-fastpath")))) {
 		return alCons("cli", "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process")
-	} else if (alTruthy(xacAppleTargetP(opts)) &&
+	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		((!(alGet(opts, "manifest") == nil)) ||
 			(!(alGet(opts, "emit-header") == nil)) ||
 			(!(alGet(opts, "emit-modulemap") == nil)) ||
 			(!(alGet(opts, "minos") == nil)) ||
 			(!(alGet(opts, "sdk-version") == nil)))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock", " --out-obj build)"))
-	} else if (alTruthy(xacAppleTargetP(opts)) &&
+	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		(alTruthy(alGet(opts, "strict-types")) || alTruthy(alGet(opts, "no-typecheck")))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --strict-types or --no-typecheck"))
-	} else if ((!alTruthy(xacAppleTargetP(opts))) && (!alTruthy(xacElfExeTargetP(opts)))) {
-		return alCons("compile", alCat("--acr is not supported on ", alGet(opts, "target"), " (ACR targets: x86-64-linux, aarch64-linux, and Apple --out-obj objects)"))
-	} else if ((!alTruthy(xacAppleTargetP(opts))) &&
+	} else if ((!alTruthy(xacAcrObjTargetP(opts))) && (!alTruthy(xacElfExeTargetP(opts)))) {
+		return alCons("compile", alCat("--acr is not supported on ", alGet(opts, "target"), " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)"))
+	} else if ((!alTruthy(xacAcrObjTargetP(opts))) &&
 		(alTruthy(xacObjModeP(opts)) || alTruthy(alGet(opts, "lib")))) {
 		return alCons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
 	} else if (alTruthy(alGet(opts, "acr-coop")) && alTruthy(alGet(opts, "o2"))) {

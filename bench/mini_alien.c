@@ -2543,7 +2543,9 @@ static int cmd_eval_symbolic(const char *path) {
  * 8. Workload 3: parallel-batch <repo-root> <workers>
  * ========================================================================= */
 
-static const char *const PAR_FILES[14] = {
+#define PAR_FILE_COUNT 18
+
+static const char *const PAR_FILES[PAR_FILE_COUNT] = {
     "src/xa_ir_asm.aln",
     "src/xa_stdlib.aln",
     "src/xa_stdlib_embed.aln",
@@ -2552,7 +2554,11 @@ static const char *const PAR_FILES[14] = {
     "src/xa_air_rt_w1_data.aln",
     "src/xa_be_x64.aln",
     "src/xa_be_a64.aln",
-    "src/xa_comp_analysis.aln",
+    "src/xa_comp_mac.aln",
+    "src/xa_comp_traits.aln",
+    "src/xa_comp_types.aln",
+    "src/xa_comp_o2.aln",
+    "src/xa_comp_caps.aln",
     "src/xa_comp_mod.aln",
     "tools/xa_cli.aln",
     "tools/xa_xao_linker.aln",
@@ -2560,10 +2566,10 @@ static const char *const PAR_FILES[14] = {
     "tools/xa_self_test.aln"
 };
 
-#define PAR_TOTAL_JOBS 56
+#define PAR_TOTAL_JOBS (PAR_FILE_COUNT * 4)
 
 typedef struct ParShared {
-    char *paths[14];
+    char *paths[PAR_FILE_COUNT];
     _Atomic int next_job;
 } ParShared;
 
@@ -2605,7 +2611,7 @@ static void *par_worker_main(void *arg) {
         Sym *sym_def_local = symtab_intern(&syms, "def-");
 
         size_t src_len = 0;
-        char *src = read_entire_file(sh->paths[job % 14], &src_len, &filebuf);
+        char *src = read_entire_file(sh->paths[job % PAR_FILE_COUNT], &src_len, &filebuf);
         size_t nf = 0;
         Val *parsed = parse_all(&parser, src, src_len, &nf);
 
@@ -2643,7 +2649,7 @@ static int cmd_parallel_batch(const char *repo_root, int workers) {
     size_t rlen = strlen(repo_root);
     while (rlen > 1u && repo_root[rlen - 1u] == '/') rlen--;
 
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < PAR_FILE_COUNT; i++) {
         size_t plen = strlen(PAR_FILES[i]);
         char *full = (char *)xmalloc(rlen + 1u + plen + 1u);
         memcpy(full, repo_root, rlen);
@@ -2677,7 +2683,7 @@ static int cmd_parallel_batch(const char *repo_root, int workers) {
 
     free(wdata);
     free(threads);
-    for (int i = 0; i < 14; i++) free(shared.paths[i]);
+    for (int i = 0; i < PAR_FILE_COUNT; i++) free(shared.paths[i]);
     return 0;
 }
 

@@ -1,0 +1,30 @@
+;;; tests/multi_target/android/actors_lib.aln -- stock-runtime Android --lib fixture behind actors_lib_host.c: OS-thread
+;;; actors spawned from the host thread (joinable, counted Bionic pthreads while the library is initialized) plus actors
+;;; left parked in recv, which alien_lib_shutdown wakes, waits for and pthread_joins.
+
+;; Child: reply i*i to the parent.
+(def st-sq ((parent pid) (i i64)) !actors (send parent (fx* i i)))
+
+;; Spawn n children.
+(def st-spawn ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) n (progn (spawn st-sq (list me i)) (st-spawn me (fx+ i 1) n))))
+
+;; Sum n replies.
+(def st-col ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc (st-col (fx- n 1) (fx+ acc (recv)))))
+
+;; Fan out n actors from the calling host thread and sum their replies.
+(def st-fan ((n i64)) -> i64 !actors
+  (let ((me (self)))
+    (st-spawn me 0 n)
+    (st-col n 0)))
+
+;; An actor that parks in recv until alien_lib_shutdown stops it.
+(def st-park ((parent pid)) !actors (send parent (recv)))
+
+;; Leave n actors parked in recv.
+(def st-parked ((n i64)) -> i64 !actors
+  (if (fx<= n 0) 0 (progn (spawn st-park (list (self))) (st-parked (fx- n 1)))))
+
+(export-c "gl_fan" st-fan ((n i64)) -> i64)
+(export-c "gl_parked" st-parked ((n i64)) -> i64)

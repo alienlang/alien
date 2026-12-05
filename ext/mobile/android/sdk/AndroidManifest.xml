@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.alien.mobile.sdk">
 
     <application
         android:allowBackup="false"
@@ -7,7 +8,7 @@
 
         <activity
             android:name="com.alien.mobile.sdk.AlienPulseFeedActivity"
-            android:configChanges="fontScale|density|screenSize|smallestScreenSize|orientation"
+            android:configChanges="fontScale|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
             android:exported="true"
             android:label="Alien Pulse Feed">
             <intent-filter>
@@ -18,7 +19,7 @@
 
         <activity
             android:name="com.alien.mobile.sdk.AlienCounterActivity"
-            android:configChanges="fontScale|density|screenSize|smallestScreenSize|orientation"
+            android:configChanges="fontScale|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
             android:exported="true"
             android:label="Alien Counter" />
 

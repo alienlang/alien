@@ -36,6 +36,7 @@
       (cond
         ((equal b "__acr_rt_link") (list "rt_acr_link" "actors" 1))
         ((equal b "__acr_rt_unlink") (list "rt_acr_unlink" "actors" 1))
+        ((equal b "__acr_rt_pid_alive") (list "rt_acr_pid_alive" "actors" 1))
         ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
         ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
         ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))

@@ -2,14 +2,18 @@
 #include "AMUIKitMockRuntime.h"
 
 void am_mock_uikit_init(AmMockUIKit *m) { am_memset(m, 0, sizeof(*m)); }
+#define MOCK_INDEX_CAP (2U * AM_MOCK_MAX_VIEWS)
+
+static uint32_t find_slot(const AmMockUIKit *m, uint32_t id) {
+  return ios_index_get(m->ids, MOCK_INDEX_CAP, id);
+}
 static AmMockView *find(AmMockUIKit *m, uint32_t id) {
-  for (uint32_t i = 0; id && i < AM_MOCK_MAX_VIEWS; i++)
-    if (m->views[i].alive && m->views[i].node_id == id)
-      return &m->views[i];
-  return NULL;
+  uint32_t slot = find_slot(m, id);
+  return slot ? &m->views[slot - 1U] : NULL;
 }
 const AmMockView *am_mock_uikit_find(const AmMockUIKit *m, uint32_t id) {
-  return m ? find((AmMockUIKit *)(uintptr_t)m, id) : NULL;
+  uint32_t slot = m ? find_slot(m, id) : 0U;
+  return slot ? &m->views[slot - 1U] : NULL;
 }
 static int bump(AmMockUIKit *m) {
   m->mutation_calls++;
@@ -20,8 +24,10 @@ static int bump(AmMockUIKit *m) {
 static int reset(void *c) {
   AmMockUIKit *m = c;
   m->reset_calls++;
-  for (uint32_t i = 0; i < AM_MOCK_MAX_VIEWS; i++)
+  for (uint32_t i = 0; i < m->next_slot; i++)
     m->views[i].alive = false;
+  am_memset(m->ids, 0, sizeof(m->ids));
+  m->free_count = m->next_slot = 0;
   m->live_count = m->root_id = m->presentation_depth = 0;
   return AM_OK;
 }
@@ -30,25 +36,25 @@ static int create(void *c, uint32_t id, AmViewKind k) {
   int rc = bump(m);
   if (rc)
     return rc;
-  if (find(m, id))
+  if (!id || k >= AM_VIEW_KIND_COUNT || find_slot(m, id))
     return AM_ERR_INVALID;
-  for (uint32_t i = 0; i < AM_MOCK_MAX_VIEWS; i++)
-    if (!m->views[i].alive) {
-      AmMockView *v = &m->views[i];
-      am_memset(v, 0, sizeof(*v));
-      v->alive = true;
-      v->node_id = id;
-      v->kind = k;
-      for (uint32_t p = 1; p <= AM_PROP_SCROLL_CONTENT_H; p++)
-        v->props[p] = am_prop_i32_default((uint16_t)p);
-      v->bg_rgba = v->props[AM_PROP_BG_RGBA];
-      v->fg_rgba = v->props[AM_PROP_FG_RGBA];
-      v->font_size_q4 = v->props[AM_PROP_FONT_SIZE_Q4];
-      v->enabled = v->props[AM_PROP_ENABLED];
-      m->live_count++;
-      return AM_OK;
-    }
-  return AM_ERR_OOM;
+  if (m->live_count == AM_MOCK_MAX_VIEWS)
+    return AM_ERR_OOM;
+  uint32_t slot = m->free_count ? m->free_slots[--m->free_count] : m->next_slot++;
+  AmMockView *v = &m->views[slot];
+  am_memset(v, 0, sizeof(*v));
+  v->alive = true;
+  v->node_id = id;
+  v->kind = k;
+  for (uint32_t p = 1; p <= AM_PROP_SCROLL_CONTENT_H; p++)
+    v->props[p] = am_prop_i32_default((uint16_t)p);
+  v->bg_rgba = v->props[AM_PROP_BG_RGBA];
+  v->fg_rgba = v->props[AM_PROP_FG_RGBA];
+  v->font_size_q4 = v->props[AM_PROP_FONT_SIZE_Q4];
+  v->enabled = v->props[AM_PROP_ENABLED];
+  ios_index_put(m->ids, MOCK_INDEX_CAP, id, slot + 1U);
+  m->live_count++;
+  return AM_OK;
 }
 static int destroy(void *c, uint32_t id) {
   AmMockUIKit *m = c;
@@ -58,6 +64,8 @@ static int destroy(void *c, uint32_t id) {
   AmMockView *v = find(m, id);
   if (!v || v->child_count || v->parent_id || m->root_id == id)
     return AM_ERR_INVALID;
+  ios_index_erase(m->ids, MOCK_INDEX_CAP, id);
+  m->free_slots[m->free_count++] = (uint32_t)(v - m->views);
   v->alive = false;
   m->live_count--;
   return AM_OK;
@@ -225,8 +233,6 @@ static int unset(void *c, uint32_t id, uint16_t p) {
 static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd,
                       uint32_t ep, uint64_t incarnation, uint32_t gen,
                       uint32_t jump) {
-  (void)incarnation;
-  (void)jump;
   AmMockUIKit *m = c;
   int rc = bump(m);
   if (rc)
@@ -240,8 +246,11 @@ static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd,
     v->tap_handler_id = hd;
     v->tap_view_epoch = ep;
   }
-  if (ev == AM_EV_SCROLL)
+  if (ev == AM_EV_SCROLL) {
+    v->bind_incarnation = incarnation;
     v->scroll_gen = gen;
+    v->jump_seq = jump;
+  }
   return AM_OK;
 }
 static int tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
@@ -254,10 +263,22 @@ static int present(void *c, const AmIosPresentation *e, uint8_t n,
   int rc = bump(m);
   if (rc)
     return rc;
+  if (n > AM_IOS_MAX_PRESENT_DEPTH)
+    return AM_ERR_INVALID;
+  for (uint32_t i = 0; i < n; i++)
+    if (!find(m, e[i].root_node_id))
+      return AM_ERR_INVALID;
   m->present_order = m->mutation_calls;
   m->presentation_depth = n;
-  for (uint32_t i = 0; i < n; i++)
+  for (uint32_t i = 0; i < n; i++) {
     m->presentation[i] = e[i];
+    uint16_t len = e[i].title_len < AM_MOCK_MAX_TEXT
+                       ? e[i].title_len : AM_MOCK_MAX_TEXT;
+    if (len)
+      am_memcpy(m->presentation_titles[i], e[i].title_utf8, len);
+    m->presentation[i].title_utf8 = m->presentation_titles[i];
+    m->presentation[i].title_len = len;
+  }
   return AM_OK;
 }
 static int window(void *c, uint32_t id, const AmIosListWindow *w) {
@@ -279,18 +300,18 @@ static int window(void *c, uint32_t id, const AmIosListWindow *w) {
   v->scroll_y_q4 = w->restore_scroll_y_q4;
   v->scroll_gen = w->scroll_gen;
   v->jump_seq = w->jump_seq;
+  v->bind_incarnation = w->bind_incarnation;
   return AM_OK;
 }
 static int scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
                   uint64_t incarnation, bool restore) {
-  (void)incarnation;
   (void)restore;
   AmMockUIKit *m = c;
   int rc = bump(m);
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v)
+  if (!v || (v->kind != AM_VIEW_LAZY_LIST && v->kind != AM_VIEW_SCROLL_VIEW))
     return AM_ERR_INVALID;
   int64_t max =
       (v->kind == AM_VIEW_LAZY_LIST ? v->content_h_q4
@@ -300,6 +321,7 @@ static int scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
     max = 0;
   v->scroll_y_q4 = am_clamp_i64(y, 0, max);
   v->jump_seq = seq;
+  v->bind_incarnation = incarnation;
   return AM_OK;
 }
 static int measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw,
@@ -318,7 +340,7 @@ static int measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw,
   if (ml && lines > ml)
     lines = ml;
   *ow = (int32_t)am_clamp_i64(w, 0, AM_Q4_COORD_MAX);
-  *oh = (int32_t)am_clamp_i64((int64_t)lines * (fs > 0 ? fs * 5 / 4 : 280), 0,
+  *oh = (int32_t)am_clamp_i64((int64_t)lines * (fs > 0 ? (int64_t)fs * 5 / 4 : 280), 0,
                               AM_Q4_COORD_MAX);
   return AM_OK;
 }

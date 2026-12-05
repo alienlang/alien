@@ -872,6 +872,28 @@
 (def fixed-trunc-fn ((st any) (new-len i64)) -> (pair sym any)
   (cons 'ok (make-fixedlogitstate (fixedlogitstate-logits st) new-len)))
 
+;; Reject writes outside a four-position context, including speculative lookahead.
+(def- bounded-fixed-step ((st any) (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
+  (if (fx> (fx+ (fixedlogitstate-kv-len st) (len toks)) 4)
+    (cons 'err "bounded stepper: context exhausted")
+    (fixed-step-fn st toks pos-ids)))
+
+;; The last emitted token is pending at the context boundary, even if the whole draft agrees.
+(def- test-spec-bounded-context () -> bool
+  (let* ((st (make-fixedlogitstate (list 0.0 1.0) 0))
+         (m (spec/make-modelstepper 2 st bounded-fixed-step fixed-trunc-fn))
+         (res (assert-ok "spec at exact context"
+                (spec/spec-decode-generate m m (list 0 0) (mk-cfg 0.8 99) nil 3 3)))
+         (eos-cfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 99 (list 1) nil))
+         (eos (assert-ok "spec EOS at exact context"
+                (spec/spec-decode-generate m m (list 0 0 0 0) eos-cfg nil 3 3))))
+    (assert-eq "all three stochastic proposals accepted" 3 (spec/specdecoderesult-accepted-count res))
+    (assert-eq "spec exact context ends at output limit" 'length (spec/specdecoderesult-finish-reason res))
+    (assert-eq "spec target KV at exact capacity" 4 (fixedlogitstate-kv-len (spec/specdecoderesult-target-state res)))
+    (assert-eq "spec draft KV at exact capacity" 4 (fixedlogitstate-kv-len (spec/specdecoderesult-draft-state res)))
+    (assert-eq "spec exact context EOS remains pending" (list 1) (spec/specdecoderesult-tokens eos))
+    (assert-eq "spec exact context ends on EOS" 'stop (spec/specdecoderesult-finish-reason eos))))
+
 ;; Distinguish exactly zero mass from tiny positive mass and reject malformed distributions.
 (def test-zero-sum-residual () -> bool
   (let* ((p (list 0.1 0.3 0.4 0.2))
@@ -975,6 +997,7 @@
   (test-json-search-pruning)
   (test-json-closure-audit)
   (test-spec-greedy-and-kv)
+  (test-spec-bounded-context)
   (test-zero-sum-residual)
   (test-spec-stochastic-tv)
   "M9_SAMPLING_SPEC_ALL_PASSED")

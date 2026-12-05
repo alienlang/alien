@@ -231,13 +231,39 @@ static void test_crafted(void) {
                                         &has_pending) == AM_OK &&
            has_pending && pending_y == origin,
        "failed scroll turn retains durable pending logical scroll");
+  need(am_ios_host_send_scroll_provenance(
+           h, 2, 0, 1, new_incarnation, new_gen, new_jump, 1, origin + 1,
+           131072, 0, 0) == AM_IOS_ERR_STALE_EVENT &&
+           am_ios_host_get_scroll_state(h, 2, NULL, NULL, NULL, &pending_y,
+                                        &has_pending) == AM_OK &&
+           has_pending && pending_y == origin,
+       "out-of-order scroll cannot overwrite a newer pending sample");
+
+  /* A row-only frame update must still validate the unchanged list and
+   * retain its physical projection. */
+  int32_t projected = row->y_q4;
+  am_pw_begin(&w, p, 65536, false);
+  am_pw_frame(&w, 3, 12, 1, 4000, 65536);
+  am_pw_finish(&w, 0, 1, 3);
+  uint32_t before_row = m.mutation_calls;
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && !reset &&
+           m.mutation_calls == before_row && row->y_q4 == projected,
+       "row-only frame update validates the otherwise untouched list");
+  am_pw_begin(&w, p, 65536, false);
+  am_pw_frame(&w, 3, 12, 0, 4000, 65536);
+  am_pw_scroll_to(&w, 6, INT64_MAX, 1);
+  am_pw_finish(&w, 0, 1, 3);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && row->x_q4 == 12 &&
+           row->y_q4 == projected && am_mock_uikit_find(&m, 6)->scroll_y_q4 == 19000 &&
+           !memcmp(m.presentation[0].title_utf8, "Sheet", 5),
+       "row-only frame keeps projection, scroll target clamps, modal title survives");
 
   /* Dismissed presentation roots cannot be promoted to main root. */
   uint32_t role_mutations = m.mutation_calls;
   am_pw_begin(&w, p, 65536, false);
   am_pw_present_begin(&w, 0, 0);
   am_pw_set_root(&w, 8);
-  am_pw_finish(&w, 0, 1, 3);
+  am_pw_finish(&w, 0, 1, 4);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
            m.mutation_calls == role_mutations,
        "dismissed presentation root cross-role rejection");
@@ -245,7 +271,7 @@ static void test_crafted(void) {
   am_pw_begin(&w, p, 65536, false);
   am_pw_remove_child(&w, 1, 5);
   am_pw_set_root(&w, 5);
-  am_pw_finish(&w, 0, 1, 3);
+  am_pw_finish(&w, 0, 1, 4);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
            m.mutation_calls == role_mutations,
        "detached child cross-role rejection");
@@ -254,7 +280,7 @@ static void test_crafted(void) {
   am_pw_begin(&w, p, 65536, false);
   am_pw_present_begin(&w, 0, 0);
   am_pw_destroy(&w, 8);
-  am_pw_finish(&w, 0, 1, 3);
+  am_pw_finish(&w, 0, 1, 4);
   need(apply(h, p, w.len, 1, &reset) == AM_OK && m.presentation_depth == 0 &&
            !am_mock_uikit_find(&m, 8),
        "modal dismiss and destroy");
@@ -262,7 +288,7 @@ static void test_crafted(void) {
       m.mutation_calls;
   am_pw_begin(&w, p, 65536, false);
   am_pw_insert_child(&w, 2, 1, 2);
-  am_pw_finish(&w, 0, 1, 4);
+  am_pw_finish(&w, 0, 1, 5);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
            m.mutation_calls == mut,
        "cycle rejection");
@@ -343,6 +369,118 @@ static void test_faults(void) {
   puts("[PASS] Pass 2 fault rollback and destroy-inside-callback guard");
 }
 
+/* Use sparse, high-bit IDs and erase from the middle of the live vector. */
+static uint32_t sparse_id(uint32_t i) {
+  return UINT32_MAX - i * UINT32_C(1048573);
+}
+
+static int (*mock_frame)(void *, uint32_t, int32_t, int32_t, int32_t, int32_t);
+static int observe_frame(void *ctx, uint32_t id, int32_t x, int32_t y, int32_t w,
+                         int32_t h) {
+  AmMockUIKit *m = ctx;
+  AmIosHost *host = m->host_for_reentrant_destroy;
+  need(am_ios_host_live_count(host) == 49 && am_ios_host_frame_seq(host) == 1 &&
+           am_ios_host_root_id(host) == sparse_id(0),
+       "Pass 2 callbacks see only the committed shadow");
+  return mock_frame(ctx, id, x, y, w, h);
+}
+
+static void test_indexed_delta(void) {
+  uint8_t p[4096];
+  AmMockUIKit m;
+  am_mock_uikit_init(&m);
+  AMUIKitOps o = am_mock_uikit_ops();
+  mock_frame = o.set_frame;
+  o.set_frame = observe_frame;
+  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  need(h != NULL, "indexed host allocation");
+  m.host_for_reentrant_destroy = h;
+  AmPw w;
+  bool reset = false;
+  uint32_t parent = sparse_id(0), old_field = sparse_id(1), new_field = sparse_id(49);
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, parent, AM_VIEW_BOX);
+  am_pw_set_root(&w, parent);
+  for (uint32_t i = 1; i <= 48; ++i) {
+    am_pw_create(&w, sparse_id(i), i == 1 ? AM_VIEW_TEXT_FIELD : AM_VIEW_TEXT);
+    am_pw_insert_child(&w, parent, sparse_id(i), i - 1U);
+  }
+  am_pw_set_i32(&w, old_field, AM_PROP_FIELD_ID, 12345);
+  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && am_ios_host_live_count(h) == 49,
+       "indexed full reset with sparse IDs");
+
+  /* An invalid patch stages enough nodes to grow the vector halfway through
+   * staging a parent/child pair. The child array and live index must survive. */
+  uint32_t before = m.mutation_calls;
+  am_pw_begin(&w, p, sizeof(p), false);
+  for (uint32_t i = 2; i < 17; ++i)
+    am_pw_frame(&w, sparse_id(i), 0, 0, 100, 100);
+  am_pw_remove_child(&w, parent, sparse_id(17));
+  am_pw_destroy(&w, sparse_id(17));
+  am_pw_create(&w, new_field, AM_VIEW_TEXT_FIELD);
+  am_pw_set_i32(&w, new_field, AM_PROP_FIELD_ID, 12345);
+  am_pw_finish(&w, 0, 1, 2);
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_DUP_KEY && !reset &&
+           m.mutation_calls == before && am_ios_host_live_count(h) == 49,
+       "duplicate of untouched field rolls back the entire staged delta");
+
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, new_field, AM_VIEW_TEXT_FIELD);
+  am_pw_set_i32(&w, new_field, AM_PROP_FIELD_ID, 12345);
+  am_pw_set_i32(&w, new_field, AM_PROP_TEXT_REV, 1);
+  am_pw_set_str(&w, new_field, AM_PROP_TEXT, (const uint8_t *)"first", 5);
+  am_pw_set_str(&w, new_field, AM_PROP_TEXT, (const uint8_t *)"final", 5);
+  am_pw_remove_child(&w, parent, old_field);
+  am_pw_destroy(&w, old_field);
+  am_pw_remove_child(&w, parent, sparse_id(17));
+  am_pw_destroy(&w, sparse_id(17));
+  am_pw_insert_child(&w, parent, new_field, 0);
+  am_pw_frame(&w, sparse_id(48), 7, 9, 100, 100);
+  am_pw_finish(&w, 0, 1, 2);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && !reset &&
+           am_ios_host_live_count(h) == 48 && !am_mock_uikit_find(&m, old_field),
+       "destroyed identity can be reused and removals compact live slots");
+  const AmMockView *field = am_mock_uikit_find(&m, new_field);
+  need(field && field->text_len == 5 && !memcmp(field->text, "final", 5) &&
+           field->props[AM_PROP_TEXT_REV] == 1 && m.mutation_calls == before + 10,
+       "Pass 2 projects only the final TEXT/TEXT_REV pair");
+
+  /* A newly created node cannot change role after it has been attached. */
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, sparse_id(50), AM_VIEW_BOX);
+  am_pw_insert_child(&w, parent, sparse_id(50), 0);
+  am_pw_remove_child(&w, parent, sparse_id(50));
+  am_pw_set_root(&w, sparse_id(50));
+  am_pw_finish(&w, 0, 1, 3);
+  before = m.mutation_calls;
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
+           m.mutation_calls == before && !reset,
+       "same-frame child-to-root promotion rejected without callbacks");
+
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_set_str(&w, sparse_id(48), AM_PROP_TEXT, (const uint8_t *)"ok", 2);
+  am_pw_move_child(&w, parent, sparse_id(48), 0);
+  am_pw_finish(&w, 0, 1, 3);
+  m.fail_on_mutation_n = before + 2;
+  need(apply(h, p, w.len, 1, &reset) == AM_IOS_ERR_HOST_APPLY && reset &&
+           !m.live_count && !am_ios_host_live_count(h) && am_ios_host_frame_seq(h) == 2,
+       "incremental Pass 2 failure resets native and shadow without publishing");
+  before = m.mutation_calls;
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_finish(&w, 0, 1, 3);
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && m.mutation_calls == before,
+       "incremental updates barred until a full reset repairs the host");
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, parent, AM_VIEW_BOX);
+  am_pw_set_root(&w, parent);
+  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 2, 1);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && am_ios_host_live_count(h) == 1,
+       "recovery reset replaces the failed native frame");
+  am_ios_host_destroy(h);
+  puts("[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads");
+}
+
 int main(int argc, char **argv) {
   need(argc == 3, "usage: test_ios_smoke counter.ambc pulse_feed.ambc");
   test_counter(argv[1]);
@@ -350,6 +488,7 @@ int main(int argc, char **argv) {
   test_crafted();
   test_environment_and_thread_guards();
   test_faults();
+  test_indexed_delta();
   puts("[PASS] full iOS host-adapter smoke suite");
   return 0;
 }

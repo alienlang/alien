@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -179,6 +179,53 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alValues(xs ...any) []any { return xs }
+
+// Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
+// local
+func xarPjtrMFmtFields(fs any, ts any, dflt string, pfx string, sfx string, jsep string, acc XarStrlist) string {
+	if (fs == nil) {
+		if (alLen(jsep) == 0) {
+			return bytesConcat(reverse(acc))
+		} else {
+			return stringJoin(reverse(acc), jsep)
+		}
+	} else {
+		ty := func() any { if (alHead(ts) == nil) { return dflt }; return alHead(ts) }()
+		return xarPjtrMFmtFields(
+			alTail(fs),
+			alTail(ts),
+			dflt,
+			pfx,
+			sfx,
+			jsep,
+			alCons(alCat(pfx, alHead(fs), ": ", ty, sfx), acc),
+		)
+	}
+}
+
+// Emit rendered trait method signatures for Python, JS, TS, or Rust.
+// local
+func xarPjtrMTraitMethods(ms any, tyvar string, env any, stblTp any, lang string, kw any, acc XarStrlist) string {
+	if (ms == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		d := alHead(ms)
+		nm, ps, rt := xarTraitMethodSig(d, env, stblTp, lang, kw)
+		line := func() any {
+			if alEqual(lang, "py") {
+				return alCat("    def ", nm, "(self", func() any { if (alLen(ps) == 0) { return "" }; return alCat(", ", ps) }(), ")", func() any { if (rt == nil) { return "" }; return alCat(" -> ", rt) }(), ": ...\n")
+			} else if alEqual(lang, "js") {
+				return alCat(" * @property {(", ps, ") => ", func() any { if (rt == nil) { return "any" }; return rt }(), "} ", nm, "\n")
+			} else if alEqual(lang, "ts") {
+				return alCat("  ", nm, "(", ps, "): ", func() any { if (rt == nil) { return "unknown" }; return rt }(), ";\n")
+			} else {
+				sized := func() any { if alTruthy(xarTraitMethodNeedsSizedP(d, tyvar)) { return " where Self: Sized" }; return "" }()
+				return alCat("    fn ", nm, "(", ps, ") -> ", func() any { if (rt == nil) { return "Val" }; return rt }(), sized, ";\n")
+			}
+		}()
+		return xarPjtrMTraitMethods(alTail(ms), tyvar, env, stblTp, lang, kw, alCons(line, acc))
+	}
+}
 
 // Emit a rendered expression as a void statement, a `result = ...` contract binding, or a function
 // return expression.
@@ -1366,13 +1413,6 @@ func xarBindTypedParamsRest(ps any, isMacro any, env any, stbl any, lang any, ac
 	}
 }
 
-// Bind function parameters in lexical scope while collecting rendered types, parameter refinement
-// predicates, and `!unique` notes (discarding the variadic `&rest` flag).
-func xarBindTypedParamsEx(ps any, env any, stbl any, lang any, accN any, accT any, accP any, accU any) (any, any, any, any, any) {
-	nms, tys, _hr, preqs, uniqs, env2 := xarBindTypedParamsRest(ps, nil, env, stbl, lang, accN, accT, accP, accU)
-	return nms, tys, preqs, uniqs, env2
-}
-
 // Bind function parameters and return `(values param-names param-types has-rest new-env)` without
 // refinement or uniqueness lists (non-macro).
 func xarBindTypedParamsLoop(ps any, env any, stbl any, lang any, accN any, accT any) (any, any, any, any) {
@@ -1399,11 +1439,6 @@ func xarFmtPyParamsEx(pnames any, ptypes any, hasRest any, acc any) any {
 		entry := func() any { if (ty == nil) { return alCat(pfx, nm) }; return alCat(pfx, nm, ": ", ty) }()
 		return xarFmtPyParamsEx(alTail(pnames), alTail(ptypes), hasRest, alCons(entry, acc))
 	}
-}
-
-// Format Python function parameters without a variadic rest parameter.
-func xarFmtPyParams(pnames any, ptypes any, acc any) any {
-	return xarFmtPyParamsEx(pnames, ptypes, nil, acc)
 }
 
 // Format JavaScript function parameters, emitting `...name` for a trailing `&rest` parameter.
@@ -1472,11 +1507,6 @@ func xarFmtRustParamsEx(pnames any, ptypes any, hasRest any, acc any) any {
 		}()
 		return xarFmtRustParamsEx(alTail(pnames), alTail(ptypes), hasRest, alCons(alCat(nm, ": ", rt), acc))
 	}
-}
-
-// Format Rust function parameters, defaulting untyped parameters to `Val`.
-func xarFmtRustParams(pnames any, ptypes any, acc any) any {
-	return xarFmtRustParamsEx(pnames, ptypes, nil, acc)
 }
 
 // Extend a function's lexical scope with `result -> result` so `(ensures ...)` postconditions
@@ -1896,11 +1926,6 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 	return xarRenderDefunEnvEx(form, isLocal, nil, env0, stbl, lang)
 }
 
-// Render a top-level function definition using a fresh scope environment built from the symbol table.
-func xarRenderDefun(form any, isLocal any, stbl any, lang any) any {
-	return xarRenderDefunEnv(form, isLocal, xarEnvEmptyS(lang, stbl), stbl, lang)
-}
-
 // Sanitize struct/variant field names and render their optional gradual types within the active
 // scope.
 func xarPrepStructFieldsIn(fields any, env any, stbl any, lang any, kw any, accN any, accT any) (any, any) {
@@ -1912,12 +1937,6 @@ func xarPrepStructFieldsIn(fields any, env any, stbl any, lang any, kw any, accN
 		fty := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, kw, env, stbl) }; return nil }()
 		return xarPrepStructFieldsIn(alTail(fields), env, stbl, lang, kw, alCons(fnm, accN), alCons(fty, accT))
 	}
-}
-
-// Sanitize struct/variant field names and render their optional types without an enclosing module
-// scope.
-func xarPrepStructFields(fields any, stbl any, lang any, kw any, accN any, accT any) any {
-	return xarPrepStructFieldsIn(fields, nil, stbl, lang, kw, accN, accT)
 }
 
 // Convert generic type-parameter names into keyword-safe PascalCase identifiers (e.g. `a` -> `A`).
@@ -1947,7 +1966,7 @@ func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
 	)
 	fnames, ftypes := xarPrepStructFieldsIn(fields, env, stblTp, lang, kw, nil, nil)
 	if alEqual(lang, "py") {
-		flines := func() any { if (fnames == nil) { return "    pass\n" }; return xarPyStructFields(fnames, ftypes, nil) }()
+		flines := func() any { if (fnames == nil) { return "    pass\n" }; return xarPjtrMFmtFields(fnames, ftypes, "object", "    ", "\n", "", nil) }()
 		return alCat("@dataclass(frozen=True)\nclass ", cname, tgenPy, ":\n", flines, "\n")
 	} else if alEqual(lang, "js") {
 		tmpl := func() any { if (tvars == nil) { return "" }; return alCat("/** @template ", stringJoin(tvars, ", "), " */\n") }()
@@ -1955,22 +1974,11 @@ func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
 		assigns := xarJsStructAssigns(fnames, nil)
 		return alCat(tmpl, "class ", cname, " {\n  constructor(", args, ") {\n", assigns, "    Object.freeze(this);\n  }\n}\n\n")
 	} else if alEqual(lang, "ts") {
-		flines := xarTsStructFields(fnames, ftypes, nil)
+		flines := xarPjtrMFmtFields(fnames, ftypes, "unknown", "  readonly ", ";\n", "", nil)
 		return alCat("export interface ", cname, tgenBr, " {\n", flines, "}\n\n")
 	} else {
-		flines := xarRustStructFields(fnames, ftypes, nil)
+		flines := xarPjtrMFmtFields(fnames, ftypes, "Val", "    pub ", ",\n", "", nil)
 		return alCat("pub struct ", cname, tgenBr, " {\n", flines, "}\n\n", xarRustStructCtor(snameRaw, cname, tgenBr, fnames, ftypes, env, kw))
-	}
-}
-
-// Format `name: Type` parameters for a Rust struct constructor, defaulting untyped fields to `Val`
-// exactly as the struct's own fields do.
-func xarRustCtorParams(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return stringJoin(reverse(acc), ", ")
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "Val" }; return alHead(ts) }()
-		return xarRustCtorParams(alTail(fs), alTail(ts), alCons(alCat(alHead(fs), ": ", ty), acc))
 	}
 }
 
@@ -1981,13 +1989,8 @@ func xarRustStructCtor(snameRaw any, cname any, tgen any, fnames any, ftypes any
 	if (!(alGet(xarEnvRmap(env), makeRaw) == nil)) {
 		return ""
 	} else {
-		return alCat("pub fn ", xarSanitizeIdent(makeRaw, "rust", kw), tgen, "(", xarRustCtorParams(fnames, ftypes, nil), ") -> ", cname, tgen, " {\n", "    ", cname, " {", func() any { if (fnames == nil) { return "" }; return alCat(" ", stringJoin(fnames, ", "), " ") }(), "}\n}\n\n")
+		return alCat("pub fn ", xarSanitizeIdent(makeRaw, "rust", kw), tgen, "(", xarPjtrMFmtFields(fnames, ftypes, "Val", "", "", ", ", nil), ") -> ", cname, tgen, " {\n", "    ", cname, " {", func() any { if (fnames == nil) { return "" }; return alCat(" ", stringJoin(fnames, ", "), " ") }(), "}\n}\n\n")
 	}
-}
-
-// Render a top-level struct declaration using an empty scope environment backed by the symbol table.
-func xarRenderDefstruct(form any, stbl any, lang any) any {
-	return xarRenderDefstructEnv(form, xarEnvEmptyS(lang, stbl), stbl, lang)
 }
 
 // Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
@@ -2015,75 +2018,12 @@ func xarTraitDfltTy(lang string) string {
 	}
 }
 
-// Format the `name: Type` parameter list shared by Python, TypeScript, Rust and the JSDoc arrow form.
-func xarTraitParamsStr(pn any, pt any, dflt string, acc XarStrlist) string {
-	if (pn == nil) {
-		return stringJoin(reverse(acc), ", ")
-	} else {
-		return xarTraitParamsStr(
-			alTail(pn),
-			alTail(pt),
-			dflt,
-			alCons(alCat(alHead(pn), ": ", func() any { if (alHead(pt) == nil) { return dflt }; return alHead(pt) }()), acc),
-		)
-	}
-}
-
 // Render one trait method header into `(values name params-str ret-str)` under the trait's scoped
 // type variable, so every target formats the same resolved signature.
 func xarTraitMethodSig(d any, env any, stblTp any, lang any, kw any) (any, any, any) {
 	mraw, params, hasRet, ret := xarTraitMethodParts(d)
 	pn, pt := xarPrepStructFieldsIn(params, env, stblTp, lang, kw, nil, nil)
-	return xarSanitizeIdent(mraw, lang, kw), xarTraitParamsStr(pn, pt, xarTraitDfltTy(lang), nil), func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, lang, kw, env, stblTp) }; return nil }()
-}
-
-// Emit the trait method stubs of a `Protocol` class, which keep the declared types visible to type
-// checkers while the real work stays in each impl.
-func xarTraitPyMethods(ms any, env any, stblTp any, kw any, acc XarStrlist) string {
-	if (ms == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		nm, ps, rt := xarTraitMethodSig(alHead(ms), env, stblTp, "py", kw)
-		return xarTraitPyMethods(
-			alTail(ms),
-			env,
-			stblTp,
-			kw,
-			alCons(alCat("    def ", nm, "(self", func() any { if (alLen(ps) == 0) { return "" }; return alCat(", ", ps) }(), ")", func() any { if (rt == nil) { return "" }; return alCat(" -> ", rt) }(), ": ...\n"), acc),
-		)
-	}
-}
-
-// Emit one `@property` JSDoc line per trait method, the JavaScript view of a trait's method set.
-func xarTraitJsMethods(ms any, env any, stblTp any, kw any, acc XarStrlist) string {
-	if (ms == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		nm, ps, rt := xarTraitMethodSig(alHead(ms), env, stblTp, "js", kw)
-		return xarTraitJsMethods(
-			alTail(ms),
-			env,
-			stblTp,
-			kw,
-			alCons(alCat(" * @property {(", ps, ") => ", func() any { if (rt == nil) { return "any" }; return rt }(), "} ", nm, "\n"), acc),
-		)
-	}
-}
-
-// Emit the TypeScript interface members of a trait.
-func xarTraitTsMethods(ms any, env any, stblTp any, kw any, acc XarStrlist) string {
-	if (ms == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		nm, ps, rt := xarTraitMethodSig(alHead(ms), env, stblTp, "ts", kw)
-		return xarTraitTsMethods(
-			alTail(ms),
-			env,
-			stblTp,
-			kw,
-			alCons(alCat("  ", nm, "(", ps, "): ", func() any { if (rt == nil) { return "unknown" }; return rt }(), ";\n"), acc),
-		)
-	}
+	return xarSanitizeIdent(mraw, lang, kw), xarPjtrMFmtFields(pn, pt, xarTraitDfltTy(lang), "", "", ", ", nil), func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, lang, kw, env, stblTp) }; return nil }()
 }
 
 // Check whether any expression in a proper list mentions `tyvar` inside a compound type.
@@ -2165,26 +2105,6 @@ func xarTraitMethodNeedsSizedP(d any, tyvar string) bool {
 			func() any {
 				return alAnd(hasRet, func() any { return xarTyMentionsSymNestedP(ret, tyvar, true) })
 			},
-		)
-	}
-}
-
-// Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
-// body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
-func xarTraitRustMethods(ms any, tyvar string, env any, stblTp any, kw any, acc XarStrlist) string {
-	if (ms == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		d := alHead(ms)
-		nm, ps, rt := xarTraitMethodSig(d, env, stblTp, "rust", kw)
-		sized := func() any { if alTruthy(xarTraitMethodNeedsSizedP(d, tyvar)) { return " where Self: Sized" }; return "" }()
-		return xarTraitRustMethods(
-			alTail(ms),
-			tyvar,
-			env,
-			stblTp,
-			kw,
-			alCons(alCat("    fn ", nm, "(", ps, ") -> ", func() any { if (rt == nil) { return "Val" }; return rt }(), sized, ";\n"), acc),
 		)
 	}
 }
@@ -2300,15 +2220,14 @@ func xarRenderTraitEnv(f any, env any, stbl any, lang any) any {
 	ms := xarTraitMethods(f)
 	note := xarSanitizeComment(xarTraitNote(tname), true)
 	stblTp, tv := xarTraitTpStbl(tyvar, lang, kw, stbl)
+	body := xarPjtrMTraitMethods(ms, tyvar, env, stblTp, lang, kw, nil)
 	if alEqual(lang, "py") {
-		body := xarTraitPyMethods(ms, env, stblTp, kw, nil)
 		return alCat("# ", note, "\n", "class ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "(Protocol):\n", func() any { if (alLen(body) == 0) { return "    pass\n" }; return body }(), "\n")
 	} else if alEqual(lang, "js") {
-		return alCat("/**\n * ", note, "\n", func() any { if alEqual(tv, "") { return "" }; return alCat(" * @template ", tv, "\n") }(), " * @typedef {Object} ", tname, "\n", xarTraitJsMethods(ms, env, stblTp, kw, nil), " */\n\n")
+		return alCat("/**\n * ", note, "\n", func() any { if alEqual(tv, "") { return "" }; return alCat(" * @template ", tv, "\n") }(), " * @typedef {Object} ", tname, "\n", body, " */\n\n")
 	} else if alEqual(lang, "ts") {
-		return alCat("/** ", note, " */\n", "export interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, " = unknown>") }(), " {\n", xarTraitTsMethods(ms, env, stblTp, kw, nil), "}\n\n")
+		return alCat("/** ", note, " */\n", "export interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, " = unknown>") }(), " {\n", body, "}\n\n")
 	} else {
-		body := xarTraitRustMethods(ms, tyvar, env, stblTp, kw, nil)
 		return alCat("// ", note, "\n", "pub trait ", tname, " {\n", body, "}\n\n")
 	}
 }
@@ -2754,24 +2673,22 @@ func xarImplTypeTestEx(tlab string, vlen int64, elem string, vn string, lang str
 	vraws := func() any { if (tkey == nil) { return nil }; return alGet(stbl, alCat("__adt_vraws_", tkey)) }()
 	isStruct := ((!(tkey == nil)) && alHas(stbl, alCat("__is_struct_", tkey)))
 	if alEqual(lang, "py") {
-		if alEqual(tlab, "bool") {
-			return alCat("(", vn, " is None or isinstance(", vn, ", bool))")
-		} else if alEqual(tlab, "i64") {
-			return alCat("isinstance(", vn, ", int) and not isinstance(", vn, ", bool)")
-		} else if alEqual(tlab, "f64") {
-			return alCat("isinstance(", vn, ", float)")
-		} else if alEqual(tlab, "str") {
-			return alCat("isinstance(", vn, ", str)")
-		} else if alEqual(tlab, "sym") {
-			return alCat("isinstance(", vn, ", _AlSym)")
-		} else if (alEqual(tlab, "f64-vec") || alEqual(tlab, "f32-vec")) {
+		if alTruthy(xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) {
+			return xarPjtrMStrCase(
+				tlab,
+				"bool"(alCat("(", vn, " is None or isinstance(", vn, ", bool))")),
+				"i64"(alCat("isinstance(", vn, ", int) and not isinstance(", vn, ", bool)")),
+				"f64"(alCat("isinstance(", vn, ", float)")),
+				"str"(alCat("isinstance(", vn, ", str)")),
+				"sym"(alCat("isinstance(", vn, ", _AlSym)")),
+				else_(alCat("isinstance(", vn, ", dict)")),
+			)
+		} else if alTruthy(xarPjtrMStrIn(tlab, "f64-vec", "f32-vec")) {
 			return xarPyElemGuard(xarImplLenGuard(alCat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, "f64")
-		} else if (alEqual(tlab, "i64-vec") || alEqual(tlab, "i32-vec") || alEqual(tlab, "u8-vec")) {
+		} else if alTruthy(xarPjtrMStrIn(tlab, "i64-vec", "i32-vec", "u8-vec")) {
 			return xarPyElemGuard(xarImplLenGuard(alCat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, "i64")
-		} else if (alEqual(tlab, "list") || alEqual(tlab, "vec") || alEqual(tlab, "pvec")) {
+		} else if alTruthy(xarPjtrMStrIn(tlab, "list", "vec", "pvec")) {
 			return xarPyElemGuard(xarImplLenGuard(alCat("isinstance(", vn, ", list)"), vn, vlen, "py"), vn, elem)
-		} else if alEqual(tlab, "map") {
-			return alCat("isinstance(", vn, ", dict)")
 		} else if (!(vraws == nil)) {
 			tmod := xarTkeyMod(tkey, stbl)
 			cls := xarPyAdtVariantNames(vraws, tmod, env, stbl, kw, nil)
@@ -2787,31 +2704,27 @@ func xarImplTypeTestEx(tlab string, vlen int64, elem string, vn string, lang str
 		} else {
 			return ""
 		}
-	} else if alEqual(tlab, "bool") {
-		return alCat("(", vn, " === null || typeof ", vn, " === \"boolean\")")
-	} else if alEqual(tlab, "i64") {
-		return alCat("typeof ", vn, " === \"bigint\"")
-	} else if alEqual(tlab, "f64") {
-		return alCat("typeof ", vn, " === \"number\"")
-	} else if alEqual(tlab, "str") {
-		return alCat("typeof ", vn, " === \"string\"")
-	} else if alEqual(tlab, "sym") {
-		return alCat("typeof ", vn, " === \"symbol\"")
-	} else if alEqual(tlab, "f64-vec") {
-		return xarImplLenGuard(alCat(vn, " instanceof Float64Array"), vn, vlen, lang)
-	} else if alEqual(tlab, "f32-vec") {
-		return xarImplLenGuard(alCat(vn, " instanceof Float32Array"), vn, vlen, lang)
-	} else if alEqual(tlab, "i32-vec") {
-		return xarImplLenGuard(alCat(vn, " instanceof Int32Array"), vn, vlen, lang)
-	} else if alEqual(tlab, "u8-vec") {
-		return xarImplLenGuard(alCat(vn, " instanceof Uint8Array"), vn, vlen, lang)
-	} else if (alEqual(tlab, "i64-vec") ||
-		alEqual(tlab, "list") ||
-		alEqual(tlab, "vec") ||
-		alEqual(tlab, "pvec")) {
+	} else if alTruthy(xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) {
+		return xarPjtrMStrCase(
+			tlab,
+			"bool"(alCat("(", vn, " === null || typeof ", vn, " === \"boolean\")")),
+			"i64"(alCat("typeof ", vn, " === \"bigint\"")),
+			"f64"(alCat("typeof ", vn, " === \"number\"")),
+			"str"(alCat("typeof ", vn, " === \"string\"")),
+			"sym"(alCat("typeof ", vn, " === \"symbol\"")),
+			else_(alCat(vn, " instanceof Map")),
+		)
+	} else if alTruthy(xarPjtrMStrIn(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec")) {
+		ct := xarPjtrMStrCase(
+			tlab,
+			"f64-vec"("Float64Array"),
+			"f32-vec"("Float32Array"),
+			"i32-vec"("Int32Array"),
+			else_("Uint8Array"),
+		)
+		return xarImplLenGuard(alCat(vn, " instanceof ", ct), vn, vlen, lang)
+	} else if alTruthy(xarPjtrMStrIn(tlab, "i64-vec", "list", "vec", "pvec")) {
 		return xarImplLenGuard(alCat("Array.isArray(", vn, ")"), vn, vlen, lang)
-	} else if alEqual(tlab, "map") {
-		return alCat(vn, " instanceof Map")
 	} else if (!(vraws == nil)) {
 		tmod := xarTkeyMod(tkey, stbl)
 		dtag := alMapGetOr(stbl, alCat("__adt_dtag_", tkey), "tag")
@@ -3222,7 +3135,7 @@ func xarRustGenericForwarder(mlow string, decl any, tf any, tlow string, env any
 	return alCat("// ", xarSanitizeComment(
 		alCat("Alien resolves trait method ", mlow, " statically; this view forwards through the trait bound."),
 		true,
-	), "\n", "pub fn ", nm, "<", tv, ": ", tname, ">(", xarTraitParamsStr(pn, pt, "Val", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stblTp) }; return "Val" }(), " {\n    ", tv, "::", nm, "(", stringJoin(pn, ", "), ")\n}\n\n")
+	), "\n", "pub fn ", nm, "<", tv, ": ", tname, ">(", xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stblTp) }; return "Val" }(), " {\n    ", tv, "::", nm, "(", stringJoin(pn, ", "), ")\n}\n\n")
 }
 
 // Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
@@ -3246,7 +3159,7 @@ func xarRustConcreteForwarder(mlow string, impl any, env any, stbl any, kw any) 
 	return alCat("// ", xarSanitizeComment(
 		alCat("Alien resolves trait method ", mlow, " statically; this view forwards to the single impl."),
 		true,
-	), "\n", "pub fn ", nm, "(", xarTraitParamsStr(pn, pt, "Val", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stbl) }; return "Val" }(), " {\n    ", target, "(", stringJoin(pn, ", "), ")\n}\n\n")
+	), "\n", "pub fn ", nm, "(", xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stbl) }; return "Val" }(), " {\n    ", target, "(", stringJoin(pn, ", "), ")\n}\n\n")
 }
 
 // Monomorphic Rust forwarders for one trait, emitted beside its last impl.
@@ -3320,20 +3233,6 @@ func xarRenderImplEnv(f any, env any, stbl any, lang any) any {
 	}
 }
 
-// Format typed Python dataclass field lines, defaulting untyped fields to `object`.
-func xarPyStructFields(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "object" }; return alHead(ts) }()
-		return xarPyStructFields(
-			alTail(fs),
-			alTail(ts),
-			alCons(alCat("    ", alHead(fs), ": ", ty, "\n"), acc),
-		)
-	}
-}
-
 // Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 func xarJsStructAssigns(fs any, acc any) any {
 	if (fs == nil) {
@@ -3342,35 +3241,6 @@ func xarJsStructAssigns(fs any, acc any) any {
 		return xarJsStructAssigns(
 			alTail(fs),
 			alCons(alCat("    this.", alHead(fs), " = ", alHead(fs), ";\n"), acc),
-		)
-	}
-}
-
-// Format `readonly field: Type;` interface members for TypeScript structs, defaulting untyped fields
-// to `unknown`.
-func xarTsStructFields(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "unknown" }; return alHead(ts) }()
-		return xarTsStructFields(
-			alTail(fs),
-			alTail(ts),
-			alCons(alCat("  readonly ", alHead(fs), ": ", ty, ";\n"), acc),
-		)
-	}
-}
-
-// Format `pub field: Type,` struct fields for Rust, defaulting untyped fields to `Val`.
-func xarRustStructFields(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "Val" }; return alHead(ts) }()
-		return xarRustStructFields(
-			alTail(fs),
-			alTail(ts),
-			alCons(alCat("    pub ", alHead(fs), ": ", ty, ",\n"), acc),
 		)
 	}
 }
@@ -3428,32 +3298,6 @@ func xarPrepDataFieldsIn(fields any, env any, stbl any, lang any, kw any, tlow a
 	}
 }
 
-// Prepare ADT variant fields without an enclosing module scope.
-func xarPrepDataFields(fields any, stbl any, lang any, kw any, tlow any, accN any, accT any, accRt any) any {
-	return xarPrepDataFieldsIn(fields, nil, stbl, lang, kw, tlow, accN, accT, accRt)
-}
-
-// Format TypeScript variant payload fields (`field: Type; ...`) inside a tagged-union object type.
-func xarTsDataFields(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return stringJoin(reverse(acc), "; ")
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "unknown" }; return alHead(ts) }()
-		return xarTsDataFields(alTail(fs), alTail(ts), alCons(alCat(alHead(fs), ": ", ty), acc))
-	}
-}
-
-// Format JS JSDoc `@typedef` variant payload fields (`field: Type, ...`), defaulting untyped fields
-// to `*`.
-func xarJsDataFields(fs any, ts any, acc any) any {
-	if (fs == nil) {
-		return stringJoin(reverse(acc), ", ")
-	} else {
-		ty := func() any { if (alHead(ts) == nil) { return "*" }; return alHead(ts) }()
-		return xarJsDataFields(alTail(fs), alTail(ts), alCons(alCat(alHead(fs), ": ", ty), acc))
-	}
-}
-
 // Emit a JSDoc `/** ... */` signature comment for a JS ADT variant constructor function.
 func xarJsDataJsdoc(fs any, ts any, retTy any, tvars any, acc any) any {
 	if (fs == nil) {
@@ -3508,7 +3352,7 @@ func xarRenderDataPyIn(variants any, env any, tname any, tlow any, tvars any, st
 		cname := xarLookupPascalIn(vraw, env, stbl, kw, "py")
 		fields := func() any { if pairp(v) { return alTail(v) }; return nil }()
 		fnames, ftypes, _rtypes := xarPrepDataFieldsIn(fields, env, stbl, "py", kw, tlow, nil, nil, nil)
-		flines := func() any { if (fnames == nil) { return "    pass\n" }; return xarPyStructFields(fnames, ftypes, nil) }()
+		flines := func() any { if (fnames == nil) { return "    pass\n" }; return xarPjtrMFmtFields(fnames, ftypes, "object", "    ", "\n", "", nil) }()
 		cls := alCat("@dataclass(frozen=True)\nclass ", cname, clsGen, ":\n", flines, "\n")
 		return xarRenderDataPyIn(
 			alTail(variants),
@@ -3522,11 +3366,6 @@ func xarRenderDataPyIn(variants any, env any, tname any, tlow any, tvars any, st
 			alCons(alCat(cname, aliasGen), accNm),
 		)
 	}
-}
-
-// Top-level wrapper rendering an ADT to Python dataclasses and union alias without a module scope.
-func xarRenderDataPy(variants any, tname any, tlow any, tvars any, stbl any, kw any, accCls any, accNm any) any {
-	return xarRenderDataPyIn(variants, nil, tname, tlow, tvars, stbl, kw, accCls, accNm)
 }
 
 // Render an ADT as a `#[derive(Debug, Clone, PartialEq)] pub enum` with `Box<T>` on recursive fields.
@@ -3545,11 +3384,6 @@ func xarRenderDataRustIn(variants any, env any, tname any, tlow any, tvars any, 
 	}
 }
 
-// Top-level wrapper rendering an ADT to a Rust enum without a module scope.
-func xarRenderDataRust(variants any, tname any, tlow any, tvars any, stbl any, kw any, acc any) any {
-	return xarRenderDataRustIn(variants, nil, tname, tlow, tvars, stbl, kw, acc)
-}
-
 // Render an ADT as a discriminated TypeScript union type plus exported constructor functions using
 // the collision-free tag.
 func xarRenderDataTsIn(variants any, env any, tname any, tlow any, tvars any, stbl any, kw any, dtag any, accTy any, accFn any) any {
@@ -3563,7 +3397,7 @@ func xarRenderDataTsIn(variants any, env any, tname any, tlow any, tvars any, st
 		cname := xarLookupPascalIn(vraw, env, stbl, kw, "ts")
 		fields := func() any { if pairp(v) { return alTail(v) }; return nil }()
 		fnames, ftypes, _rt := xarPrepDataFieldsIn(fields, env, stbl, "ts", kw, tlow, nil, nil, nil)
-		vty := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\"; ", xarTsDataFields(fnames, ftypes, nil), " }") }()
+		vty := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\"; ", xarPjtrMFmtFields(fnames, ftypes, "unknown", "", "", "; ", nil), " }") }()
 		fparams := xarFmtTsParams(fnames, ftypes, nil)
 		retObj := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\", ", stringJoin(fnames, ", "), " }") }()
 		fn := alCat("export function ", cname, tgen, "(", fparams, "): ", tname, tgen, " { return ", retObj, "; }\n")
@@ -3580,11 +3414,6 @@ func xarRenderDataTsIn(variants any, env any, tname any, tlow any, tvars any, st
 			alCons(fn, accFn),
 		)
 	}
-}
-
-// Top-level wrapper rendering an ADT to TypeScript without a module scope.
-func xarRenderDataTs(variants any, tname any, tlow any, tvars any, stbl any, kw any, dtag any, accTy any, accFn any) any {
-	return xarRenderDataTsIn(variants, nil, tname, tlow, tvars, stbl, kw, dtag, accTy, accFn)
 }
 
 // Render an ADT as a JSDoc `@typedef` tagged union plus constructor functions using the
@@ -3604,7 +3433,7 @@ func xarRenderDataJsIn(variants any, env any, tname any, tlow any, tvars any, st
 		cname := xarLookupPascalIn(vraw, env, stbl, kw, "js")
 		fields := func() any { if pairp(v) { return alTail(v) }; return nil }()
 		fnames, ftypes, _rt := xarPrepDataFieldsIn(fields, env, stbl, "js", kw, tlow, nil, nil, nil)
-		vty := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\", ", xarJsDataFields(fnames, ftypes, nil), " }") }()
+		vty := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\", ", xarPjtrMFmtFields(fnames, ftypes, "*", "", "", ", ", nil), " }") }()
 		jsdoc := xarJsDataJsdoc(fnames, ftypes, retT, tvars, nil)
 		fparams := stringJoin(fnames, ", ")
 		retObj := func() any { if (fnames == nil) { return alCat("{ ", dtag, ": \"", cname, "\" }") }; return alCat("{ ", dtag, ": \"", cname, "\", ", stringJoin(fnames, ", "), " }") }()
@@ -3622,11 +3451,6 @@ func xarRenderDataJsIn(variants any, env any, tname any, tlow any, tvars any, st
 			alCons(fn, accFn),
 		)
 	}
-}
-
-// Top-level wrapper rendering an ADT to JavaScript without a module scope.
-func xarRenderDataJs(variants any, tname any, tlow any, tvars any, stbl any, kw any, dtag any, accTy any, accFn any) any {
-	return xarRenderDataJsIn(variants, nil, tname, tlow, tvars, stbl, kw, dtag, accTy, accFn)
 }
 
 // Dispatch a `(data ...)` ADT declaration to Python, JS, TS, or Rust using its precomputed
@@ -3652,11 +3476,6 @@ func xarRenderDataEnv(form any, env any, stbl any, lang any) any {
 	} else {
 		return xarRenderDataRustIn(variants, env, tname, tlow, tvars, stblTp, kw, nil)
 	}
-}
-
-// Top-level wrapper rendering a `(data ...)` declaration using a fresh scope environment.
-func xarRenderData(form any, stbl any, lang any) any {
-	return xarRenderDataEnv(form, xarEnvEmptyS(lang, stbl), stbl, lang)
 }
 
 // Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` alias declaration across
@@ -3875,11 +3694,6 @@ func xarRenderImportIn(args any, lang any, stbl any) any {
 			}
 		}
 	}
-}
-
-// Render an `(import ...)` form without an inline-module symbol table.
-func xarRenderImport(args any, lang any) any {
-	return xarRenderImportIn(args, lang, nil)
 }
 
 // Wrap a rendered module body in nested `pub mod seg { ... }` blocks for dotted module paths in Rust.
@@ -4771,11 +4585,6 @@ func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docma
 	}
 }
 
-// Render a single top-level form using a fresh scope environment backed by the symbol table.
-func xarRenderTopForm(f any, stbl any, lang any) any {
-	return xarRenderTopFormEnv(f, xarEnvEmptyS(lang, stbl), stbl, lang, nil, map[any]any{}, "", 0)
-}
-
 // Render a sequence of top-level or module forms while threading `(import ...)` scope updates,
 // TypeScript ES import hoisting/deduplication, Rust top-level statement wrapping, and `--annotate`.
 func xarRenderTopLoopEnvFull(forms any, stbl any, lang any, annotate any, env any, docmap any, docPfx any, idx any, seen any, rustTops any, acc any) any {
@@ -4924,21 +4733,6 @@ func xarRenderTopLoopEnv(forms any, stbl any, lang any, annotate any, env any, d
 		docPfx,
 		idx,
 		map[any]any{},
-		acc,
-	)
-}
-
-// Render a program's top-level forms after seeding top-level definition names into the initial scope.
-func xarRenderTopLoop(forms any, stbl any, lang any, annotate any, acc any) any {
-	return xarRenderTopLoopEnv(
-		forms,
-		stbl,
-		lang,
-		annotate,
-		xarEnvSeedTopDefs(forms, xarEnvEmptyS(lang, stbl), lang),
-		map[any]any{},
-		"",
-		0,
 		acc,
 	)
 }

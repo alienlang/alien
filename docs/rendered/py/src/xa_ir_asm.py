@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 405 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 411 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6220,6 +6220,51 @@ def xa_obj_unpack_chunks_loop(xs, acc):
         ch = head(xs)
         return xa_obj_unpack_chunks_loop(tail(xs), (xa_obj_unpack_str(ch, 0, al_len(ch), acc) if stringp(ch) else (xa_obj_unpack_zeros((0 - ch), acc) if (ch < 0) else xa_obj_unpack_pk(ch, (ch >> 56), acc))))
 
+# Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
+# local
+def xa_obj_zero_str_loop(n, zeros):
+    sz = al_len(zeros)
+    left = al_wrap((n - sz))
+    if al_num_eq(left, 0):
+        return zeros
+    elif (left < 0):
+        return al_sub(zeros, 0, n)
+    elif (left < sz):
+        return (zeros + al_sub(zeros, 0, left))
+    else:
+        return xa_obj_zero_str_loop(n, (zeros + zeros))
+
+# Decode one raw-encoder chunk without exploding its packed bytes into individual cells.
+# local
+def xa_obj_chunk_str(ch):
+    if stringp(ch):
+        return ch
+    elif (ch < 0):
+        return xa_obj_zero_str_loop(al_wrap((0 - ch)), bytes_u64(0))
+    else:
+        n = (ch >> 56)
+        __xar_case_k = n
+        if al_equal(__xar_case_k, 1):
+            return bytes_byte((ch & 255))
+        elif al_equal(__xar_case_k, 4):
+            return bytes_u32((ch & 4294967295))
+        else:
+            return al_sub(bytes_u64(ch), 0, n)
+
+# Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy.
+# local
+def xa_obj_chunks_str_loop(xs, blk, nblk, done):
+    if (xs is None):
+        return bytes_concat((done if (blk is None) else cons(bytes_concat(blk), done)))
+    elif (nblk >= 1024):
+        return xa_obj_chunks_str_loop(xs, None, 0, cons(bytes_concat(blk), done))
+    else:
+        return xa_obj_chunks_str_loop(tail(xs), cons(xa_obj_chunk_str(head(xs)), blk), al_wrap((nblk + 1)), done)
+
+# Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
+def xa_obj_chunks_str(xs):
+    return xa_obj_chunks_str_loop(xs, None, 0, None)
+
 # Return true when label string starts with '.' (compiler-internal basic-block label).
 def xa_obj_dot_lbl_p(s):
     return (stringp(s) and (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 46))))
@@ -6281,7 +6326,7 @@ def xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m):
 # RIP and external PLT32 relocs.
 def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
     if (insts is None):
-        return cons(reverse(bytes_acc), reverse(rels_acc))
+        return cons(bytes_acc, reverse(rels_acc))
     else:
         ins = head(insts)
         op = head(ins)
@@ -6327,7 +6372,7 @@ def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, r
 # Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 def xa_obj_x64_pass2_data(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
     if (insts is None):
-        return cons(reverse(bytes_acc), reverse(rels_acc))
+        return cons(bytes_acc, reverse(rels_acc))
     else:
         ins = head(insts)
         op = head(ins)
@@ -6413,8 +6458,17 @@ def xa_obj_x64_apply_sym_names(syms, name_m, acc):
         hit = (None if (name_m is None) else name_m.get(nth(0, s)))
         return xa_obj_x64_apply_sym_names(tail(syms), name_m, cons(([nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), hit] if stringp(hit) else s), acc))
 
-# Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
-def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
+# Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
+# local
+def xa_obj_x64_section_payload(chunks, flat_p):
+    if al_truthy(flat_p):
+        return xa_obj_chunks_str(chunks)
+    else:
+        return xa_obj_unpack_chunks_loop(reverse(chunks), None)
+
+# Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
+# local
+def xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p):
     ncode = xa_norm_insts(code_insts)
     ndata = xa_norm_insts(data_insts)
     cp1 = xa_obj_x64_pass1(ncode, 0, {}, None)
@@ -6444,9 +6498,9 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
     sym_m = xa_obj_x64_sym_map(local_defs, {})
     gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
     cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None)
-    text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None)
+    text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p)
     dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
-    data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None)
+    data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p)
     tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, {}, None, None)
     dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None)
     trelocs = nth(0, tmap)
@@ -6471,6 +6525,10 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
         gdefs_resolved,
         ext_syms
     ]
+
+# Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
+def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
+    return xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, None)
 
 # Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
 def xa_enc_r15op_raw(opc, r, off, acc):
@@ -6540,7 +6598,7 @@ def xa_obj_x64_pass1_opts(insts, pos, lmap, rev_ord, tc_r15_p):
 # are resolved in place).
 def xa_obj_x64_pass2_code_opts(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc, tc_r15_p, win64_p):
     if (insts is None):
-        return cons(reverse(bytes_acc), reverse(rels_acc))
+        return cons(bytes_acc, reverse(rels_acc))
     else:
         ins = head(insts)
         op = head(ins)
@@ -6841,12 +6899,13 @@ def xa_obj_x64_win64_probe_expand(insts, acc):
         else:
             return xa_obj_x64_win64_probe_expand(tail(insts), cons(ins, acc))
 
-# Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+# Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 def xa_emit_x64_obj_bundle_opts(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
     tc_r15_p = al_bool((not (xa_obj_x64_opt_get(opts, sym("tc-r15"), None) is None)))
     win64_p = al_bool((not (xa_obj_x64_opt_get(opts, sym("win64"), None) is None)))
+    flat_p = al_bool((not (assoc(sym("target"), opts) is None)))
     if ((not al_truthy(tc_r15_p)) and (not al_truthy(win64_p))):
-        return xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
+        return xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p)
     else:
         ncode0 = xa_norm_insts(code_insts)
         ncode = (xa_obj_x64_win64_probe_expand(ncode0, None) if al_truthy(win64_p) else ncode0)
@@ -6876,10 +6935,10 @@ def xa_emit_x64_obj_bundle_opts(code_insts, data_insts, bss_size, global_defs, e
         sym_m = xa_obj_x64_sym_map(local_defs, {})
         gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
         cp2 = xa_obj_x64_pass2_code_opts(ncode, 0, text_m, data_m, bss_m, ext_m, None, None, tc_r15_p, win64_p)
-        text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None)
+        text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p)
         trelocs = tail(cp2)
         dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
-        data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None)
+        data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p)
         drelocs = tail(dp2)
         lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
         lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")

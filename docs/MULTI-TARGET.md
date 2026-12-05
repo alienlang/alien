@@ -13,8 +13,8 @@ Alien emits standalone, static Linux ELF64 executables by default. It also emits
 | `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking; rejects `--out-elf`, `--safe-jit`, `--acr` |
 | `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
 | `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
-| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only; no `!exec`, `!actors`, or `!jit` |
-| `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only; no `!exec`, `!actors`, or `!jit` |
+| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
+| `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
 | `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `COFF64` | *(none)* | `.obj` for host linking with the Win64 ABI; no `--out-elf` |
 | `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; no native link step |
 | `wasm32-wasi` | `wasm32-wasip1` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks |
@@ -51,6 +51,8 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 **Linux host linking contract:** Linux `--out-obj --lib` objects and `.a` archives call standard POSIX `pthread_*` and `getauxval` symbols for thread-local GC contexts and stack-limit probing. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
 **Android runtime contract:** Android objects make system calls directly through the Linux kernel ABI, but every runtime thread (the `par-let` / `pmap-vec` / `pfold` / `future` worker pool) is a joinable Bionic `pthread_create` thread with an 8 MiB stack, entered through a machine-level start trampoline. `alien_lib_shutdown()` stops and `pthread_join`s every pool worker before it returns `0`, so no worker is left running library code when the host calls `dlclose()`. The trampoline never writes `TPIDR_EL0` on AArch64 and never touches `%gs`, FSGSBASE or `arch_prctl` on x86-64 (`tc-r15`), so app seccomp policy and Bionic TLS stay intact. If `pthread_create` fails for the first worker, the pool falls back to running every task on the calling thread. All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26, so no `-pthread` flag is needed. Link with NDK clang (for example `aarch64-linux-android26-clang -shared -fPIC ... -llog`). Pass `-Wl,-z,max-page-size=16384` for 16 KiB page-size devices. [`tests/multi_target/android_ndk_test.aln`](../tests/multi_target/android_ndk_test.aln) links and audits real NDK builds and runs static Bionic builds on the host.
+
+**Android actors and `--acr`:** `!actors` is allowed on both Android triples (only `!exec` and `!jit` are denied). Stock actors and node threads are Bionic `pthread_create` threads on pthread-owned 8 MiB stacks; while a library is initialized they stay joinable, so `alien_lib_shutdown()` wakes parked actors, waits for them and joins them before it returns `0`. `--acr --out-obj` (exe or `--lib`) builds an ELF64 object with the ACR green-actor runtime on the Linux `epoll` reactor over raw syscalls (`epoll_create1`, `epoll_ctl`, `epoll_pwait`, `eventfd2`, `accept4`, `futex`, ...). Every scheduler worker, reactor, dirty-I/O, control and node thread starts through Bionic `pthread_create` and the same start trampoline; the AArch64 context switch only moves `x28` (it never writes `TPIDR_EL0` or touches `x18`) and the x86-64 one installs the incoming TC with `mov r15, rdx` (`tc-r15`, no `%gs`, FSGSBASE or `arch_prctl`). Android objects never issue `statx` (`newfstatat` only), `io_uring_*` or `epoll_pwait2` (the stubs return `-ENOSYS`), or a raw `clone`. ACR threads are detached and live for the process, so in an `--acr --lib` build `alien_lib_shutdown()` returns `0` while no ACR thread has started and fails closed with `-1` (`EBUSY`) afterwards; the host must then keep the library loaded instead of calling `dlclose()`. Build with `build/alien --target aarch64-linux-android --acr --lib-dir lib --file app.aln --out-obj app.o` and link with NDK clang as above (`--acr-coop`, `--acr-rt-qos`, `--acr-workers` and header emission stay stock-only; set `ALIEN_ACR_WORKERS` in the process instead). [`tests/multi_target/android/AlienBridge.java`](../tests/multi_target/android/AlienBridge.java) is the Java side of the JNI fixture: the suite runs it on the host JVM and dexes it with `d8` for ART (`dalvikvm -Djava.library.path=. -cp AlienBridge.dex com.example.AlienBridge`).
 
 ## 3. C-ABI Language Surface: `export-c`, `extern-c`, and `!ffi`
 
@@ -190,6 +192,18 @@ build/alien-run --lib-dir lib tools/scripts/build-xcframework.aln \
 ```
 
 The script archives each slice and emits its header, modulemap, and a deterministic `xcframework-plan.json`. It runs `xcodebuild` when available. Use `--plan-only` to build artifacts without requiring Xcode.
+
+To generate a SwiftPM package for the ExactMarkdown demo, run the following on an Apple Silicon Mac with the Alien tools and Xcode installed:
+
+```bash
+build/alien-run --lib-dir lib tools/scripts/build-xcframework.aln \
+  --file tests/multi_target/exact_markdown_poc/exact_md.aln \
+  --name ExactMarkdown --lib-prefix exact_ --out build/exact-swift \
+  --emit-swift-package build/exact-swift -O2
+swift test --package-path build/exact-swift
+```
+
+`--name` sets the Clang module and XCFramework names. `--swift-module` optionally overrides the Swift naming stem (the default is `ExactMarkdown`, yielding `ExactMarkdownSwift` and `ExactMarkdownRuntime`). The generated smoke test calls the library's C lifecycle through the Swift wrapper. Use `--dry-run` on Linux to generate and print `Package.swift`, compile the three slice objects and headers, and write an `xcframework-preview/Info.plist`. Dry-run never invokes `xcodebuild` or creates a placeholder binary target. It also archives the slices if `llvm-ar` is available. Complete the binary target on macOS using the `xcodebuild` command from `xcframework-plan.json`, resolving its relative paths from `--out`.
 
 **Apple platform invariants:**
 - **100% public `libSystem` ABI**: Every OS operation lowers through `src/xa_air_rt_pal.aln` to public `libSystem` C symbols (`_mmap`, `_pthread_*`, `_clock_gettime`, `_arc4random_buf`, `___error`, etc.). Zero raw `svc #0x80` syscalls and zero private SPIs (futex parking uses a 64-bucket `pthread_mutex_t`/`pthread_cond_t` table).

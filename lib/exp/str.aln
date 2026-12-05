@@ -10,7 +10,7 @@
           repeat pad-left pad-right trunc fmt-commas fmt-f64-1 fmt-f64-2
           fmt-ms-from-ns fmt-table
           parse-uint parse-pos-int parse-int-strict
-          sort-strings sort-ints sort-f64s uniq-sorted
+          Ord sort-ord sort-strings sort-ints sort-f64s uniq-sorted
           median-i64 min-i64 max-i64 median-f64 min-f64 max-f64
           bytes-to-hex hex-to-bytes)
 
@@ -603,116 +603,116 @@
 
   ;; ---- O(n log n) tail-recursive bottom-up merge sort & stats ----
 
-  ;; Compares two strings bytewise at offset i, returning t iff a <= b in UTF-8 byte order.
-  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  ;; Shared compile-time total order: cmp returns a negative, zero, or positive i64, so one generic
+  ;; merge sort serves every ordered element type with no runtime dispatch.
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+
+  ;; Compares two strings bytewise from offset i, ordering a prefix ahead of every string extending it.
+  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
     (cond
-      ((fx>= i na) t)
-      ((fx>= i nb) nil)
+      ((fx>= i na) (if (fx>= i nb) 0 -1))
+      ((fx>= i nb) 1)
       (t
        (let ((ba (byte a i))
              (bb (byte b i)))
          (cond
-           ((fx< ba bb) t)
-           ((fx> ba bb) nil)
-           (t (str-le-loop a b (fx+ i 1) na nb)))))))
+           ((fx< ba bb) -1)
+           ((fx> ba bb) 1)
+           (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
 
-  ;; Bytewise <= comparator for strings.
-  (def- str-le ((a str) (b str)) -> bool
-    (str-le-loop a b 0 (len a) (len b)))
+  ;; Ascending UTF-8 bytewise order over strings.
+  (impl (Ord str)
+    (def cmp ((x str) (y str)) -> i64 (str-cmp-loop x y 0 (len x) (len y))))
 
-  ;; Total-preorder <= comparator for f64 values placing all NaNs after +inf.
-  (def- f64-le-sort ((a f64) (b f64)) -> bool
+  ;; Ascending numeric order over fixnums; BigInt payloads never reach it, because an `i64` parameter
+  ;; guard rejects values outside the 61-bit range (see `sort-ints`, which keeps integers gradual).
+  (impl (Ord i64)
+    (def cmp ((x i64) (y i64)) -> i64
+      (cond
+        ((< x y) -1)
+        ((> x y) 1)
+        (t 0))))
+
+  ;; Total preorder over f64 that keeps IEEE order and places every NaN after +inf.
+  (impl (Ord f64)
+    (def cmp ((x f64) (y f64)) -> i64
+      (cond
+        ((not (f64= x x)) (if (f64= y y) 1 0))
+        ((not (f64= y y)) -1)
+        ((f64< x y) -1)
+        ((f64> x y) 1)
+        (t 0))))
+
+  ;; Pushes up to n leading elements onto the reversed output when one side of a bounded merge runs out.
+  (def- (push-run a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (fx<= n 0) (null xs))
+      acc
+      (push-run (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Skips n elements to position a scan on the next bottom-up run boundary without copying.
+  (def- (drop-run a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (drop-run (cdr xs) (fx- n 1))))
+
+  ;; Merges two adjacent runs of at most nx and ny elements, taking the left element on ties to stay stable.
+  (def- (merge-run (a Ord)) ((xs (list a)) (ys (list a)) (nx i64) (ny i64) (acc (list a))) -> (list a)
     (cond
-      ((not (f64= b b)) t)
-      ((not (f64= a a)) nil)
-      (t (not (f64> a b)))))
+      ((or (fx<= nx 0) (null xs)) (push-run ys ny acc))
+      ((or (fx<= ny 0) (null ys)) (push-run xs nx acc))
+      ((fx<= (cmp (car xs) (car ys)) 0) (merge-run (cdr xs) ys (fx- nx 1) ny (cons (car xs) acc)))
+      (t (merge-run xs (cdr ys) nx (fx- ny 1) (cons (car ys) acc)))))
 
-  ;; Wraps every element of xs into a 1-element sorted run for bottom-up merge sort.
-  (def- (msort-init a) ((xs (list a)) (acc (list (list a)))) -> (list (list a))
+  ;; Runs one bottom-up pass merging adjacent width-w runs, leaving the pass output reversed in acc.
+  (def- (merge-pass (a Ord)) ((xs (list a)) (w i64) (acc (list a))) -> (list a)
     (if (null xs)
-      (reverse acc)
-      (msort-init (cdr xs) (cons (list (car xs)) acc))))
+      acc
+      (let ((ys (drop-run xs w)))
+        (merge-pass (drop-run ys w) w (merge-run xs ys w w acc)))))
 
-  ;; Tail-recursively merges two sorted string lists in ascending byte order.
-  (def- merge-str-two ((xs StrList) (ys StrList) (acc StrList)) -> StrList
-    (cond
-      ((null xs) (rev-append acc ys))
-      ((null ys) (rev-append acc xs))
-      ((str-le (car xs) (car ys)) (merge-str-two (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-str-two xs (cdr ys) (cons (car ys) acc)))))
+  ;; Doubles the run width until one run spans the list, undoing each pass reversal as it goes.
+  (def- (merge-rounds (a Ord)) ((xs (list a)) (w i64) (n i64)) -> (list a)
+    (if (fx>= w n)
+      xs
+      (merge-rounds (rev-append (merge-pass xs w nil) nil) (fx* w 2) n)))
 
-  ;; Merges adjacent pairs of sorted string runs in one bottom-up pass.
-  (def- merge-str-pass ((runs (list StrList)) (acc (list StrList))) -> (list StrList)
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-str-pass (cddr runs)
-           (cons (merge-str-two (car runs) (cadr runs) nil) acc)))))
-
-  ;; Repeats string merge passes until a single sorted list remains.
-  (def- merge-str-all ((runs (list StrList))) -> StrList
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-str-all (merge-str-pass runs nil)))))
+  ;; Stably sorts any Ord list in ascending order in O(n log n) time and O(1) stack, monomorphized per type.
+  (def (sort-ord (a Ord)) ((xs (list a))) -> (list a)
+    (merge-rounds xs 1 (length xs)))
 
   ;; Stably sorts a list of strings in ascending bytewise order in O(n log n) time and O(1) stack.
   (def sort-strings ((xs StrList)) -> StrList
-    (merge-str-all (msort-init xs nil)))
+    (sort-ord xs))
 
-  ;; Tail-recursively merges two sorted exact-integer lists in ascending numerical order.
-  (def- merge-int-two ((xs IntList) (ys IntList) (acc IntList)) -> IntList
+  ;; Merges two adjacent integer runs, keeping elements gradual: a scalar `i64` guard would reject the
+  ;; BigInt payloads this family sorts, so integers compare inline instead of through `Ord`'s `cmp`.
+  (def- merge-int-run ((xs IntList) (ys IntList) (nx i64) (ny i64) (acc IntList)) -> IntList
     (cond
-      ((null xs) (rev-append acc ys))
-      ((null ys) (rev-append acc xs))
-      ((<= (car xs) (car ys)) (merge-int-two (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-int-two xs (cdr ys) (cons (car ys) acc)))))
+      ((or (fx<= nx 0) (null xs)) (push-run ys ny acc))
+      ((or (fx<= ny 0) (null ys)) (push-run xs nx acc))
+      ((<= (car xs) (car ys)) (merge-int-run (cdr xs) ys (fx- nx 1) ny (cons (car xs) acc)))
+      (t (merge-int-run xs (cdr ys) nx (fx- ny 1) (cons (car ys) acc)))))
 
-  ;; Merges adjacent pairs of sorted exact-integer runs in one bottom-up pass.
-  (def- merge-int-pass ((runs (list IntList)) (acc (list IntList))) -> (list IntList)
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-int-pass (cddr runs)
-           (cons (merge-int-two (car runs) (cadr runs) nil) acc)))))
+  ;; Runs one bottom-up integer pass over adjacent width-w runs, leaving the pass output reversed in acc.
+  (def- merge-int-pass ((xs IntList) (w i64) (acc IntList)) -> IntList
+    (if (null xs)
+      acc
+      (let ((ys (drop-run xs w)))
+        (merge-int-pass (drop-run ys w) w (merge-int-run xs ys w w acc)))))
 
-  ;; Repeats exact-integer merge passes until a single sorted list remains.
-  (def- merge-int-all ((runs (list IntList))) -> IntList
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-int-all (merge-int-pass runs nil)))))
+  ;; Doubles the integer run width until one run spans the list, undoing each pass reversal as it goes.
+  (def- merge-int-rounds ((xs IntList) (w i64) (n i64)) -> IntList
+    (if (fx>= w n)
+      xs
+      (merge-int-rounds (rev-append (merge-int-pass xs w nil) nil) (fx* w 2) n)))
 
   ;; Stably sorts a list of exact integers (fixnums or BigInts) in ascending order in O(n log n) time and O(1) stack.
   (def sort-ints ((xs IntList)) -> IntList
-    (merge-int-all (msort-init xs nil)))
-
-  ;; Tail-recursively merges two sorted f64 lists in ascending IEEE order (NaNs last).
-  (def- merge-f64-two ((xs F64List) (ys F64List) (acc F64List)) -> F64List
-    (cond
-      ((null xs) (rev-append acc ys))
-      ((null ys) (rev-append acc xs))
-      ((f64-le-sort (car xs) (car ys)) (merge-f64-two (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-f64-two xs (cdr ys) (cons (car ys) acc)))))
-
-  ;; Merges adjacent pairs of sorted f64 runs in one bottom-up pass.
-  (def- merge-f64-pass ((runs (list F64List)) (acc (list F64List))) -> (list F64List)
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-f64-pass (cddr runs)
-           (cons (merge-f64-two (car runs) (cadr runs) nil) acc)))))
-
-  ;; Repeats f64 merge passes until a single sorted list remains.
-  (def- merge-f64-all ((runs (list F64List))) -> F64List
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-f64-all (merge-f64-pass runs nil)))))
+    (merge-int-rounds xs 1 (length xs)))
 
   ;; Stably sorts a list of f64 values in ascending order (placing NaNs last) in O(n log n) time and O(1) stack.
   (def sort-f64s ((xs F64List)) -> F64List
-    (merge-f64-all (msort-init xs nil)))
+    (sort-ord xs))
 
   ;; Deduplicates consecutive equal elements in a sorted list while preserving order.
   (def- (uniq-sorted-loop a) ((xs (list a)) (prev a) (acc (list a))) -> (list a)

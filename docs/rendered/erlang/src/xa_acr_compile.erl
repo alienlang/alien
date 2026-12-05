@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 31 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 38 fns, 0 structs | 10 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -488,6 +488,13 @@ xa_acr_c_legacy_epoll_wait_asm() ->
 %% Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 % local
 xa_acr_c_full_manifest() ->
+    xa_acr_c_full_manifest_r15(nil).
+
+%% Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+%% touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+%% epoll_pwait2 return -ENOSYS without a syscall).
+% local
+xa_acr_c_full_manifest_r15(R15P) ->
     DioForms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), nil),
     DioSigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), nil),
     AllForms = xa_append_fast(
@@ -499,8 +506,17 @@ xa_acr_c_full_manifest() ->
         xa_append_fast(DioSigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
     ),
     AllAsm = xa_append_fast(
-        xa_acr_rt_asm_ir(),
-        xa_append_fast(xa_acr_reactor_x64_asm_ir(), xa_acr_c_legacy_epoll_wait_asm())
+        case al_truthy(R15P) of
+            true -> xa_acr_rt_asm_ir_r15();
+            false -> xa_acr_rt_asm_ir()
+        end,
+        xa_append_fast(
+            case al_truthy(R15P) of
+                true -> xa_acr_reactor_x64_asm_ir_android();
+                false -> xa_acr_reactor_x64_asm_ir()
+            end,
+            xa_acr_c_legacy_epoll_wait_asm()
+        )
     ),
     AllRoots = xa_append_fast(
         xa_acr_rt_asm_roots(),
@@ -653,6 +669,319 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
         end
     end.
 
+%% Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+%% post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+% local
+xa_acr_x64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, Td, Irs, Mf) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> [Cmod, Irs, Mf];
+        false ->
+            Afn = al_car(Funcs),
+            OldData = xa_cmod_xcmdata(Cmod),
+            Res = xa_be_x64_compile_fn_td(Afn, FnLblMap, DataMap, Cmod, nil, nil, RaTgt, Td),
+            case al_truthy(xa_air_err_p(Res)) of
+                true -> error(al_cdr(Res));
+                false ->
+                    Payload = al_cdr(Res),
+                    NewCmod = al_nth(1, Payload),
+                    Ir = xa_peephole_for_mod(al_nth(0, Payload), NewCmod),
+                    JtblMap = case al_truthy(PreemptP) of
+                        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
+                        false -> nil
+                    end,
+                    xa_acr_c_verify_user_ir(xa_air_fn_name(Afn), Ir, JtblMap, PreemptP),
+                    xa_acr_x64_obj_compile_user(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        xa_cmod_upd(NewCmod, ':code', nil),
+                        PreemptP,
+                        RaTgt,
+                        Td,
+                        al_cons(Ir, Irs),
+                        xa_acr_c_max_frame(Mf, Ir)
+                    )
+            end
+    end.
+
+%% Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
+%% closed with -1 once detached ACR threads started.
+xa_acr_lib_shutdown_gate_x64(Ir, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ir) =:= [7, "rt_lib_shutdown"]) of
+            true -> xa_acr_lib_shutdown_gate_x64(al_cdr(Ir), al_cons([7, "rt_acr_lib_shutdown"], Acc));
+            false -> xa_acr_lib_shutdown_gate_x64(al_cdr(Ir), al_cons(al_car(Ir), Acc))
+        end
+    end.
+
+%% Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+%% TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+%% reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+%% Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+%% xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+% !caps: (!jit !io !try)
+xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
+    Td1 = case is_list(Td) of
+        true -> xa_tgt_lookup(Td);
+        false -> Td
+    end,
+    _Tchk = case (Td1 =:= nil orelse Td1 =:= []) of
+        true -> error(("acr-compile-x64-obj: unknown target: " ++ al_str(Td)));
+        false -> true
+    end,
+    _Achk = case (al_truthy(xa_tgt_x64_p(Td1)) andalso al_truthy(xa_tgt_android_p(Td1))) of
+        true -> true;
+        false -> error(("acr-compile-x64-obj: not an x86-64 Android target: " ++ al_str(Td)))
+    end,
+    Pfx = case is_list(LibPfx) of
+        true -> LibPfx;
+        false -> ""
+    end,
+    S1 = xa_air_m4b_stage1_user_mt(
+        Forms,
+        "all",
+        true,
+        true,
+        O2P,
+        xa_mt_opts_mk(Td1, true, LibP, Pfx, nil, nil)
+    ),
+    TopFn = al_nth(0, S1),
+    FnLblMap0 = al_nth(1, S1),
+    Cmod0b = al_nth(2, S1),
+    DataMap = al_nth(3, S1),
+    Lmod0 = al_nth(4, S1),
+    UsesJitP = al_nth(5, S1),
+    BcloRefs0 = al_nth(6, S1),
+    case al_truthy(UsesJitP) of
+        true -> error("acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime");
+        false ->
+            PassRes = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, BcloRefs0, PreemptP),
+            Lmod1 = al_nth(0, PassRes),
+            BcloRefs1 = al_nth(1, PassRes),
+            FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
+            Man = xa_acr_c_full_manifest_r15(true),
+            Manifest = xa_acr_prepare_manifest(Man),
+            StockRaw = al_cdr(Manifest),
+            Vr = al_car(Manifest),
+            case (not al_truthy(xa_acr_ok_p(Vr))) of
+                true -> error(al_cdr(Vr));
+                false -> case (not al_null(xa_acr_man_bridge_map(Man))) of
+                    true -> error("acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest");
+                    false -> Vv = al_cdr(Vr),
+                    OptData = al_nth(0, Vv),
+                    OptRforms0 = al_nth(1, Vv),
+                    OptSigs = al_nth(2, Vv),
+                    OptLbls = al_nth(3, Vv),
+                    AsmNorm = al_nth(4, Vv),
+                    DataNorm0 = al_nth(5, Vv),
+                    UserLfuncs = xa_air_mod_funcs(Lmod1),
+                    URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
+                    OptUserRefs0 = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                        true -> URefs0;
+                        false -> xa_rev_prepend(BcloRefs1, URefs0)
+                    end,
+                    OptUserRefs = case al_truthy(LibP) of
+                        true -> al_cons("rt_acr_lib_shutdown", OptUserRefs0);
+                        false -> OptUserRefs0
+                    end,
+                    AsmOptRefs = xa_acr_scan_x64_asm_refs(AsmNorm, nil),
+                    Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, Td1),
+                    OptRforms = al_nth(0, Shaken),
+                    DataNorm = al_nth(1, Shaken),
+                    MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
+                    MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
+                    OptFns0 = xa_air_rt_lower_routines(OptRforms, Td1, MergedSigs),
+                    OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
+                    _AsmOk = xa_acr_c_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),
+                    OptLmod = xa_air_mk_mod(xa_acr_man_name(Man), OptData, OptFns, ["privileged"]),
+                    Ver = xa_acr_verify_mod_par(OptLmod, true),
+                    _Ver = case al_null(al_nth(0, Ver)) of
+                        true -> error(("acr-compile-x64-obj: optional AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
+                        false -> true
+                    end,
+                    RaTgt = xa_air_ra_target_for_x64_td(Td1),
+                    Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
+                    Ur = xa_acr_x64_obj_compile_user(UserLfuncs, FnLblMap, DataMap, Cmod0p, PreemptP, RaTgt, Td1, nil, 0),
+                    Cmod0c = al_nth(0, Ur),
+                    UIrs = lists:reverse(al_nth(1, Ur)),
+                    Mf = al_nth(2, Ur),
+                    BcloTbl = xa_air_rt_bclo_table(),
+                    BcloRefs2 = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(OptLmod, Cmod0c)),
+                    BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs2, BcloTbl, nil),
+                    URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
+                    AsmRefs = xa_acr_rt_stock_asm_refs(),
+                    URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
+                        true -> URefs1;
+                        false -> xa_append_fast(AsmRefs, URefs1)
+                    end,
+                    Ffi = xa_cmod_ffi(Cmod0b),
+                    Exts = case (is_list(Ffi) andalso Ffi =/= []) of
+                        true -> al_car(Ffi);
+                        false -> nil
+                    end,
+                    Exps = case (is_list(Ffi) andalso Ffi =/= []) of
+                        true -> al_cdr(Ffi);
+                        false -> nil
+                    end,
+                    Cbs = xa_ffi_collect_callbacks(Cmod0b),
+                    HasFfi = ((not (Exps =:= nil orelse Exps =:= [])) orelse
+                        (not (Exts =:= nil orelse Exts =:= [])) orelse
+                        (not (Cbs =:= nil orelse Cbs =:= []))),
+                    ExtraRoots = xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls)),
+                    RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
+                    RtMod = al_car(RtPr),
+                    RtLblMap = al_cdr(RtPr),
+                    BcloRefs3 = xa_air_m4b_merge_bclos(BcloRefs2, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c)),
+                    RtModData = xa_air_mod_data(RtMod),
+                    RtDm = xa_air_build_data_map_loop(RtModData, #{}),
+                    Cmod0r = xa_air_preintern_data_loop(RtModData, Cmod0c),
+                    Pswap = xa_obj_x64_android_pthread_swap(true, xa_air_mod_funcs(RtMod)),
+                    Rr = xa_obj_x64_compile_fns_td(al_car(Pswap), RtLblMap, RtDm, Cmod0r, RaTgt, Td1, nil),
+                    Cmod1 = al_car(Rr),
+                    RtIrs = al_cdr(Rr),
+                    OptDm = xa_air_build_data_map_loop(OptData, #{}),
+                    Cmod1p = xa_air_preintern_data_loop(OptData, Cmod1),
+                    Or1 = xa_obj_x64_compile_fns_td(OptFns, MergedLbls, OptDm, Cmod1p, RaTgt, Td1, nil),
+                    Cmod2 = al_car(Or1),
+                    OptIrs = al_cdr(Or1),
+                    Ipr = xa_obj_x64_init_program_ir_opts(Cmod2, TopFn, true),
+                    Modf = al_car(Ipr),
+                    InitIr = al_cdr(Ipr),
+                    BcloRefs = xa_air_m4b_merge_bclos(BcloRefs3, xa_air_rt_collect_bclo_refs(nil, Modf)),
+                    T0 = xa_air_m4b_tramp_clo_ir_opts(nil, true),
+                    T1 = xa_air_m4b_tramp_try_unwind_ir_td(
+                        T0,
+                        true,
+                        case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
+                    ),
+                    T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, true, true),
+                    TrampIr = xa_append_fast(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), al_cdr(Pswap)),
+                    ExpIr = xa_be_x64_emit_export_c_tramps_td(Exps, Pfx, Td1, FnLblMap, LibP, UserLfuncs, UIrs),
+                    CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), Td1, FnLblMap),
+                    SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
+                    CbEnterIr = case al_truthy(SaP) of
+                        true -> xa_obj_x64_standalone_cb_enter_ir(true);
+                        false -> nil
+                    end,
+                    MainIr0 = case al_truthy(LibP) of
+                        true -> nil;
+                        false -> xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(FnLblMap), Td1, NurseryBytes)
+                    end,
+                    EntryIr = case al_truthy(LibP) of
+                        true -> xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(Pfx, Td1), nil);
+                        false -> case al_truthy(SaP) of
+                            true -> xa_obj_x64_sa_anchor_main(MainIr0);
+                            false -> MainIr0
+                        end
+                    end,
+                    CodeAll = xa_obj_flatten_irs_rev(
+                        [
+                            EntryIr,
+                            CbEnterIr,
+                            ExpIr,
+                            CbIr,
+                            TrampIr,
+                            AsmNorm,
+                            xa_obj_flatten_irs_rev(RtIrs, nil),
+                            xa_obj_flatten_irs_rev(OptIrs, nil),
+                            xa_obj_flatten_irs_rev(UIrs, nil),
+                            InitIr
+                        ],
+                        nil
+                    ),
+                    RtSplit = xa_rt_bss_split(
+                        xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, nil), xa_air_m4b_rt_data_pal_for(Td1)),
+                        0,
+                        49
+                    ),
+                    RtBssLabels = al_cdr(al_cdr(RtSplit)),
+                    AcrData = al_cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(
+    DataNorm,
+    case (Mf > 4096) of
+        true -> Mf;
+        false -> 4096
+    end,
+    nil
+)),
+                    Udata0 = xa_build_user_data(Modf),
+                    Udata = case al_truthy(SaP) of
+                        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
+                        false -> Udata0
+                    end,
+                    Ncode = xa_norm_insts(CodeAll),
+                    Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), xa_append_fast(AcrData, Udata))),
+                    Watch = xa_obj_str_set_loop(
+                        case al_truthy(LibP) of
+                            true -> xa_ffi_lifecycle_names(Pfx);
+                            false -> ["main"]
+                        end,
+                        xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
+                    ),
+                    _Dup = xa_obj_x64_check_dup_labels(Ndata, Watch, xa_obj_x64_check_dup_labels(Ncode, Watch, #{})),
+                    DefM = begin
+                        _Th1 = al_put(#{}, "xa_bss_base", true),
+                        _Th2 = xa_rt_bss_bind_labels(RtBssLabels, 0, _Th1),
+                        _Th3 = xa_obj_x64_collect_defs(Ncode, _Th2),
+                        xa_obj_x64_collect_defs(Ndata, _Th3)
+                    end,
+                    _Xcol = xa_obj_check_extern_collisions(Exts, DefM),
+                    ExtSyms = xa_obj_x64_collect_exts(Ncode, DefM, #{}, nil),
+                    AcrExts = xa_air_rt_pal_ext_names_loop(OptRforms0, nil),
+                    _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_str_set_loop(AcrExts, xa_obj_allowed_exts_td(Exts, Td1))),
+                    ExpCsyms = xa_obj_export_c_syms(Exps, nil),
+                    Gdefs = case al_truthy(LibP) of
+                        true -> xa_append_fast(xa_ffi_lifecycle_names(Pfx), ExpCsyms);
+                        false -> al_cons("main", ExpCsyms)
+                    end,
+                    xa_obj_elf_emit(
+                        xa_emit_x64_obj_bundle_opts(
+                            Ncode,
+                            Ndata,
+                            al_car(al_cdr(RtSplit)),
+                            Gdefs,
+                            ExtSyms,
+                            [
+                                al_cons('lib-p', LibP),
+                                al_cons('lib-pfx', Pfx),
+                                al_cons('rt-bss-labels', RtBssLabels),
+                                al_cons('tc-r15', true),
+                                [win64],
+                                al_cons(target, Td1)
+                            ]
+                        )
+                    )
+                end
+            end
+    end.
+
+%% CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
+%% Bionic pthreads); --gc-size sets the executable's main nursery.
+% !caps: (!io !fs !try !jit)
+xa_acr_compile_x64_obj_cli() ->
+    Av = xa_obj_cli_after_dd(sys_argv()),
+    Defaults = al_put(al_put(#{}, "target", "x86-64-linux-android"), "lib-prefix", ""),
+    Opts = xa_obj_cli_parse(Av, Defaults),
+    Tgt = maps:get("target", Opts, nil),
+    OutObj = maps:get("out-obj", Opts, nil),
+    FilePath = maps:get("file", Opts, nil),
+    LibP = (not al_null(maps:get("lib", Opts, nil))),
+    LibPfx = maps:get("lib-prefix", Opts, nil),
+    O2 = (not al_null(maps:get("o2", Opts, nil))),
+    _Chk1 = case (is_list(OutObj) andalso (al_len(OutObj) > 0)) of
+        true -> true;
+        false -> error("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")
+    end,
+    _Chk2 = case (is_list(FilePath) andalso (al_len(FilePath) > 0)) of
+        true -> true;
+        false -> error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
+    end,
+    Forms = xa_obj_read_forms_loop([FilePath], nil),
+    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
+    Bytes = xa_acr_compile_x64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, NurseryBytes),
+    xa_obj_write_file(OutObj, Bytes),
+    OutObj.
+
 %% Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
 % !caps: (!jit !io !try)
 xa_acr_compile_elf_packed(Forms) ->
@@ -736,8 +1065,56 @@ xa_acr_selftest_frame_guard() ->
         end
     end.
 
+%% True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
+%% FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
+% local
+xa_acr_x64_ir_bad_android_p(Ir, Nums, Prev) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_car(Ir),
+            ((al_car(Ins) =:= xa_op_id("ascii")) andalso
+                is_list(al_nth(1, Ins)) andalso
+                (al_len(al_nth(1, Ins)) > 0) andalso
+                ((al_at(al_nth(1, Ins), 0) =:= 101) orelse
+                    ((al_len(al_nth(1, Ins)) > 3) andalso
+                        (al_at(al_nth(1, Ins), 0) =:= 243) andalso
+                        (al_at(al_nth(1, Ins), 2) =:= 15) andalso
+                        (al_at(al_nth(1, Ins), 3) =:= 174))))
+        end) of
+            true -> true;
+            false -> case ((al_car(al_car(Ir)) =:= xa_op_id("syscall")) andalso
+                (is_list(Prev) andalso Prev =/= []) andalso
+                (al_car(Prev) =:= xa_op_id("mov-ri")) andalso
+                (al_nth(1, Prev) =:= 0) andalso
+                (not al_null(member(al_nth(2, Prev), Nums)))) of
+                true -> true;
+                false -> xa_acr_x64_ir_bad_android_p(al_cdr(Ir), Nums, al_car(Ir))
+            end
+        end
+    end.
+
+%% Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
+%% and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
+% !caps: (!jit !io !try)
+xa_acr_selftest_x64_android() ->
+    Man = xa_acr_c_full_manifest_r15(true),
+    Vr = xa_acr_validate_manifest(Man),
+    AsmR15 = xa_norm_insts(xa_acr_man_extra_asm_ir(Man)),
+    AsmLnx = xa_norm_insts(xa_acr_man_extra_asm_ir(xa_acr_c_full_manifest())),
+    case (not al_truthy(xa_acr_ok_p(Vr))) of
+        true -> error(("acr-x64-android-selftest: manifest failed: " ++ al_cdr(Vr)));
+        false -> case al_truthy(xa_acr_x64_ir_bad_android_p(AsmR15, [158, 56, 435, 425, 426, 427, 441], nil)) of
+            true -> error("acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall");
+            false -> case (not al_truthy(xa_acr_x64_ir_bad_android_p(AsmLnx, [158], nil))) of
+                true -> error("acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)");
+                false -> "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"
+            end
+        end
+    end.
+
 %% Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-%% par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
+%% par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 % !caps: (!jit !io !try)
 xa_acr_selftest_all() ->
     R1 = xa_acr_selftest_manifest(),
@@ -758,7 +1135,9 @@ xa_acr_selftest_all() ->
     _8 = xa_acr_c_show_selftest(R8),
     R9 = xa_acr_selftest_rt_qos(),
     _9 = xa_acr_c_show_selftest(R9),
-    "acr-selftest-all ok (9/9)".
+    R10 = xa_acr_selftest_x64_android(),
+    _10 = xa_acr_c_show_selftest(R10),
+    "acr-selftest-all ok (10/10)".
 
 %% Alien semantics helpers
 
@@ -778,6 +1157,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

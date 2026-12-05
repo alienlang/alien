@@ -728,11 +728,61 @@
 (data CrossMsg (CrossNone))
 
 ;; Reply protocol from a producer actor calling acr-http-stream-chunk / acr-http-stream-end on behalf of
-;; the connection actor: ProdDone carries the stream-end result and its latency, ProdDead carries whether
-;; chunk + end on an already-exited writer both failed promptly and their latencies.
+;; the connection actor: ProdDone carries the stream-end result and its latency, ProdChunksDone reports
+;; completion of chunk-only writes, and ProdDead carries whether chunk + end on an already-exited writer
+;; both failed promptly and their latencies.
 (data (ProdAns w)
   (ProdDone (resp (map sym w)) (ms i64))
+  (ProdChunksDone (ok bool))
   (ProdDead (ok bool) (ms-c i64) (ms-e i64)))
+
+;; Reply carrying the count of stale down notices queued in the long-lived hub actor's mailbox.
+(data HubStat (HubDowns (n i64)))
+
+;; Commands handled by the long-lived SSE hub producer actor.
+(data (HubCmd u w)
+  (HubEnd (st (map sym u)) (k i64) (to (pid (ProdAns w))))
+  (HubChunksOnly (st (map sym u)) (k i64) (to (pid (ProdAns w))))
+  (HubDead (st (map sym u)) (to (pid (ProdAns w))))
+  (HubCount (to (pid HubStat)))
+  (HubStop))
+
+;; Write k numbered chunks ("c1" .. "ck") to an HTTPS stream and return whether every write succeeded.
+(def- (stream-numbered v) ((st (map sym v)) (i i64) (k i64)) -> bool (!io !actors)
+  (cond
+    ((fx> i k) t)
+    ((http/acr-http-stream-chunk st (cat "c" (str i)))
+     (stream-numbered st (fx+ i 1) k))
+    (t nil)))
+
+;; Long-lived SSE hub producer: writes chunks (and optionally ends streams) handed to it by connection
+;; actors, then reports any stale down notices left in its mailbox.
+(def- (hub-actor-loop u w) () -> sym (!io !actors)
+  (recv-match
+    ((HubEnd st k to)
+     (let* ((_ok (stream-numbered st 1 k))
+            (t0 (now-ms))
+            (r1 (http/acr-http-stream-end st))
+            (ms (fx- (now-ms) t0)))
+       (send to (ProdDone r1 ms))
+       (hub-actor-loop)))
+    ((HubChunksOnly st k to)
+     (let ((ok (stream-numbered st 1 k)))
+       (send to (ProdChunksDone ok))
+       (hub-actor-loop)))
+    ((HubDead st to)
+     (let* ((t0 (now-ms))
+            (ok-c (http/acr-http-stream-chunk st "after-exit"))
+            (ms-c (fx- (now-ms) t0))
+            (t1 (now-ms))
+            (r2 (http/acr-http-stream-end st))
+            (ms-e (fx- (now-ms) t1)))
+       (send to (ProdDead (and (not ok-c) (not (get r2 ':ok))) ms-c ms-e))
+       (hub-actor-loop)))
+    ((HubCount to)
+     (send to (HubDowns (count-downs 0)))
+     (hub-actor-loop))
+    ((HubStop) 'stopped)))
 
 ;; Spawn one child actor that tries to stream on req (which belongs to the connection actor); exits
 ;; 'normal only when acr-http-stream-start refuses it without writing.
@@ -761,9 +811,10 @@
 ;; starts a second stream while the first is still open, /twice-ret-r1 returns the first stream's
 ;; completion after a refused second start, /end-then-plain discards a finished stream and returns plain
 ;; text, /spawn-then-plain, /spawn-twice, and /del-owner exercise owner/missing-owner start refusal,
-;; /child-end and /child-end-exited exercise cross-actor stream-end on live and exited writers, /stream
-;; sends 200 chunks, and /stale reports the down notices this connection holds.
-(def- (r15-https-handler v w) ((req0 (map sym v))) -> (map sym w) (!io !actors)
+;; /child-end and /child-end-exited exercise cross-actor stream-end on live and exited writers,
+;; /hub-end, /hub-chunk, and /hub-dead exercise a long-lived non-starter hub producer, /stream sends
+;; 200 chunks, and /stale reports the down notices this connection holds.
+(def- (r15-https-handler u v w) ((hub (pid (HubCmd u w))) (req0 (map sym v))) -> (map sym w) (!io !actors)
   (let* ((req (if (fx= 0 1) 'req req0))
          (path (get req ':path)))
     (cond
@@ -849,6 +900,34 @@
               r1
               (http/acr-http-text 500 (cat "child-exited-bad:" (str ms-c) "," (str ms-e)))))
            ((:after 5000) (http/acr-http-text 500 "child-exited-timeout")))))
+      ((equal path "/hub-end")
+       (let* (((me (pid (ProdAns w))) (self))
+              (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
+         (send hub (HubEnd s1 5 me))
+         (recv-match
+           ((ProdDone r1 ms)
+            (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat "hub-end-slow:" (str ms)))))
+           ((:after 5000) (http/acr-http-text 500 "hub-end-timeout")))))
+      ((equal path "/hub-chunk")
+       (let* (((me (pid (ProdAns w))) (self))
+              (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
+         (send hub (HubChunksOnly s1 5 me))
+         (recv-match
+           ((ProdChunksDone ok)
+            (if ok (http/acr-http-stream-end s1) (http/acr-http-text 500 "hub-chunk-fail")))
+           ((:after 5000) (http/acr-http-text 500 "hub-chunk-timeout")))))
+      ((equal path "/hub-dead")
+       (let* (((me (pid (ProdAns w))) (self))
+              (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain")))
+              (_c1 (http/acr-http-stream-chunk s1 "before-exit"))
+              (r1 (http/acr-http-stream-end s1)))
+         (send hub (HubDead s1 me))
+         (recv-match
+           ((ProdDead ok-dead ms-c ms-e)
+            (if (and ok-dead (fx< ms-c 1000) (fx< ms-e 1000))
+              r1
+              (http/acr-http-text 500 (cat "hub-dead-bad:" (str ms-c) "," (str ms-e)))))
+           ((:after 5000) (http/acr-http-text 500 "hub-dead-timeout")))))
       ((equal path "/stream")
        (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
          (stream-n st 200)
@@ -1045,6 +1124,53 @@
                             (get (cdr r2) ':body) ")")
                   (equal (get (cdr r2) ':body) "0"))))))))))
 
+;; A long-lived non-starter producer actor (SSE hub) writing chunks to and ending HTTPS streams started by
+;; connection actors must leave 0 stale down notices in its own mailbox and 0 in the connection actor.
+(def- (test-hub-producer-down-hygiene u w) ((port i64) (pub str) (hub (pid (HubCmd u w)))) -> bool (!io !fs-ro !actors)
+  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
+    (check "HUB-DOWNS pinned session" (not (null sess)))
+    (if (null sess)
+      nil
+      (let* ((r-end (ka-repeat-path sess "/hub-end" "c1c2c3c4c5" 20 0))
+             (s1 (car r-end))
+             (ms-end (cdr r-end)))
+        (check (cat "HUB-DOWNS 20x hub chunk(5)+end max=" (str ms-end) " ms (< 1000 ms)")
+          (and (not (null s1)) (fx>= ms-end 0) (fx< ms-end 1000)))
+        (if (null s1)
+          nil
+          (let* ((r-chk (ka-repeat-path s1 "/hub-chunk" "c1c2c3c4c5" 5 0))
+                 (s2 (car r-chk))
+                 (ms-chk (cdr r-chk)))
+            (check (cat "HUB-DOWNS 5x hub chunk(5)+starter-end max=" (str ms-chk) " ms (< 1000 ms)")
+              (and (not (null s2)) (fx>= ms-chk 0) (fx< ms-chk 1000)))
+            (if (null s2)
+              nil
+              (let* ((r-dead (ka-repeat-path s2 "/hub-dead" "before-exit" 5 0))
+                     (s3 (car r-dead))
+                     (ms-dead (cdr r-dead)))
+                (check (cat "HUB-DOWNS 5x hub chunk+end on exited writer max=" (str ms-dead) " ms (< 1000 ms)")
+                  (and (not (null s3)) (fx>= ms-dead 0) (fx< ms-dead 1000)))
+                (if (null s3)
+                  nil
+                  (let ((rs (http/acr-https-session-request s3 "GET" "/stale" (map) "" 10000)))
+                    (check "HUB-DOWNS keep-alive /stale follow-up served" (not (null rs)))
+                    (if (null rs)
+                      nil
+                      (progn
+                        (http/acr-https-session-close (car rs))
+                        (check (cat "HUB-DOWNS 0 stale down notices in connection actor (got "
+                                    (get (cdr rs) ':body) ")")
+                          (equal (get (cdr rs) ':body) "0")))))))))))))
+  (sleep-ms 200)
+  (let (((me (pid HubStat)) (self)))
+    (send hub (HubCount me))
+    (recv-match
+      ((HubDowns n)
+       (check (cat "HUB-DOWNS 0 stale down notices in long-lived hub producer (got " (str n) ")")
+         (fx= n 0)))
+      ((:after 5000)
+       (check "HUB-DOWNS hub count reply received" nil)))))
+
 ;; A zero-length application data record carries no data and is not end of stream: the server must keep
 ;; the keep-alive connection open and answer the request that follows it.
 (def- test-low-empty-record ((port i64) (pub str)) -> bool (!io !fs-ro)
@@ -1090,7 +1216,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Shell script generating one unrelated trust anchor plus n "CN=Evil-CA" certificates that share one
-;; key, subject, issuer and validity window (only their serial differs) and a leaf issued by that key.
+;; key, subject, issuer and valid lifetime (only their serial differs) and a leaf issued by that key.
 ;; Every candidate therefore verifies every signature, so path building that does not deduplicate
 ;; interchangeable candidates or bound its signature checks explores N! orderings.
 (def- evil-chain-script ((dir str) (n i64)) -> str
@@ -1100,10 +1226,9 @@
        " -subj /CN=Good-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
        "openssl ecparam -name prime256v1 -genkey -noout -out evil.key; "
        "printf 'subjectAltName=DNS:evil.example\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > leaf.ext; "
-       "nb=$(date -u -d '-1 day' +%Y%m%d%H%M%SZ); na=$(date -u -d '+30 day' +%Y%m%d%H%M%SZ); "
        "i=1; : > chain.pem; while [ $i -le " (str n) " ]; do "
-       "openssl req -new -x509 -key evil.key -out ca$i.pem -sha256 -subj /CN=Evil-CA"
-       " -set_serial $i -not_before \"$nb\" -not_after \"$na\""
+       "openssl req -new -x509 -key evil.key -out ca$i.pem -days 2 -sha256 -subj /CN=Evil-CA"
+       " -set_serial $i"
        " -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
        "cat ca$i.pem >> chain.pem; i=$((i+1)); done; "
        "openssl ecparam -name prime256v1 -genkey -noout -out leaf.key; "
@@ -1269,7 +1394,8 @@
                (cert-der (car cp))
                (seed (cdr cp))
                (pub (tls/acr-tls-cert-pubkey cert-der))
-               (hsrv (http/acr-https-serve-opts 0 r15-https-handler cert-der seed
+               (hub (spawn (lambda () (hub-actor-loop)) nil))
+               (hsrv (http/acr-https-serve-opts 0 (lambda (req) (r15-https-handler hub req)) cert-der seed
                        (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000
                             ':accept-poll-ms 50))))
           (check "https server started" (and (mapp hsrv) (not (null pub))))
@@ -1280,14 +1406,16 @@
               (test-twice-stream hport pub)
               (test-stream-down-hygiene hport pub)
               (test-cross-actor-stream-end hport pub)
+              (test-hub-producer-down-hygiene hport pub hub)
               (test-low-empty-record hport pub)
               (test-low-accept-concurrency hport pub)
+              (send hub (HubStop))
               (check "https server stopped" (http/acr-http-stop hsrv))
               (test-h3-path-budget)
               (test-h1-cross-signed)
               (print (cat "PASS t_r15_acr_h2_tls_https_sec: h1_hpack=bounded h2_ping_flood=enhance_your_calm "
                           "m1_buffer=shed+trailers h3_x509=budgeted,cross-signed h4_stream_handoff=1_record "
                           "twice=refused cross_actor=refused del_owner=refused cross_end=fast,0_downs "
-                          "fd_hygiene=ok stream_downs=0 "
+                          "hub_downs=0 fd_hygiene=ok stream_downs=0 "
                           "m4_settings_order=ok m5_reader_stop=ok low_empty_record=ok low_accept=nonblocking"))
               0)))))))

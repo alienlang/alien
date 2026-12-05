@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -31,12 +31,17 @@
 ;;;   sql   exp.sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64)
 ;;;         and a zero-caps -O2 compile check of exp.sql.
 ;;;   toml  exp.toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
-;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 1 MiB header + 20k lines
-;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s).
+;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), 1 MiB header + 20k lines
+;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
+;;;         deep-sibling format heap bound (tests/exp_toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, and linear-time ReDoS guard.
+;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
+;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
+;;;   csv      exp.csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
+;;;   template exp.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -740,6 +745,41 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-sql-a64 repo-dir alien tmp-dir)))
 
+;; Returns the decimal value of the digits starting at i in out, or -1 when no digit starts there (seen? nil).
+(def peak-digits (out i acc seen?)
+  (cond
+    ((and (fx< i (len out)) (fx>= (byte out i) 48) (fx<= (byte out i) 57))
+     (peak-digits out (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte out i) 48)) t))
+    (seen? acc)
+    (t -1)))
+
+;; Returns the PEAK_LIVE=<bytes> figure that --gc-stats prints in out, or -1 when it is absent or has no digits.
+(def peak-live-bytes (out)
+  (let ((at-i (s/index-of out "PEAK_LIVE=")))
+    (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i 10) 0 nil))))
+
+;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
+;; most max-live bytes (a missing or malformed figure fails).
+(def run-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (desc (cat label " " (mode-label m)))
+           (argv (append (cons alien (mode-flags m))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main" "--gc-stats"))))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (peak (peak-live-bytes out))
+           (ok (and (fx= rc 0) (s/contains out marker) (fx> peak 0) (fx<= peak max-live))))
+      (if ok
+        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) ")"))
+        (progn
+          (print (cat "[FAIL] " desc ": exit " (str rc) ", PEAK_LIVE=" (str peak) " (limit " (str max-live) ")"))
+          (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+      (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
+                           (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
@@ -758,7 +798,8 @@
           t1)))))
 
 ;; Section toml: zero-caps compile check of exp.toml, pure TOML v1.0.0 suite in every mode and on AArch64,
-;; and the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s).
+;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
+;; (PEAK_LIVE <= 128 MiB under --gc-stats).
 (def run-toml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.toml compiles with --caps none --strict-types -O2"
@@ -769,7 +810,9 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-toml-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_toml 1 MiB header + 20k lines in < 1 s" "tests/exp_toml_dos_time.aln"
-      (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))
+    (run-peak-live-modes repo-dir alien "exp_toml 16 MB escapes/CRLF/8M-element array/deep-sibling format PEAK_LIVE <= 128 MiB"
+      "tests/exp_toml_mem_test.aln" (list "--strict-types" "--caps" "none") "TOML_MEM_OK" 134217728 (list 'o1 'o2))))
 
 ;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
 (def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -857,6 +900,55 @@
     (run-modes repo-dir alien "exp_markdown_redos --strict-types --caps io" "tests/exp_markdown_redos_test.aln"
       (list "--strict-types" "--caps" "io") "MD_REDOS_OK" (list 'o1 'o2))))
 
+;; Section semver: zero-caps compile check of exp.semver and its pure suite in every mode and on AArch64.
+(def run-semver (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.semver compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/semver.aln"
+            "--bin" (sh/path-join tmp-dir "semver_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_semver --strict-types --caps none" "tests/exp_semver_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_semver" "tests/exp_semver_test.aln")))
+
+;; Section http1: zero-caps compile check of exp.http1 and its pure RFC 9110/9112 suite in every mode and on AArch64.
+(def run-http1 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.http1 compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/http1.aln"
+            "--bin" (sh/path-join tmp-dir "http1_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_http1 --strict-types --caps none" "tests/exp_http1_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_http1" "tests/exp_http1_test.aln")))
+
+;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
+(def run-csv ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.csv compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/csv.aln"
+            "--bin" (sh/path-join tmp-dir "csv_core")) nil nil)
+    (run-modes repo-dir alien "exp_csv --strict-types --caps none" "tests/exp_csv_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_csv" "tests/exp_csv_test.aln")
+    (run-modes-call repo-dir alien "exp_csv hard allocation ceilings" "tests/exp_csv_test.aln"
+      (list "--strict-types" "--caps" "none") "main-caps" nil "CSV_CAPS_OK" (list 'o2))
+    (run-modes repo-dir alien "exp_csv 100k rows in <100 ms" "tests/exp_csv_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "CSV_SCALE_OK" (list 'o2))))
+
+;; Section template: pure suite in every mode plus clock-only partial expansion and truncate copy-budget guards.
+(def run-template ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.template compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/template.aln"
+            "--bin" (sh/path-join tmp-dir "template_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_template --strict-types --caps none" "tests/exp_template_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_template" "tests/exp_template_test.aln")
+    (run-modes repo-dir alien "exp_template_bomb partial and truncate budgets --strict-types --caps io" "tests/exp_template_bomb_time.aln"
+      (list "--strict-types" "--caps" "io") "TPL_BOMB_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -879,8 +971,12 @@
          (t16 (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15))
          (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16))
          (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17))
-         (t19 (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18)))
-    (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19)))
+         (t19 (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18))
+         (t20 (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19))
+         (t21 (if (or all-p (equal section "semver")) (run-semver repo-dir alien tmp-dir t20) t20))
+         (t22 (if (or all-p (equal section "http1")) (run-http1 repo-dir alien tmp-dir t21) t21))
+         (t23 (if (or all-p (equal section "csv")) (run-csv repo-dir alien tmp-dir t22) t22)))
+    (if (or all-p (equal section "template")) (run-template repo-dir alien tmp-dir t23) t23)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -888,9 +984,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

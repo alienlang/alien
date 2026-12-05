@@ -89,21 +89,6 @@
     (reverse acc)
     (xa-macho-vec-to-list-loop v (fx+ i 1) n (cons (fxand (vec-ref v i) 255) acc))))
 
-;; Convert a byte string into a plain list of byte integers.
-(def xa-macho-str-to-list-loop (s i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (xa-macho-str-to-list-loop s (fx+ i 1) n (cons (fxand (byte s i) 255) acc))))
-
-;; Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-(def xa-macho-norm-bytes-list (bs)
-  (cond
-    ((null bs) nil)
-    ((stringp bs) (xa-macho-str-to-list-loop bs 0 (len bs) nil))
-    ((vecp bs) (xa-macho-vec-to-list-loop bs 0 (vec-len bs) nil))
-    ((pairp bs) bs)
-    (t (error "xa-obj-macho-emit: section bytes must be list, vec, or string"))))
-
 ;; Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 (def xa-macho-close-blk (blk done)
   (if (null blk) done (cons (bytes-concat (reverse blk)) done)))
@@ -141,31 +126,23 @@
 
 ;; Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 (def xa-macho-u64-str (v)
-  (bytes-concat (list (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295)))))
+  (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
+    (bytes-u64 v)
+    (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
+           (lo (mod u 4294967296))
+           (hi (mod (/ (- u lo) 4294967296) 4294967296)))
+      (bytes-concat (list (bytes-u32 lo) (bytes-u32 hi))))))
 
-;; Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-;; little-endian addend over the original bytes. Overlapping data relocations fail closed.
-(def xa-macho-data-str-loop (bs idx pats blk nblk done)
-  (cond
-    ((and (not (null pats)) (fx< (car (car pats)) idx))
-     (error (cat "xa-obj-macho-emit: overlapping .data relocations at offset " (str (car (car pats))))))
-    ((null bs) (xa-macho-join-done (xa-macho-close-blk blk done)))
-    ((fx>= nblk 1024) (xa-macho-data-str-loop bs idx pats nil 0 (xa-macho-close-blk blk done)))
-    ((and (not (null pats)) (fx= (car (car pats)) idx))
-     (xa-macho-data-str-loop (xa-macho-list-drop bs 8) (fx+ idx 8) (cdr pats)
-       (cons (xa-macho-u64-str (cdr (car pats))) blk) (fx+ nblk 1) done))
-    ((and (or (null pats) (fx>= (car (car pats)) (fx+ idx 4)))
-          (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
-     (let ((w (fxor (fxand (car bs) 255)
-                (fxor (fxshl (fxand (cadr bs) 255) 8)
-                  (fxor (fxshl (fxand (car (cddr bs)) 255) 16)
-                        (fxshl (fxand (cadr (cddr bs)) 255) 24))))))
-       (xa-macho-data-str-loop (cddr (cddr bs)) (fx+ idx 4) pats (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
-    (t (xa-macho-data-str-loop (cdr bs) (fx+ idx 1) pats (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
-
-;; Drop the first n elements of a list (fewer when the list is shorter).
-(def xa-macho-list-drop (xs n)
-  (if (or (null xs) (fx<= n 0)) xs (xa-macho-list-drop (cdr xs) (fx- n 1))))
+;; Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+(def- xa-macho-patch-data-str (s pos pats acc)
+  (if (null pats)
+    (if (null acc) s (bytes-concat (reverse (cons (sub s pos (len s)) acc))))
+    (let* ((p (car pats))
+           (off (car p)))
+      (if (fx< off pos)
+        (error (cat "xa-obj-macho-emit: overlapping .data relocations at offset " (str off)))
+        (xa-macho-patch-data-str s (fx+ off 8) (cdr pats)
+          (cons (xa-macho-u64-str (cdr p)) (cons (sub s pos off) acc)))))))
 
 ;; Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
 (def xa-macho-dedup-strs-loop (xs seen acc)
@@ -480,9 +457,9 @@
          (sdk0 (xa-obj-b-sdk bundle))
          (sdk (if (and (numberp sdk0) (fx> sdk0 0)) sdk0 0))
          (text-str (xa-macho-bytes-str (xa-obj-b-text bundle)))
-         (data-bs (xa-macho-norm-bytes-list (xa-obj-b-data bundle)))
+         (data-str (xa-macho-bytes-str (xa-obj-b-data bundle)))
          (text-sz (len text-str))
-         (data-sz (xa-list-len data-bs))
+         (data-sz (len data-str))
          (bss-sz (let ((b (xa-obj-b-bss bundle))) (if (and (numberp b) (fx> b 0)) b 0)))
          ;; Layout offsets: header(32) + cmds(440) = 472 -> pad 8B -> 480
          (fileoff 480)
@@ -593,7 +570,7 @@
       (list hdr-str
             text-str
             (xa-macho-zeros-str text-pad)
-            (xa-macho-data-str-loop data-bs 0 data-pats nil 0 nil)
+            (xa-macho-patch-data-str data-str 0 data-pats nil)
             (xa-macho-zeros-str rel-pad)
             (xa-macho-relocs-str-loop trel-enc nil 0 nil)
             (xa-macho-relocs-str-loop drel-enc nil 0 nil)

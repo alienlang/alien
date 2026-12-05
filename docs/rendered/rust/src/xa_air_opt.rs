@@ -4339,9 +4339,11 @@ pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
     }
 }
 
-/// Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/refine/case/
-/// low-level ops, consuming ops, unique facts, disallowed op flags, or mutable data references.
-pub fn xa_air_opt_h_inline_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val) -> Val {
+/// Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
+/// consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
+/// multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
+/// always preserves `'var` invariants after parameter substitution).
+pub fn xa_air_opt_h_inline_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val, allow_refine_p: Val) -> Val {
     let op = xa_air_inst_op(ins);
     let opstr = op.to_string();
     let info = xa_air_op_info(op);
@@ -4351,6 +4353,28 @@ pub fn xa_air_opt_h_inline_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val) -> 
         let flags = xa_air_v_op_flags(info);
         if al_truthy(xa_air_v_any_call_op_p(opstr)) {
             None
+        } else if (opstr == "h.refine") {
+            let args = xa_air_inst_args(ins);
+            let a0 = (if pairp(args) { head(args) } else { None });
+            let ty0 = if ((!a0.is_none()) && al_eq(xa_air_v_op_tag(a0), sym("var"))) {
+                xa_air_v_op_type(a0, valtbl)
+            } else {
+                None
+            };
+            if al_truthy(allow_refine_p) {
+                (
+                    (!ty0.is_none()) &&
+                    (
+                        (ty0.to_string() == "val") &&
+                        (
+                            (!(al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))) &&
+                            (!(al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl))))
+                        )
+                    )
+                )
+            } else {
+                None
+            }
         } else if ((opstr == "h.catch.enter") ||
             (opstr == "h.catch.exit") ||
             (opstr == "h.arena.enter") ||
@@ -4380,13 +4404,13 @@ pub fn xa_air_opt_h_inline_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val) -> 
 }
 
 /// Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-pub fn xa_air_opt_h_inline_insts_ok_p(insts: Val, i: Val, n: Val, valtbl: Val, data_kinds: Val) -> Val {
+pub fn xa_air_opt_h_inline_insts_ok_p(insts: Val, i: Val, n: Val, valtbl: Val, data_kinds: Val, allow_refine_p: Val) -> Val {
     if (i >= n) {
         true
-    } else if (!(al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds)))) {
+    } else if (!(al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, allow_refine_p)))) {
         None
     } else {
-        xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds)
+        xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, allow_refine_p)
     }
 }
 
@@ -4515,7 +4539,7 @@ pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: 
         if ((al_wrap((ntot + nb)) <= max_insts) &&
             (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) &&
             al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl)) &&
-            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds)) &&
+            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds, true)) &&
             al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, true)) &&
             al_truthy(xa_air_opt_h_inline_term_refs_valid_p(xa_air_term_args(term), blkidx))) {
             xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot, nret, max_insts)
@@ -4547,7 +4571,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
                     if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, None)) {
                         if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
                             if al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl)) {
-                                xa_air_opt_h_inline_insts_ok_p(insts, 0, insts.len(), valtbl, data_kinds)
+                                xa_air_opt_h_inline_insts_ok_p(insts, 0, insts.len(), valtbl, data_kinds, None)
                             } else {
                                 None
                             }
@@ -4743,9 +4767,6 @@ pub fn xa_air_opt_h_inline_rename_dsts(cdsts: Val, inst_facts: Val, op: Val, use
 }
 
 /// Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
-/// `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
-/// keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
-/// is then dead-coded or folded by cfold.
 pub fn xa_air_opt_h_inline_clone_insts(cinsts: Val, i: Val, n: Val, call_src: Val, used_names: Val, cur_vt: Val, cnt: Val, inl_subst: Val, acc: Val) -> Val {
     if (i >= n) {
         vec![used_names, cur_vt, cnt, inl_subst, acc]
@@ -4753,16 +4774,7 @@ pub fn xa_air_opt_h_inline_clone_insts(cinsts: Val, i: Val, n: Val, call_src: Va
         let cins = al_vec_ref(cinsts, i);
         let op = xa_air_inst_op(cins);
         let cfacts = xa_air_inst_facts(cins);
-        let oargs = xa_air_inst_args(cins);
-        let sargs = xa_air_opt_h_inline_subst_ops(oargs, inl_subst, None);
-        let nargs = if (((if stringp(op) { op } else { op.to_string() }) == "h.refine") &&
-                pairp(sargs) &&
-                pairp(oargs) &&
-                (!(al_eq(xa_air_v_op_tag(head(sargs)), sym("var"))))) {
-            cons(head(oargs), tail(sargs))
-        } else {
-            sargs
-        };
+        let nargs = xa_air_opt_h_inline_subst_ops(xa_air_inst_args(cins), inl_subst, None);
         let dr = xa_air_opt_h_inline_rename_dsts(xa_air_inst_dsts(cins), cfacts, op, used_names, cur_vt, cnt, inl_subst, None);
         let ndsts = nth(0, dr);
         let u1 = nth(1, dr);
@@ -5274,8 +5286,12 @@ pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_rets: Val, 
         };
         let callee = (if (cnm.is_none() || (cnm == caller_name)) { None } else { cand_map.get(cnm) });
         let ok = if (!callee.is_none()) {
-            if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee)) {
-                ((xa_list_len(caller_rets) == 1) && (head(caller_rets) == head(xa_air_fn_rets(callee))))
+            if xa_air_term_attrs(term).is_none() {
+                if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee)) {
+                    ((xa_list_len(caller_rets) == 1) && (head(caller_rets) == head(xa_air_fn_rets(callee))))
+                } else {
+                    None
+                }
             } else {
                 None
             }

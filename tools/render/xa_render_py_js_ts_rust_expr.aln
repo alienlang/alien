@@ -9,6 +9,48 @@
 ;;; Section 5: Idiomatic Expression Renderer (100% Syntax-Valid Single Exprs)
 ;;; ============================================================================
 
+;; Return true when `x` equals any of the given string literals (evaluating `x` once).
+(defmacro xar-pjtr-m-str-in (x &rest strs)
+  (let ((go (lambda (self v xs acc)
+              (if (null xs)
+                (reverse acc)
+                (funcall self self v (cdr xs) (cons `(equal ,v ,(car xs)) acc))))))
+    `(let ((x# ,x))
+       (or ,@(funcall go go `x# strs nil)))))
+
+;; Dispatch string `x` against `((s1 s2 ...) body...)`, `(s body...)`, or `(else body...)` clauses.
+(defmacro xar-pjtr-m-str-case (x &rest clauses)
+  (let ((mk-test
+          (lambda (self v ks acc)
+            (if (null ks)
+              (let ((rs (reverse acc)))
+                (if (null (cdr rs)) (car rs) `(or ,@rs)))
+              (funcall self self v (cdr ks) (cons `(equal ,v ,(car ks)) acc))))))
+    (let ((go (lambda (self v cls acc)
+                (if (null cls)
+                  (reverse acc)
+                  (let* ((cl (car cls))
+                         (k (car cl))
+                         (body (cdr cl))
+                         (tst (cond
+                                ((eq k 'else) 't)
+                                ((pairp k) (funcall mk-test mk-test v k nil))
+                                (t `(equal ,v ,k)))))
+                    (funcall self self v (cdr cls) (cons `(,tst ,@body) acc)))))))
+      `(let ((x# ,x))
+         (cond ,@(funcall go go `x# clauses nil))))))
+
+;; Concatenate prelude snippets for each `(key code-expr)` whose `key` is present in `used`.
+(defmacro xar-pjtr-m-prelude (used &rest pairs)
+  (let ((go (lambda (self u ps acc)
+              (if (null ps)
+                (reverse acc)
+                (let ((p (car ps)))
+                  (funcall self self u (cdr ps)
+                    (cons `(if (has ,u ,(car p)) ,(cadr p) "") acc)))))))
+    `(let ((u# ,used))
+       (cat ,@(funcall go go `u# pairs nil)))))
+
 ;; Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 (def xar-lit-nil (lang)
   (if (xar-str-eq2 lang "js" "ts")
@@ -44,26 +86,15 @@
 
 ;; Identify Alien primitive heads guaranteed to yield booleans (`t`/`nil`) so `and`/`or` rendering can emit native boolean operators safely.
 (def xar-bool-head-p (hn)
-  (let ((n (len hn)))
-    (if (fx= n 0)
-      nil
-      (case (at hn 0)
-        (60 (or (equal hn "<") (equal hn "<=")))
-        (62 (or (equal hn ">") (equal hn ">=")))
-        (61 (equal hn "="))
-        (102 (or (equal hn "fx<") (equal hn "fx<=") (equal hn "fx>") (equal hn "fx>=") (equal hn "fx=")
-                 (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")
-                 (equal hn "f64p") (equal hn "f64-vecp") (equal hn "f32-vecp")))
-        (101 (or (equal hn "eq") (equal hn "equal")))
-        (110 (or (equal hn "null") (equal hn "not") (equal hn "numberp")))
-        (112 (equal hn "pairp"))
-        (115 (or (equal hn "symbolp") (equal hn "stringp")))
-        (118 (equal hn "vecp"))
-        (109 (or (equal hn "mapp") (equal hn "map-has")))
-        (104 (equal hn "has"))
-        (105 (or (equal hn "i64-vecp") (equal hn "i32-vecp")))
-        (117 (equal hn "u8-vecp"))
-        (else nil)))))
+  (xar-pjtr-m-str-in hn
+    "<" "<=" ">" ">=" "="
+    "fx<" "fx<=" "fx>" "fx>=" "fx="
+    "f64<" "f64>" "f64<=" "f64>=" "f64="
+    "f64p" "f64-vecp" "f32-vecp"
+    "eq" "equal" "null" "not" "numberp"
+    "pairp" "symbolp" "stringp" "vecp"
+    "mapp" "map-has" "has"
+    "i64-vecp" "i32-vecp" "u8-vecp"))
 
 ;; True when EXPR statically yields t/nil only (so host truthiness is faithful).
 (def xar-static-bool-p (expr env)
@@ -104,25 +135,23 @@
     (xar-render-cond-list (cdr xs) env stbl lang
       (cons (xar-render-cond (car xs) env stbl lang) acc))))
 
+;; Return true when `hn` is a numeric/fixnum/f64 comparison operator.
 (def xar-cmp-head-p (hn)
-  (or (equal hn "=") (equal hn "fx=") (equal hn "f64=")
-      (equal hn "<") (equal hn "fx<") (equal hn "f64<")
-      (equal hn "<=") (equal hn "fx<=") (equal hn "f64<=")
-      (equal hn ">") (equal hn "fx>") (equal hn "f64>")
-      (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")))
+  (xar-pjtr-m-str-in hn
+    "=" "fx=" "f64=" "<" "fx<" "f64<" "<=" "fx<=" "f64<="
+    ">" "fx>" "f64>" ">=" "fx>=" "f64>="))
 
+;; Wrap a native boolean expression in `al_bool(...)` for Python/JS/TS so Alien predicates yield `True`/`None` or `true`/`null`.
 (def xar-wrap-al-bool (s lang)
   (if (or (equal lang "py") (xar-str-eq2 lang "js" "ts"))
     (cat "al_bool(" s ")")
     s))
 
+;; Return true when `(hn ...)` with arity `n` renders directly as a host boolean expression.
 (def xar-raw-bool-call-p (hn n)
-  (or (and (equal hn "not") (fx= n 1))
-      (and (equal hn "null") (fx= n 1))
+  (or (and (xar-str-eq2 hn "not" "null") (fx= n 1))
       (and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
-      (and (or (equal hn "i64-vecp") (equal hn "f64-vecp") (equal hn "f32-vecp")
-               (equal hn "i32-vecp") (equal hn "u8-vecp"))
-           (fx= n 1))
+      (and (xar-pjtr-m-str-in hn "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp") (fx= n 1))
       (and (xar-cmp-head-p hn) (fx>= n 2))))
 
 (def xar-py-num-eq-chain (vals acc)
@@ -288,7 +317,7 @@
 ;; Identify fixnum arithmetic/shift ops (`fx+`, `fx-`, `fx*`, `fx/`, `fxshl`) whose result must wrap
 ;; to signed 61-bit range.
 (def xar-fx-wrap-op-p (hn)
-  (or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx/") (equal hn "fxshl")))
+  (xar-pjtr-m-str-in hn "fx+" "fx-" "fx*" "fx/" "fxshl"))
 
 ;; Master list of `al_*` semantics helpers and `sym` whose calls trigger conditional prelude emission
 ;; and identifier reservation.
@@ -308,95 +337,78 @@
 ;; Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 ;; byte strings, and 61-bit wrap.
 (def xar-prelude-py (used)
-  (cat
-    (if (has used "sym")
-      (cat "class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n"
-           "    __slots__ = (\"name\",)\n"
-           "    def __init__(self, name): self.name = name\n"
-           "    def __repr__(self): return self.name\n"
-           "_al_syms = {}\n"
-           "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n") "")
-    (if (has used "al_truthy")
-      "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n" "")
-    (if (has used "al_bool")
-      "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n" "")
-    (if (has used "al_num_eq")
-      "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n" "")
-    (if (has used "al_or")
-      "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n" "")
-    (if (has used "al_eq")
-      (cat "def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n"
-           "    if a is b: return True\n"
-           "    if (a is None or a is False) and (b is None or b is False): return True\n"
-           "    return True if (type(a) is int and type(b) is int and a == b) else None\n") "")
-    (if (has used "al_equal")
-      (cat "def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n"
-           "    if a is b: return True\n"
-           "    if (a is None or a is False) and (b is None or b is False): return True\n"
-           "    if type(a) is not type(b): return None\n"
-           "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n"
-           "    if isinstance(a, dict):\n"
-           "        if len(a) != len(b): return None\n"
-           "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n"
-           "        for k, v in a.items():\n"
-           "            hit = bm.get((type(k), k))\n"
-           "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n"
-           "        return True\n"
-           "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n"
-           "    return True if a == b else None\n") "")
-    (if (has used "al_div")
-      (cat "def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n"
-           "    if type(a) is int and type(b) is int: return a // b\n"
-           "    if type(a) is float and type(b) is float:\n"
-           "        if b == 0.0:\n"
-           "            if a == 0.0 or a != a: return float(\"nan\")\n"
-           "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n"
-           "        return a / b\n"
-           "    raise TypeError(\"Cannot mix integer and float operands\")\n") "")
-    (if (has used "al_int")
-      (cat "def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n"
-           "    if type(x) is int: return x\n"
-           "    if type(x) is float:\n"
-           "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n"
-           "        return int(x)\n"
-           "    if type(x) is str:\n"
-           "        i, n = 0, len(x)\n"
-           "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n"
-           "        j = i + 1 if i < n and x[i] in \"+-\" else i\n"
-           "        k = j\n"
-           "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n"
-           "        return int(x[i:k]) if k > j else 0\n"
-           "    raise TypeError(\"int: unsupported operand\")\n") "")
-    (if (has used "al_at")
-      (cat "def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n"
-           "    if v is None: return None\n"
-           "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n") "")
-    (if (has used "al_len")
-      (cat "def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n"
-           "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n") "")
-    (if (has used "al_sub")
-      (cat "def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n"
-           "    if not isinstance(s, str): return s[i:j]\n"
-           "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n") "")
-    (if (has used "al_vec_ref")
-      "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n" "")
-    (if (has used "al_map_get_or")
-      (cat "def al_map_get_or(m, k, d):  # preserves nil values when key is present\n"
-           "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n"
-           "    return m[k] if k in m else d\n") "")
-    (if (has used "al_vec_get_or")
-      (cat "def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n"
-           "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n"
-           "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n"
-           "    k = i + len(v) if i < 0 else i\n"
-           "    return v[k] if 0 <= k < len(v) else d\n") "")
-    (if (has used "al_list_head_or")
-      (cat "def al_list_head_or(xs, d):  # head of list or default when empty\n"
-           "    if xs is None: return d\n"
-           "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n"
-           "    return d if len(xs) == 0 else xs[0]\n") "")
-    (if (has used "al_wrap")
-      "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n" "")))
+  (xar-pjtr-m-prelude used
+    ("sym" (cat "class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n"
+                "    __slots__ = (\"name\",)\n"
+                "    def __init__(self, name): self.name = name\n"
+                "    def __repr__(self): return self.name\n"
+                "_al_syms = {}\n"
+                "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n"))
+    ("al_truthy" "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n")
+    ("al_bool" "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n")
+    ("al_num_eq" "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n")
+    ("al_or" "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n")
+    ("al_eq" (cat "def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n"
+                  "    if a is b: return True\n"
+                  "    if (a is None or a is False) and (b is None or b is False): return True\n"
+                  "    return True if (type(a) is int and type(b) is int and a == b) else None\n"))
+    ("al_equal" (cat "def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n"
+                     "    if a is b: return True\n"
+                     "    if (a is None or a is False) and (b is None or b is False): return True\n"
+                     "    if type(a) is not type(b): return None\n"
+                     "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n"
+                     "    if isinstance(a, dict):\n"
+                     "        if len(a) != len(b): return None\n"
+                     "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n"
+                     "        for k, v in a.items():\n"
+                     "            hit = bm.get((type(k), k))\n"
+                     "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n"
+                     "        return True\n"
+                     "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n"
+                     "    return True if a == b else None\n"))
+    ("al_div" (cat "def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n"
+                   "    if type(a) is int and type(b) is int: return a // b\n"
+                   "    if type(a) is float and type(b) is float:\n"
+                   "        if b == 0.0:\n"
+                   "            if a == 0.0 or a != a: return float(\"nan\")\n"
+                   "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n"
+                   "        return a / b\n"
+                   "    raise TypeError(\"Cannot mix integer and float operands\")\n"))
+    ("al_int" (cat "def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n"
+                   "    if type(x) is int: return x\n"
+                   "    if type(x) is float:\n"
+                   "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n"
+                   "        return int(x)\n"
+                   "    if type(x) is str:\n"
+                   "        i, n = 0, len(x)\n"
+                   "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n"
+                   "        j = i + 1 if i < n and x[i] in \"+-\" else i\n"
+                   "        k = j\n"
+                   "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n"
+                   "        return int(x[i:k]) if k > j else 0\n"
+                   "    raise TypeError(\"int: unsupported operand\")\n"))
+    ("al_at" (cat "def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n"
+                  "    if v is None: return None\n"
+                  "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n"))
+    ("al_len" (cat "def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n"
+                   "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n"))
+    ("al_sub" (cat "def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n"
+                   "    if not isinstance(s, str): return s[i:j]\n"
+                   "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n"))
+    ("al_vec_ref" "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n")
+    ("al_map_get_or" (cat "def al_map_get_or(m, k, d):  # preserves nil values when key is present\n"
+                          "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n"
+                          "    return m[k] if k in m else d\n"))
+    ("al_vec_get_or" (cat "def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n"
+                          "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n"
+                          "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n"
+                          "    k = i + len(v) if i < 0 else i\n"
+                          "    return v[k] if 0 <= k < len(v) else d\n"))
+    ("al_list_head_or" (cat "def al_list_head_or(xs, d):  # head of list or default when empty\n"
+                            "    if xs is None: return d\n"
+                            "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n"
+                            "    return d if len(xs) == 0 else xs[0]\n"))
+    ("al_wrap" "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n")))
 
 ;; Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
 ;; arithmetic, UTF-8 byte strings, structural `equal`).
@@ -579,18 +591,9 @@
 (def xar-f64-lit (x lang)
   (let ((t0 (str x)))
     (cond
-      ((not (f64= x x))
-       (cond ((equal lang "py") "float('nan')")
-             ((equal lang "rust") "f64::NAN")
-             (t "NaN")))
-      ((equal t0 "inf")
-       (cond ((equal lang "py") "float('inf')")
-             ((equal lang "rust") "f64::INFINITY")
-             (t "Infinity")))
-      ((equal t0 "-inf")
-       (cond ((equal lang "py") "(-float('inf'))")
-             ((equal lang "rust") "f64::NEG_INFINITY")
-             (t "(-Infinity)")))
+      ((not (f64= x x)) (xar-lang-case lang "float('nan')" "NaN" "f64::NAN"))
+      ((equal t0 "inf") (xar-lang-case lang "float('inf')" "Infinity" "f64::INFINITY"))
+      ((equal t0 "-inf") (xar-lang-case lang "(-float('inf'))" "(-Infinity)" "f64::NEG_INFINITY"))
       (t t0))))
 
 ;; Render an integer or f64 literal using BigInt `n` suffixes in JS/TS and finite/NaN/Inf host syntax
@@ -718,31 +721,26 @@
 ;; Map arithmetic, bitwise, comparison, and boolean builtins to their target-language infix operator
 ;; token.
 (def xar-infix-op (hn lang)
-  (cond
-    ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "+")
-    ((or (equal hn "-") (equal hn "fx-") (equal hn "f64-")) "-")
-    ((or (equal hn "*") (equal hn "fx*") (equal hn "f64*")) "*")
-    ((xar-str-eq2 hn "/" "fx/") (if (equal lang "py") "//" "/"))
-    ((equal hn "f64/") "/")
-    ((xar-str-eq2 hn "mod" "fxmod") "%")
-    ((equal hn "fxand") "&")
-    ((equal hn "fxor") "|")
-    ((equal hn "fxxor") "^")
-    ((equal hn "fxshl") "<<")
-    ((equal hn "fxshr") ">>")
-    ((or (equal hn "<") (equal hn "fx<") (equal hn "f64<")) "<")
-    ((or (equal hn "<=") (equal hn "fx<=") (equal hn "f64<=")) "<=")
-    ((or (equal hn ">") (equal hn "fx>") (equal hn "f64>")) ">")
-    ((or (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")) ">=")
-    ((or (equal hn "=") (equal hn "fx=") (equal hn "f64=") (equal hn "eq") (equal hn "equal"))
-     (if (xar-str-eq2 lang "js" "ts")
-       "==="
-       "=="))
-    ((equal hn "and")
-     (if (equal lang "py") "and" "&&"))
-    ((equal hn "or")
-     (if (equal lang "py") "or" "||"))
-    (t nil)))
+  (xar-pjtr-m-str-case hn
+    (("+" "fx+" "f64+") "+")
+    (("-" "fx-" "f64-") "-")
+    (("*" "fx*" "f64*") "*")
+    (("/" "fx/") (if (equal lang "py") "//" "/"))
+    ("f64/" "/")
+    (("mod" "fxmod") "%")
+    ("fxand" "&")
+    ("fxor" "|")
+    ("fxxor" "^")
+    ("fxshl" "<<")
+    ("fxshr" ">>")
+    (("<" "fx<" "f64<") "<")
+    (("<=" "fx<=" "f64<=") "<=")
+    ((">" "fx>" "f64>") ">")
+    ((">=" "fx>=" "f64>=") ">=")
+    (("=" "fx=" "f64=" "eq" "equal") (if (xar-str-eq2 lang "js" "ts") "===" "=="))
+    ("and" (if (equal lang "py") "and" "&&"))
+    ("or" (if (equal lang "py") "or" "||"))
+    (else nil)))
 
 ;; Render an infix operator expression and apply 61-bit `al_wrap` when the head is a wrapping fixnum
 ;; op.
@@ -765,23 +763,19 @@
         (n (xar-proper-list-len args)))
     (cond
       ((fx= n 0)
-       (cond
-         ((xar-str-eq2 hn "+" "fx+") (xar-render-int-lit 0 lang))
-         ((equal hn "f64+") "0.0")
-         ((xar-str-eq2 hn "*" "fx*") (xar-render-int-lit 1 lang))
-         ((equal hn "f64*") "1.0")
-         ((equal hn "and") (xar-lit-true lang))
-         ((equal hn "or") (xar-lit-nil lang))
-         (t (cat (xar-sanitize-ident hn lang (xar-env-kw env)) "()"))))
+       (xar-pjtr-m-str-case hn
+         (("+" "fx+") (xar-render-int-lit 0 lang))
+         ("f64+" "0.0")
+         (("*" "fx*") (xar-render-int-lit 1 lang))
+         ("f64*" "1.0")
+         ("and" (xar-lit-true lang))
+         ("or" (xar-lit-nil lang))
+         (else (cat (xar-sanitize-ident hn lang (xar-env-kw env)) "()"))))
       ((fx= n 1)
        (let ((a0 (xar-render-expr (car args) env stbl lang)))
          (cond
-           ((or (equal hn "-") (equal hn "fx-") (equal hn "f64-"))
-            (cat "(-" (xar-wrap-recv a0) ")"))
-           ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")
-                (equal hn "*") (equal hn "fx*") (equal hn "f64*")
-                (equal hn "and") (equal hn "or"))
-            a0)
+           ((xar-pjtr-m-str-in hn "-" "fx-" "f64-") (cat "(-" (xar-wrap-recv a0) ")"))
+           ((xar-pjtr-m-str-in hn "+" "fx+" "f64+" "*" "fx*" "f64*" "and" "or") a0)
            (t (cat (xar-sanitize-ident hn lang (xar-env-kw env)) "(" a0 ")")))))
       ((and (xar-str-eq2 hn "fxshl" "fxshr") (fx= n 2))
        ;; x86-64/Alien fixnum shifts mask the shift count by & 63
@@ -793,8 +787,7 @@
                      (cat "(" a1 " & " (xar-render-int-lit 63 lang) ")"))))
          (cat "(" a0 " " op " " rhs ")")))
       (t
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cat "(" (string-join vals (cat " " op " ")) ")"))))))
+       (cat "(" (string-join (xar-render-expr-list args env stbl lang nil) (cat " " op " ")) ")")))))
 
 ;; Lower a value-position `(cond ...)` into nested host ternary/if-expressions with Alien truthiness.
 (def xar-render-cond-expr-loop (clauses env stbl lang)
@@ -1055,8 +1048,7 @@
          (args (cdr expr))
          (hn (str hd)))
     (cond
-      ((or (equal hn "let") (equal hn "par-let") (equal hn "let*") (equal hn "mv-let") (equal hn "bind")
-           (equal hn "case") (equal hn "match") (equal hn "recv-match"))
+      ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "case" "match" "recv-match")
        (cond
          ((xar-str-eq2 lang "js" "ts")
           (let ((bstr (xar-render-stmts (list expr) "ret" 1 env stbl lang nil)))
@@ -1248,6 +1240,10 @@
       (xar-py-float-vals (cdr args) (cdr vals)
         (cons (if (f64p a) v (cat "float(" v ")")) acc)))))
 
+;; Render `fn(arg1, arg2, ...)` from an Alien argument list.
+(def- xar-pjtr-m-call-list ((fn str) args env stbl lang) -> str
+  (cat fn "(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
+
 ;; Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
 ;; forms, ADT constructors, or user calls.
 (def xar-render-builtin-expr (expr env stbl lang)
@@ -1274,18 +1270,14 @@
       ((equal hn "->>")
        (xar-render-expr (xar-desugar-thread args env) env stbl lang))
       ((equal hn "__xa_vec_lit")
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (if (equal lang "rust")
-           (cat "vec![" (string-join vals ", ") "]")
-           (cat "[" (string-join vals ", ") "]"))))
+       (let ((inner (string-join (xar-render-expr-list args env stbl lang nil) ", ")))
+         (if (equal lang "rust") (cat "vec![" inner "]") (cat "[" inner "]"))))
       ((xar-str-eq2 hn "and" "or") (xar-render-andor hn args env stbl lang))
-      ((and (equal hn "eq") (fx= n 2))
-       (cat "al_eq(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
+      ((and (equal hn "eq") (fx= n 2)) (xar-pjtr-m-call-list "al_eq" args env stbl lang))
       ((and (equal hn "equal") (fx= n 2) (or (equal lang "py") (xar-str-eq2 lang "js" "ts")))
-       (cat "al_equal(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
+       (xar-pjtr-m-call-list "al_equal" args env stbl lang))
       ((and (equal hn "f64/") (equal lang "py") (fx>= n 2))
-       (let* ((vals0 (xar-render-expr-list args env stbl lang nil))
-              (vals (xar-py-float-vals args vals0 nil)))
+       (let ((vals (xar-py-float-vals args (xar-render-expr-list args env stbl lang nil) nil)))
          (xar-render-helper-fold "al_div" (cdr vals) (car vals))))
       ((and (equal hn "/") (fx>= n 2))
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
@@ -1301,115 +1293,84 @@
       ((xar-infix-op hn lang)
        (xar-render-infix hn args env stbl lang))
       ((and (equal hn "if") (fx>= n 2))
-       (let ((c (xar-render-cond (car args) env stbl lang))
-             (th (xar-render-expr (cadr args) env stbl lang))
-             (el (if (fx>= n 3) (xar-render-expr (car (cddr args)) env stbl lang) (xar-lit-nil lang))))
-         (xar-fmt-cond-expr c th el lang)))
-      ((and (or (equal hn "vec-ref") (equal hn "at") (equal hn "i64-vec-ref")
-                (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "i32-vec-ref") (equal hn "u8-vec-ref"))
+       (xar-fmt-cond-expr
+         (xar-render-cond (car args) env stbl lang)
+         (xar-render-expr (cadr args) env stbl lang)
+         (if (fx>= n 3) (xar-render-expr (car (cddr args)) env stbl lang) (xar-lit-nil lang))
+         lang))
+      ((and (xar-pjtr-m-str-in hn "vec-ref" "at" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref" "i32-vec-ref" "u8-vec-ref")
             (fx= n 2))
        (let* ((v0 (xar-render-expr (car args) env stbl lang))
               (i (xar-render-expr (cadr args) env stbl lang))
-              (lit-ok
-                (and (numberp (cadr args))
-                  (>= (cadr args) 0)
-                  (xar-str-eq2 lang "py" "rust"))))
+              (lit-ok (and (numberp (cadr args)) (>= (cadr args) 0) (xar-str-eq2 lang "py" "rust"))))
          (cond
            ((equal hn "at") (cat "al_at(" v0 ", " i ")"))
            (lit-ok (cat (xar-wrap-recv v0) "[" i "]"))
            (t (cat "al_vec_ref(" v0 ", " i ")")))))
-      ((and (or (equal hn "i64-vec-make") (equal hn "f32-vec-make")
-                (equal hn "i32-vec-make") (equal hn "u8-vec-make"))
+      ((and (xar-pjtr-m-str-in hn "i64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
             (fx= n 2))
        (let ((cnt (xar-render-expr (car args) env stbl lang))
              (fill (xar-render-expr (cadr args) env stbl lang))
-             (js-ctor (cond ((equal hn "f32-vec-make") "Float32Array")
-                            ((equal hn "i32-vec-make") "Int32Array")
-                            ((equal hn "u8-vec-make") "Uint8Array")
-                            (t nil))))
-         (cond
-           ((equal lang "py") (cat "([" fill "] * " (xar-wrap-recv cnt) ")"))
-           ((xar-str-eq2 lang "js" "ts")
-            (if (null js-ctor)
-              (cat "new Array(al_idx(" cnt ")).fill(" fill ")")
-              (cat "new " js-ctor "(al_idx(" cnt ")).fill("
-                   (if (or (equal hn "u8-vec-make") (equal hn "i32-vec-make")) (cat "Number(" fill ")") fill) ")")))
-           (t (cat "vec![" fill "; (" cnt ") as usize]")))))
-      ((and (or (equal hn "i64-vec-from-list") (equal hn "f64-vec-from-list") (equal hn "f32-vec-from-list")
-                (equal hn "i32-vec-from-list") (equal hn "u8-vec-from-list"))
+             (js-ctor (xar-pjtr-m-str-case hn
+                        ("f32-vec-make" "Float32Array")
+                        ("i32-vec-make" "Int32Array")
+                        ("u8-vec-make" "Uint8Array")
+                        (else nil))))
+         (xar-lang-case lang
+           (cat "([" fill "] * " (xar-wrap-recv cnt) ")")
+           (if (null js-ctor)
+             (cat "new Array(al_idx(" cnt ")).fill(" fill ")")
+             (cat "new " js-ctor "(al_idx(" cnt ")).fill("
+                  (if (xar-str-eq2 hn "u8-vec-make" "i32-vec-make") (cat "Number(" fill ")") fill) ")"))
+           (cat "vec![" fill "; (" cnt ") as usize]"))))
+      ((and (xar-pjtr-m-str-in hn "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
             (fx= n 1))
        (let ((xs (xar-render-expr (car args) env stbl lang))
-             (js-ctor (cond ((equal hn "f64-vec-from-list") "Float64Array")
-                            ((equal hn "f32-vec-from-list") "Float32Array")
-                            ((equal hn "i32-vec-from-list") "Int32Array")
-                            ((equal hn "u8-vec-from-list") "Uint8Array")
-                            (t nil))))
-         (cond
-           ((equal lang "py")
-            (if (equal hn "f64-vec-from-list")
-              (cat "[float(_x) for _x in " xs "]")
-              (cat "list(" xs ")")))
-           ((xar-str-eq2 lang "js" "ts")
-            (cond
-              ((null js-ctor) (cat "[..." xs "]"))
-              ((or (equal hn "f64-vec-from-list") (equal hn "u8-vec-from-list") (equal hn "i32-vec-from-list"))
-               (cat js-ctor ".from(" xs ", Number)"))
-              (t (cat "new " js-ctor "(" xs ")"))))
-           (t (cat (xar-wrap-recv xs) ".clone()")))))
-      ((and (or (equal hn "i64-vec-sum") (equal hn "f64-vec-sum")
-                (equal hn "f32-vec-sum") (equal hn "i32-vec-sum") (equal hn "u8-vec-sum"))
+             (js-ctor (xar-pjtr-m-str-case hn
+                        ("f64-vec-from-list" "Float64Array")
+                        ("f32-vec-from-list" "Float32Array")
+                        ("i32-vec-from-list" "Int32Array")
+                        ("u8-vec-from-list" "Uint8Array")
+                        (else nil))))
+         (xar-lang-case lang
+           (if (equal hn "f64-vec-from-list") (cat "[float(_x) for _x in " xs "]") (cat "list(" xs ")"))
+           (cond
+             ((null js-ctor) (cat "[..." xs "]"))
+             ((xar-pjtr-m-str-in hn "f64-vec-from-list" "u8-vec-from-list" "i32-vec-from-list")
+              (cat js-ctor ".from(" xs ", Number)"))
+             (t (cat "new " js-ctor "(" xs ")")))
+           (cat (xar-wrap-recv xs) ".clone()"))))
+      ((and (xar-pjtr-m-str-in hn "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
             (fx= n 1))
        (let ((v (xar-render-expr (car args) env stbl lang)))
-         (cond
-           ((equal lang "py") (cat "sum(" v ")"))
-           ((xar-str-eq2 lang "js" "ts")
-            (cond
-              ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0n)"))
-              ((or (equal hn "i32-vec-sum") (equal hn "u8-vec-sum")) (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
-              (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)"))))
-           (t (cat (xar-wrap-recv v) ".iter().sum()")))))
+         (xar-lang-case lang
+           (cat "sum(" v ")")
+           (cond
+             ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0n)"))
+             ((xar-str-eq2 hn "i32-vec-sum" "u8-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
+             (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)")))
+           (cat (xar-wrap-recv v) ".iter().sum()"))))
       ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
-       (let ((m (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
-             (k (xar-render-expr (cadr args) env stbl lang)))
-         (cat m ".get(" k ")")))
-      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cat "al_map_get_or(" (string-join vals ", ") ")")))
-      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3))
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cat "al_vec_get_or(" (string-join vals ", ") ")")))
-      ((and (equal hn "list-head-or") (fx= n 2))
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cat "al_list_head_or(" (string-join vals ", ") ")")))
-      ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3))
-       (let ((fn (xar-env-lookup-str "map-put" env lang))
-             (vals (xar-render-expr-list args env stbl lang nil)))
-         (cat fn "(" (string-join vals ", ") ")")))
-      ((and (xar-str-eq2 hn "map-del" "del") (fx= n 2))
-       (let ((fn (xar-env-lookup-str "map-del" env lang))
-             (vals (xar-render-expr-list args env stbl lang nil)))
-         (cat fn "(" (string-join vals ", ") ")")))
-      ((and (or (equal hn "slice") (equal hn "substring") (equal hn "sub")) (fx= n 3))
+       (cat (xar-wrap-recv (xar-render-expr (car args) env stbl lang)) ".get(" (xar-render-expr (cadr args) env stbl lang) ")"))
+      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
+      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_vec_get_or" args env stbl lang))
+      ((and (equal hn "list-head-or") (fx= n 2)) (xar-pjtr-m-call-list "al_list_head_or" args env stbl lang))
+      ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-put" env lang) args env stbl lang))
+      ((and (xar-str-eq2 hn "map-del" "del") (fx= n 2)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-del" env lang) args env stbl lang))
+      ((and (xar-pjtr-m-str-in hn "slice" "substring" "sub") (fx= n 3))
        (let ((s (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
              (i (xar-render-expr (cadr args) env stbl lang))
              (j (xar-render-expr (car (cddr args)) env stbl lang)))
-         (cond
-           ((or (equal lang "py") (equal lang "js") (equal lang "ts")) (cat "al_sub(" s ", " i ", " j ")"))
-           (t (cat "(&" s "[" i ".." j "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")))))
+         (if (equal lang "rust")
+           (cat "(&" s "[" i ".." j "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")
+           (cat "al_sub(" s ", " i ", " j ")"))))
       ((and (xar-str-eq2 hn "char-code-at" "byte") (fx= n 2))
-       (let ((s (xar-render-expr (car args) env stbl lang))
-             (i (xar-render-expr (cadr args) env stbl lang)))
-         (cond
-           (t (cat "al_at(" s ", " i ")")))))
-      ((and (or (equal hn "string-length") (equal hn "vec-len")
-                (equal hn "map-len") (equal hn "length") (equal hn "slice-len")
-                (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "f32-vec-len")
-                (equal hn "i32-vec-len") (equal hn "u8-vec-len") (equal hn "len"))
+       (cat "al_at(" (xar-render-expr (car args) env stbl lang) ", " (xar-render-expr (cadr args) env stbl lang) ")"))
+      ((and (xar-pjtr-m-str-in hn "string-length" "vec-len" "map-len" "length" "slice-len"
+              "i64-vec-len" "f64-vec-len" "f32-vec-len" "i32-vec-len" "u8-vec-len" "len")
             (fx= n 1))
        (let ((x (xar-render-expr (car args) env stbl lang)))
-         (cond
-           ((or (equal lang "py") (equal lang "js") (equal lang "ts")) (cat "al_len(" x ")"))
-           (t (cat (xar-wrap-recv x) ".len()")))))
+         (if (equal lang "rust") (cat (xar-wrap-recv x) ".len()") (cat "al_len(" x ")"))))
       ((xar-str-eq2 hn "string-append" "cat")
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
          (cond
@@ -1419,79 +1380,49 @@
            (t (cat "(" (string-join vals " + ") ")")))))
       ((and (equal hn "str") (fx= n 1))
        (let ((x (xar-render-expr (car args) env stbl lang)))
-         (cond
-           ((equal lang "py") (cat "str(" x ")"))
-           ((xar-str-eq2 lang "js" "ts") (cat "al_str(" x ")"))
-           (t (cat (xar-wrap-recv x) ".to_string()")))))
+         (xar-lang-case lang (cat "str(" x ")") (cat "al_str(" x ")") (cat (xar-wrap-recv x) ".to_string()"))))
       ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
-       (let ((fn (xar-env-lookup-str "string-to-symbol" env lang))
-             (x (xar-render-expr (car args) env stbl lang)))
-         (cat fn "(" x ")")))
+       (cat (xar-env-lookup-str "string-to-symbol" env lang) "(" (xar-render-expr (car args) env stbl lang) ")"))
       ((and (equal hn "int") (fx= n 1))
        (let ((x (xar-render-expr (car args) env stbl lang)))
-         (cond
-           ((or (equal lang "py") (xar-str-eq2 lang "js" "ts")) (cat "al_int(" x ")"))
-           (t (cat "(" (xar-wrap-recv x) " as i64)")))))
-      ((and (equal hn "car") (fx= n 1))
-       (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
-      ((and (equal hn "cdr") (fx= n 1))
-       (cat "tail(" (xar-render-expr (car args) env stbl lang) ")"))
-      ((and (equal hn "cadr") (fx= n 1))
-       (cat "head(tail(" (xar-render-expr (car args) env stbl lang) "))"))
-      ((and (equal hn "cddr") (fx= n 1))
-       (cat "tail(tail(" (xar-render-expr (car args) env stbl lang) "))"))
-      ((and (equal hn "list") (fx= n 0))
-       (xar-lit-nil lang))
+         (if (equal lang "rust") (cat "(" (xar-wrap-recv x) " as i64)") (cat "al_int(" x ")"))))
+      ((and (equal hn "car") (fx= n 1)) (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
+      ((and (equal hn "cdr") (fx= n 1)) (cat "tail(" (xar-render-expr (car args) env stbl lang) ")"))
+      ((and (equal hn "cadr") (fx= n 1)) (cat "head(tail(" (xar-render-expr (car args) env stbl lang) "))"))
+      ((and (equal hn "cddr") (fx= n 1)) (cat "tail(tail(" (xar-render-expr (car args) env stbl lang) "))"))
+      ((and (equal hn "list") (fx= n 0)) (xar-lit-nil lang))
       ((xar-str-eq2 hn "list" "vec")
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]" vals (xar-lang-unit lang) nil 100)))
-      ((and (equal hn "make-map") (fx= n 0))
-       (cond
-         ((equal lang "py") "{}")
-         ((xar-str-eq2 lang "js" "ts") "new Map()")
-         (t "Map::new()")))
-      ((equal hn "map")
-       (xar-render-map-expr args env stbl lang))
+       (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]"
+         (xar-render-expr-list args env stbl lang nil) (xar-lang-unit lang) nil 100))
+      ((and (equal hn "make-map") (fx= n 0)) (xar-lang-case lang "{}" "new Map()" "Map::new()"))
+      ((equal hn "map") (xar-render-map-expr args env stbl lang))
       ((and (equal hn "funcall") (fx>= n 1))
        (let* ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
               (vals0 (xar-render-expr-list (cdr args) env stbl lang nil))
-              (rest-vals (if (equal lang "rust")
-                           (xar-rust-pack-args vals0 (xar-lamvar-call-k (car args) stbl))
-                           vals0)))
+              (rest-vals (if (equal lang "rust") (xar-rust-pack-args vals0 (xar-lamvar-call-k (car args) stbl)) vals0)))
          (cat f "(" (string-join rest-vals ", ") ")")))
       ((and (equal hn "apply") (fx= n 2))
        (let ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
              (a (xar-render-expr (cadr args) env stbl lang)))
-         (cond
-           ((equal lang "py") (cat f "(*" (xar-wrap-recv a) ")"))
-           ((xar-str-eq2 lang "js" "ts") (cat f "(..." (xar-wrap-recv a) ")"))
-           (t (cat "apply(" f ", " a ")")))))
+         (xar-lang-case lang
+           (cat f "(*" (xar-wrap-recv a) ")")
+           (cat f "(..." (xar-wrap-recv a) ")")
+           (cat "apply(" f ", " a ")"))))
       ((equal hn "values")
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
          (cond
-           ((fx= (xar-proper-list-len vals) 1)
-            (car vals))
-           ((xar-str-eq2 lang "js" "ts")
-            (cat "[" (string-join vals ", ") "]"))
-           (t
-            (cat "(" (string-join vals ", ") ")")))))
-      ((or (equal hn "let") (equal hn "par-let") (equal hn "let*") (equal hn "mv-let") (equal hn "bind")
-           (equal hn "progn") (equal hn "with-arena") (equal hn "cond") (equal hn "case")
-           (equal hn "match") (equal hn "recv-match") (equal hn "lambda")
-           (equal hn "error") (equal hn "catch-return") (equal hn "return-val"))
+           ((fx= (xar-proper-list-len vals) 1) (car vals))
+           ((xar-str-eq2 lang "js" "ts") (cat "[" (string-join vals ", ") "]"))
+           (t (cat "(" (string-join vals ", ") ")")))))
+      ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "progn" "with-arena"
+         "cond" "case" "match" "recv-match" "lambda" "error" "catch-return" "return-val")
        (xar-render-compound-expr expr env stbl lang))
-      ((or (equal hn "mmap-file") (equal hn "f64-vec-axpy")
-           (equal hn "f64-vec-set")
-           (equal hn "f32-vec-set") (equal hn "f32-vec-dot") (equal hn "f32-vec-add") (equal hn "f32-vec-scale")
-           (equal hn "i32-vec-set") (equal hn "i32-vec-add") (equal hn "i32-vec-dot")
-           (equal hn "u8-vec-set") (equal hn "u8-vec-find")
-           (equal hn "xa-jit-sandbox-stats") (equal hn "xa-jit-sandbox-isolated") (equal hn "unix-listen")
-           (equal hn "unix-accept") (equal hn "unix-connect")
-           (equal hn "unix-read-line") (equal hn "unix-write")
-           (equal hn "unix-close"))
-       (let ((fn (xar-env-lookup-str hn env lang))
-             (vals (xar-render-expr-list args env stbl lang nil)))
-         (cat fn "(" (string-join vals ", ") ")")))
+      ((xar-pjtr-m-str-in hn "mmap-file" "f64-vec-axpy" "f64-vec-set"
+         "f32-vec-set" "f32-vec-dot" "f32-vec-add" "f32-vec-scale"
+         "i32-vec-set" "i32-vec-add" "i32-vec-dot" "u8-vec-set" "u8-vec-find"
+         "xa-jit-sandbox-stats" "xa-jit-sandbox-isolated"
+         "unix-listen" "unix-accept" "unix-connect" "unix-read-line" "unix-write" "unix-close")
+       (xar-pjtr-m-call-list (xar-env-lookup-str hn env lang) args env stbl lang))
       ((xar-adt-ctor-head-p hn env stbl)
        (bind (adt-key base-key vmem tmod) (xar-resolve-adt-var hn env stbl)
          (let* ((kw (xar-env-kw env))
@@ -1642,10 +1573,6 @@
       (and (not (null ak)) (null (get stbl bk))))
     nil))
 
-;; Test whether a bare symbol is a top-level 0-field ADT variant.
-(def xar-adt-zero-field-p (pat stbl)
-  (xar-adt-zero-field-in-p pat nil stbl))
-
 ;; Resolve a struct or ADT variant name to its canonical symbol-table key across module aliases,
 ;; current module, and imports.
 (def xar-stbl-resolve-key (hn env stbl)
@@ -1689,14 +1616,6 @@
   (let ((k (xar-stbl-resolve-key hn env stbl)))
     (if (null k) nil (get stbl (cat "__ftys_" (string-downcase k))))))
 
-;; Top-level convenience check testing whether a struct or variant name exists in the symbol table.
-(def xar-stbl-has-p (hn stbl)
-  (xar-stbl-has-in-p hn nil stbl))
-
-;; Top-level convenience lookup returning a struct or variant's field names from the symbol table.
-(def xar-stbl-get-fields (hn stbl)
-  (xar-stbl-get-fields-in hn nil stbl))
-
 ;; Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 ;; builtin forms, and indirect calls.
 (def xar-render-expr (expr env stbl lang)
@@ -1737,95 +1656,163 @@
 ;; Expression-mode helper for (match ...) in Python
 ;; Compile an Alien match pattern into an inline Python boolean test expression for expression-mode
 ;; `(match ...)`.
-(def xar-pat-expr-cond-in (pat scrut env stbl)
-  (cond
-    ((null pat) (cat "(" scrut " is None)"))
-    ((eq pat t) (cat "(" scrut " is True)"))
-    ((or (numberp pat) (f64p pat))
-     (cat "al_equal(" scrut ", " (xar-num-lit pat "py") ")"))
-    ((stringp pat) (cat "(" scrut " == " (xar-escape-str pat) ")"))
-    ((symbolp pat)
-     (let ((nm (str pat)))
+;; Compile an Alien match pattern into a host boolean condition expression for Py, JS/TS, or Rust.
+(def- xar-pjtr-m-pat-cond-in (pat scrut env stbl lang)
+  (let* ((is-py (equal lang "py"))
+         (is-rs (equal lang "rust"))
+         (t-lit (if is-py "True" "true"))
+         (f-lit (if is-py "False" "false"))
+         (eq-op (if (or is-py is-rs) " == " " === "))
+         (nil-chk (cond
+                    (is-py (cat "(" scrut " is None)"))
+                    (is-rs (cat (xar-wrap-recv scrut) ".is_none()"))
+                    (t (cat "(" scrut " === null)"))))
+         (true-chk (cond
+                     (is-py (cat "(" scrut " is True)"))
+                     (is-rs (cat "(" scrut " == true)"))
+                     (t (cat "(" scrut " === true)")))))
+    (cond
+      ((null pat) nil-chk)
+      ((eq pat t) true-chk)
+      ((or (numberp pat) (f64p pat))
+       (if is-py
+         (cat "al_equal(" scrut ", " (xar-num-lit pat "py") ")")
+         (cat "(" scrut eq-op (xar-num-lit pat lang) ")")))
+      ((stringp pat) (cat "(" scrut eq-op (xar-escape-str pat) ")"))
+      ((symbolp pat)
+       (let ((nm (str pat)))
+         (cond
+           ((equal nm "nil") nil-chk)
+           ((equal nm "t") true-chk)
+           ((xar-adt-zero-field-in-p pat env stbl)
+            (xar-pjtr-m-pat-struct-in nm nil nil scrut env stbl lang))
+           (t t-lit))))
+      ((not (pairp pat)) t-lit)
+      ((and (symbolp (car pat)) (eq (car pat) 'quote))
+       (let ((qv (cadr pat)))
+         (cond
+           (is-py (cat "al_equal(" scrut ", " (xar-render-quote qv "py") ")"))
+           ((and (not is-rs) (or (pairp qv) (vecp qv)))
+            (cat "(al_equal(" scrut ", " (xar-render-quote qv lang) ") === true)"))
+           (t (cat "(" scrut eq-op (xar-render-quote qv lang) ")")))))
+      ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
        (cond
-         ((equal nm "nil") (cat "(" scrut " is None)"))
-         ((equal nm "t") (cat "(" scrut " is True)"))
-         ((xar-adt-zero-field-in-p pat env stbl)
-          (cat "isinstance(" scrut ", " (xar-lookup-pascal-in nm env stbl (xar-stbl-kw stbl "py") "py") ")"))
-         (t "True"))))
-    ((not (pairp pat)) "True")
-    ((and (symbolp (car pat)) (eq (car pat) 'quote))
-     (cat "al_equal(" scrut ", " (xar-render-quote (cadr pat) "py") ")"))
-    ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
-     (cat "al_equal(" scrut ", " (xar-render-quote pat "py") ")"))
-    ((symbolp (car pat))
-     (let* ((hn (str (car pat)))
-            (args (cdr pat)))
-       (cond
-         ((equal hn "or") (xar-pat-or-cond-in args scrut env stbl nil))
-         ((equal hn "cons")
-          (if (fx= (xar-proper-list-len args) 2)
-            (cat "(is_pair(" scrut ") and "
-              (xar-pat-expr-cond-in (car args) (cat "head(" scrut ")") env stbl)
-              " and "
-              (xar-pat-expr-cond-in (cadr args) (cat "tail(" scrut ")") env stbl)
-              ")")
-            "False"))
-         ((equal hn "list") (xar-pat-list-cond-in args scrut env stbl))
-         ((equal hn "vec")
-          (xar-pat-vec-cond-in args 0 (xar-proper-list-len args) scrut env stbl nil))
-         ((xar-stbl-has-in-p hn env stbl)
-          (let ((sname (xar-lookup-pascal-in hn env stbl (xar-stbl-kw stbl "py") "py")))
-            (xar-pat-struct-cond-in sname (xar-stbl-get-fields-in hn env stbl) args scrut env stbl)))
-         (t "False"))))
-    (t "False")))
+         (is-py (cat "al_equal(" scrut ", " (xar-render-quote pat "py") ")"))
+         (is-rs (cat "(" scrut " == " (xar-render-quote pat "rust") ")"))
+         (t (cat "(al_equal(" scrut ", " (xar-render-quote pat lang) ") === true)"))))
+      ((symbolp (car pat))
+       (let* ((hn (str (car pat)))
+              (args (cdr pat)))
+         (cond
+           ((equal hn "or") (xar-pjtr-m-pat-or-in args scrut env stbl lang nil))
+           ((equal hn "cons")
+            (if (fx= (xar-proper-list-len args) 2)
+              (xar-pjtr-m-pat-pair-in scrut
+                (xar-pjtr-m-pat-cond-in (car args) (cat "head(" scrut ")") env stbl lang)
+                (xar-pjtr-m-pat-cond-in (cadr args) (cat "tail(" scrut ")") env stbl lang)
+                lang)
+              f-lit))
+           ((equal hn "list") (xar-pjtr-m-pat-list-in args scrut env stbl lang))
+           ((equal hn "vec")
+            (xar-pjtr-m-pat-vec-in args 0 (xar-proper-list-len args) scrut env stbl lang nil))
+           ((xar-stbl-has-in-p hn env stbl)
+            (xar-pjtr-m-pat-struct-in hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl lang))
+           (t f-lit))))
+      (t f-lit))))
 
-;; Convenience wrapper compiling a Python expression-mode pattern test with no active module scope.
-(def xar-pat-expr-cond (pat scrut stbl)
-  (xar-pat-expr-cond-in pat scrut nil stbl))
+;; Combine `is_pair`/`isPair` with head and tail sub-conditions for Py, JS/TS, or Rust.
+(def- xar-pjtr-m-pat-pair-in (scrut c0 c1 lang)
+  (xar-lang-case lang
+    (cat "(is_pair(" scrut ") and " c0 " and " c1 ")")
+    (cat "(isPair(" scrut ") && " c0 " && " c1 ")")
+    (xar-rust-and-parts (xar-rust-keep-nontrivial (list (cat "is_pair(" scrut ")") c0 c1) nil))))
 
-;; Combine sub-pattern tests of an `(or p1 p2 ...)` match pattern into a Python disjunction.
-(def xar-pat-or-cond-in (pats scrut env stbl acc)
+;; Combine sub-pattern tests of an `(or ...)` pattern into a host disjunction.
+(def- xar-pjtr-m-pat-or-in (pats scrut env stbl lang acc)
   (if (null pats)
-    (if (null acc) "False" (cat "(" (string-join (reverse acc) " or ") ")"))
-    (xar-pat-or-cond-in (cdr pats) scrut env stbl
-      (cons (xar-pat-expr-cond-in (car pats) scrut env stbl) acc))))
+    (if (null acc)
+      (if (equal lang "py") "False" "false")
+      (cat "(" (string-join (reverse acc) (if (equal lang "py") " or " " || ")) ")"))
+    (xar-pjtr-m-pat-or-in (cdr pats) scrut env stbl lang
+      (cons (xar-pjtr-m-pat-cond-in (car pats) scrut env stbl lang) acc))))
 
-;; Compile a `(list p1 ...)` pattern into nested Python `is_pair`/`head`/`tail` checks ending with `is
-;; None`.
-(def xar-pat-list-cond-in (pats scrut env stbl)
+;; Compile a `(list ...)` pattern into nested pair checks terminated by nil check.
+(def- xar-pjtr-m-pat-list-in (pats scrut env stbl lang)
   (if (null pats)
-    (cat "(" scrut " is None)")
-    (cat "(is_pair(" scrut ") and "
-      (xar-pat-expr-cond-in (car pats) (cat "head(" scrut ")") env stbl)
-      " and "
-      (xar-pat-list-cond-in (cdr pats) (cat "tail(" scrut ")") env stbl)
-      ")")))
+    (xar-lang-case lang
+      (cat "(" scrut " is None)")
+      (cat "(" scrut " === null)")
+      (cat (xar-wrap-recv scrut) ".is_none()"))
+    (xar-pjtr-m-pat-pair-in scrut
+      (xar-pjtr-m-pat-cond-in (car pats) (cat "head(" scrut ")") env stbl lang)
+      (xar-pjtr-m-pat-list-in (cdr pats) (cat "tail(" scrut ")") env stbl lang)
+      lang)))
 
-;; Compile a `(vec p1 ...)` pattern into a Python `isinstance(..., list)` + length + element test
-;; conjunction.
-(def xar-pat-vec-cond-in (pats idx n scrut env stbl acc)
+;; Compile a `(vec ...)` pattern into a host vector/array type + length + per-index conjunction.
+(def- xar-pjtr-m-pat-vec-in (pats idx n scrut env stbl lang acc)
   (if (null pats)
-    (let ((hdr (cat "isinstance(" scrut ", list) and len(" scrut ") == " (str n))))
-      (cat "(" (string-join (cons hdr (reverse acc)) " and ") ")"))
-    (xar-pat-vec-cond-in (cdr pats) (fx+ idx 1) n scrut env stbl
-      (cons (xar-pat-expr-cond-in (car pats) (cat scrut "[" (str idx) "]") env stbl) acc))))
+    (let* ((hdr (xar-lang-case lang
+                  (cat "isinstance(" scrut ", list) and len(" scrut ") == " (str n))
+                  (cat "Array.isArray(" scrut ") && " scrut ".length === " (str n))
+                  (cat "is_vec(" scrut ") && " (xar-wrap-recv scrut) ".len() == " (str n))))
+           (rev (reverse acc))
+           (subs (if (equal lang "rust") (xar-rust-keep-nontrivial rev nil) rev))
+           (sep (if (equal lang "py") " and " " && ")))
+      (cat "(" (string-join (cons hdr subs) sep) ")"))
+    (xar-pjtr-m-pat-vec-in (cdr pats) (fx+ idx 1) n scrut env stbl lang
+      (cons (xar-pjtr-m-pat-cond-in (car pats) (cat scrut "[" (str idx) "]") env stbl lang) acc))))
 
-;; Build Python attribute sub-tests for each non-wildcard field pattern of a struct/variant match.
-(def xar-pat-struct-fields-cond-in (fields args scrut env stbl acc)
+;; Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match.
+(def- xar-pjtr-m-pat-struct-fields-in (fields args scrut env stbl lang acc)
   (if (or (null fields) (null args))
     (reverse acc)
-    (let* ((f (xar-sanitize-ident (str (car fields)) "py" (xar-stbl-kw stbl "py")))
-           (sub (xar-pat-expr-cond-in (car args) (cat scrut "." f) env stbl)))
-      (xar-pat-struct-fields-cond-in (cdr fields) (cdr args) scrut env stbl
-        (if (equal sub "True") acc (cons sub acc))))))
+    (let* ((f (xar-sanitize-ident (str (car fields)) lang (xar-stbl-kw stbl lang)))
+           (sub (xar-pjtr-m-pat-cond-in (car args) (cat scrut "." f) env stbl lang))
+           (t-lit (if (equal lang "py") "True" "true")))
+      (xar-pjtr-m-pat-struct-fields-in (cdr fields) (cdr args) scrut env stbl lang
+        (if (equal sub t-lit) acc (cons sub acc))))))
 
-;; Combine a Python `isinstance(scrut, Class)` check with all field sub-pattern checks.
-(def xar-pat-struct-cond-in (sname fields args scrut env stbl)
-  (let* ((hdr (cat "isinstance(" scrut ", " sname ")"))
-         (subs (xar-pat-struct-fields-cond-in fields args scrut env stbl nil)))
+;; Compile a struct or ADT variant test with all non-trivial field sub-conditions.
+(def- xar-pjtr-m-pat-struct-in (hn fields args scrut env stbl lang)
+  (let* ((kw (xar-stbl-kw stbl lang))
+         (hdr
+           (xar-lang-case lang
+             (cat "isinstance(" scrut ", " (xar-lookup-pascal-in hn env stbl kw "py") ")")
+             (bind (adt-key _bk vmem tmod) (xar-resolve-adt-var hn env stbl)
+               (if (not (null adt-key))
+                 (let* ((tlow (get stbl adt-key))
+                        (dkey (if (null tmod) tlow (cat tmod "/" tlow)))
+                        (dt (get stbl (cat "__adt_dtag_" dkey)))
+                        (dtag (if (null dt) "tag" dt))
+                        (tag-s (if (equal lang "ts")
+                                 (let* ((qlow (if (null tmod)
+                                                (string-downcase vmem)
+                                                (cat tmod "/" (string-downcase vmem))))
+                                        (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
+                                        (base (if (null hit) (xar-pascal-loop vmem 0 (len vmem) t nil) hit)))
+                                   (xar-fix-ident-head base kw))
+                                 (xar-lookup-pascal-in hn env stbl kw lang))))
+                   (cat "(" scrut " !== null && typeof " scrut " === \"object\" && " scrut "." dtag " === " (xar-escape-str tag-s) ")"))
+                 (cat "isStruct(" scrut ", " (xar-escape-str (xar-lookup-pascal-in hn env stbl kw lang)) ")")))
+             (bind (adt-key _bk _m tmod) (xar-resolve-adt-var hn env stbl)
+               (if (not (null adt-key))
+                 (let* ((enum-raw (get stbl adt-key))
+                        (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw)))
+                        (vname (xar-lookup-pascal-in hn env stbl kw "rust"))
+                        (ename (xar-lookup-pascal-in enum-key env stbl kw "rust")))
+                   (if (null fields)
+                     (cat "matches!(" scrut ", " ename "::" vname ")")
+                     (cat "matches!(" scrut ", " ename "::" vname "(..))")))
+                 (cat "is_struct(" scrut ", " (xar-escape-str (xar-lookup-pascal-in hn env stbl kw "rust")) ")")))))
+         (subs (xar-pjtr-m-pat-struct-fields-in fields args scrut env stbl lang nil))
+         (sep (if (equal lang "py") " and " " && ")))
     (if (null subs)
       hdr
-      (cat "(" (string-join (cons hdr subs) " and ") ")"))))
+      (cat "(" (string-join (cons hdr subs) sep) ")"))))
+
+;; Compile an Alien match pattern into a Python boolean condition expression.
+(def xar-pat-expr-cond-in (pat scrut env stbl)
+  (xar-pjtr-m-pat-cond-in pat scrut env stbl "py"))
 
 ;; Extract `(var-sym . access-expr)` bindings from a pattern for expression-mode `match` or `if`-chain
 ;; lowering.
@@ -2058,10 +2045,6 @@
         ((not (pairp cl)) (xar-match-adt-in-p (cdr clauses) env stbl))
         ((xar-pat-is-adt-in-p (car cl) env stbl) t)
         (t (xar-match-adt-in-p (cdr clauses) env stbl))))))
-
-;; Top-level wrapper checking whether a `match` clause list matches on ADT variants.
-(def xar-match-adt-p (clauses stbl)
-  (xar-match-adt-in-p clauses nil stbl))
 
 (def xar-py-wrap-pat-guard (bnds guard env stbl)
   (if (null bnds)
@@ -2447,219 +2430,19 @@
                   (cons bstr (cons hdr acc)))))))))))
 
 ;; JS/TS/Py-fallback `match` via clean if/else if/else chain
-;; Compile an Alien match pattern into a JS/TS/Rust-fallback boolean condition expression against the
-;; scrutinee.
-(def xar-js-pat-cond-in (pat scrut env stbl lang)
-  (cond
-    ((null pat) (cat "(" scrut " === null)"))
-    ((eq pat t) (cat "(" scrut " === true)"))
-    ((or (numberp pat) (f64p pat))
-     (cat "(" scrut " === " (xar-num-lit pat lang) ")"))
-    ((stringp pat) (cat "(" scrut " === " (xar-escape-str pat) ")"))
-    ((symbolp pat)
-     (let ((nm (str pat)))
-       (cond
-         ((equal nm "nil") (cat "(" scrut " === null)"))
-         ((equal nm "t") (cat "(" scrut " === true)"))
-         ((xar-adt-zero-field-in-p pat env stbl)
-          (xar-js-pat-struct-in nm nil nil scrut env stbl lang))
-         (t "true"))))
-    ((not (pairp pat)) "true")
-    ((and (symbolp (car pat)) (eq (car pat) 'quote))
-     (let ((qv (cadr pat)))
-       (if (or (pairp qv) (vecp qv))
-         (cat "(al_equal(" scrut ", " (xar-render-quote qv lang) ") === true)")
-         (cat "(" scrut " === " (xar-render-quote qv lang) ")"))))
-    ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
-     (cat "(al_equal(" scrut ", " (xar-render-quote pat lang) ") === true)"))
-    ((symbolp (car pat))
-     (let* ((hn (str (car pat)))
-            (args (cdr pat)))
-       (cond
-         ((equal hn "or") (xar-js-pat-or-in args scrut env stbl lang nil))
-         ((equal hn "cons")
-          (if (fx= (xar-proper-list-len args) 2)
-            (cat "(isPair(" scrut ") && "
-              (xar-js-pat-cond-in (car args) (cat "head(" scrut ")") env stbl lang)
-              " && "
-              (xar-js-pat-cond-in (cadr args) (cat "tail(" scrut ")") env stbl lang)
-              ")")
-            "false"))
-         ((equal hn "list") (xar-js-pat-list-in args scrut env stbl lang))
-         ((equal hn "vec")
-          (xar-js-pat-vec-in args 0 (xar-proper-list-len args) scrut env stbl lang nil))
-         ((xar-stbl-has-in-p hn env stbl)
-          (xar-js-pat-struct-in hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl lang))
-         (t "false"))))
-    (t "false")))
-
-;; Convenience wrapper compiling a JS/TS pattern condition without an active module scope.
-(def xar-js-pat-cond (pat scrut stbl lang)
-  (xar-js-pat-cond-in pat scrut nil stbl lang))
-
-;; Combine sub-pattern tests of an `(or ...)` pattern into a `||` disjunction for `if`-chain lowering.
-(def xar-js-pat-or-in (pats scrut env stbl lang acc)
-  (if (null pats)
-    (if (null acc) "false" (cat "(" (string-join (reverse acc) " || ") ")"))
-    (xar-js-pat-or-in (cdr pats) scrut env stbl lang
-      (cons (xar-js-pat-cond-in (car pats) scrut env stbl lang) acc))))
-
-;; Compile a `(list ...)` pattern into nested `isPair`/`head`/`tail` checks terminated by `=== null`.
-(def xar-js-pat-list-in (pats scrut env stbl lang)
-  (if (null pats)
-    (cat "(" scrut " === null)")
-    (cat "(isPair(" scrut ") && "
-      (xar-js-pat-cond-in (car pats) (cat "head(" scrut ")") env stbl lang)
-      " && "
-      (xar-js-pat-list-in (cdr pats) (cat "tail(" scrut ")") env stbl lang)
-      ")")))
-
-;; Compile a `(vec ...)` pattern into an `Array.isArray` + exact-length + per-index check conjunction.
-(def xar-js-pat-vec-in (pats idx n scrut env stbl lang acc)
-  (if (null pats)
-    (let ((hdr (cat "Array.isArray(" scrut ") && " scrut ".length === " (str n))))
-      (cat "(" (string-join (cons hdr (reverse acc)) " && ") ")"))
-    (xar-js-pat-vec-in (cdr pats) (fx+ idx 1) n scrut env stbl lang
-      (cons (xar-js-pat-cond-in (car pats) (cat scrut "[" (str idx) "]") env stbl lang) acc))))
-
-;; Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match in
-;; JS/TS.
-(def xar-js-pat-struct-fields-in (fields args scrut env stbl lang acc)
-  (if (or (null fields) (null args))
-    (reverse acc)
-    (let* ((f (xar-sanitize-ident (str (car fields)) lang (xar-stbl-kw stbl lang)))
-           (sub (xar-js-pat-cond-in (car args) (cat scrut "." f) env stbl lang)))
-      (xar-js-pat-struct-fields-in (cdr fields) (cdr args) scrut env stbl lang
-        (if (equal sub "true") acc (cons sub acc))))))
-
-;; Compile a struct or ADT variant test using the collision-free discriminant tag for ADTs or
-;; `isStruct(...)` for structs.
-(def xar-js-pat-struct-in (hn fields args scrut env stbl lang)
-  (bind (adt-key _bk vmem tmod) (xar-resolve-adt-var hn env stbl)
-    (let* ((kw (xar-stbl-kw stbl lang))
-           (hdr
-             (if (not (null adt-key))
-               (let* ((tlow (get stbl adt-key))
-                      (dkey (if (null tmod) tlow (cat tmod "/" tlow)))
-                      (dt (get stbl (cat "__adt_dtag_" dkey)))
-                      (dtag (if (null dt) "tag" dt))
-                      (tag-s (if (equal lang "ts")
-                               (let* ((qlow (if (null tmod)
-                                              (string-downcase vmem)
-                                              (cat tmod "/" (string-downcase vmem))))
-                                      (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
-                                      (base (if (null hit) (xar-pascal-loop vmem 0 (len vmem) t nil) hit)))
-                                 (xar-fix-ident-head base kw))
-                               (xar-lookup-pascal-in hn env stbl kw lang))))
-                 (cat "(" scrut " !== null && typeof " scrut " === \"object\" && " scrut "." dtag " === " (xar-escape-str tag-s) ")"))
-               (let ((sname (xar-lookup-pascal-in hn env stbl kw lang)))
-                 (cat "isStruct(" scrut ", " (xar-escape-str sname) ")"))))
-           (subs (xar-js-pat-struct-fields-in fields args scrut env stbl lang nil)))
-      (if (null subs)
-        hdr
-        (cat "(" (string-join (cons hdr subs) " && ") ")")))))
-
-;; Dedicated Rust predicate renderer for non-ADT `if`-chain match fallback (never emits JS syntax!)
+;; Join non-empty Rust boolean conjunction parts with ` && ` (or `"true"` when empty).
 (def xar-rust-and-parts (parts)
   (cond
     ((null parts) "true")
     ((null (cdr parts)) (car parts))
     (t (cat "(" (string-join parts " && ") ")"))))
 
+;; Filter out trivial `"true"` conditions from a Rust conjunction list.
 (def xar-rust-keep-nontrivial (xs acc)
   (if (null xs)
     (reverse acc)
     (xar-rust-keep-nontrivial (cdr xs)
       (if (equal (car xs) "true") acc (cons (car xs) acc)))))
-
-(def xar-rust-pat-cond-in (pat scrut env stbl)
-  (cond
-    ((null pat) (cat (xar-wrap-recv scrut) ".is_none()"))
-    ((eq pat t) (cat "(" scrut " == true)"))
-    ((or (numberp pat) (f64p pat))
-     (cat "(" scrut " == " (xar-num-lit pat "rust") ")"))
-    ((stringp pat) (cat "(" scrut " == " (xar-escape-str pat) ")"))
-    ((symbolp pat)
-     (let ((nm (str pat)))
-       (cond
-         ((equal nm "nil") (cat (xar-wrap-recv scrut) ".is_none()"))
-         ((equal nm "t") (cat "(" scrut " == true)"))
-         ((xar-adt-zero-field-in-p pat env stbl)
-          (xar-rust-pat-struct-in nm nil nil scrut env stbl))
-         (t "true"))))
-    ((not (pairp pat)) "true")
-    ((and (symbolp (car pat)) (eq (car pat) 'quote))
-     (cat "(" scrut " == " (xar-render-quote (cadr pat) "rust") ")"))
-    ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
-     (cat "(" scrut " == " (xar-render-quote pat "rust") ")"))
-    ((symbolp (car pat))
-     (let* ((hn (str (car pat)))
-            (args (cdr pat)))
-       (cond
-         ((equal hn "or") (xar-rust-pat-or-in args scrut env stbl nil))
-         ((equal hn "cons")
-          (if (fx= (xar-proper-list-len args) 2)
-            (let* ((c0 (xar-rust-pat-cond-in (car args) (cat "head(" scrut ")") env stbl))
-                   (c1 (xar-rust-pat-cond-in (cadr args) (cat "tail(" scrut ")") env stbl))
-                   (ps (xar-rust-keep-nontrivial (list (cat "is_pair(" scrut ")") c0 c1) nil)))
-              (xar-rust-and-parts ps))
-            "false"))
-         ((equal hn "list") (xar-rust-pat-list-in args scrut env stbl))
-         ((equal hn "vec")
-          (xar-rust-pat-vec-in args 0 (xar-proper-list-len args) scrut env stbl nil))
-         ((xar-stbl-has-in-p hn env stbl)
-          (xar-rust-pat-struct-in hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
-         (t "false"))))
-    (t "false")))
-
-(def xar-rust-pat-or-in (pats scrut env stbl acc)
-  (if (null pats)
-    (if (null acc) "false" (cat "(" (string-join (reverse acc) " || ") ")"))
-    (xar-rust-pat-or-in (cdr pats) scrut env stbl
-      (cons (xar-rust-pat-cond-in (car pats) scrut env stbl) acc))))
-
-(def xar-rust-pat-list-in (pats scrut env stbl)
-  (if (null pats)
-    (cat (xar-wrap-recv scrut) ".is_none()")
-    (let* ((c0 (xar-rust-pat-cond-in (car pats) (cat "head(" scrut ")") env stbl))
-           (c1 (xar-rust-pat-list-in (cdr pats) (cat "tail(" scrut ")") env stbl))
-           (ps (xar-rust-keep-nontrivial (list (cat "is_pair(" scrut ")") c0 c1) nil)))
-      (xar-rust-and-parts ps))))
-
-(def xar-rust-pat-vec-in (pats idx n scrut env stbl acc)
-  (if (null pats)
-    (let* ((hdr (cat "is_vec(" scrut ") && " (xar-wrap-recv scrut) ".len() == " (str n)))
-           (subs (xar-rust-keep-nontrivial (reverse acc) nil)))
-      (cat "(" (string-join (cons hdr subs) " && ") ")"))
-    (xar-rust-pat-vec-in (cdr pats) (fx+ idx 1) n scrut env stbl
-      (cons (xar-rust-pat-cond-in (car pats) (cat scrut "[" (str idx) "]") env stbl) acc))))
-
-(def xar-rust-pat-struct-fields-in (fields args scrut env stbl acc)
-  (if (or (null fields) (null args))
-    (reverse acc)
-    (let* ((f (xar-sanitize-ident (str (car fields)) "rust" (xar-stbl-kw stbl "rust")))
-           (sub (xar-rust-pat-cond-in (car args) (cat scrut "." f) env stbl)))
-      (xar-rust-pat-struct-fields-in (cdr fields) (cdr args) scrut env stbl
-        (if (equal sub "true") acc (cons sub acc))))))
-
-(def xar-rust-pat-struct-in (hn fields args scrut env stbl)
-  (bind (adt-key _bk _m tmod) (xar-resolve-adt-var hn env stbl)
-    (let* ((kw (xar-stbl-kw stbl "rust"))
-           (hdr
-             (if (not (null adt-key))
-               (let* ((enum-raw (get stbl adt-key))
-                      (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw)))
-                      (vname (xar-lookup-pascal-in hn env stbl kw "rust"))
-                      (ename (xar-lookup-pascal-in enum-key env stbl kw "rust")))
-                 (if (null fields)
-                   (cat "matches!(" scrut ", " ename "::" vname ")")
-                   (cat "matches!(" scrut ", " ename "::" vname "(..))")))
-               (let ((sname (xar-lookup-pascal-in hn env stbl kw "rust")))
-                 (cat "is_struct(" scrut ", " (xar-escape-str sname) ")"))))
-           (subs (xar-rust-pat-struct-fields-in fields args scrut env stbl nil)))
-      (if (null subs)
-        hdr
-        (cat "(" (string-join (cons hdr subs) " && ") ")")))))
 
 ;; Emit local variable binding statements (`nm = expr` / `const nm = expr` / `let nm = expr`) for a
 ;; matched branch's extracted fields.
@@ -2705,12 +2488,11 @@
           (t
            (cat "(|" (string-join pnames ", ") "| " gstr ")(" (string-join accs ", ") ")")))))))
 
+;; Compile an `if`-chain pattern condition for any target language (returning true literal on wildcards).
 (def xar-if-pat-cond (pat scrut env stbl lang is-wild)
-  (cond
-    (is-wild (if (equal lang "py") "True" "true"))
-    ((equal lang "py") (xar-pat-expr-cond-in pat scrut env stbl))
-    ((equal lang "rust") (xar-rust-pat-cond-in pat scrut env stbl))
-    (t (xar-js-pat-cond-in pat scrut env stbl lang))))
+  (if is-wild
+    (if (equal lang "py") "True" "true")
+    (xar-pjtr-m-pat-cond-in pat scrut env stbl lang)))
 
 (def xar-render-if-match-or-guarded (scrut alts guard body rem mode lvl env stbl lang first is-adt prev-conds acc)
   (if (null alts)

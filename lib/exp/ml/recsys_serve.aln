@@ -828,6 +828,33 @@
       (let ((st (ring-push buf cap head cnt (car xs))))
         (ring-push-all (at st 0) cap (at st 1) (at st 2) (cdr xs)))))
 
+  ;; Emit a telemetry copy in constructor order, substituting only the named field overrides.
+  (defmacro telemetry-copy (source &rest overrides)
+    (let* ((lookup (lambda (self field fallback xs)
+                     (cond
+                       ((null xs) fallback)
+                       ((eq (car (car xs)) field) (car (cdr (car xs))))
+                       (t (self self field fallback (cdr xs))))))
+           (emit (lambda (self fields acc)
+                   (if (null fields)
+                     `(make-servetelemetry ,@acc)
+                     (let ((field (car fields)))
+                       (self self (cdr fields)
+                         (cons (lookup lookup (car field) (car (cdr field)) overrides) acc)))))))
+      (emit emit
+        `((lat-count (servetelemetry-lat-count ,source))
+          (lat-head (servetelemetry-lat-head ,source))
+          (lat-cap (servetelemetry-lat-cap ,source))
+          (lat-buf (servetelemetry-lat-buf ,source))
+          (active-version (servetelemetry-active-version ,source))
+          (reload-failures (servetelemetry-reload-failures ,source))
+          (reload-count (servetelemetry-reload-count ,source))
+          (total-errors (servetelemetry-total-errors ,source))
+          (total-429 (servetelemetry-total-429 ,source))
+          (total-batches (servetelemetry-total-batches ,source))
+          (total-items (servetelemetry-total-items ,source))
+          (total-requests (servetelemetry-total-requests ,source))) nil)))
+
   ;; Records a completed micro-batch covering num-reqs requests, num-items items, and per-request latencies (us).
   (def telemetry-record-batch ((telem ServeTelemetry) (num-reqs i64) (num-items i64)
                                (latencies-us (list i64))) -> ServeTelemetry
@@ -836,83 +863,28 @@
                               (servetelemetry-lat-head telem)
                               (servetelemetry-lat-count telem)
                               latencies-us)))
-      (make-servetelemetry
-        (fx+ (servetelemetry-total-requests telem) num-reqs)
-        (fx+ (servetelemetry-total-items telem) num-items)
-        (fx+ (servetelemetry-total-batches telem) 1)
-        (servetelemetry-total-429 telem)
-        (servetelemetry-total-errors telem)
-        (servetelemetry-reload-count telem)
-        (servetelemetry-reload-failures telem)
-        (servetelemetry-active-version telem)
-        (at rst 0)
-        (servetelemetry-lat-cap telem)
-        (at rst 1)
-        (at rst 2))))
+      (telemetry-copy telem
+        (total-requests (fx+ (servetelemetry-total-requests telem) num-reqs))
+        (total-items (fx+ (servetelemetry-total-items telem) num-items))
+        (total-batches (fx+ (servetelemetry-total-batches telem) 1))
+        (lat-buf (at rst 0)) (lat-head (at rst 1)) (lat-count (at rst 2)))))
 
   ;; Increments the HTTP 429 overload counter.
   (def telemetry-record-429 ((telem ServeTelemetry)) -> ServeTelemetry
-    (make-servetelemetry
-      (servetelemetry-total-requests telem)
-      (servetelemetry-total-items telem)
-      (servetelemetry-total-batches telem)
-      (fx+ (servetelemetry-total-429 telem) 1)
-      (servetelemetry-total-errors telem)
-      (servetelemetry-reload-count telem)
-      (servetelemetry-reload-failures telem)
-      (servetelemetry-active-version telem)
-      (servetelemetry-lat-buf telem)
-      (servetelemetry-lat-cap telem)
-      (servetelemetry-lat-head telem)
-      (servetelemetry-lat-count telem)))
+    (telemetry-copy telem (total-429 (fx+ (servetelemetry-total-429 telem) 1))))
 
   ;; Increments the request error counter.
   (def telemetry-record-error ((telem ServeTelemetry)) -> ServeTelemetry
-    (make-servetelemetry
-      (servetelemetry-total-requests telem)
-      (servetelemetry-total-items telem)
-      (servetelemetry-total-batches telem)
-      (servetelemetry-total-429 telem)
-      (fx+ (servetelemetry-total-errors telem) 1)
-      (servetelemetry-reload-count telem)
-      (servetelemetry-reload-failures telem)
-      (servetelemetry-active-version telem)
-      (servetelemetry-lat-buf telem)
-      (servetelemetry-lat-cap telem)
-      (servetelemetry-lat-head telem)
-      (servetelemetry-lat-count telem)))
+    (telemetry-copy telem (total-errors (fx+ (servetelemetry-total-errors telem) 1))))
 
   ;; Records a successful atomic bundle reload and updates active-version.
   (def telemetry-record-reload-ok ((telem ServeTelemetry) (new-version i64)) -> ServeTelemetry
-    (make-servetelemetry
-      (servetelemetry-total-requests telem)
-      (servetelemetry-total-items telem)
-      (servetelemetry-total-batches telem)
-      (servetelemetry-total-429 telem)
-      (servetelemetry-total-errors telem)
-      (fx+ (servetelemetry-reload-count telem) 1)
-      (servetelemetry-reload-failures telem)
-      new-version
-      (servetelemetry-lat-buf telem)
-      (servetelemetry-lat-cap telem)
-      (servetelemetry-lat-head telem)
-      (servetelemetry-lat-count telem)))
+    (telemetry-copy telem
+      (reload-count (fx+ (servetelemetry-reload-count telem) 1)) (active-version new-version)))
 
   ;; Records a rejected/failed bundle reload while keeping active-version unchanged.
   (def telemetry-record-reload-fail ((telem ServeTelemetry)) -> ServeTelemetry
-    (make-servetelemetry
-      (servetelemetry-total-requests telem)
-      (servetelemetry-total-items telem)
-      (servetelemetry-total-batches telem)
-      (servetelemetry-total-429 telem)
-      (servetelemetry-total-errors telem)
-      (servetelemetry-reload-count telem)
-      (fx+ (servetelemetry-reload-failures telem) 1)
-      (servetelemetry-active-version telem)
-      (servetelemetry-lat-buf telem)
-      (servetelemetry-lat-cap telem)
-      (servetelemetry-lat-head telem)
-      (servetelemetry-lat-count telem)))
+    (telemetry-copy telem (reload-failures (fx+ (servetelemetry-reload-failures telem) 1))))
 
   ;; Converts pvec[0..cnt) into a list of i64.
   (def- pvec-to-list-loop ((pv (pvec i64)) (i i64) (acc (list i64))) -> (list i64)
