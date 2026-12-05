@@ -1665,8 +1665,8 @@ static inline void rt_cfo_daxpy_tail_f32(__m512d *al, __m512d *ah, __m512d vw,
     } else {
         __mmask8 ml = (__mmask8)(mk & 0xffu);
         __mmask8 mh = (__mmask8)(mk >> 8);
-        *al = _mm512_mask_add_pd(*al, ml, *al, _mm512_maskz_mul_pd(ml, vw, rt_cfo_lo_pd(vx)));
-        if (mh) *ah = _mm512_mask_add_pd(*ah, mh, *ah, _mm512_maskz_mul_pd(mh, vw, rt_cfo_hi_pd(vx)));
+        *al = _mm512_add_pd(*al, _mm512_mul_pd(_mm512_maskz_mov_pd(ml, vw), rt_cfo_lo_pd(vx)));
+        if (mh) *ah = _mm512_add_pd(*ah, _mm512_mul_pd(_mm512_maskz_mov_pd(mh, vw), rt_cfo_hi_pd(vx)));
     }
 }
 

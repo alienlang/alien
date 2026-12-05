@@ -81,8 +81,8 @@ AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exe
 # compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
 RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
 OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln guard.aln) tools/xa_opt.aln
-VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln equiv.aln selftest.aln) tools/xa_verify.aln
-LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln selftest_core.aln selftest_types.aln) tools/xa_lean.aln
+VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln t9c_raw.aln equiv.aln selftest.aln) tools/xa_verify.aln
+LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln t9c_ext.aln selftest_core.aln selftest_types.aln) tools/xa_lean.aln
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln selftest.aln) tools/xa_fmt.aln

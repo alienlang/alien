@@ -204,7 +204,7 @@
 (def xan-t9c-sop-struct (nm fs acc)
   (let ((nstr (xan-t9c-lc nm)))
     (xan-t9c-sop-fields nstr nm fs
-      (put (put acc (cat "make-" nstr) nm) (cat nstr "-p") 'bool))))
+      (xan-t9c-put-sym-keys (xan-struct-make-syms nm) nm (put acc (cat nstr "-p") 'bool)))))
 
 ;; Result types of the constructor, predicate and accessors of one data variant.
 (def xan-t9c-sop-var (dnm v acc)
@@ -2025,15 +2025,20 @@
     (xan-t9c-tvs-bounds (cdr ptvs) g-cmap (xan-append-fast acc (get-or g-cmap (car ptvs) nil)))))
 
 ;; Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
-;; at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
-;; declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+;; at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+;; at a concrete (non-`any`) parameter that mentions no callee type variable.
 (def xan-t9c-check-gen-args (ps args g tvenv cmap gt ctx)
   (if (or (null ps) (null args))
     (cons t nil)
     (let* ((pty (xan-t9c-param-type (car ps)))
            (ptvs (xan-t9c-ty-tvs pty (at g 2) nil)))
       (if (null ptvs)
-        (xan-t9c-check-gen-args (cdr ps) (cdr args) g tvenv cmap gt ctx)
+        (if (and (not (null pty)) (not (xan-t9c-any-ann-p pty))
+                 (not (null (xan-t9c-tvs-of (car args) tvenv gt)))
+                 (not (xan-t9c-mixed-join-p (car args) tvenv gt)))
+          (xan-err-cat "Unconstrained call to constrained generic "
+                       (cat (str (at g 1)) (cat " (caller type variable at concrete parameter) in " ctx)))
+          (xan-t9c-check-gen-args (cdr ps) (cdr args) g tvenv cmap gt ctx))
         (let* ((arg-tvs (xan-t9c-tvs-of (car args) tvenv gt))
                (g-cmap (xan-t9c-cmap (at g 2) (at g 3) (map)))
                (req-trs (xan-t9c-tvs-bounds ptvs g-cmap nil)))
@@ -2180,13 +2185,24 @@
 
 ;; Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 ;; the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
-;; the compiler's own check copy demands.
+;; the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+;; arguments carrying a caller type variable.
 (def xan-t9c-check-recv-args (ps args tvlc rty trlc env tvenv cmap gt what)
   (cond
     ((or (null ps) (null args)) (cons t nil))
     ((not (and (symbolp (xan-t9c-param-type (car ps)))
                (equal (xan-t9c-lc (xan-t9c-param-type (car ps))) tvlc)))
-     (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what))
+     (let* ((pty (xan-t9c-param-type (car ps)))
+            (arg-tvs (xan-t9c-tvs-of (car args) tvenv gt)))
+       (cond
+         ((and (not (null pty)) (not (null (xan-t9c-ty-tvs pty (list (sym tvlc)) nil))))
+          (if (not (xan-t9c-tvs-have-trait-p arg-tvs trlc cmap))
+            (xan-err-cat "Unconstrained trait method call: " what)
+            (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what)))
+         ((and (not (null pty)) (not (xan-t9c-any-ann-p pty)) (not (null arg-tvs))
+               (not (xan-t9c-mixed-join-p (car args) tvenv gt)))
+          (xan-err-cat "Unconstrained trait method call (caller type variable at concrete parameter): " what))
+         (t (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what)))))
     ((not (xan-t9c-tvs-have-trait-p (xan-t9c-tvs-of (car args) tvenv gt) trlc cmap))
      (xan-err-cat "Unconstrained trait method call: " what))
     ((not (let ((aty (xan-t9c-typeof (car args) env gt)))
@@ -2338,7 +2354,7 @@
   (if (not (and (pairp hdr) (xan-proper-list-p hdr) (pairp (cdr hdr))))
     gt
     (vec (at gt 0) (at gt 1) (at gt 2) (at gt 3) (at gt 4) (at gt 5) (at gt 6) (at gt 7)
-         (xan-t9c-mask-mts (cdr hdr) (xan-t9c-gt-mts gt)) (at gt 9))))
+         (xan-t9c-mask-mts (cdr hdr) (xan-t9c-gt-mts gt)) (at gt 9) (at gt 10))))
 
 ;; Rewrite one top-level form at a time, replacing trait and impl blocks and constrained generics with lowerings.
 (def xan-t9c-emit-loop (forms gt acc)
@@ -2360,7 +2376,8 @@
         ((and (xan-def-head-p (car f)) (fx>= (xan-proper-list-len f) 4)
               (xan-t9c-constrained-hdr-p (cadr f)))
          (let ((g (get (xan-t9c-gt-gmap gt) (xan-t9c-lc (xan-t9c-hdr-name (cadr f))))))
-           (xan-let-ok ((is (xan-t9c-emit-insts g (get (xan-t9c-gt-imap gt) (xan-t9c-lc (at g 1))) gt nil)))
+           (xan-let-ok ((_raw (xan-t9c-check-generic-raw g gt))
+                        (is (xan-t9c-emit-insts g (get (xan-t9c-gt-imap gt) (xan-t9c-lc (at g 1))) gt nil)))
              (xan-t9c-emit-loop (cdr forms) gt (xan-rev-append is acc)))))
         ((and (xan-def-head-p (car f)) (fx>= (xan-proper-list-len f) 4)
               (xan-proper-list-p (nth 2 f)))
@@ -2474,7 +2491,8 @@
                                        (xan-t9c-rmap-impls (map-keys implmeth) implmeth
                                          (xan-t9c-rmap-defs (map-keys defret) defret (map))))
                                      0 mts)))
-                    (let ((gt (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap)))
+                    (let ((gt (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap
+                                   (xan-t9c-pmap forms (map)))))
                       (xan-let-ok ((main (xan-t9c-emit-loop forms gt nil))
                                    (gen (xan-t9c-emit-geninsts geninsts gt nil)))
                         (cons t (xan-append-fast gen main)))))))))))))))
