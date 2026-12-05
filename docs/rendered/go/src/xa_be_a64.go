@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1187 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -16648,8 +16648,8 @@ func xaBeA64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 				__th_2 := []any{nth(0, st1), nth(1, st1), __th_1}
 				return xaBeA64Emit([]any{alSym("adr-lbl-add"), reg, lbl, 5}, __th_2)
 			} else if (alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map")) {
-				qv := xaBeA64NormQval(payload)
-				pair := xaCmodAddQuote(qv, nth(2, st))
+				cm := nth(2, st)
+				pair := xaBeA64DataQuote(kind, a1, payload, cm)
 				lbl := xaObjSym("xq_", alHead(pair), alTail(pair))
 				st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
 				return xaBeA64Emit([]any{alSym("adr-ldr-x"), reg, lbl}, st1)
@@ -35243,9 +35243,10 @@ func xaBeA64ParMergeRes(resVec any, idx any, nchunks any, cmod any, newId any, i
 	}
 }
 
-// Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially.
-func xaBeA64CompileModPar(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any) any {
+// Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+func xaBeA64CompileModPar(funcs any, fnLblMap any, dataMap any, cmod0 any, fastRaP any, checkP any) any {
 	nfuncs := xaListLen(funcs)
+	cmod := func() any { if (nfuncs < 32) { return cmod0 }; return xaCmodPreregQuoteDm(dataMap, cmod0) }()
 	if (nfuncs < 32) {
 		return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, nil)
 	} else {
@@ -40222,6 +40223,21 @@ func xaBeA64EmitJit(codeForms any, dataForms any, extTbl any, jitvbase any) any 
 	chunks := reverse(r3)
 	totbytes := (dataoff + datasz)
 	return []any{totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks}
+}
+
+// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+func xaBeA64DataQuote(kind any, lbl any, payload any, cm any) any {
+	if alEqual(kind, "vec") {
+		hit := xaCmodQuoteLblGet(lbl, payload, cm)
+		if (hit == nil) {
+			return xaCmodAddQuoteLbl(lbl, payload, xaBeA64NormQval(payload), cm)
+		} else {
+			return alCons(hit, cm)
+		}
+	} else {
+		return xaCmodAddQuote(xaBeA64NormQval(payload), cm)
+	}
 }
 
 // Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image.

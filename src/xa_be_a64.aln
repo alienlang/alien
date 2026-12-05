@@ -8822,8 +8822,8 @@
                     (list (nth 0 st1) (nth 1 st1))
                     (xa-be-a64-emit (list 'adr-lbl-add reg lbl 5)))))
                ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
-                (let* ((qv (xa-be-a64-norm-qval payload))
-                       (pair (xa-cmod-add-quote qv (nth 2 st)))
+                (let* ((cm (nth 2 st))
+                       (pair (xa-be-a64-data-quote kind a1 payload cm))
                        (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
                        (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
                   (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))
@@ -20203,9 +20203,9 @@
             (xa-append-fast cquos quos)
             (xa-append-fast cdata data)))))))
 
-;; Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially.
-(def xa-be-a64-compile-mod-par (funcs fn-lbl-map data-map cmod fast-ra-p check-p)
-  (let ((nfuncs (xa-list-len funcs)))
+;; Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+(def xa-be-a64-compile-mod-par (funcs fn-lbl-map data-map cmod0 fast-ra-p check-p)
+  (let* ((nfuncs (xa-list-len funcs)) (cmod (if (< nfuncs 32) cmod0 (xa-cmod-prereg-quote-dm data-map cmod0))))
     (if (< nfuncs 32)
       (xa-be-a64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod fast-ra-p check-p nil)
       (let* ((nworkers 8)
@@ -24123,6 +24123,14 @@
          (chunks (reverse r3))
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
+
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+(def xa-be-a64-data-quote (kind lbl payload cm)
+  (if (equal kind "vec")
+    (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
+      (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-a64-norm-qval payload) cm) (cons hit cm)))
+    (xa-cmod-add-quote (xa-be-a64-norm-qval payload) cm)))
 
 ;; Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image.
 (def xa-be-a64-compile-jit-from-cmod (cmod0 symalist jitvbase)

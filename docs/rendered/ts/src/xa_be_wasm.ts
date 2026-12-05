@@ -1450,8 +1450,7 @@ export function xaBeWasmDataConst(lbl: unknown, boxed: unknown, fx_2: unknown, m
     } else if ((al_equal(kind, "u8-vec") || al_equal(kind, "i32-vec") || al_equal(kind, "i64-vec"))) {
       return xaBeWasmTvecConst(kind, payload, mc, acc);
     } else if ((al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map"))) {
-      const qv = xaBeA64NormQval(payload);
-      const pr = xaCmodAddQuote(qv, mc.get("cmod"));
+      const pr = xaBeA64DataQuote(kind, lbl, payload, mc.get("cmod"));
       const cm = tail(pr);
       return cons(xaBeWasmLoadCell(xaObjSym("xq_", head(pr), cm), acc), mapPut(mc, "cmod", cm));
     } else {

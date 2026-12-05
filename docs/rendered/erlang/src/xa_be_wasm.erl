@@ -1178,8 +1178,7 @@ xa_be_wasm_data_const(Lbl, Boxed, Fx, Mc, Acc) ->
                                     false -> case ((Kind =:= "u8-vec") orelse (Kind =:= "i32-vec") orelse (Kind =:= "i64-vec")) of
                                         true -> xa_be_wasm_tvec_const(Kind, Payload, Mc, Acc);
                                         false -> case ((Kind =:= "pair") orelse (Kind =:= "vec") orelse (Kind =:= "map")) of
-                                            true -> Qv = xa_be_a64_norm_qval(Payload),
-                                            Pr_1 = xa_cmod_add_quote(Qv, maps:get("cmod", Mc, nil)),
+                                            true -> Pr_1 = xa_be_a64_data_quote(Kind, Lbl, Payload, maps:get("cmod", Mc, nil)),
                                             Cm_3 = al_cdr(Pr_1),
                                             al_cons(xa_be_wasm_load_cell(xa_obj_sym("xq_", al_car(Pr_1), Cm_3), Acc), al_put(Mc, "cmod", Cm_3));
                                             false -> al_cons(xa_obj_wasm_i64_const(7, Acc), Mc)

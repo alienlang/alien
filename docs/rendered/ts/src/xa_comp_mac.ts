@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 866 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 874 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,8 +68,8 @@ export type XaCompAnaStrPair = [string, string];
 /** Generic list of `(a . b)` pairs for compiler-analysis association tables. */
 export type XaCompAnaPairList<A, B> = readonly [A, B][];
 
-/** Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector). */
-export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, xcmfuns: unknown, xcmfunord: unknown, xcmglobs: unknown, xcmglobord: unknown, xcmtops: unknown, xcmlams: unknown, xcmsyms: unknown, xcmsymord: unknown, xcmstrs: unknown, xcmstrord: unknown, xcmbigs: unknown, xcmbigord: unknown, xcmquos: unknown, xcmdata: unknown, xcminline: unknown, xcmlocals: unknown, xcmexports: unknown, xcmfixparams: unknown, xcmprof: unknown, xcmobjpfx: unknown, xcmpure: unknown, xcmo2: unknown): unknown {
+/** Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector). */
+export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, xcmfuns: unknown, xcmfunord: unknown, xcmglobs: unknown, xcmglobord: unknown, xcmtops: unknown, xcmlams: unknown, xcmsyms: unknown, xcmsymord: unknown, xcmstrs: unknown, xcmstrord: unknown, xcmbigs: unknown, xcmbigord: unknown, xcmquos: unknown, xcmdata: unknown, xcminline: unknown, xcmlocals: unknown, xcmexports: unknown, xcmfixparams: unknown, xcmprof: unknown, xcmobjpfx: unknown, xcmpure: unknown, xcmo2: unknown, xcmqlbls: unknown): unknown {
   return cons(
     xcmcode,
     cons(
@@ -98,14 +98,15 @@ export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, x
           xcmprof,
           xcmobjpfx,
           xcmpure,
-          xcmo2
+          xcmo2,
+          xcmqlbls
         ]
       )
     )
   );
 }
 
-/** Functionally replaces the 22-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter. */
+/** Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter. */
 export function xaCmodWithV(mod: unknown, nv: unknown): unknown {
   const r1 = tail(mod);
   const r2 = tail(r1);
@@ -626,7 +627,7 @@ export function xaUpdBuildArgs(fields: unknown, mvar: unknown, kvmap: unknown, a
   }
 }
 
-/** Canonical ordered keyword-to-accessor table for all 25 `xa-cmod` fields, driving `xa-cmod-upd`. */
+/** Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`. */
 export function xaCmodFieldsAlist(): unknown {
   return [
     cons(":code", sym("xa-cmod-xcmcode")),
@@ -653,7 +654,8 @@ export function xaCmodFieldsAlist(): unknown {
     cons(":prof", sym("xa-cmod-xcmprof")),
     cons(":objpfx", sym("xa-cmod-xcmobjpfx")),
     cons(":pure", sym("xa-cmod-xcmpure")),
-    cons(":o2", sym("xa-cmod-xcmo2"))
+    cons(":o2", sym("xa-cmod-xcmo2")),
+    cons(":qlbls", sym("xa-cmod-xcmqlbls"))
   ];
 }
 
@@ -784,10 +786,10 @@ export function xaStrCase(v: unknown, ...clauses: readonly unknown[]): unknown {
 
 /** Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables. */
 export function xaCmodNew(): unknown {
-  return makeXaCmod(null, null, 1n, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "", true, null);
+  return makeXaCmod(null, null, 1n, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "", true, null, null);
 }
 
-/** Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 22-slot metadata vector. */
+/** Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector. */
 export function xaCmodNextId(mod: unknown): unknown {
   const r1 = tail(mod);
   const r2 = tail(r1);
@@ -18432,5 +18434,97 @@ export function xaExpandMacrosLim(forms: unknown, nodelim: unknown): unknown {
 /** Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation. */
 export function xaExpandMacros(forms: unknown): unknown {
   return xaExpandMacrosLim(forms, 0n);
+}
+
+/** Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`. */
+export function xaCmodXcmqlbls(item: unknown): unknown {
+  return al_at(tail(tail(tail(item))), 22n);
+}
+
+/** Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents). */
+export function xaCmodQlblFind(ents: unknown, payload: unknown): unknown {
+  if ((ents === null)) {
+    return null;
+  } else if (al_eq(head(head(ents)), payload)) {
+    return tail(head(ents));
+  } else {
+    return xaCmodQlblFind(tail(ents), payload);
+  }
+}
+
+/**
+ * Quote id already registered for `vec` data label `lbl` with this payload, or nil; matching the payload object too
+ * keeps two data namespaces that reuse one label name inside a module apart.
+ */
+export function xaCmodQuoteLblGet(lbl: unknown, payload: unknown, mod: unknown): unknown {
+  const tbl = xaCmodXcmqlbls(mod);
+  if ((tbl === null)) {
+    return null;
+  } else {
+    return xaCmodQlblFind(xaSbGetVal(al_str(lbl), tbl), payload);
+  }
+}
+
+/**
+ * Registers normalized datum `qval` of `vec` data label `lbl` once per module, returning `(quote-id . mod)`: inlined
+ * copies, the out-of-line copy and other functions' references to the label share one `xq_` object, so `eq` holds.
+ */
+export function xaCmodAddQuoteLbl(lbl: unknown, payload: unknown, qval: unknown, mod: unknown): unknown {
+  const hit = xaCmodQuoteLblGet(lbl, payload, mod);
+  if ((!(hit === null))) {
+    return cons(hit, mod);
+  } else {
+    const key = al_str(lbl);
+    const pr = xaCmodAddQuote(qval, mod);
+    const mod2 = tail(pr);
+    const v = tail(tail(tail(mod2)));
+    const tbl = al_at(v, 22n);
+    return cons(
+      head(pr),
+      xaCmodWithV(mod2, mapPut(v, 22n, xaSbPut(key, cons(cons(payload, head(pr)), xaSbGetVal(key, tbl)), tbl)))
+    );
+  }
+}
+
+/**
+ * Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
+ * already registered leave `mod` unchanged.
+ */
+export function xaCmodPreregQuote(lbl: unknown, kind: unknown, payload: unknown, mod: unknown): unknown {
+  if ((al_equal(kind, "vec") && (xaCmodQuoteLblGet(lbl, payload, mod) === null))) {
+    return tail(xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), mod));
+  } else {
+    return mod;
+  }
+}
+
+/**
+ * `xa-cmod-prereg-quote` for one AIR module data item `(label kind payload)`, run on the parent module before
+ * parallel codegen workers fork so every worker resolves the label to the parent's single quote.
+ */
+export function xaCmodPreregQuoteItem(it: unknown, mod: unknown): unknown {
+  return xaCmodPreregQuote(nth(0n, it), al_str(nth(1n, it)), nth(2n, it), mod);
+}
+
+/** Pre-registers the `vec` entries among labels `ks` of `data-map` (label -> `(kind payload)`) in list order. */
+export function xaCmodPreregQuoteKeys(ks: unknown, dataMap: unknown, mod: unknown): unknown {
+  if ((ks === null)) {
+    return mod;
+  } else {
+    const e = dataMap.get(head(ks));
+    return xaCmodPreregQuoteKeys(tail(ks), dataMap, (pairp(e) ? xaCmodPreregQuote(head(ks), al_str(nth(0n, e)), nth(1n, e), mod) : mod));
+  }
+}
+
+/**
+ * Data-map form of `xa-cmod-prereg-quote-item` (canonical `map-keys` order) for parallel codegen paths whose caller
+ * holds no module data list.
+ */
+export function xaCmodPreregQuoteDm(dataMap: unknown, mod: unknown): unknown {
+  if ((dataMap === null)) {
+    return mod;
+  } else {
+    return xaCmodPreregQuoteKeys(mapKeys(dataMap), dataMap, mod);
+  }
 }
 

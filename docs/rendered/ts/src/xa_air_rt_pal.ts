@@ -9296,6 +9296,17 @@ export function xaAirRtPalFfiRoutines(): unknown {
       [
         sym("impl"),
         [
+          sym("x86-64-pc-windows-msvc"),
+          [
+            sym("let"),
+            [
+              [sym("dres"), sym("f64"), [sym("call"), "rt_pal_f64_dot_avx", sym("pa"), sym("pb"), sym("m")]],
+              [sym("nres"), sym("f64"), [sym("call"), "rt_pal_f64_dot_avx", sym("pb"), sym("pb"), sym("m")]]
+            ],
+            [sym("ret"), sym("dres"), sym("nres")]
+          ]
+        ],
+        [
           sym("x86-64"),
           [
             sym("let"),

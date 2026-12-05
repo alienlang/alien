@@ -13911,7 +13911,7 @@ xa_air_attach_prof_fids_loop(Funcs, Funs, TopFn, Acc) ->
             )
     end.
 
-%% Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+%% Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 xa_air_preintern_data_loop(Items, Mod) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> Mod;
@@ -13936,7 +13936,7 @@ xa_air_preintern_data_loop(Items, Mod) ->
                             false -> number_to_string(Payload)
                         end,
                         xa_air_preintern_data_loop(al_cdr(Items), al_cdr(xa_cmod_intern_big(Dec, Mod)));
-                        false -> xa_air_preintern_data_loop(al_cdr(Items), Mod)
+                        false -> xa_air_preintern_data_loop(al_cdr(Items), xa_cmod_prereg_quote_item(It, Mod))
                     end
                 end
             end
@@ -14477,7 +14477,7 @@ xa_air_par_compile_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, FastRaP, Sst0) -
     NAirFns = xa_list_len(Funcs),
     case ((NAirFns >= 48) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
         true ->
-            Cmodp = xa_air_preintern_data_loop(ModData, Cmod),
+            Cmodp = xa_cmod_prereg_quote_dm(DataMap, xa_air_preintern_data_loop(ModData, Cmod)),
             Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
             Nworkers = 8,
             Id0 = xa_cmod_xcmid(Cmodp),
@@ -19673,7 +19673,8 @@ xa_air_m4b_worker_cmod(Mod, Prof) ->
         xa_cmod_xcmprof(Mod),
         xa_cmod_xcmobjpfx(Mod),
         xa_cmod_xcmpure(Mod),
-        xa_cmod_o2_p(Mod)
+        xa_cmod_o2_p(Mod),
+        xa_cmod_xcmqlbls(Mod)
     ).
 
 %% Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
