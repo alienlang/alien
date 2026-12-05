@@ -6,8 +6,9 @@
 ;;; Measures real TTFT (ms), TPOT (ms/tok), decode throughput (tok/s), and actual
 ;;; linear projection storage bytes directly from loaded ModelWeights / QuantWeight.
 ;;;
-;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run main [-- --out <path>]
+;;; Run from repo root (alien-run forwards every argument after the script verbatim):
+;;;   build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>]
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run xa-cli-main
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -374,21 +375,80 @@
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 
-;; Parses optional --out <path> from CLI arguments, returning nil if absent.
-(def- parse-out-path ((args (list str))) -> (? str)
+;; ---------------------------------------------------------------------------
+;; Command line
+;; ---------------------------------------------------------------------------
+
+;; Returns the usage text for the benchmark script.
+(def- bench-usage () -> str
+  (cat "Usage: build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>]\n"
+       "  --out <path>  also write the report atomically to <path> (its directory must exist)\n"
+       "  --help        print this help"))
+
+;; Drops the runtime's own flags (--call fn, --args sexp, --gc-size n, --bench n, --gc-stats, --profile),
+;; which `build/alien --run xa-cli-main` forwards in argv after applying them; args after `--` are kept verbatim.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
   (cond
-    ((null args) nil)
-    ((and (equal (car args) "--out") (not (null (cdr args)))) (car (cdr args)))
-    (t (parse-out-path (cdr args)))))
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args)))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Parses arguments strictly: (ok . out-path-or-nil), (help . nil), or (err . message), so a typo
+;; or a missing --out value fails before the benchmark runs instead of being ignored.
+(def- parse-bench-args ((args (list str)) (out (? str))) -> (pair sym any)
+  (cond
+    ((null args) (cons 'ok out))
+    ((or (equal (car args) "--help") (equal (car args) "-h")) (cons 'help nil))
+    ((equal (car args) "--out")
+     (cond
+       ((null (cdr args)) (cons 'err "--out requires a path"))
+       ((fx= (len (car (cdr args))) 0) (cons 'err "--out requires a non-empty path"))
+       ((not (null out)) (cons 'err "--out given more than once"))
+       (t (parse-bench-args (cdr (cdr args)) (car (cdr args))))))
+    (t (cons 'err (cat "unknown argument: " (car args))))))
+
+;; Returns why out-path cannot receive the report (its directory is missing, or it names a directory),
+;; or nil, so a bad --out fails before the benchmark runs rather than after.
+(def- out-path-problem ((out-path str)) -> (? str) !fs-ro
+  (cond
+    ((or (fx= (at out-path (fx- (len out-path) 1)) 47) (sh/dir-p out-path))
+     (cat "--out must name a file, not a directory: " out-path))
+    ((not (sh/dir-p (sh/dirname out-path)))
+     (cat "--out directory does not exist: " (sh/dirname out-path)))
+    (t nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Script entry: parses argv, rejects bad flags or an unusable --out path (exit 2), then runs the
+;; benchmark. A bare `main` would never run under the alien-run shebang.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (pr (parse-bench-args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil) nil))
+         (problem (if (and (eq (car pr) 'ok) (not (null (cdr pr)))) (out-path-problem (cdr pr)) nil)))
+    (cond
+      ((eq (car pr) 'help)
+       (print (bench-usage))
+       0)
+      ((eq (car pr) 'err)
+       (print-err (cat "bench_infer: " (cdr pr)))
+       (print-err (bench-usage))
+       2)
+      ((not (null problem))
+       (print-err (cat "bench_infer: " problem))
+       2)
+      (t (run-bench! (cdr pr))))))
+
 ;; Runs the complete M9 inference benchmark suite and asserts weight footprint and zero leaks.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((out-path (parse-out-path (sys-argv)))
-         (tmpdir (sh/mktemp-dir "bench-infer"))
+;; With out-path, the report is written atomically before the pass marker is printed.
+(def- run-bench! ((out-path (? str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "bench-infer"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
     (print "=== Alien-ML Inference Benchmark (2L Llama, d=128, h=4, kv=2, ff=256, V=256, -O3 -march=native) ===")
     (let ((run-res
@@ -447,10 +507,10 @@
                                                  ", Q4_G32=" (str q4-bytes) " B (" (fmt2 (f64* q4-ratio 100.0)) "%)\n"
                                                  "Runtime daemon peak_bytes=" peak-b ", post-teardown active_handles=" ah "\n"
                                                  "BENCH_INFER_PASSED\n")))
+                               ;; write-atomic returns nil on failure: fail before printing the pass marker.
+                               (assert-true (cat "write --out " (if (null out-path) "" out-path))
+                                 (or (null out-path) (sh/write-atomic out-path report 420)))
                                (print report)
-                               (if (not (null out-path))
-                                 (sh/write-atomic out-path report 420)
-                                 t)
                                0))))
                        (_st (rt/rt-stop sess)))
                   (if (and (vecp inner-res) (eq (at inner-res 0) 'ok))
