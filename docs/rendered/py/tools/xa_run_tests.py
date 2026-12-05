@@ -2340,6 +2340,7 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-template-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["template"]), env_s, wd, None),
         xrt_cmd_job("exp-glob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["glob"]), env_s, wd, None),
         xrt_cmd_job("exp-cbor-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cbor"]), env_s, wd, None),
+        xrt_cmd_job("exp-msgpack-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["msgpack"]), env_s, wd, None),
         xrt_cmd_job("exp-xml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xml"]), env_s, wd, None),
         xrt_cmd_job("exp-cidr-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cidr"]), env_s, wd, None),
         xrt_cmd_job("exp-jsonpath-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonpath"]), env_s, wd, None),

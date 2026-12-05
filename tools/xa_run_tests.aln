@@ -1846,6 +1846,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "glob")) env-s wd nil)
       (xrt-cmd-job "exp-cbor-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cbor")) env-s wd nil)
+      (xrt-cmd-job "exp-msgpack-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "msgpack")) env-s wd nil)
       (xrt-cmd-job "exp-xml-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xml")) env-s wd nil)
       (xrt-cmd-job "exp-cidr-test" ""

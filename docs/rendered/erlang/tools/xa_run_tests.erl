@@ -3032,6 +3032,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-msgpack-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["msgpack"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-xml-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["xml"]),
