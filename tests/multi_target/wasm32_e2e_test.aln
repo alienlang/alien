@@ -46,7 +46,7 @@
   (cat "(extern-c host-mix \"host_mix\" ((x f64) (y i32) (z i64)) -> i64)\n"
        "(extern-c host-reenter \"host_reenter_cstr\" ((s c-str)) -> i64)\n"
        "(extern-c host-two-cstr \"host_two_cstr\" ((a c-str) (b c-str)) -> i64)\n"
-       "(def mix ((x f64) (y i64) (z int)) -> int !ffi (host-mix x y z))\n"
+       "(def mix ((x f64) (y i64) (z i64)) -> i64 !ffi (host-mix x y z))\n"
        "(def nbytes ((a str) (b str)) -> i64 (len (cat a b)))\n"
        "(def make-float ((a f64)) -> f64 (f64+ a 1.5))\n"
        "(def fail () -> i64 (error \"wasm-test-trap\"))\n"

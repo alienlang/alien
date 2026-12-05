@@ -171634,8 +171634,7 @@ WE U2 ^ !WE0 xA8w
     ((xa-chk-bad-op-head-opts hn allow-stash)
      (error (cat "Forbidden internal compiler op in user code: " (str hd))))
     ((and istop (equal hn "trait"))
-     (let ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil))))
-       (xa-check-internal-loop rem allow-stash)))
+     (xa-check-internal-loop (xa-chk-trait-args args rem) allow-stash))
     ((and istop (equal hn "impl"))
      (if (pairp args)
        (let ((_dok (xa-chk-decl-loop (list (car args)))))
@@ -181185,9 +181184,9 @@ WE U2 ^ !WE0 xA8w
             (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
        (xa-fe-scan-loop rem f2)))
     ((and istop (equal hn "trait"))
-     (let* ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil)))
-            (f1 (xa-fe-flag-set flags 4 t)))
-       (xa-fe-scan-loop rem f1)))
+     (let* ((f1 (xa-fe-flag-set flags 4 t))
+            (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
+       (xa-fe-scan-loop (xa-chk-trait-args args rem) f2)))
     ((and istop (equal hn "impl"))
      (if (pairp args)
        (let* ((_dok (xa-chk-decl-loop (list (car args))))
@@ -210084,6 +210083,20 @@ WE U2 ^ !WE0 xA8w
           ((null st0) cmod)
           (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
 
+
+;; Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+;; and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+;; members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+;; as code rather than rejected as declaration binders.
+(def xa-chk-trait-args (args rem)
+  (if (null (pairp args))
+    rem
+    (let ((it (car args)))
+      (if (and (pairp it) (symbolp (car it))
+            (let ((h (string-downcase (str (car it))))) (or (equal h "def") (equal h "defun"))))
+        (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
+        (let ((_dok (xa-chk-decl-loop (list it))))
+          (xa-chk-trait-args (cdr args) rem))))))
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)

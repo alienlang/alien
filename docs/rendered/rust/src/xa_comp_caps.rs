@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 315 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6764,6 +6764,29 @@ pub fn xa_rstl_lower_cmod(cmod: Val) -> Val {
             cmod
         } else {
             xa_cmod_set_typtbl(cmod, vec![ft, xa_sb_put(" ?rest_none", true, st0)])
+        }
+    }
+}
+
+/// Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+/// and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+/// members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+/// as code rather than rejected as declaration binders.
+pub fn xa_chk_trait_args(args: Val, rem: Val) -> Val {
+    if pairp(args).is_none() {
+        rem
+    } else {
+        let it = head(args);
+        if (pairp(it) &&
+            symbolp(head(it)) &&
+            al_truthy(&({
+                let h = string_downcase(head(it).to_string());
+                ((h == "def") || (h == "defun"))
+            }))) {
+            xa_chk_trait_args(tail(args), cons(cons(it, true), rem))
+        } else {
+            let _dok = xa_chk_decl_loop(vec![it]);
+            xa_chk_trait_args(tail(args), rem)
         }
     }
 }
