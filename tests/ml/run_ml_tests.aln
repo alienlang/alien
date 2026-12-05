@@ -829,6 +829,8 @@
         nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
       (run-modes repo-dir alien "m10_cpu_gemm_sdpa_r16_test" "tests/ml/m10_cpu_gemm_sdpa_r16_test.aln"
         nil "M10_CPU_GEMM_SDPA_R16_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_infer_qgemm_r16_test" "tests/ml/m10_infer_qgemm_r16_test.aln"
+        nil "M10_INFER_QGEMM_R16_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_sdpa_inf_scale_trap_test" "tests/ml/m10_sdpa_inf_scale_trap_test.aln"
         nil "M10_SDPA_INF_SCALE_TRAP_PASSED" (list 'o1))
       (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
