@@ -742,6 +742,201 @@
 (def- nest-replace ((n i64)) -> str
   (if (<= n 0) "'a'" (cat "replace(" (nest-replace (- n 1)) ", 'a', 'aa')")))
 
+;; Nested simple CASE expression of depth n (each level has two WHEN arms, linear in source length).
+(def- nest-case-base ((n i64)) -> str
+  (if (<= n 0) "1" (cat "CASE (" (nest-case-base (- n 1)) ") WHEN 0 THEN 1 WHEN 2 THEN 3 ELSE 1 END")))
+
+;; Round-42 adversarial audit regressions: linear single-pass binding, short-circuit planner guards, EXISTS/scalar
+;; early exit, empty IN, LIKE+NULL+ESCAPE, compound affinity & dedupe, GROUP BY rep-row, empty quoted aliases,
+;; catalog namespace & reserved names, constant DEFAULTs, UPDATE/DELETE aliases, CTAS/CTE dedupe, parser & NUL.
+(def- t-audit-r42 ((tl Tally)) -> Tally
+  (let* ((small (sql/sql-open-limits 20 200))
+         (big8m (dbl "x" 23))
+         (e1 "CREATE TABLE e (id INTEGER PRIMARY KEY); INSERT INTO e VALUES (1); ")
+         (ab "CREATE TABLE a (x INTEGER); CREATE TABLE b (y INTEGER); INSERT INTO a VALUES (1); INSERT INTO b VALUES (2); ")
+         (tu "CREATE TABLE t (a INTEGER); CREATE TABLE u (b INTEGER); INSERT INTO t VALUES (1); INSERT INTO u VALUES (2); ")
+         (comp "CREATE TABLE a (t TEXT); INSERT INTO a VALUES ('010'), ('10'); CREATE TABLE b (i INTEGER); INSERT INTO b VALUES (10); ")
+         (grp "CREATE TABLE g (x, y INTEGER); INSERT INTO g VALUES (1, 10), (1.0, 20); ")
+         (bigpat (cat "'" (dbl "a" 16) "'"))
+         (longnum (dbl "9" 15))
+         (leadz (cat (dbl "0" 5) "1"))
+         (nul (bytes-byte 0)))
+    (->> tl
+      ;; Linear binding (no 2^d exponential blowup on nested subqueries, nested aggregate-of-subquery, nested CASE)
+      (ck "r42 deep nested scalar subqueries" "1" (q (cat "SELECT " (rep "(SELECT " 50 "") "1" (rep ")" 50 ""))))
+      (ck "r42 deep nested aggregate subqueries" "1" (q (cat "SELECT " (rep "max((SELECT " 25 "") "1" (rep "))" 25 ""))))
+      (ck "r42 deep nested CASE base" "1" (q (cat "SELECT " (nest-case-base 40))))
+      (ck "r42 huge integer literal avoids BigInt" "inf" (q (cat "SELECT " longnum)))
+      (ck "r42 huge integer text avoids BigInt" "inf" (q (cat "SELECT '" longnum "' + 0")))
+      (ck "r42 leading zeros stay integer" "1, 'integer'" (q (cat "SELECT " leadz ", typeof(" leadz ")")))
+      ;; risky-p and planner short-circuit preservation
+      (ck "r42 WHERE 0 guards oversized LIKE pattern" "" (q (cat e1 "SELECT * FROM e WHERE 0 AND id = ('a' LIKE " bigpat ")")))
+      (ck "r42 WHERE 0 guards oversized replace" "" (q (cat e1 "SELECT * FROM e WHERE 0 AND id = length(replace('" (dbl "a" 14) "', 'a', '" (dbl "b" 11) "'))")))
+      (ck "r42 WHERE 0 guards oversized concat" "" (qp (cat e1 "SELECT * FROM e WHERE 0 AND id = length(?1 || ?1 || ?1)") (vec (sql/sql-text big8m))))
+      (ck "r42 push-src keeps earlier div0 before join key" "ERR: sql: division by zero" (q (cat ab "SELECT * FROM a JOIN b ON 1 WHERE (1 / 0 = 1) AND a.x = b.y")))
+      (ck "r42 lookup-src keeps earlier div0 before index key" "ERR: sql: division by zero" (q (cat e1 "SELECT * FROM e WHERE (1 / 0 = 1) AND id = 999")))
+      (ck "r42 extract-keys keeps earlier div0 before ON key" "ERR: sql: division by zero" (q (cat ab "SELECT * FROM a JOIN b ON (1 / 0 = 1) AND a.x = b.y")))
+      ;; EXISTS & scalar subquery early exit / unused column skipping
+      (ck "r42 EXISTS skips uncomputed select overflow" "1" (q "SELECT EXISTS (SELECT abs(-9223372036854775808))"))
+      (ck "r42 EXISTS skips uncomputed select div0" "1" (q "SELECT EXISTS (SELECT 1 / 0)"))
+      (ck "r42 EXISTS skips grouped select overflow" "1" (q "SELECT EXISTS (SELECT abs(-9223372036854775808) FROM (VALUES (1)) GROUP BY column1 HAVING count(*) > 0)"))
+      (ck "r42 EXISTS stops at first matching row" "1" (q "SELECT EXISTS (SELECT 1 FROM (VALUES (1), (-9223372036854775808)) WHERE abs(column1) > 0)"))
+      (ck "r42 EXISTS on VALUES skips row evaluation" "1" (q "SELECT EXISTS (VALUES (abs(-9223372036854775808)), (1))"))
+      (ck "r42 EXISTS ignores DISTINCT with OFFSET" "1" (q "SELECT EXISTS (SELECT DISTINCT 1 FROM (VALUES (1), (1)) LIMIT 1 OFFSET 1)"))
+      (ck "r42 scalar subquery stops after first row" "1" (q "SELECT (SELECT abs(column1) FROM (VALUES (1), (-9223372036854775808)))"))
+      (ck "r42 scalar subquery with OFFSET stops at match" "2" (q "SELECT (SELECT abs(column1) FROM (VALUES (1), (2), (-9223372036854775808)) LIMIT -1 OFFSET 1)"))
+      (ck "r42 scalar VALUES stops at first row" "1" (q "SELECT (VALUES (1), (abs(-9223372036854775808)))"))
+      ;; Empty IN () short-circuiting
+      (ck "r42 empty IN short-circuits LHS overflow" "0, 1" (q "SELECT abs(-9223372036854775808) IN (), abs(-9223372036854775808) NOT IN ()"))
+      (ck "r42 empty IN short-circuits LHS subquery div0" "0, 1" (q "SELECT (1 / 0) IN (), (SELECT 1 / 0) NOT IN ()"))
+      ;; LIKE with NULL operand and invalid ESCAPE
+      (ck "r42 NULL LIKE invalid ESCAPE raises" "ERR: sql: ESCAPE expression must be a single character" (q "SELECT NULL LIKE 'a%' ESCAPE 'ab'"))
+      (ck "r42 LIKE NULL invalid empty ESCAPE raises" "ERR: sql: ESCAPE expression must be a single character" (q "SELECT 'a' LIKE NULL ESCAPE ''"))
+      (ck "r42 NULL NOT LIKE NULL invalid ESCAPE raises" "ERR: sql: ESCAPE expression must be a single character" (q "SELECT NULL NOT LIKE NULL ESCAPE 'xy'"))
+      ;; Compound subquery last-arm affinity and keep-last set deduplication
+      (ck "r42 IN compound subquery uses last arm affinity" "'010'; '10'" (q (cat comp "SELECT t FROM a WHERE t IN (SELECT t FROM a WHERE 0 UNION SELECT i FROM b) ORDER BY t")))
+      (ck "r42 scalar compound subquery uses last arm affinity" "'010'; '10'" (q (cat comp "SELECT t FROM a WHERE t = (SELECT t FROM a WHERE 0 UNION SELECT i FROM b) ORDER BY t")))
+      (ck "r42 UNION keeps last equal numeric type" "1, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 1.0 AS x UNION SELECT 1)"))
+      (ck "r42 UNION int then real keeps real" "1.0, 'real'" (q "SELECT x, typeof(x) FROM (SELECT 1 AS x UNION SELECT 1.0)"))
+      (ck "r42 UNION neg-zero then int keeps int" "0, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT -0.0 AS x UNION SELECT 0.0 UNION SELECT 0)"))
+      (ck "r42 EXCEPT deduplicates keeping last" "1.0, 'real'" (q "SELECT x, typeof(x) FROM (SELECT 1 AS x UNION ALL SELECT 1.0 EXCEPT SELECT 2)"))
+      ;; GROUP BY with min/max representative row key
+      (ck "r42 GROUP BY max picks rep-row key type" "1.0, 'real', 20" (q (cat grp "SELECT x, typeof(x), max(y) FROM g GROUP BY x")))
+      (ck "r42 GROUP BY qualified column picks rep-row key" "1.0, 'real', 20" (q (cat grp "SELECT g.x, typeof(g.x), max(y) FROM g GROUP BY x")))
+      ;; Empty quoted identifiers & disjoint duplicate aliases
+      (ck "r42 empty quoted table star expands only that table" "1" (q (cat tu "SELECT \"\".* FROM t AS \"\", u")))
+      (ck "r42 empty quoted qualifier resolves column" "1, 2" (q (cat tu "SELECT \"\".a, u.b FROM t AS \"\", u")))
+      (ck "r42 empty quoted qualifier does not leak to other tables" "ERR: sql: no such column: .b" (q (cat tu "SELECT \"\".b FROM t AS \"\", u")))
+      (ck "r42 disjoint duplicate alias star succeeds" "1, 2" (q (cat tu "SELECT * FROM t AS x, u AS x")))
+      (ck "r42 disjoint duplicate alias qualified cols" "1, 2" (q (cat tu "SELECT x.a, x.b FROM t AS x, u AS x")))
+      (ck "r42 disjoint duplicate alias qualified star" "1, 2" (q (cat tu "SELECT x.* FROM t AS x, u AS x")))
+      (ck "r42 disjoint empty quoted alias star" "1, 2" (q (cat tu "SELECT * FROM t AS \"\", u AS \"\"")))
+      ;; DDL / index namespace, reserved sqlite_ names, constant DEFAULT, INSERT caps, UPDATE/DELETE aliases, CTAS/CTE dedupe
+      (ck "r42 reserved sqlite_ table name" "ERR: sql: object name reserved for internal use: sqlite_foo" (q "CREATE TABLE sqlite_foo (a INTEGER)"))
+      (ck "r42 reserved sqlite_ index name" "ERR: sql: object name reserved for internal use: sqlite_autoindex_t_1" (q "CREATE TABLE t (a INTEGER UNIQUE); CREATE INDEX sqlite_autoindex_t_1 ON t (a)"))
+      (ck "r42 drop autoindex exact error" "ERR: sql: index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped" (q "CREATE TABLE t (a INTEGER UNIQUE); DROP INDEX sqlite_autoindex_t_1"))
+      (ck "r42 index name clashes with table" "ERR: sql: there is already a table named t" (q "CREATE TABLE t (a INTEGER); CREATE INDEX t ON t (a)"))
+      (ck "r42 table name clashes with index" "ERR: sql: there is already an index named u" (q "CREATE TABLE t (a INTEGER); CREATE INDEX u ON t (a); CREATE TABLE u (b INTEGER)"))
+      (ck "r42 non-constant column DEFAULT rejected" "ERR: sql: default value of column [b] is not constant" (q "CREATE TABLE t (a INTEGER, b INTEGER DEFAULT (a + 1))"))
+      (ck "r42 non-constant param DEFAULT rejected" "ERR: sql: default value of column [a] is not constant" (q "CREATE TABLE t (a INTEGER DEFAULT (?1))"))
+      (ck "r42 INSERT column list with DEFAULT VALUES rejected" "ERR: sql: 0 values for 1 columns" (q "CREATE TABLE t (a INTEGER DEFAULT 1); INSERT INTO t (a) DEFAULT VALUES"))
+      (ck "r42 INSERT enforces max-rows limit" "ERR: sql: row limit exceeded" (qdb small (cat "CREATE TABLE m (a INTEGER); INSERT INTO m VALUES " (rep "(1)" 25 ", "))))
+      (ck "r42 CTAS deduplicates repeated column names" "a|a:1|a:2" (cols-of "CREATE TABLE t AS SELECT 1 AS a, 2 AS \"a:1\", 3 AS a; SELECT * FROM t"))
+      (ck "r42 CTE deduplicates repeated column names" "a|A:1" (cols-of "WITH c(a, A) AS (SELECT 1, 2) SELECT * FROM c"))
+      (ck "r42 UPDATE and DELETE with AS alias" "2" (q "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (9); UPDATE t AS x SET a = x.a + 1 WHERE x.a = 1; DELETE FROM t AS x WHERE x.a = 9; SELECT a FROM t"))
+      (ck "r42 UPDATE without AS rejects bare alias" "ERR" (q "CREATE TABLE t (a INTEGER); UPDATE t x SET a = 1"))
+      ;; Parser & expression parity: -(INT64_MIN), ISNULL/NOT NULL precedence, subquery aliases, VALUES outer agg, NATURAL comma, CTE recursive, quoted types, instr NUL
+      (ck "r42 parenthesized INT64_MIN stays integer" "-9223372036854775808, 'integer', -9223372036854775808" (q "SELECT -(9223372036854775808), typeof(-(9223372036854775808)), -((9223372036854775808))"))
+      (ck "r42 postfix ISNULL/NOT NULL with arithmetic" "2, 1, 2, 1" (q "SELECT 1 NOT NULL + 1, 1 ISNULL + 1, NULL ISNULL * 2, NULL + 1 ISNULL"))
+      (ck "r42 WHERE alias visible in subquery" "1" (q "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); SELECT a AS x FROM t WHERE (SELECT x) = 1"))
+      (ck "r42 HAVING aggregate alias visible in subquery" "1, 30" (q "CREATE TABLE t (a INTEGER, b INTEGER); INSERT INTO t VALUES (1, 10), (1, 20); SELECT a, sum(b) AS s FROM t GROUP BY a HAVING (SELECT s) = 30"))
+      (ck "r42 outer aggregate inside VALUES" "2" (q "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); SELECT (VALUES (max(t.a))) FROM t"))
+      (ck "r42 NATURAL comma join rejected" "ERR" (q (cat ab "SELECT * FROM a NATURAL , b")))
+      (ck "r42 recursive allowed as second CTE name" "2" (q "WITH a AS (SELECT 1), recursive AS (SELECT 2) SELECT * FROM recursive"))
+      (ck "r42 quoted CAST and column type names" "'1', 5, 'integer'" (q "CREATE TABLE t (a \"INTEGER\"); INSERT INTO t VALUES ('5'); SELECT CAST(1 AS \"TEXT\"), CAST('5' AS \"INTEGER\"), typeof(a) FROM t"))
+      (ck "r42 instr counts embedded NUL bytes" "3" (qp "SELECT instr(?1, 'b')" (vec (sql/sql-text (cat "a" nul "b"))))))))
+
+;; Rows (lo, 's<lo>'), ... for hash-join and PK-lookup scale tests.
+(def- str-rows ((lo i64) (hi i64) (acc (list str))) -> str
+  (if (>= lo hi)
+    (string-join (reverse acc) ", ")
+    (str-rows (+ lo 1) hi (cons (cat "(" (str lo) ", 's" (str lo) "')") acc))))
+
+;; Depth-d nested correlated max() query over 1-row table t(a): evaluates to d + 1 in O(d) time.
+(def- nest-corr-max ((k i64) (d i64)) -> str
+  (if (= k d)
+    (cat "SELECT max(t" (str k) ".a + t1.a) FROM t AS t" (str k))
+    (cat "SELECT max(t" (str k) ".a + (" (nest-corr-max (+ k 1) d) ")) FROM t AS t" (str k))))
+
+;; Round-44 review fixes: HIGH-1 hash-join/lookup pushdown & scaling, MED-1 compound ORDER BY dedup, MED-2 linear
+;; correlated min/max & nested-agg rejection, LOW-1..7 (CTAS/CTE/subquery :N strip, duplicate USING/NATURAL aliases,
+;; 32-bit ORDER/GROUP BY positions, EXISTS DISTINCT, agg-alias inside agg, INSERT/LIKE error order, single-quoted
+;; type names) plus ungrouped-agg ORDER BY and pre-projection OFFSET parity.
+(def- t-audit-r44 ((tl Tally)) -> Tally
+  (let* ((db1500 (run (sql/sql-open) (cat "CREATE TABLE a (id INTEGER, s TEXT); CREATE TABLE b (id INTEGER, v INTEGER); "
+                                          "INSERT INTO a VALUES " (str-rows 0 1500 nil) "; INSERT INTO b VALUES " (int-rows 0 1500 11 nil))))
+         (db5000 (run (sql/sql-open) (cat "CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT); CREATE TABLE b (id INTEGER, v INTEGER); "
+                                          "INSERT INTO a VALUES " (str-rows 0 5000 nil) "; INSERT INTO b VALUES " (int-rows 0 5000 11 nil))))
+         (t1 "CREATE TABLE t (a INTEGER, b INTEGER); INSERT INTO t VALUES (1, 10); ")
+         (t3 "CREATE TABLE t (c0 INTEGER); INSERT INTO t VALUES (1), (1), (1); ")
+         (tu "CREATE TABLE t (c0 INTEGER, b INTEGER); CREATE TABLE u (c0 INTEGER, c INTEGER); INSERT INTO t VALUES (1, 10), (2, 20); INSERT INTO u VALUES (1, 100), (3, 300); ")
+         (tx "CREATE TABLE t (x); INSERT INTO t VALUES (1), (1.0); ")
+         (bigpat (cat "'" (dbl "a" 16) "'")))
+    (->> tl
+      ;; HIGH-1: 1,500x1,500 correctness (cross product exceeds default 1M row cap)
+      (ck "r44 join const concat before key (1500)" "1" (qdb db1500 "SELECT count(*) FROM a, b WHERE a.s = 's' || '5' AND a.id = b.id"))
+      (ck "r44 join row concat before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE a.s || 'x' <> '' AND a.id = b.id"))
+      (ck "r44 join LIKE col before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE a.s LIKE a.s AND a.id = b.id"))
+      (ck "r44 join replace before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE replace(a.s, 's', 't') <> '' AND a.id = b.id"))
+      (ck "r44 join quote before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE quote(a.s) <> '' AND a.id = b.id"))
+      (ck "r44 join hex before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE hex(a.id) <> '' AND a.id = b.id"))
+      (ck "r44 join abs before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE abs(b.v) >= 0 AND a.id = b.id"))
+      (ck "r44 join div before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE b.v / 1 >= 0 AND a.id = b.id"))
+      (ck "r44 join EXISTS before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE EXISTS (SELECT 1) AND a.id = b.id"))
+      (ck "r44 join scalar subq before key (1500)" "1500" (qdb db1500 "SELECT count(*) FROM a, b WHERE (SELECT 1) = 1 AND a.id = b.id"))
+      ;; HIGH-1: 5,000-row fast hash-join and correlated PK-lookup scaling
+      (ck "r44 ON concat before key (5000)" "5000" (qdb db5000 "SELECT count(*) FROM a JOIN b ON a.s || '' = a.s AND a.id = b.id"))
+      (ck "r44 LEFT JOIN ON concat before key (5000)" "5000" (qdb db5000 "SELECT count(*) FROM a LEFT JOIN b ON a.s || '' = a.s AND a.id = b.id"))
+      (ck "r44 correlated PK lookup after concat (5000)" "5000" (qdb db5000 "SELECT count(*) FROM b WHERE (SELECT count(*) FROM a WHERE a.s || '' <> '' AND a.id = b.id) = 1"))
+      (ck "r44 WHERE concat before comma-join key (5000)" "5000" (qdb db5000 "SELECT count(*) FROM a, b WHERE a.s || 'x' <> '' AND a.id = b.id"))
+      ;; MED-1: compound ORDER BY dedup (first within arm, right on UNION cross-arm tie, left on EXCEPT/INTERSECT)
+      (ck "r44 UNION ALL then UNION ORDER BY keeps first" "1, 'integer'; 2, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 1 AS x UNION ALL SELECT 1.0 UNION SELECT 2 ORDER BY 1)"))
+      (ck "r44 EXCEPT ORDER BY DESC keeps first" "1.0, 'real'" (q "SELECT x, typeof(x) FROM (SELECT 1.0 AS x UNION ALL SELECT 1 EXCEPT SELECT 2 ORDER BY 1 DESC)"))
+      (ck "r44 INTERSECT ORDER BY keeps first" "1, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 1 AS x UNION ALL SELECT 1.0 INTERSECT SELECT 1 ORDER BY x)"))
+      (ck "r44 scalar compound ORDER BY keeps first" "1, 'integer'" (q "SELECT v, typeof(v) FROM (SELECT (SELECT 1 UNION ALL SELECT 1.0 UNION SELECT 2 ORDER BY 1) AS v)"))
+      (ck "r44 single-table arm UNION ORDER BY keeps first" "1, 'integer'; 2, 'integer'" (q (cat tx "SELECT x, typeof(x) FROM (SELECT x FROM t UNION SELECT 2 ORDER BY 1)")))
+      (ck "r44 cross-arm UNION ORDER BY keeps right" "1, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 1.0 AS x UNION SELECT 1 ORDER BY 1)"))
+      (ck "r44 cross-arm UNION ORDER BY DESC keeps right" "1.0, 'real'" (q "SELECT x, typeof(x) FROM (SELECT 1 AS x UNION SELECT 1.0 ORDER BY 1 DESC)"))
+      (ck "r44 right subquery UNION ORDER BY keeps first" "1, 'integer'; 2, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 2 AS x UNION SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 1.0) ORDER BY 1)"))
+      (ck "r44 right subquery UNION without ORDER BY keeps last" "1.0, 'real'; 2, 'integer'" (q "SELECT x, typeof(x) FROM (SELECT 2 AS x UNION SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 1.0))"))
+      ;; MED-2: depth-30 correlated max() linear time & nested aggregate rejection via subqueries
+      (ck "r44 depth-30 correlated max is linear" "31" (q (cat t1 (nest-corr-max 1 30))))
+      (ck "r44 depth-40 correlated max is linear" "41" (q (cat t1 (nest-corr-max 1 40))))
+      (ck "r44 nested max via subquery rejected" "ERR: sql: misuse of aggregate: max()" (q (cat t1 "SELECT max((SELECT max((SELECT t.a)))) FROM t")))
+      (ck "r44 depth-30 nested max via subquery rejected fast" "ERR: sql: misuse of aggregate: max()" (q (cat t1 "SELECT " (rep "max((SELECT " 30 "") "t.a" (rep "))" 30 "") " FROM t")))
+      (ck "r44 outer agg wrapped in inner max rejected" "ERR: sql: misuse of aggregate: max()" (q (cat tu "SELECT (SELECT max((SELECT max(t.c0))) FROM u) FROM t")))
+      (ck "r44 outer agg via scalar subquery in count" "2" (q (cat tu "SELECT (SELECT count((SELECT t.c0)) FROM u) FROM t")))
+      ;; LOW-1: CTAS/CTE/FROM subquery :N suffix stripping
+      (ck "r44 CTAS strips :digits before counter" "a|a:1|a:2" (cols-of "CREATE TABLE t AS SELECT 1 AS a, 2 AS \"a:1\", 3 AS \"a:1\"; SELECT * FROM t"))
+      (ck "r44 CTAS strips :5 suffix" "x:5|x:1" (cols-of "CREATE TABLE t AS SELECT 1 AS \"x:5\", 2 AS \"x:5\"; SELECT * FROM t"))
+      (ck "r44 CTAS strips trailing :1 after duplicates" "a|a:1|a:2|a:3" (cols-of "CREATE TABLE t AS SELECT 1 AS a, 2 AS a, 3 AS a, 4 AS \"a:1\"; SELECT * FROM t"))
+      (ck "r44 CTAS strips bare colon suffix" "a:|a:1" (cols-of "CREATE TABLE t AS SELECT 1 AS \"a:\", 2 AS \"a:\"; SELECT * FROM t"))
+      (ck "r44 CTE without column list dedupes" "a|a:1" (cols-of "WITH c AS (SELECT 1 AS a, 2 AS a) SELECT * FROM c"))
+      (ck "r44 FROM subquery dedupes" "a|a:1" (cols-of "SELECT * FROM (SELECT 1 AS a, 2 AS a)"))
+      ;; LOW-2: duplicate aliases with USING/NATURAL skip hidden right columns
+      (ck "r44 empty alias USING qualified col" "1" (q (cat tu "SELECT \"\".c0 FROM t AS \"\" JOIN u AS \"\" USING (c0)")))
+      (ck "r44 empty alias NATURAL qualified col" "1" (q (cat tu "SELECT \"\".c0 FROM t AS \"\" NATURAL JOIN u AS \"\"")))
+      (ck "r44 named alias USING qualified col" "1" (q (cat tu "SELECT x.c0 FROM t AS x JOIN u AS x USING (c0)")))
+      (ck "r44 named alias USING qualified star" "1, 10, 1, 100" (q (cat tu "SELECT x.* FROM t AS x JOIN u AS x USING (c0)")))
+      (ck "r44 self NATURAL JOIN qualified star" "1, 10, 1, 10; 2, 20, 2, 20" (q (cat tu "SELECT t.* FROM t NATURAL JOIN t ORDER BY t.c0")))
+      (ck "r44 sole hidden USING column still resolves" "1; NULL" (q (cat tu "SELECT u.c0 FROM t LEFT JOIN u USING (c0) ORDER BY t.c0")))
+      ;; LOW-3: 32-bit ORDER BY / GROUP BY positional integer bounds
+      (ck "r44 ORDER BY -(2^31) is constant expr" "1; 1; 1" (q (cat t3 "SELECT c0 FROM t ORDER BY -(2147483648)")))
+      (ck "r44 ORDER BY -(INT64_MAX) is constant expr" "1; 1; 1" (q (cat t3 "SELECT c0 FROM t ORDER BY -(9223372036854775807)")))
+      (ck "r44 GROUP BY -(INT64_MIN) is constant expr" "1" (q (cat t3 "SELECT c0 FROM t GROUP BY -(9223372036854775808)")))
+      (ck "r44 ORDER BY INT64_MAX is constant expr" "1; 1; 1" (q (cat t3 "SELECT c0 FROM t ORDER BY 9223372036854775807")))
+      (ck "r44 ORDER BY -(2^31-1) stays out of range" "ERR: sql: 1st ORDER BY term out of range - should be between 1 and 1" (q (cat t3 "SELECT c0 FROM t ORDER BY -(2147483647)")))
+      (ck "r44 ORDER BY -(1) stays out of range" "ERR: sql: 1st ORDER BY term out of range - should be between 1 and 1" (q (cat t3 "SELECT c0 FROM t ORDER BY -(1)")))
+      ;; LOW-4: EXISTS drops DISTINCT and ORDER BY
+      (ck "r44 EXISTS drops DISTINCT and ORDER BY with OFFSET" "1" (q (cat t3 "SELECT EXISTS (SELECT DISTINCT c0 FROM t ORDER BY 1 LIMIT 1 OFFSET 2)")))
+      ;; LOW-5: aggregate alias inside aggregate in subquery rejected (populated and empty)
+      (ck "r44 HAVING subquery agg over agg alias rejected" "ERR: sql: misuse of aggregate: sum()" (q (cat t1 "SELECT a, max(b) AS m FROM t GROUP BY a HAVING (SELECT sum(m)) = 10")))
+      (ck "r44 empty table HAVING subquery agg over agg alias rejected" "ERR: sql: misuse of aggregate: sum()" (q "CREATE TABLE t (a INTEGER, b INTEGER); SELECT a, max(b) AS m FROM t GROUP BY a HAVING (SELECT sum(m)) = 10"))
+      (ck "r44 ORDER BY subquery agg over agg alias rejected" "ERR: sql: misuse of aggregate: count()" (q (cat t1 "SELECT max(b) AS m FROM t ORDER BY (SELECT count(m))")))
+      (ck "r44 HAVING subquery agg mixing inner col and outer agg alias" "1, 10" (q (cat t1 "CREATE TABLE u (c INTEGER); INSERT INTO u VALUES (5); SELECT a, max(b) AS m FROM t GROUP BY a HAVING (SELECT sum(u.c + m) FROM u) = 15")))
+      ;; LOW-6: INSERT DEFAULT VALUES & NULL LIKE >50KB error precedence
+      (ck "r44 INSERT DEFAULT VALUES reports missing table first" "ERR: sql: no such table: nosuch" (q "CREATE TABLE t (a); INSERT INTO nosuch (a) DEFAULT VALUES"))
+      (ck "r44 INSERT DEFAULT VALUES reports missing column first" "ERR: sql: table t has no column named zz" (q "CREATE TABLE t (a); INSERT INTO t (zz) DEFAULT VALUES"))
+      (ck "r44 NULL LIKE >50KB raises pattern too complex" "ERR: sql: LIKE or GLOB pattern too complex" (q (cat "SELECT NULL LIKE " bigpat)))
+      (ck "r44 LIKE >50KB outranks invalid ESCAPE" "ERR: sql: LIKE or GLOB pattern too complex" (q (cat "SELECT 'a' LIKE " bigpat " ESCAPE 'xy'")))
+      ;; LOW-7: single-quoted type names
+      (ck "r44 single-quoted column type name" "5, 'integer'" (q "CREATE TABLE t (a 'INTEGER'); INSERT INTO t VALUES ('5'); SELECT a, typeof(a) FROM t"))
+      (ck "r44 single-quoted CAST type name" "5, 'integer', '5', 'text'" (q "SELECT CAST('5' AS 'INTEGER'), typeof(CAST('5' AS 'INTEGER')), CAST(5 AS 'TEXT'), typeof(CAST(5 AS 'TEXT'))"))
+      (ck "r44 single-quoted INTEGER PRIMARY KEY rowid alias" "1" (q "CREATE TABLE t (a 'INTEGER' PRIMARY KEY, b); INSERT INTO t (b) VALUES (1); SELECT a FROM t"))
+      ;; Bonus: ungrouped aggregate drops hidden ORDER BY & pre-projection OFFSET skips dropped rows
+      (ck "r44 ungrouped agg ignores hidden ORDER BY error" "1" (q (cat t1 "SELECT count(a) FROM t ORDER BY (-1 LIKE NULL ESCAPE 'ab')")))
+      (ck "r44 pre-projection OFFSET skips dropped row error" "" (q (cat t1 "SELECT (NULL LIKE '1' ESCAPE 'ab'), count(*) FROM t LIMIT 2 OFFSET 1"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry
 ;; ---------------------------------------------------------------------------
@@ -778,6 +973,8 @@
               (t-bare-columns)
               (t-review-a)
               (t-review-b)
+              (t-audit-r42)
+              (t-audit-r44)
               (t-hashjoin))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
