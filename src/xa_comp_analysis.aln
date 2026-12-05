@@ -35974,7 +35974,7 @@
 (def xa-uq-upd-result-base (hn vbase)
   (cond
     ((equal hn "i64-vec-set") "i64-vec")
-    ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy")) "f64-vec")
+    ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy") (equal hn "ffi-read-f64-vec-into!")) "f64-vec")
     ((equal hn "f32-vec-set") "f32-vec")
     ((equal hn "i32-vec-set") "i32-vec")
     ((equal hn "u8-vec-set") "u8-vec")
@@ -35996,7 +35996,8 @@
            (equal hn "f32-vec-set")
            (equal hn "i32-vec-set")
            (equal hn "u8-vec-set")
-           (equal hn "map-put")))
+           (equal hn "map-put")
+           (equal hn "ffi-read-f64-vec-into!")))
        (and (equal argc 2) (or (equal hn "map-del") (equal hn "del"))))
      0)
     (t -1)))

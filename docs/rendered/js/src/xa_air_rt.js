@@ -14004,7 +14004,27 @@ function xaAirRtBcloTable() {
     ["hmac_sha256", 2n],
     ["xa_jit_sandbox_isolated", -1n]
   ], m0);
-  return m1;
+  const m2 = xaAirRtBcloAddSpecs([
+    ["ffi_ptr_add", 2n, "rt_ffi_ptr_add"],
+    ["ffi_read_bytes", 2n, "rt_ffi_read_bytes"],
+    ["ffi_write_bytes", 3n, "rt_ffi_write_bytes"],
+    ["ffi_read_str", 2n, "rt_ffi_read_str"],
+    ["ffi_read_cstr", 2n, "rt_ffi_read_cstr"],
+    ["ffi_read_i64", 2n, "rt_ffi_read_i64"],
+    ["ffi_write_i64", 3n, "rt_ffi_write_i64"],
+    ["ffi_read_f64", 2n, "rt_ffi_read_f64"],
+    ["ffi_write_f64", 3n, "rt_ffi_write_f64"],
+    ["ffi_read_u8", 2n, "rt_ffi_read_u8"],
+    ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
+    ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
+    ["ffi_memset", 3n, "rt_ffi_memset"],
+    ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
+    ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
+    ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
+    ["ffi_read_i64_vec", 2n, "rt_ffi_read_i64_vec"],
+    ["ffi_write_i64_vec", 3n, "rt_ffi_write_i64_vec"]
+  ], m1);
+  return m2;
 }
 
 /**

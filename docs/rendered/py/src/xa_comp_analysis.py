@@ -44223,7 +44223,9 @@ def xa_uq_fresh_ro_p(hn, argc):
 def xa_uq_upd_result_base(hn, vbase):
     if al_equal(hn, "i64-vec-set"):
         return "i64-vec"
-    elif (al_equal(hn, "f64-vec-set") or al_equal(hn, "f64-vec-axpy")):
+    elif (al_equal(hn, "f64-vec-set") or
+        al_equal(hn, "f64-vec-axpy") or
+        al_equal(hn, "ffi-read-f64-vec-into!")):
         return "f64-vec"
     elif al_equal(hn, "f32-vec-set"):
         return "f32-vec"
@@ -44251,7 +44253,8 @@ def xa_uq_upd_target_idx(hn, argc):
                 al_equal(hn, "f32-vec-set") or
                 al_equal(hn, "i32-vec-set") or
                 al_equal(hn, "u8-vec-set") or
-                al_equal(hn, "map-put"))) or
+                al_equal(hn, "map-put") or
+                al_equal(hn, "ffi-read-f64-vec-into!"))) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):
         return 0
     else:
