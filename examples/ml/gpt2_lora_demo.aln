@@ -1,8 +1,8 @@
 ;;; examples/ml/gpt2_lora_demo.aln -- End-to-end BPE, HuggingFace GPT-2, KV-cache, and LoRA demo
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file examples/ml/gpt2_lora_demo.aln --run main
-;;; Render Python view:
-;;;   build/alien-render --lang py examples/ml/gpt2_lora_demo.aln --out /tmp/exp-ml-m7/gpt2_lora_demo.py
+;;; Render the Python review view to stdout:
+;;;   build/alien-render --lang py --file examples/ml/gpt2_lora_demo.aln
 
 (import exp.str :as strx)
 (import exp.sh :as sh)

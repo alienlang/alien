@@ -533,7 +533,10 @@
                    (or (not (eq (ten/tensor-dtype b) dt)) (not (equal (ten/tensor-shape b) (list d)))))
               (error "dcnv2-cross-layer-fwd: b must have shape (D,) and matching dtype"))
              (t
-              (let* ((xw (ops/t-matmul xl w))
+              ;; t-matmul needs rank >= 2, so a single (D,) row is lifted to (1, D) and squeezed back.
+              (let* ((xw (if (fx= (ten/tensor-rank xl) 1)
+                           (ten/t-squeeze (ops/t-matmul (ten/t-unsqueeze xl 0) w) 0)
+                           (ops/t-matmul xl w)))
                      (lin (if (null b) xw (ops/t-add xw b))))
                 (ops/t-add (ops/t-mul x0 lin) xl)))))))))
 
@@ -799,7 +802,9 @@
              (cons (ten/tensor-zeros (list q k-eff) dt)
                    (ten/tensor-zeros (list q k-eff) 'i64))
              (let* ((scores (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1)))
-                    (sorted-idx (ops/t-argsort scores -1 t))
+                    ;; t-argsort only sorts f32/f64; widening f16/bf16 scores to f32 is exact, so ranks and ties are kept.
+                    (sort-keys (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast scores 'f32) scores))
+                    (sorted-idx (ops/t-argsort sort-keys -1 t))
                     (top-idx (ten/t-contiguous (ten/t-slice sorted-idx -1 0 k-eff)))
                     (row-offs (ops/t-mul (ten/t-unsqueeze (ten/tensor-arange q 'i64) 1)
                                          (ten/tensor-full '() 'i64 n)))
@@ -1022,7 +1027,17 @@
       (let ((diff (num/f64-abs (f64- (f64-vec-ref sum-y b) (f64-vec-ref sum-p b)))))
         (ece-sum-bins sum-p sum-y (fx+ b 1) num-bins (f64+ acc diff)))))
 
-  ;; Computes exact binned Expected Calibration Error over uniform [b/M, (b+1)/M) bins (1.0 in last bin).
+  ;; Rejects values outside [0, 1] (including +/-Inf), which have no calibration bin and make ECE exceed 1.
+  (def- check-unit-interval ((who str) (what str) (v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((x (f64-vec-ref v i)))
+        (if (and (num/f64-ge x 0.0) (num/f64-le x 1.0))
+          (check-unit-interval who what v (fx+ i 1) n)
+          (error (cat who ": " what " must be finite and in [0, 1]"))))))
+
+  ;; Computes exact binned Expected Calibration Error over uniform [b/M, (b+1)/M) bins (1.0 in last bin);
+  ;; probabilities and labels must lie in [0, 1] (anything else raises a descriptive error).
   (def expected-calibration-error ((probs any) (labels any) (num-bins i64)) -> f64
     (if (fx<= num-bins 0)
       (error "expected-calibration-error: num-bins must be positive")
@@ -1034,7 +1049,9 @@
            (error "expected-calibration-error: probs and labels must have equal length"))
           ((fx= n 0) 0.0)
           (t
-           (let* ((zeros (zero-f64-list num-bins '()))
+           (let* ((_cp (check-unit-interval "expected-calibration-error" "probabilities" pv 0 n))
+                  (_cl (check-unit-interval "expected-calibration-error" "labels" lv 0 n))
+                  (zeros (zero-f64-list num-bins '()))
                   ((sp !f64-vec) (f64-vec-from-list zeros))
                   ((sy !f64-vec) (f64-vec-from-list zeros))
                   (sums (ece-accum-loop pv lv 0 n num-bins sp sy))

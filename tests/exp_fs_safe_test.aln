@@ -1,4 +1,4 @@
-;;; tests/exp_fs_safe_test.aln — Comprehensive integration test suite for exp.fs_safe
+;;; tests/exp_fs_safe_test.aln: Comprehensive integration test suite for exp.fs_safe
 ;;;
 ;;; Validates:
 ;;;   - symlink-p on regular files, directories, symlinks, dangling symlinks, loops, empty, and NUL
