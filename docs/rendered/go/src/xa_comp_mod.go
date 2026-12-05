@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1094 fns, 0 structs | 124 effectful]
+// [Alien pure view (go) | 1101 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -10303,15 +10303,20 @@ func xaUmacRunPassH(forms any, startId any, passNum any, allowPre any, hset any,
 }
 
 // Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
-// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
+// `mpm-allowed` is non-nil (Tier-1 private-module expansion), any Wave >= 1 macro input introducing a new
+// unqualified non-gensym symbol absent from the original source fails closed so dynamic multi-wave synthesis cannot
+// bypass caller ambient-shadow checks.
 // !caps: (!try !jit)
-func xaUmacRunPassTryCore(forms any, startId any, passNum any, hset any, left any, seenAll any, impUnqual any) any {
+func xaUmacRunPassTryMpm(forms any, startId any, passNum any, hset any, left any, seenAll any, impUnqual any, mpmAllowed any) any {
 	htry := xaTry(
 		func() any {
 			seen2 := xaTrMacroNames(forms, seenAll)
 			_tmc := xaTrChkMacroSet(forms, nil, seen2)
 			_tic := xaTrChkUnqualImports(forms, nil, impUnqual)
-			return alCons(xaUmacHasDefmacroP(forms), seen2)
+			hasm := xaUmacHasDefmacroP(forms)
+			_symc := func() any { if (alTruthy(hasm) && (passNum > 0) && (!(mpmAllowed == nil))) { return xaMpmChkWaveSymsLoop([]any{forms}, mpmAllowed) }; return true }()
+			return alCons(hasm, seen2)
 		},
 	)
 	if (!(alEqual(alAt(htry, 0), alSym("ok")))) {
@@ -10356,12 +10361,19 @@ func xaUmacRunPassTryCore(forms any, startId any, passNum any, hset any, left an
 					} else {
 						nforms := alAt(stry, 1)
 						nid := nth(1, bo)
-						return xaUmacRunPassTryCore(nforms, nid, (passNum + 1), hset2, nth(3, bo), seen2, impUnqual)
+						return xaUmacRunPassTryMpm(nforms, nid, (passNum + 1), hset2, nth(3, bo), seen2, impUnqual, mpmAllowed)
 					}
 				}
 			}
 		}
 	}
+}
+
+// Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+// !caps: (!try !jit)
+func xaUmacRunPassTryCore(forms any, startId any, passNum any, hset any, left any, seenAll any, impUnqual any) any {
+	return xaUmacRunPassTryMpm(forms, startId, passNum, hset, left, seenAll, impUnqual, nil)
 }
 
 // Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
@@ -10561,10 +10573,11 @@ func xaFmtF64HasDotExpP(s any, i any, n any) any {
 	}
 }
 
-// Format an `f64` value as valid readable Alien source (`(f64 "nan")`, `1e999`, `-1e999`, or decimal with `.0`).
+// Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
+// `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
 func xaFmtSrcF64(x any) any {
 	if (!(x == x)) {
-		return "(f64 \"nan\")"
+		panic("Cannot serialize f64 NaN as Alien source (no NaN reader literal)")
 	} else {
 		s := f64ToStr(x)
 		if alEqual(s, "inf") {
@@ -10594,6 +10607,51 @@ func xaFmtSrcIsVeclitP(v any) any {
 	}
 }
 
+// Recognize a proper 2-element `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)` form for quasiquote depth tracking.
+func xaFmtSrcIsQqFormP(v any) any {
+	if (pairp(v) && symbolp(alHead(v)) && pairp(alTail(v)) && (alTail(alTail(v)) == nil)) {
+		hn := stringDowncase(alStr(alHead(v)))
+		return (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing") || alEqual(hn, "quasiquote"))
+	} else {
+		return nil
+	}
+}
+
+// Return the element printer mode for vectors (`mode` inside `case` keys or quasiquote templates, else `4`).
+func xaFmtSrcVecMode(mode any) any {
+	if (alEqual(mode, 6) || (mode >= 10)) {
+		return mode
+	} else {
+		return 4
+	}
+}
+
+// Push reversed list elements onto the worklist using `(m0 m1 m2)` for indices `0`, `1`, and `>= 2`.
+func xaFmtSrcPushRevModes(relems any, idx any, m0 any, m1 any, m2 any, stk any) any {
+	if (relems == nil) {
+		return stk
+	} else {
+		itm := alHead(relems)
+		nxt := alTail(relems)
+		em := func() any {
+			if alEqual(idx, 0) {
+				return m0
+			} else if alEqual(idx, 1) {
+				return m1
+			} else {
+				return m2
+			}
+		}()
+		s1 := alCons(alCons(1, alCons(em, itm)), stk)
+		if (nxt == nil) {
+			return s1
+		} else {
+			s2 := alCons(alCons(0, " "), s1)
+			return xaFmtSrcPushRevModes(nxt, (idx - 1), m0, m1, m2, s2)
+		}
+	}
+}
+
 // Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist.
 func xaFmtSrcPushRevElems(relems any, mode any, stk any) any {
 	if (relems == nil) {
@@ -10611,14 +10669,14 @@ func xaFmtSrcPushRevElems(relems any, mode any, stk any) any {
 	}
 }
 
-// Push vector elements separated by spaces onto the iterative source-printer worklist in quoted-datum mode.
-func xaFmtSrcPushVecElems(v any, i any, stk any) any {
+// Push vector elements separated by spaces onto the iterative source-printer worklist using `vmode`.
+func xaFmtSrcPushVecElems(v any, i any, vmode any, stk any) any {
 	if (i < 0) {
 		return stk
 	} else {
-		s1 := alCons(alCons(1, alCons(4, alVecRef(v, i))), stk)
+		s1 := alCons(alCons(1, alCons(vmode, alVecRef(v, i))), stk)
 		s2 := func() any { if (i > 0) { return alCons(alCons(0, " "), s1) }; return s1 }()
-		return xaFmtSrcPushVecElems(v, (i - 1), s2)
+		return xaFmtSrcPushVecElems(v, (i - 1), vmode, s2)
 	}
 }
 
@@ -10632,18 +10690,55 @@ func xaFmtSrcPairTail(tail any, mode any, stk any) any {
 	}
 }
 
-// Collect a list spine in reverse order paired with its terminating tail, stopping before embedded `__xa_vec_lit` forms.
-func xaFmtSrcCollectList(cur any, acc any) any {
+// Collect a list spine in reverse order with element count and terminating tail, stopping before embedded
+// `__xa_vec_lit` forms (and before dotted `unquote`/`unquote-splicing`/`quasiquote` tails inside quasiquote).
+func xaFmtSrcCollectList(cur any, mode any, acc any, cnt any) any {
 	if (pairp(cur) == nil) {
-		return alCons(acc, cur)
+		return []any{acc, cur, cnt}
 	} else if alTruthy(xaFmtSrcIsVeclitP(cur)) {
-		return alCons(acc, cur)
+		return []any{acc, cur, cnt}
+	} else if ((mode >= 10) && (cnt > 0) && alTruthy(xaFmtSrcIsQqFormP(cur))) {
+		return []any{acc, cur, cnt}
 	} else {
-		return xaFmtSrcCollectList(alTail(cur), alCons(alHead(cur), acc))
+		return xaFmtSrcCollectList(alTail(cur), mode, alCons(alHead(cur), acc), (cnt + 1))
 	}
 }
 
-// Render a pair form as `#(...)`, `'datum` (or unquoted f64 in code mode), or a proper/dotted parenthesized list.
+// Compute `(m0 m1 m2)` child modes for a list pair, mirroring `xa-nvl-modes` / `xa-nvl-visit-qq-pair` so
+// code-position `(quote <f64>)` unquotes only in true code mode (never inside quotes, quasiquotes, or `case` keys).
+func xaFmtSrcListModes(mode any, item any) any {
+	hd := alHead(item)
+	tl := alTail(item)
+	hn := func() any { if symbolp(hd) { return stringDowncase(alStr(hd)) }; return "" }()
+	if (mode >= 10) {
+		if ((alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) &&
+			pairp(tl) &&
+			(alTail(tl) == nil)) {
+			nk := func() any { if alEqual(mode, 10) { return 1 }; return (mode - 1) }()
+			return []any{1, nk, nk}
+		} else if (alEqual(hn, "quasiquote") && pairp(tl) && (alTail(tl) == nil)) {
+			return []any{1, (mode + 1), (mode + 1)}
+		} else {
+			return []any{mode, mode, mode}
+		}
+	} else if alEqual(mode, 4) {
+		return []any{4, 4, 4}
+	} else if alEqual(mode, 6) {
+		return []any{6, 6, 6}
+	} else if alEqual(mode, 5) {
+		return []any{6, 1, 1}
+	} else if alEqual(hn, "quote") {
+		return []any{1, 4, 4}
+	} else if alEqual(hn, "quasiquote") {
+		return []any{1, 10, 10}
+	} else if alEqual(hn, "case") {
+		return []any{1, 1, 5}
+	} else {
+		return []any{1, 1, 1}
+	}
+}
+
+// Render a pair form as `#(...)`, `'datum` (unquoting f64 only in true code mode), or a proper/dotted list.
 func xaFmtSrcPair(item any, mode any, stk any, out any, lp any, rp any) any {
 	if alTruthy(xaFmtSrcIsVeclitP(item)) {
 		elems := alTail(item)
@@ -10651,7 +10746,7 @@ func xaFmtSrcPair(item any, mode any, stk any, out any, lp any, rp any) any {
 			return xaFmtSrcLoop(stk, alCons("#()", out), lp, rp)
 		} else {
 			s1 := alCons(alCons(0, rp), stk)
-			s2 := xaFmtSrcPushRevElems(reverse(elems), 4, s1)
+			s2 := xaFmtSrcPushRevElems(reverse(elems), xaFmtSrcVecMode(mode), s1)
 			return xaFmtSrcLoop(s2, alCons(alCat("#", lp), out), lp, rp)
 		}
 	} else if alTruthy(xaStdIsQuoteForm(item)) {
@@ -10662,12 +10757,17 @@ func xaFmtSrcPair(item any, mode any, stk any, out any, lp any, rp any) any {
 			return xaFmtSrcLoop(alCons(alCons(1, alCons(4, qval)), stk), alCons("'", out), lp, rp)
 		}
 	} else {
-		col := xaFmtSrcCollectList(item, nil)
-		relems := alHead(col)
-		tail := alTail(col)
+		col := xaFmtSrcCollectList(item, mode, nil, 0)
+		relems := nth(0, col)
+		tail := nth(1, col)
+		cnt := nth(2, col)
+		ms := xaFmtSrcListModes(mode, item)
+		m0 := nth(0, ms)
+		m1 := nth(1, ms)
+		m2 := nth(2, ms)
 		s1 := alCons(alCons(0, rp), stk)
-		s2 := xaFmtSrcPairTail(tail, mode, s1)
-		s3 := xaFmtSrcPushRevElems(relems, mode, s2)
+		s2 := xaFmtSrcPairTail(tail, m2, s1)
+		s3 := xaFmtSrcPushRevModes(relems, (cnt - 1), m0, m1, m2, s2)
 		return xaFmtSrcLoop(s3, alCons(lp, out), lp, rp)
 	}
 }
@@ -10702,7 +10802,7 @@ func xaFmtSrcLoop(stk any, out any, lp any, rp any) any {
 					return xaFmtSrcLoop(rem, alCons("#()", out), lp, rp)
 				} else {
 					s1 := alCons(alCons(0, rp), rem)
-					s2 := xaFmtSrcPushVecElems(item, (n - 1), s1)
+					s2 := xaFmtSrcPushVecElems(item, (n - 1), xaFmtSrcVecMode(mode), s1)
 					return xaFmtSrcLoop(s2, alCons(alCat("#", lp), out), lp, rp)
 				}
 			} else if pairp(item) {
@@ -12625,7 +12725,8 @@ func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 func xaXaoExpandUnitXme(unitForms any, preludeItems any, unitIdxStr any) any {
 	res := xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr)
 	hdr := alCat(";; xao-xme-meta: ", alCat(xaStdFormatSexp([]any{nth(1, res), nth(2, res)}), "\n"))
-	return alCat(hdr, xaStdFormatProgram(nth(0, res)))
+	body := func() any { if (nth(0, res) == nil) { return "" }; return xaFmtSrcProgLoop(nth(0, res), nil, xaStdLparen(), xaStdRparen()) }()
+	return alCat(hdr, body)
 }
 
 // Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -23104,11 +23205,66 @@ func xaMpmFlatPost(out0 any, hset any) any {
 	return xaUmacPruneDeadHelpers(out1, hset)
 }
 
+// Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
+func xaMpmSymSetLoop(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			return xaMpmSymSetLoop(rem, xaAvlPut(stringDowncase(alStr(x)), true, acc))
+		} else if pairp(x) {
+			return xaMpmSymSetLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
+		} else if vecp(x) {
+			return xaMpmSymSetLoop(xaUmacPushVec(x, 0, alLen(x), rem), acc)
+		} else {
+			return xaMpmSymSetLoop(rem, acc)
+		}
+	}
+}
+
+// Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
+// names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
+func xaMpmChkWaveSymsLoop(stk any, allowed any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			low := stringDowncase(alStr(x))
+			if ((!(xaAvlGet(low, allowed) == nil)) ||
+				(!(xaMpmMgSpan(low) == nil)) ||
+				(stringFind(low, "/", 0) >= 0) ||
+				alEqual(low, "__xa_vec_lit") ||
+				alEqual(low, "__xa_mod_top") ||
+				alEqual(low, "progn") ||
+				alEqual(low, "quote") ||
+				alEqual(low, "quasiquote") ||
+				alEqual(low, "unquote") ||
+				alEqual(low, "unquote-splicing")) {
+				return xaMpmChkWaveSymsLoop(rem, allowed)
+			} else {
+				panic(alCat("multi-wave macro synthesized new symbol ", low))
+			}
+		} else if pairp(x) {
+			return xaMpmChkWaveSymsLoop(alCons(alHead(x), alCons(alTail(x), rem)), allowed)
+		} else if vecp(x) {
+			return xaMpmChkWaveSymsLoop(xaUmacPushVec(x, 0, alLen(x), rem), allowed)
+		} else {
+			return xaMpmChkWaveSymsLoop(rem, allowed)
+		}
+	}
+}
+
 // Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
-// `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+// `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
+// returns `(forms . hset)` or rejects.
 // !caps: (!try !jit)
 func xaMpmRunWaves(what any, forms any, startId any) any {
-	res := xaUmacRunPassTryH(forms, startId, 0, nil, xaUmacTotalFuel())
+	allowed := xaMpmSymSetLoop([]any{forms}, nil)
+	res := xaUmacRunPassTryMpm(forms, startId, 0, nil, xaUmacTotalFuel(), nil, nil, allowed)
 	if alTruthy(alHead(res)) {
 		return alTail(res)
 	} else {
@@ -23343,7 +23499,14 @@ func xaExpandModulePrivateMacrosSource(forms0 any) any {
 				xaMpmDefNames(ebody, nil),
 			)
 			out := alCons(alSym("module"), alCons(mname, xaAppendFast(hdrs, ebody)))
-			txt := xaFmtSrcProgLoop([]any{out}, nil, xaStdLparen(), xaStdRparen())
+			txt := xaMpmUnwrap(
+				"format",
+				xaTry(
+					func() any {
+						return xaFmtSrcProgLoop([]any{out}, nil, xaStdLparen(), xaStdRparen())
+					},
+				),
+			)
 			back := xaMpmUnwrap(
 				"re-read",
 				xaTry(
