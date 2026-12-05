@@ -29,29 +29,23 @@
   ;; Scalar and wire-format helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the lowercase hexadecimal digit string for a 4-bit nibble in [0, 15].
-  (def- hex-nibble ((v i64)) -> str
-    (string-ref "0123456789abcdef" (fxand v 15)))
+  ;; Returns the ASCII code of the lowercase hexadecimal digit for a 4-bit nibble in [0, 15].
+  (def- hex-ascii ((d i64)) -> i64
+    (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
 
-  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
+  ;; Packs the 4 hex digits of a 16-bit value, most significant first, as one little-endian word.
+  (def- hex4-word ((u i64)) -> i64
+    (fxor (fxor (hex-ascii (fxand (fxshr u 12) 15)) (fxshl (hex-ascii (fxand (fxshr u 8) 15)) 8))
+          (fxor (fxshl (hex-ascii (fxand (fxshr u 4) 15)) 16) (fxshl (hex-ascii (fxand u 15)) 24))))
+
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string in one allocation.
   (def- u16-to-hex4 ((v i64)) -> str
-    (let ((u (fxand v 65535)))
-      (cat (hex-nibble (fxshr u 12))
-           (hex-nibble (fxshr u 8))
-           (hex-nibble (fxshr u 4))
-           (hex-nibble u))))
+    (bytes-u32 (hex4-word (fxand v 65535))))
 
   ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
   (def- u32-to-hex8 ((v i64)) -> str
     (let ((u (num/u32-mask v)))
-      (cat (hex-nibble (fxshr u 28))
-           (hex-nibble (fxshr u 24))
-           (hex-nibble (fxshr u 20))
-           (hex-nibble (fxshr u 16))
-           (hex-nibble (fxshr u 12))
-           (hex-nibble (fxshr u 8))
-           (hex-nibble (fxshr u 4))
-           (hex-nibble u))))
+      (cat (bytes-u32 (hex4-word (fxshr u 16))) (bytes-u32 (hex4-word (fxand u 65535))))))
 
   ;; Converts an Alien numeric or boolean value to f64.
   (def- to-f64 ((v any)) -> f64
@@ -106,16 +100,28 @@
       ((eq verb 'adamw-param) '("CPU_ADAMW_PARAM" ref ref ref f64 f64 f64 f64 f64))
       (t nil)))
 
+  ;; True iff bytes i..n-1 of s are all ASCII digits.
+  (def- ascii-digits-from-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte s i)))
+          (and (fx>= c 48) (fx<= c 57) (ascii-digits-from-p s (fx+ i 1) n)))))
+
   ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text.
+  ;; Up to 18 digits (a ref of at most 20 bytes) the leading-digit rule alone bounds the value;
+  ;; only 19-digit refs need the exact numeric range check.
   (def- cpu-fused-ref-p ((arg any)) -> bool
     (if (not (stringp arg)) nil
       (let* ((n (len arg))
              (h (s/starts-with arg "h:"))
-             (r (s/starts-with arg "r:"))
-             (i (if (and (or h r) (fx>= n 3) (fx<= n 21)
-                         (or (and r (fx= n 3)) (not (fx= (byte arg 2) 48))))
-                  (s/parse-uint (sub arg 2 n)) nil)))
-        (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807)))))
+             (r (s/starts-with arg "r:")))
+        (cond
+          ((not (and (or h r) (fx>= n 3) (fx<= n 21)
+                     (or (and r (fx= n 3)) (not (fx= (byte arg 2) 48)))))
+           nil)
+          ((fx<= n 20) (ascii-digits-from-p arg 2 n))
+          (t
+           (let ((i (s/parse-uint (sub arg 2 n))))
+             (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807))))))))
 
   ;; Validates the number and types of tokens before assembling the batch command.
   (def- cpu-fused-tokens ((schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
@@ -508,12 +514,71 @@
                                  (lowerstate-plan-memory st))))
       (cons ref st1)))
 
+  ;; Finds hi in a CPU memo chain of (hi . ref) entries, newest first, or returns nil.
+  (def- memo-chain-ref ((es any) (hi i64)) -> (? str)
+    (cond
+      ((null es) nil)
+      ((fx= (car (car es)) hi) (cdr (car es)))
+      (t (memo-chain-ref (cdr es) hi))))
+
+  ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which
+  ;; cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
+  (def- memo-get ((memo any) (is-cuda bool) (lo i64) (hi i64)) -> (? str)
+    (if is-cuda
+      (get-or memo (cons lo hi) nil)
+      (memo-chain-ref (get-or memo lo nil) hi)))
+
+  ;; Binds key -> ref in the representation memo-get reads; a rebinding shadows the older ref.
+  (def- memo-bind ((memo any) (is-cuda bool) (key (pair i64 i64)) (ref str)) -> any
+    (if is-cuda
+      (put memo key ref)
+      (put memo (car key) (cons (cons (cdr key) ref) (get-or memo (car key) nil)))))
+
+  ;; True iff x already has a lowered ref (every memoized ref is a non-nil string).
+  (def- memo-has-p ((st LowerState) (x ten/Tensor)) -> bool
+    (not (null (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) (ten/tensor-id-lo x) (ten/tensor-id-hi x)))))
+
   ;; Records a 120-bit Tensor ID -> ref mapping in LowerState.
   (def- memo-put ((st LowerState) (key (pair i64 i64)) (ref str)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
                      (lowerstate-next-reg st)
-                     (put (lowerstate-memo st) key ref)
+                     (memo-bind (lowerstate-memo st) (lowerstate-is-cuda st) key ref)
                      (lowerstate-temp-hs st)
+                     (lowerstate-is-cuda st)
+                     (lowerstate-has-cublas st)
+                     (lowerstate-has-cublas-gemm-ex st)
+                     (lowerstate-cuda-arch st)
+                     (lowerstate-kcache st)
+                     (lowerstate-klist st)
+                     (lowerstate-kcache-synced st)
+                     (lowerstate-fz st)
+                     (lowerstate-plan-memory st)))
+
+  ;; Emits one op line and memoizes its fresh register under key with a single state rebuild.
+  (def- emit-op-memo ((st LowerState) (line str) (key (pair i64 i64))) -> (pair str LowerState)
+    (let* ((r (lowerstate-next-reg st))
+           (ref (cat "r:" (str r))))
+      (cons ref
+            (make-lowerstate (cons line (lowerstate-ops st))
+                             (fx+ r 1)
+                             (memo-bind (lowerstate-memo st) (lowerstate-is-cuda st) key ref)
+                             (lowerstate-temp-hs st)
+                             (lowerstate-is-cuda st)
+                             (lowerstate-has-cublas st)
+                             (lowerstate-has-cublas-gemm-ex st)
+                             (lowerstate-cuda-arch st)
+                             (lowerstate-kcache st)
+                             (lowerstate-klist st)
+                             (lowerstate-kcache-synced st)
+                             (lowerstate-fz st)
+                             (lowerstate-plan-memory st)))))
+
+  ;; Records an uploaded temporary handle's ref under key and queues the handle for cleanup.
+  (def- memo-put-temp ((st LowerState) (key (pair i64 i64)) (href str) (h i64)) -> LowerState
+    (make-lowerstate (lowerstate-ops st)
+                     (lowerstate-next-reg st)
+                     (memo-bind (lowerstate-memo st) (lowerstate-is-cuda st) key href)
+                     (cons h (lowerstate-temp-hs st))
                      (lowerstate-is-cuda st)
                      (lowerstate-has-cublas st)
                      (lowerstate-has-cublas-gemm-ex st)
@@ -607,7 +672,7 @@
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
+               (er (unwrap-sh-res (ten/fast-shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-run!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -712,7 +777,7 @@
                       ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
                       ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
                       ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                      (t (sh/shape-expand src-sh src-st (car attrs)))))))
+                      (t (ten/fast-shape-expand src-sh src-st (car attrs)))))))
            (if (not (eq (car res) 'ok))
              (cons 'err (cons (cat "ml-run!: view op failed: " (cdr res)) st))
              (let* ((info (cdr res))
@@ -736,7 +801,7 @@
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a (car ins))
                 (b (car (cdr ins)))
-                (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
+                (mr (unwrap-sh-res (ten/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
              (let* ((info (cdr mr))
@@ -2409,10 +2474,10 @@
                                                   (str m-out) " " (str n-out) " " (str k-flat) " 1 0")))))))))))))
 
   ;; Returns a matrix transpose source unless the view already denotes a bound input/ref.
-  (def- cpu-last2-transpose-source ((x ten/Tensor) (rank i64) (memo any)) -> (? ten/Tensor)
+  (def- cpu-last2-transpose-source ((x ten/Tensor) (rank i64) (st LowerState)) -> (? ten/Tensor)
     (let ((node (ten/tensor-node x)))
       (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose)
-               (not (has memo (ten/tensor-id x))))
+               (not (memo-has-p st x)))
         (let* ((attrs (at node 3))
                (a (car attrs))
                (b (cadr attrs))
@@ -2436,9 +2501,8 @@
              (matched (and (fx= ar br)
                            (equal (list-take-i64 (ten/tensor-shape a) (fx- ar 2))
                                   (list-take-i64 (ten/tensor-shape b) (fx- br 2)))))
-             (memo (lowerstate-memo st))
-             (sa (if matched (cpu-last2-transpose-source a ar memo) nil))
-             (sb (if (or matched (fx= br 2)) (cpu-last2-transpose-source b br memo) nil)))
+             (sa (if matched (cpu-last2-transpose-source a ar st) nil))
+             (sb (if (or matched (fx= br 2)) (cpu-last2-transpose-source b br st) nil)))
         (if (or (not (null sa)) (not (null sb))) (list sa sb) nil))
       nil))
 
@@ -2446,7 +2510,7 @@
   ;; The transposed GEMV reduction can round differently from multi-row GEMM.
   (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
     (let* ((b (cadr inputs))
-           (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
+           (mr (unwrap-sh-res (ten/fast-shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
@@ -2470,24 +2534,23 @@
         (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
 
   ;; Finds an expanded scalar unless a plan input already binds this expanded value.
-  (def- expanded-scalar-source ((x ten/Tensor) (memo any)) -> (? ten/Tensor)
+  (def- expanded-scalar-source ((x ten/Tensor) (st LowerState)) -> (? ten/Tensor)
     (let ((node (ten/tensor-node x)))
       (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'expand))
         (let ((src (car (at node 2))))
           (if (and (fx= (ten/tensor-numel src) 1)
                    (eq (ten/tensor-storage x) (ten/tensor-storage src))
-                   (not (has memo (ten/tensor-id x)))) src nil))
+                   (not (memo-has-p st x))) src nil))
         nil)))
 
-  ;; Uses stock CPU scalar broadcasting when it doesn't forfeit the large f64 SIMD kernel.
-  ;; At least one packed operand must
-  ;; retain the full size (even for all-scalar expands), and empty outputs do not broadcast.
-  (def- cpu-ew-inputs ((op sym) (out ten/Tensor) (ins (list ten/Tensor)) (memo any)) -> (list ten/Tensor)
+  ;; Uses stock CPU scalar broadcasting when it doesn't forfeit the large f64 SIMD kernel: one packed operand
+  ;; keeps the full size (even for all-scalar expands), and empty outputs do not broadcast.
+  (def- cpu-ew-inputs ((op sym) (out ten/Tensor) (ins (list ten/Tensor)) (st LowerState)) -> (list ten/Tensor)
     (let ((ternary (eq op 'where)))
       (if (or ternary (cpu-ew-binary-p op))
-        (let* ((a (expanded-scalar-source (car ins) memo))
-               (b (expanded-scalar-source (cadr ins) memo))
-               (c (if ternary (expanded-scalar-source (at ins 2) memo) nil)))
+        (let* ((a (expanded-scalar-source (car ins) st))
+               (b (expanded-scalar-source (cadr ins) st))
+               (c (if ternary (expanded-scalar-source (at ins 2) st) nil)))
           (if (and (null a) (null b) (null c)) ins
             (let ((n (ten/tensor-numel out)))
               ;; f32 has native scalar SIMD; large f64 outputs keep the stock dense SIMD path.
@@ -2603,14 +2666,19 @@
 
   ;; Lowers a Tensor node in deterministic topological order with 120-bit ID memoization.
   (def- lower-node! ((sess rt/RtSession) (tn ten/Tensor) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((key (ten/tensor-id tn))
-           (memo (lowerstate-memo st))
-           (known (get-or memo key nil))
-           (node (ten/tensor-node tn))
-           (hint (if (and (null known) (eq (lowerstate-fz st) 'cpu-fused) (null (ten/tensor-storage tn)))
+    (let* ((lo (ten/tensor-id-lo tn))
+           (hi (ten/tensor-id-hi tn))
+           (known (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) lo hi)))
+      (if (null known)
+        (lower-new-node! sess tn st (cons lo hi))
+        (cons 'ok (cons known st)))))
+
+  ;; Lowers a node absent from the memo and memoizes its ref under key, the node's content ID.
+  (def- lower-new-node! ((sess rt/RtSession) (tn ten/Tensor) (st LowerState) (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((node (ten/tensor-node tn))
+           (hint (if (and (eq (lowerstate-fz st) 'cpu-fused) (null (ten/tensor-storage tn)))
                    (ops/tensor-cpu-fusion tn) nil)))
       (cond
-        ((not (null known)) (cons 'ok (cons known st)))
         ((not (null hint))
          (let ((r (lower-cpu-fused! sess hint (ops/cpufusion-inputs hint) st nil)))
            (if (eq (car r) 'err) r
@@ -2630,27 +2698,13 @@
                      (format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
                      (cons 'err "non-scalar"))))
            (if (eq (car rf) 'ok)
-             (let ((em (emit-op st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)))))
-               (cons 'ok (cons (car em) (memo-put (cdr em) key (car em)))))
+             (cons 'ok (emit-op-memo st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)) key))
              (let ((ru (ml-upload-tensor! sess tn)))
                (if (eq (car ru) 'err)
                  (cons 'err (cons (cdr ru) st))
                  (let* ((h (ten/tensor-rt-handle (cdr ru)))
-                        (href (cat "h:" (str h)))
-                        (st1 (make-lowerstate (lowerstate-ops st)
-                                              (lowerstate-next-reg st)
-                                              (put (lowerstate-memo st) key href)
-                                              (cons h (lowerstate-temp-hs st))
-                                              (lowerstate-is-cuda st)
-                                              (lowerstate-has-cublas st)
-                                              (lowerstate-has-cublas-gemm-ex st)
-                                              (lowerstate-cuda-arch st)
-                                              (lowerstate-kcache st)
-                                              (lowerstate-klist st)
-                                              (lowerstate-kcache-synced st)
-                                              (lowerstate-fz st)
-                                              (lowerstate-plan-memory st))))
-                   (cons 'ok (cons href st1))))))))
+                        (href (cat "h:" (str h))))
+                   (cons 'ok (cons href (memo-put-temp st key href h)))))))))
         ((and (pairp node) (eq (car node) 'op))
          (let* ((op (car (cdr node)))
                 (inputs (car (cdr (cdr node))))
@@ -2666,7 +2720,7 @@
                        (let* ((src (car inputs))
                               (snode (ten/tensor-node src)))
                          (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill)
-                              (not (has memo (ten/tensor-id src)))))))
+                              (not (memo-has-p st src))))))
                 ;; cuda_fuse_lower: identity folds, fused elementwise groups, collapsed/zero-copy view chains.
                 (fz-on (and (lowerstate-is-cuda st) (not (null (lowerstate-fz st)))))
                 (fz-fold (if fz-on (fz/fz-alias-fold tn) nil))
@@ -2690,9 +2744,7 @@
                      (rf (format-fill-scalar dt (car sattrs))))
                 (if (eq (car rf) 'err)
                   (cons 'err (cons (cdr rf) st))
-                  (let* ((em (emit-op st (cat "FILL " (str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf))))
-                         (st2 (memo-put (cdr em) key (car em))))
-                    (cons 'ok (cons (car em) st2))))))
+                  (cons 'ok (emit-op-memo st (cat "FILL " (str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf)) key)))))
              (use-cublas-fold
               (let ((ro (lower-cuda-cublas-matmul! sess tn (car inputs) (car (cdr inputs)) st)))
                 (if (eq (car ro) 'err)
@@ -2747,7 +2799,7 @@
                              (st2 (memo-put (cdr (cdr ro)) key ref)))
                         (cons 'ok (cons ref st2))))))))
              (t
-              (let* ((args (if (lowerstate-is-cuda st) inputs (cpu-ew-inputs op tn inputs memo)))
+              (let* ((args (if (lowerstate-is-cuda st) inputs (cpu-ew-inputs op tn inputs st)))
                      (ri (lower-tensor-list! sess args st nil)))
                 (if (eq (car ri) 'err)
                   ri
@@ -2775,36 +2827,21 @@
                      rc
                      (let ((ref (car (cdr rc))))
                        (cons 'ok (cons ref (memo-put (cdr (cdr rc)) key ref))))))
-                 (let* ((line (fmt-copy-strided href (ten/tensor-offset tn) sh-t (ten/tensor-strides tn)
-                                                (ten/tensor-numel tn) 0 (sh/shape-contiguous-strides sh-t)))
-                        (em (emit-op st line)))
-                   (cons 'ok (cons (car em) (memo-put (cdr em) key (car em))))))))))
+                 (cons 'ok (emit-op-memo st (fmt-copy-strided href (ten/tensor-offset tn) sh-t (ten/tensor-strides tn)
+                                                              (ten/tensor-numel tn) 0 (sh/shape-contiguous-strides sh-t))
+                                         key)))))))
         ((ten/tensor-is-pure-p tn)
          (let ((rf (if (fx= (ten/tensor-numel tn) 1)
                      (format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
                      (cons 'err "non-scalar"))))
            (if (eq (car rf) 'ok)
-             (let ((em (emit-op st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)))))
-               (cons 'ok (cons (car em) (memo-put (cdr em) key (car em)))))
+             (cons 'ok (emit-op-memo st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)) key))
              (let ((ru (ml-upload-tensor! sess tn)))
                (if (eq (car ru) 'err)
                  (cons 'err (cons (cdr ru) st))
                  (let* ((h (ten/tensor-rt-handle (cdr ru)))
-                        (href (cat "h:" (str h)))
-                        (st1 (make-lowerstate (lowerstate-ops st)
-                                              (lowerstate-next-reg st)
-                                              (put (lowerstate-memo st) key href)
-                                              (cons h (lowerstate-temp-hs st))
-                                              (lowerstate-is-cuda st)
-                                              (lowerstate-has-cublas st)
-                                              (lowerstate-has-cublas-gemm-ex st)
-                                              (lowerstate-cuda-arch st)
-                                              (lowerstate-kcache st)
-                                              (lowerstate-klist st)
-                                              (lowerstate-kcache-synced st)
-                                          (lowerstate-fz st)
-                                              (lowerstate-plan-memory st))))
-                   (cons 'ok (cons href st1))))))))
+                        (href (cat "h:" (str h))))
+                   (cons 'ok (cons href (memo-put-temp st key href h)))))))))
         (t (cons 'err (cons "ml-run!: unknown tensor node" st))))))
 
   ;; Parses register index from "r:<idx>" or returns nil if ref is not a batch register.
@@ -2977,13 +3014,13 @@
     (temp-hs (list i64)))
 
   ;; Seeds memo map with input tensor IDs mapped to plan placeholder refs "p:0", "p:1", ...
-  (def- seed-plan-inputs ((ins (list ten/Tensor)) (idx i64) (memo any)) -> (pair sym any)
+  (def- seed-plan-inputs ((ins (list ten/Tensor)) (idx i64) (memo any) (is-cuda bool)) -> (pair sym any)
     (if (null ins)
       (cons 'ok memo)
-      (let ((k (ten/tensor-id (car ins))))
-        (if (has memo k)
+      (let ((x (car ins)))
+        (if (not (null (memo-get memo is-cuda (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
           (cons 'err "ml-plan-compile!: duplicate input tensor in input list")
-          (seed-plan-inputs (cdr ins) (fx+ idx 1) (put memo k (cat "p:" (str idx))))))))
+          (seed-plan-inputs (cdr ins) (fx+ idx 1) (memo-bind memo is-cuda (ten/tensor-id x) (cat "p:" (str idx))) is-cuda)))))
 
   ;; Extracts output dtypes from a list of output Tensors.
   (def- collect-out-dtypes ((outs (list ten/Tensor)) (acc (list sym))) -> (list sym)
@@ -3021,11 +3058,11 @@
   ;; Compiles a Tensor DAG once via daemon PLAN_CREATE for repeated zero-overhead PLAN_RUN execution.
   (def ml-plan-compile! ((sess rt/RtSession) (inputs (list ten/Tensor))
                          (outputs (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
-    (let ((sm (seed-plan-inputs inputs 0 (map))))
+    (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+           (sm (seed-plan-inputs inputs 0 (map) is-cuda)))
       (if (eq (car sm) 'err)
         sm
-        (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-               (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
+        (let* ((has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
                (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
                (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
                (st0 (make-lowerstate nil 0 (cdr sm) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil nil nil))
