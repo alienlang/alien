@@ -184,7 +184,7 @@ Every target uses the same tagged-word model.
 - **Header word** = `size<<8 | kind`, kind a multiple of 8 (Appendix A).
 - **Forwarding**: the header is replaced by the new tagged pointer; `header & 7 != 0` means forwarded.
 - **Generations and freezing by address range**: nursery, old, perm (frozen constants, symbols) and static data are told apart by address, so headers carry no GC bits.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt.aln#L3702) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L573) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt_core.aln#L568) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L573) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -370,7 +370,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
   - `h.div` (generic) promotes `-2^60 / -1` (`2^60`, which exceeds a 61-bit fixnum) to BigInt;
   - `h.fx.div` is floored 61-bit fixnum division and wraps at 61 bits (`-2^60 / -1` wraps to `-2^60`);
   - `l.sdiv` (raw `i64`) gives `MIN / -1 -> MIN` (`srem 0`). x86-64 must guard `MIN/-1` (`idiv` faults); AArch64 must guard `0` (`sdiv` returns 0). `nonzero` and range facts remove the guards.
-- f64→i64 `MIN` matches x86-64 `cvttsd2si`, which returns `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`. The runtime's [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L2281) relies on `INT64_MIN` as the overflow sentinel to promote large floats to BigInt, so AArch64 (`fcvtzs` gives `0` on `NaN` and `INT64_MAX` on `>= 2^63`) remaps both cases to `INT64_MIN`. `clz/ctz 0 = 64` matches AArch64 `clz` and x86-64 `lzcnt`/`tzcnt`; x86-64 without them (`bsr`/`bsf`) gets a zero fixup. `l.fma` without FMA3 uses a correctly rounded software fallback.
+- f64→i64 `MIN` matches x86-64 `cvttsd2si`, which returns `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`. The runtime's [`rt_b_int`](../src/xa_air_rt_w1_num_big.aln#L1657) relies on `INT64_MIN` as the overflow sentinel to promote large floats to BigInt, so AArch64 (`fcvtzs` gives `0` on `NaN` and `INT64_MAX` on `>= 2^63`) remaps both cases to `INT64_MIN`. `clz/ctz 0 = 64` matches AArch64 `clz` and x86-64 `lzcnt`/`tzcnt`; x86-64 without them (`bsr`/`bsf`) gets a zero fixup. `l.fma` without FMA3 uses a correctly rounded software fallback.
 - Floats are IEEE-754, round-to-nearest. The sign of a default NaN differs by target and is observable only through `l.bitcast`. Printing canonicalises NaN, and bitcasts of computed NaNs are excluded from cross-target differential tests.
 - Atomics and shared words must be naturally aligned (AArch64 `ldar`/`cas` fault; x86-64 split locks raise `#AC`).
 - Loads and stores to `val` bases must stay within the object (the verifier checks constant offsets against known kinds).
@@ -452,7 +452,7 @@ The register allocator and frame builder implement R1–R4; the front end never 
 - The object is initialised by plain stores and tagged with `l.tag` **before the next safepoint** (P1), and every `val` field holds a GC-safe word by then (otherwise use `l.alloc.fill`); the verifier checks both. The initialising stores may skip the barrier only if `p` is `young` (constant `N` at most `YOUNG_MAX`); a large or variable-size allocation may come from the old generation, so it uses `l.alloc.fill` and `l.store.wb` for `val` fields.
 - `l.alloc.fill N HDR v`: `v` is stored into the new object *after* the allocation slow path, so the backend keeps `v` rooted across that safepoint and reloads it before the fill loop.
 - `hp`/`hl` are pinned registers on every target (x86-64 `r12`/`r13`, AArch64 `x27`/`x26`), so the fast path is 3–5 instructions.
-- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt.aln#L3669) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra_alloc.aln#L352): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
+- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt_core.aln#L535) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra_alloc.aln#L352): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Coalescing** (an L pass) merges consecutive constant allocations with no safepoint, `move`, `hp` or `trap` between them into one bump.
 
 ### 6.4 Write barrier
