@@ -284,7 +284,40 @@
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    mov.u64 %rd1, %tid.x;\n") "register kind mismatch")
     ;; R5. 16-bit immediates are masked like 16-bit register reads.
     (assert-eq "R5 mov.u16 masks the immediate" 22136 (run-i32 "    mov.u16 %r0, 0x12345678;\n"))
-    (print "  [OK] R1-R5. Rev-BH8: setp bit types on floats, float/pred smem address, exact arity, register kinds, u16 immediates")
+    ;; R6. ld.param type matching, mov/selp unknown suffixes, and single-dot setp reject cleanly.
+    (assert-err-has "R6 ld.param.f32 on u64 pointer param"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.param.f32 %f0, [p_out_ptr];\n    add.rn.f32 %f0, %f0, %f0;\n")
+                    "is declared .u64")
+    (assert-err-has "R6 ld.param.pred on u64 pointer param"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.param.pred %p0, [p_out_ptr];\n")
+                    "is declared .u64")
+    (assert-err-has "R6 ld.param.bogus rejected"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.param.bogus %r0, [p_out_ptr];\n")
+                    "unknown type suffix")
+    (let ((ptx-f32-p (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                          ".visible .entry bh8_p(\n    .param .f32 alpha\n)\n.maxntid 1, 1, 1\n{\n"
+                          "    .reg .u32 %r0;\n    ld.param.u32 %r0, [alpha];\n    add.u32 %r0, %r0, 1;\n    ret;\n}\n"))
+          (ptx-u32-p (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                          ".visible .entry bh8_p(\n    .param .u32 n\n)\n.maxntid 1, 1, 1\n{\n"
+                          "    .reg .u64 %rd0;\n    ld.param.u64 %rd0, [n];\n    add.u64 %rd0, %rd0, 1;\n    ret;\n}\n")))
+      (assert-err-has "R6 ld.param.u32 on f32 scalar param"
+                      (pi/ptx-launch ptx-f32-p (list 1 1 1) (list 1 1 1)
+                                     (list (sim/sim-arg-scalar 'f32 1.5)) 1000)
+                      "is declared .f32")
+      (assert-err-has "R6 ld.param.u64 on u32 scalar param"
+                      (pi/ptx-launch ptx-u32-p (list 1 1 1) (list 1 1 1)
+                                     (list (sim/sim-arg-scalar 'i32 42)) 1000)
+                      "is declared .u32"))
+    (assert-err-has "R6 mov.bogus rejected"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    mov.bogus %r0, %r0;\n")
+                    "unknown type suffix")
+    (assert-err-has "R6 selp.bogus rejected"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    selp.bogus %r0, %r0, %r0, %p0;\n")
+                    "unknown type suffix")
+    (assert-err-has "R6 single-dot setp.f32 rejected"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    setp.f32 %p0, %f0, %f0;\n")
+                    "missing type suffixes")
+    (print "  [OK] R1-R6. Rev-BH8/R50: setp, smem addr, exact arity, reg kinds, u16 imms, ld.param/mov/selp validation")
     t))
 
 ;; ---------------------------------------------------------------------------
