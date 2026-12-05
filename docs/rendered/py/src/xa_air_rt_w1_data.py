@@ -8068,7 +8068,7 @@ def xa_air_rt_w1d_map_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("=="), sym("bm"), 4294967295],
+                                [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
                                 [
                                     sym("progn"),
                                     [
@@ -8087,14 +8087,20 @@ def xa_air_rt_w1d_map_routines():
                                             sym("if"),
                                             [sym("=="), [sym("and"), sym("ew"), 4], 0],
                                             [
-                                                sym("if"),
+                                                sym("let"),
                                                 [
-                                                    sym("=="),
-                                                    [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                    sym("kw")
+                                                    [
+                                                        sym("hit"),
+                                                        sym("b1"),
+                                                        [
+                                                            sym("=="),
+                                                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                            sym("kw")
+                                                        ]
+                                                    ],
+                                                    [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
                                                 ],
-                                                [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]],
-                                                [sym("ret"), [None]]
+                                                [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
                                             ]
                                         ],
                                         [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8103,7 +8109,7 @@ def xa_air_rt_w1d_map_routines():
                                     ],
                                     [
                                         sym("while"),
-                                        [sym("=="), sym("bm"), 4294967295],
+                                        [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1],
                                         [
                                             sym("let"),
                                             [
@@ -8120,14 +8126,20 @@ def xa_air_rt_w1d_map_routines():
                                                 sym("if"),
                                                 [sym("=="), [sym("and"), sym("ew"), 4], 0],
                                                 [
-                                                    sym("if"),
+                                                    sym("let"),
                                                     [
-                                                        sym("=="),
-                                                        [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                        sym("kw")
+                                                        [
+                                                            sym("hit"),
+                                                            sym("b1"),
+                                                            [
+                                                                sym("=="),
+                                                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                                sym("kw")
+                                                            ]
+                                                        ],
+                                                        [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
                                                     ],
-                                                    [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]],
-                                                    [sym("ret"), [None]]
+                                                    [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
                                                 ]
                                             ],
                                             [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8138,18 +8150,11 @@ def xa_air_rt_w1d_map_routines():
                                 ]
                             ],
                             [
-                                sym("let*"),
-                                [
-                                    [sym("bt"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_bit32"]]]],
-                                    [
-                                        sym("bit"),
-                                        sym("i64"),
-                                        [sym("zext"), sym("i64"), [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31], 4, 0]]
-                                    ]
-                                ],
+                                sym("let"),
+                                [[sym("prefix"), sym("i64"), [sym("shl"), sym("bm"), [sym("xor"), [sym("and"), sym("h"), 31], 63]]]],
                                 [
                                     sym("if"),
-                                    [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0],
+                                    [sym(">="), sym("prefix"), 0],
                                     [
                                         sym("if"),
                                         [sym("!="), [sym("shr"), sym("bm"), 32], 0],
@@ -8160,7 +8165,7 @@ def xa_air_rt_w1d_map_routines():
                                 [
                                     sym("let*"),
                                     [
-                                        [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1]]]],
+                                        [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("shl"), sym("prefix"), 1]]],
                                         [
                                             sym("ew"),
                                             sym("i64"),
@@ -8174,14 +8179,20 @@ def xa_air_rt_w1d_map_routines():
                                         sym("if"),
                                         [sym("=="), [sym("and"), sym("ew"), 4], 0],
                                         [
-                                            sym("if"),
+                                            sym("let"),
                                             [
-                                                sym("=="),
-                                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                sym("kw")
+                                                [
+                                                    sym("hit"),
+                                                    sym("b1"),
+                                                    [
+                                                        sym("=="),
+                                                        [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                        sym("kw")
+                                                    ]
+                                                ],
+                                                [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
                                             ],
-                                            [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]],
-                                            [sym("ret"), [None]]
+                                            [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
                                         ]
                                     ],
                                     [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8195,15 +8206,11 @@ def xa_air_rt_w1d_map_routines():
                                         sym("let*"),
                                         [
                                             [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_w")]],
-                                            [
-                                                sym("bit"),
-                                                sym("i64"),
-                                                [sym("zext"), sym("i64"), [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31], 4, 0]]
-                                            ]
+                                            [sym("prefix"), sym("i64"), [sym("shl"), sym("bm"), [sym("xor"), [sym("and"), sym("h"), 31], 63]]]
                                         ],
                                         [
                                             sym("if"),
-                                            [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0],
+                                            [sym(">="), sym("prefix"), 0],
                                             [
                                                 sym("if"),
                                                 [sym("!="), [sym("shr"), sym("bm"), 32], 0],
@@ -8214,7 +8221,7 @@ def xa_air_rt_w1d_map_routines():
                                         [
                                             sym("let*"),
                                             [
-                                                [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1]]]],
+                                                [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("shl"), sym("prefix"), 1]]],
                                                 [
                                                     sym("ew"),
                                                     sym("i64"),
@@ -8225,14 +8232,20 @@ def xa_air_rt_w1d_map_routines():
                                                 sym("if"),
                                                 [sym("=="), [sym("and"), sym("ew"), 4], 0],
                                                 [
-                                                    sym("if"),
+                                                    sym("let"),
                                                     [
-                                                        sym("=="),
-                                                        [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
-                                                        sym("kw")
+                                                        [
+                                                            sym("hit"),
+                                                            sym("b1"),
+                                                            [
+                                                                sym("=="),
+                                                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7]],
+                                                                sym("kw")
+                                                            ]
+                                                        ],
+                                                        [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]]
                                                     ],
-                                                    [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15]],
-                                                    [sym("ret"), [None]]
+                                                    [sym("ret"), [sym("select"), sym("hit"), sym("v"), [None]]]
                                                 ]
                                             ],
                                             [sym("set!"), sym("cur_w"), sym("ew")],
@@ -25752,7 +25765,7 @@ def xa_air_rt_w1d_bytes_routines():
                         sym("or"),
                         [
                             sym("!="),
-                            [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2], [sym("or"), sym("wstart"), sym("wb")]], 7],
+                            [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6], [sym("or"), sym("wstart"), sym("wb")]], 7],
                             0
                         ],
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
@@ -25815,7 +25828,7 @@ def xa_air_rt_w1d_bytes_routines():
                     sym("if"),
                     [
                         sym("or"),
-                        [sym("!="), [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2], sym("wstart")], 7], 0],
+                        [sym("!="), [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6], sym("wstart")], 7], 0],
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
                     ],
                     [
@@ -26211,7 +26224,7 @@ def xa_air_rt_w1d_bytes_routines():
                     sym("if"),
                     [
                         sym("or"),
-                        [sym("!="), [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2], sym("wstart")], 7], 0],
+                        [sym("!="), [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6], sym("wstart")], 7], 0],
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
                     ],
                     [

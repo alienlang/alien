@@ -9150,7 +9150,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), sym("bm"), 4294967295],
+                                vec![sym("=="), vec![sym("trunc"), sym("i32"), sym("bm")], -1],
                                 vec![
                                     sym("progn"),
                                     vec![
@@ -9176,14 +9176,20 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                             sym("if"),
                                             vec![sym("=="), vec![sym("and"), sym("ew"), 4], 0],
                                             vec![
-                                                sym("if"),
+                                                sym("let"),
                                                 vec![
-                                                    sym("=="),
-                                                    vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
-                                                    sym("kw")
+                                                    vec![
+                                                        sym("hit"),
+                                                        sym("b1"),
+                                                        vec![
+                                                            sym("=="),
+                                                            vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
+                                                            sym("kw")
+                                                        ]
+                                                    ],
+                                                    vec![sym("v"), sym("val"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]]
                                                 ],
-                                                vec![sym("ret"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]],
-                                                vec![sym("ret"), vec![None]]
+                                                vec![sym("ret"), vec![sym("select"), sym("hit"), sym("v"), vec![None]]]
                                             ]
                                         ],
                                         vec![sym("set!"), sym("cur_w"), sym("ew")],
@@ -9192,7 +9198,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                     ],
                                     vec![
                                         sym("while"),
-                                        vec![sym("=="), sym("bm"), 4294967295],
+                                        vec![sym("=="), vec![sym("trunc"), sym("i32"), sym("bm")], -1],
                                         vec![
                                             sym("let"),
                                             vec![
@@ -9216,14 +9222,20 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                                 sym("if"),
                                                 vec![sym("=="), vec![sym("and"), sym("ew"), 4], 0],
                                                 vec![
-                                                    sym("if"),
+                                                    sym("let"),
                                                     vec![
-                                                        sym("=="),
-                                                        vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
-                                                        sym("kw")
+                                                        vec![
+                                                            sym("hit"),
+                                                            sym("b1"),
+                                                            vec![
+                                                                sym("=="),
+                                                                vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
+                                                                sym("kw")
+                                                            ]
+                                                        ],
+                                                        vec![sym("v"), sym("val"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]]
                                                     ],
-                                                    vec![sym("ret"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]],
-                                                    vec![sym("ret"), vec![None]]
+                                                    vec![sym("ret"), vec![sym("select"), sym("hit"), sym("v"), vec![None]]]
                                                 ]
                                             ],
                                             vec![sym("set!"), sym("cur_w"), sym("ew")],
@@ -9234,26 +9246,17 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                 ]
                             ],
                             vec![
-                                sym("let*"),
+                                sym("let"),
                                 vec![
                                     vec![
-                                        sym("bt"),
-                                        sym("ptr"),
-                                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_bit32"]]]
-                                    ],
-                                    vec![
-                                        sym("bit"),
+                                        sym("prefix"),
                                         sym("i64"),
-                                        vec![
-                                            sym("zext"),
-                                            sym("i64"),
-                                            vec![sym("loadx"), sym("i32"), sym("bt"), vec![sym("and"), sym("h"), 31], 4, 0]
-                                        ]
+                                        vec![sym("shl"), sym("bm"), vec![sym("xor"), vec![sym("and"), sym("h"), 31], 63]]
                                     ]
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("=="), vec![sym("and"), sym("bm"), sym("bit")], 0],
+                                    vec![sym(">="), sym("prefix"), 0],
                                     vec![
                                         sym("if"),
                                         vec![sym("!="), vec![sym("shr"), sym("bm"), 32], 0],
@@ -9264,11 +9267,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                 vec![
                                     sym("let*"),
                                     vec![
-                                        vec![
-                                            sym("slot_idx"),
-                                            sym("i64"),
-                                            vec![sym("popcnt"), vec![sym("and"), sym("bm"), vec![sym("-"), sym("bit"), 1]]]
-                                        ],
+                                        vec![sym("slot_idx"), sym("i64"), vec![sym("popcnt"), vec![sym("shl"), sym("prefix"), 1]]],
                                         vec![
                                             sym("ew"),
                                             sym("i64"),
@@ -9282,14 +9281,20 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         sym("if"),
                                         vec![sym("=="), vec![sym("and"), sym("ew"), 4], 0],
                                         vec![
-                                            sym("if"),
+                                            sym("let"),
                                             vec![
-                                                sym("=="),
-                                                vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
-                                                sym("kw")
+                                                vec![
+                                                    sym("hit"),
+                                                    sym("b1"),
+                                                    vec![
+                                                        sym("=="),
+                                                        vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
+                                                        sym("kw")
+                                                    ]
+                                                ],
+                                                vec![sym("v"), sym("val"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]]
                                             ],
-                                            vec![sym("ret"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]],
-                                            vec![sym("ret"), vec![None]]
+                                            vec![sym("ret"), vec![sym("select"), sym("hit"), sym("v"), vec![None]]]
                                         ]
                                     ],
                                     vec![sym("set!"), sym("cur_w"), sym("ew")],
@@ -9304,18 +9309,14 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         vec![
                                             vec![sym("cp"), sym("ptr"), vec![sym("i64->ptr"), sym("cur_w")]],
                                             vec![
-                                                sym("bit"),
+                                                sym("prefix"),
                                                 sym("i64"),
-                                                vec![
-                                                    sym("zext"),
-                                                    sym("i64"),
-                                                    vec![sym("loadx"), sym("i32"), sym("bt"), vec![sym("and"), sym("h"), 31], 4, 0]
-                                                ]
+                                                vec![sym("shl"), sym("bm"), vec![sym("xor"), vec![sym("and"), sym("h"), 31], 63]]
                                             ]
                                         ],
                                         vec![
                                             sym("if"),
-                                            vec![sym("=="), vec![sym("and"), sym("bm"), sym("bit")], 0],
+                                            vec![sym(">="), sym("prefix"), 0],
                                             vec![
                                                 sym("if"),
                                                 vec![sym("!="), vec![sym("shr"), sym("bm"), 32], 0],
@@ -9326,11 +9327,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         vec![
                                             sym("let*"),
                                             vec![
-                                                vec![
-                                                    sym("slot_idx"),
-                                                    sym("i64"),
-                                                    vec![sym("popcnt"), vec![sym("and"), sym("bm"), vec![sym("-"), sym("bit"), 1]]]
-                                                ],
+                                                vec![sym("slot_idx"), sym("i64"), vec![sym("popcnt"), vec![sym("shl"), sym("prefix"), 1]]],
                                                 vec![
                                                     sym("ew"),
                                                     sym("i64"),
@@ -9341,14 +9338,20 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                                 sym("if"),
                                                 vec![sym("=="), vec![sym("and"), sym("ew"), 4], 0],
                                                 vec![
-                                                    sym("if"),
+                                                    sym("let"),
                                                     vec![
-                                                        sym("=="),
-                                                        vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
-                                                        sym("kw")
+                                                        vec![
+                                                            sym("hit"),
+                                                            sym("b1"),
+                                                            vec![
+                                                                sym("=="),
+                                                                vec![sym("val->i64"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 7]],
+                                                                sym("kw")
+                                                            ]
+                                                        ],
+                                                        vec![sym("v"), sym("val"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]]
                                                     ],
-                                                    vec![sym("ret"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("ew")], 15]],
-                                                    vec![sym("ret"), vec![None]]
+                                                    vec![sym("ret"), vec![sym("select"), sym("hit"), sym("v"), vec![None]]]
                                                 ]
                                             ],
                                             vec![sym("set!"), sym("cur_w"), sym("ew")],
@@ -29884,7 +29887,7 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
                             sym("!="),
                             vec![
                                 sym("and"),
-                                vec![sym("or"), vec![sym("xor"), sym("ws"), 2], vec![sym("or"), sym("wstart"), sym("wb")]],
+                                vec![sym("or"), vec![sym("+"), sym("ws"), 6], vec![sym("or"), sym("wstart"), sym("wb")]],
                                 7
                             ],
                             0
@@ -29951,7 +29954,7 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
                         sym("or"),
                         vec![
                             sym("!="),
-                            vec![sym("and"), vec![sym("or"), vec![sym("xor"), sym("ws"), 2], sym("wstart")], 7],
+                            vec![sym("and"), vec![sym("or"), vec![sym("+"), sym("ws"), 6], sym("wstart")], 7],
                             0
                         ],
                         vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2]
@@ -30439,7 +30442,7 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
                         sym("or"),
                         vec![
                             sym("!="),
-                            vec![sym("and"), vec![sym("or"), vec![sym("xor"), sym("ws"), 2], sym("wstart")], 7],
+                            vec![sym("and"), vec![sym("or"), vec![sym("+"), sym("ws"), 6], sym("wstart")], 7],
                             0
                         ],
                         vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2]

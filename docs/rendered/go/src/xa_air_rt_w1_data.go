@@ -11344,7 +11344,7 @@ func xaAirRtW1dMapRoutines() any {
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("bm"), 4294967295},
+								[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
 								[]any{
 									alSym("progn"),
 									[]any{
@@ -11370,20 +11370,27 @@ func xaAirRtW1dMapRoutines() any {
 											alSym("if"),
 											[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
 											[]any{
-												alSym("if"),
+												alSym("let"),
 												[]any{
-													alSym("=="),
 													[]any{
-														alSym("val->i64"),
-														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+														alSym("hit"),
+														alSym("b1"),
+														[]any{
+															alSym("=="),
+															[]any{
+																alSym("val->i64"),
+																[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+															},
+															alSym("kw"),
+														},
 													},
-													alSym("kw"),
+													[]any{
+														alSym("v"),
+														alSym("val"),
+														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+													},
 												},
-												[]any{
-													alSym("ret"),
-													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-												},
-												[]any{alSym("ret"), []any{nil}},
+												[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 											},
 										},
 										[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
@@ -11396,7 +11403,7 @@ func xaAirRtW1dMapRoutines() any {
 									},
 									[]any{
 										alSym("while"),
-										[]any{alSym("=="), alSym("bm"), 4294967295},
+										[]any{alSym("=="), []any{alSym("trunc"), alSym("i32"), alSym("bm")}, -1},
 										[]any{
 											alSym("let"),
 											[]any{
@@ -11420,20 +11427,27 @@ func xaAirRtW1dMapRoutines() any {
 												alSym("if"),
 												[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
 												[]any{
-													alSym("if"),
+													alSym("let"),
 													[]any{
-														alSym("=="),
 														[]any{
-															alSym("val->i64"),
-															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+															alSym("hit"),
+															alSym("b1"),
+															[]any{
+																alSym("=="),
+																[]any{
+																	alSym("val->i64"),
+																	[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+																},
+																alSym("kw"),
+															},
 														},
-														alSym("kw"),
+														[]any{
+															alSym("v"),
+															alSym("val"),
+															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+														},
 													},
-													[]any{
-														alSym("ret"),
-														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-													},
-													[]any{alSym("ret"), []any{nil}},
+													[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 												},
 											},
 											[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
@@ -11448,26 +11462,17 @@ func xaAirRtW1dMapRoutines() any {
 								},
 							},
 							[]any{
-								alSym("let*"),
+								alSym("let"),
 								[]any{
 									[]any{
-										alSym("bt"),
-										alSym("ptr"),
-										[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_bit32"}}},
-									},
-									[]any{
-										alSym("bit"),
+										alSym("prefix"),
 										alSym("i64"),
-										[]any{
-											alSym("zext"),
-											alSym("i64"),
-											[]any{alSym("loadx"), alSym("i32"), alSym("bt"), []any{alSym("and"), alSym("h"), 31}, 4, 0},
-										},
+										[]any{alSym("shl"), alSym("bm"), []any{alSym("xor"), []any{alSym("and"), alSym("h"), 31}, 63}},
 									},
 								},
 								[]any{
 									alSym("if"),
-									[]any{alSym("=="), []any{alSym("and"), alSym("bm"), alSym("bit")}, 0},
+									[]any{alSym(">="), alSym("prefix"), 0},
 									[]any{
 										alSym("if"),
 										[]any{alSym("!="), []any{alSym("shr"), alSym("bm"), 32}, 0},
@@ -11487,7 +11492,7 @@ func xaAirRtW1dMapRoutines() any {
 										[]any{
 											alSym("slot_idx"),
 											alSym("i64"),
-											[]any{alSym("popcnt"), []any{alSym("and"), alSym("bm"), []any{alSym("-"), alSym("bit"), 1}}},
+											[]any{alSym("popcnt"), []any{alSym("shl"), alSym("prefix"), 1}},
 										},
 										[]any{
 											alSym("ew"),
@@ -11509,20 +11514,27 @@ func xaAirRtW1dMapRoutines() any {
 										alSym("if"),
 										[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
 										[]any{
-											alSym("if"),
+											alSym("let"),
 											[]any{
-												alSym("=="),
 												[]any{
-													alSym("val->i64"),
-													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+													alSym("hit"),
+													alSym("b1"),
+													[]any{
+														alSym("=="),
+														[]any{
+															alSym("val->i64"),
+															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+														},
+														alSym("kw"),
+													},
 												},
-												alSym("kw"),
+												[]any{
+													alSym("v"),
+													alSym("val"),
+													[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+												},
 											},
-											[]any{
-												alSym("ret"),
-												[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-											},
-											[]any{alSym("ret"), []any{nil}},
+											[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 										},
 									},
 									[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
@@ -11541,18 +11553,14 @@ func xaAirRtW1dMapRoutines() any {
 										[]any{
 											[]any{alSym("cp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur_w")}},
 											[]any{
-												alSym("bit"),
+												alSym("prefix"),
 												alSym("i64"),
-												[]any{
-													alSym("zext"),
-													alSym("i64"),
-													[]any{alSym("loadx"), alSym("i32"), alSym("bt"), []any{alSym("and"), alSym("h"), 31}, 4, 0},
-												},
+												[]any{alSym("shl"), alSym("bm"), []any{alSym("xor"), []any{alSym("and"), alSym("h"), 31}, 63}},
 											},
 										},
 										[]any{
 											alSym("if"),
-											[]any{alSym("=="), []any{alSym("and"), alSym("bm"), alSym("bit")}, 0},
+											[]any{alSym(">="), alSym("prefix"), 0},
 											[]any{
 												alSym("if"),
 												[]any{alSym("!="), []any{alSym("shr"), alSym("bm"), 32}, 0},
@@ -11572,7 +11580,7 @@ func xaAirRtW1dMapRoutines() any {
 												[]any{
 													alSym("slot_idx"),
 													alSym("i64"),
-													[]any{alSym("popcnt"), []any{alSym("and"), alSym("bm"), []any{alSym("-"), alSym("bit"), 1}}},
+													[]any{alSym("popcnt"), []any{alSym("shl"), alSym("prefix"), 1}},
 												},
 												[]any{
 													alSym("ew"),
@@ -11587,20 +11595,27 @@ func xaAirRtW1dMapRoutines() any {
 												alSym("if"),
 												[]any{alSym("=="), []any{alSym("and"), alSym("ew"), 4}, 0},
 												[]any{
-													alSym("if"),
+													alSym("let"),
 													[]any{
-														alSym("=="),
 														[]any{
-															alSym("val->i64"),
-															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+															alSym("hit"),
+															alSym("b1"),
+															[]any{
+																alSym("=="),
+																[]any{
+																	alSym("val->i64"),
+																	[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 7},
+																},
+																alSym("kw"),
+															},
 														},
-														alSym("kw"),
+														[]any{
+															alSym("v"),
+															alSym("val"),
+															[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
+														},
 													},
-													[]any{
-														alSym("ret"),
-														[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("ew")}, 15},
-													},
-													[]any{alSym("ret"), []any{nil}},
+													[]any{alSym("ret"), []any{alSym("select"), alSym("hit"), alSym("v"), []any{nil}}},
 												},
 											},
 											[]any{alSym("set!"), alSym("cur_w"), alSym("ew")},
@@ -36468,7 +36483,7 @@ func xaAirRtW1dBytesRoutines() any {
 								alSym("and"),
 								[]any{
 									alSym("or"),
-									[]any{alSym("xor"), alSym("ws"), 2},
+									[]any{alSym("+"), alSym("ws"), 6},
 									[]any{alSym("or"), alSym("wstart"), alSym("wb")},
 								},
 								7,
@@ -36541,7 +36556,7 @@ func xaAirRtW1dBytesRoutines() any {
 						alSym("or"),
 						[]any{
 							alSym("!="),
-							[]any{alSym("and"), []any{alSym("or"), []any{alSym("xor"), alSym("ws"), 2}, alSym("wstart")}, 7},
+							[]any{alSym("and"), []any{alSym("or"), []any{alSym("+"), alSym("ws"), 6}, alSym("wstart")}, 7},
 							0,
 						},
 						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
@@ -37077,7 +37092,7 @@ func xaAirRtW1dBytesRoutines() any {
 						alSym("or"),
 						[]any{
 							alSym("!="),
-							[]any{alSym("and"), []any{alSym("or"), []any{alSym("xor"), alSym("ws"), 2}, alSym("wstart")}, 7},
+							[]any{alSym("and"), []any{alSym("or"), []any{alSym("+"), alSym("ws"), 6}, alSym("wstart")}, 7},
 							0,
 						},
 						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},

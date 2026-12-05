@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 521 fns, 0 structs | 199 effectful]
-// effects: sys-exec=62, io=3
+// [Alien pure view (go) | 526 fns, 0 structs | 204 effectful]
+// effects: sys-exec=64, io=3
 package alien
 
 // Alien semantics helpers used below
@@ -1465,10 +1465,10 @@ func xacReadProcUuid() any {
 	}
 }
 
-// Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
+// Read the effective UID from procfs, or return nil if it cannot be established without a fork.
 // local
 // !caps: (!fs-ro !try)
-func xacProcEuidNonzeroP() bool {
+func xacProcEuid() any {
 	r := xaTry(
 		func() any {
 			return readFile("/proc/self/status")
@@ -1491,15 +1491,22 @@ func xacProcEuidNonzeroP() bool {
 				p1 := alWrap((t1 + 1))
 				t2 := bytesFindByte(txt, p1, 9)
 				euid := func() any { if (t2 > p1) { return alSub(txt, p1, t2) }; return "" }()
-				return alAnd(
-					(alLen(euid) > 0),
-					func() any {
-						return alAnd(xacAllDigitsP(euid), func() any { return (!(alEqual(euid, "0"))) })
-					},
-				)
+				if ((alLen(euid) > 0) && alTruthy(xacAllDigitsP(euid))) {
+					return euid
+				} else {
+					return nil
+				}
 			}
 		}
 	}
+}
+
+// Restrict the pre-created staging-file path to callers proven not to be root.
+// local
+// !caps: (!fs-ro !try)
+func xacProcEuidNonzeroP() bool {
+	euid := xacProcEuid()
+	return alAnd(euid, func() any { return (!(alEqual(euid, "0"))) })
 }
 
 // Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
@@ -2799,6 +2806,99 @@ func xacCheckDaemonSock(ddir string, sock string) string {
 	}
 }
 
+// Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacDaemonClientDir(opts XacOpts, uid string) XacResult[string] {
+	explicit := alGet(opts, "daemon-dir")
+	xdg := func() any { if alTruthy(explicit) { return nil }; return xacGetenv("XDG_RUNTIME_DIR") }()
+	runtime := func() any { if (alTruthy(xdg) && (alLen(xdg) > 0)) { return xdg }; return nil }()
+	raw := alOr(
+		explicit,
+		func() any {
+			return xacPathJoin(alOr(runtime, func() any { return "/tmp" }), alCat("alien_daemon_", uid))
+		},
+	)
+	if (alTruthy(explicit) && ((alLen(explicit) == 0) || alTruthy(xacHasBadPathCtrlP(explicit)))) {
+		return alCons(nil, "invalid --daemon-dir path")
+	} else if (alTruthy(runtime) && alTruthy(xacHasBadPathCtrlP(runtime))) {
+		return alCons(nil, "invalid XDG_RUNTIME_DIR path")
+	} else {
+		xdgLink := func() any { if alTruthy(runtime) { return xacPathSymlinkHit(runtime) }; return nil }()
+		link := func() any { if alTruthy(xdgLink) { return nil }; return xacPathSymlinkHit(raw) }()
+		cwd := func() any { if alTruthy(xacAbsPathP(raw)) { return nil }; return xacCurrentDir() }()
+		if alTruthy(xdgLink) {
+			return alCons(nil, alCat("Security error: refusing symlinked daemon runtime directory: ", xdgLink))
+		} else if alTruthy(link) {
+			return alCons(nil, func() any { if alTruthy(explicit) { return alCat("Security error: refusing symlinked --daemon-dir path: ", link) }; return "untrusted or inaccessible daemon directory" }())
+		} else if (alTruthy(cwd) || alTruthy(xacAbsPathP(raw))) {
+			return alCons(true, xacCallerPath(cwd, xacStripTrailingSlashes(raw)))
+		} else {
+			return alCons(nil, "could not resolve daemon directory")
+		}
+	}
+}
+
+// Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+// sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacDaemonClientEndpoint(opts XacOpts, compiler any) XacResult[any] {
+	uid := alOr(
+		xacProcEuid(),
+		func() any {
+			return func() any {
+				r := sysExec([]any{"/usr/bin/id", "-u"}, "")
+				if (alHead(r) == 0) {
+					return xacTrim(alHead(alTail(r)))
+				} else {
+					return nil
+				}
+			}()
+		},
+	)
+	comp := func() any { if alTruthy(compiler) { return xacRealpath(compiler) }; return nil }()
+	if ((uid == nil) || (alTruthy(compiler) && (comp == nil))) {
+		return alCons(nil, "could not determine daemon client identity")
+	} else {
+		return xacLetOk(
+			(dir(xacDaemonClientDir(opts, uid)))(),
+			func() any {
+				sock := xacPathJoin(dir, "alien.sock")
+				paths := func() any { if alTruthy(comp) { return []any{dir, sock, comp} }; return []any{dir, sock} }()
+				res := sysExec(append([]any{"/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"}, paths), "")
+				out := alHead(alTail(res))
+				nl1 := bytesFindByte(out, 0, 10)
+				nl2 := func() any { if (nl1 < 0) { return -1 }; return bytesFindByte(out, alWrap((nl1 + 1)), 10) }()
+				if ((nl1 < 0) || (!(alTruthy(stringEqAt(out, 0, alCat(uid, ":41c0:")))))) {
+					if ((nl1 < 0) && (xacTryLstat(dir) == nil)) {
+						return alCons(nil, "daemon not running")
+					} else {
+						return alCons(nil, "untrusted or inaccessible daemon directory")
+					}
+				} else if (nl2 < 0) {
+					return alCons(nil, func() any { if (xacTryLstat(sock) == nil) { return "daemon not running" }; return "untrusted daemon socket ownership or symlink" }())
+				} else if (!(alTruthy(stringEqAt(out, alWrap((nl1 + 1)), alCat(uid, ":c180:"))))) {
+					return alCons(nil, "untrusted daemon socket ownership or symlink")
+				} else if (!(alHead(res) == 0)) {
+					return alCons(nil, "could not fingerprint compiler")
+				} else if (comp == nil) {
+					return alCons(true, alCons(sock, nil))
+				} else {
+					ownerEnd := bytesFindByte(out, alWrap((nl2 + 1)), 58)
+					modeEnd := func() any { if (ownerEnd < 0) { return -1 }; return bytesFindByte(out, alWrap((ownerEnd + 1)), 58) }()
+					end := alWrap((alLen(out) - 1))
+					if ((ownerEnd >= 0) && (modeEnd >= 0) && (alWrap((modeEnd + 1)) < end) && (alAt(out, end) == 10)) {
+						return alCons(true, alCons(sock, alSub(out, alWrap((modeEnd + 1)), end)))
+					} else {
+						return alCons(nil, "could not fingerprint compiler")
+					}
+				}
+			}(),
+		)
+	}
+}
+
 // Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 // !caps: !exec
 func xacReadTrustedPid(pidfile string) string {
@@ -2869,16 +2969,42 @@ func xacDoDaemon(opts XacOpts, selfDir string, t0 int64) int64 {
 	)
 }
 
+// Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+// local
+// !caps: (!io !fs-ro !try)
+func xacUxRpcReadRequest(pipeP bool) any {
+	if alTruthy(pipeP) {
+		r := xaTry(
+			func() any {
+				return readFile("/proc/self/fd/0")
+			},
+		)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			frame := alAt(r, 1)
+			n := alLen(frame)
+			if ((n > 0) && (n <= 65536) && (bytesFindByte(frame, 0, 10) == alWrap((n - 1)))) {
+				return frame
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return alCat(readLine(), "\n")
+	}
+}
+
 // The watchdog covers connect, send and receive together. A full accept queue
 // can block unix-connect even before the bounded read and write operations.
-// !caps: (!io !net)
-func xacUxRpcWorker(sock string, waitMs int64) int64 {
-	req := readLine()
-	fd := unixConnect(sock)
+// !caps: (!io !fs-ro !net !try)
+func xacUxRpcWorker(sock string, waitMs int64, pipeP bool) int64 {
+	frame := xacUxRpcReadRequest(pipeP)
+	fd := func() any { if alTruthy(frame) { return unixConnect(sock) }; return nil }()
 	if (fd == nil) {
 		return 2
 	} else {
-		sent := unixWriteBounded(fd, alCat(req, "\n"), waitMs)
+		sent := unixWriteBounded(fd, frame, waitMs)
 		reply := func() any { if alTruthy(sent) { return unixReadLineBounded(fd, 262144, waitMs) }; return nil }()
 		unixClose(fd)
 		if (reply == nil) {
@@ -2912,6 +3038,7 @@ func xacUxRpc(sock string, reqStr string, deadline string, waitMs string) XacRes
 						"--internal-daemon-rpc",
 						sock,
 						waitMs,
+						"pipe",
 					}
 				} else {
 					return []any{
@@ -4561,16 +4688,13 @@ func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 		alTruthy(xacHasBadCtrlP(trace))) {
 		return nil
 	} else {
-		dres := xacResolveDaemonDir(opts, nil)
-		if (alHead(dres) == nil) {
+		endpoint := xacDaemonClientEndpoint(opts, compiler)
+		if (alHead(endpoint) == nil) {
 			return nil
 		} else {
-			ddir := alTail(dres)
-			sock := xacPathJoin(ddir, "alien.sock")
-			fingerprint := xacCompilerFingerprint(compiler)
-			if ((fingerprint == nil) ||
-				(!(alEqual(xacCheckDaemonSock(ddir, sock), "ok"))) ||
-				(!(alTruthy(xacDaemonMatchesP(sock, fingerprint))))) {
+			sock := alHead(alTail(endpoint))
+			fingerprint := alTail(alTail(endpoint))
+			if (!(alTruthy(xacDaemonMatchesP(sock, fingerprint)))) {
 				return nil
 			} else {
 				noTcPart := func() any {
@@ -6079,6 +6203,16 @@ func xacEvalLimitOkP(s any) bool {
 	return alAnd(xacPosUintStr(s), func() any { return (alLen(s) <= 18) })
 }
 
+// Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacEvalRpc(opts XacOpts, req string) XacResult[string] {
+	return xacLetOk(
+		(endpoint(xacDaemonClientEndpoint(opts, nil)))(),
+		xacUxRpc(alHead(endpoint), req, "7s", "7000"),
+	)
+}
+
 // Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 // !caps: (!io !fs !net !exec !try)
 func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
@@ -6112,99 +6246,81 @@ func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
 			return xacLetOkWith(
 				e(xacErrOpts(opts, "eval-fast", alCat("parse error: ", e), 1, t0)),
 				_pchk(xacParseLisp(codeStr))(),
-				xacLetOkWith(
-					e(xacErrOpts(opts, "eval-fast", e, 1, t0)),
-					(ddir(xacResolveDaemonDir(opts, nil)))(),
-					func() any {
-						sock := xacPathJoin(ddir, "alien.sock")
-						sockSt := xacCheckDaemonSock(ddir, sock)
-						if alEqual(sockSt, "untrusted") {
-							return xacErrOpts(opts, "eval-fast", "untrusted daemon socket ownership or symlink", 1, t0)
-						} else if alEqual(sockSt, "missing") {
-							return xacErrOpts(
+				func() any {
+					noTcPart := func() any {
+						if alTruthy(alGet(opts, "no-typecheck")) {
+							return " t"
+						} else if alTruthy(alGet(opts, "strict-types")) {
+							return " strict"
+						} else {
+							return ""
+						}
+					}()
+					req := bytesConcat(
+						[]any{
+							"(eval ",
+							xacLispStr(codeStr),
+							" ",
+							xacLispStr(fnName),
+							" ",
+							xacLispStr(argsStr),
+							" ",
+							xacLispStr(capsStr),
+							" ",
+							maxBytes,
+							" ",
+							maxSteps,
+							noTcPart,
+							")",
+						},
+					)
+					return xacLetOkWith(
+						e(
+							xacErrOpts(
 								opts,
 								"eval-fast",
-								"eval-fast requires a running daemon (run --daemon-start first)",
+								func() any { if alEqual(e, "daemon not running") { return "eval-fast requires a running daemon (run --daemon-start first)" }; return e }(),
 								1,
 								t0,
-							)
-						} else {
-							noTcPart := func() any {
-								if alTruthy(alGet(opts, "no-typecheck")) {
-									return " t"
-								} else if alTruthy(alGet(opts, "strict-types")) {
-									return " strict"
+							),
+						),
+						(rep(xacEvalRpc(opts, req)))(),
+						func() any {
+							if alTruthy(xacStartsWithP(rep, "OK ")) {
+								valS := alSub(rep, 3, alLen(rep))
+								ms := xacFormatMs((sysTimeNs() - t0))
+								if alTruthy(alGet(opts, "json")) {
+									print(
+										bytesConcat(
+											[]any{
+												"{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
+												xacJsonStr(fnName),
+												",\"result\":",
+												xacJsonStr(valS),
+												",\"ms\":",
+												ms,
+												"}",
+											},
+										),
+									)
 								} else {
-									return ""
+									print(valS)
 								}
-							}()
-							req := bytesConcat(
-								[]any{
-									"(eval ",
-									xacLispStr(codeStr),
-									" ",
-									xacLispStr(fnName),
-									" ",
-									xacLispStr(argsStr),
-									" ",
-									xacLispStr(capsStr),
-									" ",
-									maxBytes,
-									" ",
-									maxSteps,
-									noTcPart,
-									")",
-								},
-							)
-							return xacLetOkWith(
-								e(
-									xacErrOpts(
-										opts,
-										"eval-fast",
-										func() any { if alEqual(e, "daemon not running") { return "eval-fast requires a running daemon (run --daemon-start first)" }; return e }(),
-										1,
-										t0,
-									),
-								),
-								(rep(xacUxRpc(sock, req, "7s", "7000")))(),
-								func() any {
-									if alTruthy(xacStartsWithP(rep, "OK ")) {
-										valS := alSub(rep, 3, alLen(rep))
-										ms := xacFormatMs((sysTimeNs() - t0))
-										if alTruthy(alGet(opts, "json")) {
-											print(
-												bytesConcat(
-													[]any{
-														"{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
-														xacJsonStr(fnName),
-														",\"result\":",
-														xacJsonStr(valS),
-														",\"ms\":",
-														ms,
-														"}",
-													},
-												),
-											)
-										} else {
-											print(valS)
-										}
-										return 0
-									} else if alTruthy(xacStartsWithP(rep, "ERR ")) {
-										emsg := alSub(rep, 4, alLen(rep))
-										if alTruthy(alGet(opts, "json")) {
-											return xacEmitJsonErrFn("eval-fast", emsg, fnName, 1, t0)
-										} else {
-											xacWriteStderr(alCat("xa_cli: error: ", emsg, "\n"))
-											return 1
-										}
-									} else {
-										return xacErrOpts(opts, "eval-fast", alCat("unexpected daemon reply: ", rep), 1, t0)
-									}
-								}(),
-							)
-						}
-					}(),
-				),
+								return 0
+							} else if alTruthy(xacStartsWithP(rep, "ERR ")) {
+								emsg := alSub(rep, 4, alLen(rep))
+								if alTruthy(alGet(opts, "json")) {
+									return xacEmitJsonErrFn("eval-fast", emsg, fnName, 1, t0)
+								} else {
+									xacWriteStderr(alCat("xa_cli: error: ", emsg, "\n"))
+									return 1
+								}
+							} else {
+								return xacErrOpts(opts, "eval-fast", alCat("unexpected daemon reply: ", rep), 1, t0)
+							}
+						}(),
+					)
+				}(),
 			)
 		}
 	}
@@ -11918,7 +12034,11 @@ func xaCliMain() int64 {
 	if alEqual(alHead(args), "--internal-daemon-rpc") {
 		ms := xacParseUint(nth(2, args))
 		if ((!(alHead(alTail(args)) == nil)) && alTruthy(ms) && (ms >= 1) && (ms <= 60000)) {
-			return xacUxRpcWorker(alHead(alTail(args)), ms)
+			return xacUxRpcWorker(
+				alHead(alTail(args)),
+				ms,
+				alEqual(alListHeadOr(alTail(alTail(alTail(args))), nil), "pipe"),
+			)
 		} else {
 			return 1
 		}
