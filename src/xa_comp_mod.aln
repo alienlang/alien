@@ -13579,9 +13579,9 @@
              (map) (at index 3) (cdr li) bclo-tbl index))
          index)))
 
-;; The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data).
+;; The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 (def xa-air-m4b-static-pal-labels (pal)
-  (if (xa-air-rt-static-target-p "x86-64") (xa-air-rt-pal-data-label-set pal (map)) (map)))
+  (if (xa-air-rt-static-target-p "x86-64") (xa-air-rt-pal-nonffi-label-set pal (map)) (map)))
 
 ;; Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
 (def xa-air-vec-from-loop (v i k acc)
