@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 670 fns, 0 structs | 323 effectful]
+# [Alien pure view (python) | 761 fns, 0 structs | 331 effectful]
 # effects: sys-exec=117, spawn=13, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -59,6 +59,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -837,7 +838,7 @@ def xat_first_err(errs):
     else:
         return head(errs)
 
-# Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
+# Return the canonical compiler module concatenation order for assembling `src/xa_compiler_all.aln`.
 def xat_compiler_modules():
     return [
         "xa_ir_asm",
@@ -2421,7 +2422,7 @@ def xat_scan_file_defuns(txt, fname, sib_map):
     n = al_len(txt)
     return xat_scan_def_lines(txt, 0, n, fname, xat_scan_def_at(txt, 0, n, fname, sib_map))
 
-# Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+# Scan every `.aln` file of one tools directory into a map of tool defun names to detect collisions with `src/`.
 # !caps: !fs-ro
 def xat_scan_siblings_loop(parent_dir, files, sib_map, fcnt):
     if (files is None):
@@ -2438,6 +2439,26 @@ def xat_scan_siblings_loop(parent_dir, files, sib_map, fcnt):
                 return xat_scan_siblings_loop(parent_dir, tail(files), sib_map, fcnt)
         else:
             return xat_scan_siblings_loop(parent_dir, tail(files), sib_map, fcnt)
+
+# Fold xat-scan-siblings-loop over every `tools/<subdir>` shard directory (tools/cli holds the macOS compiler
+# entrypoint and tools/scripts holds standalone scripts, so both are skipped), so future tool shards are collision-checked.
+# !caps: !fs-ro
+def xat_scan_tool_subdirs_loop(tools_dir, entries, sib_map, fcnt):
+    if (entries is None):
+        return (sib_map, fcnt)
+    else:
+        e = head(entries)
+        p = xat_path_join(tools_dir, e)
+        st = (
+            None
+            if (al_equal(e, "cli") or al_equal(e, "scripts") or al_truthy(xat_startswith(e, ".")))
+            else sys_stat(p)
+        )
+        if ((not (st is None)) and al_truthy(nth(3, st))):
+            m2, c2 = xat_scan_siblings_loop(p, sys_readdir(p), sib_map, fcnt)
+            return xat_scan_tool_subdirs_loop(tools_dir, tail(entries), m2, c2)
+        else:
+            return xat_scan_tool_subdirs_loop(tools_dir, tail(entries), sib_map, fcnt)
 
 # Report any compiler `src/` definition name that collides with a `tools/*.aln` definition.
 def xat_find_collisions_loop(names, sib_map, acc):
@@ -2825,7 +2846,1254 @@ def xat_phase0_regress_lint_loop(rdir, files):
         else:
             return xat_phase0_regress_lint_loop(rdir, tail(files))
 
-# Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers.
+# Map the Phase 0 `--dir` source directory to its checkout root (`.` for a bare relative `src`).
+def xat_sl_root(dir):
+    d = al_sub(dir, 0, xat_strip_trailing_slash(dir, al_len(dir)))
+    if al_truthy(xat_contains(d, "/")):
+        return xat_dirname(d)
+    else:
+        return "."
+
+# Return the smaller of two fixnum indices.
+# local
+def xat_sl_min(a, b):
+    if (a < b):
+        return a
+    else:
+        return b
+
+# Return the next index >= i of byte b (n when absent), reusing a cached hit p that is still at or past i.
+# local
+def xat_sl_next(s, i, n, b, p):
+    if (p >= i):
+        return p
+    else:
+        q = bytes_find_byte(s, i, b)
+        if (q < 0):
+            return n
+        else:
+            return q
+
+# Recognize the shared reader's atom delimiters: whitespace, `"`, `'`, `(`, `)`, `,`, `;` and backtick.
+# local
+def xat_sl_delim_p(cc):
+    return (
+        al_bool(al_num_eq(cc, 32)) or
+        (
+            al_bool(al_num_eq(cc, 10)) or
+            (
+                al_bool(al_num_eq(cc, 9)) or
+                (
+                    al_bool(al_num_eq(cc, 13)) or
+                    (
+                        al_bool(al_num_eq(cc, 34)) or
+                        (
+                            al_bool(al_num_eq(cc, 39)) or
+                            (
+                                al_bool(al_num_eq(cc, 40)) or
+                                (
+                                    al_bool(al_num_eq(cc, 41)) or
+                                    (al_bool(al_num_eq(cc, 44)) or (al_bool(al_num_eq(cc, 59)) or al_bool(al_num_eq(cc, 96))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Count the run of backslashes ending just before index q, stopping at lo.
+# local
+def xat_sl_bs_run(s, q, lo, k):
+    if ((q > lo) and al_num_eq(al_at(s, al_wrap((q - 1))), 92)):
+        return xat_sl_bs_run(s, al_wrap((q - 1)), lo, al_wrap((k + 1)))
+    else:
+        return k
+
+# Return the index just past the closing `term` of a `"..."` or `|...|` body starting at lo; a `term` preceded by an
+# odd backslash run is escaped (the shared reader's backslash-escapes-next-byte rule). -1 when unterminated.
+# local
+def xat_sl_delim_end(s, i, lo, term):
+    q = bytes_find_byte(s, i, term)
+    if (q < 0):
+        return -1
+    elif al_num_eq((xat_sl_bs_run(s, q, lo, 0) & 1), 0):
+        return al_wrap((q + 1))
+    else:
+        return xat_sl_delim_end(s, al_wrap((q + 1)), lo, term)
+
+# Report whether a `|` at m opens a quoted symbol: only at a token start (after a delimiter, a `,@` prefix, or the
+# end le of the previous string or `|sym|` token), since the reader keeps a mid-atom `|` inside the atom.
+# local
+def xat_sl_bar_start_p(s, m, le):
+    return (
+        True
+        if al_num_eq(m, 0)
+        else (
+            True
+            if al_num_eq(m, le)
+            else al_or(
+                xat_sl_delim_p(al_at(s, al_wrap((m - 1)))),
+                lambda: (
+                    al_bool((m >= 2)) and
+                    (
+                        al_bool(al_num_eq(al_at(s, al_wrap((m - 1))), 64)) and
+                        al_bool(al_num_eq(al_at(s, al_wrap((m - 2))), 44))
+                    )
+                )
+            )
+        )
+    )
+
+# Return the index just past the `)` closing the list being skipped at the given depth, hopping between cached next
+# `(` po, `)` pc, `"` pq, `;` ps and `|` pb hits (each the first at or after the cursor, n when absent); -1 when
+# unterminated. Parens refresh only their own cache; xat-sl-skip-rare handles the reader's other tokens.
+# local
+def xat_sl_skip(s, n, depth, po, pc, pq, ps, pb, le):
+    m = xat_sl_min(xat_sl_min(xat_sl_min(po, pc), xat_sl_min(pq, ps)), pb)
+    if (m >= n):
+        return -1
+    elif al_num_eq(m, po):
+        q = bytes_find_byte(s, al_wrap((m + 1)), 40)
+        return xat_sl_skip(s, n, al_wrap((depth + 1)), (n if (q < 0) else q), pc, pq, ps, pb, le)
+    elif al_num_eq(m, pc):
+        if al_num_eq(depth, 1):
+            return al_wrap((m + 1))
+        else:
+            q = bytes_find_byte(s, al_wrap((m + 1)), 41)
+            return xat_sl_skip(s, n, al_wrap((depth - 1)), po, (n if (q < 0) else q), pq, ps, pb, le)
+    else:
+        return xat_sl_skip_rare(s, m, n, depth, po, pc, pq, ps, pb, le)
+
+# Handle a `;` comment, a `"..."` string, or a `|` (a quoted symbol only at a token start) at m inside a skipped
+# list, then resume xat-sl-skip with every stale cache refreshed past the consumed token.
+# local
+def xat_sl_skip_rare(s, m, n, depth, po, pc, pq, ps, pb, le):
+    c = al_at(s, m)
+    m1 = al_wrap((m + 1))
+    e = ((lambda nl: (-1 if (nl < 0) else al_wrap((nl + 1))))(bytes_find_byte(s, m1, 10)) if al_num_eq(c, 59) else (m1 if (al_num_eq(c, 124) and (not al_truthy(xat_sl_bar_start_p(s, m, le)))) else xat_sl_delim_end(s, m1, m1, c)))
+    if (e < 0):
+        return -1
+    else:
+        return xat_sl_skip(s, n, depth, xat_sl_next(s, e, n, 40, po), xat_sl_next(s, e, n, 41, pc), xat_sl_next(s, e, n, 34, pq), xat_sl_next(s, e, n, 59, ps), xat_sl_next(s, e, n, 124, pb), (e if (al_num_eq(c, 34) or (al_num_eq(c, 124) and (not al_num_eq(e, m1)))) else le))
+
+# Skip the rest of a list from body index i (depth 1), where le is the end of a just-read string or `|sym|` token.
+# local
+def xat_sl_skip_from(s, i, n, le):
+    return xat_sl_skip(s, n, 1, xat_sl_next(s, i, n, 40, -1), xat_sl_next(s, i, n, 41, -1), xat_sl_next(s, i, n, 34, -1), xat_sl_next(s, i, n, 59, -1), xat_sl_next(s, i, n, 124, -1), le)
+
+# Skip whitespace and `;` line comments from i, returning the next datum index (n at EOF).
+# local
+def xat_sl_ws(s, i, n):
+    j = bytes_skip_ws(s, i)
+    if ((j < n) and al_num_eq(al_at(s, j), 59)):
+        e = bytes_find_byte(s, j, 10)
+        if (e < 0):
+            return n
+        else:
+            return xat_sl_ws(s, al_wrap((e + 1)), n)
+    else:
+        return j
+
+# Return the index just past the datum at i (after any `'`, backtick, `,` or `,@` prefixes), or -1 when it is missing
+# or unterminated.
+# local
+def xat_sl_skip_datum(s, i, n):
+    j = xat_sl_ws(s, i, n)
+    if (j >= n):
+        return -1
+    else:
+        c = al_at(s, j)
+        j1 = al_wrap((j + 1))
+        if al_num_eq(c, 40):
+            return xat_sl_skip_from(s, j1, n, -1)
+        elif al_num_eq(c, 41):
+            return -1
+        elif (al_num_eq(c, 35) and (j1 < n) and al_num_eq(al_at(s, j1), 40)):
+            return xat_sl_skip_from(s, al_wrap((j + 2)), n, -1)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
+            return xat_sl_skip_datum(s, j1, n)
+        elif al_num_eq(c, 44):
+            return xat_sl_skip_datum(s, (al_wrap((j + 2)) if ((j1 < n) and al_num_eq(al_at(s, j1), 64)) else j1), n)
+        elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+            return xat_sl_delim_end(s, j1, j1, c)
+        else:
+            return bytes_scan_atom(s, j)
+
+# Read the symbol at i (bare atom or unescaped `|sym|`) as `(values text end)`; text is nil for any other datum.
+# local
+def xat_sl_token(s, i, n):
+    j = xat_sl_ws(s, i, n)
+    if (j >= n):
+        return (None, j)
+    else:
+        c = al_at(s, j)
+        if al_num_eq(c, 124):
+            ni, sv = xa_std_read_delimited(s, al_wrap((j + 1)), n, 124)
+            if (ni is None):
+                return (None, n)
+            else:
+                return (sv, ni)
+        elif al_truthy(xat_sl_delim_p(c)):
+            return (None, j)
+        else:
+            e = bytes_scan_atom(s, j)
+            return (al_sub(s, j, e), e)
+
+# Recognize the definition heads the fn cap applies to (`def`, `def-`, `defun`, `defun-local`, `defmacro`).
+# local
+def xat_sl_def_head_p(h):
+    return (
+        al_equal(h, "def") or
+        (
+            al_equal(h, "def-") or
+            (al_equal(h, "defun") or (al_equal(h, "defun-local") or al_equal(h, "defmacro")))
+        )
+    )
+
+# Return the name after a definition head, also inside a generic `(name a !e)` header, or nil.
+# local
+def xat_sl_def_name(s, i, n):
+    j = xat_sl_ws(s, i, n)
+    nm, _e = xat_sl_token(s, (al_wrap((j + 1)) if ((j < n) and al_num_eq(al_at(s, j), 40)) else j), n)
+    return nm
+
+# Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
+# type keeps its raw source text so distinct instantiations never share a scope.
+# local
+def xat_sl_impl_hdr(s, i, n):
+    j = xat_sl_ws(s, i, n)
+    if ((j >= n) or (not al_num_eq(al_at(s, j), 40))):
+        return (None, None, j)
+    else:
+        tr, te = xat_sl_token(s, al_wrap((j + 1)), n)
+        k = xat_sl_ws(s, te, n)
+        ke = (-1 if (tr is None) else xat_sl_skip_datum(s, k, n))
+        cl = (n if (ke < 0) else xat_sl_ws(s, ke, n))
+        if ((cl >= n) or (not al_num_eq(al_at(s, cl), 41))):
+            return (None, None, j)
+        else:
+            return (tr, al_sub(s, k, ke), al_wrap((cl + 1)))
+
+# Classify the list at j by its head: a definition is recorded as `(vec scope name start end)` and skipped whole (so
+# quoted templates inside it never count), `module`/`impl` bodies are walked at their allowed depth, and any other list
+# is skipped; returns `(values end acc err)`.
+# local
+def xat_sl_form(s, j, n, mode, scope, mname, acc):
+    head_2, he = xat_sl_token(s, al_wrap((j + 1)), n)
+    h = ("" if (head_2 is None) else string_downcase(head_2))
+    if al_truthy(xat_sl_def_head_p(h)):
+        e = xat_sl_skip_from(s, he, n, he)
+        if (e < 0):
+            return (n, acc, "unterminated definition")
+        else:
+            nm = xat_sl_def_name(s, he, n)
+            return (e, (acc if (nm is None) else cons([scope, string_downcase(nm), j, e], acc)), None)
+    elif (al_num_eq(mode, 0) and al_equal(h, "module")):
+        mn, me = xat_sl_token(s, he, n)
+        if (mn is None):
+            return xat_sl_skip_list(s, j, n, acc)
+        else:
+            return xat_sl_body(s, me, n, 1, format_sexp([sym("mod"), mn]), mn, acc)
+    elif ((mode < 2) and al_equal(h, "impl")):
+        tr, ty, ie = xat_sl_impl_hdr(s, he, n)
+        if (tr is None):
+            return xat_sl_skip_list(s, j, n, acc)
+        elif al_num_eq(mode, 0):
+            return xat_sl_body(s, ie, n, 2, format_sexp([sym("impl"), tr, ty]), mname, acc)
+        else:
+            return xat_sl_body(s, ie, n, 3, format_sexp([sym("mod-impl"), mname, tr, ty]), mname, acc)
+    else:
+        return xat_sl_skip_list(s, j, n, acc)
+
+# Skip the uninteresting list opening at j, returning `(values end acc err)`.
+# local
+def xat_sl_skip_list(s, j, n, acc):
+    e = xat_sl_skip_from(s, al_wrap((j + 1)), n, -1)
+    if (e < 0):
+        return (n, acc, "unterminated list")
+    else:
+        return (e, acc, None)
+
+# Walk a form sequence from i (mode 0 top level to EOF; 1 module, 2 impl, 3 module impl bodies ending at their `)`),
+# collecting definitions onto acc; returns `(values end acc err)`.
+# local
+def xat_sl_body(s, i, n, mode, scope, mname, acc):
+    j = xat_sl_ws(s, i, n)
+    if (j >= n):
+        return (n, acc, (None if al_num_eq(mode, 0) else ("unterminated " + scope + " body")))
+    else:
+        c = al_at(s, j)
+        if al_num_eq(c, 41):
+            if al_num_eq(mode, 0):
+                return (j, acc, "unbalanced ')'")
+            else:
+                return (al_wrap((j + 1)), acc, None)
+        elif al_num_eq(c, 40):
+            e, acc2, err = xat_sl_form(s, j, n, mode, scope, mname, acc)
+            if (err is None):
+                return xat_sl_body(s, e, n, mode, scope, mname, acc2)
+            else:
+                return (j, acc2, err)
+        else:
+            e = xat_sl_skip_datum(s, j, n)
+            if (e < 0):
+                return (j, acc, "unterminated datum")
+            else:
+                return xat_sl_body(s, e, n, mode, scope, mname, acc)
+
+# Count LF bytes in s[i, lim) by hopping between hits, accumulating onto acc.
+# local
+def xat_sl_count_nl(s, i, lim, acc):
+    q = bytes_find_byte(s, i, 10)
+    if ((q < 0) or (q >= lim)):
+        return acc
+    else:
+        return xat_sl_count_nl(s, al_wrap((q + 1)), lim, al_wrap((acc + 1)))
+
+# Physical line count with `wc -l` semantics plus one for a non-empty final line lacking its LF.
+def xat_sl_loc(s):
+    n = al_len(s)
+    k = xat_sl_count_nl(s, 0, n, 0)
+    if ((n > 0) and (not al_num_eq(al_at(s, al_wrap((n - 1))), 10))):
+        return al_wrap((k + 1))
+    else:
+        return k
+
+# Scan one source text into `(values defs err)` with defs in source order, skipping a line-0 `#!` like the reader.
+def xat_sl_scan_defs(s):
+    n = al_len(s)
+    e0 = (bytes_find_byte(s, 0, 10) if ((n >= 2) and al_truthy(string_eq_at(s, 0, "#!"))) else 0)
+    i0 = (n if (e0 < 0) else e0)
+    e, acc, err = xat_sl_body(s, i0, n, 0, "top", "", None)
+    return (reverse(acc), (
+        None
+        if (err is None)
+        else (err + " near line " + str(al_wrap((xat_sl_count_nl(s, 0, xat_sl_min(e, n), 0) + 1))))
+    ))
+
+# Attach line facts to ordered definitions with one forward LF cursor: each becomes `(vec scope name line span w)`,
+# where w is the docblock waiver state (0, 1, or an error string) when wok says the text has a waiver marker.
+# local
+def xat_sl_spans(s, defs, pos, line, wok, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        st = d[2]
+        cl = al_wrap((d[3] - 1))
+        l1 = xat_sl_count_nl(s, pos, st, line)
+        l2 = xat_sl_count_nl(s, st, cl, l1)
+        return xat_sl_spans(s, tail(defs), cl, l2, wok, cons(
+            [
+                d[0],
+                d[1],
+                al_wrap((l1 + 1)),
+                al_wrap((al_wrap((l2 - l1)) + 1)),
+                (xat_sl_waiver(s, st) if al_truthy(wok) else 0)
+            ],
+            acc
+        ))
+
+# Pure per-file facts for the lint fold (run in parallel): `(vec path loc scan-err defs)` with spanned definitions.
+# local
+def xat_sl_file_facts(src):
+    path = head(src)
+    s = tail(src)
+    loc = xat_sl_loc(s)
+    defs, err = xat_sl_scan_defs(s)
+    if (err is None):
+        return [path, loc, None, xat_sl_spans(s, defs, 0, 0, xat_contains(s, "lint:allow-long-fn"), None)]
+    else:
+        return [path, loc, err, None]
+
+# Return the index of the first byte of the line containing p.
+# local
+def xat_sl_line_start(s, p):
+    if (p <= 0):
+        return 0
+    elif al_num_eq(al_at(s, al_wrap((p - 1))), 10):
+        return p
+    else:
+        return xat_sl_line_start(s, al_wrap((p - 1)))
+
+# Report whether s[i, j) holds only spaces and tabs.
+# local
+def xat_sl_blank_p(s, i, j):
+    if (i >= j):
+        return True
+    elif (al_num_eq(al_at(s, i), 32) or al_num_eq(al_at(s, i), 9)):
+        return xat_sl_blank_p(s, al_wrap((i + 1)), j)
+    else:
+        return None
+
+# Walk the contiguous `;;` docblock ending just above line start ls (a blank or code line ends it); returns found
+# (0 none, 1 waived) or an error string for a waiver marker without a reason.
+# local
+def xat_sl_doc_waiver(s, ls, found):
+    if (ls <= 0):
+        return found
+    else:
+        ps = xat_sl_line_start(s, al_wrap((ls - 1)))
+        ln = xat_trim(al_sub(s, ps, al_wrap((ls - 1))))
+        if (not al_truthy(xat_startswith(ln, ";;"))):
+            return found
+        elif al_truthy(xat_startswith(ln, ";; lint:allow-long-fn")):
+            rest = al_sub(ln, 21, al_len(ln))
+            if (al_equal(xat_trim(rest), "") or (not al_truthy(xat_is_ws_cc(al_at(rest, 0))))):
+                return "`;; lint:allow-long-fn` waiver needs a non-empty reason"
+            else:
+                return xat_sl_doc_waiver(s, ps, 1)
+        else:
+            return xat_sl_doc_waiver(s, ps, found)
+
+# Waiver state of the definition starting at p: its `(` must lead its line so the adjacent docblock attaches.
+# local
+def xat_sl_waiver(s, p):
+    ls = xat_sl_line_start(s, p)
+    if al_truthy(xat_sl_blank_p(s, ls, p)):
+        return xat_sl_doc_waiver(s, ls, 0)
+    else:
+        return 0
+
+# File LOC cap for a repo-relative path: 2,000 under lib/, 3,000 under src/ and tools/.
+# local
+def xat_sl_file_cap(p):
+    if al_truthy(xat_startswith(p, "lib/")):
+        return 2000
+    else:
+        return 3000
+
+# Report whether a ratchet path is canonical: relative, `.aln`, under src/, tools/ or lib/, with no `./`, `..` or `//`.
+# local
+def xat_sl_canon_path_p(p):
+    return (
+        (
+            (
+                (
+                    (
+                        al_bool((not al_truthy(xat_contains(p, "//")))) and
+                        (
+                            al_bool((not al_truthy(xat_contains(p, "/./")))) and
+                            al_bool((not al_truthy(xat_contains(p, ".."))))
+                        )
+                    )
+                    if al_truthy(al_or(
+                        xat_startswith(p, "src/"),
+                        lambda: al_or(xat_startswith(p, "tools/"), lambda: xat_startswith(p, "lib/"))
+                    ))
+                    else None
+                )
+                if al_truthy(xat_endswith(p, ".aln"))
+                else None
+            )
+            if (al_len(p) > 4)
+            else None
+        )
+        if stringp(p)
+        else None
+    )
+
+# Report whether every element of a proper list is a string.
+# local
+def xat_sl_all_str_p(xs):
+    if (xs is None):
+        return True
+    elif (pairp(xs) and stringp(head(xs))):
+        return xat_sl_all_str_p(tail(xs))
+    else:
+        return None
+
+# Validate a ratchet scope datum (`top`, `(mod M)`, `(impl T Ty)`, `(mod-impl M T Ty)`, string fields) and return its
+# canonical printed text (the same text the scanner builds), or nil.
+# local
+def xat_sl_scope_text(sc):
+    if symbolp(sc):
+        if al_equal(str(sc), "top"):
+            return "top"
+        else:
+            return None
+    elif (pairp(sc) and symbolp(head(sc)) and al_truthy(xat_sl_all_str_p(tail(sc)))):
+        h = str(head(sc))
+        k = xat_list_len(tail(sc))
+        if ((al_equal(h, "mod") and al_num_eq(k, 1)) or
+            (al_equal(h, "impl") and al_num_eq(k, 2)) or
+            (al_equal(h, "mod-impl") and al_num_eq(k, 3))):
+            return format_sexp(sc)
+        else:
+            return None
+    else:
+        return None
+
+# Report whether x is an integer limit in (lo, 10^9].
+# local
+def xat_sl_limit_p(x, lo):
+    return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x > lo)) and al_bool((x <= 1000000000)))))
+
+# Join the path, scope text and lowercase name of a definition into its ratchet map key.
+# local
+def xat_sl_key(path, scope, name):
+    return (path + "\t" + scope + "\t" + name)
+
+# Validate `(files ...)` entries `("path" ceiling)` into `(values err fmap order)`, rejecting non-canonical paths,
+# duplicates and ceilings that do not exceed the path's file cap.
+# local
+def xat_sl_parse_files(es, fmap, order):
+    if (es is None):
+        return (None, fmap, reverse(order))
+    else:
+        e = head(es)
+        txt = format_sexp(e)
+        ok = (
+            (
+                (xat_sl_limit_p(nth(1, e), 0) if al_truthy(xat_sl_canon_path_p(head(e))) else None)
+                if al_num_eq(xat_list_len(e), 2)
+                else None
+            )
+            if pairp(e)
+            else None
+        )
+        if (not al_truthy(ok)):
+            return (("bad (files ...) entry " + txt + " (want (\"<canonical path>\" <positive ceiling>))"), fmap, order)
+        elif (head(e) in fmap):
+            return (("duplicate (files ...) entry " + txt), fmap, order)
+        elif (nth(1, e) <= xat_sl_file_cap(head(e))):
+            return (("(files ...) entry " + txt + " is within the " + str(xat_sl_file_cap(head(e))) + "-LOC cap; remove it"), fmap, order)
+        else:
+            return xat_sl_parse_files(tail(es), map_put(fmap, head(e), nth(1, e)), cons(head(e), order))
+
+# Validate `(funcs ...)` entries `("path" scope "name" ceiling)` into `(values err fnmap order)`, rejecting bad scopes,
+# non-lowercase names, duplicate keys and ceilings that do not exceed the 150-LOC fn cap.
+# local
+def xat_sl_parse_funcs(es, fnmap, order):
+    if (es is None):
+        return (None, fnmap, reverse(order))
+    else:
+        e = head(es)
+        txt = format_sexp(e)
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (xat_sl_limit_p(nth(3, e), 0) if al_equal(nth(2, e), string_downcase(nth(2, e))) else None)
+                                if (al_len(nth(2, e)) > 0)
+                                else None
+                            )
+                            if stringp(nth(2, e))
+                            else None
+                        )
+                        if (not (xat_sl_scope_text(nth(1, e)) is None))
+                        else None
+                    )
+                    if al_truthy(xat_sl_canon_path_p(head(e)))
+                    else None
+                )
+                if al_num_eq(xat_list_len(e), 4)
+                else None
+            )
+            if pairp(e)
+            else None
+        )
+        key = (xat_sl_key(head(e), xat_sl_scope_text(nth(1, e)), nth(2, e)) if al_truthy(ok) else "")
+        if (not al_truthy(ok)):
+            return (("bad (funcs ...) entry " + txt + " (want (\"<canonical path>\" <scope> \"<lowercase name>\" <ceiling>))"), fnmap, order)
+        elif (key in fnmap):
+            return (("duplicate (funcs ...) entry " + txt), fnmap, order)
+        elif (nth(3, e) <= 150):
+            return (("(funcs ...) entry " + txt + " is within the 150-LOC fn cap; remove it"), fnmap, order)
+        else:
+            return xat_sl_parse_funcs(tail(es), map_put(fnmap, key, nth(3, e)), cons([key, txt, nth(3, e), head(e)], order))
+
+# Report whether form f is a list headed by the symbol named h.
+# local
+def xat_sl_head_p(f, h):
+    return (pairp(f) and (symbolp(head(f)) and al_equal(str(head(f)), h)))
+
+# Parse and validate tools/size_ratchet.sexp text into a state map (`max-waivers`, `fmap`, `forder`, `fnmap`,
+# `fnorder`) or an error string, enforcing the exact `(size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...))`
+# shape with the fixed caps.
+def xat_sl_parse_ratchet(txt):
+    r = xa_std_parse_lisp_try(txt)
+    if (not al_eq(r[0], sym("ok"))):
+        return ("tools/size_ratchet.sexp: unreadable: " + r[1])
+    else:
+        forms = r[1]
+        f = (head(forms) if (pairp(forms) and (tail(forms) is None)) else None)
+        ok = (
+            (
+                (
+                    (
+                        (xat_sl_head_p(nth(4, f), "funcs") if al_truthy(xat_sl_head_p(nth(3, f), "files")) else None)
+                        if al_truthy(xat_sl_head_p(nth(2, f), "max-waivers"))
+                        else None
+                    )
+                    if al_truthy(xat_sl_head_p(nth(1, f), "caps"))
+                    else None
+                )
+                if al_num_eq(xat_list_len(f), 5)
+                else None
+            )
+            if al_truthy(xat_sl_head_p(f, "size-ratchet"))
+            else None
+        )
+        mw = (nth(2, f) if al_truthy(ok) else None)
+        if (not al_truthy(ok)):
+            return "tools/size_ratchet.sexp: want exactly one (size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...)) form"
+        elif (not al_equal(format_sexp(nth(1, f)), "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))")):
+            return "tools/size_ratchet.sexp: (caps ...) must stay exactly (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"
+        elif (not (al_num_eq(xat_list_len(mw), 2) and al_truthy(xat_sl_limit_p(nth(1, mw), -1)))):
+            return "tools/size_ratchet.sexp: want (max-waivers <non-negative integer>)"
+        else:
+            e1, fmap, forder = xat_sl_parse_files(tail(nth(3, f)), {}, None)
+            e2, fnmap, fnorder = (xat_sl_parse_funcs(tail(nth(4, f)), {}, None) if (e1 is None) else (None, None, None))
+            if (not (e1 is None)):
+                return ("tools/size_ratchet.sexp: " + e1)
+            elif (not (e2 is None)):
+                return ("tools/size_ratchet.sexp: " + e2)
+            else:
+                m = map_put({}, "max-waivers", nth(1, mw))
+                m_2 = map_put(m, "fmap", fmap)
+                m_3 = map_put(m_2, "forder", forder)
+                m_4 = map_put(m_3, "fnmap", fnmap)
+                return map_put(m_4, "fnorder", fnorder)
+
+# Push one violation onto the lint state's error list.
+# local
+def xat_sl_err(st, msg):
+    return map_put(st, "errs", cons(msg, st.get("errs")))
+
+# Check one definition: waiver accounting, ratcheted keys (max span recorded for the final pass, looked up only in
+# files with funcs entries) and the fn cap.
+# local
+def xat_sl_check_def(st, path, d, rat):
+    scope = d[0]
+    nm = d[1]
+    span = d[3]
+    wr = d[4]
+    w = (0 if stringp(wr) else wr)
+    key = (xat_sl_key(path, scope, nm) if al_truthy(rat) else "")
+    st_2 = (map_put(st, "waivers", al_wrap((st.get("waivers") + 1))) if al_num_eq(w, 1) else st)
+    if stringp(wr):
+        return xat_sl_err(st_2, (path + ":" + str(d[2]) + " " + scope + " \"" + nm + "\": " + wr))
+    elif (al_truthy(rat) and (key in st_2.get("fnmap"))):
+        fs = st_2.get("fspan")
+        return map_put(st_2, "fspan", map_put(fs, key, (-1 if al_num_eq(w, 1) else (xat_sl_max_span(fs.get(key), span) if (key in fs) else span))))
+    elif ((span > 150) and al_num_eq(w, 0)):
+        return xat_sl_err(st_2, (path + ":" + str(d[2]) + " " + scope + " \"" + nm + "\": " + str(span) + " LOC exceeds the 150-LOC fn cap (decompose it into named helpers;" + " tools/size_ratchet.sexp admits no new exemptions)"))
+    else:
+        return st_2
+
+# Combine two recorded spans for a duplicated key, keeping the waiver sentinel -1 sticky.
+# local
+def xat_sl_max_span(a, b):
+    if (a < 0):
+        return a
+    elif (a > b):
+        return a
+    else:
+        return b
+
+# Fold xat-sl-check-def over a file's definitions.
+# local
+def xat_sl_check_defs(st, path, ds, rat):
+    if (ds is None):
+        return st
+    else:
+        return xat_sl_check_defs(xat_sl_check_def(st, path, head(ds), rat), path, tail(ds), rat)
+
+# Fold one file's facts: record ratcheted file LOC, flag new over-cap files and scan errors, then check definitions.
+# local
+def xat_sl_check_file(st, f):
+    path = f[0]
+    loc = f[1]
+    cap = xat_sl_file_cap(path)
+    st_2 = map_put(st, "nfiles", al_wrap((st.get("nfiles") + 1)))
+    st_3 = (map_put(st_2, "floc", map_put(st_2.get("floc"), path, loc)) if (path in st_2.get("fmap")) else (xat_sl_err(st_2, (path + ": " + str(loc) + " LOC exceeds the " + str(cap) + "-LOC file cap (split it; tools/size_ratchet.sexp admits no new exemptions)")) if (loc > cap) else st_2))
+    if (not (f[2] is None)):
+        return xat_sl_err(st_3, (path + ": size-lint scanner: " + f[2]))
+    else:
+        return xat_sl_check_defs(map_put(st_3, "ndefs", al_wrap((st_3.get("ndefs") + xat_list_len(f[3])))), path, f[3], al_bool((path in st_3.get("fnpaths"))))
+
+# Final pass over `(files ...)` entries in ratchet order: stale, now-under-cap, and over-ceiling checks.
+# local
+def xat_sl_final_files(st, ps):
+    if (ps is None):
+        return st
+    else:
+        p = head(ps)
+        c = st.get("fmap").get(p)
+        cap = xat_sl_file_cap(p)
+        fl = st.get("floc")
+        st_2 = (xat_sl_err(st, ("stale tools/size_ratchet.sexp (files ...) entry " + p + ": file not found; remove it")) if (not (p in fl)) else (xat_sl_err(st, (p + ": " + str(fl.get(p)) + " LOC is now within the " + str(cap) + "-LOC cap; remove its (files ...) entry from tools/size_ratchet.sexp")) if (fl.get(p) <= cap) else (xat_sl_err(st, (p + ": " + str(fl.get(p)) + " LOC exceeds its tools/size_ratchet.sexp ceiling " + str(c) + " (ceilings only ratchet down)")) if (fl.get(p) > c) else st)))
+        return xat_sl_final_files(st_2, tail(ps))
+
+# Final pass over `(funcs ...)` entries in ratchet order: stale, waived, now-under-cap, and over-ceiling checks.
+# local
+def xat_sl_final_funcs(st, es):
+    if (es is None):
+        return st
+    else:
+        e = head(es)
+        key = e[0]
+        txt = e[1]
+        c = e[2]
+        fs = st.get("fspan")
+        sp = (fs.get(key) if (key in fs) else 0)
+        st_2 = (xat_sl_err(st, ("stale tools/size_ratchet.sexp (funcs ...) entry " + txt + ": definition not found; remove it")) if (not (key in fs)) else (xat_sl_err(st, (txt + ": waived definition must not also have a (funcs ...) entry")) if (sp < 0) else (xat_sl_err(st, (txt + ": " + str(sp) + " LOC is now within the 150-LOC fn cap;" + " remove its (funcs ...) entry from tools/size_ratchet.sexp")) if (sp <= 150) else (xat_sl_err(st, (txt + ": " + str(sp) + " LOC exceeds its tools/size_ratchet.sexp ceiling " + str(c) + " (ceilings only ratchet down)")) if (sp > c) else st))))
+        return xat_sl_final_funcs(st_2, tail(es))
+
+# Fold xat-sl-check-file over the facts list in source order.
+# local
+def xat_sl_check_files(st, fs):
+    if (fs is None):
+        return st
+    else:
+        return xat_sl_check_files(xat_sl_check_file(st, head(fs)), tail(fs))
+
+# Insert an `(idx size . src)` item into a list kept in descending size order.
+# local
+def xat_sl_ins_desc(x, xs, acc):
+    if ((xs is None) or (head(tail(x)) >= head(tail(head(xs))))):
+        return xat_rev_prepend(acc, cons(x, xs))
+    else:
+        return xat_sl_ins_desc(x, tail(xs), cons(head(xs), acc))
+
+# Tag each source with its index and byte size, sorted largest first for longest-processing-time packing.
+# local
+def xat_sl_by_size(srcs, i, acc):
+    if (srcs is None):
+        return acc
+    else:
+        return xat_sl_by_size(tail(srcs), al_wrap((i + 1)), xat_sl_ins_desc(cons(i, cons(al_len(tail(head(srcs))), head(srcs))), acc, None))
+
+# Add item x to the least-loaded `(load . items)` group (first on ties), rebuilding the group list.
+# local
+def xat_sl_add_min(gs, x):
+    lo = xat_sl_min_load(gs, head(head(gs)))
+    return xat_sl_add_at(gs, x, lo, None)
+
+# Return the smallest group load.
+# local
+def xat_sl_min_load(gs, m):
+    if (gs is None):
+        return m
+    else:
+        return xat_sl_min_load(tail(gs), xat_sl_min(m, head(head(gs))))
+
+# Put x into the first group whose load equals lo.
+# local
+def xat_sl_add_at(gs, x, lo, acc):
+    g = head(gs)
+    if al_num_eq(head(g), lo):
+        return xat_rev_prepend(acc, cons(cons(al_wrap((lo + head(tail(x)))), cons(x, tail(g))), tail(gs)))
+    else:
+        return xat_sl_add_at(tail(gs), x, lo, cons(g, acc))
+
+# Pack size-sorted items greedily into the least-loaded group.
+# local
+def xat_sl_pack(items, gs):
+    if (items is None):
+        return gs
+    else:
+        return xat_sl_pack(tail(items), xat_sl_add_min(gs, head(items)))
+
+# Pure worker: facts for one packed group as `(idx . facts)` pairs.
+# local
+def xat_sl_group_facts(g):
+    return xat_sl_group_facts_loop(tail(g), None)
+
+# Accumulate `(idx . facts)` for each `(idx size . src)` item of a group.
+# local
+def xat_sl_group_facts_loop(items, acc):
+    if (items is None):
+        return acc
+    else:
+        x = head(items)
+        return xat_sl_group_facts_loop(tail(items), cons(cons(head(x), xat_sl_file_facts(tail(tail(x)))), acc))
+
+# Index every `(idx . facts)` pair of every group result into one map.
+# local
+def xat_sl_index_facts(rs, i, m):
+    if (i >= al_len(rs)):
+        return m
+    else:
+        return xat_sl_index_facts(rs, al_wrap((i + 1)), xat_sl_index_pairs(al_vec_ref(rs, i), m))
+
+# Insert a group's `(idx . facts)` pairs into the index map.
+# local
+def xat_sl_index_pairs(ps, m):
+    if (ps is None):
+        return m
+    else:
+        return xat_sl_index_pairs(tail(ps), map_put(m, head(head(ps)), tail(head(ps))))
+
+# Rebuild the facts list in source order from the index map.
+# local
+def xat_sl_facts_in_order(m, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xat_sl_facts_in_order(m, al_wrap((i - 1)), cons(m.get(i), acc))
+
+# Compute per-file facts in parallel: files are packed largest first into 32 byte-balanced groups (pmap-vec splits
+# its input into contiguous chunks, so one group per chunk keeps the critical path near the largest file).
+# local
+def xat_sl_facts_par(srcs):
+    n = xat_list_len(srcs)
+    gs = xat_sl_pack(xat_sl_by_size(srcs, 0, None), xat_sl_rep_list(cons(0, None), 32, None))
+    rs = pmap_vec(xat_sl_group_facts, vec(*gs))
+    return xat_sl_facts_in_order(xat_sl_index_facts(rs, 0, {}), al_wrap((n - 1)), None)
+
+# Build a list of k copies of x.
+# local
+def xat_sl_rep_list(x, k, acc):
+    if (k <= 0):
+        return acc
+    else:
+        return xat_sl_rep_list(x, al_wrap((k - 1)), cons(x, acc))
+
+# Collect the set of paths that own at least one `(funcs ...)` entry.
+# local
+def xat_sl_fn_paths(es, m):
+    if (es is None):
+        return m
+    else:
+        return xat_sl_fn_paths(tail(es), map_put(m, head(es)[3], True))
+
+# Pure size-lint core over ratchet text and `(path . text)` sources: returns the final state map whose "errs" holds
+# every violation in order (empty when the tree conforms), or a ratchet schema error string.
+def xat_sl_check(rtxt, srcs):
+    st0 = xat_sl_parse_ratchet(rtxt)
+    if stringp(st0):
+        return st0
+    else:
+        st = map_put(map_put(map_put(st0, "errs", None), "floc", {}), "fspan", {})
+        st_2 = map_put(map_put(map_put(st, "waivers", 0), "nfiles", 0), "ndefs", 0)
+        st_3 = map_put(st_2, "fnpaths", xat_sl_fn_paths(st_2.get("fnorder"), {}))
+        st_4 = xat_sl_check_files(st_3, xat_sl_facts_par(srcs))
+        st_5 = xat_sl_final_files(st_4, st_4.get("forder"))
+        st_6 = xat_sl_final_funcs(st_5, st_5.get("fnorder"))
+        st_7 = (
+            xat_sl_err(st_6, (str(st_6.get("waivers")) + " `;; lint:allow-long-fn` waivers exceed (max-waivers " + str(st_6.get("max-waivers")) + ") in tools/size_ratchet.sexp"))
+            if (st_6.get("waivers") > st_6.get("max-waivers"))
+            else st_6
+        )
+        return map_put(st_7, "errs", reverse(st_7.get("errs")))
+
+# Return the violation list of a lint result (a schema error string becomes a one-element list).
+def xat_sl_errs(res):
+    if stringp(res):
+        return [res]
+    else:
+        return res.get("errs")
+
+# Take at most k leading elements of a list.
+# local
+def xat_sl_take(xs, k, acc):
+    if ((xs is None) or (k <= 0)):
+        return reverse(acc)
+    else:
+        return xat_sl_take(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
+
+# Report whether a path names a generated compiler source exempt from the size policy.
+# local
+def xat_sl_generated_p(p):
+    return (
+        True
+        if al_equal(p, "src/xa_compiler_all.aln")
+        else xat_startswith(p, "src/xa_air_rt_x64_tmpl_")
+    )
+
+# Split directory entries into `prefix/name` regular `.aln` files (minus generated ones) and visible subdirectory names.
+# local
+# !caps: !fs-ro
+def xat_sl_ls(dir, prefix, ents, files, dirs):
+    if (ents is None):
+        return (files, dirs)
+    else:
+        e = head(ents)
+        st = (None if al_truthy(xat_startswith(e, ".")) else sys_stat(xat_path_join(dir, e)))
+        if (st is None):
+            return xat_sl_ls(dir, prefix, tail(ents), files, dirs)
+        elif al_truthy(nth(3, st)):
+            return xat_sl_ls(dir, prefix, tail(ents), files, cons(e, dirs))
+        elif (al_truthy(xat_endswith(e, ".aln")) and (not al_truthy(xat_sl_generated_p((prefix + e))))):
+            return xat_sl_ls(dir, prefix, tail(ents), cons((prefix + e), files), dirs)
+        else:
+            return xat_sl_ls(dir, prefix, tail(ents), files, dirs)
+
+# Prefix each name with `pfx`, skipping the name `skip`.
+# local
+def xat_sl_prefix_all(pfx, names, skip, acc):
+    if (names is None):
+        return acc
+    elif al_equal(head(names), skip):
+        return xat_sl_prefix_all(pfx, tail(names), skip, acc)
+    else:
+        return xat_sl_prefix_all(pfx, tail(names), skip, cons((pfx + head(names)), acc))
+
+# Collect `.aln` files of each pending repo-relative directory; deep walks recurse into subdirectories, and a top-level
+# `tools` walk descends one level (except tools/cli, the macOS compiler entrypoint).
+# local
+# !caps: !fs-ro
+def xat_sl_walk(root, pend, deep, acc):
+    if (pend is None):
+        return acc
+    else:
+        rel = head(pend)
+        abs_2 = xat_path_join(root, rel)
+        if (not al_truthy(xat_stat_exists(abs_2))):
+            return xat_sl_walk(root, tail(pend), deep, acc)
+        else:
+            fs, ds = xat_sl_ls(abs_2, (rel + "/"), sys_readdir(abs_2), None, None)
+            more = (xat_sl_prefix_all((rel + "/"), ds, "", None) if al_truthy(deep) else (xat_sl_prefix_all("tools/", ds, "cli", None) if al_equal(rel, "tools") else None))
+            return xat_sl_walk(root, xat_append_list(more, tail(pend)), deep, xat_append_list(fs, acc))
+
+# Discover every hand-written policy-scoped `.aln` file (src/, tools/ one level deep, lib/ recursively), sorted.
+# !caps: !fs-ro
+def xat_sl_discover(root):
+    return xat_sort_strs(xat_append_list(xat_sl_walk(root, ["src", "tools"], None, None), xat_sl_walk(root, ["lib"], True, None)))
+
+# Read each repo-relative path into a `(path . text)` pair, preserving order.
+# local
+# !caps: !fs-ro
+def xat_sl_read_all(root, rels, acc):
+    if (rels is None):
+        return reverse(acc)
+    else:
+        return xat_sl_read_all(root, tail(rels), cons(cons(head(rels), read_file(xat_path_join(root, head(rels)))), acc))
+
+# Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
+# definition conforms to tools/size_ratchet.sexp (or the checkout has no ratchet), else a summary of the violations.
+# !caps: !fs-ro
+def xat_phase0_size_lint(root):
+    rp = xat_path_join(root, "tools/size_ratchet.sexp")
+    if (not al_truthy(xat_stat_exists(rp))):
+        return None
+    else:
+        errs = xat_sl_errs(xat_sl_check(read_file(rp), xat_sl_read_all(root, xat_sl_discover(root), None)))
+        if (errs is None):
+            return None
+        else:
+            return (str(xat_list_len(errs)) + " violation(s): " + string_join(xat_sl_take(errs, 8, None), "; ") + ("; ..." if (xat_list_len(errs) > 8) else ""))
+
+# Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
+# local
+def xat_ms_stem(p):
+    a = (al_sub(p, 4, al_len(p)) if al_truthy(xat_startswith(p, "src/")) else p)
+    if al_truthy(xat_endswith(a, ".aln")):
+        return al_sub(a, 0, al_wrap((al_len(a) - 4)))
+    else:
+        return a
+
+# Map module paths to stems, adding an `xa_` prefix to bare Makefile names.
+# local
+def xat_ms_stems(ps, pfx, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xat_ms_stems(tail(ps), pfx, (acc if al_equal(head(ps), "") else cons((pfx + xat_ms_stem(head(ps))), acc)))
+
+# Split text on single spaces into non-empty words.
+# local
+def xat_ms_words(s, i, n, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        q = bytes_find_byte(s, i, 32)
+        e = (n if ((q < 0) or (q > n)) else q)
+        return xat_ms_words(s, al_wrap((e + 1)), n, (cons(al_sub(s, i, e), acc) if (e > i) else acc))
+
+# Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)`, or nil.
+# local
+def xat_ms_makefile_mods(txt):
+    pat = "\nCOMPILER_MODULES := $(addprefix src/xa_,"
+    p = string_find(txt, pat, 0)
+    if (p < 0):
+        return None
+    else:
+        st = al_wrap((p + al_len(pat)))
+        en = bytes_find_byte(txt, st, 41)
+        nl = bytes_find_byte(txt, st, 10)
+        if ((en < 0) or ((nl >= 0) and (nl < en))):
+            return None
+        else:
+            return xat_ms_stems(xat_ms_words(txt, st, en, None), "xa_", None)
+
+# Return the ordered module stems listed by the top-level `(def name ...)` in a source text, or nil when absent.
+# local
+def xat_ms_def_mods(txt, name):
+    p = string_find(txt, ("\n(def " + name + " "), 0)
+    if (p < 0):
+        return None
+    else:
+        e = xat_sl_skip_from(txt, al_wrap((p + 2)), al_len(txt), -1)
+        if (e < 0):
+            return None
+        else:
+            r = xa_std_parse_lisp_try(al_sub(txt, al_wrap((p + 1)), e))
+            if al_eq(r[0], sym("ok")):
+                return xat_ms_stems(reverse(xat_collect_strs(head(r[1]), None)), "", None)
+            else:
+                return None
+
+# Describe the first ordered difference between two module lists, or nil when equal.
+# local
+def xat_ms_diff(a, b, k):
+    if ((a is None) and (b is None)):
+        return None
+    elif (a is None):
+        return ("extra module " + head(b) + " at position " + str(k))
+    elif (b is None):
+        return ("missing module " + head(a) + " at position " + str(k))
+    elif al_equal(head(a), head(b)):
+        return xat_ms_diff(tail(a), tail(b), al_wrap((k + 1)))
+    else:
+        return ("position " + str(k) + ": Makefile has " + head(a) + " but found " + head(b))
+
+# Check each `(rel-path . def-name)` list source against the Makefile order, returning the first mismatch.
+# local
+# !caps: !fs-ro
+def xat_ms_check_all(root, want, srcs):
+    if (srcs is None):
+        return None
+    else:
+        rel = head(head(srcs))
+        p = xat_path_join(root, rel)
+        got = (xat_ms_def_mods(read_file(p), tail(head(srcs))) if al_truthy(xat_stat_exists(p)) else None)
+        d = ("list not found" if (got is None) else xat_ms_diff(want, got, 0))
+        if (d is None):
+            return xat_ms_check_all(root, want, tail(srcs))
+        else:
+            return (rel + " (" + tail(head(srcs)) + "): " + d)
+
+# Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
+# xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
+# !caps: !fs-ro
+def xat_phase0_modlist_sync(root):
+    mk = xat_path_join(root, "Makefile")
+    if (not al_truthy(xat_stat_exists(mk))):
+        return None
+    else:
+        want = xat_ms_makefile_mods(read_file(mk))
+        self = (None if (want is None) else xat_ms_diff(want, xat_compiler_modules(), 0))
+        if (want is None):
+            return "Makefile: single-line COMPILER_MODULES := $(addprefix src/xa_,...) not found"
+        elif (not (self is None)):
+            return ("tools/xa_self_test.aln (xat-compiler-modules): " + self)
+        else:
+            return xat_ms_check_all(root, want, [
+                cons("tools/xa_cli.aln", "xac-compiler-modules"),
+                cons("tools/xa_run_tests.aln", "xrt-compiler-modules"),
+                cons("tests/run_air_m5b_selftest.aln", "compiler-module-paths"),
+                cons("tests/run_alien_s_num_selftest.aln", "compiler-modules")
+            ])
+
+# Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
+# local
+def xat_sl_rt(maxw, files, funcs):
+    return ("(size-ratchet\n  (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))\n  (max-waivers " + str(maxw) + ")\n  (files" + files + ")\n  (funcs" + funcs + "))\n")
+
+# Repeat a string k times.
+# local
+def xat_sl_rep(s, k, acc):
+    if (k <= 0):
+        return string_join(acc, "")
+    else:
+        return xat_sl_rep(s, al_wrap((k - 1)), cons(s, acc))
+
+# Build an n-line (n >= 2) `(head name () ...)` definition ending in a newline, as a lint fixture.
+# local
+def xat_sl_fake_fn(head_2, name, n):
+    return ("(" + head_2 + " " + name + " ()\n" + xat_sl_rep("  1\n", al_wrap((n - 2)), None) + "  0)\n")
+
+# Report whether any string in xs contains needle.
+# local
+def xat_sl_any_has(xs, needle):
+    if (xs is None):
+        return None
+    elif al_truthy(xat_contains(head(xs), needle)):
+        return True
+    else:
+        return xat_sl_any_has(tail(xs), needle)
+
+# Run one lint fixture: a nil needle demands zero violations, otherwise some violation must contain needle.
+# local
+def xat_sl_expect(label, rtxt, srcs, needle):
+    errs = xat_sl_errs(xat_sl_check(rtxt, srcs))
+    if (needle is None):
+        if (errs is None):
+            return None
+        else:
+            return (label + ": unexpected violation: " + head(errs))
+    elif al_truthy(xat_sl_any_has(errs, needle)):
+        return None
+    else:
+        return (label + ": expected a violation containing '" + needle + "', got " + ("none" if (errs is None) else head(errs)))
+
+# Ratchet schema fixtures: modified caps, unknown forms, duplicates, non-canonical paths, bad limits and scopes.
+# local
+def xat_sl_selfcheck_schema():
+    ok = [cons("src/a.aln", "(def a () 1)\n")]
+    caps = "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"
+    return xat_first_err([
+        xat_sl_expect("schema-clean", xat_sl_rt(0, "", ""), ok, None),
+        xat_sl_expect("caps-modified", "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 200)) (max-waivers 0) (files) (funcs))", ok, "(caps ...) must stay"),
+        xat_sl_expect("unknown-form", ("(size-ratchet " + caps + " (max-waivers 0) (files) (funcs) (extra 1))"), ok, "want exactly one"),
+        xat_sl_expect("second-top-form", (xat_sl_rt(0, "", "") + "(files)"), ok, "want exactly one"),
+        xat_sl_expect("bad-max-waivers", ("(size-ratchet " + caps + " (max-waivers -1) (files) (funcs))"), ok, "max-waivers <non-negative"),
+        xat_sl_expect("unreadable", "(size-ratchet", ok, "unreadable"),
+        xat_sl_expect("dup-file", xat_sl_rt(0, " (\"src/b.aln\" 3100) (\"src/b.aln\" 3200)", ""), ok, "duplicate (files"),
+        xat_sl_expect("dup-func", xat_sl_rt(0, "", " (\"src/b.aln\" top \"f\" 170) (\"src/b.aln\" top \"f\" 180)"), ok, "duplicate (funcs"),
+        xat_sl_expect("path-dot", xat_sl_rt(0, " (\"./src/b.aln\" 3100)", ""), ok, "bad (files"),
+        xat_sl_expect("path-abs", xat_sl_rt(0, " (\"/src/b.aln\" 3100)", ""), ok, "bad (files"),
+        xat_sl_expect("path-dslash", xat_sl_rt(0, " (\"src//b.aln\" 3100)", ""), ok, "bad (files"),
+        xat_sl_expect("path-dotdot", xat_sl_rt(0, " (\"src/../b.aln\" 3100)", ""), ok, "bad (files"),
+        xat_sl_expect("path-func", xat_sl_rt(0, "", " (\"tools/./x.aln\" top \"f\" 170)"), ok, "bad (funcs"),
+        xat_sl_expect("limit-zero", xat_sl_rt(0, " (\"src/b.aln\" 0)", ""), ok, "bad (files"),
+        xat_sl_expect("limit-neg", xat_sl_rt(0, "", " (\"src/b.aln\" top \"f\" -3)"), ok, "bad (funcs"),
+        xat_sl_expect("limit-float", xat_sl_rt(0, " (\"src/b.aln\" 3100.5)", ""), ok, "bad (files"),
+        xat_sl_expect("file-ceiling-at-cap", xat_sl_rt(0, " (\"src/b.aln\" 3000)", ""), ok, "-LOC cap; remove it"),
+        xat_sl_expect("lib-ceiling-at-cap", xat_sl_rt(0, " (\"lib/b.aln\" 2000)", ""), ok, "2000-LOC cap; remove it"),
+        xat_sl_expect("fn-ceiling-at-cap", xat_sl_rt(0, "", " (\"src/b.aln\" top \"f\" 150)"), ok, "fn cap; remove it"),
+        xat_sl_expect("bad-scope", xat_sl_rt(0, "", " (\"src/b.aln\" (mod) \"f\" 170)"), ok, "bad (funcs"),
+        xat_sl_expect("bad-scope-sym", xat_sl_rt(0, "", " (\"src/b.aln\" module \"f\" 170)"), ok, "bad (funcs"),
+        xat_sl_expect("upper-name", xat_sl_rt(0, "", " (\"src/b.aln\" top \"F\" 170)"), ok, "bad (funcs"),
+        xat_sl_expect("short-entry", xat_sl_rt(0, "", " (\"src/b.aln\" top 170)"), ok, "bad (funcs")
+    ])
+
+# Cap, ceiling, stale, under-cap and waiver fixtures over synthetic sources.
+# local
+def xat_sl_selfcheck_caps():
+    big = xat_sl_fake_fn("def", "xa-big", 155)
+    one = [cons("src/a.aln", ("(def a () 1)\n" + big))]
+    rt0 = xat_sl_rt(0, "", "")
+    doc = ";; Declarative opcode table.\n"
+    w_ok = (doc + ";; lint:allow-long-fn declarative opcode table\n" + big)
+    return xat_first_err([
+        xat_sl_expect("new-long-fn", rt0, one, "\"xa-big\": 155 LOC exceeds the 150-LOC fn cap"),
+        xat_sl_expect("fn-150-ok", rt0, [cons("src/a.aln", xat_sl_fake_fn("def-", "xa-ok", 150))], None),
+        xat_sl_expect("fn-ratcheted", xat_sl_rt(0, "", " (\"src/a.aln\" top \"xa-big\" 165)"), one, None),
+        xat_sl_expect("fn-over-ceiling", xat_sl_rt(0, "", " (\"src/a.aln\" top \"xa-big\" 154)"), one, "ceiling 154"),
+        xat_sl_expect("fn-under-cap", xat_sl_rt(0, "", " (\"src/a.aln\" top \"xa-big\" 165) (\"src/a.aln\" top \"a\" 160)"), one, "now within the 150-LOC fn cap"),
+        xat_sl_expect("fn-stale", xat_sl_rt(0, "", " (\"src/a.aln\" top \"xa-big\" 165) (\"src/a.aln\" top \"gone\" 160)"), one, "definition not found"),
+        xat_sl_expect("fn-wrong-scope", xat_sl_rt(0, "", " (\"src/a.aln\" (mod \"m\") \"xa-big\" 165)"), one, "definition not found"),
+        xat_sl_expect("file-stale", xat_sl_rt(0, " (\"src/gone.aln\" 3100)", ""), [cons("src/a.aln", "1\n")], "file not found"),
+        xat_sl_expect("file-under-cap", xat_sl_rt(0, " (\"src/a.aln\" 3100)", ""), [cons("src/a.aln", "1\n")], "now within the 3000-LOC cap"),
+        xat_sl_expect("lib-over-cap", rt0, [cons("lib/exp/x.aln", xat_sl_rep("1\n", 2001, None))], "2001 LOC exceeds the 2000-LOC"),
+        xat_sl_expect("lib-at-cap", rt0, [cons("lib/exp/x.aln", xat_sl_rep("1\n", 2000, None))], None),
+        xat_sl_expect("lib-ratcheted", xat_sl_rt(0, " (\"lib/exp/x.aln\" 2100)", ""), [cons("lib/exp/x.aln", xat_sl_rep("1\n", 2001, None))], None),
+        xat_sl_expect("tools-over-cap", rt0, [cons("tools/x/y.aln", (xat_sl_rep("1\n", 3000, None) + "2"))], "3001 LOC exceeds"),
+        xat_sl_expect("file-over-ceiling", xat_sl_rt(0, " (\"src/a.aln\" 3050)", ""), [cons("src/a.aln", xat_sl_rep("1\n", 3100, None))], "ceiling 3050"),
+        xat_sl_expect("waiver-ok", xat_sl_rt(1, "", ""), [cons("src/a.aln", w_ok)], None),
+        xat_sl_expect("waiver-budget", rt0, [cons("src/a.aln", w_ok)], "exceed (max-waivers 0)"),
+        xat_sl_expect("waiver-blank-line", xat_sl_rt(1, "", ""), [cons("src/a.aln", (doc + ";; lint:allow-long-fn declarative table\n\n" + big))], "150-LOC fn cap"),
+        xat_sl_expect("waiver-empty-reason", xat_sl_rt(1, "", ""), [cons("src/a.aln", (doc + ";; lint:allow-long-fn   \n" + big))], "non-empty reason"),
+        xat_sl_expect("waiver-glued", xat_sl_rt(1, "", ""), [cons("src/a.aln", (";; lint:allow-long-fnx reason\n" + big))], "non-empty reason"),
+        xat_sl_expect("waiver-and-entry", xat_sl_rt(1, "", " (\"src/a.aln\" top \"xa-big\" 165)"), [cons("src/a.aln", w_ok)], "must not also have")
+    ])
+
+# Render scanned definitions as `scope name line span` strings for exact scanner assertions.
+# local
+def xat_sl_def_strs(s):
+    defs, err = xat_sl_scan_defs(s)
+    if (not (err is None)):
+        return [("ERR " + err)]
+    else:
+        return xat_sl_def_strs_loop(xat_sl_spans(s, defs, 0, 0, None, None), None)
+
+# Accumulate the rendering of each spanned definition in order.
+# local
+def xat_sl_def_strs_loop(ds, acc):
+    if (ds is None):
+        return reverse(acc)
+    else:
+        d = head(ds)
+        return xat_sl_def_strs_loop(tail(ds), cons((d[0] + " " + d[1] + " " + str(d[2]) + " " + str(d[3])), acc))
+
+# Compare a fixture's scanned definitions with the expected renderings.
+# local
+def xat_sl_expect_defs(label, s, want):
+    got = xat_sl_def_strs(s)
+    if al_equal(got, want):
+        return None
+    else:
+        return (label + ": scanned " + format_sexp(got) + " want " + format_sexp(want))
+
+# Reader-compatibility and scope fixtures: strings, comments, `|sym|`, mid-atom bars, `#(`, quote prefixes, macro
+# templates, generic headers, and module / impl / module-impl nesting.
+# local
+def xat_sl_selfcheck_scan():
+    big = xat_sl_fake_fn("def", "xa-big", 155)
+    tricky = ("#!/usr/bin/env alien-run\n(def a () \"(def x) \\\" ) (\")\n; (def y (\n" + "(def b () '|odd ) \\| sym| x|y #(1 2 \")\") `(def w ,@(list 1)) ,@|p)|)\n" + "'(def q () 1)\n`(def r () 1)\n,(def u () 1)\n#((def v))\n\"(def s)\"\n|(def t|\n" + "(defmacro c (x)\n  `(def ,x ()\n     (def inner () 1)))\n(DEF-  Up () 1)\n" + "(def (xa-gen a !e) (x) 1)\n(defun-local |Bar Name| () 1)\n(foo (def nested () 1))\n")
+    nest = ("(module m (export xa-big)\n  (def- f () 1)\n  (impl (Ord str)\n    (def cmp (x y) 0))\n" + "  (foo (def no () 1)))\n(impl (Show (list i64))\n  (def show (x) \"s\"))\n(defun g () 2)\n")
+    rt0 = xat_sl_rt(0, "", "")
+    return xat_first_err([
+        xat_sl_expect_defs("scan-tricky", tricky, ["top a 2 1", "top b 4 1", "top c 11 3", "top up 14 1", "top xa-gen 15 1", "top bar name 16 1"]),
+        xat_sl_expect_defs("scan-nest", nest, [
+            "(mod \"m\") f 2 1",
+            "(mod-impl \"m\" \"Ord\" \"str\") cmp 4 1",
+            "(impl \"Show\" \"(list i64)\") show 7 1",
+            "top g 8 1"
+        ]),
+        xat_sl_expect_defs("scan-unterminated", "(def a ()\n  \"oops)\n", ["ERR unterminated definition near line 1"]),
+        xat_sl_expect_defs("scan-stray-close", "(def a () 1))\n", ["ERR unbalanced ')' near line 1"]),
+        xat_sl_expect("macro-template", rt0, [
+            cons(
+                "src/a.aln",
+                ("(defmacro xa-m (x)\n  `(def ,x ()\n" + xat_sl_rep("  1\n", 100, None) + "  0))\n'" + big + "`" + big + "\"" + big + "\"\n")
+            )
+        ], None),
+        xat_sl_expect("module-long", rt0, [cons("src/a.aln", ("(module m\n" + big + ")\n"))], "(mod \"m\") \"xa-big\": 155 LOC"),
+        xat_sl_expect("module-ratcheted", xat_sl_rt(0, "", " (\"src/a.aln\" (mod \"m\") \"xa-big\" 170)"), [cons("src/a.aln", ("(module m\n" + big + ")\n"))], None),
+        xat_sl_expect("impl-long", rt0, [cons("src/a.aln", ("(impl (Show i64)\n" + big + ")\n"))], "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC"),
+        xat_sl_expect("mod-impl-long", rt0, [cons("lib/a.aln", ("(module m\n  (impl (Ord str)\n" + big + "))\n"))], "(mod-impl \"m\" \"Ord\" \"str\") \"xa-big\": 155 LOC"),
+        xat_sl_expect("generic-long", rt0, [cons("tools/t.aln", xat_sl_fake_fn("def", "(xa-gen a !e)", 155))], "top \"xa-gen\": 155 LOC"),
+        xat_sl_expect("defmacro-long", rt0, [cons("tools/t.aln", xat_sl_fake_fn("defmacro", "xa-mac", 151))], "top \"xa-mac\": 151 LOC")
+    ])
+
+# Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
+def xat_phase0_size_lint_selfcheck():
+    mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n"
+    src = "x\n(def xx-mods ()\n  (list \"src/xa_ir_asm.aln\" ;; first\n        \"xa_obj_elf\"))\n"
+    return xat_first_err([
+        (
+            None
+            if al_equal([xat_sl_loc(""), xat_sl_loc("a"), xat_sl_loc("a\n"), xat_sl_loc("a\n\nb")], [0, 1, 1, 3])
+            else "xat-sl-loc disagrees with wc -l semantics"
+        ),
+        (
+            None
+            if al_equal([xat_sl_root("src"), xat_sl_root("/r/x/src/"), xat_sl_root("./src")], [".", "/r/x", "."])
+            else "xat-sl-root mis-derived the checkout root"
+        ),
+        (
+            None
+            if al_equal(xat_ms_makefile_mods(mk), ["xa_ir_asm", "xa_obj_elf"])
+            else "Makefile COMPILER_MODULES parse"
+        ),
+        (
+            None
+            if al_equal(xat_ms_def_mods(src, "xx-mods"), ["xa_ir_asm", "xa_obj_elf"])
+            else "def module-list parse"
+        ),
+        (None if (xat_ms_diff(["a", "b"], ["a", "b"], 0) is None) else "modlist diff false positive"),
+        ("modlist diff missed a reorder" if (xat_ms_diff(["a", "b"], ["b", "a"], 0) is None) else None),
+        (
+            "modlist diff missed a dropped module"
+            if (xat_ms_diff(["a", "b"], ["a"], 0) is None)
+            else None
+        ),
+        xat_sl_selfcheck_schema(),
+        xat_sl_selfcheck_caps(),
+        xat_sl_selfcheck_scan()
+    ])
+
+# Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
+# collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -2836,7 +4104,7 @@ def xat_run_phase0(cfg):
     assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None)
     existing = (read_file(all_path) if al_truthy(xat_stat_exists(all_path)) else "")
     if ((not al_equal(existing, "")) and (not al_equal(assembled, existing))):
-        return ("Phase 0: 48-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
+        return ("Phase 0: " + str(xat_list_len(xat_compiler_modules())) + "-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
     else:
         raw_forms = xa_std_parse_lisp(assembled)
         has_mac = xat_forms_has_defmacro(raw_forms)
@@ -2889,16 +4157,15 @@ def xat_run_phase0(cfg):
                 else:
                     tools_dir = (xat_path_join(parent_dir, "tools") if al_truthy(xat_contains(dir, "/")) else "tools")
                     entries = sys_readdir(tools_dir)
-                    render_dir = xat_path_join(tools_dir, "render")
-                    render_entries = sys_readdir(render_dir)
                     sib_map0, fcnt0 = xat_scan_siblings_loop(tools_dir, entries, {}, 0)
-                    sib_map, fcnt = xat_scan_siblings_loop(render_dir, render_entries, sib_map0, fcnt0)
+                    sib_map, fcnt = xat_scan_tool_subdirs_loop(tools_dir, entries, sib_map0, fcnt0)
                     dups = xat_find_collisions_loop(names, sib_map, None)
                     w12_sc = xat_phase0_wave12_selfcheck()
                     t7_sc = xat_phase0_t7_selfcheck()
                     t9a_sc = xat_phase0_t9a_selfcheck()
                     t9b_sc = xat_phase0_t9b_selfcheck()
                     t9c_sc = xat_phase0_t9c_selfcheck()
+                    sl_sc = xat_phase0_size_lint_selfcheck()
                     obj_err = (
                         None
                         if (al_truthy(dups) or
@@ -2906,7 +4173,8 @@ def xat_run_phase0(cfg):
                             al_truthy(t7_sc) or
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
-                            al_truthy(t9c_sc))
+                            al_truthy(t9c_sc) or
+                            al_truthy(sl_sc))
                         else xat_objdump_selfcheck()
                     )
                     embed_err = (
@@ -2917,6 +4185,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(sl_sc) or
                             al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
                     )
@@ -2928,10 +4197,43 @@ def xat_run_phase0(cfg):
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
                             al_truthy(t9c_sc) or
+                            al_truthy(sl_sc) or
                             al_truthy(obj_err) or
                             al_truthy(embed_err))
                         else xat_phase0_regress_lint(cfg.get("regress-dir"))
                     )
+                    root = xat_sl_root(dir)
+                    t_sl = sys_time_ns()
+                    ml_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err))
+                        else xat_phase0_modlist_sync(root)
+                    )
+                    size_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err) or
+                            al_truthy(ml_err))
+                        else xat_phase0_size_lint(root)
+                    )
+                    sl_ms = xat_ms_since(t_sl)
                     ms = xat_ms_since(t0)
                     if (not (dups is None)):
                         return ("Phase 0 tools/src name collision: " + head(dups))
@@ -2945,16 +4247,28 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave T9B auditor self-check: " + t9b_sc)
                     elif (not (t9c_sc is None)):
                         return ("Phase 0 Wave T9C auditor self-check: " + t9c_sc)
+                    elif (not (sl_sc is None)):
+                        return ("Phase 0 size-lint self-check: " + sl_sc)
                     elif al_truthy(obj_err):
                         return ("Phase 0 objdump sanity self-check: " + obj_err)
                     elif al_truthy(embed_err):
                         return embed_err
                     elif al_truthy(rg_err):
                         return ("Phase 0 regress corpus lint: " + rg_err)
+                    elif al_truthy(ml_err):
+                        return ("Phase 0 compiler module-list parity: " + ml_err)
+                    elif al_truthy(size_err):
+                        return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + size_err)
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"))
+                        print(
+                            ("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + str(xat_list_len(xat_compiler_modules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (
+                                "module lists in sync + size ratchet OK ("
+                                if al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))
+                                else "size ratchet skipped (no tools/size_ratchet.sexp) ("
+                            ) + str(sl_ms) + " ms)")
+                        )
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
