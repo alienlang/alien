@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1216 fns, 0 structs | 148 effectful]
+// [Alien pure view (js) | 1218 fns, 0 structs | 148 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -22426,6 +22426,18 @@ function xaeBBytesFindByte(args, genv) {
   }
 }
 
+/** Mirror the runtime's checked start offset and end-of-string sentinel. */
+function xaeBBytesFindNonAscii(args, genv) {
+  xaeArity2(args, "bytes-find-non-ascii");
+  const s = xaeExpectStr(head(args), "bytes-find-non-ascii");
+  const i = xaeExpectCidx(head(tail(args)), "bytes-find-non-ascii");
+  if (((i < 0n) || (i > al_len(s)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return bytesFindNonAscii(s, i);
+  }
+}
+
 /** Dispatch bounded scans after checking offsets with native fixnum semantics. */
 function xaeBBoundedScan(args, name, mode) {
   if (al_eq(mode, sym("find"))) {
@@ -22897,6 +22909,19 @@ xaeDefBRef(xaeBU8VecRef, "u8-vec-ref", u8vec, cidx, u8VecLen, u8VecRef);
 
 xaeDefBSet(xaeBU8VecSet, "u8-vec-set", u8vec, u8, u8VecLen, u8VecSet);
 
+/** Copy string bytes with the same bounds and persistent semantics as compiled code. */
+function xaeBU8VecCopyStr(args, genv) {
+  xaeArity3(args, "u8-vec-copy-str");
+  const v = xaeExpectU8vec(head(args), "u8-vec-copy-str");
+  const s = xaeExpectStr(nth(2n, args), "u8-vec-copy-str");
+  const i = xaeExpectCidx(head(tail(args)), "u8-vec-copy-str");
+  if (((i < 0n) || (i > (al_len(v) - al_len(s))))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecCopyStr(v, i, s);
+  }
+}
+
 /** Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning. */
 function xaeBU8VecFind(args, genv) {
   xaeArity3(args, "u8-vec-find");
@@ -23365,6 +23390,10 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBBytesFindByte(argVals, genv);
     }
+    case sym("bytes-find-non-ascii"):
+    {
+      return xaeBBytesFindNonAscii(argVals, genv);
+    }
     case sym("bytes-find-byte-in"):
     {
       return xaeBBoundedScan(argVals, "bytes-find-byte-in", sym("find"));
@@ -23628,6 +23657,10 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("u8-vec-set"):
     {
       return xaeBU8VecSet(argVals, genv);
+    }
+    case sym("u8-vec-copy-str"):
+    {
+      return xaeBU8VecCopyStr(argVals, genv);
     }
     case sym("u8-vec-find"):
     {
@@ -24672,6 +24705,7 @@ function xaeMakeEnvEx(isChild) {
     sym("bytes-skip-ws"),
     sym("bytes-scan-atom"),
     sym("bytes-find-byte"),
+    sym("bytes-find-non-ascii"),
     sym("bytes-i64-at"),
     sym("bytes-find-byte-in"),
     sym("bytes-find-json-special"),
@@ -24738,6 +24772,7 @@ function xaeMakeEnvEx(isChild) {
     sym("u8-vec-len"),
     sym("u8-vec-ref"),
     sym("u8-vec-set"),
+    sym("u8-vec-copy-str"),
     sym("u8-vec-find"),
     sym("u8-vec-sum"),
     sym("f64"),

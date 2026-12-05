@@ -335,6 +335,8 @@ def xa_be_x64_rt_variadic_p(rt_name: str) -> bool:
 def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
     if (al_len(rt_name) < 6):
         return None
+    elif al_equal(rt_name, "rt_w1d_in_nursery"):
+        return True
     elif (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95)):
         __xar_case_k = al_at(rt_name, 5)
         if al_equal(__xar_case_k, 98):
@@ -342,7 +344,10 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                 al_equal(rt_name, "rt_b_bytes_byte") or
                 (
                     al_equal(rt_name, "rt_b_bytes_u32_at") or
-                    (al_equal(rt_name, "rt_b_bytes_find_byte") or al_equal(rt_name, "rt_b_bytes_skip_ws"))
+                    (
+                        al_equal(rt_name, "rt_b_bytes_find_byte") or
+                        (al_equal(rt_name, "rt_b_bytes_find_non_ascii") or al_equal(rt_name, "rt_b_bytes_skip_ws"))
+                    )
                 )
             )
         elif al_equal(__xar_case_k, 99):
@@ -581,6 +586,7 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_bytes_u64_at") or
             al_equal(rt_name, "rt_b_bytes_i64_at") or
             al_equal(rt_name, "rt_b_bytes_skip_ws") or
+            al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
             al_equal(rt_name, "rt_b_bytes_scan_atom")):
             return 2
         elif (al_equal(rt_name, "rt_b_bytes_patch_u32") or

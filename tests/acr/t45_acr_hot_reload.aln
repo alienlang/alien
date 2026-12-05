@@ -1182,23 +1182,24 @@
 (def- count-alive ((id i64) (hi i64) (n i64)) -> i64 (!actors !net)
   (if (fx>= id hi) n (count-alive (fx+ id 1) hi (if (local-alive-p id) (fx+ n 1) n))))
 
-;; Send n junk symbols to p.
-(def- flood ((p (pid sym)) (n i64)) -> bool !actors
-  (if (fx<= n 0) t (progn (send p 'junk) (flood p (fx- n 1)))))
+;; Send n junk lists to p. Each one is wire-encoded by its sender and decoded by the single consumer, so
+;; four flooders keep that consumer behind however cheap its mailbox lock or immediate fast paths are.
+(def- flood ((p (pid (list i64))) (n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (send p (list n n n)) (flood p (fx- n 1)))))
 
 ;; Completion notice from a flooding helper.
 (data FloodRep
   (Flooded))
 
-;; Flood p from k concurrent helpers (n junk symbols each, so a single consumer falls behind) and wait
+;; Flood p from k concurrent helpers (n junk lists each, so a single consumer falls behind) and wait
 ;; for all of them to finish.
-(def- flood-par ((p (pid sym)) (k i64) (n i64)) -> bool !actors
+(def- flood-par ((p (pid (list i64))) (k i64) (n i64)) -> bool !actors
   (let (((me (pid FloodRep)) (self)))
     (spawn-flooders p me k n)
     (await-flooders k)))
 
 ;; Spawn k flooding helpers.
-(def- spawn-flooders ((p (pid sym)) (me (pid FloodRep)) (k i64) (n i64)) -> bool !actors
+(def- spawn-flooders ((p (pid (list i64))) (me (pid FloodRep)) (k i64) (n i64)) -> bool !actors
   (if (fx<= k 0)
     t
     (progn

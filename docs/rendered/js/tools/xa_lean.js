@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1144 fns, 0 structs | 79 effectful]
+// [Alien pure view (js) | 1145 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1172,6 +1172,13 @@ function xalBuiltinArityProblem(hd, args) {
       return xalArityErrorText(String(hd), rng, n);
     }
   }
+}
+
+/** Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes). */
+// local
+/** @param {string} op @returns {boolean} */
+function xalUnmodeledBytesP(op) {
+  return (al_eq(op, sym("bytes-find-non-ascii")) || al_eq(op, sym("u8-vec-copy-str")));
 }
 
 /** Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude. */
@@ -2352,6 +2359,8 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap, epset) {
           null,
           ("purity violation in " + ctx + ": pure code cannot call effectful function " + String(hd) + " (" + effects.get(hd) + ")")
         );
+      } else if ((al_truthy(xalUnmodeledBytesP(hd)) && (!bnd.has(hd)))) {
+        return cons(null, ("No Lean model for native byte primitive " + String(hd) + " in " + ctx));
       } else if ((al_eq(hd, sym("ffi-callback")) && (!bnd.has(hd)))) {
         return cons(
           null,
@@ -5296,7 +5305,9 @@ function xalModeledNameConflict(names) {
     return null;
   } else {
     const name = head(names);
-    if ((al_truthy(xalPureBuiltinP(name)) || al_truthy(xalPureSpecialP(name)))) {
+    if ((al_truthy(xalPureBuiltinP(name)) ||
+      al_truthy(xalPureSpecialP(name)) ||
+      al_truthy(xalUnmodeledBytesP(name)))) {
       return name;
     } else {
       return xalModeledNameConflict(tail(names));
