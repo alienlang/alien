@@ -367,10 +367,212 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
     return rt_alloc_slot_ex(st, dt, numel, true, out_h, errbuf, errsz);
 }
 
+/* -------------------------------------------------------------------------
+ * DLPack Export Pins (in-process library)
+ * ------------------------------------------------------------------------- */
+
+/* How a detached buffer is finally released. */
+typedef enum {
+    RT_DLPIN_NONE = 0, /* nothing to release here (still owned by the runtime, or deliberately leaked) */
+    RT_DLPIN_HOST = 1, /* rt_host_alloc memory: free() */
+    RT_DLPIN_MMAP = 2, /* TBE_MMAP_OPEN mapping: msync when writable, then munmap */
+    RT_DLPIN_CUDA = 3  /* device memory that outlived its session: cuMemFree_v2 through a keepalive */
+} RtDlPinKind;
+
+/* Driver entry points that free device buffers after their session was destroyed. The keepalive owns a
+ * dlopen reference (the driver stays mapped after rt_cuda_shutdown's dlclose) and a primary-context
+ * retain (the buffers stay valid); the last orphaned buffer drops both. */
+typedef struct {
+    _Atomic uint32_t refs;
+    void *dl;
+    CUresult (*mem_free)(CUdeviceptr);
+    CUresult (*ctx_set)(CUcontext);
+    CUresult (*ctx_get)(CUcontext *);
+    CUresult (*ctx_release)(CUdevice);
+    CUcontext ctx;
+    CUdevice dev;
+} RtDlCudaKeep;
+
+/* Shared lifetime record of one exported slot buffer. refs counts the slot's live DLPack exports
+ * (its dlpack_exports) plus one owner reference that the runtime holds while the buffer belongs to it:
+ * the slot itself, or the session's dl_zombies list for a CUDA buffer whose slot was freed. Whoever
+ * drops the last reference releases the buffer. The record never points back at RtState, so the last
+ * DLPack deleter may run on any thread, even after alien_ml_ffi_destroy. */
+typedef struct RtDlPin {
+    _Atomic uint32_t refs;
+    RtDlPinKind kind;
+    bool mmap_writable;
+    void *host_ptr;
+    size_t alloc_bytes;
+    CUdeviceptr dev_ptr;
+    RtDlCudaKeep *keep;
+    struct RtDlPin *next; /* dl_zombies link */
+} RtDlPin;
+
+/* Process-wide accounting of detached buffers (freed slots whose memory only DLPack exports keep alive)
+ * and their bytes, reported by alien_ml_ffi_dlpack_stats. */
+static _Atomic int64_t g_rt_dl_detached = 0;
+static _Atomic int64_t g_rt_dl_detached_bytes = 0;
+
+/* Drops one keepalive reference; the last one releases the context retain and the driver reference. */
+static void rt_dl_cuda_keep_unref(RtDlCudaKeep *k) {
+    if (atomic_fetch_sub_explicit(&k->refs, 1, memory_order_acq_rel) != 1) return;
+    if (k->ctx_release) (void)k->ctx_release(k->dev);
+    if (k->dl) dlclose(k->dl);
+    free(k);
+}
+
+/* Frees one orphaned device buffer with its context bound on the calling thread, restores the caller's
+ * own binding when the driver can report it, and drops the buffer's keepalive reference. */
+static void rt_dl_cuda_free(RtDlCudaKeep *k, CUdeviceptr p) {
+    if (!k) return;
+    CUcontext prev = NULL;
+    bool known = k->ctx_get && k->ctx_get(&prev) == CUDA_SUCCESS;
+    bool bound = (known && prev == k->ctx) || (k->ctx_set && k->ctx_set(k->ctx) == CUDA_SUCCESS);
+    if (bound) (void)k->mem_free(p); /* never free in a foreign context: leak instead */
+    if (known && prev != k->ctx && k->ctx_set) (void)k->ctx_set(prev);
+    rt_dl_cuda_keep_unref(k);
+}
+
+/* Releases a detached buffer once nothing references it any more, then the record itself. */
+static void rt_dl_pin_release(RtDlPin *pin) {
+    switch (pin->kind) {
+        case RT_DLPIN_HOST:
+            free(pin->host_ptr);
+            break;
+        case RT_DLPIN_MMAP:
+            if (pin->host_ptr && pin->alloc_bytes > 0) {
+                if (pin->mmap_writable) (void)msync(pin->host_ptr, pin->alloc_bytes, MS_SYNC);
+                munmap(pin->host_ptr, pin->alloc_bytes);
+            }
+            break;
+        case RT_DLPIN_CUDA:
+            rt_dl_cuda_free(pin->keep, pin->dev_ptr);
+            break;
+        default:
+            break;
+    }
+    atomic_fetch_sub(&g_rt_dl_detached, 1);
+    atomic_fetch_sub(&g_rt_dl_detached_bytes, (int64_t)pin->alloc_bytes);
+    free(pin);
+}
+
+/* Drops one reference (an export's deleter, or the runtime's owner reference). */
+static void rt_dl_pin_unref(RtDlPin *pin) {
+    if (atomic_fetch_sub_explicit(&pin->refs, 1, memory_order_acq_rel) == 1) rt_dl_pin_release(pin);
+}
+
+/* Called by rt_free_slot_idx (FREE, EPOCH_POP, BATCH/PLAN_RUN donation, destroy) for an exported slot.
+ * Without a live export the buffer takes the normal free path. Otherwise it leaves the slot without being
+ * recycled: a host buffer or mapping now belongs to its exports, and a device buffer waits on dl_zombies
+ * until rt_dl_zombies_reap sees its last export gone. */
+static void rt_dl_detach(RtState *st, RtSlot *s) {
+    RtDlPin *pin = s->dl_pin;
+    s->dl_pin = NULL;
+    if (atomic_load_explicit(&pin->refs, memory_order_acquire) == 1) {
+        free(pin); /* no export is alive and none can start: the slot is going away under the lock */
+        return;
+    }
+    if (s->arena_owned) return; /* unreachable (arena slots are never exported); leak the record */
+    atomic_fetch_add(&g_rt_dl_detached, 1);
+    atomic_fetch_add(&g_rt_dl_detached_bytes, (int64_t)s->alloc_bytes);
+    pin->alloc_bytes = s->alloc_bytes;
+    if (s->is_cuda) {
+        pin->dev_ptr = s->dev_ptr;
+        s->dev_ptr = 0;
+        pin->next = st->dl_zombies; /* the list keeps the owner reference */
+        st->dl_zombies = pin;
+        return;
+    }
+    pin->kind = s->is_mmap ? RT_DLPIN_MMAP : RT_DLPIN_HOST;
+    pin->mmap_writable = s->mmap_writable;
+    pin->host_ptr = s->host_ptr;
+    s->host_ptr = NULL;
+    rt_dl_pin_unref(pin); /* the last export may have gone meanwhile: then this frees it now */
+}
+
+/* Hands device buffers whose last export is gone back to the normal free path (device pool, CUDA Graph
+ * parking). Runs on the dispatch thread under the session lock, with the session context bound. */
+static void rt_dl_zombies_reap(RtState *st) {
+    RtDlPin **pp = &st->dl_zombies;
+    while (*pp) {
+        RtDlPin *pin = *pp;
+        if (atomic_load_explicit(&pin->refs, memory_order_acquire) != 1) {
+            pp = &pin->next;
+            continue;
+        }
+        *pp = pin->next;
+        rt_cuda_free_dev(st, pin->dev_ptr, pin->alloc_bytes);
+        atomic_fetch_sub(&g_rt_dl_detached, 1);
+        atomic_fetch_sub(&g_rt_dl_detached_bytes, (int64_t)pin->alloc_bytes);
+        free(pin);
+    }
+}
+
+/* Builds the keepalive for device buffers that outlive this session, or NULL when the driver reference
+ * or the context retain cannot be taken. */
+static RtDlCudaKeep *rt_dl_cuda_keep_new(RtState *st) {
+    if (!st->cu.loaded || !st->cu.ctx || !st->cu.cuDevicePrimaryCtxRetain || !st->cu.cuMemFree_v2 ||
+        !st->cu.cuCtxSetCurrent) {
+        return NULL;
+    }
+    void *sym = NULL;
+    memcpy(&sym, &st->cu.cuMemFree_v2, sizeof(sym));
+    Dl_info info;
+    void *dl = (dladdr(sym, &info) != 0 && info.dli_fname) ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD) : NULL;
+    if (!dl) return NULL;
+    RtDlCudaKeep *k = (RtDlCudaKeep *)calloc(1, sizeof(RtDlCudaKeep));
+    CUcontext ctx = NULL;
+    if (!k || st->cu.cuDevicePrimaryCtxRetain(&ctx, st->cu.dev) != CUDA_SUCCESS) {
+        free(k);
+        dlclose(dl);
+        return NULL;
+    }
+    atomic_init(&k->refs, 1); /* the creator's reference, dropped once every zombie is handed over */
+    k->dl = dl;
+    k->mem_free = st->cu.cuMemFree_v2;
+    k->ctx_set = st->cu.cuCtxSetCurrent;
+    k->ctx_get = st->cu.cuCtxGetCurrent;
+    k->ctx_release = st->cu.cuDevicePrimaryCtxRelease;
+    k->ctx = ctx;
+    k->dev = st->cu.dev;
+    return k;
+}
+
+/* Session teardown, before rt_cuda_shutdown: reaps what it can, then hands every device buffer that an
+ * export still references to a keepalive so the export stays valid after destroy (without one, the
+ * buffer is leaked rather than freed under a live export). */
+static void rt_dl_zombies_finish(RtState *st) {
+    rt_dl_zombies_reap(st);
+    if (!st->dl_zombies) return;
+    RtDlCudaKeep *k = rt_dl_cuda_keep_new(st);
+    while (st->dl_zombies) {
+        RtDlPin *pin = st->dl_zombies;
+        st->dl_zombies = pin->next;
+        pin->next = NULL;
+        if (atomic_load_explicit(&pin->refs, memory_order_acquire) == 1) {
+            /* Its last export went away after the reap above: free it while the session is up. */
+            rt_cuda_free_dev(st, pin->dev_ptr, pin->alloc_bytes);
+            atomic_fetch_sub(&g_rt_dl_detached, 1);
+            atomic_fetch_sub(&g_rt_dl_detached_bytes, (int64_t)pin->alloc_bytes);
+            free(pin);
+            continue;
+        }
+        if (k) {
+            atomic_fetch_add(&k->refs, 1);
+            pin->keep = k;
+            pin->kind = RT_DLPIN_CUDA;
+        }
+        rt_dl_pin_unref(pin); /* the runtime's owner reference */
+    }
+    if (k) rt_dl_cuda_keep_unref(k);
+}
+
 static void rt_free_slot_idx(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_SLOTS) return;
     RtSlot *s = &st->slots[slot];
     if (!s->in_use) return;
+    if (s->dl_pin) rt_dl_detach(st, s);
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
     /* CR1-W3 begin */
@@ -619,6 +821,8 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
     }
+    /* Device buffers that DLPack exports still reference must outlive the CUDA shutdown below. */
+    rt_dl_zombies_finish(st);
     for (int i = 0; i < RT_MAX_BLOBS; ++i) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
@@ -3023,6 +3227,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     const char *verb = t2;
 
+    /* An in-process session has no SHM ring (its capture fields point at the caller's response buffer),
+     * so every SHM_* verb is refused here whatever spelling of the request id reached the dispatcher. */
+    if (st->is_inproc && strncmp(verb, "SHM_", 4) == 0) {
+        send_err(fd, req_id, 0, "ERR_UNSUPPORTED", "SHM transport verbs are not available in-process");
+        return true;
+    }
     if (st->poisoned && strcmp(verb, "SHUTDOWN") != 0) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
