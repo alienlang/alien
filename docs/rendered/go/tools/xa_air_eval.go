@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 474 fns, 0 structs | 33 effectful]
+// [Alien pure view (go) | 475 fns, 0 structs | 33 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2976,6 +2976,8 @@ func xaireKindInfo(name string) XaaeIntList {
 		return []any{184, 5}
 	} else if alEqual(name, "slice") {
 		return []any{200, 5}
+	} else if alEqual(name, "strbuf") {
+		return []any{208, 5}
 	} else if alEqual(name, "f64") {
 		return []any{216, 5}
 	} else if alEqual(name, "hnode") {
@@ -3161,6 +3163,7 @@ func xaireValTag(v any, deadGens XaaeGenSet, mem XaaeMemMap) (any, any) {
 				i32Vecp(dv) ||
 				u8Vecp(dv) ||
 				alTruthy(slicep(dv)) ||
+				alTruthy(strbufp(dv)) ||
 				alTruthy(pidp(dv)) ||
 				alTruthy(futurep(dv))) {
 				return 5
@@ -3286,6 +3289,8 @@ func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) a
 				return i32Vecp(dv)
 			} else if alEqual(kname, "slice") {
 				return slicep(dv)
+			} else if alEqual(kname, "strbuf") {
+				return strbufp(dv)
 			} else if alEqual(kname, "f64") {
 				return f64p(dv)
 			} else if alEqual(kname, "u8-vec") {
@@ -6375,7 +6380,7 @@ func xaireRtF64ToInt(fv float64, astk XaaeArenaStack) any {
 	}
 }
 
-// Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+// Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities.
 func xairePackedRtSpec(rname string) any {
 	__xar_case_k := rname
 	switch __xar_case_k {
@@ -6483,6 +6488,22 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(1, sliceToSymbol)
 	case "rt_b_slice_eq":
 		return alCons(2, sliceEq)
+	case "rt_b_strbuf_new":
+		return alCons(1, strbufNew)
+	case "rt_b_strbuf_len":
+		return alCons(1, strbufLen)
+	case "rt_b_strbuf_to_str":
+		return alCons(1, strbufToStr)
+	case "rt_b_strbuf_push_byte", "rt_fbip_strbuf_push_byte":
+		return alCons(2, strbufPushByteBang)
+	case "rt_b_strbuf_push_str", "rt_fbip_strbuf_push_str":
+		return alCons(2, strbufPushStrBang)
+	case "rt_b_strbuf_push_slice", "rt_fbip_strbuf_push_slice":
+		return alCons(4, strbufPushSliceBang)
+	case "rt_b_strbuf_push_i64", "rt_fbip_strbuf_push_i64":
+		return alCons(2, strbufPushI64Bang)
+	case "rt_b_strbuf_clear", "rt_fbip_strbuf_clear":
+		return alCons(1, strbufClearBang)
 	default:
 		return nil
 	}
@@ -6526,9 +6547,74 @@ func xairePackedArgs(xs XaaeAnyList, dgen XaaeGenSet, agen XaaeIntMap, mem XaaeM
 	}
 }
 
+// Recover the native error type name for a virtual value passed to the host as a wrapper.
+// local
+func xaireVirtualTypeName(v any, mem XaaeMemMap) *string {
+	if alTruthy(xaireTagHeadP(v, alSym("xaire-clo"))) {
+		return "function"
+	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-struct"))) {
+		if alEqual(nth(1, v), "vec") {
+			return "vec"
+		} else {
+			return "struct"
+		}
+	} else if (alTruthy(xaireTagHeadP(v, alSym("xaire-fut"))) ||
+		alTruthy(xaireTagHeadP(v, alSym("xaire-hamt-fallback")))) {
+		return "object"
+	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-href"))) {
+		__xar_case_k := nth(2, v)
+		switch __xar_case_k {
+		case 1:
+			return "pair"
+		case 2:
+			return "string"
+		case 3:
+			return "symbol"
+		case 4:
+			return "function"
+		case 6:
+			return "integer"
+		case 5:
+			__xar_case_k_2 := xaireHrefHdrKind(nth(1, v), mem)
+			switch __xar_case_k_2 {
+			case 56:
+				return "f64-vec"
+			case 72:
+				return "pid"
+			case 88:
+				return "f32-vec"
+			case 104:
+				return "vec"
+			case 120, 152:
+				return "struct"
+			case 136:
+				return "i64-vec"
+			case 168:
+				return "map"
+			case 184:
+				return "i32-vec"
+			case 200:
+				return "slice"
+			case 216:
+				return "f64"
+			case 248:
+				return "u8-vec"
+			default:
+				return "object"
+			}
+		default:
+			return "object"
+		}
+	} else if alTruthy(else_) {
+		return nil
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
 // Run a checked host builtin and translate its native error into a catchable interpreter trap.
 // !caps: !try
-func xairePackedApply(f any, args XaaeAnyList, astk XaaeArenaStack) (any, any) {
+func xairePackedApply(rname string, f any, args XaaeAnyList, astk XaaeArenaStack, mem XaaeMemMap) (any, any) {
 	r := xaTry(
 		func() any {
 			return alApply(f, args)
@@ -6551,7 +6637,29 @@ func xairePackedApply(f any, args XaaeAnyList, astk XaaeArenaStack) (any, any) {
 				return "type"
 			}
 		}()
-		return nil, []any{alSym("trap"), kind, msg}
+		strbufOp := alOr(
+			stringEqAt(rname, 0, "rt_b_strbuf_"),
+			func() any {
+				return stringEqAt(rname, 0, "rt_fbip_strbuf_")
+			},
+		)
+		prefix := "strbuf: expected builder, got "
+		virtualType := func() any { if (alTruthy(strbufOp) && stringp(msg) && alTruthy(stringEqAt(msg, 0, prefix))) { return xaireVirtualTypeName(alHead(args), mem) }; return nil }()
+		return nil, []any{
+			alSym("trap"),
+			kind,
+			func() any {
+				if alTruthy(virtualType) {
+					return alCat(prefix, virtualType, "\n")
+				} else if alTruthy(strbufOp) {
+					return raw
+				} else if alTruthy(else_) {
+					return msg
+				} else {
+					return nil
+				}
+			}(),
+		}
 	}
 }
 
@@ -6576,7 +6684,7 @@ func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeState) a
 			if (ok2 == nil) {
 				return alValues(nil, elems)
 			} else {
-				return xairePackedApply(f, []any{elems}, astk)
+				return xairePackedApply(rname, f, []any{elems}, astk, mem)
 			}
 		}
 	} else {
@@ -6584,7 +6692,7 @@ func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeState) a
 		if (ok == nil) {
 			return alValues(nil, args)
 		} else {
-			return xairePackedApply(f, args, astk)
+			return xairePackedApply(rname, f, args, astk, mem)
 		}
 	}
 }
@@ -6615,6 +6723,12 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_scan_atom", 2, alSym("atom")}
 	case "bytes-find-byte", "rt_b_bytes_find_byte":
 		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
+	case "bytes-find-byte-in", "rt_b_bytes_find_byte_in":
+		return []any{"rt_b_bytes_find_byte_in", 4, alSym("find-in")}
+	case "bytes-find-json-special", "rt_b_bytes_find_json_special":
+		return []any{"rt_b_bytes_find_json_special", 3, alSym("special")}
+	case "bytes-skip-json-ws", "rt_b_bytes_skip_json_ws":
+		return []any{"rt_b_bytes_skip_json_ws", 3, alSym("json-ws")}
 	case "bytes-write-file", "rt_b_bytes_write_file":
 		return []any{"rt_b_bytes_write_file", 3, alSym("write")}
 	default:
@@ -6662,6 +6776,26 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 			return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
 		} else {
 			return alValues(true, []any{xaireWrapArena(bytesPatchU32(text, i, alMod(n, 4294967296)), astk)})
+		}
+	} else if (alEq(op, alSym("find-in")) || alEq(op, alSym("special")) || alEq(op, alSym("json-ws"))) {
+		okEnd, end := xaireDerefMem(alHead(alTail(args)), dgen, mem)
+		if (okEnd == nil) {
+			return alValues(nil, end)
+		} else if (!alTruthy(xaireFixnumP(end))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else if alEq(op, alSym("special")) {
+			return alValues(true, []any{bytesFindJsonSpecial(text, i, end)})
+		} else if alEq(op, alSym("json-ws")) {
+			return alValues(true, []any{bytesSkipJsonWs(text, i, end)})
+		} else {
+			okByte, n := xaireDerefMem(nth(2, args), dgen, mem)
+			if (okByte == nil) {
+				return alValues(nil, n)
+			} else if (!alTruthy(xaireFixnumP(n))) {
+				return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+			} else {
+				return alValues(true, []any{bytesFindByteIn(text, i, end, n)})
+			}
 		}
 	} else if alEq(op, alSym("find")) {
 		okByte, n := xaireDerefMem(alHead(alTail(args)), dgen, mem)
@@ -6957,6 +7091,8 @@ func xaireRtTypeName(v any, mem XaaeMemMap) string {
 		return "symbol"
 	} else if mapp(v) {
 		return "map"
+	} else if alTruthy(strbufp(v)) {
+		return "strbuf"
 	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-clo"))) {
 		return "function"
 	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-href"))) {
@@ -6971,6 +7107,8 @@ func xaireRtTypeName(v any, mem XaaeMemMap) string {
 				return "f64"
 			} else if alEqual(hk, 168) {
 				return "map"
+			} else if alEqual(hk, 208) {
+				return "strbuf"
 			} else {
 				return "object"
 			}
@@ -7905,16 +8043,17 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_future expects 1 arg"})
 		}
-	} else if alEqual(rname, "rt_b_futurep") {
+	} else if (alEqual(rname, "rt_b_futurep") || alEqual(rname, "rt_b_strbufp")) {
 		if (xaireListLen(vals) == 1) {
-			okk, res := xaireValIsKindP(nth(0, vals), "future", dgen, mem)
+			kind := func() any { if alEqual(rname, "rt_b_strbufp") { return "strbuf" }; return "future" }()
+			okk, res := xaireValIsKindP(alHead(vals), kind, dgen, mem)
 			if (okk == nil) {
 				return alValues(nil, res)
 			} else {
 				return alValues(true, []any{func() any { if alTruthy(res) { return true }; return nil }()})
 			}
 		} else {
-			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_futurep expects 1 arg"})
+			return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects 1 arg")})
 		}
 	} else if (alEqual(rname, "rt_cons_slow") || alEqual(rname, "rt_b_cons")) {
 		if (xaireListLen(vals) == 2) {
@@ -9048,6 +9187,8 @@ func xaireHostTag5Subtag(dv any) any {
 		return 216
 	} else if alTruthy(slicep(dv)) {
 		return 200
+	} else if alTruthy(strbufp(dv)) {
+		return 208
 	} else if f64Vecp(dv) {
 		return 56
 	} else if f32Vecp(dv) {
@@ -11311,6 +11452,18 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(bname, "numberp") {
 		return xaireCallRt("rt_b_numberp", vals, st)
+	} else if alEqual(bname, "strbufp") {
+		return xaireCallRt("rt_b_strbufp", vals, st)
+	} else if alEqual(bname, "strbuf-push-byte!") {
+		return xaireCallRt("rt_b_strbuf_push_byte", vals, st)
+	} else if alEqual(bname, "strbuf-push-str!") {
+		return xaireCallRt("rt_b_strbuf_push_str", vals, st)
+	} else if alEqual(bname, "strbuf-push-slice!") {
+		return xaireCallRt("rt_b_strbuf_push_slice", vals, st)
+	} else if alEqual(bname, "strbuf-push-i64!") {
+		return xaireCallRt("rt_b_strbuf_push_i64", vals, st)
+	} else if alEqual(bname, "strbuf-clear!") {
+		return xaireCallRt("rt_b_strbuf_clear", vals, st)
 	} else if (alEqual(bname, "pairp") ||
 		alEqual(bname, "stringp") ||
 		alEqual(bname, "symbolp") ||
@@ -11350,7 +11503,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_vec_ref", vals, st)
 	} else if alEqual(bname, "vec-set") {
 		return xaireCallRt("rt_b_vec_set", vals, st)
-	} else if alEqual(bname, "string-eq-at") {
+	} else if (alEqual(bname, "string-eq-at") || alEqual(bname, "bytes-span-eq")) {
 		return xaireCallRt("rt_b_string_eq_at", vals, st)
 	} else if alEqual(bname, "string-join") {
 		return xaireCallRt("rt_b_string_join", vals, st)
