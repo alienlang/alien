@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 379 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8390,5 +8390,10 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 		gdefsResolved,
 		extSyms,
 	}
+}
+
+// Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+func xaEmitX64ObjBundleOpts(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
+	return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts)
 }
 

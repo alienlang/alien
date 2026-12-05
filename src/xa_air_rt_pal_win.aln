@@ -1,0 +1,11 @@
+;;; src/xa_air_rt_pal_win.aln -- Win32 OS Platform Abstraction Layer (kernel32 / ws2_32 / bcrypt)
+;;;
+;;; Wave 0 Stage-0 skeleton (implemented in Wave 1 by W4).
+
+;; Return static (data ...) forms for the Win32 PAL (Wave 0 stub).
+(def xa-air-rt-pal-win-data ()
+  nil)
+
+;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc (Wave 0 stub).
+(def xa-air-rt-pal-win-routines ()
+  nil)

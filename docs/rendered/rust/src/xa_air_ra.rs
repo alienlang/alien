@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 723 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 726 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1245,6 +1245,44 @@ pub fn xa_air_ra_target_x64() -> Val {
         "xmm14",
         "xmm15"
     ], None, vec!["r12", "r13", "rbp", "rsp"], vec!["r11"], 8, vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"], vec!["rax", "rdx", "rcx", "r8"])
+}
+
+/// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+pub fn xa_air_ra_target_x64_r15() -> Val {
+    xa_air_ra_mk_target("x86-64", vec!["rbx", "r14"], None, vec!["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], vec![
+        "xmm0",
+        "xmm1",
+        "xmm2",
+        "xmm3",
+        "xmm4",
+        "xmm5",
+        "xmm6",
+        "xmm7",
+        "xmm8",
+        "xmm9",
+        "xmm10",
+        "xmm11",
+        "xmm12",
+        "xmm13",
+        "xmm14",
+        "xmm15"
+    ], None, vec!["r12", "r13", "r15", "rbp", "rsp"], vec!["r11"], 8, vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"], vec!["rax", "rdx", "rcx", "r8"])
+}
+
+/// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+pub fn xa_air_ra_target_win64() -> Val {
+    xa_air_ra_mk_target("x86-64", vec!["rbx", "r14"], None, vec!["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], None, vec!["r12", "r13", "r15", "rbp", "rsp"], vec!["r11"], 8, vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"], vec!["rax", "rdx", "rcx", "r8"])
+}
+
+/// Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux).
+pub fn xa_air_ra_target_for_x64_td(td: Val) -> Val {
+    if ((!td.is_none()) && al_truthy(xa_tgt_win64_abi_p(td))) {
+        xa_air_ra_target_win64()
+    } else if ((!td.is_none()) && al_truthy(xa_tgt_tc_r15_p(td))) {
+        xa_air_ra_target_x64_r15()
+    } else {
+        xa_air_ra_target_x64()
+    }
 }
 
 /// Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`).
