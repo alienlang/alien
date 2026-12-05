@@ -602,7 +602,51 @@
              ((r/Ok _) nil)))
           ((r/Err _) nil))))))
 
-;; Joins failure labels with newlines for readable failure reporting.
+;; Parses a fixture .gitignore, raising immediately on an unexpected parse error.
+(def- gi-of ((txt str)) -> g/GitIgnore
+  (match (g/gitignore-parse txt)
+    ((r/Ok gi) gi)
+    ((r/Err e) (error (cat "fixture parse failed: " e)))))
+
+;; Tests Git-exact '..' path resolution (git check-ignore normalizes a/../b to b) and fail-closed rejection of
+;; paths that climb above the repository root, which previously bypassed anchored rules or over-ignored.
+(def- test-dotdot-normalization ((fails (list str))) -> (list str)
+  (let ((secret (gi-of "/secret/\n"))
+        (xdir (gi-of "x/\n"))
+        (fname (gi-of "f\n"))
+        (adir (gi-of "a/\n"))
+        (bdir (gi-of "b/\n"))
+        (docs (gi-of "/docs/**/*.md\n"))
+        (direct (gi-of "/secret/key\n"))
+        (dots (gi-of "..b\n...\n")))
+    (->> fails
+      (ck-gi-match "dotdot anchored rule applies after a/../" secret "public/../secret/key" nil 1 "/secret/" nil)
+      (ck-gi-match "dotdot anchored rule applies after a/b/../../" secret "a/b/../../secret/key" nil 1 "/secret/" nil)
+      (ck-gi-none "dotdot leaves an ignored dir it walked through" xdir "x/../a" nil)
+      (ck-gi-none "dotdot popped segment no longer matches" fname "b/f/.." nil)
+      (ck-gi-match "dotdot trailing segment names a directory" adir "a/b/.." nil 1 "a/" nil)
+      (ck-gi-match "dotdot after // and ./" bdir "a//./../b/f" nil 1 "b/" nil)
+      (ck-gi-match "dotdot with anchored globstar rule" docs "x/../docs/a/b.md" nil 1 "/docs/**/*.md" nil)
+      (ck-gi-match "dot-prefixed names are not dot segments" dots "a/..b" nil 1 "..b" nil)
+      (ck-gi-match "three dots is a normal name" dots "a/..." nil 2 "..." nil)
+      (ck "dotdot explain-direct resolves the path"
+        (match (g/gitignore-explain-direct direct "public/../secret/key" nil)
+          ((g/Matched 1 "/secret/key" nil) t)
+          (_ nil)))
+      (ck-err "dotdot above the root is an error" (g/gitignore-ignored-checked secret "../secret/key" nil) "escapes")
+      (ck-err "dotdot climbing past the root is an error" (g/gitignore-ignored-checked secret "a/../../secret/key" nil)
+        "escapes")
+      (ck-err "bare dotdot is an error" (g/gitignore-explain-checked secret ".." t) "escapes")
+      (ck-err "dot then dotdot is an error" (g/gitignore-explain-checked secret "./../x" nil) "escapes")
+      (ck-err "filter-checked fails closed on a root escape"
+        (g/gitignore-filter-checked secret (list "ok.txt" "../secret/key")) "escapes")
+      (ck-err "filter-entries-checked fails closed on a root escape"
+        (g/gitignore-filter-entries-checked secret (list (cons "ok.txt" nil) (cons "x/../../y" t))) "escapes")
+      (ck-gi-none "convenience predicates return NoMatch on a root escape" secret "../secret/key" nil)
+      (ck "explain-direct returns NoMatch on a root escape"
+        (match (g/gitignore-explain-direct direct "../secret/key" nil)
+          ((g/NoMatch) t)
+          (_ nil))))))
 (def- join-fails ((xs (list str))) -> str
   (cond
     ((null xs) "")
@@ -619,7 +663,8 @@
                  (test-errors-and-bigint-clamping)
                  (test-redos-correctness)
                  (test-gitignore)
-                 (test-audit-regressions))))
+                 (test-audit-regressions)
+                 (test-dotdot-normalization))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "exp_glob_test failed:\n" (join-fails (reverse fails)))))))
