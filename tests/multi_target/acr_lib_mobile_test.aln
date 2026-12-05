@@ -59,9 +59,16 @@
 (def m4t-file-p ((path str)) -> bool !fs-ro
   (not (null (sys-stat path))))
 
-;; Run argv under a 300 s timeout, returning (rc stdout stderr).
+;; Run argv under a 300 s timeout when GNU timeout (or Homebrew gtimeout) is installed; on stock macOS without
+;; timeout, resolve bare argv[0] via sh/which and run directly via sh/exec-cmd. Returns (rc stdout stderr).
 (def m4t-run ((argv (list str))) -> (list any) (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 300 nil argv "")))
+  (let* ((tb (sh/sys-which "timeout"))
+         (gt (if (null tb) (or (sh/which "timeout") (sh/which "gtimeout")) nil))
+         (r (cond
+              ((not (null tb)) (sh/exec-timeout 300 nil argv ""))
+              ((not (null gt)) (sh/exec-cmd (cons gt (cons "-k" (cons "2" (cons "--" (cons "300" argv))))) ""))
+              (t (let ((w (if (and (pairp argv) (fx< (string-find (car argv) "/" 0) 0)) (sh/which (car argv)) nil)))
+                   (sh/exec-cmd (if (null w) argv (cons w (cdr argv))) ""))))))
     (list (at r 0) (at r 1) (at r 2))))
 
 ;; Run argv, returning t on exit status 0 (printing the command and its stderr otherwise).
@@ -99,6 +106,8 @@
     ((not (stringp (car roots))) (m4t-ndk-bin-of (cdr roots)))
     ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"))
      (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
+    ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang"))
+     (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
     ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
      (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
     (t (m4t-ndk-bin-of (cdr roots)))))
