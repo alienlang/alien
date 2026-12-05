@@ -619,7 +619,7 @@ Head-to-head CPU training and quantized LLM decode benchmarks comparing Alien-ML
 ![Alien-ML Benchmarks: vs. PyTorch & Quantized Inference](docs/assets/bench-ml.svg)
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **77x–2,228x faster** than PyTorch `2.5.1+cpu` (`0.838`–`2.38 ms` vs `117.1`–`5,295 ms`) and runs unfused eager RMSNorm+GELU **1.75x faster** (`0.133` vs `0.232 ms`) with `256x256` single GEMM parity (`346` vs `342 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **24x** with radix prefix caching (`0.97` vs `23.24 ms`), and speeds up CoW fork rollouts by **1.49x** (`19.92` vs `29.63 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 ### Verifiability & Token Efficiency

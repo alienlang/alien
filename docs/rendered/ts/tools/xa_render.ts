@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 1665 fns, 0 structs | 108 effectful]
-// effects: sys-exec=55, spawn=1
+// [Alien pure view (ts) | 1726 fns, 0 structs | 111 effectful]
+// effects: sys-exec=56, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2053,10 +2053,10 @@ export function xarEnvAllocWild(rawSym: unknown, env: unknown, lang: unknown, de
 }
 
 /**
- * Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
- * colliding TS namespace alias expansion, then base sanitization.
+ * Resolve a symbol reference through lexical renames and module scoping, optionally qualifying a
+ * bare Rust trait method with an unambiguous bound in scope.
  */
-export function xarEnvLookupIn(raw: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
+export function xarEnvLookupInOpt(raw: unknown, env: unknown, stbl: unknown, lang: unknown, qualBound: boolean): unknown {
   const hit = xarEnvRmap(env).get(raw);
   if ((al_truthy(hit) && (!(al_equal(lang, "rust") && al_equal(hit, "_"))))) {
     return hit;
@@ -2078,7 +2078,7 @@ export function xarEnvLookupIn(raw: unknown, env: unknown, stbl: unknown, lang: 
     }
   } else if (al_equal(lang, "rust")) {
     const id = xarSanitizeIdent(raw, lang, xarEnvKw(env));
-    const tv = xarCurBoundTv(stringDowncase(raw), stbl);
+    const tv = (al_truthy(qualBound) ? xarCurBoundTv(stringDowncase(raw), stbl) : null);
     if ((!(tv === null))) {
       return (tv + "::" + id);
     } else if (al_equal(id, "_")) {
@@ -2089,6 +2089,14 @@ export function xarEnvLookupIn(raw: unknown, env: unknown, stbl: unknown, lang: 
   } else {
     return xarSanitizeIdent(raw, lang, xarEnvKw(env));
   }
+}
+
+/**
+ * Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
+ * colliding TS namespace alias expansion, then base sanitization.
+ */
+export function xarEnvLookupIn(raw: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
+  return xarEnvLookupInOpt(raw, env, stbl, lang, true);
 }
 
 /**
@@ -2868,17 +2876,32 @@ export function xarStblWithTpset(stbl: unknown, tpset: unknown): unknown {
   }
 }
 
-/** Index one parameter's constraints by trait so each trait resolves to the parameter carrying it. */
+/** Check whether a string already appears in a string list. */
+export function xarStrInListP(s: string, xs: XarStrList): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(head(xs), s)) {
+    return true;
+  } else {
+    return xarStrInListP(s, tail(xs));
+  }
+}
+
+/**
+ * Index one parameter's constraints by trait, preserving every parameter that carries the same trait
+ * in declaration order so multi-parameter Rust call sites can pick the matching bound.
+ */
 export function xarBoundsAddTraits(cs: unknown, tvname: string, acc: unknown): unknown {
   if ((cs === null)) {
     return acc;
   } else {
     return xarBoundsAddTraits(tail(cs), tvname, (() => {
       const k = stringDowncase(head(cs));
-      if (acc.has(k)) {
+      const prev = al_map_get_or(acc, k, null);
+      if (al_truthy(xarStrInListP(tvname, prev))) {
         return acc;
       } else {
-        return mapPut(acc, k, tvname);
+        return mapPut(acc, k, xarAppendFast(prev, [tvname]));
       }
     })());
   }
@@ -2886,7 +2909,7 @@ export function xarBoundsAddTraits(cs: unknown, tvname: string, acc: unknown): u
 
 /**
  * Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
- * parameter`.
+ * parameter list`.
  */
 export function xarStblBoundsMap(tps: unknown, bounds: unknown, tpset: unknown, acc: unknown): unknown {
   if ((tps === null)) {
@@ -2911,11 +2934,8 @@ export function xarStblWithBounds(stbl: unknown, tps: unknown, bounds: unknown, 
   }
 }
 
-/**
- * Rendered type parameter whose bound declares a trait method, or `nil` when the call names an
- * ordinary function or no bound is in scope.
- */
-export function xarCurBoundTv(mlow: string, stbl: unknown): unknown {
+/** All rendered type parameters in scope whose bound declares a trait method, in declaration order. */
+export function xarCurBoundTvs(mlow: string, stbl: unknown): unknown {
   if ((stbl === null)) {
     return null;
   } else {
@@ -2930,6 +2950,358 @@ export function xarCurBoundTv(mlow: string, stbl: unknown): unknown {
         return bm.get(tl);
       }
     }
+  }
+}
+
+/**
+ * Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
+ * several type parameters share that trait.
+ */
+export function xarCurBoundTv(mlow: string, stbl: unknown): unknown {
+  const tvs = xarCurBoundTvs(mlow, stbl);
+  if ((pairp(tvs) && (tail(tvs) === null))) {
+    return head(tvs);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
+ * accurate when Rust resolves trait dispatch arguments.
+ */
+export function xarStblPutParamTysLoop(params: unknown, acc: unknown): unknown {
+  if ((!pairp(params))) {
+    return acc;
+  } else if ((symbolp(head(params)) && al_equal(stringDowncase(String(head(params))), "&rest"))) {
+    return xarStblPutParamTysLoop(tail(params), acc);
+  } else {
+    const [psym, hasTy, ty, _hp, _pr] = xarSplitTypedParam(head(params));
+    const k = stringDowncase(String(psym));
+    return xarStblPutParamTysLoop(tail(params), (al_truthy(hasTy) ? mapPut(acc, k, ty) : mapPut(acc, k, null)));
+  }
+}
+
+/**
+ * Attach the enclosing function's parameter type expressions to `stbl` for Rust trait-call dispatch
+ * and non-Clone function-argument handling.
+ */
+export function xarStblWithParamTys(stbl: unknown, params: unknown): unknown {
+  const prev = ((stbl === null) ? new Map() : al_map_get_or(stbl, "__cur_var_tys", new Map()));
+  return mapPut(((stbl === null) ? new Map() : stbl), "__cur_var_tys", xarStblPutParamTysLoop(params, prev));
+}
+
+/** Check whether a raw Alien type expression is a `(fn ...)` / `(function ...)` type (ignoring `!`). */
+export function xarTyIsFnP(ty: unknown): boolean {
+  return (
+    pairp(ty)
+      ? (
+        symbolp(head(ty))
+          ? (() => {
+            const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
+            return xarStrEq2(hn, "fn", "function");
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Extract the compile-time length of a sized vector type (`(f64-vec N)`, `(vec T N)`, `(pvec T N)`),
+ * or `-1` when the type is not length-indexed.
+ */
+export function xarTySizedLen(ty: unknown): bigint {
+  if ((pairp(ty) && symbolp(head(ty)))) {
+    const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
+    if (al_truthy(xarPrimVecHeadP(hn))) {
+      return xarPrimVecLen(tail(ty));
+    } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
+      return xarVecTailLen(tail(ty));
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/** Last element of a non-empty proper list, used to inspect the tail value of a `progn` expression. */
+export function xarListLast(xs: unknown): unknown {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((!pairp(tail(xs)))) {
+    return head(xs);
+  } else {
+    return xarListLast(tail(xs));
+  }
+}
+
+/**
+ * Best-effort inference of a call argument's raw Alien type expression from tracked parameter/local
+ * types, container indexing, and simple conditionals.
+ */
+export function xarInferArgTy(arg: unknown, stbl: unknown): unknown {
+  if ((stbl === null)) {
+    return null;
+  } else if ((symbolp(arg) && (!(arg === null)) && (!(al_eq(arg, true))))) {
+    const vt = stbl.get("__cur_var_tys");
+    if ((vt === null)) {
+      return null;
+    } else {
+      return vt.get(stringDowncase(String(arg)));
+    }
+  } else if ((pairp(arg) && symbolp(head(arg)))) {
+    const hn = stringDowncase(String(head(arg)));
+    const args = tail(arg);
+    if (((al_equal(hn, "at") ||
+        al_equal(hn, "vec-ref") ||
+        al_equal(hn, "pvec-ref") ||
+        al_equal(hn, "vec-get-or") ||
+        al_equal(hn, "pvec-get-or") ||
+        al_equal(hn, "car") ||
+        al_equal(hn, "list-head-or")) &&
+      pairp(args))) {
+      const cty = xarInferArgTy(head(args), stbl);
+      if ((pairp(cty) && symbolp(head(cty)) && pairp(tail(cty)))) {
+        const [_isb, chn] = xarStripBang(stringDowncase(String(head(cty))));
+        if ((al_equal(chn, "vec") || al_equal(chn, "pvec") || al_equal(chn, "list"))) {
+          return head(tail(cty));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((al_equal(hn, "if") && pairp(args) && pairp(tail(args)))) {
+      const t1 = xarInferArgTy(head(tail(args)), stbl);
+      if ((!(t1 === null))) {
+        return t1;
+      } else if (pairp(tail(tail(args)))) {
+        return xarInferArgTy(head(tail(tail(args))), stbl);
+      } else {
+        return null;
+      }
+    } else if ((al_equal(hn, "progn") && pairp(args))) {
+      return xarInferArgTy(xarListLast(args), stbl);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
+ * parameters and shadowed names never leak outer types.
+ */
+export function xarStblLetTysLoop(bnds: unknown, outerStbl: unknown, acc: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return acc;
+  } else {
+    const b = head(bnds);
+    const lhs = (pairp(b) ? head(b) : b);
+    const rhs = ((pairp(b) && pairp(tail(b))) ? head(tail(b)) : null);
+    const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
+    const ity = (al_truthy(hasTy) ? ty : xarInferArgTy(rhs, outerStbl));
+    return xarStblLetTysLoop(tail(bnds), outerStbl, mapPut(acc, stringDowncase(String(sym_2)), ity));
+  }
+}
+
+/** Update `__cur_var_tys` sequentially for `let*` bindings. */
+export function xarStblLetstarTysLoop(bnds: unknown, stbl: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return stbl;
+  } else {
+    const b = head(bnds);
+    const lhs = (pairp(b) ? head(b) : b);
+    const rhs = ((pairp(b) && pairp(tail(b))) ? head(tail(b)) : null);
+    const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
+    const ity = (al_truthy(hasTy) ? ty : xarInferArgTy(rhs, stbl));
+    const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
+    const st2 = mapPut(stbl, "__cur_var_tys", mapPut(vt, stringDowncase(String(sym_2)), ity));
+    return xarStblLetstarTysLoop(tail(bnds), st2);
+  }
+}
+
+/**
+ * Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds are
+ * active, leaving `stbl` untouched otherwise.
+ */
+export function xarStblLetTys(stbl: unknown, bnds: unknown, isStar: boolean, lang: string): unknown {
+  if ((al_equal(lang, "rust") && (!(stbl === null)) && stbl.has("__cur_bounds"))) {
+    if (al_truthy(isStar)) {
+      return xarStblLetstarTysLoop(bnds, stbl);
+    } else {
+      const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
+      return mapPut(stbl, "__cur_var_tys", xarStblLetTysLoop(bnds, stbl, vt));
+    }
+  } else {
+    return stbl;
+  }
+}
+
+/** Return an updated `stbl` recording lambda parameter types when Rust trait bounds are active. */
+export function xarStblLambdaTys(stbl: unknown, params: unknown, lang: string): unknown {
+  if ((al_equal(lang, "rust") && (!(stbl === null)) && stbl.has("__cur_bounds"))) {
+    return xarStblWithParamTys(stbl, params);
+  } else {
+    return stbl;
+  }
+}
+
+/** Collect all parameter indices of a trait method whose declared type is the trait's type variable. */
+export function xarTraitDispatchIdxsLoop(params: unknown, tyvar: string, i: bigint, acc: unknown): unknown {
+  if ((!pairp(params))) {
+    return reverse(acc);
+  } else {
+    const [_ps, hasTy, ty] = xarSplitTypedItem(head(params));
+    return xarTraitDispatchIdxsLoop(tail(params), tyvar, al_wrap((i + 1n)), (
+      (al_truthy(hasTy) && symbolp(ty) && al_equal(stringDowncase(String(ty)), tyvar))
+        ? cons(i, acc)
+        : acc
+    ));
+  }
+}
+
+/** All parameter indices of trait method `mlow` declared with the trait's implementing type variable. */
+export function xarTraitDispatchIdxs(mlow: string, tf: unknown): unknown {
+  if ((tf === null)) {
+    return [0n];
+  } else {
+    const [_tr, tyvar] = xarTraitHdr(tf);
+    const decls = xarFilter(xarTraitMethods(tf), ((d) => {
+      return al_equal(stringDowncase(String(head(d))), mlow);
+    }));
+    if (((decls === null) || al_equal(tyvar, ""))) {
+      return null;
+    } else {
+      return xarTraitDispatchIdxsLoop(head(tail(head(decls))), tyvar, 0n, null);
+    }
+  }
+}
+
+/** Resolve an inferred raw type expression to a matching rendered type parameter in `tvs`, or `nil`. */
+export function xarTyMatchBoundTv(aty: unknown, tpset: unknown, tvs: XarStrList): unknown {
+  if ((symbolp(aty) && (!(tpset === null)))) {
+    const [_isb, nm] = xarStripBang(stringDowncase(String(aty)));
+    const tv = tpset.get(nm);
+    if ((stringp(tv) && al_truthy(xarStrInListP(tv, tvs)))) {
+      return tv;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pick the qualifying Rust type parameter by checking the trait method's dispatch argument indices. */
+export function xarRustPickTvFromIdxs(idxs: unknown, args: unknown, nargs: bigint, tpset: unknown, tvs: XarStrList, stbl: unknown): unknown {
+  if ((idxs === null)) {
+    return null;
+  } else {
+    const idx = head(idxs);
+    if (((idx >= 0n) && (idx < nargs))) {
+      const hit = xarTyMatchBoundTv(xarInferArgTy(nth(idx, args), stbl), tpset, tvs);
+      if ((!(hit === null))) {
+        return hit;
+      } else {
+        return xarRustPickTvFromIdxs(tail(idxs), args, nargs, tpset, tvs, stbl);
+      }
+    } else {
+      return xarRustPickTvFromIdxs(tail(idxs), args, nargs, tpset, tvs, stbl);
+    }
+  }
+}
+
+/** Fallback scan across all call arguments when no trait dispatch index matched. */
+export function xarRustPickTvFromArgs(args: unknown, tpset: unknown, tvs: XarStrList, stbl: unknown): unknown {
+  if ((!pairp(args))) {
+    return null;
+  } else {
+    const hit = xarTyMatchBoundTv(xarInferArgTy(head(args), stbl), tpset, tvs);
+    if ((!(hit === null))) {
+      return hit;
+    } else {
+      return xarRustPickTvFromArgs(tail(args), tpset, tvs, stbl);
+    }
+  }
+}
+
+/** True when a call argument is a concrete literal or carries a known non-type-parameter type. */
+export function xarRustArgIsConcreteP(arg: unknown, tpset: unknown, stbl: unknown): boolean {
+  if ((numberp(arg) || f64p(arg) || stringp(arg) || (arg === null) || al_eq(arg, true))) {
+    return true;
+  } else {
+    const aty = xarInferArgTy(arg, stbl);
+    if ((aty === null)) {
+      return null;
+    } else if (symbolp(aty)) {
+      const [_isb, nm] = xarStripBang(stringDowncase(String(aty)));
+      return (al_bool((tpset === null)) || al_bool((!tpset.has(nm))));
+    } else {
+      return true;
+    }
+  }
+}
+
+/**
+ * Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
+ * actual dispatch arguments, or `nil` when the call should stay unqualified.
+ */
+export function xarRustCallBoundTv(raw: string, args: unknown, stbl: unknown): unknown {
+  const mlow = stringDowncase(raw);
+  const tvs = xarCurBoundTvs(mlow, stbl);
+  if ((tvs === null)) {
+    return null;
+  } else {
+    const tpset = xarEffTpset(null, stbl);
+    const tl = xarMethodTrait(mlow, stbl);
+    const tf = ((tl === null) ? null : xarTraitFormOf(tl, stbl));
+    const idxs = xarTraitDispatchIdxs(mlow, tf);
+    const nargs = xarProperListLen(args);
+    const hit = xarRustPickTvFromIdxs(idxs, args, nargs, tpset, tvs, stbl);
+    if ((!(hit === null))) {
+      return hit;
+    } else if ((tail(tvs) === null)) {
+      if ((pairp(idxs) &&
+        (head(idxs) >= 0n) &&
+        (head(idxs) < nargs) &&
+        al_truthy(xarRustArgIsConcreteP(nth(head(idxs), args), tpset, stbl)))) {
+        return null;
+      } else {
+        return head(tvs);
+      }
+    } else {
+      return xarRustPickTvFromArgs(args, tpset, tvs, stbl);
+    }
+  }
+}
+
+/**
+ * Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
+ * `&` (since `impl Fn` is not `Clone` and `&F` implements `Fn`), and `.clone()` other identifiers.
+ */
+export function xarRustCloneBoundArgsTyped(rawArgs: unknown, vals: unknown, stbl: unknown, acc: XarStrList): XarStrList {
+  if ((vals === null)) {
+    return reverse(acc);
+  } else {
+    const v = head(vals);
+    const hasRaw = pairp(rawArgs);
+    const r = (al_truthy(hasRaw) ? head(rawArgs) : null);
+    const rrem = (al_truthy(hasRaw) ? tail(rawArgs) : null);
+    const out = (
+      al_truthy(xarIdentLikeP(v))
+        ? (
+          (al_truthy(hasRaw) && al_truthy(xarTyIsFnP(xarInferArgTy(r, stbl))))
+            ? ("&" + v)
+            : (v + ".clone()")
+        )
+        : v
+    );
+    return xarRustCloneBoundArgsTyped(rrem, tail(vals), stbl, cons(out, acc));
   }
 }
 
@@ -5458,7 +5830,7 @@ export function xarPrescanTraitMethods(tlow: unknown, ms: unknown, stbl: unknown
 export function xarPrescanTrait(f: unknown, stbl: unknown, cases: unknown): unknown {
   const [traw, _tv] = xarTraitHdr(f);
   const tlow = stringDowncase(traw);
-  const s0 = mapPut(mapPut(mapPut(stbl, ("__trait_" + tlow), f), ("__trait_pascal_" + tlow), xarPascalBaseFor(traw, cases)), "__has_traits", true);
+  const s0 = mapPut(mapPut(mapPut(mapPut(stbl, ("__trait_" + tlow), f), ("__trait_pascal_" + tlow), xarPascalBaseFor(traw, cases)), "__has_traits", true), "__has_trait_decl", true);
   return xarPrescanTraitMethods(tlow, xarTraitMethods(f), s0);
 }
 
@@ -6176,7 +6548,7 @@ export function xarRenderBanner(stats: unknown, lang: unknown): unknown {
       : ""
   );
   const pyTr = (
-    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_traits"))
+    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_trait_decl"))
       ? ((
         ((st > 0n) || al_truthy(hasGen) || (al_len(pyAnn) > 0n))
           ? ""
@@ -7670,8 +8042,9 @@ export function xarRenderLambdaExpr(params: unknown, rest: unknown, env: unknown
         ? (" -> " + xarRenderTypeIn(retTyExpr, "rust", xarEnvKw(env), env2, stblP))
         : ""
     );
+    const stblB = xarStblLambdaTys(stbl, params, "rust");
     const b1 = ((body === null) ? [null] : body);
-    const bstr = xarRenderStmts(b1, "ret", 1n, env2, stbl, lang, null);
+    const bstr = xarRenderStmts(b1, "ret", 1n, env2, stblB, lang, null);
     return ("(|" + pstr + "|" + rstr + " {\n" + bstr + "})");
   }
 }
@@ -8118,17 +8491,8 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
   if (((!al_truthy(xarSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
     const vals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
-    const fn = xarEnvLookupIn(hn, env, stbl, lang);
-    return (fn + "(" + stringJoin(
-      (
-        (al_equal(lang, "rust") &&
-          al_truthy(xarStrContainsP(fn, "::")) &&
-          (!(xarCurBoundTv(stringDowncase(hn), stbl) === null)))
-          ? xarRustCloneBoundArgs(vals, null)
-          : vals
-      ),
-      ", "
-    ) + ")");
+    const fn = xarEnvLookupInOpt(hn, env, stbl, lang, null);
+    return (fn + "(" + stringJoin(vals, ", ") + ")");
   } else if (al_equal(hn, "quote")) {
     if (pairp(args)) {
       return xarRenderQuote(head(args), lang);
@@ -8468,20 +8832,16 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
       return xarFmtDelim((ctor + "("), ")", vals, xarLangUnit(lang), null, 100n);
     }
   } else {
-    const fn = xarEnvLookupIn(String(hd), env, stbl, lang);
+    const rawHd = String(hd);
+    const btv = (al_equal(lang, "rust") ? xarRustCallBoundTv(rawHd, args, stbl) : null);
+    const fn = (
+      (!(btv === null))
+        ? (btv + "::" + xarSanitizeIdent(rawHd, "rust", xarEnvKw(env)))
+        : xarEnvLookupInOpt(rawHd, env, stbl, lang, null)
+    );
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
-    const vals1 = (
-      al_equal(lang, "rust")
-        ? xarRustPackArgs(vals0, xarVarfnCallK(String(hd), env, stbl, lang))
-        : vals0
-    );
-    const vals = (
-      (al_equal(lang, "rust") &&
-        al_truthy(xarStrContainsP(fn, "::")) &&
-        (!(xarCurBoundTv(stringDowncase(String(hd)), stbl) === null)))
-        ? xarRustCloneBoundArgs(vals1, null)
-        : vals1
-    );
+    const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) : vals0);
+    const vals = ((!(btv === null)) ? xarRustCloneBoundArgsTyped(args, vals1, stbl, null) : vals1);
     return xarFmtDelim((fn + "("), ")", vals, xarLangUnit(lang), null, 100n);
   }
 }
@@ -10703,9 +11063,56 @@ export function xarRenderRustTypedLambda(params: unknown, rest: unknown, fnPtys:
   }
 }
 
+/** True when rendered type-parameter name `tv` appears in any trait's bounded-parameter list in `bm`. */
+export function xarBoundsHasTvLoop(ks: readonly string[], bm: unknown, tv: string): boolean {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xarStrInListP(tv, bm.get(head(ks))))) {
+    return true;
+  } else {
+    return xarBoundsHasTvLoop(tail(ks), bm, tv);
+  }
+}
+
+/**
+ * True when `rhs` is a bare symbol bound to an enclosing Rust type parameter carrying a trait
+ * bound (and therefore `+ Clone`), so aliasing it in `let` clones instead of moving.
+ */
+export function xarRustRhsBoundedVarP(rhs: unknown, stbl: unknown): boolean {
+  if (((!(stbl === null)) &&
+    stbl.has("__cur_bounds") &&
+    symbolp(rhs) &&
+    (!(rhs === null)) &&
+    (!(al_eq(rhs, true))))) {
+    const aty = xarInferArgTy(rhs, stbl);
+    const tpset = xarEffTpset(null, stbl);
+    const bm = stbl.get("__cur_bounds");
+    return (
+      symbolp(aty)
+        ? (
+          (!(tpset === null))
+            ? (
+              (!(bm === null))
+                ? (() => {
+                  const [_isb, nm] = xarStripBang(stringDowncase(String(aty)));
+                  const tv = tpset.get(nm);
+                  return ((!(tv === null)) ? xarBoundsHasTvLoop(mapKeys(bm), bm, tv) : null);
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
 /**
  * Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
- * direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+ * direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided, and
+ * cloning bare bounded-type-parameter aliases in Rust so the source variable stays usable.
  */
 export function xarRenderLetRhs(rhs: unknown, hasTy: unknown, ty: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
   if ((al_truthy(hasTy) &&
@@ -10720,6 +11127,8 @@ export function xarRenderLetRhs(rhs: unknown, hasTy: unknown, ty: unknown, env: 
     } else {
       return xarRenderExpr(rhs, env, stbl, lang);
     }
+  } else if ((al_equal(lang, "rust") && al_truthy(xarRustRhsBoundedVarP(rhs, stbl)))) {
+    return (xarRenderExpr(rhs, env, stbl, lang) + ".clone()");
   } else {
     return xarRenderExpr(rhs, env, stbl, lang);
   }
@@ -11535,7 +11944,8 @@ export function xarRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, env:
           const [pbnds, env2] = xarLetPrepLoop(bnds, env, env, stbl, lang, dedup, null);
           const cmt = (al_truthy(isPar) ? (pad + (al_equal(lang, "py") ? "# par-let\n" : "// par-let\n")) : "");
           const bstr = (cmt + xarEmitLetBnds(pbnds, lvl, lang, null));
-          return xarRenderStmts(body, mode, lvl, env2, stbl, lang, cons(bstr, acc));
+          const stbl2 = xarStblLetTys(stbl, bnds, null, lang);
+          return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc));
         }
       } else if ((al_equal(hn, "let*") && pairp(args))) {
         const bnds = head(args);
@@ -11544,7 +11954,8 @@ export function xarRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, env:
           return xarRenderStmts(body, mode, lvl, env, stbl, lang, acc);
         } else {
           const [env2, bstr] = xarLetstarEmitLoop(bnds, lvl, env, stbl, lang, null);
-          return xarRenderStmts(body, mode, lvl, env2, stbl, lang, cons(bstr, acc));
+          const stbl2 = xarStblLetTys(stbl, bnds, true, lang);
+          return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc));
         }
       } else if ((al_truthy(xarStrEq2(hn, "mv-let", "bind")) && pairp(args) && pairp(tail(args)))) {
         const vars = head(args);
@@ -12103,7 +12514,12 @@ export function xarRenderDefunEnvEx(form: unknown, isLocal: unknown, isMacro: un
   const hasBounds = xarAnyBoundsP(bounds);
   const bnote = (al_truthy(hasBounds) ? xarBoundsNote(tvars, bounds, stbl, kw, null) : "");
   const stblTp0 = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
-  const stblTp = (al_truthy(hasBounds) ? xarStblWithBounds(stblTp0, tparams, bounds, tpset) : stblTp0);
+  const stblTp1 = (al_truthy(hasBounds) ? xarStblWithBounds(stblTp0, tparams, bounds, tpset) : stblTp0);
+  const stblTp = (
+    (al_equal(lang, "rust") && al_truthy(hasBounds))
+      ? xarStblWithParamTys(stblTp1, params)
+      : stblTp1
+  );
   const tgenPy = xarPyTgen(tvars, bounds, stbl, kw, null);
   const tgenTs = xarBrTgen(tvars, bounds, stbl, kw, "ts", null);
   const tgenRs = xarBrTgen(tvars, bounds, stbl, kw, "rust", null);
@@ -12305,14 +12721,15 @@ export function xarRenderDefstruct(form: unknown, stbl: unknown, lang: unknown):
 
 /**
  * Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
- * `Self`, every other target binds it to a PascalCase type parameter.
+ * `Self`, every other target binds it to a PascalCase type parameter. Keep top-level `(fn ...)`
+ * parameters as `impl Fn(...)` in Rust so trait declarations match their `impl` blocks.
  */
 export function xarTraitTpStbl(tyvar: unknown, lang: unknown, kw: unknown, stbl: unknown): unknown {
   if (al_equal(tyvar, "")) {
-    return [xarStblRustDyn(stbl, lang), ""];
+    return [stbl, ""];
   } else {
     const tv = (al_equal(lang, "rust") ? "Self" : xarPascalIdent(tyvar, kw));
-    return [xarStblRustDyn(xarStblWithTpset(stbl, mapPut(new Map(), tyvar, tv)), lang), tv];
+    return [xarStblWithTpset(stbl, mapPut(new Map(), tyvar, tv)), tv];
   }
 }
 
@@ -12384,16 +12801,95 @@ export function xarTraitTsMethods(ms: unknown, env: unknown, stblTp: unknown, kw
   }
 }
 
+/** Check whether any expression in a proper list mentions `tyvar` inside a compound type. */
+export function xarTyListMentionsSymP(xs: unknown, tyvar: string): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xarTyMentionsSymNestedP(head(xs), tyvar, null))) {
+    return true;
+  } else {
+    return xarTyListMentionsSymP(tail(xs), tyvar);
+  }
+}
+
+/**
+ * Check whether a raw type expression mentions `tyvar` inside a compound type (not bare at top
+ * level), the case where Rust requires `where Self: Sized` on a trait method item.
+ */
+export function xarTyMentionsSymNestedP(ty: unknown, tyvar: string, top: boolean): boolean {
+  if (al_equal(tyvar, "")) {
+    return null;
+  } else if (symbolp(ty)) {
+    if (al_truthy(top)) {
+      return null;
+    } else {
+      const [_isb, nm] = xarStripBang(stringDowncase(String(ty)));
+      return al_equal(nm, tyvar);
+    }
+  } else if ((pairp(ty) && symbolp(head(ty)))) {
+    const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
+    if (al_truthy(xarStrEq2(hn, "fn", "function"))) {
+      const args = tail(ty);
+      return al_or(
+        (pairp(args) ? xarTyListMentionsSymP(head(args), tyvar) : null),
+        () => (
+          pairp(args)
+            ? (pairp(tail(args)) ? xarTyMentionsSymNestedP(head(tail(args)), tyvar, null) : null)
+            : null
+        )
+      );
+    } else {
+      return xarTyListMentionsSymP(tail(ty), tyvar);
+    }
+  } else if (pairp(ty)) {
+    return xarTyListMentionsSymP(ty, tyvar);
+  } else {
+    return null;
+  }
+}
+
+/** Check whether any parameter of a trait method header mentions `tyvar` inside a compound type. */
+export function xarParamsMentionSymNestedP(params: unknown, tyvar: string): boolean {
+  if ((!pairp(params))) {
+    return null;
+  } else {
+    const [_ps, hasTy, ty] = xarSplitTypedItem(head(params));
+    if ((al_truthy(hasTy) && al_truthy(xarTyMentionsSymNestedP(ty, tyvar, true)))) {
+      return true;
+    } else {
+      return xarParamsMentionSymNestedP(tail(params), tyvar);
+    }
+  }
+}
+
+/**
+ * True when a Rust trait method needs `where Self: Sized` because `Self` appears inside a compound
+ * type such as `[Self; N]` or `impl Fn(Self, ...) -> R`.
+ */
+export function xarTraitMethodNeedsSizedP(d: unknown, tyvar: string): boolean {
+  if (al_equal(tyvar, "")) {
+    return null;
+  } else {
+    const [_m, params, hasRet, ret] = xarTraitMethodParts(d);
+    return al_or(
+      xarParamsMentionSymNestedP(params, tyvar),
+      () => (al_truthy(hasRet) ? xarTyMentionsSymNestedP(ret, tyvar, true) : null)
+    );
+  }
+}
+
 /**
  * Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
  * body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
  */
-export function xarTraitRustMethods(ms: unknown, env: unknown, stblTp: unknown, kw: unknown, acc: XarStrList): string {
+export function xarTraitRustMethods(ms: unknown, tyvar: string, env: unknown, stblTp: unknown, kw: unknown, acc: XarStrList): string {
   if ((ms === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    const [nm, ps, rt] = xarTraitMethodSig(head(ms), env, stblTp, "rust", kw);
-    return xarTraitRustMethods(tail(ms), env, stblTp, kw, cons(("    fn " + nm + "(" + ps + ") -> " + ((rt === null) ? "Val" : rt) + ";\n"), acc));
+    const d = head(ms);
+    const [nm, ps, rt] = xarTraitMethodSig(d, env, stblTp, "rust", kw);
+    const sized = (al_truthy(xarTraitMethodNeedsSizedP(d, tyvar)) ? " where Self: Sized" : "");
+    return xarTraitRustMethods(tail(ms), tyvar, env, stblTp, kw, cons(("    fn " + nm + "(" + ps + ") -> " + ((rt === null) ? "Val" : rt) + sized + ";\n"), acc));
   }
 }
 
@@ -12514,7 +13010,7 @@ export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang:
   } else if (al_equal(lang, "ts")) {
     return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + " {\n" + xarTraitTsMethods(ms, env, stblTp, kw, null) + "}\n\n");
   } else {
-    const body = xarTraitRustMethods(ms, env, stblTp, kw, null);
+    const body = xarTraitRustMethods(ms, tyvar, env, stblTp, kw, null);
     return ("// " + note + "\n" + "pub trait " + tname + " {\n" + body + "}\n\n");
   }
 }
@@ -12658,11 +13154,58 @@ export function xarTyHeadLabel(ty: unknown): string {
 }
 
 /**
- * Runtime test a dispatching forwarder uses for one impl's concrete type, or `""` when the type has
- * no cheap test and the impl becomes the fallback clause. TypeScript erases struct interfaces, so
- * only JavaScript tests a user type with `instanceof`.
+ * Extract the lowercased element type head of a parameterized container (`(vec i64 3)` -> `"i64"`),
+ * or `""` when untyped or not a sequence container.
  */
-export function xarImplTypeTest(tlab: string, vn: string, lang: string, tystr: string): string {
+export function xarTyElemHead(ty: unknown): string {
+  if ((pairp(ty) && symbolp(head(ty)) && pairp(tail(ty)))) {
+    const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
+    if ((al_equal(hn, "vec") || al_equal(hn, "pvec") || al_equal(hn, "list"))) {
+      return xarTyHeadLabel(head(tail(ty)));
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Append a Python first-element type check for typed sequence containers so `(vec i64 4)` and
+ * `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+ */
+export function xarPyElemGuard(base: string, vn: string, elem: string): string {
+  if (al_equal(elem, "f64")) {
+    return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], float))");
+  } else if (al_equal(elem, "i64")) {
+    return (base + " and (len(" + vn + ") == 0 or (isinstance(" + vn + "[0], int) and not isinstance(" + vn + "[0], bool)))");
+  } else if (al_equal(elem, "str")) {
+    return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], str))");
+  } else if (al_equal(elem, "bool")) {
+    return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], bool))");
+  } else {
+    return base;
+  }
+}
+
+/** Append an optional length guard for sized vector types in Python, JS, and TS dispatchers. */
+export function xarImplLenGuard(base: string, vn: string, vlen: bigint, lang: string): string {
+  if ((vlen < 0n)) {
+    return base;
+  } else if (al_equal(lang, "py")) {
+    return (base + " and len(" + vn + ") == " + String(vlen));
+  } else {
+    return (base + " && " + vn + ".length === " + String(vlen));
+  }
+}
+
+/**
+ * Runtime test a dispatching forwarder uses for one impl's concrete type (including primitive
+ * vectors, maps, and length-indexed vectors), or `""` when the type has no cheap test and becomes
+ * the fallback clause. TypeScript erases struct interfaces, so only JavaScript tests a user type
+ * with `instanceof`.
+ */
+export function xarImplTypeTestEx(tlab: string, vlen: bigint, elem: string, vn: string, lang: string, tystr: string): string {
   if (al_equal(lang, "py")) {
     if (al_equal(tlab, "bool")) {
       return ("isinstance(" + vn + ", bool)");
@@ -12672,8 +13215,12 @@ export function xarImplTypeTest(tlab: string, vn: string, lang: string, tystr: s
       return ("isinstance(" + vn + ", float)");
     } else if (al_equal(tlab, "str")) {
       return ("isinstance(" + vn + ", str)");
+    } else if ((al_equal(tlab, "f64-vec") || al_equal(tlab, "f32-vec"))) {
+      return xarPyElemGuard(xarImplLenGuard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, "f64");
+    } else if ((al_equal(tlab, "i64-vec") || al_equal(tlab, "i32-vec") || al_equal(tlab, "u8-vec"))) {
+      return xarPyElemGuard(xarImplLenGuard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, "i64");
     } else if ((al_equal(tlab, "list") || al_equal(tlab, "vec") || al_equal(tlab, "pvec"))) {
-      return ("isinstance(" + vn + ", list)");
+      return xarPyElemGuard(xarImplLenGuard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, elem);
     } else if (al_equal(tlab, "map")) {
       return ("isinstance(" + vn + ", dict)");
     } else if (al_truthy(xarIdentLikeP(tystr))) {
@@ -12689,8 +13236,21 @@ export function xarImplTypeTest(tlab: string, vn: string, lang: string, tystr: s
     return ("typeof " + vn + " === \"number\"");
   } else if (al_equal(tlab, "str")) {
     return ("typeof " + vn + " === \"string\"");
-  } else if ((al_equal(tlab, "list") || al_equal(tlab, "vec") || al_equal(tlab, "pvec"))) {
-    return ("Array.isArray(" + vn + ")");
+  } else if (al_equal(tlab, "f64-vec")) {
+    return xarImplLenGuard((vn + " instanceof Float64Array"), vn, vlen, lang);
+  } else if (al_equal(tlab, "f32-vec")) {
+    return xarImplLenGuard((vn + " instanceof Float32Array"), vn, vlen, lang);
+  } else if (al_equal(tlab, "i32-vec")) {
+    return xarImplLenGuard((vn + " instanceof Int32Array"), vn, vlen, lang);
+  } else if (al_equal(tlab, "u8-vec")) {
+    return xarImplLenGuard((vn + " instanceof Uint8Array"), vn, vlen, lang);
+  } else if ((al_equal(tlab, "i64-vec") ||
+    al_equal(tlab, "list") ||
+    al_equal(tlab, "vec") ||
+    al_equal(tlab, "pvec"))) {
+    return xarImplLenGuard(("Array.isArray(" + vn + ")"), vn, vlen, lang);
+  } else if (al_equal(tlab, "map")) {
+    return (vn + " instanceof Map");
   } else if ((al_equal(lang, "js") && al_truthy(xarIdentLikeP(tystr)))) {
     return (vn + " instanceof " + tystr);
   } else {
@@ -12704,7 +13264,7 @@ export function xarSplitTestable(entries: unknown, lang: string, vn: string, acc
     return [reverse(accT), reverse(accU)];
   } else {
     const e = head(entries);
-    const tst = xarImplTypeTest(al_at(e, 1n), vn, lang, al_at(e, 2n));
+    const tst = xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n));
     if ((al_len(tst) === 0n)) {
       return xarSplitTestable(tail(entries), lang, vn, accT, cons(e, accU));
     } else {
@@ -12733,7 +13293,10 @@ export function xarImplHasMemberP(f: unknown, mlow: string): boolean {
   })) === null)));
 }
 
-/** Collect `(function-name type-label rendered-type)` for every impl that defines one trait method. */
+/**
+ * Collect `(function-name head-label rendered-type sized-len elem-head)` for every impl that defines
+ * one trait method, preserving container heads, element heads, and vector sizes for dispatch.
+ */
 export function xarImplEntriesFor(mlow: string, impls: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
   if ((impls === null)) {
     return reverse(acc);
@@ -12744,8 +13307,10 @@ export function xarImplEntriesFor(mlow: string, impls: unknown, lang: unknown, k
         ? cons(
           [
             xarImplFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, null, lang, kw),
-            xarTyExprLabel(ty),
-            xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stbl, lang))
+            xarTyHeadLabel(ty),
+            xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stbl, lang)),
+            xarTySizedLen(ty),
+            xarTyElemHead(ty)
           ],
           acc
         )
@@ -12832,7 +13397,11 @@ export function xarForwarderClauses(entries: unknown, pstr: string, vn: string, 
   } else {
     const e = head(entries);
     const last = al_bool((tail(entries) === null));
-    const test = (al_truthy(last) ? "" : xarImplTypeTest(al_at(e, 1n), vn, lang, al_at(e, 2n)));
+    const test = (
+      al_truthy(last)
+        ? ""
+        : xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n))
+    );
     const call = (al_at(e, 0n) + "(" + pstr + ")");
     return xarForwarderClauses(tail(entries), pstr, vn, lang, cons(
       (al_equal(lang, "py") ? (
@@ -12969,7 +13538,7 @@ export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown
   const [_tr, tyvar] = xarTraitHdr(tf);
   const tv = (al_equal(tyvar, "") ? "A" : xarPascalIdent(tyvar, kw));
   const tvlow = (al_equal(tyvar, "") ? "a" : tyvar);
-  const stblTp = xarStblRustDyn(xarStblWithTpset(stbl, mapPut(new Map(), tvlow, tv)), "rust");
+  const stblTp = xarStblWithTpset(stbl, mapPut(new Map(), tvlow, tv));
   const tname = xarTraitPascal(tlow, stbl, kw);
   const nm = xarSanitizeIdent(mlow, "rust", kw);
   const [_m, params, hasRet, ret] = xarTraitMethodParts(decl);
@@ -12978,24 +13547,27 @@ export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown
 }
 
 /**
- * Emit a concrete Rust forwarder for a method whose trait declaration is not in scope, calling the
- * single impl through a fully qualified path.
+ * Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
+ * per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
  */
 export function xarRustConcreteForwarder(mlow: string, impl: unknown, env: unknown, stbl: unknown, kw: unknown): string {
   const [traw, ty] = xarImplHdr(impl);
+  const tlow = stringDowncase(traw);
+  const hasTrait = al_bool((!(xarTraitFormOf(tlow, stbl) === null)));
   const d = head(xarFilter(xarImplMembers(impl), ((m) => {
     return al_equal(stringDowncase(xarImplMemberName(m)), mlow);
   })));
   const tystr = xarRenderTypeIn(ty, "rust", kw, env, xarStblRustDyn(stbl, "rust"));
   const tname = xarTraitPascal(traw, stbl, kw);
   const nm = xarSanitizeIdent(mlow, "rust", kw);
+  const target = (
+    al_truthy(hasTrait)
+      ? ("<" + tystr + " as " + tname + ">::" + nm)
+      : xarImplFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, stbl, "rust", kw)
+  );
   const [params, hasRet, ret] = xarDefSigParts(d);
-  const [pn, pt] = xarPrepStructFieldsIn(params, env, xarStblRustDyn(stbl, "rust"), "rust", kw, null, null);
-  return ("// " + xarSanitizeComment(("Alien resolves trait method " + mlow + " statically; this view forwards to the single impl."), true) + "\n" + "pub fn " + nm + "(" + xarTraitParamsStr(pn, pt, "Val", null) + ") -> " + (
-    al_truthy(hasRet)
-      ? xarRenderTypeIn(ret, "rust", kw, env, xarStblRustDyn(stbl, "rust"))
-      : "Val"
-  ) + " {\n    <" + tystr + " as " + tname + ">::" + nm + "(" + stringJoin(pn, ", ") + ")\n}\n\n");
+  const [pn, pt] = xarPrepStructFieldsIn(params, env, stbl, "rust", kw, null, null);
+  return ("// " + xarSanitizeComment(("Alien resolves trait method " + mlow + " statically; this view forwards to the single impl."), true) + "\n" + "pub fn " + nm + "(" + xarTraitParamsStr(pn, pt, "Val", null) + ") -> " + (al_truthy(hasRet) ? xarRenderTypeIn(ret, "rust", kw, env, stbl) : "Val") + " {\n    " + target + "(" + stringJoin(pn, ", ") + ")\n}\n\n");
 }
 
 /** Monomorphic Rust forwarders for one trait, emitted beside its last impl. */
@@ -13021,11 +13593,14 @@ export function xarTrimTrailingBlank(s: string): string {
 /**
  * Render a Wave-T9C `(impl (Ord i64) ...)` declaration: the member bodies plus the idiomatic impl
  * bundle each target uses (Python class, frozen JS object, typed TS dictionary, Rust impl block).
+ * When a trait was never declared in this unit, Rust emits plain functions instead of inventing an
+ * `impl` block and TypeScript omits the undeclared interface annotation.
  */
 export function xarRenderImplEnv(f: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
   const [traw, ty] = xarImplHdr(f);
   const kw = xarEnvKw(env);
   const tlow = stringDowncase(traw);
+  const hasTrait = al_bool((!(xarTraitFormOf(tlow, stbl) === null)));
   const tname = xarTraitPascal(traw, stbl, kw);
   const label = xarImplLabel(tname, ty);
   const ds = xarImplMembers(f);
@@ -13044,9 +13619,12 @@ export function xarRenderImplEnv(f: unknown, env: unknown, stbl: unknown, lang: 
     return (bodies + "/** " + note + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "});\n\n" + fwd);
   } else if (al_equal(lang, "ts")) {
     const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
-    return (bodies + "/** " + note + " */\n" + "const " + label + ": " + tname + "<" + tystr + "> = {" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "};\n\n" + fwd);
-  } else {
+    const tann = (al_truthy(hasTrait) ? (": " + tname + "<" + tystr + ">") : "");
+    return (bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "};\n\n" + fwd);
+  } else if (al_truthy(hasTrait)) {
     return ("// " + note + "\nimpl " + tname + " for " + tystr + " {\n" + xarTrimTrailingBlank(xarRenderImplRustItems(ds, env, stbl, null)) + "}\n\n" + fwd);
+  } else {
+    return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xarRenderImplBodies(renamed, env, stbl, "rust", null) + fwd);
   }
 }
 
@@ -14082,7 +14660,7 @@ export function xarRenderModule(form: unknown, stbl: unknown, lang: unknown, ann
 
 /** Map an Alien FFI boundary type name to its Rust C-ABI type string. */
 export function xarFfiRustTy(tname: string): string {
-  if (al_equal(tname, "i64")) {
+  if ((al_equal(tname, "i64") || al_equal(tname, "int"))) {
     return "i64";
   } else if (al_equal(tname, "u64")) {
     return "u64";
@@ -14118,9 +14696,189 @@ export function xarFfiFmtParamsLoop(ps: unknown, lang: unknown, kw: unknown, acc
         ? xarSanitizeIdent(String(head(p)), lang, kw)
         : xarSanitizeIdent(String(p), lang, kw)
     );
-    const pt = ((pairp(p) && pairp(tail(p))) ? stringDowncase(String(head(tail(p)))) : "i64");
-    const ts = (al_equal(lang, "rust") ? xarFfiRustTy(pt) : pt);
+    const pty = ((pairp(p) && pairp(tail(p))) ? head(tail(p)) : null);
+    const ts = (al_truthy(xarFfiCfnTyP(pty)) ? xarFfiCfnText(pty, lang) : ((pty === null) ? "i64" : (al_equal(lang, "rust") ? xarFfiRustTy(stringDowncase(String(pty))) : stringDowncase(String(pty)))));
     return xarFfiFmtParamsLoop(tail(ps), lang, kw, cons((pn + ": " + ts), acc));
+  }
+}
+
+/** Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position. */
+export function xarFfiCfnTyP(ty: unknown): boolean {
+  return (
+    pairp(ty) &&
+    (
+      symbolp(head(ty)) &&
+      (
+        al_equal(stringDowncase(String(head(ty))), "c-fn") &&
+        (pairp(tail(ty)) && (pairp(tail(tail(ty))) && pairp(tail(tail(tail(ty))))))
+      )
+    )
+  );
+}
+
+/** Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise). */
+export function xarFfiCfnMemberTys(ps: unknown, lang: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const t0 = ((pairp(p) && pairp(tail(p))) ? stringDowncase(String(head(tail(p)))) : "i64");
+    return xarFfiCfnMemberTys(tail(ps), lang, cons((al_equal(lang, "rust") ? xarFfiRustTy(t0) : t0), acc));
+  }
+}
+
+/** Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments. */
+export function xarFfiCfnText(ty: unknown, lang: string): string {
+  const ps = head(tail(ty));
+  const rty = stringDowncase(String(nth(3n, ty)));
+  const mts = stringJoin(xarFfiCfnMemberTys(ps, lang, null), ", ");
+  if (al_equal(lang, "rust")) {
+    return ("extern \"C\" fn(" + mts + ")" + (al_equal(rty, "void") ? "" : (" -> " + xarFfiRustTy(rty))));
+  } else {
+    return ("c-fn(" + mts + ") -> " + rty);
+  }
+}
+
+/** Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type. */
+export function xarFfiCbSigText(ps: unknown, rty: unknown): string {
+  return (stringJoin(xarFfiCfnMemberTys(ps, "alien", null), ",") + "->" + stringDowncase(String(rty)));
+}
+
+/** Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact. */
+export function xarFfiCbNormExpr(e: unknown): unknown {
+  if ((!pairp(e))) {
+    return e;
+  } else {
+    const hd = head(e);
+    const args = tail(e);
+    const hn = (symbolp(hd) ? stringDowncase(String(hd)) : "");
+    if ((al_equal(hn, "quote") ||
+      al_equal(hn, "__xa_vec_lit") ||
+      al_equal(hn, "extern-c") ||
+      al_equal(hn, "export-c"))) {
+      return e;
+    } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
+      return [hd, xarFfiCbNormQq(head(args), 1n)];
+    } else if ((al_equal(hn, "ffi-callback") &&
+      (xarProperListLen(e) === 5n) &&
+      symbolp(head(tail(e))) &&
+      symbolp(nth(3n, e)) &&
+      al_equal(String(nth(3n, e)), "->"))) {
+      return [hd, head(tail(e)), xarFfiCbSigText(nth(2n, e), nth(4n, e))];
+    } else if (((al_equal(hn, "case") || al_equal(hn, "match")) && pairp(args))) {
+      return cons(hd, cons(xarFfiCbNormExpr(head(args)), xarFfiCbNormItems(tail(args), null)));
+    } else if (al_equal(hn, "recv-match")) {
+      return cons(hd, xarFfiCbNormItems(args, null));
+    } else if (al_equal(hn, "cond")) {
+      return cons(hd, xarFfiCbNormClauses(args, null));
+    } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(args))) {
+      return cons(hd, cons(xarFfiCbNormItems(head(args), null), xarFfiCbNormList(tail(args), null)));
+    } else if (((al_equal(hn, "lambda") || al_equal(hn, "bind") || al_equal(hn, "mv-let")) && pairp(args))) {
+      return cons(hd, cons(head(args), xarFfiCbNormList(tail(args), null)));
+    } else if (((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local") ||
+        al_equal(hn, "defmacro")) &&
+      pairp(args) &&
+      pairp(tail(args)))) {
+      return cons(hd, cons(head(args), cons(head(tail(args)), xarFfiCbNormList(tail(tail(args)), null))));
+    } else {
+      return xarFfiCbNormList(e, null);
+    }
+  }
+}
+
+/** Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code. */
+// local
+function xarFfiCbNormQq(e: unknown, depth: bigint): unknown {
+  if ((!pairp(e))) {
+    return e;
+  } else {
+    const hd = head(e);
+    const args = tail(e);
+    const hn = ((symbolp(hd) && pairp(args) && (tail(args) === null)) ? stringDowncase(String(hd)) : "");
+    if (al_equal(hn, "quasiquote")) {
+      return [hd, xarFfiCbNormQq(head(args), al_wrap((depth + 1n)))];
+    } else if ((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"))) {
+      return [
+        hd,
+        (
+          (depth === 1n)
+            ? xarFfiCbNormExpr(head(args))
+            : xarFfiCbNormQq(head(args), al_wrap((depth - 1n)))
+        )
+      ];
+    } else {
+      return cons(xarFfiCbNormQq(hd, depth), xarFfiCbNormQq(args, depth));
+    }
+  }
+}
+
+/** Keep case keys, match patterns, and let binders opaque while normalizing each executable tail. */
+// local
+function xarFfiCbNormItems(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return xarFfiCbRevOnto(acc, xs);
+  } else {
+    const it = head(xs);
+    const item = (pairp(it) ? cons(head(it), xarFfiCbNormList(tail(it), null)) : it);
+    return xarFfiCbNormItems(tail(xs), cons(item, acc));
+  }
+}
+
+/** Normalize each executable test and body in a cond clause, not the clause spine itself. */
+// local
+function xarFfiCbNormClauses(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return xarFfiCbRevOnto(acc, xs);
+  } else {
+    return xarFfiCbNormClauses(tail(xs), cons(xarFfiCbNormList(head(xs), null), acc));
+  }
+}
+
+/** Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail. */
+export function xarFfiCbNormList(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(xs)) {
+    return xarFfiCbNormList(tail(xs), cons(xarFfiCbNormExpr(head(xs)), acc));
+  } else {
+    return xarFfiCbRevOnto(acc, xarFfiCbNormExpr(xs));
+  }
+}
+
+/** Cons reversed accumulator `racc` back onto tail `tl`, rebuilding a dotted list in original order. */
+export function xarFfiCbRevOnto(racc: unknown, tl: unknown): unknown {
+  if ((racc === null)) {
+    return tl;
+  } else {
+    return xarFfiCbRevOnto(tail(racc), cons(head(racc), tl));
+  }
+}
+
+/** Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization. */
+export function xarFfiCbAnyP(stk: unknown): boolean {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    if ((!pairp(e))) {
+      return xarFfiCbAnyP(tail(stk));
+    } else if ((symbolp(head(e)) && al_equal(stringDowncase(String(head(e))), "ffi-callback"))) {
+      return true;
+    } else {
+      return xarFfiCbAnyP(cons(head(e), cons(tail(e), tail(stk))));
+    }
+  }
+}
+
+/** Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none). */
+export function xarFfiCbNormForms(forms: unknown): unknown {
+  if (al_truthy(xarFfiCbAnyP([forms]))) {
+    return xarFfiCbNormList(forms, null);
+  } else {
+    return forms;
   }
 }
 
@@ -16705,7 +17463,7 @@ export function xarPyNeedsFutureAnnP(body: unknown, stbl: unknown): unknown {
  * fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
  */
 export function xarRenderProgramWithCases(forms0: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
-  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(forms0, lang));
+  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(xarFfiCbNormForms(forms0), lang));
   return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap);
 }
 
@@ -20176,6 +20934,20 @@ export function xarGoRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): un
 }
 
 /**
+ * Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
+ * lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
+ */
+export function xarGoModFnName(raw: string, env: unknown, stbl: unknown, kw: unknown): string {
+  const cm = xarEnvCurmod(env);
+  const base = xarGoSanitizeIdent(raw, kw);
+  if (((!(cm === null)) && (!(al_truthy(xarGoSoleModP(cm, stbl)))))) {
+    return xarGoFixHead((xarGoModFlatPfx(cm, kw) + "__" + base), kw);
+  } else {
+    return base;
+  }
+}
+
+/**
  * Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
  * the rendered body.
  */
@@ -20185,7 +20957,7 @@ export function xarGoImplMethods(ds: unknown, recv: string, base: string, env: u
   } else {
     const d = head(ds);
     const mlow = stringDowncase(xarImplMemberName(d));
-    const fn = xarGoSanitizeIdent((base + "-" + mlow), kw);
+    const fn = xarGoModFnName((base + "-" + mlow), env, stbl, kw);
     const [params, hasRet, ret] = xarDefSigParts(d);
     return xarGoImplMethods(tail(ds), recv, base, env, stbl, kw, cons(
       ("func (" + recv + ") " + xarGoSanitizeIdent(mlow, kw) + "(" + xarGoSigParams(params, env, stbl, kw, null, null) + ") " + (al_truthy(hasRet) ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + "\treturn " + fn + "(" + xarGoSigArgs(params, kw, null) + ")\n}\n\n"),
@@ -20207,22 +20979,25 @@ export function xarGoAnyParams(params: unknown, kw: unknown, acc: XarStrList): s
   }
 }
 
-/** Format one impl clause's arguments, asserting every parameter back to the type that impl declares. */
-export function xarGoAssertArgs(params: unknown, env: unknown, stbl: unknown, kw: unknown, acc: XarStrList): string {
-  if ((!pairp(params))) {
+/**
+ * Format one impl clause's arguments using the forwarder's own parameter names `fnames`, asserting
+ * each argument to the type that impl declares so impls with different parameter names stay valid.
+ */
+export function xarGoAssertArgs(fnames: XarStrList, params: unknown, env: unknown, stbl: unknown, kw: unknown, acc: XarStrList): string {
+  if (((fnames === null) || (!pairp(params)))) {
     return stringJoin(reverse(acc), ", ");
   } else {
-    const [psym, hasTy, ty] = xarSplitTypedItem(head(params));
-    const nm = xarGoSanitizeIdent(String(psym), kw);
-    return xarGoAssertArgs(tail(params), env, stbl, kw, cons((al_truthy(hasTy) ? (nm + ".(" + xarGoRenderType(ty, kw, env, stbl) + ")") : nm), acc));
+    const [_psym, hasTy, ty] = xarSplitTypedItem(head(params));
+    const nm = head(fnames);
+    return xarGoAssertArgs(tail(fnames), tail(params), env, stbl, kw, cons((al_truthy(hasTy) ? (nm + ".(" + xarGoRenderType(ty, kw, env, stbl) + ")") : nm), acc));
   }
 }
 
 /**
- * Emit one `case int64:` clause per impl that a Go forwarder can test, the last impl staying
- * unguarded so the forwarder always returns.
+ * Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
+ * check for length-indexed vector impls and leaving the last impl unguarded.
  */
-export function xarGoForwarderClauses(defs: unknown, mlow: string, vn: string, env: unknown, stbl: unknown, kw: unknown, acc: XarStrList): string {
+export function xarGoForwarderClauses(defs: unknown, mlow: string, fnames: XarStrList, vn: string, env: unknown, stbl: unknown, kw: unknown, acc: XarStrList): string {
   if ((defs === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -20231,17 +21006,43 @@ export function xarGoForwarderClauses(defs: unknown, mlow: string, vn: string, e
     const d = head(xarFilter(xarImplMembers(head(defs)), ((m) => {
       return al_equal(stringDowncase(xarImplMemberName(m)), mlow);
     })));
-    const fn = xarGoSanitizeIdent((xarImplBaseRaw(traw, ty) + "-" + mlow), kw);
+    const fn = xarGoModFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, stbl, kw);
+    const gty = xarGoRenderType(ty, kw, env, stbl);
+    const vlen = xarTySizedLen(ty);
+    const lchk = ((vlen >= 0n) ? (" && len(" + vn + ".(" + gty + ")) == " + String(vlen)) : "");
     const [params, _hr, _rt] = xarDefSigParts(d);
-    const call = (fn + "(" + xarGoAssertArgs(params, env, stbl, kw, null) + ")");
-    return xarGoForwarderClauses(tail(defs), mlow, vn, env, stbl, kw, cons(
+    const call = (fn + "(" + xarGoAssertArgs(fnames, params, env, stbl, kw, null) + ")");
+    return xarGoForwarderClauses(tail(defs), mlow, fnames, vn, env, stbl, kw, cons(
       (
         al_truthy(last)
           ? ("\treturn " + call + "\n")
-          : ("\tif _, ok := " + vn + ".(" + xarGoRenderType(ty, kw, env, stbl) + "); ok {\n" + "\t\treturn " + call + "\n\t}\n")
+          : ("\tif _, ok := " + vn + ".(" + gty + "); ok" + lchk + " {\n" + "\t\treturn " + call + "\n\t}\n")
       ),
       acc
     ));
+  }
+}
+
+/**
+ * Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
+ * type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+ */
+export function xarGoCommonRetType(defs: unknown, mlow: string, cur: string, env: unknown, stbl: unknown, kw: unknown): string {
+  if ((defs === null)) {
+    return cur;
+  } else {
+    const d = head(xarFilter(xarImplMembers(head(defs)), ((m) => {
+      return al_equal(stringDowncase(xarImplMemberName(m)), mlow);
+    })));
+    const [_p, hasRet, ret] = xarDefSigParts(d);
+    const rty = (al_truthy(hasRet) ? xarGoRenderRetType(ret, kw, env, stbl) : "any");
+    if (al_equal(cur, "")) {
+      return xarGoCommonRetType(tail(defs), mlow, rty, env, stbl, kw);
+    } else if (al_equal(xarStripBlkCmts(cur), xarStripBlkCmts(rty))) {
+      return xarGoCommonRetType(tail(defs), mlow, cur, env, stbl, kw);
+    } else {
+      return "any";
+    }
   }
 }
 
@@ -20274,18 +21075,23 @@ export function xarGoTraitForwarders(mlows: unknown, tlow: unknown, tf: unknown,
           const vn = (((didx < 0n) || (didx >= xarProperListLen(names))) ? "" : nth(didx, names));
           const ordered = ((tail(defs) === null) ? defs : (al_equal(vn, "") ? [head(defs)] : defs));
           const single = al_bool((tail(ordered) === null));
+          const retS = (
+            al_truthy(single)
+              ? (al_truthy(hasRet) ? xarGoRenderRetType(ret, kw, env, stbl) : "any")
+              : xarGoCommonRetType(ordered, mlow, "", env, stbl, kw)
+          );
           return cons(
             ("// " + xarSanitizeComment(("Alien resolves trait method " + mlow + " statically; this view forwards to the impls."), null) + "\n" + "func " + xarGoSanitizeIdent(mlow, kw) + "(" + (
               al_truthy(single)
                 ? xarGoSigParams(params, env, stbl, kw, null, null)
                 : xarGoAnyParams(params, kw, null)
-            ) + ") " + (al_truthy(hasRet) ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + (
+            ) + ") " + retS + " {\n" + (
               al_truthy(single)
                 ? ("\treturn " + (() => {
                   const [traw, ty] = xarImplHdr(head(ordered));
-                  return xarGoSanitizeIdent((xarImplBaseRaw(traw, ty) + "-" + mlow), kw);
+                  return xarGoModFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, stbl, kw);
                 })() + "(" + vars + ")\n")
-                : xarGoForwarderClauses(ordered, mlow, vn, env, stbl, kw, null)
+                : xarGoForwarderClauses(ordered, mlow, names, vn, env, stbl, kw, null)
             ) + "}\n\n"),
             acc
           );
@@ -20296,7 +21102,8 @@ export function xarGoTraitForwarders(mlows: unknown, tlow: unknown, tf: unknown,
 
 /**
  * Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
- * methods, a compile-time conformance check and the monomorphic forwarders.
+ * methods, a compile-time conformance check (when the trait is declared in this unit), and the
+ * monomorphic forwarders.
  */
 export function xarGoRenderImplEnv(f: unknown, env: unknown, stbl: unknown): unknown {
   const [traw, ty] = xarImplHdr(f);
@@ -20317,7 +21124,11 @@ export function xarGoRenderImplEnv(f: unknown, env: unknown, stbl: unknown): unk
       })()
   );
   const tystr = xarGoRenderType(ty, kw, env, stbl);
-  const conf = ("var _ " + tname + (al_truthy(gen) ? ("[" + tystr + "]") : "") + " = " + recv + "{}\n\n");
+  const conf = (
+    (tf === null)
+      ? ""
+      : ("var _ " + tname + (al_truthy(gen) ? ("[" + tystr + "]") : "") + " = " + recv + "{}\n\n")
+  );
   const fwd = (
     al_truthy(xarImplIsLastP(f, xarTraitImpls(tlow, stbl)))
       ? xarGoTraitForwarders(xarTraitMethodLows(tf, xarTraitImpls(tlow, stbl)), tlow, tf, xarTraitImpls(tlow, stbl), env, stbl, kw, null)
@@ -22047,7 +22858,8 @@ export function xarErlResolveCallTarget(raw: unknown, env: unknown, stbl: unknow
   } else {
     const low = stringDowncase(raw);
     const cm = xarErlEnvCurmod(env);
-    if (((!(cm === null)) && al_truthy(xarModHasDefP(cm, low, stbl)))) {
+    if (((!(cm === null)) &&
+      (al_truthy(xarModHasDefP(cm, low, stbl)) || xarErlEnvFuns(env).has((cm + "/" + low))))) {
       return xarErlFlatFnName(raw, cm, kw, stbl);
     } else if (al_truthy((() => {
       const uq = xarErlEnvUnqual(env);
@@ -24991,20 +25803,50 @@ export function xarErlRenderTrait(f: unknown, env: unknown, stbl: unknown, doc: 
 }
 
 /**
- * Erlang guard testing one impl's concrete type, or `""` when the type has no cheap guard and the
- * impl becomes the final catch-all clause.
+ * Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
+ * `(f64-vec 4)` stay disjoint regardless of impl declaration order.
  */
-export function xarErlTypeGuard(tlab: string, vn: string): string {
+export function xarErlVecElemGuard(base: string, vn: string, elem: string): string {
+  if (al_equal(elem, "f64")) {
+    return (base + ", (element(2, " + vn + ") =:= [] orelse is_float(hd(element(2, " + vn + "))))");
+  } else if (al_equal(elem, "i64")) {
+    return (base + ", (element(2, " + vn + ") =:= [] orelse is_integer(hd(element(2, " + vn + "))))");
+  } else if (al_equal(elem, "bool")) {
+    return (base + ", (element(2, " + vn + ") =:= [] orelse is_boolean(hd(element(2, " + vn + "))))");
+  } else if (al_equal(elem, "str")) {
+    return (base + ", (element(2, " + vn + ") =:= [] orelse is_list(hd(element(2, " + vn + "))))");
+  } else {
+    return base;
+  }
+}
+
+/**
+ * Erlang guard testing one impl's concrete type (including `{al_vec, L}` vectors and length-indexed
+ * primitive/generic vectors), or `""` when the type has no cheap guard and becomes the catch-all.
+ */
+export function xarErlTypeGuard(ty: unknown, vn: string): string {
+  const tlab = xarTyHeadLabel(ty);
+  const vlen = xarTySizedLen(ty);
+  const elem = xarTyElemHead(ty);
   if (al_equal(tlab, "i64")) {
     return ("is_integer(" + vn + ")");
   } else if (al_equal(tlab, "f64")) {
     return ("is_float(" + vn + ")");
   } else if (al_equal(tlab, "bool")) {
     return ("is_boolean(" + vn + ")");
-  } else if ((al_equal(tlab, "str") ||
-    al_equal(tlab, "list") ||
-    al_equal(tlab, "vec") ||
-    al_equal(tlab, "pvec"))) {
+  } else if ((al_equal(tlab, "f64-vec") || al_equal(tlab, "f32-vec"))) {
+    const base = ("is_tuple(" + vn + "), tuple_size(" + vn + ") =:= 2, element(1, " + vn + ") =:= al_vec, is_list(element(2, " + vn + "))");
+    const lchk = ((vlen >= 0n) ? (", length(element(2, " + vn + ")) =:= " + String(vlen)) : "");
+    return xarErlVecElemGuard((base + lchk), vn, "f64");
+  } else if ((al_equal(tlab, "i64-vec") || al_equal(tlab, "i32-vec") || al_equal(tlab, "u8-vec"))) {
+    const base = ("is_tuple(" + vn + "), tuple_size(" + vn + ") =:= 2, element(1, " + vn + ") =:= al_vec, is_list(element(2, " + vn + "))");
+    const lchk = ((vlen >= 0n) ? (", length(element(2, " + vn + ")) =:= " + String(vlen)) : "");
+    return xarErlVecElemGuard((base + lchk), vn, "i64");
+  } else if ((al_equal(tlab, "vec") || al_equal(tlab, "pvec"))) {
+    const base = ("is_tuple(" + vn + "), tuple_size(" + vn + ") =:= 2, element(1, " + vn + ") =:= al_vec, is_list(element(2, " + vn + "))");
+    const lchk = ((vlen >= 0n) ? (", length(element(2, " + vn + ")) =:= " + String(vlen)) : "");
+    return xarErlVecElemGuard((base + lchk), vn, elem);
+  } else if ((al_equal(tlab, "str") || al_equal(tlab, "list"))) {
     return ("is_list(" + vn + ")");
   } else if (al_equal(tlab, "sym")) {
     return ("is_atom(" + vn + ")");
@@ -25021,7 +25863,7 @@ export function xarErlSplitGuarded(impls: unknown, vn: string, accG: unknown, ac
     return [reverse(accG), reverse(accU)];
   } else {
     const [_tr, ty] = xarImplHdr(head(impls));
-    if ((al_len(xarErlTypeGuard(xarTyHeadLabel(ty), vn)) === 0n)) {
+    if ((al_len(xarErlTypeGuard(ty, vn)) === 0n)) {
       return xarErlSplitGuarded(tail(impls), vn, accG, cons(head(impls), accU));
     } else {
       return xarErlSplitGuarded(tail(impls), vn, cons(head(impls), accG), accU);
@@ -25059,7 +25901,7 @@ export function xarErlDispatchClauses(nm: string, mlow: string, impls: unknown, 
   } else {
     const [traw, ty] = xarImplHdr(head(impls));
     const last = al_bool((tail(impls) === null));
-    const g = (al_truthy(last) ? "" : xarErlTypeGuard(xarTyHeadLabel(ty), vn));
+    const g = (al_truthy(last) ? "" : xarErlTypeGuard(ty, vn));
     const call = (xarErlFlatFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), stbl.get("__erl_disp_mod"), kw, stbl) + "(" + stringJoin(vars, ", ") + ")");
     const head_2 = (nm + "(" + stringJoin(vars, ", ") + ")" + ((al_len(g) === 0n) ? "" : (" when " + g)) + " ->\n    " + call + (al_truthy(last) ? ".\n\n" : ";\n"));
     return xarErlDispatchClauses(nm, mlow, tail(impls), vars, vn, kw, stbl, cons(head_2, acc));
@@ -26562,22 +27404,77 @@ export function xarCppMethodRaw(tlow: string, mraw: string, stbl: unknown): stri
 }
 
 /**
- * Rename one impl member when its trait does not own the bare method name, so the C++ overload set
- * never collides with a same-named ordinary function.
+ * Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
+ * collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
  */
-export function xarCppImplMember(d: unknown, tlow: string, stbl: unknown): unknown {
+export function xarCppMemberPtysLoop(params: unknown, kw: unknown, env: unknown, stbl: unknown, acc: XarStrList): string {
+  if ((!pairp(params))) {
+    return stringJoin(reverse(acc), ",");
+  } else {
+    const [_ps, hasTy, ty] = xarSplitTypedItem(head(params));
+    const ts = (al_truthy(hasTy) ? xarStripBlkCmts(xarCppRenderType(ty, kw, env, stbl)) : "auto");
+    return xarCppMemberPtysLoop(tail(params), kw, env, stbl, cons(ts, acc));
+  }
+}
+
+/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N * /` stripped). */
+export function xarCppMemberSigKey(d: unknown, tlow: string, env: unknown, stbl: unknown): string {
+  const base = xarCppMethodRaw(tlow, xarImplMemberName(d), stbl);
+  const kw = xarEnvKw(env);
+  const [params, _hr, _rt] = xarDefSigParts(d);
+  return (stringDowncase(base) + "(" + xarCppMemberPtysLoop(params, kw, env, stbl, null) + ")");
+}
+
+/** Check whether any member of one impl shares the given C++ overload signature key. */
+export function xarCppImplHasSigP(ds: unknown, sig: string, tlow: string, env: unknown, stbl: unknown): boolean {
+  if ((ds === null)) {
+    return null;
+  } else if (al_equal(xarCppMemberSigKey(head(ds), tlow, env, stbl), sig)) {
+    return true;
+  } else {
+    return xarCppImplHasSigP(tail(ds), sig, tlow, env, stbl);
+  }
+}
+
+/**
+ * True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
+ * same C++ parameter signature `sig`.
+ */
+export function xarCppEarlierHasSigP(impls: unknown, target: unknown, sig: string, tlow: string, env: unknown, stbl: unknown): boolean {
+  if ((impls === null)) {
+    return null;
+  } else if (al_equal(head(impls), target)) {
+    return null;
+  } else if (al_truthy(xarCppImplHasSigP(xarImplMembers(head(impls)), sig, tlow, env, stbl))) {
+    return true;
+  } else {
+    return xarCppEarlierHasSigP(tail(impls), target, sig, tlow, env, stbl);
+  }
+}
+
+/**
+ * Rename one C++20 impl member when its trait does not own the bare method name, or when an earlier
+ * impl already claims the exact same C++ overload signature (such as zero-arg methods or sized
+ * vectors of different lengths sharing `std::vector<T>`).
+ */
+export function xarCppImplMemberFor(f: unknown, d: unknown, tlow: string, env: unknown, stbl: unknown): unknown {
   const mraw = xarImplMemberName(d);
-  if (al_truthy(xarTraitOwnsMethodP(tlow, stringDowncase(mraw), stbl))) {
+  const sig = xarCppMemberSigKey(d, tlow, env, stbl);
+  const collides = xarCppEarlierHasSigP(xarTraitImpls(tlow, stbl), f, sig, tlow, env, stbl);
+  if (al_truthy(collides)) {
+    const [traw, ty] = xarImplHdr(f);
+    return xarImplMemberRename(xarImplBaseRaw(traw, ty), d);
+  } else if (al_truthy(xarTraitOwnsMethodP(tlow, stringDowncase(mraw), stbl))) {
     return d;
   } else {
     return cons(head(d), cons(stringToSymbol(xarCppMethodRaw(tlow, mraw, stbl)), tail(tail(d))));
   }
 }
 
-/** Rename every member of an impl that needs a trait-qualified C++ name. */
-export function xarCppImplMembersNamed(f: unknown, tlow: string, stbl: unknown): unknown {
+/** Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name. */
+export function xarCppImplMembersNamed(f: unknown, tlow: string, env: unknown, stbl: unknown): unknown {
   return xarMapList(xarImplMembers(f), ((d) => {
-    return xarCppImplMember(d, tlow, stbl);
+    return xarCppImplMemberFor(f, d, tlow, env, stbl);
   }));
 }
 
@@ -26617,7 +27514,7 @@ export function xarCppTraitImplProtos(impls: unknown, tlow: string, env: unknown
   if ((impls === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    return xarCppTraitImplProtos(tail(impls), tlow, env, stbl, cons(xarCppImplProtos(xarCppImplMembersNamed(head(impls), tlow, stbl), env, stbl, null), acc));
+    return xarCppTraitImplProtos(tail(impls), tlow, env, stbl, cons(xarCppImplProtos(xarCppImplMembersNamed(head(impls), tlow, env, stbl), env, stbl, null), acc));
   }
 }
 
@@ -26663,7 +27560,7 @@ export function xarCppRenderImplEnv(f: unknown, env: unknown, stbl: unknown): un
   const kw = xarEnvKw(env);
   const tlow = stringDowncase(traw);
   const cname = xarCppTraitName(traw, stbl, kw);
-  return ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarCppRenderImplDefs(xarCppImplMembersNamed(f, tlow, stbl), env, stbl, null));
+  return ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarCppRenderImplDefs(xarCppImplMembersNamed(f, tlow, env, stbl), env, stbl, null));
 }
 
 /** Render the member definitions of a C++20 impl as overloads of the trait method name. */
@@ -30426,6 +31323,60 @@ export function xarCppRawParamNamesLoop(ps: unknown, isMacro: unknown, acc: unkn
   }
 }
 
+/** Check whether any type expression in a list mentions a template parameter in `tpset`. */
+export function xarTyListMentionsTpsetP(xs: unknown, tpset: unknown): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xarTyMentionsTpsetP(head(xs), tpset))) {
+    return true;
+  } else {
+    return xarTyListMentionsTpsetP(tail(xs), tpset);
+  }
+}
+
+/**
+ * Check whether a raw type expression mentions any template type parameter in `tpset`, used by
+ * C++20 to wrap generic `std::function<...>` parameters in `std::type_identity_t<...>` so lambdas
+ * do not block template argument deduction.
+ */
+export function xarTyMentionsTpsetP(ty: unknown, tpset: unknown): boolean {
+  if ((tpset === null)) {
+    return null;
+  } else if (symbolp(ty)) {
+    const [_isb, nm] = xarStripBang(stringDowncase(String(ty)));
+    return al_bool(tpset.has(nm));
+  } else if ((pairp(ty) && symbolp(head(ty)))) {
+    const [_isb, hn] = xarStripBang(stringDowncase(String(head(ty))));
+    if (al_truthy(xarStrEq2(hn, "fn", "function"))) {
+      const args = tail(ty);
+      return al_or(
+        (pairp(args) ? xarTyListMentionsTpsetP(head(args), tpset) : null),
+        () => (pairp(args) ? (pairp(tail(args)) ? xarTyMentionsTpsetP(head(tail(args)), tpset) : null) : null)
+      );
+    } else {
+      return xarTyListMentionsTpsetP(tail(ty), tpset);
+    }
+  } else if (pairp(ty)) {
+    return xarTyListMentionsTpsetP(ty, tpset);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
+ * it references an enclosing template parameter so callers can pass lambdas directly.
+ */
+export function xarCppRenderParamType(ty: unknown, kw: unknown, env: unknown, stbl: unknown): string {
+  const base = xarCppRenderType(ty, kw, env, stbl);
+  const tpset = xarEffTpset(null, stbl);
+  if ((al_truthy(xarTyIsFnP(ty)) && (!(tpset === null)) && al_truthy(xarTyMentionsTpsetP(ty, tpset)))) {
+    return ("std::type_identity_t<" + base + ">");
+  } else {
+    return base;
+  }
+}
+
 /**
  * Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params, typed
  * C++20 names when annotated, and the per-element type of a `&rest` tail its `std::vector<T>`
@@ -30448,7 +31399,7 @@ export function xarCppBindParamsLoop(ps: unknown, isMacro: unknown, env: unknown
   } else if (pairp(ps)) {
     const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
     const [nm, env2] = xarCppEnvAllocWild(sym_2, env);
-    const tys = (al_truthy(hasTy) ? xarCppRenderType(ty, kw, env, stbl) : "auto");
+    const tys = (al_truthy(hasTy) ? xarCppRenderParamType(ty, kw, env, stbl) : "auto");
     const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
     const naccU = (
       (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))
@@ -31561,7 +32512,11 @@ export function xarCppPartitionScope(forms: unknown, idx: unknown, rawVals: unkn
       }
     } else if ((al_truthy(xarCppTypeDeclFormP(f)) ||
       al_truthy(xarTraitFormP(f)) ||
-      (al_truthy(isPair) && (al_equal(hn, "import") || al_equal(hn, "export"))))) {
+      (al_truthy(isPair) &&
+        (al_equal(hn, "import") ||
+          al_equal(hn, "export") ||
+          al_equal(hn, "extern-c") ||
+          al_equal(hn, "export-c"))))) {
       return xarCppPartitionScope(rem, al_wrap((idx + 1n)), rawVals, cons(cons(idx, f), p1), p2, splitMods);
     } else {
       return xarCppPartitionScope(rem, al_wrap((idx + 1n)), rawVals, p1, cons(cons(idx, f), p2), splitMods);
@@ -32870,7 +33825,10 @@ export function xarCppRenderIncludes(prelude: unknown, body: unknown): unknown {
       xarStrContainsP(prelude, "std::decay_t"),
       () => al_or(
         xarStrContainsP(prelude, "std::enable_if_t"),
-        () => xarStrContainsP(prelude, "std::conditional_t")
+        () => al_or(
+          xarStrContainsP(prelude, "std::conditional_t"),
+          () => xarStrContainsP(body, "std::type_identity_t")
+        )
       )
     )
   );
@@ -39372,7 +40330,295 @@ export function xarStT9cTraitsAllLangs(td: unknown): unknown {
   }
 }
 
-/** Dispatch one numbered self-test case (1..43) in an isolated temp directory for `--st-case` worker subprocesses. */
+/**
+ * Alien fixture for W10-Render gap (a): multi-type-param same-trait calls, non-zero dispatch index,
+ * local let aliasing and shadowing, local method shadowing, concrete args, and 3-param + `!e`.
+ */
+export function xarStW10ASrc(): unknown {
+  return ("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(trait (Tag a) (tag-it ((k i64) (v a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if (equal x y) 0 1)))\n" + "(impl (Tag i64) (def tag-it ((k i64) (v i64)) -> i64 (fx+ k v)))\n" + "(impl (Tag bool) (def tag-it ((k i64) (v bool)) -> i64 (if (equal v t) k 0)))\n" + "(def (both (a Ord) (b Ord)) ((x a) (y b)) -> i64\n" + "  (let ((z y))\n" + "    (fx+ (cmp x x) (fx+ (cmp y y) (fx+ (cmp z y) (cmp 5 2))))))\n" + "(def (both-tag (a Tag) (b Tag)) ((x a) (y b)) -> i64\n" + "  (fx+ (tag-it 1 x) (tag-it 2 y)))\n" + "(def (shadow-var (a Ord) (b Ord)) ((x a) (y b)) -> i64\n" + "  (let ((x y)) (cmp x x)))\n" + "(def (shadow-method (a Ord)) ((x a)) -> i64\n" + "  (let ((cmp (lambda ((u i64)) -> i64 (fx+ u 1)))) (cmp 5)))\n" + "(def (three-eff (a Ord) (b Ord) (c Ord) !e) ((x a) (y b) (z c)) -> i64 !e\n" + "  (fx+ (cmp x x) (fx+ (cmp y y) (cmp z z))))\n" + "(def main () -> i64\n" + "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (three-eff 1 t 2))))))\n");
+}
+
+/** Alien fixture for W10-Render gap (b1): impl for an undeclared trait must never invent `impl Ghost`. */
+export function xarStW10B1Src(): unknown {
+  return ("(impl (Ghost i64) (def boo ((x i64)) -> i64 (fx+ x 1)))\n" + "(def main () -> i64 (boo 5))\n");
+}
+
+/**
+ * Alien fixture for W10-Render gap (b2): function-typed trait params (including Self-referencing fn
+ * types and repeated calls through a constrained generic) across Rust, C++20, Go, TS, Py, and Erl.
+ */
+export function xarStW10B2Src(): unknown {
+  return ("(trait (Fold a)\n" + "  (fold1 ((x a) (f (fn (a i64) i64))) -> i64)\n" + "  (fold2 ((x a) (g (fn (i64) i64))) -> i64))\n" + "(impl (Fold i64)\n" + "  (def fold1 ((x i64) (f (fn (i64 i64) i64))) -> i64 (f x 1))\n" + "  (def fold2 ((x i64) (g (fn (i64) i64))) -> i64 (g x)))\n" + "(def (run-fold (a Fold)) ((x a) (f (fn (a i64) i64)) (g (fn (i64) i64))) -> i64\n" + "  (fx+ (fold1 x f) (fx+ (fold1 x f) (fold2 x g))))\n" + "(def main () -> i64\n" + "  (run-fold 5 (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) (lambda ((n i64)) -> i64 (fx* n 2))))\n");
+}
+
+/**
+ * Alien fixture for W10-Render gap (c1): multi-method trait with different impl parameter names,
+ * polymorphic `-> a` return, and zero-arg method across C++20, Go, TS, Py, and Erl.
+ */
+export function xarStW10C1Src(): unknown {
+  return ("(trait (Pick a)\n" + "  (choose ((a1 a) (a2 a)) -> a)\n" + "  (tag ((k i64) (v a)) -> i64)\n" + "  (zero () -> i64))\n" + "(impl (Pick i64)\n" + "  (def choose ((x i64) (y i64)) -> i64 (if (fx> x y) x y))\n" + "  (def tag ((k i64) (n i64)) -> i64 (fx+ k n))\n" + "  (def zero () -> i64 0))\n" + "(impl (Pick str)\n" + "  (def choose ((s1 str) (s2 str)) -> str s1)\n" + "  (def tag ((k i64) (s str)) -> i64 (fx+ k (len s)))\n" + "  (def zero () -> i64 1))\n" + "(def main () -> i64 (fx+ (choose 3 7) (fx+ (tag 1 \"hi\") (zero))))\n");
+}
+
+/**
+ * Alien fixture for W10-Render gap (c2): length-indexed vectors `(vec i64 4)`, `(f64-vec 4)`,
+ * `(f64-vec 8)`, and `i64` (with `(vec i64 4)` declared before `(f64-vec 4)`) plus constrained
+ * generic with `!e` and sized-vector parameters.
+ */
+export function xarStW10C2Src(): unknown {
+  return ("(trait (Score a)\n" + "  (score ((x a)) -> i64)\n" + "  (pair-up ((x a) (v (f64-vec 4))) -> (vec a 2)))\n" + "(impl (Score (vec i64 4))\n" + "  (def score ((x (vec i64 4))) -> i64 (fx+ (at x 0) 100))\n" + "  (def pair-up ((x (vec i64 4)) (v (f64-vec 4))) -> (vec (vec i64 4) 2) (vec x x)))\n" + "(impl (Score (f64-vec 4))\n" + "  (def score ((x (f64-vec 4))) -> i64 (int (f64-vec-ref x 0)))\n" + "  (def pair-up ((x (f64-vec 4)) (v (f64-vec 4))) -> (vec (f64-vec 4) 2) (vec x v)))\n" + "(impl (Score (f64-vec 8))\n" + "  (def score ((x (f64-vec 8))) -> i64 (fx+ (int (f64-vec-ref x 0)) 10))\n" + "  (def pair-up ((x (f64-vec 8)) (v (f64-vec 4))) -> (vec (f64-vec 8) 2) (vec x x)))\n" + "(impl (Score i64)\n" + "  (def score ((x i64)) -> i64 (fx+ x 1000))\n" + "  (def pair-up ((x i64) (v (f64-vec 4))) -> (vec i64 2) (vec x x)))\n" + "(def (combo (a Score) !e) ((x a) (ws (f64-vec 4)) (xs (vec a 3))) -> i64 !e\n" + "  (fx+ (score x) (int (f64-vec-ref ws 0))))\n" + "(def main () -> i64\n" + "  (let ((v4 (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))\n" + "        (v8 (f64-vec-from-list (list 2.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))\n" + "        ((vi (vec i64 4)) (vec 3 4 5 6)))\n" + "    (fx+ (score v4) (fx+ (score v8) (fx+ (score vi) (score 4))))))\n");
+}
+
+/** Alien fixture for W10-Render gap (c3): inline module containing a trait, impl, and constrained def. */
+export function xarStW10C3Src(): unknown {
+  return ("(module m\n" + "  (export Ord cmp use-cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "  (def (use-cmp (a Ord)) ((x a) (y a)) -> i64 (cmp x y)))\n" + "(def main () -> i64 (m/use-cmp 5 3))\n");
+}
+
+/** Validate W10-Render gap (a) and (b1)/(b2) in Rust plus cross-backend checks on (b1)/(b2). */
+/** @caps (!io !fs !exec) */
+export function xarStW10AbCheck(td: unknown): unknown {
+  const sa = xarStW10ASrc();
+  const sb1 = xarStW10B1Src();
+  const sb2 = xarStW10B2Src();
+  const pa = xarParseLisp(sa);
+  const pb1 = xarParseLisp(sb1);
+  const pb2 = xarParseLisp(sb2);
+  if (((head(pa) === null) || (head(pb1) === null) || (head(pb2) === null))) {
+    return [null, "parse error in w10 ab fixtures"];
+  } else {
+    const [rsa, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(sa, tail(pa), "rust", null);
+    const [rsb1, _a2, _b2, _c2, _d2] = xarRenderProgramSrc(sb1, tail(pb1), "rust", null);
+    const [gob1, _a3, _b3, _c3, _d3] = xarRenderGoProgramSrc(sb1, tail(pb1), null);
+    const [tsb1, _a4, _b4, _c4, _d4] = xarRenderProgramSrc(sb1, tail(pb1), "ts", null);
+    const [pyb1, _a5, _b5, _c5, _d5] = xarRenderProgramSrc(sb1, tail(pb1), "py", null);
+    const [rsb2, _a6, _b6, _c6, _d6] = xarRenderProgramSrc(sb2, tail(pb2), "rust", null);
+    const [cppb2, _a7, _b7, _c7, _d7] = xarRenderProgramSrc(sb2, tail(pb2), "cpp", null);
+    const fa = xarPathJoin(td, "w10_a.rs");
+    const fb1 = xarPathJoin(td, "w10_b1.rs");
+    const fb2 = xarPathJoin(td, "w10_b2.rs");
+    const fgb1 = xarPathJoin(td, "w10_b1.go");
+    const ftb1 = xarPathJoin(td, "w10_b1.ts");
+    writeFile(fa, rsa);
+    writeFile(fb1, rsb1);
+    writeFile(fb2, rsb2);
+    writeFile(fgb1, gob1);
+    writeFile(ftb1, tsb1);
+    const [oka, ea] = xarValidateRust(fa, td);
+    const [okb1, eb1] = xarValidateRust(fb1, td);
+    const [okb2, eb2] = xarValidateRust(fb2, td);
+    const [okcb2, ecb2] = xarStCppCheckOne(td, "w10_b2_cpp", cppb2);
+    const [okgb1, egb1] = xarValidateGo(fgb1);
+    const [oktb1, etb1] = xarValidateTs(ftb1);
+    xarSafeUnlink(fa);
+    xarSafeUnlink(fb1);
+    xarSafeUnlink(fb2);
+    xarSafeUnlink(fgb1);
+    xarSafeUnlink(ftb1);
+    const aTxt = xarHasAll(rsa, "A::cmp(x.clone(), x.clone())", "B::cmp(y.clone(), y.clone())", "B::cmp(z.clone(), y.clone())", "cmp(5, 2)", "A::tag_it(1, x.clone())", "B::tag_it(2, y.clone())", "B::cmp(x_2.clone(), x_2.clone())", "cmp(5)", "C::cmp(z.clone(), z.clone())");
+    const b1Txt = (
+      (!(al_truthy(xarStrContainsP(rsb1, "impl Ghost"))))
+        ? (
+          (!(al_truthy(xarStrContainsP(rsb1, "as Ghost"))))
+            ? (
+              al_truthy(xarStrContainsP(rsb1, "pub fn ghost_i64_boo"))
+                ? (
+                  al_bool((!(al_truthy(xarStrContainsP(gob1, "var _ Ghost"))))) &&
+                  (
+                    al_bool((!(al_truthy(xarStrContainsP(tsb1, ": Ghost<"))))) &&
+                    al_bool((!(al_truthy(xarStrContainsP(pyb1, "from typing import Protocol")))))
+                  )
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const b2Txt = (
+      al_truthy(xarHasAll(rsb2, "fn fold1(x: Self, f: impl Fn(Self, i64) -> i64) -> i64 where Self: Sized;", "fn fold2(x: Self, g: impl Fn(i64) -> i64) -> i64;", "A::fold1(x.clone(), &f)", "A::fold2(x.clone(), &g)"))
+        ? (
+          (!(al_truthy(xarStrContainsP(rsb2, "f.clone()"))))
+            ? xarStrContainsP(cppb2, "std::type_identity_t<std::function<int64_t(A, int64_t)>>")
+            : null
+        )
+        : null
+    );
+    const ok = (
+      al_truthy(oka)
+        ? (
+          al_truthy(okb1)
+            ? (
+              al_truthy(okb2)
+                ? (
+                  al_truthy(okcb2)
+                    ? (
+                      al_truthy(okgb1)
+                        ? (al_truthy(oktb1) ? (al_truthy(aTxt) ? (al_truthy(b1Txt) ? b2Txt : null) : null) : null)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return [
+      ok,
+      ("a-rs=" + xarOkstr(oka, ea) + " b1-rs=" + xarOkstr(okb1, eb1) + " b2-rs=" + xarOkstr(okb2, eb2) + " b2-cpp=" + xarOkstr(okcb2, ecb2) + " b1-go=" + xarOkstr(okgb1, egb1) + " b1-ts=" + xarOkstr(oktb1, etb1) + " a-txt=" + (al_truthy(aTxt) ? "t" : "nil") + " b1-txt=" + (al_truthy(b1Txt) ? "t" : "nil") + " b2-txt=" + (al_truthy(b2Txt) ? "t" : "nil"))
+    ];
+  }
+}
+
+/** Validate W10-Render gap (c) across C++20, Go, TS, Py, JS, and Erlang including live 1120 runs. */
+/** @caps (!io !fs !exec) */
+export function xarStW10CCheck(td: unknown): unknown {
+  const sc1 = xarStW10C1Src();
+  const sc2 = xarStW10C2Src();
+  const sc3 = xarStW10C3Src();
+  const pc1 = xarParseLisp(sc1);
+  const pc2 = xarParseLisp(sc2);
+  const pc3 = xarParseLisp(sc3);
+  if (((head(pc1) === null) || (head(pc2) === null) || (head(pc3) === null))) {
+    return [null, "parse error in w10 c fixtures"];
+  } else {
+    const [c1Cpp, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(sc1, tail(pc1), "cpp", null);
+    const [c1Go, _a2, _b2, _c2, _d2] = xarRenderGoProgramSrc(sc1, tail(pc1), null);
+    const [c2Cpp, _a3, _b3, _c3, _d3] = xarRenderProgramSrc(sc2, tail(pc2), "cpp", null);
+    const [c2Go, _a4, _b4, _c4, _d4] = xarRenderGoProgramSrc(sc2, tail(pc2), null);
+    const [c2Ts, _a5, _b5, _c5, _d5] = xarRenderProgramSrc(sc2, tail(pc2), "ts", null);
+    const [c2Py, _a6, _b6, _c6, _d6] = xarRenderProgramSrc(sc2, tail(pc2), "py", null);
+    const [c2Js, _a7, _b7, _c7, _d7] = xarRenderProgramSrc(sc2, tail(pc2), "js", null);
+    const [c2Erl, _a8, _b8, _c8, _d8] = xarRenderProgramSrc(sc2, tail(pc2), "erl", null);
+    const [c3Erl, _a9, _b9, _c9, _d9] = xarRenderProgramSrc(sc3, tail(pc3), "erl", null);
+    const [c3Go, _a10, _b10, _c10, _d10] = xarRenderGoProgramSrc(sc3, tail(pc3), null);
+    const fg1 = xarPathJoin(td, "w10_c1.go");
+    const fg2 = xarPathJoin(td, "w10_c2.go");
+    const fg3 = xarPathJoin(td, "w10_c3.go");
+    const ft2 = xarPathJoin(td, "w10_c2.ts");
+    const fe2 = xarPathJoin(td, "alien_mod.erl");
+    writeFile(fg1, c1Go);
+    writeFile(fg2, c2Go);
+    writeFile(fg3, c3Go);
+    writeFile(ft2, c2Ts);
+    writeFile(fe2, c2Erl);
+    const [okc1, ec1] = xarStCppCheckOne(td, "w10_c1_cpp", c1Cpp);
+    const [okc2, ec2] = xarStCppCheckOne(td, "w10_c2_cpp", c2Cpp);
+    const [okg1, eg1] = xarValidateGo(fg1);
+    const [okg2, eg2] = xarValidateGo(fg2);
+    const [okg3, eg3] = xarValidateGo(fg3);
+    const [okt2, et2] = xarValidateTs(ft2);
+    const [oke2, ee2] = xarValidateErl(fe2, td);
+    xarSafeUnlink(fe2);
+    xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
+    writeFile(fe2, c3Erl);
+    const [oke3, ee3] = xarValidateErl(fe2, td);
+    xarSafeUnlink(fg1);
+    xarSafeUnlink(fg2);
+    xarSafeUnlink(fg3);
+    xarSafeUnlink(ft2);
+    xarSafeUnlink(fe2);
+    xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
+    const nodeb = xarWhichCached("node", td);
+    const jr = (
+      al_equal(nodeb, "")
+        ? (() => {
+          xarSkip("node", "w10-c2 node", (td + "/x"));
+          return [0n, "1120", ""];
+        })()
+        : sysExec([nodeb, "-"], (c2Js + "\nconsole.log(String(main()));\n"))
+    );
+    const pyRun = xarStRunPy(td, "w10-c2 python", c2Py, "print(main())\n", "1120");
+    const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "1120"));
+    const c1Txt = (
+      al_truthy(xarHasAll(c1Go, "func choose(x any, y any) any {", "return pickStrChoose(x.(string), y.(string))", "return pickStrTag(k.(int64), n.(string))"))
+        ? (
+          (!(al_truthy(xarStrContainsP(c1Go, "s1.(string)"))))
+            ? xarStrContainsP(c1Cpp, "pick_str_zero()")
+            : null
+        )
+        : null
+    );
+    const c2Txt = (
+      al_truthy(xarHasAll(c2Ts, "x instanceof Float64Array && x.length === 4", "x instanceof Float64Array && x.length === 8", "Array.isArray(x) && x.length === 4"))
+        ? (
+          al_truthy(xarHasAll(c2Go, "len(x.([]float64 /* len=4 */)) == 4", "len(x.([]float64 /* len=8 */)) == 8", "func pairUp(x any, v any) any {"))
+            ? (
+              al_truthy(xarHasAll(c2Erl, "element(1, X) =:= al_vec", "length(element(2, X)) =:= 4", "length(element(2, X)) =:= 8", "is_float(hd(element(2, X)))"))
+                ? xarStrContainsP(c2Cpp, "score_f64_vec_8_score")
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const c3Txt = (
+      al_truthy(xarStrContainsP(c3Erl, "m__cmp(X, Y)."))
+        ? xarStrContainsP(c3Go, "return m__ordI64Cmp(x, y)")
+        : null
+    );
+    const ok = (
+      al_truthy(okc1)
+        ? (
+          al_truthy(okc2)
+            ? (
+              al_truthy(okg1)
+                ? (
+                  al_truthy(okg2)
+                    ? (
+                      al_truthy(okg3)
+                        ? (
+                          al_truthy(okt2)
+                            ? (
+                              al_truthy(oke2)
+                                ? (
+                                  al_truthy(oke3)
+                                    ? (
+                                      al_truthy(pyRun)
+                                        ? (al_truthy(jsRun) ? (al_truthy(c1Txt) ? (al_truthy(c2Txt) ? c3Txt : null) : null) : null)
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return [
+      ok,
+      ("c1-cpp=" + xarOkstr(okc1, ec1) + " c2-cpp=" + xarOkstr(okc2, ec2) + " g=" + xarOkstr(okg1, eg1) + "/" + xarOkstr(okg2, eg2) + "/" + xarOkstr(okg3, eg3) + " ts=" + xarOkstr(okt2, et2) + " erl=" + xarOkstr(oke2, ee2) + "/" + xarOkstr(oke3, ee3) + " py-run=" + (al_truthy(pyRun) ? "t" : "nil") + " js-run=" + (al_truthy(jsRun) ? "t" : "nil") + " txt=" + (al_truthy(c1Txt) ? "t" : "nil") + "/" + (al_truthy(c2Txt) ? "t" : "nil") + "/" + (al_truthy(c3Txt) ? "t" : "nil"))
+    ];
+  }
+}
+
+/**
+ * Self-test case 44: W10-Render gaps (a) Rust multi-type-param same-trait qualification, (b) no
+ * invented Rust impls for undeclared traits and `(fn ...)` trait params, and (c) multi-method,
+ * effect + trait, sized-vector dispatch, and module-scoped trait fixes across all backends.
+ */
+/** @caps (!io !fs !exec) */
+export function xarStW10RenderGaps(td: unknown): unknown {
+  const ab = xarStW10AbCheck(td);
+  const cc = xarStW10CCheck(td);
+  const ok = (al_truthy(al_at(ab, 0n)) ? al_at(cc, 0n) : null);
+  return xarStReport("w10-render-gaps", ok, (
+    al_truthy(ok)
+      ? "Rust multi-tp same-trait + undeclared-trait + fn-param + C++20/Go/TS/Py/Erl multi-method/eff/sized-vec/module ok (py/js run=1120)"
+      : (al_at(ab, 1n) + " " + al_at(cc, 1n))
+  ));
+}
+
+/** Dispatch one numbered self-test case (1..44) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunOne(idx: unknown, td: unknown): unknown {
   switch (idx) {
@@ -39548,6 +40794,10 @@ export function xarStRunOne(idx: unknown, td: unknown): unknown {
     {
       return xarStT9cTraitsAllLangs(td);
     }
+    case 44n:
+    {
+      return xarStW10RenderGaps(td);
+    }
     default:
     {
       return null;
@@ -39680,7 +40930,7 @@ export function xarStCollect(i: unknown, n: unknown, td: unknown, rmap: unknown,
 }
 
 /**
- * Orchestrate all 43 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+ * Orchestrate all 44 built-in `--self-test` checks, report optional-tool skip counts and elapsed
  * time, clean up the temp dir, and return exit code 0 or 1.
  */
 /** @caps (!io !fs !exec !actors !try) */
@@ -39701,6 +40951,7 @@ export function xarRunSelfTest(): unknown {
       40n,
       42n,
       43n,
+      44n,
       38n,
       39n,
       37n,
@@ -39743,7 +40994,7 @@ export function xarRunSelfTest(): unknown {
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 43n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 44n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + String(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
@@ -39963,8 +41214,8 @@ export function xaCliMain(): unknown {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 43n))) {
-        return xarErr(("invalid --st-case index (expected 1..43): " + sidx));
+      if (((idx < 1n) || (idx > 44n))) {
+        return xarErr(("invalid --st-case index (expected 1..44): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

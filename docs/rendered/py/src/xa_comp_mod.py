@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 985 fns, 0 structs | 109 effectful]
+# [Alien pure view (python) | 996 fns, 0 structs | 111 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5960,7 +5960,7 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
             return xa_lean_push_invalid(47, acc)
         else:
             return acc
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 179):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168):
         return xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
         return xa_lean_push_regmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -12233,6 +12233,17 @@ def xa_air_m4b_rt_data_pal():
         )(xa_asm(None, align8()))
     )
 
+# PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
+# Windows, the 8 KiB rt_pal_futex_table that holds all Win32 PAL state (SRW locks, condition variables, fd table).
+def xa_air_m4b_rt_data_pal_for(td):
+    if ((not (td is None)) and al_truthy(xa_air_rt_target_windows_p(td))):
+        return xa_append_fast(
+            xa_air_m4b_rt_data_pal(),
+            reverse(xa_air_m4b_data_z("rt_pal_futex_table", 8192, xa_asm(None, align8())))
+        )
+    else:
+        return xa_air_m4b_rt_data_pal()
+
 # Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 def xa_air_m4b_tramp_start_ir(acc):
     return xa_asm(
@@ -13353,24 +13364,45 @@ def xa_air_m4b_tramp_cli_call_ir(acc):
         syscall()
     )
 
-# Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
-def xa_air_m4b_tramp_clo_ir(acc):
+# Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+def xa_air_m4b_tramp_clo_ir_opts(acc, tc_r15_p):
+    acc1 = (
+        xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(2),
+            push(3),
+            push(14),
+            call("rt_gc_run"),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+        if al_truthy(tc_r15_p)
+        else xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(3),
+            push(3),
+            push(14),
+            push(15),
+            call("rt_gc_run"),
+            pop(15),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+    )
     return xa_asm(
-        acc,
-        label("rt_gc_entry"),
-        push(5),
-        mov_rr(5, 4),
-        push_i(3),
-        push(3),
-        push(14),
-        push(15),
-        call("rt_gc_run"),
-        pop(15),
-        pop(14),
-        pop(3),
-        mov_rr(4, 5),
-        pop(5),
-        ret(),
+        acc1,
         label("rt_call_clo"),
         mov_rr(0, 7),
         and_ri(0, 7),
@@ -13506,6 +13538,10 @@ def xa_air_m4b_tramp_clo_ir(acc):
         pop(5),
         ret()
     )
+
+# Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines.
+def xa_air_m4b_tramp_clo_ir(acc):
+    return xa_air_m4b_tramp_clo_ir_opts(acc, None)
 
 # Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 def xa_air_m4b_tramp_try_unwind_ir(acc):
@@ -13867,6 +13903,84 @@ def xa_air_m4b_tramp_try_ir_c(acc):
         add_ri(7, 2),
         jmp("rt_fatal_str")
     )
+
+# Drop the first n elements of list xs (tail-recursive).
+def xa_air_m4b_drop_n(n, xs):
+    if ((n <= 0) or (xs is None)):
+        return xs
+    else:
+        return xa_air_m4b_drop_n((n - 1), tail(xs))
+
+# Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+# The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+# to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
+def xa_air_m4b_patch_r15_try_loop(ir, acc):
+    if (ir is None):
+        return reverse(acc)
+    else:
+        ins = head(ir)
+        if al_equal(ins, [18, 15]):
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons([20, 7], acc))
+        elif (al_equal(ins, [18, 7]) and
+            pairp(tail(ir)) and
+            al_equal(head(tail(ir)), [18, 9]) and
+            al_equal(nth(8, ir), [9, "rt_arena_unwind_to"]) and
+            al_equal(nth(13, ir), [19, 7])):
+            return xa_air_m4b_patch_r15_try_loop(xa_air_m4b_drop_n(14, ir), cons([9, "rt_m4b_ur_arena_r15"], acc))
+        elif (al_equal(ins, [71, 392, 15]) or al_equal(ins, [2, 15, 5, -32])):
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), acc)
+        else:
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons(ins, acc))
+
+# Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
+# selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+def xa_air_m4b_tramp_try_unwind_ir_td(acc, tc_r15_p, ffi_p):
+    if al_truthy(tc_r15_p):
+        return xa_asm(
+            xa_rev_prepend(
+                xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir_opts(None, ffi_p)), None),
+                acc
+            ),
+            label("rt_m4b_ur_arena_r15"),
+            push(5),
+            mov_rr(5, 4),
+            push(7),
+            push(9),
+            and_ri(4, -16),
+            mov_rm(7, 9, 8),
+            mov_rr(6, 9),
+            call("rt_arena_unwind_to"),
+            lea_rm(4, 5, -16),
+            pop(9),
+            pop(7),
+            pop(5),
+            ret()
+        )
+    else:
+        return xa_air_m4b_tramp_try_unwind_ir_opts(acc, ffi_p)
+
+# Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+def xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p):
+    if al_truthy(tc_r15_p):
+        return xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            mov_ri(0, 7),
+            ret()
+        )
+    else:
+        return xa_air_m4b_tramp_par_sb_ir(acc)
 
 # Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 def xa_air_m4b_tramp_par_sb_ir(acc):
@@ -16978,7 +17092,17 @@ def xa_obj_export_c_syms(exps, acc):
     else:
         return xa_obj_export_c_syms(tail(exps), cons(xa_ffi_exp_c_sym(head(exps)), acc))
 
-# Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+# Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
+def xa_obj_cb_fn_names(cbs, acc):
+    if (cbs is None):
+        return reverse(acc)
+    else:
+        afn = string_downcase(str(nth(1, head(cbs))))
+        return xa_obj_cb_fn_names(tail(cbs), cons(afn, acc))
+
+# Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+# standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+# `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
     cspec = xa_parse_caps_spec(caps_str)
@@ -16990,17 +17114,26 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
     uforms = xa_expand_user_macros_opts(forms, None)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, True, has_user_std)
-    need_embed = (has_user_std if al_truthy(has_user_std) else al_bool((not al_num_eq((hmask & 96), 0))))
+    needs_plp = xa_air_rest_apply_plp_p(uforms)
+    need_embed = (
+        has_user_std
+        if al_truthy(has_user_std)
+        else (needs_plp if al_truthy(needs_plp) else al_bool((not al_num_eq((hmask & 96), 0))))
+    )
     pforms = xa_prep_forms_opts(uforms, need_embed, None)
-    std_roots0 = xa_air_std_roots(True, hmask, None)
+    std_roots0a = xa_air_std_roots(True, hmask, None)
+    std_roots0 = (cons("xa-std-proper-list-p", std_roots0a) if al_truthy(needs_plp) else std_roots0a)
     mod0a = xa_cmod_new()
     xcmo2 = [o2, None, None, cflags]
     mod0 = xa_cmod_upd(mod0a, _prof, None, _pure, True, _o2, xcmo2)
-    mod1 = xa_scan_top_loop_pre(pforms, mod0)
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     ffi = xa_cmod_ffi(mod1)
     exps = (tail(ffi) if pairp(ffi) else None)
+    cbs = xa_ffi_collect_callbacks(mod1)
     exp_roots = xa_obj_export_fn_names(exps, None)
-    std_roots = xa_append_fast(exp_roots, std_roots0)
+    cb_roots = xa_obj_cb_fn_names(cbs, None)
+    ent_roots = (["xa-cli-main", "main"] if (pairp(mt_opts) and (nth(2, mt_opts) is None)) else None)
+    std_roots = xa_append_fast(ent_roots, xa_append_fast(cb_roots, xa_append_fast(exp_roots, std_roots0)))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std)
     _dead = xa_air_check_dropped_user_fns(mod1u, mod1s)
@@ -17026,7 +17159,8 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
     return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
 
 # Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
-# BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
+# BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
+# xa-obj-rt-roots-for.
 def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
     base = [
         "rt_gc_run",
@@ -17068,8 +17202,7 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
             "rt_ffi_cleanup_unwind",
             "rt_ffi_cleanup_pop_one",
             "rt_ffi_set_last_err",
-            "rt_ffi_set_last_err_val",
-            "rt_ffi_clear_last_err"
+            "rt_ffi_set_last_err_val"
         ]
         if (al_truthy(lib_p) or al_truthy(has_ffi_p))
         else None
@@ -17089,19 +17222,25 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
     )
     return xa_append_fast(bclo_flbls, xa_append_fast(mode_roots, xa_append_fast(ffi_roots, base)))
 
-# Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals.
+# Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots (rt_cstr_to_num whenever
+# cmod interned BigInt literals or quoted constants).
 def xa_obj_rt_roots_for(cmod, lib_p, has_ffi_p, bclo_flbls):
-    roots = xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls)
-    if (xa_cmod_xcmbigord(cmod) is None):
-        return roots
-    else:
-        return cons("rt_cstr_to_num", roots)
+    return xa_append_fast(xa_obj_init_rt_roots(cmod), xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls))
 
 # Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
 # imports (PAL call-ext targets) plus the user's extern-c C symbols.
 def xa_obj_allowed_exts(exts):
     m0 = xa_obj_str_set_loop(xa_air_rt_pal_import_names(), {})
     return xa_obj_str_set_loop(xa_obj_extern_c_syms(exts, None), m0)
+
+# Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
+# GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
+def xa_obj_allowed_exts_td(exts, td):
+    m = xa_obj_allowed_exts(exts)
+    if ((not (td is None)) and al_truthy(xa_air_rt_target_windows_p(td))):
+        return xa_obj_str_set_loop(cons("GetLastError", cons("SetLastError", xa_air_rt_pal_win_import_names())), m)
+    else:
+        return m
 
 # Insert every string of xs into map m as a key mapped to t.
 def xa_obj_str_set_loop(xs, m):
@@ -17184,6 +17323,14 @@ def xa_obj_a64_label_set(forms, m):
         f = head(forms)
         return xa_obj_a64_label_set(tail(forms), (map_put(m, nth(1, f), True) if (pairp(f) and al_eq(head(f), sym("lbl"))) else m))
 
+# Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+# (standalone or inside quoted constants), matching the `--out-elf` root rule.
+def xa_obj_init_rt_roots(cmod):
+    if ((xa_cmod_xcmbigord(cmod) is None) and (xa_cmod_xcmquos(cmod) is None)):
+        return None
+    else:
+        return ["rt_cstr_to_num"]
+
 # Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 def xa_obj_resolve_fn_lbl(fname, fn_lbl_map):
     k = string_downcase(str(fname))
@@ -17205,19 +17352,23 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
         else:
             return None
 
-# Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
-def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
+# Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_x64_compile_fn_opts(head(funcs), fn_lbl_map, data_map, cmod, None, None)
+        res = xa_be_x64_compile_fn_td(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
             ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl))
             ncmod = xa_cmod_upd(nth(1, pl), _code, None)
-            return xa_obj_x64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, cons(ir, acc))
+            return xa_obj_x64_compile_fns_td(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, td, cons(ir, acc))
+
+# Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
+def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
+    return xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, xa_air_ra_target_x64(), None, acc)
 
 # Flatten a list of IR instruction lists into one forward IR list tail-recursively.
 def xa_obj_flatten_irs_rev(irs, acc):
@@ -17226,506 +17377,37 @@ def xa_obj_flatten_irs_rev(irs, acc):
     else:
         return xa_obj_flatten_irs_rev(tail(irs), xa_rev_prepend(head(irs), acc))
 
-# Check whether string s contains an ASCII slash '/' (char code 47).
-def xa_obj_str_has_slash_loop(s, i, n):
-    if (i >= n):
-        return None
-    elif al_num_eq(al_at(s, i), 47):
-        return True
-    else:
-        return xa_obj_str_has_slash_loop(s, al_wrap((i + 1)), n)
-
-# Build a label -> human-readable "module/fn" display-name map for .symtab profiling (Strobelight/perf).
-def xa_obj_build_sym_names_loop(funcs, fn_lbl_map, mod_pfx, acc):
-    if (funcs is None):
-        return acc
-    else:
-        fn = head(funcs)
-        fname = string_downcase(str(xa_air_fn_name(fn)))
-        hit = xa_sb_get(fname, fn_lbl_map)
-        if (hit is None):
-            return xa_obj_build_sym_names_loop(tail(funcs), fn_lbl_map, mod_pfx, acc)
-        else:
-            flbl = head(tail(hit))
-            disp = (
-                fname
-                if al_truthy(xa_obj_str_has_slash_loop(fname, 0, al_len(fname)))
-                else (mod_pfx + ("/" + fname))
-            )
-            return xa_obj_build_sym_names_loop(tail(funcs), fn_lbl_map, mod_pfx, map_put(acc, flbl, disp))
-
-# Build the .symtab display-name map for all user AIR-L functions in lmod.
-def xa_obj_build_sym_names(lmod, fn_lbl_map, lib_pfx):
-    mod_pfx = (lib_pfx if (stringp(lib_pfx) and (al_len(lib_pfx) > 0)) else "aln")
-    return xa_obj_build_sym_names_loop(xa_air_mod_funcs(lmod), fn_lbl_map, mod_pfx, {})
-
-# Return non-nil if FFI parameter type string fty is an integer/pointer scalar eligible for TC-free leaf calls.
-def xa_obj_leaf_int_fty_p(fty):
-    return (
-        al_equal(fty, "i64") or
-        (
-            al_equal(fty, "u64") or
-            (al_equal(fty, "i32") or (al_equal(fty, "u32") or al_equal(fty, "c-ptr")))
-        )
-    )
-
-# Verify all export-c parameters are leaf-pure scalars (integer/pointer or bool) within max-regs.
-def xa_obj_leaf_params_ok_p(params, cnt, max_regs):
-    if (params is None):
-        return al_bool((cnt <= max_regs))
-    elif (cnt >= max_regs):
-        return None
-    else:
-        p = head(params)
-        fty = (str(tail(p)) if pairp(p) else str(p))
-        if (al_truthy(xa_obj_leaf_int_fty_p(fty)) or al_equal(fty, "bool")):
-            return xa_obj_leaf_params_ok_p(tail(params), al_wrap((cnt + 1)), max_regs)
-        else:
-            return None
-
-# Map integer FFI entry parameters of an AIR-L function to t in fix-p map.
-def xa_obj_leaf_fix_params(air_params, ffi_params, acc):
-    if ((air_params is None) or (ffi_params is None)):
-        return acc
-    else:
-        ap = head(air_params)
-        fp = head(ffi_params)
-        fty = (str(tail(fp)) if pairp(fp) else str(fp))
-        pname = xa_air_v_param_name(ap)
-        return xa_obj_leaf_fix_params(tail(air_params), tail(ffi_params), (map_put(acc, pname, True) if al_truthy(xa_obj_leaf_int_fty_p(fty)) else acc))
-
-# Return non-nil if AIR-L opcode op is strictly pure scalar ALU/const (no TC, alloc, memory, calls, or div).
-def xa_obj_leaf_op_ok_p(op, args):
-    if al_equal(op, "h.const"):
-        a0 = (head(args) if pairp(args) else None)
-        return (
-            pairp(a0) and
-            (
-                al_eq(head(a0), sym("imm-i")) or
-                (al_eq(head(a0), sym("imm-nil")) or al_eq(head(a0), sym("imm-t")))
-            )
-        )
-    elif (al_equal(op, "l.val.bits") or
-        al_equal(op, "l.fix.word") or
-        al_equal(op, "l.mov") or
-        al_equal(op, "l.select") or
-        al_equal(op, "l.add") or
-        al_equal(op, "l.sub") or
-        al_equal(op, "l.mul") or
-        al_equal(op, "l.and") or
-        al_equal(op, "l.or") or
-        al_equal(op, "l.xor") or
-        al_equal(op, "l.shl") or
-        al_equal(op, "l.shr") or
-        al_equal(op, "l.sar") or
-        al_equal(op, "l.neg") or
-        al_equal(op, "l.not") or
-        al_equal(op, "l.clz") or
-        al_equal(op, "l.ctz") or
-        al_equal(op, "l.popcnt") or
-        al_equal(op, "l.bswap") or
-        al_equal(op, "l.rol") or
-        al_equal(op, "l.ror") or
-        al_equal(op, "l.add.ovf") or
-        al_equal(op, "l.sub.ovf") or
-        al_equal(op, "l.mul.ovf") or
-        al_equal(op, "l.eq") or
-        al_equal(op, "l.ne") or
-        al_equal(op, "l.lt") or
-        al_equal(op, "l.le") or
-        al_equal(op, "l.gt") or
-        al_equal(op, "l.ge") or
-        al_equal(op, "l.ult") or
-        al_equal(op, "l.ule") or
-        al_equal(op, "l.ugt") or
-        al_equal(op, "l.uge") or
-        al_equal(op, "l.zext") or
-        al_equal(op, "l.sext") or
-        al_equal(op, "l.trunc")):
-        return True
-    else:
-        return None
-
-# Scan instructions of one AIR-L block for leaf-purity, tracking fixnum-guard patterns and guaranteed-fixnum defs.
-# Returns (bits-m tag-m isfix-m fixval-m) or nil if any impure instruction is found.
-def xa_obj_leaf_scan_insts(insts, i, n, fix_p, bits_m, tag_m, isfix_m, fixval_m):
-    if (i >= n):
-        return [bits_m, tag_m, isfix_m, fixval_m]
-    else:
-        ins = xa_air_v_inst_at(insts, i)
-        op = xa_air_inst_op(ins)
-        args = xa_air_inst_args(ins)
-        dsts = xa_air_inst_dsts(ins)
-        if (not al_truthy(xa_obj_leaf_op_ok_p(op, args))):
-            return None
-        else:
-            d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
-            a0 = (head(args) if pairp(args) else None)
-            a1 = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
-            nbits = (
-                map_put(bits_m, d0, nth(1, a0))
-                if (al_equal(op, "l.val.bits") and
-                    pairp(a0) and
-                    al_eq(head(a0), sym("var")) and
-                    (nth(1, a0) in fix_p) and
-                    (not (d0 is None)))
-                else bits_m
-            )
-            ntag = (
-                map_put(tag_m, d0, bits_m.get(nth(1, a0)))
-                if (al_equal(op, "l.and") and
-                    pairp(a0) and
-                    al_eq(head(a0), sym("var")) and
-                    (nth(1, a0) in bits_m) and
-                    pairp(a1) and
-                    al_eq(head(a1), sym("imm-i")) and
-                    al_num_eq(nth(1, a1), 7) and
-                    (not (d0 is None)))
-                else tag_m
-            )
-            nisfix = (
-                map_put(isfix_m, d0, tag_m.get(nth(1, a0)))
-                if (al_equal(op, "l.eq") and
-                    pairp(a0) and
-                    al_eq(head(a0), sym("var")) and
-                    (nth(1, a0) in tag_m) and
-                    pairp(a1) and
-                    al_eq(head(a1), sym("imm-i")) and
-                    al_num_eq(nth(1, a1), 0) and
-                    (not (d0 is None)))
-                else isfix_m
-            )
-            nfixv = (
-                map_put(fixval_m, d0, True)
-                if ((not (d0 is None)) and
-                    (al_equal(op, "l.fix.word") or
-                        (al_equal(op, "h.const") and pairp(a0) and al_eq(head(a0), sym("imm-i"))) or
-                        (al_equal(op, "l.mov") and
-                            pairp(a0) and
-                            al_eq(head(a0), sym("var")) and
-                            (nth(1, a0) in fixval_m))))
-                else fixval_m
-            )
-            return xa_obj_leaf_scan_insts(insts, al_wrap((i + 1)), n, fix_p, nbits, ntag, nisfix, nfixv)
-
-# Pass 1 over AIR-L blocks: verify all instructions are pure scalar ALU and collect dead fixnum-param trap blocks.
-# Returns (bits-m tag-m isfix-m fixval-m trap-m) or nil.
-def xa_obj_leaf_pass1(blks, b, nb, fix_p, bits_m, tag_m, isfix_m, fixval_m, trap_m):
-    if (b >= nb):
-        return [bits_m, tag_m, isfix_m, fixval_m, trap_m]
-    else:
-        blk = xa_air_v_blk_at(blks, b)
-        insts = xa_air_blk_insts(blk)
-        ni = xa_air_v_ninsts(insts)
-        tm = xa_air_blk_term(blk)
-        top = xa_air_term_op(tm)
-        targs = xa_air_term_args(tm)
-        sr = xa_obj_leaf_scan_insts(insts, 0, ni, fix_p, bits_m, tag_m, isfix_m, fixval_m)
-        if (sr is None):
-            return None
-        elif (al_equal(top, "jump") or al_equal(top, "br") or al_equal(top, "ret")):
-            return xa_obj_leaf_pass1(blks, al_wrap((b + 1)), nb, fix_p, nth(0, sr), nth(1, sr), nth(2, sr), nth(3, sr), trap_m)
-        elif al_equal(top, "trap"):
-            ta0 = (head(targs) if pairp(targs) else None)
-            ta1 = (nth(1, targs) if (pairp(targs) and pairp(tail(targs))) else None)
-            if (al_num_eq(ni, 0) and
-                pairp(ta0) and
-                al_eq(head(ta0), sym("imm-sym")) and
-                al_equal(nth(1, ta0), "i64") and
-                pairp(ta1) and
-                al_eq(head(ta1), sym("var")) and
-                (nth(1, ta1) in fix_p)):
-                return xa_obj_leaf_pass1(blks, al_wrap((b + 1)), nb, fix_p, nth(0, sr), nth(1, sr), nth(2, sr), nth(3, sr), map_put(trap_m, xa_air_blk_name(blk), nth(1, ta1)))
-            else:
-                return None
-        else:
-            return None
-
-# Pass 2 over AIR-L blocks: prove every trap block is unreachable on fixnum inputs and every ret matches ret-ty.
-def xa_obj_leaf_pass2(blks, b, nb, isfix_m, fixval_m, trap_m, ret_ty):
-    if (b >= nb):
-        return True
-    else:
-        blk = xa_air_v_blk_at(blks, b)
-        tm = xa_air_blk_term(blk)
-        top = xa_air_term_op(tm)
-        targs = xa_air_term_args(tm)
-        if al_equal(top, "jump"):
-            tgt = (nth(1, head(targs)) if (pairp(targs) and pairp(head(targs))) else None)
-            if (tgt in trap_m):
-                return None
-            else:
-                return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-        elif al_equal(top, "br"):
-            ca = (head(targs) if pairp(targs) else None)
-            bt = (nth(1, nth(1, targs)) if (pairp(targs) and pairp(tail(targs))) else None)
-            bf = (
-                nth(1, nth(2, targs))
-                if (pairp(targs) and pairp(tail(targs)) and pairp(tail(tail(targs))))
-                else None
-            )
-            if (bt in trap_m):
-                return None
-            elif (bf in trap_m):
-                if (pairp(ca) and
-                    al_eq(head(ca), sym("var")) and
-                    al_equal(isfix_m.get(nth(1, ca)), trap_m.get(bf))):
-                    return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-                else:
-                    return None
-            else:
-                return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-        elif al_equal(top, "ret"):
-            if al_equal(ret_ty, "i64"):
-                rv = (head(targs) if pairp(targs) else None)
-                if (al_num_eq(xa_list_len(targs), 1) and
-                    pairp(rv) and
-                    al_eq(head(rv), sym("var")) and
-                    (nth(1, rv) in fixval_m)):
-                    return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-                else:
-                    return None
-            else:
-                return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-        elif al_equal(top, "trap"):
-            return xa_obj_leaf_pass2(blks, al_wrap((b + 1)), nb, isfix_m, fixval_m, trap_m, ret_ty)
-        else:
-            return None
-
-# Find an AIR-L function in funcs matching downcased name key, or nil if not found.
-def xa_obj_find_air_fn(funcs, key):
-    if (funcs is None):
-        return None
-    elif al_equal(string_downcase(str(xa_air_fn_name(head(funcs)))), key):
-        return head(funcs)
-    else:
-        return xa_obj_find_air_fn(tail(funcs), key)
-
-# Prove conservatively at AIR-L level that an export-c target is strictly leaf-pure scalar (zero TC/GC/alloc/calls).
-def xa_obj_air_fn_leaf_pure_p(d, lmod, max_regs):
-    params = xa_ffi_exp_params(d)
-    ret_ty = str(xa_ffi_exp_ret(d))
-    fname = string_downcase(str(xa_ffi_exp_alien_fn(d)))
-    if (not ((al_equal(ret_ty, "i64") or al_equal(ret_ty, "bool") or al_equal(ret_ty, "void")) and
-        al_truthy(xa_obj_leaf_params_ok_p(params, 0, max_regs)))):
-        return None
-    else:
-        fn = xa_obj_find_air_fn(xa_air_mod_funcs(lmod), fname)
-        if (fn is None):
-            return None
-        else:
-            air_ps = xa_air_fn_params(fn)
-            fix_p = xa_obj_leaf_fix_params(air_ps, params, {})
-            blks = xa_air_fn_blocks(fn)
-            nb = xa_air_v_nblks(blks)
-            p1 = xa_obj_leaf_pass1(blks, 0, nb, fix_p, {}, {}, {}, fix_p, {})
-            if (p1 is None):
-                return None
-            else:
-                return xa_obj_leaf_pass2(blks, 0, nb, nth(2, p1), nth(3, p1), nth(4, p1), ret_ty)
-
-# Index compiled function IR lists by their entry label (first op 0 / 'lbl instruction).
-def xa_obj_index_fn_irs(irs, x64_p, acc):
-    if (irs is None):
-        return acc
-    else:
-        ir = head(irs)
-        i0 = (head(ir) if pairp(ir) else None)
-        lbl = (nth(1, i0) if (al_truthy(x64_p) and pairp(i0) and al_num_eq(head(i0), 0)) else (nth(1, i0) if ((not al_truthy(x64_p)) and pairp(i0) and al_eq(head(i0), sym("lbl"))) else None))
-        return xa_obj_index_fn_irs(tail(irs), x64_p, (map_put(acc, lbl, ir) if stringp(lbl) else acc))
-
-# Split x86-64 IR into a list of basic blocks (each starting with a label op 0).
-def xa_obj_x64_split_blks(insts, cur, acc):
-    if (insts is None):
-        return reverse((acc if (cur is None) else cons(reverse(cur), acc)))
-    else:
-        ins = head(insts)
-        if (pairp(ins) and al_num_eq(head(ins), 0) and (not (cur is None))):
-            return xa_obj_x64_split_blks(tail(insts), [ins], cons(reverse(cur), acc))
-        else:
-            return xa_obj_x64_split_blks(tail(insts), cons(ins, cur), acc)
-
-# Check whether an x86-64 basic block is a dead fixnum-param trap block calling rt_err_i64_val.
-def xa_obj_x64_blk_trap_p(blk):
-    if (blk is None):
-        return None
-    elif al_equal(head(blk), [9, "rt_err_i64_val"]):
-        return True
-    else:
-        return xa_obj_x64_blk_trap_p(tail(blk))
-
-# Return non-nil if x86-64 register r is callee-saved or rsp (3, 4, 5, 12, 13, 14, 15).
-def xa_obj_x64_csave_reg_p(r):
-    return (
-        numberp(r) and
-        (
-            al_bool(al_num_eq(r, 3)) or
-            (al_bool(al_num_eq(r, 4)) or (al_bool(al_num_eq(r, 5)) or al_bool((r >= 12))))
-        )
-    )
-
-# Check whether a single non-trap x86-64 instruction is strictly TC-free, call-free, and callee-saved-free.
-def xa_obj_x64_leaf_ins_ok_p(ins, def_m):
-    if (not pairp(ins)):
-        return None
-    else:
-        op = head(ins)
-        if al_num_eq(op, 0):
-            return True
-        elif al_equal(ins, [150, 224, 0]):
-            return True
-        elif (al_num_eq(op, 70) or
-            al_num_eq(op, 71) or
-            al_num_eq(op, 150) or
-            al_num_eq(op, 9) or
-            al_num_eq(op, 53) or
-            al_num_eq(op, 18) or
-            al_num_eq(op, 19) or
-            al_num_eq(op, 20) or
-            al_num_eq(op, 3) or
-            al_num_eq(op, 96)):
-            return None
-        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
-            return al_bool((nth(1, ins) in def_m))
-        elif (al_num_eq(op, 5) or
-            al_num_eq(op, 6) or
-            al_num_eq(op, 21) or
-            al_num_eq(op, 10) or
-            al_num_eq(op, 13) or
-            al_num_eq(op, 22) or
-            al_num_eq(op, 28)):
-            return True
-        elif (al_num_eq(op, 1) or
-            al_num_eq(op, 2) or
-            al_num_eq(op, 4) or
-            al_num_eq(op, 11) or
-            al_num_eq(op, 12) or
-            al_num_eq(op, 14) or
-            al_num_eq(op, 15) or
-            al_num_eq(op, 16) or
-            al_num_eq(op, 23) or
-            al_num_eq(op, 24) or
-            al_num_eq(op, 25) or
-            al_num_eq(op, 26) or
-            al_num_eq(op, 27) or
-            al_num_eq(op, 29) or
-            al_num_eq(op, 30) or
-            al_num_eq(op, 31) or
-            al_num_eq(op, 32) or
-            al_num_eq(op, 33) or
-            al_num_eq(op, 34) or
-            al_num_eq(op, 35) or
-            al_num_eq(op, 36) or
-            al_num_eq(op, 37) or
-            al_num_eq(op, 56) or
-            al_num_eq(op, 57) or
-            al_num_eq(op, 58) or
-            al_num_eq(op, 67) or
-            al_num_eq(op, 69) or
-            al_num_eq(op, 76) or
-            al_num_eq(op, 77) or
-            al_num_eq(op, 78) or
-            al_num_eq(op, 137) or
-            al_num_eq(op, 138) or
-            al_num_eq(op, 139) or
-            al_num_eq(op, 140) or
-            al_num_eq(op, 141) or
-            al_num_eq(op, 145) or
-            al_num_eq(op, 163)):
-            dst = (
-                nth(2, ins)
-                if (al_num_eq(op, 76) or al_num_eq(op, 140) or al_num_eq(op, 145))
-                else nth(1, ins)
-            )
-            return al_bool((not al_truthy(xa_obj_x64_csave_reg_p(dst))))
-        else:
-            return None
-
-# Verify all non-trap blocks of an x86-64 IR list are strictly leaf-pure.
-def xa_obj_x64_leaf_blks_ok_p(blks, def_m):
-    if (blks is None):
-        return True
-    else:
-        blk = head(blks)
-        if al_truthy(xa_obj_x64_blk_trap_p(blk)):
-            return xa_obj_x64_leaf_blks_ok_p(tail(blks), def_m)
-        elif al_truthy(xa_obj_x64_leaf_ins_list_ok_p(blk, def_m)):
-            return xa_obj_x64_leaf_blks_ok_p(tail(blks), def_m)
-        else:
-            return None
-
-# Verify every instruction in one x86-64 non-trap basic block passes xa-obj-x64-leaf-ins-ok-p.
-def xa_obj_x64_leaf_ins_list_ok_p(ins_list, def_m):
-    if (ins_list is None):
-        return True
-    elif (not al_truthy(xa_obj_x64_leaf_ins_ok_p(head(ins_list), def_m))):
-        return None
-    else:
-        return xa_obj_x64_leaf_ins_list_ok_p(tail(ins_list), def_m)
-
-# Remap internal label references and strip (150 224 0) to produce a TC-free x86-64 leaf clone.
-def xa_obj_x64_clone_leaf_ir(insts, flbl, leaf_lbl, pfx, def_m, acc):
-    if (insts is None):
-        return reverse(acc)
-    else:
-        ins = head(insts)
-        if al_equal(ins, [150, 224, 0]):
-            return xa_obj_x64_clone_leaf_ir(tail(insts), flbl, leaf_lbl, pfx, def_m, acc)
-        elif (pairp(ins) and al_num_eq(head(ins), 0)):
-            lbl = nth(1, ins)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_x64_clone_leaf_ir(tail(insts), flbl, leaf_lbl, pfx, def_m, cons([0, nlbl], acc))
-        elif (pairp(ins) and (al_num_eq(head(ins), 5) or al_num_eq(head(ins), 6)) and (nth(2, ins) in def_m)):
-            lbl = nth(2, ins)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_x64_clone_leaf_ir(tail(insts), flbl, leaf_lbl, pfx, def_m, cons([head(ins), nth(1, ins), nlbl], acc))
-        elif (pairp(ins) and (al_num_eq(head(ins), 7) or al_num_eq(head(ins), 8)) and (nth(1, ins) in def_m)):
-            lbl = nth(1, ins)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_x64_clone_leaf_ir(tail(insts), flbl, leaf_lbl, pfx, def_m, cons([head(ins), nlbl], acc))
-        else:
-            return xa_obj_x64_clone_leaf_ir(tail(insts), flbl, leaf_lbl, pfx, def_m, cons(ins, acc))
-
-# Attempt to build a verified TC-free x86-64 leaf clone for export-c decl d; returns (leaf-lbl . clone-ir) or nil.
-def xa_obj_x64_try_leaf_clone(d, flbl, lmod, ir_map):
-    if (not al_truthy(xa_obj_air_fn_leaf_pure_p(d, lmod, 6))):
-        return None
-    else:
-        u_ir = ir_map.get(flbl)
-        if (u_ir is None):
-            return None
-        else:
-            def_m = xa_obj_x64_collect_defs(u_ir, {})
-            blks = xa_obj_x64_split_blks(u_ir, None, None)
-            if (not al_truthy(xa_obj_x64_leaf_blks_ok_p(blks, def_m))):
-                return None
-            else:
-                c_sym = xa_ffi_exp_c_sym(d)
-                leaf_lbl = (".Lleaf_" + c_sym)
-                pfx = (".Llf_" + (c_sym + "_"))
-                clone_ir = xa_obj_x64_clone_leaf_ir(u_ir, flbl, leaf_lbl, pfx, def_m, None)
-                return cons(leaf_lbl, clone_ir)
-
-# Emit x86-64 export-c trampolines (plus any TC-free leaf clones) using resolved AIR function labels.
-def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, lmod, ir_map, acc):
+# Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map and target td.
+def xa_obj_x64_emit_tramps_td(exps, lib_pfx, td, fn_lbl_map, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        leaf_pr = xa_obj_x64_try_leaf_clone(d, flbl, lmod, ir_map)
-        tir = xa_be_x64_emit_export_c_tramp_lbl_opts(
-            d,
-            lib_pfx,
-            flbl,
-            (head(leaf_pr) if pairp(leaf_pr) else None)
-        )
-        nacc = (cons(tail(leaf_pr), cons(tir, acc)) if pairp(leaf_pr) else cons(tir, acc))
-        return xa_obj_x64_emit_tramps(tail(exps), lib_pfx, fn_lbl_map, lmod, ir_map, nacc)
+        tir = xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td)
+        return xa_obj_x64_emit_tramps_td(tail(exps), lib_pfx, td, fn_lbl_map, cons(tir, acc))
 
-# Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
-def xa_obj_x64_init_program_ir(cmod, top_fn):
-    initregs = [3, 14, 15]
+# Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, acc):
+    return xa_obj_x64_emit_tramps_td(exps, lib_pfx, None, fn_lbl_map, acc)
+
+# Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+def xa_obj_x64_pro_r15(nslots, acc):
+    buf = xa_asm(acc, push(5))
+    buf_2 = xa_asm(buf, mov_rr(5, 4))
+    buf_3 = xa_asm(buf_2, push_i(nslots))
+    buf_4 = xa_asm(buf_3, push(3))
+    buf_5 = xa_asm(buf_4, push(14))
+    buf_6 = xa_asm(buf_5, push_i(7))
+    return xa_rt_pro_slots((nslots - 3), buf_6)
+
+# Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15.
+def xa_obj_x64_epi_r15(acc):
+    return xa_asm(acc, mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+
+# Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+def xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p):
+    initregs = ([3, 14] if al_truthy(tc_r15_p) else [3, 14, 15])
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
     qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
     rquos = reverse(xa_cmod_xcmquos(qmod0))
@@ -17738,7 +17420,7 @@ def xa_obj_x64_init_program_ir(cmod, top_fn):
     nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
     nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
     buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_rt_pro_with(nslots, 0, buf)
+    buf_2 = (xa_obj_x64_pro_r15(nslots, buf) if al_truthy(tc_r15_p) else xa_rt_pro_with(nslots, 0, buf))
     buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2)
     buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3)
     buf_5 = xa_rev_prepend(quocode, buf_4)
@@ -17746,9 +17428,13 @@ def xa_obj_x64_init_program_ir(cmod, top_fn):
     topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
     tpr = xa_emit_init_topcode(topcode, True, smod2, buf_6)
     smod2b = tail(tpr)
-    buf_7 = xa_rt_epi_onto(head(tpr))
+    buf_7 = (xa_obj_x64_epi_r15(head(tpr)) if al_truthy(tc_r15_p) else xa_rt_epi_onto(head(tpr)))
     opt = xa_peephole_for_mod(reverse(buf_7), smod2b)
     return cons(xa_cmod_upd(smod2b, _code, None), opt)
+
+# Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
+def xa_obj_x64_init_program_ir(cmod, top_fn):
+    return xa_obj_x64_init_program_ir_opts(cmod, top_fn, None)
 
 # Index all defined labels in normalized x86-64 IR into a map.
 def xa_obj_x64_collect_defs(insts, m):
@@ -17788,195 +17474,19 @@ def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
             return xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
 
-# Split AArch64 IR forms into basic blocks starting at each (lbl name).
-def xa_obj_a64_split_blks(forms, cur, acc):
-    if (forms is None):
-        return reverse((acc if (cur is None) else cons(reverse(cur), acc)))
-    else:
-        f = head(forms)
-        if (pairp(f) and al_eq(head(f), sym("lbl")) and (not (cur is None))):
-            return xa_obj_a64_split_blks(tail(forms), [f], cons(reverse(cur), acc))
-        else:
-            return xa_obj_a64_split_blks(tail(forms), cons(f, cur), acc)
-
-# Check whether an AArch64 basic block is a dead fixnum-param trap block calling rt_err_i64_val.
-def xa_obj_a64_blk_trap_p(blk):
-    if (blk is None):
-        return None
-    elif al_equal(head(blk), [sym("bl"), "rt_err_i64_val"]):
-        return True
-    else:
-        return xa_obj_a64_blk_trap_p(tail(blk))
-
-# Return non-nil if AArch64 register r is callee-saved, TC (x28), fp/lr (x29/x30), or sp (31).
-def xa_obj_a64_prot_reg_p(r):
-    return (numberp(r) and al_bool((r >= 19)))
-
-# Check whether a single non-trap AArch64 instruction is strictly TC-free, call-free, and callee-saved-free.
-def xa_obj_a64_leaf_ins_ok_p(ins, def_m):
-    if (not pairp(ins)):
-        return None
-    else:
-        op = head(ins)
-        if (al_eq(op, sym("lbl")) or al_eq(op, sym("ret"))):
-            return True
-        elif al_equal(ins, [sym("str-x"), 31, 28, 224]):
-            return True
-        elif (al_eq(op, sym("bl")) or
-            al_eq(op, sym("blr")) or
-            al_eq(op, sym("svc")) or
-            al_eq(op, sym("str-x")) or
-            al_eq(op, sym("stur-x")) or
-            al_eq(op, sym("stp-x"))):
-            return None
-        elif al_eq(op, sym("b")):
-            return al_bool((nth(1, ins) in def_m))
-        elif (al_eq(op, sym("bcond")) or
-            al_eq(op, sym("cbz")) or
-            al_eq(op, sym("cbnz")) or
-            al_eq(op, sym("tbz")) or
-            al_eq(op, sym("tbnz"))):
-            return True
-        elif (al_eq(op, sym("cmp-i")) or
-            al_eq(op, sym("cmp-r")) or
-            al_eq(op, sym("tst-i")) or
-            al_eq(op, sym("tst-r")) or
-            al_eq(op, sym("tst-bm")) or
-            al_eq(op, sym("tst-bm0"))):
-            return (
-                al_bool((not (numberp(nth(1, ins)) and al_num_eq(nth(1, ins), 28)))) and
-                al_bool((not ((xa_list_len(ins) >= 3) and numberp(nth(2, ins)) and al_num_eq(nth(2, ins), 28))))
-            )
-        elif (al_eq(op, sym("mov-rr")) or
-            al_eq(op, sym("movz")) or
-            al_eq(op, sym("movn")) or
-            al_eq(op, sym("movk")) or
-            al_eq(op, sym("add-i")) or
-            al_eq(op, sym("sub-i")) or
-            al_eq(op, sym("add-r")) or
-            al_eq(op, sym("sub-r")) or
-            al_eq(op, sym("adds-r")) or
-            al_eq(op, sym("subs-r")) or
-            al_eq(op, sym("adds-i")) or
-            al_eq(op, sym("subs-i")) or
-            al_eq(op, sym("mul")) or
-            al_eq(op, sym("and-r")) or
-            al_eq(op, sym("orr-r")) or
-            al_eq(op, sym("eor-r")) or
-            al_eq(op, sym("and-bm")) or
-            al_eq(op, sym("orr-bm")) or
-            al_eq(op, sym("eor-bm")) or
-            al_eq(op, sym("and-bm0")) or
-            al_eq(op, sym("orr-bm0")) or
-            al_eq(op, sym("eor-bm0")) or
-            al_eq(op, sym("lslv")) or
-            al_eq(op, sym("lsrv")) or
-            al_eq(op, sym("asrv")) or
-            al_eq(op, sym("ubfm")) or
-            al_eq(op, sym("sbfm")) or
-            al_eq(op, sym("cset")) or
-            al_eq(op, sym("csel")) or
-            al_eq(op, sym("adr-ldr-x"))):
-            return (
-                al_bool((not al_truthy(xa_obj_a64_prot_reg_p(nth(1, ins))))) and
-                (
-                    al_bool((not ((xa_list_len(ins) >= 3) and numberp(nth(2, ins)) and al_num_eq(nth(2, ins), 28)))) and
-                    al_bool((not ((xa_list_len(ins) >= 4) and numberp(nth(3, ins)) and al_num_eq(nth(3, ins), 28))))
-                )
-            )
-        else:
-            return None
-
-# Verify every instruction in one AArch64 non-trap basic block passes xa-obj-a64-leaf-ins-ok-p.
-def xa_obj_a64_leaf_ins_list_ok_p(ins_list, def_m):
-    if (ins_list is None):
-        return True
-    elif (not al_truthy(xa_obj_a64_leaf_ins_ok_p(head(ins_list), def_m))):
-        return None
-    else:
-        return xa_obj_a64_leaf_ins_list_ok_p(tail(ins_list), def_m)
-
-# Verify all non-trap blocks of an AArch64 IR list are strictly leaf-pure.
-def xa_obj_a64_leaf_blks_ok_p(blks, def_m):
-    if (blks is None):
-        return True
-    else:
-        blk = head(blks)
-        if al_truthy(xa_obj_a64_blk_trap_p(blk)):
-            return xa_obj_a64_leaf_blks_ok_p(tail(blks), def_m)
-        elif al_truthy(xa_obj_a64_leaf_ins_list_ok_p(blk, def_m)):
-            return xa_obj_a64_leaf_blks_ok_p(tail(blks), def_m)
-        else:
-            return None
-
-# Remap internal AArch64 label references and strip (str-x 31 28 224) to produce a TC-free AArch64 leaf clone.
-def xa_obj_a64_clone_leaf_ir(forms, flbl, leaf_lbl, pfx, def_m, acc):
-    if (forms is None):
-        return reverse(acc)
-    else:
-        f = head(forms)
-        if al_equal(f, [sym("str-x"), 31, 28, 224]):
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, acc)
-        elif (pairp(f) and al_eq(head(f), sym("lbl"))):
-            lbl = nth(1, f)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, cons([sym("lbl"), nlbl], acc))
-        elif (pairp(f) and al_eq(head(f), sym("b")) and (nth(1, f) in def_m)):
-            lbl = nth(1, f)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, cons([sym("b"), nlbl], acc))
-        elif (pairp(f) and
-            (al_eq(head(f), sym("bcond")) or al_eq(head(f), sym("cbz")) or al_eq(head(f), sym("cbnz"))) and
-            (nth(2, f) in def_m)):
-            lbl = nth(2, f)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, cons([head(f), nth(1, f), nlbl], acc))
-        elif (pairp(f) and
-            (al_eq(head(f), sym("tbz")) or al_eq(head(f), sym("tbnz"))) and
-            (nth(3, f) in def_m)):
-            lbl = nth(3, f)
-            nlbl = (leaf_lbl if al_equal(lbl, flbl) else (pfx + str(lbl)))
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, cons([head(f), nth(1, f), nth(2, f), nlbl], acc))
-        else:
-            return xa_obj_a64_clone_leaf_ir(tail(forms), flbl, leaf_lbl, pfx, def_m, cons(f, acc))
-
-# Attempt to build a verified TC-free AArch64 leaf clone for export-c decl d; returns (leaf-lbl . clone-ir) or nil.
-def xa_obj_a64_try_leaf_clone(d, flbl, lmod, ir_map):
-    if (not al_truthy(xa_obj_air_fn_leaf_pure_p(d, lmod, 8))):
-        return None
-    else:
-        u_ir = ir_map.get(flbl)
-        if (u_ir is None):
-            return None
-        else:
-            def_m = xa_obj_a64_label_set(u_ir, {})
-            blks = xa_obj_a64_split_blks(u_ir, None, None)
-            if (not al_truthy(xa_obj_a64_leaf_blks_ok_p(blks, def_m))):
-                return None
-            else:
-                c_sym = xa_ffi_exp_c_sym(d)
-                leaf_lbl = (".Lleaf_" + c_sym)
-                pfx = (".Llf_" + (c_sym + "_"))
-                clone_ir = xa_obj_a64_clone_leaf_ir(u_ir, flbl, leaf_lbl, pfx, def_m, None)
-                return cons(leaf_lbl, clone_ir)
-
-# Emit AArch64 export-c trampolines (plus any TC-free leaf clones) using resolved AIR function labels.
-def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, lmod, ir_map, acc):
+# Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
+def xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        leaf_pr = xa_obj_a64_try_leaf_clone(d, flbl, lmod, ir_map)
-        tir = xa_be_a64_emit_export_c_tramp_lbl_opts(
-            d,
-            lib_pfx,
-            tgt_desc,
-            flbl,
-            (head(leaf_pr) if pairp(leaf_pr) else None)
-        )
-        nacc = (cons(tail(leaf_pr), cons(tir, acc)) if pairp(leaf_pr) else cons(tir, acc))
-        return xa_obj_a64_emit_tramps(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lmod, ir_map, nacc)
+        tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p)
+        return xa_obj_a64_emit_tramps_opts(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, cons(tir, acc))
+
+# Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, acc):
+    return xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, True, acc)
 
 # Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 def xa_obj_a64_strip_clone_loop(ir, acc):
@@ -17997,12 +17507,102 @@ def xa_obj_a64_rt_tramps(apple_p, ffi_p):
     )
     return xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir_opts(ffi_p), xa_be_a64_tramp_sb_ir()))
 
-# Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
+# Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+def xa_obj_norm_cb_params_loop(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        pair = (cons("a", p) if (not pairp(p)) else (cons(head(p), head(tail(p))) if (pairp(tail(p)) and (tail(tail(p)) is None)) else p))
+        return xa_obj_norm_cb_params_loop(tail(ps), cons(pair, acc))
+
+# Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+def xa_obj_norm_cbs_for_x64_loop(cbs, acc):
+    if (cbs is None):
+        return reverse(acc)
+    else:
+        cb = head(cbs)
+        return xa_obj_norm_cbs_for_x64_loop(tail(cbs), cons([nth(0, cb), nth(1, cb), xa_obj_norm_cb_params_loop(nth(2, cb), None), nth(3, cb)], acc))
+
+# Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
+def xa_obj_sa_anchor_p(lib_p, exps, cbs):
+    return (al_bool((not al_truthy(lib_p))) and (pairp(exps) or pairp(cbs)))
+
+# Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
+def xa_obj_ir_insert_after(ir, pat, ins, acc):
+    if (ir is None):
+        raise RuntimeError("xa-obj-ir-insert-after: anchor instruction not found")
+    elif al_equal(head(ir), pat):
+        return xa_rev_prepend(cons(head(ir), acc), xa_append_fast(ins, tail(ir)))
+    else:
+        return xa_obj_ir_insert_after(tail(ir), pat, ins, cons(head(ir), acc))
+
+# Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+# SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+# main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+def xa_obj_x64_standalone_cb_enter_ir(tc_r15_p):
+    if al_truthy(tc_r15_p):
+        return [
+            [0, "rt_lib_enter"],
+            [16, 0, "rt_sa_main_tc"],
+            [10, 0, 0],
+            [5, "e", ".Lrt_sa_enter_fail"],
+            [16, 1, "rt_sa_main_sp_hi"],
+            [22, 4, 1],
+            [5, "ae", ".Lrt_sa_enter_fail"],
+            [2, 1, 0, 504],
+            [12, 1, 65536],
+            [5, "b", ".Lrt_sa_enter_ok"],
+            [22, 4, 1],
+            [5, "b", ".Lrt_sa_enter_fail"],
+            [0, ".Lrt_sa_enter_ok"],
+            [21],
+            [0, ".Lrt_sa_enter_fail"],
+            [4, 0, 0],
+            [21]
+        ]
+    else:
+        return [[0, "rt_lib_enter"], [70, 0, 0], [1, 2, 0], [21]]
+
+# Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+def xa_obj_x64_sa_anchor_data():
+    return [[50], [0, "rt_sa_main_tc"], [46, 0], [0, "rt_sa_main_sp_hi"], [46, 0]]
+
+# Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
+def xa_obj_a64_sa_anchor_data():
+    return [
+        [sym("align8")],
+        [sym("lbl"), "rt_sa_main_tc"],
+        [sym("u64"), 0],
+        [sym("lbl"), "rt_sa_main_sp_hi"],
+        [sym("u64"), 0]
+    ]
+
+# Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
+def xa_obj_x64_sa_anchor_main(main_ir):
+    return xa_obj_ir_insert_after(main_ir, [9, "rt_init_main_tc"], [[17, "rt_sa_main_tc", 15], [17, "rt_sa_main_sp_hi", 4]], None)
+
+# Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+def xa_obj_a64_sa_anchor_main(main_ir):
+    return xa_obj_ir_insert_after(main_ir, [sym("bl"), "rt_init_main_tc"], [
+        [sym("adr-str-x"), 28, 16, "rt_sa_main_tc"],
+        [sym("add-i"), 17, 31, 0],
+        [sym("adr-str-x"), 17, 16, "rt_sa_main_sp_hi"]
+    ], None)
+
+# Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc):
+    tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
+    win64_p = (xa_tgt_win64_abi_p(tgt_desc) if (not (tgt_desc is None)) else None)
+    ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-    has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
+    cbs = xa_ffi_collect_callbacks(cmod0)
+    has_ffi = (
+        al_bool((not (exps is None))) or
+        (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
+    )
     extra_roots = xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls)
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
@@ -18011,52 +17611,54 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     rt_mod_data = xa_air_mod_data(rt_mod)
     rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
     cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0)
-    rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod1, None)
-    cmod2 = head(rr)
-    rt_irs = tail(rr)
-    ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod2, None)
-    cmod3 = head(ur)
+    ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
+    cmod2 = head(ur)
     u_irs = tail(ur)
-    ipr = xa_obj_x64_init_program_ir(cmod3, top_fn)
+    rr = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
+    cmod3 = head(rr)
+    rt_irs = tail(rr)
+    ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
     modf = head(ipr)
     init_ir = tail(ipr)
     bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
-    tramp_ir = reverse(
-        (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (lambda __th_4: xa_air_m4b_tramp_shani_ir(__th_4))(xa_air_m4b_tramp_par_sb_ir(__th_3))
-                        )(xa_air_m4b_tramp_try_unwind_ir_opts_acc((lib_p if al_truthy(lib_p) else has_ffi), __th_2))
-                )(xa_air_m4b_tramp_clo_ir(__th_1))
-        )(None)
+    t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
+    t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
+    t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
+    tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2))
+    exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
+    cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
+    sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
+    sa_slots_p = ((tc_r15_p if al_truthy(tc_r15_p) else win64_p) if al_truthy(sa_p) else None)
+    cb_enter_ir = (
+        xa_obj_x64_standalone_cb_enter_ir((tc_r15_p if al_truthy(tc_r15_p) else win64_p))
+        if al_truthy(sa_p)
+        else None
     )
-    u_ir_map = xa_obj_index_fn_irs(u_irs, True, {})
-    sym_names = xa_obj_build_sym_names(lmod, fn_lbl_map, lib_pfx)
-    exp_ir = xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, lmod, u_ir_map, None)
-    entry_ir = (
-        xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+    main_ir0 = (
+        None
         if al_truthy(lib_p)
-        else xa_be_x64_emit_x64_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))
+        else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc)
     )
+    entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0) if al_truthy(sa_slots_p) else main_ir0))
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
+        cb_enter_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
-        xa_be_x64_emit_pthread_start_tramp(),
+        (None if (al_truthy(tc_r15_p) or al_truthy(win64_p)) else xa_be_x64_emit_pthread_start_tramp()),
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None)
     rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal()),
+        xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal_for(tgt_desc)),
         0,
         49
     )
     rt_bss_labels = tail(tail(rt_split))
-    udata = xa_build_user_data(modf)
+    udata0 = xa_build_user_data(modf)
+    udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_slots_p) else udata0)
     ncode = xa_norm_insts(code_all)
     ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
     watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
@@ -18070,21 +17672,26 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     )(map_put({}, "xa_bss_base", True))
     _xcol = xa_obj_check_extern_collisions(exts, def_m)
     ext_syms = xa_obj_x64_collect_exts(ncode, def_m, {}, None)
-    _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts(exts))
+    _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
     exp_csyms = xa_obj_export_c_syms(exps, None)
     gdefs = (
         xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
-    __th_1 = [
+    bopts = [
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
         cons(sym("rt-bss-labels"), rt_bss_labels),
-        cons(sym("sym-names"), sym_names)
+        cons(sym("tc-r15"), tc_r15_p),
+        cons(sym("win64"), win64_p),
+        cons(sym("target"), tgt_desc)
     ]
-    __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, __th_1)
-    return xa_obj_elf_emit(__th_2)
+    bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts)
+    if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
+        return xa_obj_coff_emit(bundle)
+    else:
+        return xa_obj_elf_emit(bundle)
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc):
@@ -18092,7 +17699,11 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-    has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
+    cbs = xa_ffi_collect_callbacks(cmod0)
+    has_ffi = (
+        al_bool((not (exps is None))) or
+        (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
+    )
     extra_roots = xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls)
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
@@ -18102,31 +17713,34 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
     cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0)
     ra_tgt = xa_air_ra_target_a64()
-    rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod1, ra_tgt, None)
-    cmod2 = head(rr)
-    rt_irs = tail(rr)
-    ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod2, ra_tgt, None)
-    cmod3 = head(ur)
+    ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None)
+    cmod2 = head(ur)
     u_irs = tail(ur)
+    rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, None)
+    cmod3 = head(rr)
+    rt_irs = tail(rr)
     ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map)
     modf = head(ipr)
     init_ir = tail(ipr)
     bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
     tramp_ir = xa_obj_a64_rt_tramps(apple_p, (lib_p if al_truthy(lib_p) else has_ffi))
-    u_ir_map = xa_obj_index_fn_irs(u_irs, None, {})
-    sym_names = xa_obj_build_sym_names(lmod, fn_lbl_map, lib_pfx)
-    exp_ir = xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, lmod, u_ir_map, None)
-    entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))))
+    exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None)
+    cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map)
+    sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
+    main_ir0 = (None if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))))
+    entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) if al_truthy(lib_p) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
         (None if al_truthy(apple_p) else xa_be_a64_emit_pthread_start_tramp()),
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None)
-    udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+    udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+    udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
     rt_split = xa_rt_bss_split(
         xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), xa_be_a64_rt_data_pal(apple_p)),
         sym("lbl"),
@@ -18147,30 +17761,185 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
         cons(sym("minos"), xa_obj_parse_ver(minos)),
         cons(sym("sdk"), xa_obj_parse_ver(sdk)),
-        cons(sym("bss-lbls"), tail(tail(rt_split))),
-        cons(sym("sym-names"), sym_names)
+        cons(sym("bss-lbls"), tail(tail(rt_split)))
     ]
     bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, tgt_desc, opts)
-    _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts(exts))
+    _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts_td(exts, tgt_desc))
     if al_truthy(apple_p):
         return xa_obj_macho_emit(bundle)
     else:
         return xa_obj_elf_emit(bundle)
 
-# End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+# Find the last '/' index in path string s, or -1 if none.
+def xa_obj_last_slash_loop(s, i, last):
+    if (i >= al_len(s)):
+        return last
+    else:
+        return xa_obj_last_slash_loop(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
+
+# Return the filename basename component of a POSIX path.
+def xa_obj_path_basename(p):
+    idx = xa_obj_last_slash_loop(p, 0, -1)
+    if (idx < 0):
+        return p
+    else:
+        return al_sub(p, al_wrap((idx + 1)), al_len(p))
+
+# Strip trailing underscores from an identifier string for Clang module naming.
+def xa_obj_strip_trail_us(s):
+    n = al_len(s)
+    if ((n > 0) and al_num_eq(al_at(s, al_wrap((n - 1))), 95)):
+        return xa_obj_strip_trail_us(al_sub(s, 0, al_wrap((n - 1))))
+    else:
+        return s
+
+# Sanitize a filename stem into a valid Clang/Swift module identifier.
+def xa_obj_sanitize_modname_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 46):
+            return acc
+        elif (((c >= 65) and (c <= 90)) or
+            ((c >= 97) and (c <= 122)) or
+            ((c >= 48) and (c <= 57)) or
+            al_num_eq(c, 95)):
+            return xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, (acc + al_sub(s, i, al_wrap((i + 1)))))
+        else:
+            return xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, (acc + "_"))
+
+# Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+def xa_obj_path_comps_loop(p, i, seg, acc):
+    if (i >= al_len(p)):
+        c = al_sub(p, seg, i)
+        return reverse((acc if (al_num_eq(al_len(c), 0) or al_equal(c, ".")) else cons(c, acc)))
+    elif al_num_eq(al_at(p, i), 47):
+        c = al_sub(p, seg, i)
+        return xa_obj_path_comps_loop(p, al_wrap((i + 1)), al_wrap((i + 1)), (acc if (al_num_eq(al_len(c), 0) or al_equal(c, ".")) else cons(c, acc)))
+    else:
+        return xa_obj_path_comps_loop(p, al_wrap((i + 1)), seg, acc)
+
+# Drop the common leading components of two component lists, returning (rest-a . rest-b).
+def xa_obj_drop_common(a, b):
+    if (pairp(a) and pairp(b) and al_equal(head(a), head(b))):
+        return xa_obj_drop_common(tail(a), tail(b))
+    else:
+        return cons(a, b)
+
+# Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+def xa_obj_dotdot_loop(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_obj_dotdot_loop(al_wrap((n - 1)), ("../" + acc))
+
+# Join path components with "/".
+def xa_obj_join_comps(cs, acc):
+    if (cs is None):
+        return acc
+    elif al_num_eq(al_len(acc), 0):
+        return xa_obj_join_comps(tail(cs), head(cs))
+    else:
+        return xa_obj_join_comps(tail(cs), (acc + ("/" + head(cs))))
+
+# Return t when string s starts with "/".
+def xa_obj_abs_path_p(s):
+    return (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 47)))
+
+# Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
+def xa_obj_norm_dots_loop(cs, acc):
+    if (cs is None):
+        return reverse(acc)
+    elif al_equal(head(cs), ".."):
+        return xa_obj_norm_dots_loop(tail(cs), (tail(acc) if pairp(acc) else acc))
+    else:
+        return xa_obj_norm_dots_loop(tail(cs), cons(head(cs), acc))
+
+# Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
+def xa_obj_abs_comps(p, cwd):
+    return xa_obj_norm_dots_loop((
+        xa_obj_path_comps_loop(p, 0, 0, None)
+        if al_truthy(xa_obj_abs_path_p(p))
+        else xa_append_fast(xa_obj_path_comps_loop(cwd, 0, 0, None), xa_obj_path_comps_loop(p, 0, 0, None))
+    ), None)
+
+# Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+# both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+# modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+def xa_obj_modmap_hdr_ref(modmap_path, hdr_path, cwd):
+    cwd_ok = (xa_obj_abs_path_p(cwd) if stringp(cwd) else None)
+    if ((not al_truthy(cwd_ok)) and
+        (not (al_truthy(xa_obj_abs_path_p(modmap_path)) and al_truthy(xa_obj_abs_path_p(hdr_path))))):
+        return hdr_path
+    else:
+        mm = xa_obj_abs_comps(modmap_path, cwd)
+        mm_dir = (reverse(tail(reverse(mm))) if pairp(mm) else None)
+        hc = xa_obj_abs_comps(hdr_path, cwd)
+        pr = xa_obj_drop_common(mm_dir, hc)
+        if pairp(tail(pr)):
+            return xa_obj_dotdot_loop(xa_list_len(head(pr)), xa_obj_join_comps(tail(pr), ""))
+        else:
+            return ("/" + xa_obj_join_comps(hc, ""))
+
+# Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
+# !caps: (!fs-ro !try)
+def xa_obj_safe_cwd():
+    r = xa_try((lambda : sys_getcwd()))
+    if (al_eq(r[0], sym("ok")) and stringp(r[1])):
+        return r[1]
+    else:
+        return None
+
+# Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+def xa_obj_modname_ok_p(s):
+    return (al_bool((al_len(s) > 0)) and al_bool((not ((al_at(s, 0) >= 48) and (al_at(s, 0) <= 57)))))
+
+# Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
+def xa_obj_modmap_name(lib_pfx, hdr_path):
+    b = xa_obj_path_basename(hdr_path)
+    s0 = xa_obj_sanitize_modname_loop(b, 0, al_len(b), "")
+    p0 = (xa_obj_strip_trail_us(lib_pfx) if stringp(lib_pfx) else "")
+    if al_truthy(xa_obj_modname_ok_p(s0)):
+        return s0
+    elif al_truthy(xa_obj_modname_ok_p(p0)):
+        return p0
+    else:
+        return "AlienModule"
+
+# End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 # !caps: (!io !fs !try !jit)
-def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
+def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
+    _ichk = (
+        raise_err(("Target error: " + (xa_tgt_name(td) + " requires --lib (iOS targets are library-only)")))
+        if (al_truthy(xa_tgt_ios_p(td)) and (not al_truthy(lib_p)))
+        else True
+    )
+    has_hdr = (stringp(hdr_path) and al_bool((al_len(hdr_path) > 0)))
+    has_mm = (stringp(modmap_path) and al_bool((al_len(modmap_path) > 0)))
+    _mchk = (
+        raise_err("Target error: --emit-modulemap requires --emit-header <path>")
+        if (al_truthy(has_mm) and (not al_truthy(has_hdr)))
+        else True
+    )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
     cmod0 = xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
-    _hdr = (
-        write_file(hdr_path, xa_ffi_emit_header(exps, pfx))
-        if (stringp(hdr_path) and (al_len(hdr_path) > 0))
+    _hdr = (write_file(hdr_path, xa_ffi_emit_header_ext(exps, exts, pfx)) if al_truthy(has_hdr) else None)
+    _mm = (
+        write_file(
+            modmap_path,
+            xa_ffi_emit_modulemap(
+                xa_obj_modmap_name(pfx, hdr_path),
+                xa_obj_modmap_hdr_ref(modmap_path, hdr_path, xa_obj_safe_cwd())
+            )
+        )
+        if al_truthy(has_mm)
         else None
     )
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -18186,9 +17955,14 @@ def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, 
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod_opts(None, hmod, None)
     isa = xa_tgt_isa(td)
-    obj_bytes = (xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "x86-64") else (xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) if al_equal(isa, "aarch64") else raise_err(("xa-compile-air-obj: unsupported target ISA: " + str(isa)))))
+    obj_bytes = (xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "x86-64") else (xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) if al_equal(isa, "aarch64") else (xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "wasm32") else raise_err(("xa-compile-air-obj: unsupported target ISA: " + str(isa))))))
     xa_obj_write_file(out_obj_path, obj_bytes)
     return out_obj_path
+
+# End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
+# !caps: (!io !fs !try !jit)
+def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
+    return xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode)
 
 # Skip argv tokens up to and including the first "--" delimiter.
 def xa_obj_cli_after_dd(av):
@@ -18237,6 +18011,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "lib-prefix", head(rest)))
         elif al_equal(a, "--emit-header"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "emit-header", head(rest)))
+        elif al_equal(a, "--emit-modulemap"):
+            return xa_obj_cli_parse(tail(rest), map_put(opts, "emit-modulemap", head(rest)))
         elif al_equal(a, "--minos"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "minos", head(rest)))
         elif al_equal(a, "--sdk-version"):
@@ -18284,6 +18060,7 @@ def xa_compile_air_obj_cli():
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
     hdr = opts.get("emit-header")
+    modmap = opts.get("emit-modulemap")
     minos = opts.get("minos")
     sdk = opts.get("sdk-version")
     caps = opts.get("caps")
@@ -18291,6 +18068,6 @@ def xa_compile_air_obj_cli():
     o2 = al_bool((not (opts.get("o2") is None)))
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
-    xa_compile_air_obj(forms, td, out_obj, lib_p, lib_pfx, hdr, minos, sdk, caps, shk, o2, contracts, tc_mode)
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode)
     return 0
 

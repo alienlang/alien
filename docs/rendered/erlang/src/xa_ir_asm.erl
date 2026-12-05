@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 380 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 397 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6]).
+-export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/3, xa_obj_x64_unw_final/4, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
 
 %% List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -7470,7 +7470,8 @@ xa_obj_unpack_chunks_loop(Xs, Acc) ->
 xa_obj_dot_lbl_p(S) ->
     (is_list(S) andalso (al_len(S) > 0) andalso (al_at(S, 0) =:= 46)).
 
-%% Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+%% Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+%% a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
 xa_obj_x64_pass1(Insts, Pos, Lmap, RevOrd) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> [Pos, Lmap, lists:reverse(RevOrd)];
@@ -7480,7 +7481,10 @@ xa_obj_x64_pass1(Insts, Pos, Lmap, RevOrd) ->
             case (Op =:= 0) of
                 true ->
                     Lbl = al_nth(1, Ins),
-                    xa_obj_x64_pass1(al_cdr(Insts), Pos, al_put(Lmap, Lbl, Pos), al_cons(al_cons(Lbl, Pos), RevOrd));
+                    case maps:is_key(Lbl, Lmap) of
+                        true -> error(("xa-emit-x64-obj-bundle: duplicate label definition: " ++ al_str(Lbl)));
+                        false -> xa_obj_x64_pass1(al_cdr(Insts), Pos, al_put(Lmap, Lbl, Pos), al_cons(al_cons(Lbl, Pos), RevOrd))
+                    end;
                 false -> xa_obj_x64_pass1(al_cdr(Insts), al_wrap((Pos + xa_inst_size(Ins, Pos))), Lmap, RevOrd)
             end
     end.
@@ -7551,7 +7555,8 @@ xa_obj_x64_classify_lbl(Lbl, TextM, DataM, BssM, ExtM) ->
         end
     end.
 
-%% Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+%% Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+%% RIP and external PLT32 relocs.
 xa_obj_x64_pass2_code(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> al_cons(lists:reverse(BytesAcc), lists:reverse(RelsAcc));
@@ -7631,8 +7636,16 @@ xa_obj_x64_pass2_code(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) -
                     _ -> 137
                 end,
                 Skind = xa_obj_x64_classify_lbl(Lbl_2, TextM, DataM, BssM, ExtM),
-                Nb_1 = al_cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(R), 0), Opc, xa_modrm(0, xa_reg_lo(R), 5), 0), BytesAcc),
-                Nr = al_cons([al_wrap((Pos + 3)), 'x64-pc32', Skind, Lbl_2, 0, al_wrap((Pos + 7))], RelsAcc),
+                LocalP = ((Skind =:= text) andalso (not is_list(Lbl_2))),
+                Disp = case al_truthy(LocalP) of
+                    true -> al_wrap((maps:get(Lbl_2, TextM, nil) - al_wrap((Pos + 7))));
+                    false -> 0
+                end,
+                Nb_1 = al_cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(R), 0), Opc, xa_modrm(0, xa_reg_lo(R), 5), Disp), BytesAcc),
+                Nr = case al_truthy(LocalP) of
+                    true -> RelsAcc;
+                    false -> al_cons([al_wrap((Pos + 3)), 'x64-pc32', Skind, Lbl_2, 0, al_wrap((Pos + 7))], RelsAcc)
+                end,
                 xa_obj_x64_pass2_code(al_cdr(Insts), al_wrap((Pos + Sz)), TextM, DataM, BssM, ExtM, Nb_1, Nr);
                 47 -> error(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " ++ al_str(al_nth(1, Ins))));
                 _ -> xa_obj_x64_pass2_code(
@@ -7860,6 +7873,697 @@ xa_emit_x64_obj_bundle(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts)
         GdefsResolved,
         ExtSyms
     ].
+
+%% Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+xa_enc_r15op_raw(Opc, R, Off, Acc) ->
+    Rex = xa_rex(1, xa_reg_hi(R), 0, 1),
+    Mrm = xa_modrm(2, xa_reg_lo(R), 7),
+    D32 = xa_chk_i32(Off, "tc-r15-offset"),
+    al_cons(xa_pk3_u32(Rex, Opc, Mrm, D32), Acc).
+
+%% Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+xa_enc_mov_r15i64_raw(Off, Imm, Acc) ->
+    O32 = xa_chk_i32(Off, "tc-r15-imm-off"),
+    I32 = xa_chk_i32(Imm, "tc-r15-imm-val"),
+    _Th1 = Acc,
+    _Th2 = al_cons(xa_pk3_u32(73, 199, 135, O32), _Th1),
+    al_cons(xa_pk_u32(I32), _Th2).
+
+%% Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+xa_inst_size_opts(Ins, Pos, TcR15P) ->
+    case al_truthy(TcR15P) of
+        true ->
+            Op = al_car(Ins),
+            case ((Op =:= 70) orelse (Op =:= 71)) of
+                true -> 7;
+                false -> case (Op =:= 150) of
+                    true -> 11;
+                    false -> case (Op =:= 179) of
+                        true -> 8;
+                        false -> xa_inst_size(Ins, Pos)
+                    end
+                end
+            end;
+        false -> xa_inst_size(Ins, Pos)
+    end.
+
+%% Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
+xa_enc_inst_raw_opts(Ins, Vaddr, Lbls, Acc, TcR15P, Win64P) ->
+    Op = al_car(Ins),
+    case (al_truthy(Win64P) andalso (Op =:= 53)) of
+        true -> error("xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64");
+        false -> case (al_truthy(TcR15P) andalso ((Op =:= 177) orelse (Op =:= 178))) of
+            true -> error("xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode");
+            false -> case (al_truthy(TcR15P) andalso (Op =:= 70)) of
+                true -> xa_enc_r15op_raw(139, al_nth(1, Ins), al_nth(2, Ins), Acc);
+                false -> case (al_truthy(TcR15P) andalso (Op =:= 71)) of
+                    true -> xa_enc_r15op_raw(137, al_nth(2, Ins), al_nth(1, Ins), Acc);
+                    false -> case (al_truthy(TcR15P) andalso (Op =:= 150)) of
+                        true -> xa_enc_mov_r15i64_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
+                        false -> case (al_truthy(Win64P) andalso (Op =:= 179)) of
+                            true -> [xa_pk_u32(xa_chk_i32(al_nth(1, Ins), "win64-probe")) | al_cons(xa_pk4(72, 133, 164, 36), Acc)];
+                            false -> xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
+xa_obj_x64_pass1_opts(Insts, Pos, Lmap, RevOrd, TcR15P) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> [Pos, Lmap, lists:reverse(RevOrd)];
+        false ->
+            Ins = al_car(Insts),
+            Op = al_car(Ins),
+            case (Op =:= 0) of
+                true ->
+                    Lbl = al_nth(1, Ins),
+                    case maps:is_key(Lbl, Lmap) of
+                        true -> error(("xa-emit-x64-obj-bundle-opts: duplicate label definition: " ++ al_str(Lbl)));
+                        false ->
+                            xa_obj_x64_pass1_opts(
+                                al_cdr(Insts),
+                                Pos,
+                                al_put(Lmap, Lbl, Pos),
+                                al_cons(al_cons(Lbl, Pos), RevOrd),
+                                TcR15P
+                            )
+                    end;
+                false ->
+                    xa_obj_x64_pass1_opts(
+                        al_cdr(Insts),
+                        al_wrap((Pos + xa_inst_size_opts(Ins, Pos, TcR15P))),
+                        Lmap,
+                        RevOrd,
+                        TcR15P
+                    )
+            end
+    end.
+
+%% Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+%% are resolved in place).
+xa_obj_x64_pass2_code_opts(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc, TcR15P, Win64P) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> al_cons(lists:reverse(BytesAcc), lists:reverse(RelsAcc));
+        false ->
+            Ins = al_car(Insts),
+            Op = al_car(Ins),
+            Sz = xa_inst_size_opts(Ins, Pos, TcR15P),
+            case Op of
+                0 -> xa_obj_x64_pass2_code_opts(
+                    al_cdr(Insts),
+                    Pos,
+                    TextM,
+                    DataM,
+                    BssM,
+                    ExtM,
+                    BytesAcc,
+                    RelsAcc,
+                    TcR15P,
+                    Win64P
+                );
+                AlCase_1 when AlCase_1 =:= 7; AlCase_1 =:= 9 -> Lbl = al_nth(1, Ins),
+                case maps:is_key(Lbl, TextM) of
+                    true -> xa_obj_x64_pass2_code_opts(
+                        al_cdr(Insts),
+                        al_wrap((Pos + Sz)),
+                        TextM,
+                        DataM,
+                        BssM,
+                        ExtM,
+                        xa_enc_rel5_dst(
+                            case (Op =:= 9) of
+                                true -> 232;
+                                false -> 233
+                            end,
+                            Lbl,
+                            maps:get(Lbl, TextM, nil),
+                            Pos,
+                            BytesAcc
+                        ),
+                        RelsAcc,
+                        TcR15P,
+                        Win64P
+                    );
+                    false -> case maps:is_key(Lbl, ExtM) of
+                        true -> xa_obj_x64_pass2_code_opts(
+                            al_cdr(Insts),
+                            al_wrap((Pos + Sz)),
+                            TextM,
+                            DataM,
+                            BssM,
+                            ExtM,
+                            al_cons(xa_pk1_u32(
+                                case (Op =:= 9) of
+                                    true -> 232;
+                                    false -> 233
+                                end,
+                                0
+                            ), BytesAcc),
+                            al_cons([al_wrap((Pos + 1)), 'x64-plt32', ext, Lbl, 0, al_wrap((Pos + 5))], RelsAcc),
+                            TcR15P,
+                            Win64P
+                        );
+                        false -> error(("xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " ++ Lbl))
+                    end
+                end;
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 8 -> Lbl_1 = case (Op =:= 8) of
+                    true -> al_nth(1, Ins);
+                    false -> al_nth(2, Ins)
+                end,
+                Dst = maps:get(Lbl_1, TextM, nil),
+                case (Dst =:= nil orelse Dst =:= []) of
+                    true -> error(("xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " ++ Lbl_1));
+                    false ->
+                        Nb = case Op of
+                            5 -> xa_enc_jcc_dst(al_nth(1, Ins), Lbl_1, Dst, Pos, BytesAcc);
+                            6 -> xa_enc_jccs_raw(al_nth(1, Ins), Lbl_1, Pos, TextM, BytesAcc);
+                            _ -> xa_enc_jmps_raw_to(Lbl_1, Pos, TextM, BytesAcc)
+                        end,
+                        xa_obj_x64_pass2_code_opts(
+                            al_cdr(Insts),
+                            al_wrap((Pos + Sz)),
+                            TextM,
+                            DataM,
+                            BssM,
+                            ExtM,
+                            Nb,
+                            RelsAcc,
+                            TcR15P,
+                            Win64P
+                        )
+                end;
+                AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17 -> Lbl_2 = case (Op =:= 17) of
+                    true -> al_nth(1, Ins);
+                    false -> al_nth(2, Ins)
+                end,
+                R = case (Op =:= 17) of
+                    true -> al_nth(2, Ins);
+                    false -> al_nth(1, Ins)
+                end,
+                Opc = case Op of
+                    15 -> 141;
+                    16 -> 139;
+                    _ -> 137
+                end,
+                Skind = xa_obj_x64_classify_lbl(Lbl_2, TextM, DataM, BssM, ExtM),
+                LocalP = ((Skind =:= text) andalso (not is_list(Lbl_2))),
+                Disp = case al_truthy(LocalP) of
+                    true -> al_wrap((maps:get(Lbl_2, TextM, nil) - al_wrap((Pos + 7))));
+                    false -> 0
+                end,
+                Nb_1 = al_cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(R), 0), Opc, xa_modrm(0, xa_reg_lo(R), 5), Disp), BytesAcc),
+                Nr = case al_truthy(LocalP) of
+                    true -> RelsAcc;
+                    false -> al_cons([al_wrap((Pos + 3)), 'x64-pc32', Skind, Lbl_2, 0, al_wrap((Pos + 7))], RelsAcc)
+                end,
+                xa_obj_x64_pass2_code_opts(
+                    al_cdr(Insts),
+                    al_wrap((Pos + Sz)),
+                    TextM,
+                    DataM,
+                    BssM,
+                    ExtM,
+                    Nb_1,
+                    Nr,
+                    TcR15P,
+                    Win64P
+                );
+                47 -> error(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " ++ al_str(al_nth(1, Ins))));
+                _ -> xa_obj_x64_pass2_code_opts(
+                    al_cdr(Insts),
+                    al_wrap((Pos + Sz)),
+                    TextM,
+                    DataM,
+                    BssM,
+                    ExtM,
+                    xa_enc_inst_raw_opts(Ins, Pos, TextM, BytesAcc, TcR15P, Win64P),
+                    RelsAcc,
+                    TcR15P,
+                    Win64P
+                )
+            end
+    end.
+
+%% Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+xa_obj_x64_win64_nonvol_p(R) ->
+    ((R =:= 3) orelse
+        (R =:= 5) orelse
+        (R =:= 6) orelse
+        (R =:= 7) orelse
+        (R =:= 12) orelse
+        (R =:= 13) orelse
+        (R =:= 14) orelse
+        (R =:= 15)).
+
+%% Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+%% ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+xa_obj_x64_unw_pre_ok_p(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        19 -> nil;
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 163 -> D = al_nth(1, Ins),
+        (not ((D =:= 4) orelse (D =:= 5)));
+        76 -> D_1 = al_nth(2, Ins),
+        (not ((D_1 =:= 4) orelse (D_1 =:= 5)));
+        _ -> true
+    end.
+
+%% Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+%% rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+%% Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+xa_obj_x64_unw_fp_close(Ops, Pro, Nk) ->
+    Pad = case ((Nk band 1) =:= 1) of
+        true -> 8;
+        false -> 0
+    end,
+    F = (al_wrap((al_wrap((Nk * 8)) + Pad)) bsr 4),
+    Ops1 = case (Pad =:= 8) of
+        true -> al_cons([alloc, Pro, 8], Ops);
+        false -> Ops
+    end,
+    case (F > 15) of
+        true -> nil;
+        false -> al_cons(['set-fpreg', Pro, 5, F], Ops1)
+    end.
+
+%% Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+xa_obj_x64_unw_final(Mode, Ops, Pro, Nk) ->
+    case (Mode =:= fppush) of
+        true -> xa_obj_x64_unw_fp_close(Ops, Pro, Nk);
+        false -> Ops
+    end.
+
+%% Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, Ops, Acc) ->
+    case ((not (Fn =:= nil orelse Fn =:= [])) andalso (is_list(Ops) andalso Ops =/= [])) of
+        true -> al_cons([Fn, Start, Pos, Pro, lists:reverse(Ops)], Acc);
+        false -> Acc
+    end.
+
+%% Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+%% preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+xa_obj_x64_unw_zero_offs(Ops, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            O = al_car(Ops),
+            xa_obj_x64_unw_zero_offs(al_cdr(Ops), al_cons([al_car(O) | al_cons(0, al_cdr(al_cdr(O)))], Acc))
+    end.
+
+%% Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc).
+xa_obj_x64_unw_push_op(R, Rel) ->
+    case al_truthy(xa_obj_x64_win64_nonvol_p(R)) of
+        true -> ['push-nonvol', Rel, R];
+        false -> [alloc, Rel, 8]
+    end.
+
+%% Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+%% Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+%% follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+%% rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+%% rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+%% Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Start, Mode, Pro, Ops, Nk, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> lists:reverse(xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, xa_obj_x64_unw_final(Mode, Ops, Pro, Nk), Acc));
+        false ->
+            Ins = al_car(Insts),
+            Op = al_car(Ins),
+            case (Op =:= 0) of
+                true ->
+                    Lbl = al_nth(1, Ins),
+                    case (Lbl =:= "rt_tail_guard_ret") of
+                        true -> xa_obj_x64_collect_unwind(
+                            al_cdr(Insts),
+                            Pos,
+                            TcR15P,
+                            Lbl,
+                            Pos,
+                            done,
+                            0,
+                            [['set-fpreg', 0, 5, 1], [alloc, 0, 16], ['push-nonvol', 0, 5]],
+                            0,
+                            xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, xa_obj_x64_unw_final(Mode, Ops, Pro, Nk), Acc)
+                        );
+                        false -> case (Lbl =:= "rt_try_catch") of
+                            true -> xa_obj_x64_collect_unwind(
+                                al_cdr(Insts),
+                                Pos,
+                                TcR15P,
+                                Lbl,
+                                Pos,
+                                done,
+                                0,
+                                xa_obj_x64_unw_zero_offs(xa_obj_x64_unw_final(Mode, Ops, Pro, Nk), nil),
+                                0,
+                                xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, xa_obj_x64_unw_final(Mode, Ops, Pro, Nk), Acc)
+                            );
+                            false -> case (is_list(Lbl) andalso (not al_truthy(xa_obj_dot_lbl_p(Lbl)))) of
+                                true -> xa_obj_x64_collect_unwind(
+                                    al_cdr(Insts),
+                                    Pos,
+                                    TcR15P,
+                                    Lbl,
+                                    Pos,
+                                    pre,
+                                    0,
+                                    nil,
+                                    0,
+                                    xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, xa_obj_x64_unw_final(Mode, Ops, Pro, Nk), Acc)
+                                );
+                                false -> case (Mode =:= pre) of
+                                    true -> xa_obj_x64_collect_unwind(al_cdr(Insts), Pos, TcR15P, Fn, Start, Mode, Pro, Ops, Nk, Acc);
+                                    false -> xa_obj_x64_collect_unwind(
+                                        al_cdr(Insts),
+                                        Pos,
+                                        TcR15P,
+                                        Fn,
+                                        Start,
+                                        done,
+                                        Pro,
+                                        xa_obj_x64_unw_final(Mode, Ops, Pro, Nk),
+                                        0,
+                                        Acc
+                                    )
+                                end
+                            end
+                        end
+                    end;
+                false ->
+                    Npos = al_wrap((Pos + xa_inst_size_opts(Ins, Pos, TcR15P))),
+                    Rel = al_wrap((Npos - Start)),
+                    case ((Mode =:= done) orelse ((not (Mode =:= pre)) andalso (Rel > 255))) of
+                        true -> xa_obj_x64_collect_unwind(
+                            al_cdr(Insts),
+                            Npos,
+                            TcR15P,
+                            Fn,
+                            Start,
+                            done,
+                            Pro,
+                            xa_obj_x64_unw_final(Mode, Ops, Pro, Nk),
+                            0,
+                            Acc
+                        );
+                        false -> case (Mode =:= pre) of
+                            true -> case ((Op =:= 18) andalso (al_nth(1, Ins) =:= 5)) of
+                                true -> xa_obj_x64_collect_unwind(
+                                    al_cdr(Insts),
+                                    Npos,
+                                    TcR15P,
+                                    Fn,
+                                    Pos,
+                                    fpwait,
+                                    al_wrap((Npos - Pos)),
+                                    [['push-nonvol', al_wrap((Npos - Pos)), 5]],
+                                    0,
+                                    Acc
+                                );
+                                false -> case ((Op =:= 18) orelse (Op =:= 20) orelse ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4))) of
+                                    true -> xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Pos, nofp, 0, Ops, Nk, Acc);
+                                    false -> case al_truthy(xa_obj_x64_unw_pre_ok_p(Ins)) of
+                                        true -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, pre, Pro, Ops, Nk, Acc);
+                                        false -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, done, Pro, Ops, 0, Acc)
+                                    end
+                                end
+                            end;
+                            false -> case (Mode =:= fpwait) of
+                                true -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
+                                    true -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, fppush, Rel, Ops, 0, Acc);
+                                    false -> xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Start, nofp, Pro, Ops, Nk, Acc)
+                                end;
+                                false -> case (Mode =:= fppush) of
+                                    true -> case (Op =:= 18) of
+                                        true -> xa_obj_x64_collect_unwind(
+                                            al_cdr(Insts),
+                                            Npos,
+                                            TcR15P,
+                                            Fn,
+                                            Start,
+                                            fppush,
+                                            Rel,
+                                            al_cons(xa_obj_x64_unw_push_op(al_nth(1, Ins), Rel), Ops),
+                                            al_wrap((Nk + 1)),
+                                            Acc
+                                        );
+                                        false -> case (Op =:= 20) of
+                                            true -> xa_obj_x64_collect_unwind(
+                                                al_cdr(Insts),
+                                                Npos,
+                                                TcR15P,
+                                                Fn,
+                                                Start,
+                                                fppush,
+                                                Rel,
+                                                al_cons([alloc, Rel, 8], Ops),
+                                                al_wrap((Nk + 1)),
+                                                Acc
+                                            );
+                                            false -> xa_obj_x64_collect_unwind(
+                                                al_cdr(Insts),
+                                                Npos,
+                                                TcR15P,
+                                                Fn,
+                                                Start,
+                                                done,
+                                                Pro,
+                                                xa_obj_x64_unw_fp_close(Ops, Pro, Nk),
+                                                0,
+                                                Acc
+                                            )
+                                        end
+                                    end;
+                                    false -> case (Op =:= 18) of
+                                        true -> xa_obj_x64_collect_unwind(
+                                            al_cdr(Insts),
+                                            Npos,
+                                            TcR15P,
+                                            Fn,
+                                            Start,
+                                            nofp,
+                                            Rel,
+                                            al_cons(xa_obj_x64_unw_push_op(al_nth(1, Ins), Rel), Ops),
+                                            Nk,
+                                            Acc
+                                        );
+                                        false -> case (Op =:= 20) of
+                                            true -> xa_obj_x64_collect_unwind(
+                                                al_cdr(Insts),
+                                                Npos,
+                                                TcR15P,
+                                                Fn,
+                                                Start,
+                                                nofp,
+                                                Rel,
+                                                al_cons([alloc, Rel, 8], Ops),
+                                                Nk,
+                                                Acc
+                                            );
+                                            false -> case (Op =:= 179) of
+                                                true -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, nofp, Pro, Ops, Nk, Acc);
+                                                false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
+                                                    true -> xa_obj_x64_collect_unwind(
+                                                        al_cdr(Insts),
+                                                        Npos,
+                                                        TcR15P,
+                                                        Fn,
+                                                        Start,
+                                                        done,
+                                                        Rel,
+                                                        al_cons(['set-fpreg', Rel, 5, 0], Ops),
+                                                        0,
+                                                        Acc
+                                                    );
+                                                    false -> case ((Op =:= 12) andalso
+                                                        (al_nth(1, Ins) =:= 4) andalso
+                                                        (al_nth(2, Ins) > 0) andalso
+                                                        ((al_nth(2, Ins) band 7) =:= 0)) of
+                                                        true -> xa_obj_x64_collect_unwind(
+                                                            al_cdr(Insts),
+                                                            Npos,
+                                                            TcR15P,
+                                                            Fn,
+                                                            Start,
+                                                            nofp,
+                                                            Rel,
+                                                            al_cons([alloc, Rel, al_nth(2, Ins)], Ops),
+                                                            Nk,
+                                                            Acc
+                                                        );
+                                                        false -> case ((Op =:= 14) andalso
+                                                            (al_nth(1, Ins) =:= 5) andalso
+                                                            (al_nth(2, Ins) =:= 4) andalso
+                                                            (al_nth(3, Ins) >= 0) andalso
+                                                            (al_nth(3, Ins) =< 240) andalso
+                                                            ((al_nth(3, Ins) band 15) =:= 0)) of
+                                                            true -> xa_obj_x64_collect_unwind(
+                                                                al_cdr(Insts),
+                                                                Npos,
+                                                                TcR15P,
+                                                                Fn,
+                                                                Start,
+                                                                done,
+                                                                Rel,
+                                                                al_cons(['set-fpreg', Rel, 5, (al_nth(3, Ins) bsr 4)], Ops),
+                                                                0,
+                                                                Acc
+                                                            );
+                                                            false -> case (((Op =:= 151) orelse (Op =:= 98)) andalso
+                                                                (al_nth(1, Ins) =:= 4) andalso
+                                                                (al_nth(3, Ins) >= 6) andalso
+                                                                (al_nth(2, Ins) >= 0) andalso
+                                                                ((al_nth(2, Ins) band 15) =:= 0)) of
+                                                                true -> xa_obj_x64_collect_unwind(
+                                                                    al_cdr(Insts),
+                                                                    Npos,
+                                                                    TcR15P,
+                                                                    Fn,
+                                                                    Start,
+                                                                    nofp,
+                                                                    Rel,
+                                                                    al_cons(['save-xmm128', Rel, al_nth(3, Ins), al_nth(2, Ins)], Ops),
+                                                                    Nk,
+                                                                    Acc
+                                                                );
+                                                                false -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, done, Pro, Ops, 0, Acc)
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+xa_obj_x64_win64_probes(K, N, Acc) ->
+    case (K > N) of
+        true ->
+            case ((N band 4095) =:= 0) of
+                true -> Acc;
+                false -> al_cons([179, al_wrap((0 - N))], Acc)
+            end;
+        false -> xa_obj_x64_win64_probes(al_wrap((K + 4096)), N, al_cons([179, al_wrap((0 - K))], Acc))
+    end.
+
+%% Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+%% skip the thread's guard page on a partially committed stack.
+xa_obj_x64_win64_probe_expand(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Insts),
+            case ((al_car(Ins) =:= 12) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) >= 4096)) of
+                true ->
+                    xa_obj_x64_win64_probe_expand(
+                        al_cdr(Insts),
+                        al_cons(Ins, xa_obj_x64_win64_probes(4096, al_nth(2, Ins), Acc))
+                    );
+                false -> xa_obj_x64_win64_probe_expand(al_cdr(Insts), al_cons(Ins, Acc))
+            end
+    end.
+
+%% Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+xa_emit_x64_obj_bundle_opts(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts) ->
+    TcR15P = (not al_null(xa_obj_x64_opt_get(Opts, 'tc-r15', nil))),
+    Win64P = (not al_null(xa_obj_x64_opt_get(Opts, win64, nil))),
+    case ((not al_truthy(TcR15P)) andalso (not al_truthy(Win64P))) of
+        true -> xa_emit_x64_obj_bundle(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts);
+        false ->
+            Ncode0 = xa_norm_insts(CodeInsts),
+            Ncode = case al_truthy(Win64P) of
+                true -> xa_obj_x64_win64_probe_expand(Ncode0, nil);
+                false -> Ncode0
+            end,
+            Ndata = xa_norm_insts(DataInsts),
+            Cp1 = xa_obj_x64_pass1_opts(Ncode, 0, #{}, nil, TcR15P),
+            TextSz = al_nth(0, Cp1),
+            TextM = al_nth(1, Cp1),
+            TextOrd = al_nth(2, Cp1),
+            Dp1 = xa_obj_x64_pass1_opts(Ndata, 0, #{}, nil, nil),
+            DataSz = al_nth(0, Dp1),
+            DataM = al_nth(1, Dp1),
+            DataOrd = al_nth(2, Dp1),
+            BssPairs0 = xa_obj_x64_opt_get(Opts, 'bss-labels', nil),
+            BssPairs = case al_null(assoc("xa_bss_base", BssPairs0)) of
+                true -> al_cons(al_cons("xa_bss_base", 0), BssPairs0);
+                false -> BssPairs0
+            end,
+            BssR = xa_obj_x64_index_bss(BssPairs, #{}, nil),
+            RtBssLabels = xa_obj_x64_opt_get(Opts, 'rt-bss-labels', nil),
+            BssM = xa_rt_bss_bind_labels(RtBssLabels, 0, al_car(BssR)),
+            BssSyms = xa_append_fast(al_cdr(BssR), xa_obj_x64_mk_sec_syms(RtBssLabels, bss, BssSize, obj, nil)),
+            ExtM = xa_obj_x64_str_set(ExtSyms, #{}),
+            TextSyms = xa_obj_x64_mk_sec_syms(TextOrd, text, TextSz, func, nil),
+            DataSyms = xa_obj_x64_mk_sec_syms(DataOrd, data, DataSz, obj, nil),
+            LocalDefs = (TextSyms ++ (DataSyms ++ BssSyms)),
+            SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
+            GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
+            Cp2 = xa_obj_x64_pass2_code_opts(Ncode, 0, TextM, DataM, BssM, ExtM, nil, nil, TcR15P, Win64P),
+            TextBytes = xa_obj_unpack_chunks_loop(al_car(Cp2), nil),
+            Trelocs = al_cdr(Cp2),
+            Dp2 = xa_obj_x64_pass2_data(Ndata, 0, TextM, DataM, BssM, ExtM, nil, nil),
+            DataBytes = xa_obj_unpack_chunks_loop(al_car(Dp2), nil),
+            Drelocs = al_cdr(Dp2),
+            LibP = xa_obj_x64_opt_get(Opts, 'lib-p', nil),
+            LibPfx = xa_obj_x64_opt_get(Opts, 'lib-pfx', ""),
+            OsName = case al_truthy(Win64P) of
+                true -> "windows";
+                false -> "android"
+            end,
+            ObjFmt = case al_truthy(Win64P) of
+                true -> "coff64";
+                false -> "elf64"
+            end,
+            case al_truthy(Win64P) of
+                true ->
+                    Unw = xa_obj_x64_collect_unwind(Ncode, 0, TcR15P, nil, 0, pre, 0, nil, 0, nil),
+                    [
+                        "x86-64",
+                        OsName,
+                        ObjFmt,
+                        LibP,
+                        LibPfx,
+                        0,
+                        0,
+                        TextBytes,
+                        DataBytes,
+                        BssSize,
+                        Trelocs,
+                        Drelocs,
+                        LocalDefs,
+                        GdefsResolved,
+                        ExtSyms,
+                        Unw
+                    ];
+                false ->
+                    [
+                        "x86-64",
+                        OsName,
+                        ObjFmt,
+                        LibP,
+                        LibPfx,
+                        0,
+                        0,
+                        TextBytes,
+                        DataBytes,
+                        BssSize,
+                        Trelocs,
+                        Drelocs,
+                        LocalDefs,
+                        GdefsResolved,
+                        ExtSyms
+                    ]
+            end
+    end.
 
 %% Alien semantics helpers
 

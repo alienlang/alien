@@ -1389,12 +1389,14 @@ def xrt_stage0_vm_selftest(repo_root: str, cc_cmd, aug_path: str) -> XrtCmdRes:
                     al_at(rr, 2)
                 ]
 
-# Canonical ordered list of the 40 compiler modules matching Makefile COMPILER_MODULES.
+# Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
 def xrt_compiler_modules():
     return [
         "src/xa_ir_asm.aln",
         "src/xa_obj_elf.aln",
         "src/xa_obj_macho.aln",
+        "src/xa_obj_coff.aln",
+        "src/xa_obj_wasm.aln",
         "src/xa_stdlib.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_air.aln",
@@ -1402,6 +1404,7 @@ def xrt_compiler_modules():
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
         "src/xa_air_rt_pal.aln",
+        "src/xa_air_rt_pal_win.aln",
         "src/xa_air_rt_w1_num.aln",
         "src/xa_air_rt_w1_data.aln",
         "src/xa_air_rt_w1_sys.aln",
@@ -1419,6 +1422,7 @@ def xrt_compiler_modules():
         "src/xa_air_ra.aln",
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
+        "src/xa_be_wasm.aln",
         "src/xa_comp_analysis.aln",
         "src/xa_comp_mod.aln",
         "src/xa_acr_driver.aln",

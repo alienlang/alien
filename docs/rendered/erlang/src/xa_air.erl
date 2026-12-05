@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 532 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 546 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_parse_type/1, xa_air_parse_fact/1, xa_air_parse_facts_loop/2, xa_air_parse_param/1, xa_air_parse_params_loop/2, xa_air_check_dup_params_loop/2, xa_air_parse_rets_loop/2, xa_air_parse_effs_loop/2, xa_air_parse_caps_loop/2, xa_air_special_float_str/1, xa_air_parse_operand_f/1, xa_air_parse_simple_operand/1, xa_air_parse_blk_ref_args/2, xa_air_parse_blk_ref/1, xa_air_parse_operand/1, xa_air_clause_head_p/1, xa_air_reserved_attr_key_p/1, xa_air_attr_has_key_p/2, xa_air_split_tail_clauses_loop/2, xa_air_parse_clauses_loop/4, xa_air_parse_op_list_loop/2, xa_air_op_takes_type0_p/1, xa_air_op_takes_sym0_p/1, xa_air_op_takes_kind0_p/1, xa_air_type_form_p/1, xa_air_parse_type_arg0/1, xa_air_parse_sym_arg0/1, xa_air_guard_kind_p/1, xa_air_parse_kind_arg0/1, xa_air_parse_fact_arg/1, xa_air_parse_sw_key/1, xa_air_parse_sw_arm/1, xa_air_parse_sw_arms_loop/2, xa_air_grouped_sw_arm_elem_p/1, xa_air_all_sw_arms_p/1, xa_air_grouped_sw_arms_p/1, xa_air_default_clause_p/1, xa_air_operand_tag_hd_p/1, xa_air_parse_hcase_flat_loop/2, xa_air_parse_hcase_tail/1, xa_air_parse_typed0_and_rest/2, xa_air_parse_sym0_and_rest/2, xa_air_parse_tc_args/4, xa_air_parse_opt_width_op_p/1, xa_air_parse_op_args/2, xa_air_parse_dst_spec/1, xa_air_parse_dsts_loop/2, xa_air_single_typed_dst_p/1, xa_air_parse_dsts/1, xa_air_parse_inst/1, xa_air_parse_jump_term/1, xa_air_parse_br_term/1, xa_air_split_switch_flat/2, xa_air_parse_switch_term/1, xa_air_finish_term/3, xa_air_parse_term/1, xa_air_term_op_p/1, xa_air_parse_str_attrs_loop/2, xa_air_parse_blk_insts_loop/2, xa_air_parse_block/2, xa_air_reg_params_valtbl/5, xa_air_reg_dsts_valtbl/8, xa_air_reg_insts_valtbl/7, xa_air_parse_blocks_loop/7, xa_air_entry_attr_valid_p/1, xa_air_entry_aliases_ok_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_byte_int_p/1, xa_air_v_byte_list_ok_p/1, xa_air_v_byte_vec_ok_loop/3, xa_air_v_byte_vec_ok_p/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod_items/4, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_fmt_fact/1, xa_air_fmt_facts_loop/2, xa_air_fmt_param/1, xa_air_fmt_params_loop/2, xa_air_fmt_rets_loop/2, xa_air_fmt_imm_f/1, xa_air_fmt_simple_operand/1, xa_air_fmt_simple_op_list_loop/2, xa_air_fmt_blk_ref_list/1, xa_air_fmt_blk_ref_br/1, xa_air_fmt_sw_key/1, xa_air_fmt_sw_arm/1, xa_air_fmt_operand/1, xa_air_fmt_op_list_loop/2, xa_air_fmt_attr/1, xa_air_fmt_attrs_clauses/2, xa_air_fmt_tail_clauses/3, xa_air_fmt_dst/1, xa_air_fmt_dsts_loop/2, xa_air_fmt_dsts/1, xa_air_split_hcase_args/4, xa_air_fmt_hcase_parts/1, xa_air_fmt_call_str/2, xa_air_fmt_inst/1, xa_air_fmt_switch_arms/2, xa_air_fmt_term/1, xa_air_fmt_sym_list/2, xa_air_fmt_blk_insts/4, xa_air_fmt_block/2, xa_air_fmt_fn_blocks/4, xa_air_fmt_fn_extra_attrs/2, xa_air_fmt_fn_attrs/1, xa_air_fmt_fn_into/2, xa_air_print_fn/1, xa_air_fmt_mod_data/2, xa_air_fmt_mod_funcs/2, xa_air_print_mod/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union_loop/3, xa_air_v_set_union_missing_loop/3, xa_air_v_set_union/3, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_subset_loop/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_selftest/0]).
+-export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_cap_deny_ios/0, xa_tgt_cap_deny_win64/0, xa_tgt_cap_deny_android/0, xa_tgt_cap_deny_wasm_unknown/0, xa_tgt_cap_deny_wasm_wasi/0, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_android_p/1, xa_tgt_linux_kernel_p/1, xa_tgt_windows_p/1, xa_tgt_win64_abi_p/1, xa_tgt_tc_r15_p/1, xa_tgt_wasm_p/1, xa_tgt_wasi_p/1, xa_tgt_elf_p/1, xa_tgt_coff_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_parse_type/1, xa_air_parse_fact/1, xa_air_parse_facts_loop/2, xa_air_parse_param/1, xa_air_parse_params_loop/2, xa_air_check_dup_params_loop/2, xa_air_parse_rets_loop/2, xa_air_parse_effs_loop/2, xa_air_parse_caps_loop/2, xa_air_special_float_str/1, xa_air_parse_operand_f/1, xa_air_parse_simple_operand/1, xa_air_parse_blk_ref_args/2, xa_air_parse_blk_ref/1, xa_air_parse_operand/1, xa_air_clause_head_p/1, xa_air_reserved_attr_key_p/1, xa_air_attr_has_key_p/2, xa_air_split_tail_clauses_loop/2, xa_air_parse_clauses_loop/4, xa_air_parse_op_list_loop/2, xa_air_op_takes_type0_p/1, xa_air_op_takes_sym0_p/1, xa_air_op_takes_kind0_p/1, xa_air_type_form_p/1, xa_air_parse_type_arg0/1, xa_air_parse_sym_arg0/1, xa_air_guard_kind_p/1, xa_air_parse_kind_arg0/1, xa_air_parse_fact_arg/1, xa_air_parse_sw_key/1, xa_air_parse_sw_arm/1, xa_air_parse_sw_arms_loop/2, xa_air_grouped_sw_arm_elem_p/1, xa_air_all_sw_arms_p/1, xa_air_grouped_sw_arms_p/1, xa_air_default_clause_p/1, xa_air_operand_tag_hd_p/1, xa_air_parse_hcase_flat_loop/2, xa_air_parse_hcase_tail/1, xa_air_parse_typed0_and_rest/2, xa_air_parse_sym0_and_rest/2, xa_air_parse_tc_args/4, xa_air_parse_opt_width_op_p/1, xa_air_parse_op_args/2, xa_air_parse_dst_spec/1, xa_air_parse_dsts_loop/2, xa_air_single_typed_dst_p/1, xa_air_parse_dsts/1, xa_air_parse_inst/1, xa_air_parse_jump_term/1, xa_air_parse_br_term/1, xa_air_split_switch_flat/2, xa_air_parse_switch_term/1, xa_air_finish_term/3, xa_air_parse_term/1, xa_air_term_op_p/1, xa_air_parse_str_attrs_loop/2, xa_air_parse_blk_insts_loop/2, xa_air_parse_block/2, xa_air_reg_params_valtbl/5, xa_air_reg_dsts_valtbl/8, xa_air_reg_insts_valtbl/7, xa_air_parse_blocks_loop/7, xa_air_entry_attr_valid_p/1, xa_air_entry_aliases_ok_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_byte_int_p/1, xa_air_v_byte_list_ok_p/1, xa_air_v_byte_vec_ok_loop/3, xa_air_v_byte_vec_ok_p/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod_items/4, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_fmt_fact/1, xa_air_fmt_facts_loop/2, xa_air_fmt_param/1, xa_air_fmt_params_loop/2, xa_air_fmt_rets_loop/2, xa_air_fmt_imm_f/1, xa_air_fmt_simple_operand/1, xa_air_fmt_simple_op_list_loop/2, xa_air_fmt_blk_ref_list/1, xa_air_fmt_blk_ref_br/1, xa_air_fmt_sw_key/1, xa_air_fmt_sw_arm/1, xa_air_fmt_operand/1, xa_air_fmt_op_list_loop/2, xa_air_fmt_attr/1, xa_air_fmt_attrs_clauses/2, xa_air_fmt_tail_clauses/3, xa_air_fmt_dst/1, xa_air_fmt_dsts_loop/2, xa_air_fmt_dsts/1, xa_air_split_hcase_args/4, xa_air_fmt_hcase_parts/1, xa_air_fmt_call_str/2, xa_air_fmt_inst/1, xa_air_fmt_switch_arms/2, xa_air_fmt_term/1, xa_air_fmt_sym_list/2, xa_air_fmt_blk_insts/4, xa_air_fmt_block/2, xa_air_fmt_fn_blocks/4, xa_air_fmt_fn_extra_attrs/2, xa_air_fmt_fn_attrs/1, xa_air_fmt_fn_into/2, xa_air_print_fn/1, xa_air_fmt_mod_data/2, xa_air_fmt_mod_funcs/2, xa_air_print_mod/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union_loop/3, xa_air_v_set_union_missing_loop/3, xa_air_v_set_union/3, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_subset_loop/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_selftest/0]).
 -export_type([xa_air_str_list/0, xa_air_int_list/0, xa_air_str_map/0, xa_air_id_map/0, xa_air_set/0, xa_air_int_set/0, xa_air_int_pair/0, xa_air_res/0, xa_air_mapper/2]).
 
 %% List of AIR identifiers, names, tokens, or verifier diagnostic messages.
@@ -995,6 +995,31 @@ xa_air_cap_allowed_p(Req, Allowed) ->
             ((Req band Eff) =:= Req)
     end.
 
+%% Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
+% -spec xa_tgt_cap_deny_ios() -> integer().
+xa_tgt_cap_deny_ios() ->
+    (xa_air_cap_bit("exec") bor xa_air_cap_bit("jit")).
+
+%% Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
+% -spec xa_tgt_cap_deny_win64() -> integer().
+xa_tgt_cap_deny_win64() ->
+    xa_air_cap_bit("jit").
+
+%% Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+% -spec xa_tgt_cap_deny_android() -> integer().
+xa_tgt_cap_deny_android() ->
+    (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit"))).
+
+%% Reject capabilities without a runtime implementation on browser wasm32.
+% -spec xa_tgt_cap_deny_wasm_unknown() -> integer().
+xa_tgt_cap_deny_wasm_unknown() ->
+    (xa_air_cap_bit("try") bor (xa_air_cap_bit("fs-ro") bor (xa_air_cap_bit("fs-rw") bor (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit"))))))).
+
+%% WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+% -spec xa_tgt_cap_deny_wasm_wasi() -> integer().
+xa_tgt_cap_deny_wasm_wasi() ->
+    xa_tgt_cap_deny_wasm_unknown().
+
 %% Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 xa_tgt_lookup(RawName) ->
     case (not is_list(RawName)) of
@@ -1010,7 +1035,7 @@ xa_tgt_lookup(RawName) ->
                     "",
                     0,
                     0,
-                    ["x86-64-linux", "linux", "x86-64", "portable"]
+                    ["x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
                 ];
                 false -> case ((S =:= "aarch64-linux") orelse (S =:= "arm64-linux") orelse (S =:= "aarch64")) of
                     true -> [
@@ -1021,7 +1046,7 @@ xa_tgt_lookup(RawName) ->
                         "",
                         0,
                         0,
-                        ["aarch64-linux", "linux", "aarch64", "portable"]
+                        ["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
                     ];
                     false -> case ((S =:= "aarch64-apple-darwin") orelse
                         (S =:= "arm64-apple-darwin") orelse
@@ -1044,7 +1069,7 @@ xa_tgt_lookup(RawName) ->
                                 "macho64",
                                 "_",
                                 2,
-                                80,
+                                xa_tgt_cap_deny_ios(),
                                 ["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
                             ];
                             false -> case ((S =:= "aarch64-apple-ios-sim") orelse (S =:= "arm64-ios-sim")) of
@@ -1055,10 +1080,75 @@ xa_tgt_lookup(RawName) ->
                                     "macho64",
                                     "_",
                                     7,
-                                    80,
+                                    xa_tgt_cap_deny_ios(),
                                     ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
                                 ];
-                                false -> nil
+                                false -> case ((S =:= "aarch64-linux-android") orelse (S =:= "arm64-android") orelse (S =:= "android-arm64")) of
+                                    true -> [
+                                        "aarch64-linux-android",
+                                        "aarch64",
+                                        "android",
+                                        "elf64",
+                                        "",
+                                        0,
+                                        xa_tgt_cap_deny_android(),
+                                        ["aarch64-linux-android", "android", "linux-kernel", "aarch64", "portable"]
+                                    ];
+                                    false -> case ((S =:= "x86-64-linux-android") orelse
+                                        (S =:= "x86_64-linux-android") orelse
+                                        (S =:= "android-x64")) of
+                                        true -> [
+                                            "x86-64-linux-android",
+                                            "x86-64",
+                                            "android",
+                                            "elf64",
+                                            "",
+                                            0,
+                                            xa_tgt_cap_deny_android(),
+                                            ["x86-64-linux-android", "android", "linux-kernel", "x86-64", "portable"]
+                                        ];
+                                        false -> case ((S =:= "x86-64-pc-windows-msvc") orelse
+                                            (S =:= "x86_64-pc-windows-msvc") orelse
+                                            (S =:= "x86-64-windows") orelse
+                                            (S =:= "win64")) of
+                                            true -> [
+                                                "x86-64-pc-windows-msvc",
+                                                "x86-64",
+                                                "windows",
+                                                "coff64",
+                                                "",
+                                                0,
+                                                xa_tgt_cap_deny_win64(),
+                                                ["x86-64-pc-windows-msvc", "windows", "x86-64", "portable"]
+                                            ];
+                                            false -> case ((S =:= "wasm32-unknown-unknown") orelse (S =:= "wasm32") orelse (S =:= "wasm32-web")) of
+                                                true -> [
+                                                    "wasm32-unknown-unknown",
+                                                    "wasm32",
+                                                    "wasm",
+                                                    "wasm32",
+                                                    "",
+                                                    0,
+                                                    xa_tgt_cap_deny_wasm_unknown(),
+                                                    ["wasm32-unknown-unknown", "wasm32", "portable"]
+                                                ];
+                                                false -> case ((S =:= "wasm32-wasi") orelse (S =:= "wasm32-wasip1")) of
+                                                    true -> [
+                                                        "wasm32-wasi",
+                                                        "wasm32",
+                                                        "wasi",
+                                                        "wasm32",
+                                                        "",
+                                                        0,
+                                                        xa_tgt_cap_deny_wasm_wasi(),
+                                                        ["wasm32-wasi", "wasi", "wasm32", "portable"]
+                                                    ];
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -1070,27 +1160,27 @@ xa_tgt_lookup(RawName) ->
 xa_tgt_name(Td) ->
     al_nth(0, Td).
 
-%% Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+%% Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor.
 xa_tgt_isa(Td) ->
     al_nth(1, Td).
 
-%% Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+%% Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi").
 xa_tgt_os(Td) ->
     al_nth(2, Td).
 
-%% Return the object format string ("elf64" or "macho64") of a target descriptor.
+%% Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor.
 xa_tgt_obj_fmt(Td) ->
     al_nth(3, Td).
 
-%% Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+%% Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple).
 xa_tgt_sym_pfx(Td) ->
     al_nth(4, Td).
 
-%% Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+%% Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim).
 xa_tgt_macho_plat(Td) ->
     al_nth(5, Td).
 
-%% Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+%% Return the bitmask of capabilities denied at compile time on this target.
 xa_tgt_caps_deny(Td) ->
     al_nth(6, Td).
 
@@ -1110,9 +1200,53 @@ xa_tgt_darwin_p(Td) ->
 xa_tgt_ios_p(Td) ->
     ((al_nth(2, Td) =:= "ios") orelse (al_nth(2, Td) =:= "ios-sim")).
 
-%% Return true when target descriptor represents Linux (x86-64 or AArch64).
+%% Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64).
 xa_tgt_linux_p(Td) ->
     (al_nth(2, Td) =:= "linux").
+
+%% Return true when target descriptor represents Android NDK (aarch64 or x86-64).
+xa_tgt_android_p(Td) ->
+    (al_nth(2, Td) =:= "android").
+
+%% Return true when target descriptor uses the Linux kernel ABI (Linux or Android).
+xa_tgt_linux_kernel_p(Td) ->
+    case xa_tgt_linux_p(Td) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_tgt_android_p(Td)
+    end.
+
+%% Return true when target descriptor represents Windows x64.
+xa_tgt_windows_p(Td) ->
+    (al_nth(2, Td) =:= "windows").
+
+%% Return true when target descriptor uses the Windows x64 ABI.
+xa_tgt_win64_abi_p(Td) ->
+    case al_truthy(xa_tgt_x64_p(Td)) of true -> xa_tgt_windows_p(Td); false -> nil end.
+
+%% Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android).
+xa_tgt_tc_r15_p(Td) ->
+    case xa_tgt_win64_abi_p(Td) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(xa_tgt_x64_p(Td)) of true -> xa_tgt_android_p(Td); false -> nil end
+    end.
+
+%% Return true when target descriptor uses the WebAssembly 32-bit ISA.
+xa_tgt_wasm_p(Td) ->
+    (al_nth(1, Td) =:= "wasm32").
+
+%% Return true when target descriptor represents WASI Preview 1 (wasm32-wasi).
+xa_tgt_wasi_p(Td) ->
+    (al_nth(2, Td) =:= "wasi").
+
+%% Return true when target descriptor emits ELF64 relocatable objects.
+xa_tgt_elf_p(Td) ->
+    (al_nth(3, Td) =:= "elf64").
+
+%% Return true when target descriptor emits PE/COFF x86-64 relocatable objects.
+xa_tgt_coff_p(Td) ->
+    (al_nth(3, Td) =:= "coff64").
 
 %% Return true when target descriptor uses the x86-64 ISA.
 xa_tgt_x64_p(Td) ->

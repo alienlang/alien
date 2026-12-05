@@ -3173,6 +3173,72 @@ function xaAirRtPalCompatRoutines() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_sys_sigaction",
+      [
+        [sym("sig"), sym("i64")],
+        [sym("act"), sym("i64")],
+        [sym("oldact"), sym("i64")],
+        [sym("sigsetsize"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_sys_prlimit64",
+      [
+        [sym("pid"), sym("i64")],
+        [sym("res"), sym("i64")],
+        [sym("newlim"), sym("i64")],
+        [sym("oldlim"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_sys_getrlimit",
+      [[sym("res"), sym("i64")], [sym("rlim"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_sys_statx",
+      [
+        [sym("dirfd"), sym("i64")],
+        [sym("path"), sym("i64")],
+        [sym("flags"), sym("i64")],
+        [sym("mask"), sym("i64")],
+        [sym("out_buf"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_sys_fstatat",
+      [
+        [sym("dirfd"), sym("i64")],
+        [sym("path"), sym("i64")],
+        [sym("out_buf"), sym("i64")],
+        [sym("flags"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
     ]
   ];
 }
