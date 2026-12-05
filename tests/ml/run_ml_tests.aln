@@ -557,6 +557,13 @@
         (ml-modes))
       (run-modes repo-dir
         alien
+        "m7_gradscaler_r16_test"
+        "tests/ml/m7_gradscaler_r16_test.aln"
+        nil
+        "M7_GRADSCALER_R16_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
         "gpt2_lora_demo"
         "examples/ml/gpt2_lora_demo.aln"
         nil
