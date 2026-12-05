@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 106 fns, 0 structs | 55 effectful]
+// [Alien pure view (ts) | 107 fns, 0 structs | 56 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,7 +55,7 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 export namespace acr_net {
-  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
   /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
   export type FdPort = [bigint, bigint];
@@ -1773,13 +1773,24 @@ export namespace acr_net {
   /**
    * Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
    * errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
-   * The ACR reactor always uses epoll, so this is informational and needs no fallback.
+   * This does not select the backend; use acr-net-uring-shards to check what is running.
    */
   /** @caps !io */
   export function acrNetUringProbe(): bigint {
     const r = __acr_rt_tcp_write(0n, [3n, "", 0n, 0n, ""], 0n);
     if ((r === null)) {
       return -38n;
+    } else {
+      return r;
+    }
+  }
+
+  /** Count active io_uring shards without initializing the reactor (0 = inactive or all epoll). */
+  /** @caps !io */
+  export function acrNetUringShards(): bigint {
+    const r = __acr_rt_tcp_write(0n, [4n, "", 0n, 0n, ""], 0n);
+    if ((r === null)) {
+      return 0n;
     } else {
       return r;
     }
