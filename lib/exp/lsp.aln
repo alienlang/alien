@@ -1,0 +1,2802 @@
+;;; lib/exp/lsp.aln -- Pure core of the zero-dependency Alien language server (LSP over JSON-RPC 2.0)
+;;;
+;;; 100% pure (`--caps none --strict-types`). Holds a strict JSON codec, Content-Length framing (incremental and
+;;; line-driven), UTF-8/UTF-16/UTF-32 position mapping, the file:// URI codec, a position-tracking Alien reader that
+;;; agrees with try-parse-lisp, the symbol indexer, builtin docs and every request handler. The server performs no
+;;; I/O: each step returns outgoing messages plus commands (compiler checks, formatting, module loads, exit) that the
+;;; imperative shell tools/scripts/alien-lsp.aln executes and feeds back through server-check-done,
+;;; server-format-done and server-add-module.
+
+(module exp.lsp
+  (import result :as r)
+  (import exp.json_scan :as scan)
+  (import exp.path :as path)
+  (export Json JNull JBool JInt JNum JStr JArr JObj json-parse json-encode json-quote jget jget-str jget-int jget-bool jmember
+          max-body-bytes max-header-bytes frame-encode
+          HdrSt hdr-new HdrStep HsMore HsDone HsBad HsSkip hdr-feed hdr-resync
+          Framer framer-new framer-feed framer-next framer-pending framer-wanted FrameStep FNeed FMsg FBad
+          line-starts offset-to-pos pos-to-offset utf16-len
+          pct-decode uri-to-path path-to-uri module-rel-path
+          Tok tok-s tok-e tok-text Rd rd-forms rd-toks rd-err rd-err-at read-source tpl-count
+          Def def-name def-kind def-sk def-s def-e def-ns def-ne def-sig def-eff def-doc def-cont def-kids
+          Imp imp-mod imp-alias imp-only imp-ns imp-ne
+          Index index-defs index-names index-imps index-exports index-mod index-toks index-err index-err-at
+          index-agree index-nforms index-source index-lookup
+          BDoc bdoc-name bdoc-sig bdoc-cap bdoc-desc bdoc-kind core-bdocs parse-api-docs
+          Server server-new server-state server-enc server-root server-lib server-lib-opt server-strict server-caps server-doc-text
+          server-doc-count server-with-lib server-with-api-docs server-add-module server-missing-module
+          Cmd CCheck CFmt CLoad CExit Out out-srv out-msgs out-cmds
+          server-handle server-check-done server-format-done request-id error-response
+          check-argv fmt-argv compiler-diag-json session-run oneshot-json)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decoded JSON value: integers of up to 18 digits are exact, other numbers keep their validated source text, and
+  ;; object members keep wire order.
+  (data Json (JNull) (JBool (b bool)) (JInt (n i64)) (JNum (raw str)) (JStr (s str)) (JArr (xs (list Json)))
+    (JObj (kvs (list (pair str Json)))))
+
+  ;; One JSON parser step: the decoded value and the next byte offset, or an error message.
+  (data JP (JPOk (v Json) (i i64)) (JPErr (msg str)))
+
+  ;; Header-block state: Content-Length so far (-1 when absent, -3 when ambiguous), whether a header line was seen,
+  ;; bytes consumed, the first recoverable error ("" when none) and the block offset just past the last
+  ;; Content-Length line (0 when none).
+  (struct HdrSt (clen i64) (seen bool) (used i64) (err str) (clend i64))
+
+  ;; Outcome of one header line: keep reading, a complete block with its Content-Length, a rejected block whose body
+  ;; length is unknown (resynchronize from block offset resume), or a rejected block whose clen body bytes are
+  ;; skipped.
+  (data HdrStep (HsMore (st HdrSt)) (HsDone (clen i64)) (HsBad (msg str) (resume i64)) (HsSkip (msg str) (clen i64)))
+
+  ;; Incremental framer: input not yet consumed starts at byte pos of buf; skip is set after a malformed block while
+  ;; input is discarded up to the next Content-Length header.
+  (struct Framer (buf str) (pos i64) (skip bool))
+
+  ;; One framer step: more input needed, a complete message body, or a malformed header block that was skipped.
+  (data FrameStep (FNeed (fr Framer)) (FMsg (body str) (fr Framer)) (FBad (msg str) (fr Framer)))
+
+  ;; Reader node with byte offsets: atoms keep their source text, strings and |symbols| their decoded text.
+  (data Sx (SAtom (s i64) (e i64) (text str)) (SStr (s i64) (e i64) (val str)) (SBar (s i64) (e i64) (name str))
+    (SList (s i64) (e i64) (kids (list Sx))) (SVec (s i64) (e i64) (kids (list Sx)))
+    (SQuote (s i64) (e i64) (kind str) (x Sx)))
+
+  ;; Pending reader quote prefix (quote, quasiquote, unquote or unquote-splicing) and its offset.
+  (struct Pfx (kind str) (s i64))
+
+  ;; Reader stack frame: kind 0 top level, 1 list, 2 vector; opener offset; items read (reversed); pending prefixes.
+  (struct Frm (kind i64) (s i64) (items (list Sx)) (pfx (list Pfx)))
+
+  ;; First reader error; soft errors (stray ')' and friends) yield to a later unterminated token, as in try-parse-lisp.
+  (struct RErr (msg str) (at i64) (soft bool))
+
+  ;; Symbol token (atom or |symbol|) with its byte range and text.
+  (struct Tok (s i64) (e i64) (text str))
+
+  ;; Reader result: top-level forms (recovered past errors), symbol tokens in order, first error ("" if none).
+  (struct Rd (forms (list Sx)) (toks (vec Tok)) (err str) (err-at i64))
+
+  ;; Indexed definition: source form, LSP SymbolKind, form and name byte ranges, signature, effects, docblock,
+  ;; enclosing module ("" at top level) and children (module members, struct fields, data constructors).
+  (struct Def (name str) (kind str) (sk i64) (s i64) (e i64) (ns i64) (ne i64) (sig str) (eff str) (doc str)
+    (cont str) (kids (list Def)))
+
+  ;; Import form: module name, alias ("" when unqualified), :only names, form and module-name byte ranges.
+  (struct Imp (mod str) (alias str) (only (list str)) (s i64) (e i64) (ns i64) (ne i64))
+
+  ;; Indexer accumulator: definitions (reversed), flat name table, imports and exports (reversed), module name.
+  (struct Ix (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str))
+
+  ;; Index of one source: definition tree, flat name table (with derived struct names), imports, exports, declared
+  ;; module, tokens, forms, reader error, reader/try-parse-lisp disagreement ("" when they agree), form count.
+  (struct Index (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str)
+    (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64))
+
+  ;; Builtin or keyword documentation: name, signature, capability, description and kind (builtin or keyword).
+  (struct BDoc (name str) (sig str) (cap str) (desc str) (kind str))
+
+  ;; Diagnostic over byte offsets with LSP severity, source, code and message.
+  (struct Diag (s i64) (e i64) (sev i64) (src str) (code str) (msg str))
+
+  ;; Open document: URI, decoded path ("" for non-file URIs), version, text, line starts, index, syntax and
+  ;; compiler diagnostics.
+  (struct Doc (uri str) (path str) (ver i64) (text str) (ls (vec i64)) (idx Index) (syn (list Diag))
+    (ext (list Diag)))
+
+  ;; Imported module loaded from disk: name, file URI, text, line starts and index.
+  (struct Lmod (name str) (uri str) (text str) (ls (vec i64)) (idx Index))
+
+  ;; Server state: lifecycle (0 before initialize, 1 running, 2 after shutdown), position encoding (8, 16 or 32),
+  ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
+  ;; resolved library dir, check options (strict types, caps list, check on change).
+  (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
+    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
+
+  ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
+  ;; imported module (relative path, importing document directory) or exit with a status.
+  (data Cmd (CCheck (uri str) (ver i64) (path str) (text str)) (CFmt (id Json) (uri str) (ver i64) (text str))
+    (CLoad (mod str) (rel str) (dir str)) (CExit (code i64)))
+
+  ;; Result of one server step: next state, outgoing JSON bodies (unframed) and shell commands, in order.
+  (struct Out (srv Server) (msgs (list str)) (cmds (list Cmd)))
+
+  ;; Internal step: next state, the response body ("" for none), notifications and commands.
+  (struct Step (srv Server) (resp str) (notes (list str)) (cmds (list Cmd)))
+
+  ;; Local binder found by the scope walk: found flag, binder and scope byte ranges, and what bound it.
+  (struct LB (found bool) (s i64) (e i64) (ss i64) (se i64) (what str))
+
+  ;; Resolution of a symbol: a definition (with its owner key and file URI), a local binder, a builtin, a module.
+  (data Res (RDef (d Def) (owner str) (uri str)) (RLocal (lb LB) (name str)) (RBuiltin (b BDoc))
+    (RModule (m str) (uri str)) (RNone))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte and string helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for an ASCII decimal digit byte.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Value 0..15 of an ASCII hex digit byte, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((digit-p b) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Uppercase hex digit for a nibble.
+  (def- hex-digit ((v i64)) -> str
+    (sub "0123456789ABCDEF" v (fx+ v 1)))
+
+  ;; True for a space or tab byte.
+  (def- blank-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; True for the four JSON/reader whitespace bytes.
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Smaller of two integers.
+  (def- min-i ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two integers.
+  (def- max-i ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; x clamped into [lo, hi].
+  (def- clamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; True when s begins with p.
+  (def- starts-with ((s str) (p str)) -> bool
+    (and (fx<= (len p) (len s)) (string-eq-at s 0 p)))
+
+  ;; True when s ends with p.
+  (def- ends-with ((s str) (p str)) -> bool
+    (let ((n (len s))
+          (k (len p)))
+      (and (fx<= k n) (string-eq-at s (fx- n k) p))))
+
+  ;; True when p occurs in s.
+  (def- has-sub ((s str) (p str)) -> bool
+    (fx>= (string-find s p 0) 0))
+
+  ;; Joins reversed fragments, avoiding a copy for zero or one fragment.
+  (def- cat-rev ((acc (list str))) -> str
+    (cond
+      ((null acc) "")
+      ((null (cdr acc)) (car acc))
+      (t (string-join (reverse acc) ""))))
+
+  ;; Index of the first non-space/tab byte of s[i..n).
+  (def- skip-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (blank-byte-p (byte s i))) (skip-blanks s (fx+ i 1) n) i))
+
+  ;; End of s[b..e) without trailing whitespace.
+  (def- trim-end ((s str) (b i64) (e i64)) -> i64
+    (if (and (fx> e b) (ws-byte-p (byte s (fx- e 1)))) (trim-end s b (fx- e 1)) e))
+
+  ;; Index of the first non-whitespace byte of s[i..n).
+  (def- skip-ws-to ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (skip-ws-to s (fx+ i 1) n) i))
+
+  ;; Copy of s without surrounding whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((n (len s))
+           (b (skip-ws-to s 0 n))
+           (e (trim-end s b n)))
+      (if (and (fx= b 0) (fx= e n)) s (sub s b e))))
+
+  ;; s without one trailing CR.
+  (def- strip-cr ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13)) (sub s 0 (fx- n 1)) s)))
+
+  ;; At most k bytes of s (never splitting a UTF-8 sequence), marking a cut with "...".
+  (def- clip ((s str) (k i64)) -> str
+    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s k)) "...")))
+
+  ;; Largest offset <= i that does not fall inside a UTF-8 sequence.
+  (def- utf8-floor ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s (fx- i 1)) i))
+
+  ;; Collapses whitespace runs of s[b..e) to single spaces, trimming both ends.
+  (def- collapse-ws ((s str) (b i64) (e i64)) -> str
+    (collapse-loop s (skip-ws-to s b e) (trim-end s b e) nil))
+
+  ;; Copies non-whitespace runs from i, separating them with one space.
+  (def- collapse-loop ((s str) (i i64) (e i64) (acc (list str))) -> str
+    (if (fx>= i e)
+      (cat-rev acc)
+      (let* ((j (run-end s i e))
+             (k (skip-ws-to s j e))
+             (acc1 (cons (sub s i j) acc)))
+        (collapse-loop s k e (if (fx< k e) (cons " " acc1) acc1)))))
+
+  ;; End of the non-whitespace run starting at i.
+  (def- run-end ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (not (ws-byte-p (byte s i)))) (run-end s (fx+ i 1) e) i))
+
+  ;; UTF-8 encoding of a Unicode scalar value.
+  (def- utf8-enc ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fxor 224 (fxshr cp 12))) (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fxor 240 (fxshr cp 18))) (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+  ;; True when s[i..n) is valid UTF-8 (RFC 3629: no overlongs, surrogates or values above U+10FFFF).
+  (def- utf8-ok-from ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (utf8-ok-from s (fx+ i 1) n))
+      (t (let ((k (scan/utf8-len s i n))) (and (fx> k 0) (utf8-ok-from s (fx+ i k) n))))))
+
+  ;; True when s is valid UTF-8.
+  (def- valid-utf8-p ((s str)) -> bool
+    (utf8-ok-from s 0 (len s)))
+
+  ;; Splits s into lines on LF (a trailing CR stays with its line).
+  (def- split-lf ((s str)) -> (list str)
+    (split-lf-loop s 0 (len s) nil))
+
+  ;; Collects LF-separated lines from i.
+  (def- split-lf-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0)
+        (reverse (if (fx< i n) (cons (sub s i n) acc) acc))
+        (split-lf-loop s (fx+ j 1) n (cons (sub s i j) acc)))))
+
+  ;; True when name is a member of xs.
+  (def- str-member ((name str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) name) t)
+      (t (str-member name (cdr xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSON codec (RFC 8259, strict UTF-8, unpaired surrogates and duplicate keys rejected, depth-limited)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deepest accepted container nesting of a decoded JSON document.
+  (def- json-max-depth () -> i64 64)
+
+  ;; Value of exactly four hex digits at s[i..i+4), or -1.
+  (def- hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((a (hex-val (byte s i)))
+            (b (hex-val (byte s (fx+ i 1))))
+            (c (hex-val (byte s (fx+ i 2))))
+            (d (hex-val (byte s (fx+ i 3)))))
+        (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0))
+          -1
+          (fx+ (fxshl a 12) (fx+ (fxshl b 8) (fx+ (fxshl c 4) d)))))))
+
+  ;; Scans a string body from i (just past the quote), validating UTF-8 and control bytes.
+  (def- jstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> JP
+    (let ((j (scan/scan-plain s i n)))
+      (if (fx>= j n)
+        (JPErr "unterminated JSON string")
+        (let ((b (byte s j))
+              (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+          (cond
+            ((fx= b 34) (JPOk (JStr (cat-rev acc1)) (fx+ j 1)))
+            ((fx= b 92) (jesc s (fx+ j 1) n acc1))
+            ((fx< b 32) (JPErr (cat "control character in JSON string at byte " (str j))))
+            (t (JPErr (cat "invalid UTF-8 in JSON string at byte " (str j)))))))))
+
+  ;; Decodes the escape letter at s[i] and resumes the string scan.
+  (def- jesc ((s str) (i i64) (n i64) (acc (list str))) -> JP
+    (if (fx>= i n)
+      (JPErr "unterminated JSON escape")
+      (let* ((e (byte s i))
+             (rep (cond
+                    ((fx= e 34) "\"")
+                    ((fx= e 92) "\\")
+                    ((fx= e 47) "/")
+                    ((fx= e 98) (bytes-byte 8))
+                    ((fx= e 102) (bytes-byte 12))
+                    ((fx= e 110) "\n")
+                    ((fx= e 114) "\r")
+                    ((fx= e 116) "\t")
+                    (t ""))))
+        (cond
+          ((fx= e 117) (juni s (fx+ i 1) n acc))
+          ((fx= (len rep) 0) (JPErr (cat "invalid JSON escape at byte " (str (fx- i 1)))))
+          (t (jstr-loop s (fx+ i 1) n (cons rep acc)))))))
+
+  ;; Decodes \uXXXX at s[i], joining a surrogate pair; an unpaired surrogate is an error.
+  (def- juni ((s str) (i i64) (n i64) (acc (list str))) -> JP
+    (let ((cp (hex4 s i n)))
+      (cond
+        ((fx< cp 0) (JPErr (cat "invalid \\u escape at byte " (str i))))
+        ((and (fx>= cp 55296) (fx<= cp 56319))
+         (let ((lo (if (and (fx<= (fx+ i 6) n) (string-eq-at s (fx+ i 4) "\\u")) (hex4 s (fx+ i 6) n) -1)))
+           (if (and (fx>= lo 56320) (fx<= lo 57343))
+             (jstr-loop s (fx+ i 10) n
+               (cons (utf8-enc (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc))
+             (JPErr (cat "unpaired UTF-16 surrogate escape at byte " (str i))))))
+        ((and (fx>= cp 56320) (fx<= cp 57343)) (JPErr (cat "unpaired UTF-16 surrogate escape at byte " (str i))))
+        (t (jstr-loop s (fx+ i 4) n (cons (utf8-enc cp) acc))))))
+
+  ;; Index of the first non-digit byte at or after i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; Decimal value of the digits s[i..e) (at most 18 digits).
+  (def- uint-val ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (uint-val s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parses an RFC 8259 number at s[i]: integers of up to 18 digits become JInt, everything else JNum text.
+  (def- jnumber ((s str) (i i64) (n i64)) -> JP
+    (let* ((neg (fx= (byte s i) 45))
+           (d0 (if neg (fx+ i 1) i))
+           (d1 (scan-digits s d0 n)))
+      (cond
+        ((fx= d1 d0) (JPErr (cat "invalid JSON number at byte " (str i))))
+        ((and (fx= (byte s d0) 48) (fx> (fx- d1 d0) 1)) (JPErr (cat "leading zero in JSON number at byte " (str i))))
+        (t
+         (let* ((f0 (if (and (fx< d1 n) (fx= (byte s d1) 46)) (fx+ d1 1) d1))
+                (f1 (if (fx= f0 d1) d1 (scan-digits s f0 n)))
+                (e0 (if (and (fx< f1 n) (or (fx= (byte s f1) 101) (fx= (byte s f1) 69))) (fx+ f1 1) f1))
+                (e1 (if (and (fx> e0 f1) (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
+                (e2 (if (fx> e0 f1) (scan-digits s e1 n) e1)))
+           (cond
+             ((or (and (fx> f0 d1) (fx= f1 f0)) (and (fx> e0 f1) (fx= e2 e1)))
+              (JPErr (cat "invalid JSON number at byte " (str i))))
+             ((and (fx= e2 d1) (fx<= (fx- d1 d0) 18) (not (and neg (fx= (uint-val s d0 d1 0) 0))))
+              (let ((v (uint-val s d0 d1 0))) (JPOk (JInt (if neg (fx- 0 v) v)) d1)))
+             (t (JPOk (JNum (sub s i e2)) e2))))))))
+
+  ;; Parses array elements from i (after '[' and any first whitespace).
+  (def- jarray-items ((s str) (i i64) (n i64) (depth i64) (acc (list Json))) -> JP
+    (match (jvalue s i n depth)
+      ((JPErr m) (JPErr m))
+      ((JPOk v j0)
+       (let ((j (bytes-skip-ws s j0)))
+         (cond
+           ((fx>= j n) (JPErr "unterminated JSON array"))
+           ((fx= (byte s j) 44) (jarray-items s (fx+ j 1) n depth (cons v acc)))
+           ((fx= (byte s j) 93) (JPOk (JArr (reverse (cons v acc))) (fx+ j 1)))
+           (t (JPErr (cat "expected ',' or ']' at byte " (str j)))))))))
+
+  ;; Parses one member value after a key's ':' at c and continues with the next member.
+  (def- jmember-value ((s str) (c i64) (n i64) (depth i64) (key str) (seen (map str bool))
+                       (acc (list (pair str Json)))) -> JP
+    (match (jvalue s (fx+ c 1) n depth)
+      ((JPErr m) (JPErr m))
+      ((JPOk v e0)
+       (let ((e (bytes-skip-ws s e0))
+             (acc2 (cons (cons key v) acc)))
+         (cond
+           ((fx>= e n) (JPErr "unterminated JSON object"))
+           ((fx= (byte s e) 44) (jobject-items s (fx+ e 1) n depth (put seen key t) acc2))
+           ((fx= (byte s e) 125) (JPOk (JObj (reverse acc2)) (fx+ e 1)))
+           (t (JPErr (cat "expected ',' or '}' at byte " (str e)))))))))
+
+  ;; Parses object members from i, rejecting duplicate decoded keys.
+  (def- jobject-items ((s str) (i i64) (n i64) (depth i64) (seen (map str bool)) (acc (list (pair str Json)))) -> JP
+    (let ((j (bytes-skip-ws s i)))
+      (if (or (fx>= j n) (not (fx= (byte s j) 34)))
+        (JPErr (cat "expected a JSON object key at byte " (str j)))
+        (match (jstr-loop s (fx+ j 1) n nil)
+          ((JPErr m) (JPErr m))
+          ((JPOk kv k1)
+           (let ((key (match kv ((JStr x) x) (_ "")))
+                 (c (bytes-skip-ws s k1)))
+             (cond
+               ((has seen key) (JPErr (cat "duplicate JSON object key at byte " (str j))))
+               ((or (fx>= c n) (not (fx= (byte s c) 58))) (JPErr (cat "expected ':' at byte " (str c))))
+               (t (jmember-value s c n depth key seen acc)))))))))
+
+  ;; Parses any JSON value at i; depth counts the enclosing containers.
+  (def- jvalue ((s str) (i i64) (n i64) (depth i64)) -> JP
+    (let ((j (bytes-skip-ws s i)))
+      (if (fx>= j n)
+        (JPErr "unexpected end of JSON input")
+        (let ((b (byte s j)))
+          (cond
+            ((or (fx= b 123) (fx= b 91))
+             (if (fx>= depth (json-max-depth))
+               (JPErr "JSON nesting deeper than 64 levels")
+               (let ((k (bytes-skip-ws s (fx+ j 1))))
+                 (cond
+                   ((and (fx= b 123) (fx< k n) (fx= (byte s k) 125)) (JPOk (JObj nil) (fx+ k 1)))
+                   ((fx= b 123) (jobject-items s k n (fx+ depth 1) (map) nil))
+                   ((and (fx< k n) (fx= (byte s k) 93)) (JPOk (JArr nil) (fx+ k 1)))
+                   (t (jarray-items s k n (fx+ depth 1) nil))))))
+            ((fx= b 34) (jstr-loop s (fx+ j 1) n nil))
+            ((or (fx= b 45) (digit-p b)) (jnumber s j n))
+            ((string-eq-at s j "true") (JPOk (JBool t) (fx+ j 4)))
+            ((string-eq-at s j "false") (JPOk (JBool nil) (fx+ j 5)))
+            ((string-eq-at s j "null") (JPOk (JNull) (fx+ j 4)))
+            (t (JPErr (cat "unexpected character in JSON at byte " (str j)))))))))
+
+  ;; Decodes one complete JSON document, rejecting empty input and trailing data.
+  (def json-parse ((s str)) -> (r/Result Json str)
+    (let ((n (len s)))
+      (match (jvalue s 0 n 0)
+        ((JPErr m) (r/Err m))
+        ((JPOk v i)
+         (let ((j (bytes-skip-ws s i)))
+           (if (fx< j n) (r/Err (cat "trailing data after JSON value at byte " (str j))) (r/Ok v)))))))
+
+  ;; Escape text for one special byte b inside a JSON string.
+  (def- jesc-text ((b i64)) -> str
+    (cond
+      ((fx= b 34) "\\\"")
+      ((fx= b 92) "\\\\")
+      ((fx= b 10) "\\n")
+      ((fx= b 13) "\\r")
+      ((fx= b 9) "\\t")
+      ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
+      (t (utf8-enc 65533))))
+
+  ;; Appends the JSON-escaped bytes of s[i..n) to acc; invalid UTF-8 bytes become U+FFFD.
+  (def- jq-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let* ((j (scan/scan-plain s i n))
+           (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+      (if (fx>= j n) acc1 (jq-loop s (fx+ j 1) n (cons (jesc-text (byte s j)) acc1)))))
+
+  ;; Serializes s as a JSON string literal (always valid UTF-8).
+  (def json-quote ((s str)) -> str
+    (let ((n (len s)))
+      (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (cat-rev (cons "\"" (jq-loop s 0 n (list "\"")))))))
+
+  ;; Appends the serialization of j to the reversed fragment list acc.
+  (def- jenc ((j Json) (acc (list str))) -> (list str)
+    (match j
+      ((JNull) (cons "null" acc))
+      ((JBool b) (cons (if b "true" "false") acc))
+      ((JInt n) (cons (str n) acc))
+      ((JNum raw) (cons raw acc))
+      ((JStr s) (cons (json-quote s) acc))
+      ((JArr xs) (cons "]" (jenc-items xs (cons "[" acc) t)))
+      ((JObj kvs) (cons "}" (jenc-members kvs (cons "{" acc) t)))))
+
+  ;; Appends comma-separated array items.
+  (def- jenc-items ((xs (list Json)) (acc (list str)) (first bool)) -> (list str)
+    (if (null xs) acc (jenc-items (cdr xs) (jenc (car xs) (if first acc (cons "," acc))) nil)))
+
+  ;; Appends comma-separated object members in order.
+  (def- jenc-members ((kvs (list (pair str Json))) (acc (list str)) (first bool)) -> (list str)
+    (if (null kvs)
+      acc
+      (let ((kv (car kvs)))
+        (jenc-members (cdr kvs) (jenc (cdr kv) (cons ":" (cons (json-quote (car kv)) (if first acc (cons "," acc))))) nil))))
+
+  ;; Serializes a JSON value on one line.
+  (def json-encode ((j Json)) -> str
+    (cat-rev (jenc j nil)))
+
+  ;; First member value named k in an object's member list.
+  (def- assoc-json ((kvs (list (pair str Json))) (k str)) -> (r/Option Json)
+    (cond
+      ((null kvs) (r/None))
+      ((equal (car (car kvs)) k) (r/Some (cdr (car kvs))))
+      (t (assoc-json (cdr kvs) k))))
+
+  ;; Member k of an object (None for a missing member or a non-object).
+  (def jget ((j Json) (k str)) -> (r/Option Json)
+    (match j
+      ((JObj kvs) (assoc-json kvs k))
+      (_ (r/None))))
+
+  ;; Member k, or JNull when missing.
+  (def jmember ((j Json) (k str)) -> Json
+    (match (jget j k)
+      ((r/Some v) v)
+      (_ (JNull))))
+
+  ;; String member k, or fallback.
+  (def jget-str ((j Json) (k str) (fallback str)) -> str
+    (match (jget j k)
+      ((r/Some (JStr s)) s)
+      (_ fallback)))
+
+  ;; Integer member k (fixnum range), or fallback.
+  (def jget-int ((j Json) (k str) (fallback i64)) -> i64
+    (match (jget j k)
+      ((r/Some (JInt n)) n)
+      (_ fallback)))
+
+  ;; Boolean member k, or fallback.
+  (def jget-bool ((j Json) (k str) (fallback bool)) -> bool
+    (match (jget j k)
+      ((r/Some (JBool b)) b)
+      (_ fallback)))
+
+  ;; JSON object from a member list.
+  (def- jo ((kvs (list (pair str Json)))) -> Json
+    (JObj kvs))
+
+  ;; Member pair helper.
+  (def- kv ((k str) (v Json)) -> (pair str Json)
+    (cons k v))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LSP Content-Length framing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest accepted Content-Length (32 MiB); larger bodies are refused before any buffering.
+  (def max-body-bytes () -> i64 33554432)
+
+  ;; Largest accepted header block in bytes, blank line included.
+  (def max-header-bytes () -> i64 8192)
+
+  ;; Frames a JSON body for the wire.
+  (def frame-encode ((body str)) -> str
+    (cat "Content-Length: " (str (len body)) "\r\n\r\n" body))
+
+  ;; Fresh header-block state.
+  (def hdr-new () -> HdrSt
+    (make-hdrst -1 nil 0 "" 0))
+
+  ;; State after one more header line: Content-Length, bytes used, first soft error and Content-Length line end.
+  (def- hdr-next ((st HdrSt) (clen i64) (used i64) (err str) (clend i64)) -> HdrSt
+    (make-hdrst clen t used (if (fx> (len (hdrst-err st)) 0) (hdrst-err st) err) clend))
+
+  ;; True for an RFC 9110 tchar byte (header field name characters).
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (digit-p b)
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; True when s[i..e) is made only of tchar bytes.
+  (def- tchars-p ((s str) (i i64) (e i64)) -> bool
+    (cond
+      ((fx>= i e) t)
+      ((tchar-p (byte s i)) (tchars-p s (fx+ i 1) e))
+      (t nil)))
+
+  ;; True when s[i..n) holds a control byte other than HTAB (NUL, CR, other C0 bytes or DEL).
+  (def- ctl-in-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) t)
+      (t (ctl-in-p s (fx+ i 1) n))))
+
+  ;; Block outcome at its blank line: skip a rejected block of known length, resynchronize a rejected block of unknown
+  ;; length (after its last Content-Length line), or accept it.
+  (def- hdr-end ((st HdrSt)) -> HdrStep
+    (let ((clen (hdrst-clen st))
+          (err (hdrst-err st))
+          (resume (max-i 1 (hdrst-clend st))))
+      (cond
+        ((and (fx> (len err) 0) (fx>= clen 0)) (HsSkip err clen))
+        ((fx> (len err) 0) (HsBad err resume))
+        ((fx< clen 0) (HsBad "missing Content-Length header" resume))
+        (t (HsDone clen)))))
+
+  ;; Applies one Content-Length value: duplicates and conflicts are rejected, a bad value makes the length unknown.
+  (def- hdr-clen ((st HdrSt) (val str) (used i64)) -> HdrSt
+    (let ((v (parse-clen val))
+          (clen (hdrst-clen st)))
+      (cond
+        ((fx= v -1) (hdr-next st -3 used (cat "invalid Content-Length: " (clip val 40)) used))
+        ((fx= v -2) (hdr-next st -3 used "Content-Length exceeds the 33554432-byte limit" used))
+        ((fx= clen v) (hdr-next st clen used "duplicate Content-Length header" used))
+        ((fx= clen -1) (hdr-next st v used "" used))
+        (t (hdr-next st -3 used "conflicting Content-Length headers" used)))))
+
+  ;; Content-Length value: the number, -1 when malformed (sign, non-digit, empty) or -2 above max-body-bytes.
+  (def- parse-clen ((v str)) -> i64
+    (let ((n (len v)))
+      (cond
+        ((or (fx= n 0) (not (fx= (scan-digits v 0 n) n))) -1)
+        ((fx> n 9) -2)
+        (t (let ((x (uint-val v 0 n 0))) (if (fx> x (max-body-bytes)) -2 x))))))
+
+  ;; True unless a Content-Type names a charset other than UTF-8.
+  (def- charset-ok-p ((v str)) -> bool
+    (or (not (has-sub v "charset"))
+        (has-sub v "charset=utf-8")
+        (has-sub v "charset=utf8")
+        (has-sub v "charset=\"utf-8\"")))
+
+  ;; Applies one header line (terminator removed; a trailing CR is tolerated) to the block state. Header names must
+  ;; be RFC 9110 tokens directly followed by ':'; control bytes, duplicate or conflicting Content-Length headers and
+  ;; bad charsets reject the block at its blank line, so its body is skipped when the length is still known.
+  (def hdr-feed ((st HdrSt) (line0 str)) -> HdrStep
+    (let* ((line (strip-cr line0))
+           (n (len line))
+           (used (fx+ (hdrst-used st) (fx+ (len line0) 1)))
+           (clen (hdrst-clen st))
+           (clend (hdrst-clend st)))
+      (cond
+        ((fx> used (max-header-bytes)) (HsBad "LSP header block exceeds 8192 bytes" (max-i 1 clend)))
+        ((fx= n 0) (if (hdrst-seen st) (hdr-end st) (HsMore (make-hdrst clen nil used "" clend))))
+        ((ctl-in-p line 0 n) (HsMore (hdr-next st clen used "control character in LSP header line" clend)))
+        (t
+         (let ((c (string-find line ":" 0)))
+           (if (or (fx<= c 0) (not (tchars-p line 0 c)))
+             (HsMore (hdr-next st clen used (cat "malformed LSP header line: " (clip line 60)) clend))
+             (let ((name (string-downcase (sub line 0 c)))
+                   (val (trim (sub line (fx+ c 1) n))))
+               (cond
+                 ((equal name "content-length") (HsMore (hdr-clen st val used)))
+                 ((and (equal name "content-type") (not (charset-ok-p (string-downcase val))))
+                  (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) clend)))
+                 (t (HsMore (hdr-next st clen used "" clend)))))))))))
+
+  ;; Index of the first "content-length:" (any case) starting at or after i, or -1.
+  (def- find-clen ((buf str) (i i64)) -> i64
+    (clen-scan buf (bytes-find-byte buf i 99) (bytes-find-byte buf i 67)))
+
+  ;; Two-cursor scan over the next 'c' (lc) and 'C' (uc) offsets (-1 when none remain), linear in the buffer.
+  (def- clen-scan ((buf str) (lc i64) (uc i64)) -> i64
+    (let ((k (cond ((fx< lc 0) uc) ((fx< uc 0) lc) (t (min-i lc uc)))))
+      (cond
+        ((fx< k 0) -1)
+        ((and (fx<= (fx+ k 15) (len buf)) (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:")) k)
+        ((fx= k lc) (clen-scan buf (bytes-find-byte buf (fx+ k 1) 99) uc))
+        (t (clen-scan buf lc (bytes-find-byte buf (fx+ k 1) 67))))))
+
+  ;; Suffix of a line starting at a "Content-Length:" header (any case), used to resynchronize, or nil.
+  (def hdr-resync ((line str)) -> (? str)
+    (let ((k (if (fx> (len line) 0) (find-clen (cat " " line) 0) -1)))
+      (if (fx< k 0) nil (sub line (fx- k 1) (len line)))))
+
+  ;; Fresh framer.
+  (def framer-new () -> Framer
+    (make-framer "" 0 nil))
+
+  ;; Appends a chunk of input, compacting consumed bytes.
+  (def framer-feed ((fr Framer) (chunk str)) -> Framer
+    (let* ((buf (framer-buf fr))
+           (p (framer-pos fr))
+           (rest (if (fx= p 0) buf (sub buf p (len buf)))))
+      (make-framer (if (fx= (len rest) 0) chunk (cat rest chunk)) 0 (framer-skip fr))))
+
+  ;; Bytes buffered but not yet consumed.
+  (def framer-pending ((fr Framer)) -> i64
+    (fx- (len (framer-buf fr)) (framer-pos fr)))
+
+  ;; Next complete message, a request for more input, or a rejected block (reported once; input up to the next
+  ;; Content-Length header is then discarded in bounded steps).
+  (def framer-next ((fr Framer)) -> FrameStep
+    (let* ((buf (framer-buf fr))
+           (p (framer-pos fr))
+           (n (len buf)))
+      (if (framer-skip fr)
+        (let ((k (find-clen buf p)))
+          (if (fx< k 0) (FNeed (make-framer buf (max-i p (fx- n 14)) t)) (frame-hdr-loop buf k n k (hdr-new))))
+        (frame-hdr-loop buf p n p (hdr-new)))))
+
+  ;; Walks header lines from i for the block that starts at start.
+  (def- frame-hdr-loop ((buf str) (start i64) (n i64) (i i64) (st HdrSt)) -> FrameStep
+    (let ((j (bytes-find-byte buf i 10)))
+      (if (fx< j 0)
+        (if (fx> (fx- n start) (max-header-bytes))
+          (frame-bad buf (fx+ start (max-i 1 (hdrst-clend st))) "LSP header block exceeds 8192 bytes")
+          (FNeed (make-framer buf start nil)))
+        (match (hdr-feed st (sub buf i j))
+          ((HsMore st2) (frame-hdr-loop buf start n (fx+ j 1) st2))
+          ((HsDone clen)
+           (let ((b0 (fx+ j 1)))
+             (if (fx> (fx+ b0 clen) n)
+               (FNeed (make-framer buf start nil))
+               (FMsg (sub buf b0 (fx+ b0 clen)) (make-framer buf (fx+ b0 clen) nil)))))
+          ((HsSkip msg clen)
+           (let ((b0 (fx+ j 1)))
+             (if (fx> (fx+ b0 clen) n) (FNeed (make-framer buf start nil)) (FBad msg (make-framer buf (fx+ b0 clen) nil)))))
+          ((HsBad msg resume) (frame-bad buf (fx+ start resume) msg))))))
+
+  ;; Reports a rejected block and resumes at the next Content-Length header at or after from, or enters skip mode
+  ;; keeping only a 14-byte tail (a header split across reads).
+  (def- frame-bad ((buf str) (from i64) (msg str)) -> FrameStep
+    (let ((k (find-clen buf from))
+          (n (len buf)))
+      (FBad msg (if (fx< k 0) (make-framer buf (max-i (min-i from n) (fx- n 14)) t) (make-framer buf k nil)))))
+
+  ;; Body bytes still missing for the current message once its header block is complete (0 otherwise), so a shell
+  ;; can read exactly that many bytes.
+  (def framer-wanted ((fr Framer)) -> i64
+    (let ((buf (framer-buf fr))
+          (p (framer-pos fr)))
+      (if (framer-skip fr) 0 (wanted-loop buf (len buf) p (hdr-new)))))
+
+  ;; Header walk of framer-wanted.
+  (def- wanted-loop ((buf str) (n i64) (i i64) (st HdrSt)) -> i64
+    (let ((j (bytes-find-byte buf i 10)))
+      (if (fx< j 0)
+        0
+        (match (hdr-feed st (sub buf i j))
+          ((HsMore st2) (wanted-loop buf n (fx+ j 1) st2))
+          ((HsDone clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
+          ((HsSkip _ clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
+          ((HsBad _ _) 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Positions (LSP lines end at \n, \r\n or \r; characters count UTF-8, UTF-16 or UTF-32 code units)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte offset where each line starts.
+  (def line-starts ((s str)) -> (vec i64)
+    (let ((n (len s)))
+      (apply vec (reverse (if (fx< (bytes-find-byte s 0 13) 0) (ls-lf s 0 (list 0)) (ls-any s 0 n (list 0)))))))
+
+  ;; Line starts of LF-only text.
+  (def- ls-lf ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0) acc (ls-lf s (fx+ j 1) (cons (fx+ j 1) acc)))))
+
+  ;; Line starts of text that may hold CR, CRLF and LF terminators.
+  (def- ls-any ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i n) acc)
+      ((fx= (byte s i) 10) (ls-any s (fx+ i 1) n (cons (fx+ i 1) acc)))
+      ((fx= (byte s i) 13)
+       (let ((k (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+         (ls-any s k n (cons k acc))))
+      (t (ls-any s (fx+ i 1) n acc))))
+
+  ;; Index of the line containing byte offset off.
+  (def- line-of ((ls (vec i64)) (off i64)) -> i64
+    (line-bs ls off 0 (fx- (len ls) 1)))
+
+  ;; Binary search for the last line start <= off.
+  (def- line-bs ((ls (vec i64)) (off i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (fx<= (at ls mid) off) (line-bs ls off mid hi) (line-bs ls off lo (fx- mid 1))))))
+
+  ;; End of line ln's content, before its terminator.
+  (def- line-content-end ((s str) (ls (vec i64)) (ln i64)) -> i64
+    (if (fx>= (fx+ ln 1) (len ls))
+      (len s)
+      (let ((nx (at ls (fx+ ln 1))))
+        (if (and (fx>= (fx- nx 2) (at ls ln)) (fx= (byte s (fx- nx 1)) 10) (fx= (byte s (fx- nx 2)) 13))
+          (fx- nx 2)
+          (fx- nx 1)))))
+
+  ;; Code units of encoding enc in s[i..e); an invalid byte counts as one U+FFFD unit, a truncated sequence as none.
+  (def- units ((s str) (i i64) (e i64) (enc i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i e) acc)
+      ((fx= enc 8) (fx+ acc (fx- e i)))
+      ((fx< (byte s i) 128) (units s (fx+ i 1) e enc (fx+ acc 1)))
+      (t
+       (let ((k (scan/utf8-len s i (len s))))
+         (cond
+           ((fx= k 0) (units s (fx+ i 1) e enc (fx+ acc 1)))
+           ((fx> (fx+ i k) e) acc)
+           (t (units s (fx+ i k) e enc (fx+ acc (if (and (fx= k 4) (fx= enc 16)) 2 1)))))))))
+
+  ;; UTF-16 length of s.
+  (def utf16-len ((s str)) -> i64
+    (units s 0 (len s) 16 0))
+
+  ;; LSP (line . character) of byte offset off under encoding enc.
+  (def offset-to-pos ((s str) (ls (vec i64)) (off0 i64) (enc i64)) -> (pair i64 i64)
+    (let* ((off (clamp off0 0 (len s)))
+           (ln (line-of ls off)))
+      (cons ln (units s (at ls ln) off enc 0))))
+
+  ;; Byte offset after want code units from i, stopping at e; a target inside a code point floors to its start.
+  (def- walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
+    (cond
+      ((or (fx<= want 0) (fx>= i e)) i)
+      ((fx= enc 8) (utf8-floor s (min-i (fx+ i want) e)))
+      ((fx< (byte s i) 128) (walk-units s (fx+ i 1) e enc (fx- want 1)))
+      (t
+       (let* ((k0 (scan/utf8-len s i (len s)))
+              (k (if (fx= k0 0) 1 k0))
+              (u (if (and (fx= k 4) (fx= enc 16)) 2 1)))
+         (if (or (fx> u want) (fx> (fx+ i k) e)) i (walk-units s (fx+ i k) e enc (fx- want u)))))))
+
+  ;; Byte offset of LSP position (ln, ch); a line past the end maps to the end, a character past the line end to it.
+  (def pos-to-offset ((s str) (ls (vec i64)) (ln i64) (ch i64) (enc i64)) -> i64
+    (cond
+      ((fx< ln 0) 0)
+      ((fx>= ln (len ls)) (len s))
+      (t (walk-units s (at ls ln) (line-content-end s ls ln) enc (max-i ch 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; file:// URI codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes %XX escapes, rejecting malformed escapes, NUL, an encoded '/', control bytes and invalid UTF-8.
+  (def pct-decode ((s str)) -> (r/Result str str)
+    (pct-loop s 0 (len s) 0 nil))
+
+  ;; Copies plain runs and decoded escapes from i; seg starts the pending plain run.
+  (def- pct-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (r/Result str str)
+    (if (fx>= i n)
+      (let ((out (cat-rev (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+        (if (valid-utf8-p out) (r/Ok out) (r/Err "URI path is not valid UTF-8")))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (r/Err "control character in URI"))
+          ((fx= b 37)
+           (let ((hi (if (fx< (fx+ i 2) n) (hex-val (byte s (fx+ i 1))) -1))
+                 (lo (if (fx< (fx+ i 2) n) (hex-val (byte s (fx+ i 2))) -1)))
+             (if (or (fx< hi 0) (fx< lo 0))
+               (r/Err "malformed percent-escape in URI")
+               (let ((v (fx+ (fxshl hi 4) lo))
+                     (acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+                 (cond
+                   ((fx= v 0) (r/Err "NUL byte in URI"))
+                   ((fx= v 47) (r/Err "encoded '/' in URI path"))
+                   ((or (fx< v 32) (fx= v 127)) (r/Err "control character in URI"))
+                   (t (pct-loop s (fx+ i 3) n (fx+ i 3) (cons (bytes-byte v) acc1))))))))
+          (t (pct-loop s (fx+ i 1) n seg acc))))))
+
+  ;; True when a decoded path holds a "." or ".." segment.
+  (def- dot-seg-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+      (t (dot-seg-p (cdr segs)))))
+
+  ;; Decodes a file:// URI (empty or localhost authority) to an absolute path, refusing remote hosts, queries,
+  ;; fragments, NUL, encoded slashes and "." or ".." segments.
+  (def uri-to-path ((uri str)) -> (r/Result str str)
+    (let ((n (len uri)))
+      (if (not (and (fx>= n 7) (equal (string-downcase (sub uri 0 7)) "file://")))
+        (r/Err "not a file:// URI")
+        (let* ((slash (string-find uri "/" 7))
+               (auth (if (fx< slash 0) (sub uri 7 n) (sub uri 7 slash))))
+          (cond
+            ((fx< slash 0) (r/Err "file URI has no path"))
+            ((not (or (fx= (len auth) 0) (equal (string-downcase auth) "localhost")))
+             (r/Err "file URI with a remote host is not supported"))
+            ((or (fx>= (string-find uri "?" slash) 0) (fx>= (string-find uri "#" slash) 0))
+             (r/Err "file URI with a query or fragment is not supported"))
+            (t
+             (match (pct-decode (sub uri slash n))
+               ((r/Err e) (r/Err e))
+               ((r/Ok p)
+                (if (dot-seg-p (path/split-segments p))
+                  (r/Err "'.' or '..' segment in file URI path")
+                  (r/Ok (path/normalize-lexical p)))))))))))
+
+  ;; True for bytes a file URI path keeps verbatim (RFC 3986 unreserved plus '/').
+  (def- uri-keep-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (digit-p b)
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 47)))
+
+  ;; Percent-encodes s[i..n) into acc.
+  (def- pct-enc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (if (fx> i seg) (cons (sub s seg i) acc) acc))
+      ((uri-keep-p (byte s i)) (pct-enc-loop s (fx+ i 1) n seg acc))
+      (t
+       (let ((b (byte s i)))
+         (pct-enc-loop s (fx+ i 1) n (fx+ i 1)
+           (cons (cat "%" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))) (if (fx> i seg) (cons (sub s seg i) acc) acc)))))))
+
+  ;; file:// URI of an absolute path (a relative path is treated as rooted).
+  (def path-to-uri ((p str)) -> str
+    (let ((ap (if (starts-with p "/") p (cat "/" p))))
+      (cat "file://" (cat-rev (pct-enc-loop ap 0 (len ap) 0 nil)))))
+
+  ;; True for a module-name segment start byte (letter or underscore).
+  (def- mod-start-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; Validates dotted module segments like the compiler does (at most 8, identifier charset, no empty segment).
+  (def- mod-name-loop ((s str) (i i64) (n i64) (seg i64) (cnt i64)) -> bool
+    (if (fx>= i n)
+      (and (fx> seg 0) (fx<= cnt 8))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 46) (and (fx> seg 0) (fx< cnt 8) (mod-name-loop s (fx+ i 1) n 0 (fx+ cnt 1))))
+          ((fx= seg 0) (and (mod-start-p c) (mod-name-loop s (fx+ i 1) n 1 cnt)))
+          ((or (mod-start-p c) (digit-p c) (fx= c 45)) (mod-name-loop s (fx+ i 1) n (fx+ seg 1) cnt))
+          (t nil)))))
+
+  ;; Relative file of a module name ("exp.json" -> "exp/json.aln"), or nil for a name the compiler would refuse.
+  (def module-rel-path ((name str)) -> (? str)
+    (let ((n (len name)))
+      (if (and (fx> n 0) (fx<= n 64) (mod-name-loop name 0 n 0 1))
+        (cat (string-join (dot-split name 0 n 0 nil) "/") ".aln")
+        nil)))
+
+  ;; Splits a validated module name on '.'.
+  (def- dot-split ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s seg n) acc)))
+      ((fx= (byte s i) 46) (dot-split s (fx+ i 1) n (fx+ i 1) (cons (sub s seg i) acc)))
+      (t (dot-split s (fx+ i 1) n seg acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Position-tracking Alien reader (mirrors try-parse-lisp; recovers past errors for indexing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Start offset of a reader node.
+  (def- sx-start ((x Sx)) -> i64
+    (match x
+      ((SAtom s _ _) s)
+      ((SStr s _ _) s)
+      ((SBar s _ _) s)
+      ((SList s _ _) s)
+      ((SVec s _ _) s)
+      ((SQuote s _ _ _) s)))
+
+  ;; End offset (exclusive) of a reader node.
+  (def- sx-end ((x Sx)) -> i64
+    (match x
+      ((SAtom _ e _) e)
+      ((SStr _ e _) e)
+      ((SBar _ e _) e)
+      ((SList _ e _) e)
+      ((SVec _ e _) e)
+      ((SQuote _ e _ _) e)))
+
+  ;; Symbol text of an atom or |symbol| node, or "".
+  (def- sx-sym ((x Sx)) -> str
+    (match x
+      ((SAtom _ _ t0) t0)
+      ((SBar _ _ nm) nm)
+      (_ "")))
+
+  ;; True for an atom or |symbol| node.
+  (def- sx-sym-p ((x Sx)) -> bool
+    (match x
+      ((SAtom _ _ _) t)
+      ((SBar _ _ _) t)
+      (_ nil)))
+
+  ;; Children of a list node (nil for other nodes).
+  (def- sx-kids ((x Sx)) -> (list Sx)
+    (match x
+      ((SList _ _ ks) ks)
+      (_ nil)))
+
+  ;; True for a list node.
+  (def- sx-list-p ((x Sx)) -> bool
+    (match x
+      ((SList _ _ _) t)
+      (_ nil)))
+
+  ;; Head symbol of a list node, or "".
+  (def- sx-head ((x Sx)) -> str
+    (let ((ks (sx-kids x)))
+      (if (null ks) "" (sx-sym (car ks)))))
+
+  ;; Fresh reader error slot.
+  (def- rerr-none () -> RErr
+    (make-rerr "" -1 nil))
+
+  ;; Records a reader error unless one is already set (first error wins).
+  (def- rerr-set ((er RErr) (msg str) (off i64) (soft bool)) -> RErr
+    (if (fx= (len (rerr-msg er)) 0) (make-rerr msg off soft) er))
+
+  ;; Wraps x in pending quote prefixes, most recent innermost.
+  (def- wrap-pfx ((x Sx) (pfx (list Pfx))) -> Sx
+    (if (null pfx) x (wrap-pfx (SQuote (pfx-s (car pfx)) (sx-end x) (pfx-kind (car pfx)) x) (cdr pfx))))
+
+  ;; Adds a datum to a frame, applying and clearing its pending prefixes.
+  (def- frm-add ((f Frm) (x Sx)) -> Frm
+    (make-frm (frm-kind f) (frm-s f) (cons (wrap-pfx x (frm-pfx f)) (frm-items f)) nil))
+
+  ;; Pushes a quote prefix onto a frame.
+  (def- frm-quote ((f Frm) (kind str) (off i64)) -> Frm
+    (make-frm (frm-kind f) (frm-s f) (frm-items f) (cons (make-pfx kind off) (frm-pfx f))))
+
+  ;; Node closing frame f at end offset e.
+  (def- frm-node ((f Frm) (e i64)) -> Sx
+    (if (fx= (frm-kind f) 2) (SVec (frm-s f) e (reverse (frm-items f))) (SList (frm-s f) e (reverse (frm-items f)))))
+
+  ;; True when the reversed items hold at least three elements with a bare '.' in the penultimate slot.
+  (def- dot-penult-p ((items (list Sx))) -> bool
+    (and (not (null items)) (not (null (cdr items))) (not (null (cdr (cdr items))))
+         (match (car (cdr items))
+           ((SAtom _ _ t0) (equal t0 "."))
+           (_ nil))))
+
+  ;; Index just past the delimiter term closing a token whose body starts at i, or -1 when unterminated; a
+  ;; backslash escapes the next byte, as in try-parse-lisp.
+  (def- delim-end ((s str) (i i64) (n i64) (term i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) term) (fx+ i 1))
+      ((fx= (byte s i) 92) (if (fx>= (fx+ i 1) n) -1 (delim-end s (fx+ i 2) n term)))
+      (t (delim-end s (fx+ i 1) n term))))
+
+  ;; Decodes reader escapes (\n \t \r, otherwise the escaped byte itself) of a string or |symbol| body.
+  (def- unescape ((raw str)) -> str
+    (if (fx< (bytes-find-byte raw 0 92) 0) raw (unesc-loop raw 0 (len raw) 0 nil)))
+
+  ;; Copies plain runs and decoded escapes from i.
+  (def- unesc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i n) (cat-rev (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n))
+       (let* ((c (byte s (fx+ i 1)))
+              (rep (cond ((fx= c 110) "\n") ((fx= c 116) "\t") ((fx= c 114) "\r") (t (bytes-byte c)))))
+         (unesc-loop s (fx+ i 2) n (fx+ i 2) (cons rep (if (fx> i seg) (cons (sub s seg i) acc) acc)))))
+      (t (unesc-loop s (fx+ i 1) n seg acc))))
+
+  ;; Index of the LF ending a comment that starts before i (or n).
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (let ((k (bytes-find-byte s i 10)))
+      (if (fx< k 0) n k)))
+
+  ;; Finishes reading: wraps the top-level items and tokens into a reader result.
+  (def- rd-done ((cur Frm) (toks (list Tok)) (er RErr)) -> Rd
+    (make-rd (reverse (frm-items cur)) (apply vec (reverse toks)) (rerr-msg er) (rerr-at er)))
+
+  ;; Closes every open frame at offset n (recovery at end of input).
+  (def- rd-close-all ((n i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (if (null stk)
+      (rd-done cur toks er)
+      (rd-close-all n (frm-add (car stk) (frm-node cur n)) (cdr stk) toks er)))
+
+  ;; End of input: reports an unclosed frame or dangling quote, then closes everything.
+  (def- rd-eof ((n i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (if (and (null stk) (null (frm-pfx cur)))
+      (rd-done cur toks er)
+      (rd-close-all n cur stk toks
+        (rerr-set er "Unclosed '(' or '#(' or dangling quote" (if (null stk) (pfx-s (car (frm-pfx cur))) (frm-s cur)) nil))))
+
+  ;; A string or |symbol| left open runs to the end of input; it overrides an earlier soft error.
+  (def- rd-open-token ((n i64) (i i64) (c i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (let ((msg (if (fx= c 34) "Unterminated string literal" "Unterminated |symbol|"))
+          (node (if (fx= c 34) (SStr i n "") (SBar i n ""))))
+      (rd-close-all n (frm-add cur node) stk toks
+        (if (or (fx= (len (rerr-msg er)) 0) (rerr-soft er)) (make-rerr msg i nil) er))))
+
+  ;; Closing paren at i: a stray one is skipped, a dangling quote or vector dotted pair is reported, then the
+  ;; frame closes into its parent.
+  (def- rd-close ((s str) (n i64) (i i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (if (null stk)
+      (rd-loop s n (fx+ i 1) cur stk toks (rerr-set er "Unexpected ')'" i t))
+      (let ((er1 (cond
+                   ((not (null (frm-pfx cur))) (rerr-set er "Dangling quote before ')'" (pfx-s (car (frm-pfx cur))) t))
+                   ((and (fx= (frm-kind cur) 2) (dot-penult-p (frm-items cur)))
+                    (rerr-set er "Dotted pair syntax not allowed inside vector literal" i t))
+                   (t er))))
+        (rd-loop s n (fx+ i 1) (frm-add (car stk) (frm-node cur (fx+ i 1))) (cdr stk) toks er1))))
+
+  ;; Reads a string (c = 34) or |symbol| (c = 124) token opening at i.
+  (def- rd-delim ((s str) (n i64) (i i64) (c i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (let ((e (delim-end s (fx+ i 1) n c)))
+      (if (fx< e 0)
+        (rd-open-token n i c cur stk toks er)
+        (let ((txt (unescape (sub s (fx+ i 1) (fx- e 1)))))
+          (if (fx= c 34)
+            (rd-loop s n e (frm-add cur (SStr i e txt)) stk toks er)
+            (rd-loop s n e (frm-add cur (SBar i e txt)) stk (cons (make-tok i e txt) toks) er))))))
+
+  ;; Main reader loop from offset i0 with current frame cur and enclosing frames stk.
+  (def- rd-loop ((s str) (n i64) (i0 i64) (cur Frm) (stk (list Frm)) (toks (list Tok)) (er RErr)) -> Rd
+    (let ((i (bytes-skip-ws s i0)))
+      (if (fx>= i n)
+        (rd-eof n cur stk toks er)
+        (let ((c (byte s i))
+              (nx (fx+ i 1)))
+          (cond
+            ((fx= c 40) (rd-loop s n nx (make-frm 1 i nil nil) (cons cur stk) toks er))
+            ((and (fx= c 35) (fx< nx n) (fx= (byte s nx) 40))
+             (rd-loop s n (fx+ i 2) (make-frm 2 i nil nil) (cons cur stk) toks er))
+            ((fx= c 41) (rd-close s n i cur stk toks er))
+            ((fx= c 59) (rd-loop s n (comment-end s nx n) cur stk toks er))
+            ((fx= c 39) (rd-loop s n nx (frm-quote cur "quote" i) stk toks er))
+            ((fx= c 96) (rd-loop s n nx (frm-quote cur "quasiquote" i) stk toks er))
+            ((fx= c 44)
+             (if (and (fx< nx n) (fx= (byte s nx) 64))
+               (rd-loop s n (fx+ i 2) (frm-quote cur "unquote-splicing" i) stk toks er)
+               (rd-loop s n nx (frm-quote cur "unquote" i) stk toks er)))
+            ((or (fx= c 34) (fx= c 124)) (rd-delim s n i c cur stk toks er))
+            (t
+             (let* ((e (bytes-scan-atom s nx))
+                    (txt (sub s i e)))
+               (rd-loop s n e (frm-add cur (SAtom i e txt)) stk (cons (make-tok i e txt) toks) er))))))))
+
+  ;; Reads Alien source into position-tracked forms and symbol tokens, skipping a leading #! line like the
+  ;; compiler; errors are recorded (first error, try-parse-lisp message rules) and reading recovers past them.
+  (def read-source ((s str)) -> Rd
+    (let* ((n (len s))
+           (start (if (and (fx>= n 2) (string-eq-at s 0 "#!"))
+                    (let ((k (bytes-find-byte s 2 10))) (if (fx< k 0) n (fx+ k 1)))
+                    0)))
+      (rd-loop s n start (make-frm 0 0 nil nil) nil nil (rerr-none))))
+
+  ;; Top-level form count from the builtin try-parse-lisp (the reference reader), or -1 with its error message.
+  (def tpl-count ((s str)) -> (pair i64 str)
+    (let ((res (try-parse-lisp s)))
+      (if (eq (at res 0) 'ok) (cons (len (at res 1)) "") (cons -1 (str (at res 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Indexer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Text of the ;; comment lines directly above byte off (no blank line between), never above bound.
+  (def- docblock ((s str) (ls (vec i64)) (off i64) (bound i64)) -> str
+    (let* ((ln (line-of ls off))
+           (st (at ls ln)))
+      (if (fx< (skip-blanks s st off) off) "" (doc-lines s ls (fx- ln 1) bound nil))))
+
+  ;; Collects comment lines upward from line k.
+  (def- doc-lines ((s str) (ls (vec i64)) (k i64) (bound i64) (acc (list str))) -> str
+    (if (or (fx< k 0) (fx< (at ls k) bound))
+      (string-join acc "\n")
+      (let* ((st (at ls k))
+             (en (line-content-end s ls k))
+             (j (skip-blanks s st en)))
+        (if (and (fx< j en) (fx= (byte s j) 59))
+          (doc-lines s ls (fx- k 1) bound (cons (comment-text s j en) acc))
+          (string-join acc "\n")))))
+
+  ;; Comment text without its leading semicolons, one following space and trailing whitespace.
+  (def- comment-text ((s str) (j i64) (en i64)) -> str
+    (let* ((k (skip-semis s j en))
+           (k2 (if (and (fx< k en) (fx= (byte s k) 32)) (fx+ k 1) k)))
+      (sub s k2 (trim-end s k2 en))))
+
+  ;; Index after a run of ';' bytes.
+  (def- skip-semis ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (fx= (byte s i) 59)) (skip-semis s (fx+ i 1) e) i))
+
+  ;; True for an effect annotation: an atom like !io or a list of them.
+  (def- effect-sx-p ((x Sx)) -> bool
+    (match x
+      ((SAtom _ _ t0) (and (fx> (len t0) 1) (fx= (byte t0 0) 33)))
+      ((SList _ _ ks) (and (not (null ks)) (all-effects-p ks)))
+      (_ nil)))
+
+  ;; True when every node is an effect atom.
+  (def- all-effects-p ((xs (list Sx))) -> bool
+    (cond
+      ((null xs) t)
+      ((match (car xs) ((SAtom _ _ t0) (and (fx> (len t0) 1) (fx= (byte t0 0) 33))) (_ nil)) (all-effects-p (cdr xs)))
+      (t nil)))
+
+  ;; Effect names of an annotation node.
+  (def- effect-names ((x Sx)) -> (list str)
+    (match x
+      ((SAtom _ _ t0) (list t0))
+      ((SList _ _ ks) (map-syms ks nil))
+      (_ nil)))
+
+  ;; Symbol texts of nodes, in order.
+  (def- map-syms ((xs (list Sx)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-syms (cdr xs) (if (sx-sym-p (car xs)) (cons (sx-sym (car xs)) acc) acc))))
+
+  ;; Walks the header after a definition's parameter list: (end . effects) covering "-> T" and effect annotations.
+  (def- header-end ((xs (list Sx)) (end i64) (effs (list str))) -> (pair i64 (list str))
+    (cond
+      ((null xs) (cons end (reverse effs)))
+      ((and (equal (sx-sym (car xs)) "->") (not (null (cdr xs))))
+       (header-end (cdr (cdr xs)) (sx-end (car (cdr xs))) effs))
+      ((effect-sx-p (car xs)) (header-end (cdr xs) (sx-end (car xs)) (append (reverse (effect-names (car xs))) effs)))
+      (t (cons end (reverse effs)))))
+
+  ;; Name node of a definition: the atom itself, or the head of a generic header (name tp ... !e).
+  (def- name-node ((x Sx)) -> (r/Option Sx)
+    (cond
+      ((sx-sym-p x) (r/Some x))
+      ((and (sx-list-p x) (not (null (sx-kids x))) (sx-sym-p (car (sx-kids x)))) (r/Some (car (sx-kids x))))
+      (t (r/None))))
+
+  ;; Collapsed source text of a whole form, clipped for display.
+  (def- form-text ((s str) (x Sx)) -> str
+    (clip (collapse-ws s (sx-start x) (sx-end x)) 300))
+
+  ;; Function-like definition (def, def-, defun, defun-local, defmacro, extern-c) with its signature and effects.
+  (def- index-fn ((s str) (f Sx) (kids (list Sx)) (head str) (doc str) (cont str)) -> (r/Option Def)
+    (match (name-node (car (cdr kids)))
+      ((r/None) (r/None))
+      ((r/Some nm)
+       (let* ((rest (cdr (cdr kids)))
+              (params-end (if (null rest) (sx-end nm) (sx-end (car rest))))
+              (he (header-end (if (null rest) nil (cdr rest)) params-end nil))
+              (sig (if (equal head "extern-c") (form-text s f) (cat (collapse-ws s (sx-start f) (car he)) ")"))))
+         (r/Some (make-def (sx-sym nm) head 12 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm) sig
+                           (string-join (cdr he) " ") doc cont nil))))))
+
+  ;; Field children of a struct: bare names or (name Type) specs.
+  (def- struct-fields ((s str) (xs (list Sx)) (tname str) (doc str) (cont str) (acc (list Def))) -> (list Def)
+    (if (null xs)
+      (reverse acc)
+      (match (name-node (car xs))
+        ((r/None) (struct-fields s (cdr xs) tname doc cont acc))
+        ((r/Some nm)
+         (struct-fields s (cdr xs) tname doc cont
+           (cons (make-def (sx-sym nm) "field" 8 (sx-start (car xs)) (sx-end (car xs)) (sx-start nm) (sx-end nm)
+                           (form-text s (car xs)) "" doc cont nil)
+                 acc))))))
+
+  ;; Constructor children of a data type: (Ctor fields...) or a bare Ctor.
+  (def- data-ctors ((s str) (xs (list Sx)) (doc str) (cont str) (acc (list Def))) -> (list Def)
+    (if (null xs)
+      (reverse acc)
+      (match (name-node (car xs))
+        ((r/None) (data-ctors s (cdr xs) doc cont acc))
+        ((r/Some nm)
+         (data-ctors s (cdr xs) doc cont
+           (cons (make-def (sx-sym nm) "ctor" 22 (sx-start (car xs)) (sx-end (car xs)) (sx-start nm) (sx-end nm)
+                           (form-text s (car xs)) "" doc cont nil)
+                 acc))))))
+
+  ;; Names a struct generates (make-T, T-p, T-field and T-with-field) as lookup entries.
+  (def- struct-derived ((d Def) (fields (list Def)) (acc (list Def))) -> (list Def)
+    (let ((lo (string-downcase (def-name d))))
+      (struct-derived-fields lo fields
+        (cons (derive d (cat "make-" lo) "struct-ctor" 9 (def-ns d) (def-ne d)
+                (cat "(make-" lo (field-params fields "") ") -> " (def-name d)))
+              (cons (derive d (cat lo "-p") "struct-pred" 12 (def-ns d) (def-ne d) (cat "(" lo "-p v) -> bool")) acc)))))
+
+  ;; Accessor and updater entries for each field.
+  (def- struct-derived-fields ((lo str) (fields (list Def)) (acc (list Def))) -> (list Def)
+    (if (null fields)
+      acc
+      (let* ((fd (car fields))
+             (fname (def-name fd)))
+        (struct-derived-fields lo (cdr fields)
+          (cons (derive fd (cat lo "-" fname) "struct-field" 8 (def-ns fd) (def-ne fd)
+                  (cat "(" lo "-" fname " v) ; field " (def-sig fd)))
+                (cons (derive fd (cat lo "-with-" fname) "struct-update" 6 (def-ns fd) (def-ne fd)
+                        (cat "(" lo "-with-" fname " v new) ; field " (def-sig fd)))
+                      acc))))))
+
+  ;; Space-prefixed field names for a constructor signature.
+  (def- field-params ((fields (list Def)) (acc str)) -> str
+    (if (null fields) acc (field-params (cdr fields) (cat acc " " (def-name (car fields))))))
+
+  ;; Lookup entry derived from d with a new name, kind, symbol kind, name range and signature.
+  (def- derive ((d Def) (name str) (kind str) (sk i64) (ns i64) (ne i64) (sig str)) -> Def
+    (make-def name kind sk (def-s d) (def-e d) ns ne sig "" (def-doc d) (def-cont d) nil))
+
+  ;; Adds a name to the flat table unless already defined (the first definition wins).
+  (def- name-put ((m (map str Def)) (d Def)) -> (map str Def)
+    (if (has m (def-name d)) m (put m (def-name d) d)))
+
+  ;; Adds every definition of ds to the flat table.
+  (def- names-put-all ((m (map str Def)) (ds (list Def))) -> (map str Def)
+    (if (null ds) m (names-put-all (name-put m (car ds)) (cdr ds))))
+
+  ;; Accumulator with one more top-level definition (and its lookup names).
+  (def- ix-add ((ix Ix) (d Def) (lookup (list Def))) -> Ix
+    (make-ix (cons d (ix-defs ix)) (names-put-all (name-put (ix-names ix) d) lookup) (ix-imps ix) (ix-exports ix)
+             (ix-mod ix)))
+
+  ;; Parses the options of an import form: (alias . only-names).
+  (def- import-opts ((xs (list Sx)) (alias str) (only (list str))) -> (pair str (list str))
+    (cond
+      ((or (null xs) (null (cdr xs))) (cons alias only))
+      ((equal (sx-sym (car xs)) ":as") (import-opts (cdr (cdr xs)) (sx-sym (car (cdr xs))) only))
+      ((equal (sx-sym (car xs)) ":only") (import-opts (cdr (cdr xs)) alias (map-syms (sx-kids (car (cdr xs))) nil)))
+      (t (import-opts (cdr xs) alias only))))
+
+  ;; Indexes one form f inside container cont (prev bounds the docblock search).
+  (def- index-form ((s str) (ls (vec i64)) (f Sx) (prev i64) (cont str) (ix Ix)) -> Ix
+    (let* ((kids (sx-kids f))
+           (head (sx-head f)))
+      (if (or (null kids) (null (cdr kids)) (fx= (len head) 0))
+        ix
+        (let ((doc (docblock s ls (sx-start f) prev))
+              (nmx (car (cdr kids))))
+          (cond
+            ((or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
+                 (equal head "defmacro") (equal head "extern-c"))
+             (match (index-fn s f kids head doc cont)
+               ((r/Some d) (ix-add ix d nil))
+               ((r/None) ix)))
+            ((equal head "struct")
+             (match (name-node nmx)
+               ((r/None) ix)
+               ((r/Some nm)
+                (let* ((d0 (make-def (sx-sym nm) "struct" 23 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
+                                     (form-text s f) "" doc cont nil))
+                       (fields (struct-fields s (cdr (cdr kids)) (sx-sym nm) doc cont nil))
+                       (d (make-def (def-name d0) "struct" 23 (def-s d0) (def-e d0) (def-ns d0) (def-ne d0) (def-sig d0)
+                                    "" doc cont fields)))
+                  (ix-add ix d (struct-derived d fields nil))))))
+            ((equal head "data")
+             (match (name-node nmx)
+               ((r/None) ix)
+               ((r/Some nm)
+                (let ((ctors (data-ctors s (cdr (cdr kids)) doc cont nil)))
+                  (ix-add ix (make-def (sx-sym nm) "data" 10 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
+                                       (form-text s f) "" doc cont ctors)
+                          ctors)))))
+            ((equal head "type")
+             (match (name-node nmx)
+               ((r/None) ix)
+               ((r/Some nm)
+                (ix-add ix (make-def (sx-sym nm) "type" 26 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
+                                     (form-text s f) "" doc cont nil)
+                        nil))))
+            ((equal head "export-c")
+             (match nmx
+               ((SStr ss se cname)
+                (make-ix (cons (make-def cname "export-c" 12 (sx-start f) (sx-end f) ss se (form-text s f) "" doc cont nil)
+                               (ix-defs ix))
+                         (ix-names ix) (ix-imps ix) (ix-exports ix) (ix-mod ix)))
+               (_ ix)))
+            ((equal head "import")
+             (if (not (sx-sym-p nmx))
+               ix
+               (let* ((m (sx-sym nmx))
+                      (opts (import-opts (cdr (cdr kids)) "" nil))
+                      (imp (make-imp m (car opts) (cdr opts) (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx)))
+                      (d (make-def m "import" 2 (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx) (form-text s f) "" doc
+                                   cont nil)))
+                 (make-ix (cons d (ix-defs ix)) (ix-names ix) (cons imp (ix-imps ix)) (ix-exports ix) (ix-mod ix)))))
+            ((equal head "export")
+             (make-ix (ix-defs ix) (ix-names ix) (ix-imps ix) (append (reverse (map-syms (cdr kids) nil)) (ix-exports ix))
+                      (ix-mod ix)))
+            ((and (equal head "module") (sx-sym-p nmx) (fx= (len cont) 0))
+             (let* ((m (sx-sym nmx))
+                    (inner (index-seq s ls (cdr (cdr kids)) (sx-end nmx) m
+                                        (make-ix nil (ix-names ix) (ix-imps ix) (ix-exports ix) m)))
+                    (d (make-def m "module" 2 (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx) (cat "(module " m ")")
+                                 "" doc "" (reverse (ix-defs inner)))))
+               (make-ix (cons d (ix-defs ix)) (ix-names inner) (ix-imps inner) (ix-exports inner) m)))
+            (t ix))))))
+
+  ;; Indexes a sequence of sibling forms; each docblock search stops at the previous sibling's end.
+  (def- index-seq ((s str) (ls (vec i64)) (forms (list Sx)) (prev i64) (cont str) (ix Ix)) -> Ix
+    (if (null forms)
+      ix
+      (index-seq s ls (cdr forms) (sx-end (car forms)) cont (index-form s ls (car forms) prev cont ix))))
+
+  ;; Disagreement between the reader and try-parse-lisp ("" when they agree on errors and the form count).
+  (def- agreement ((rd Rd) (tp (pair i64 str))) -> str
+    (cond
+      ((and (fx= (car tp) -1) (fx= (len (rd-err rd)) 0)) (cat "try-parse-lisp reports '" (cdr tp) "' but alien-lsp read no error"))
+      ((and (fx>= (car tp) 0) (fx> (len (rd-err rd)) 0)) (cat "alien-lsp read '" (rd-err rd) "' but try-parse-lisp accepts the source"))
+      ((and (fx>= (car tp) 0) (not (fx= (car tp) (length (rd-forms rd)))))
+       (cat "try-parse-lisp reads " (str (car tp)) " forms, alien-lsp reads " (str (length (rd-forms rd)))))
+      (t "")))
+
+  ;; Indexes source text with precomputed line starts; the error message is try-parse-lisp's when it fails.
+  (def- index-text-ls ((s str) (ls (vec i64))) -> Index
+    (let* ((rd (read-source s))
+           (tp (tpl-count s))
+           (ix (index-seq s ls (rd-forms rd) 0 "" (make-ix nil (map) nil nil "")))
+           (err (if (fx< (car tp) 0) (cdr tp) (rd-err rd))))
+      (make-index (reverse (ix-defs ix)) (ix-names ix) (reverse (ix-imps ix)) (reverse (ix-exports ix)) (ix-mod ix)
+                  (rd-toks rd) (rd-forms rd) err (if (fx> (len err) 0) (max-i (rd-err-at rd) 0) -1)
+                  (agreement rd tp) (length (rd-forms rd)))))
+
+  ;; Indexes Alien source text.
+  (def index-source ((s str)) -> Index
+    (index-text-ls s (line-starts s)))
+
+  ;; Definition named name in an index.
+  (def index-lookup ((idx Index) (name str)) -> (r/Option Def)
+    (if (has (index-names idx) name) (r/Some (get-or (index-names idx) name (make-def "" "" 0 0 0 0 0 "" "" "" "" nil))) (r/None)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Builtin and keyword documentation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Embedded docs (name|signature|capability|description per line; an empty capability marks a keyword), used
+  ;; until the shell supplies docs/api-reference.md.
+  (def- core-table () -> str
+    "def|(def name (params...) [-> T] [!caps...] body...)||Top-level public function, pure unless it declares effects.
+def-|(def- name (params...) [-> T] [!caps...] body...)||Module-private helper (closed-world guard elision, unboxed f64 calls, -O2 BCE).
+defun|(defun name (params...) body...)||Long-form alias of def.
+defun-local|(defun-local name (params...) body...)||Long-form alias of def-.
+defmacro|(defmacro name (params...) body...)||Staged hygienic macro, expanded in a capability-free sandbox.
+struct|(struct Name (field Type) ...)||Immutable record generating make-name, name-p, name-field and name-with-field.
+data|(data Name (Ctor (field Type) ...) ...)||Algebraic data type, matched exhaustively with match.
+type|(type Alias Target)||Zero-cost type alias; (type (Alias a) Target) is parameterized.
+module|(module name (export ...) forms...)||Module declaration with explicit exports.
+export|(export name ...)||Names a module makes visible to importers.
+import|(import mod [:as alias] [:only (names...)])||Imports a module found next to the entry file or under --lib-dir.
+let|(let ((x e) ...) body...)||Parallel lexical bindings.
+let*|(let* ((x e) ...) body...)||Sequential lexical bindings.
+if|(if test then [else])||Conditional; only nil is false.
+cond|(cond (test body...) ... (t default...))||Multi-branch conditional evaluated top to bottom.
+case|(case expr (key body...) ... (else default...))||Multi-way dispatch compiled to jump tables.
+and|(and e ...)||Short-circuit conjunction returning the deciding value.
+or|(or e ...)||Short-circuit disjunction returning the deciding value.
+progn|(progn e ...)||Evaluates in order and returns the last value.
+lambda|(lambda (params...) [-> T] body...)||First-class lexical closure.
+match|(match expr (pattern [:when guard] body...) ...)||Pattern match over ADTs, pairs, vectors and literals with exhaustiveness checks.
+bind|(bind (a b ...) producer body...)||Destructures multiple return values.
+mv-let|(mv-let (a b ...) producer body...)||Alias of bind.
+values|(values v ...)||Returns multiple values.
+->>|(->> x form ...)||Thread-last pipeline.
+quote|(quote x)||Unevaluated datum, also written 'x.
+catch-return|(catch-return body...)||Block that return-val exits early.
+return-val|(return-val expr)||Leaves the enclosing catch-return with a value.
+with-arena|(with-arena body...)||Scoped pure bump arena for short-lived allocations.
+par-let|(par-let ((x e) ...) body...)||Evaluates pure bindings in parallel.
+future|(future expr)||Starts a pure asynchronous computation.
+requires|(requires pred)||Contract precondition.
+ensures|(ensures pred)||Contract postcondition.
+decreases|(decreases measure)||Termination measure.
+extern-c|(extern-c name \"c_symbol\" (params...) -> T)||Binds a C-ABI function (requires !ffi).
+export-c|(export-c \"c_symbol\" name (params...) -> T)||Exports an Alien function under a C symbol.
+t|t|pure|The true value.
+nil|nil|pure|The empty list and the false value.
+len|(len x)|pure|Length of a string (bytes), vector, map, list or packed vector.
+at|(at coll idx)|pure|Indexed read on a string (byte), vec, tuple, struct or list; negative indices count from the end.
+put|(put coll k v)|pure|Functional update of a map, vec, tuple or struct.
+get|(get m key)|pure|Map lookup, nil when absent.
+has|(has m key)|pure|True when the map holds key.
+del|(del m key)|pure|The map without key.
+str|(str x)|pure|Converts a value to a string.
+sym|(sym x)|pure|Interns a string as a symbol (ASCII lowercase folding).
+int|(int x)|pure|Converts or parses to an exact integer.
+cat|(cat s ...)|pure|Concatenates strings.
+sub|(sub s start end)|pure|Substring by byte offsets.
+byte|(byte s idx)|pure|Byte value at idx.
+cons|(cons a d)|pure|Pair constructor.
+car|(car p)|pure|First element of a pair.
+cdr|(cdr p)|pure|Rest of a pair.
+cadr|(cadr p)|pure|Second element of a list.
+cddr|(cddr p)|pure|List without its first two elements.
+list|(list x ...)|pure|Builds a proper list.
+append|(append xs ...)|pure|Concatenates lists.
+reverse|(reverse xs)|pure|Reversed list.
+length|(length xs)|pure|Number of list elements.
+nth|(nth i xs)|pure|Element i of a list.
+assoc|(assoc key alist)|pure|First pair of an association list whose car equals key.
+member|(member item xs)|pure|Tail of xs starting at item, or nil.
++|(+ x ...)|pure|Exact or f64 addition.
+-|(- x y ...)|pure|Subtraction or negation.
+*|(* x ...)|pure|Multiplication.
+/|(/ a b)|pure|Division.
+mod|(mod a b)|pure|Modulus.
+<|(< a b)|pure|Numeric less-than.
+>|(> a b)|pure|Numeric greater-than.
+<=|(<= a b)|pure|Numeric less-or-equal.
+>=|(>= a b)|pure|Numeric greater-or-equal.
+=|(= a b)|pure|Numeric equality.
+null|(null x)|pure|True for nil.
+not|(not x)|pure|Logical negation.
+pairp|(pairp x)|pure|True for a cons pair.
+symbolp|(symbolp x)|pure|True for a symbol.
+stringp|(stringp x)|pure|True for a string.
+numberp|(numberp x)|pure|True for a number.
+eq|(eq a b)|pure|Identity equality (fixnums, symbols, nil, t).
+equal|(equal a b)|pure|Deep structural equality; use it for strings and compound values.
+funcall|(funcall f arg ...)|pure|Calls a closure or builtin.
+apply|(apply f a ... xs)|pure|Calls f with leading arguments plus the list xs.
+parse-lisp|(parse-lisp src)|pure|Parses source text into a list of S-expressions, raising on malformed input.
+try-parse-lisp|(try-parse-lisp src)|pure|Non-raising parser returning #(ok forms) or #(err msg).
+format-sexp|(format-sexp x)|pure|Prints a value as a round-trippable S-expression.
+read-file|(read-file path)|!fs-ro|Reads a file as a string.
+write-file|(write-file path str)|!fs|Writes a string to a file.
+read-line|(read-line)|!io|Reads one line from stdin, nil at end of input.
+print|(print x ...)|!io|Prints values to stdout.
+print-err|(print-err x ...)|!io|Prints values to stderr.
+write-stdout|(write-stdout s)|!io|Writes raw bytes to stdout.
+error|(error msg ...)|pure|Raises a LispError.
+xa-try|(xa-try thunk)|!try|Runs a thunk, returning #(ok val) or #(err msg).
+vec|(vec x ...)|pure|Builds a flat vector or tuple.
+vecp|(vecp x)|pure|True for a flat vector.
+map|(map k1 v1 ...)|pure|Builds an immutable HAMT map.
+mapp|(mapp x)|pure|True for a map.
+map-keys|(map-keys m)|pure|Keys of a map in canonical order.
+get-or|(get-or m k default)|pure|Map lookup with a default.
+vec-get-or|(vec-get-or v i default)|pure|Vector read with a default for out-of-range indices.
+list-head-or|(list-head-or xs default)|pure|First element of a list or default.
+string-find|(string-find s needle start)|pure|Byte index of needle at or after start, or -1.
+string-join|(string-join xs sep)|pure|Joins a list of strings with a separator.
+string-eq-at|(string-eq-at s offset lit)|pure|True when lit occurs in s at offset.
+string-downcase|(string-downcase s)|pure|ASCII lowercase copy of s.
+bytes-byte|(bytes-byte n)|pure|One-byte string.
+bytes-concat|(bytes-concat xs)|pure|Concatenates a list of strings.
+bytes-find-byte|(bytes-find-byte s idx byte)|pure|Index of the next byte at or after idx, or -1.
+bytes-skip-ws|(bytes-skip-ws s idx)|pure|Index after ASCII whitespace.
+bytes-scan-atom|(bytes-scan-atom s idx)|pure|Index of the next S-expression delimiter.
+fx+|(fx+ a b)|pure|Unchecked fixnum addition.
+fx-|(fx- a b)|pure|Unchecked fixnum subtraction.
+fx*|(fx* a b)|pure|Unchecked fixnum multiplication.
+fx<|(fx< a b)|pure|Fixnum less-than.
+fx>|(fx> a b)|pure|Fixnum greater-than.
+fx<=|(fx<= a b)|pure|Fixnum less-or-equal.
+fx>=|(fx>= a b)|pure|Fixnum greater-or-equal.
+fx=|(fx= a b)|pure|Fixnum equality.
+f64|(f64 x)|pure|Converts to f64.
+pmap-vec|(pmap-vec f v)|pure|Parallel map over a vector.
+pfold|(pfold f c e xs)|pure|Parallel fold.
+spawn|(spawn fn args-list)|!actors|Starts an actor.
+send|(send p msg)|!actors|Sends a message to an actor.
+recv|(recv)|!actors|Receives the next actor message.
+sys-argv|(sys-argv)|!io|Process argv as a list of strings.
+sys-exec|(sys-exec argv-list stdin-str)|!exec|Runs a program and returns (exit-code stdout stderr).
+sha256|(sha256 s)|pure|SHA-256 digest.")
+
+  ;; Splits one row of the embedded table into a doc entry.
+  (def- core-row ((line str)) -> (r/Option BDoc)
+    (let* ((a (string-find line "|" 1))
+           (b (if (fx< a 0) -1 (string-find line "|" (fx+ a 1))))
+           (c (if (fx< b 0) -1 (string-find line "|" (fx+ b 1)))))
+      (if (fx< c 0)
+        (r/None)
+        (let ((cap (sub line (fx+ b 1) c)))
+          (r/Some (make-bdoc (sub line 0 a) (sub line (fx+ a 1) b) cap (sub line (fx+ c 1) (len line))
+                             (if (fx= (len cap) 0) "keyword" "builtin")))))))
+
+  ;; Doc entries of a list of table rows.
+  (def- core-rows ((lines (list str)) (acc (list BDoc))) -> (list BDoc)
+    (if (null lines)
+      (reverse acc)
+      (core-rows (cdr lines) (match (core-row (car lines)) ((r/Some d) (cons d acc)) (_ acc)))))
+
+  ;; Embedded builtin and keyword docs.
+  (def core-bdocs () -> (list BDoc)
+    (core-rows (split-lf (core-table)) nil))
+
+  ;; Copy of s with markdown links [text](url) reduced to text.
+  (def- strip-links ((s str)) -> str
+    (strip-links-loop s 0 (len s) nil))
+
+  ;; Copies s from i, dropping link targets.
+  (def- strip-links-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (let* ((o (string-find s "[" i))
+           (m (if (fx< o 0) -1 (string-find s "](" o)))
+           (c (if (fx< m 0) -1 (string-find s ")" m))))
+      (if (or (fx< o 0) (fx< m 0) (fx< c 0))
+        (cat-rev (cons (sub s i n) acc))
+        (strip-links-loop s (fx+ c 1) n (cons (sub s (fx+ o 1) m) (cons (sub s i o) acc))))))
+
+  ;; s without backticks.
+  (def- strip-ticks ((s str)) -> str
+    (string-join (split-on s "`" 0 nil) ""))
+
+  ;; Splits s on every occurrence of sep.
+  (def- split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((k (string-find s sep i)))
+      (if (fx< k 0) (reverse (cons (sub s i (len s)) acc)) (split-on s sep (fx+ k (len sep)) (cons (sub s i k) acc)))))
+
+  ;; Doc entry of one api-reference table row "| [`name`](link) | `(sig)` | `cap` | description |".
+  (def- api-row ((line str)) -> (r/Option BDoc)
+    (let* ((cells (split-on line " | " 0 nil))
+           (c0 (car cells))
+           (a (string-find c0 "[`" 0))
+           (b (if (fx< a 0) -1 (string-find c0 "`]" (fx+ a 2)))))
+      (if (or (fx< b 0) (fx< (length cells) 4))
+        (r/None)
+        (let* ((desc (trim (string-join (cdr (cdr (cdr cells))) " | ")))
+               (d1 (if (ends-with desc " |") (sub desc 0 (fx- (len desc) 2)) desc))
+               (d2 (if (ends-with d1 "|") (sub d1 0 (fx- (len d1) 1)) d1)))
+          (r/Some (make-bdoc (sub c0 (fx+ a 2) b) (strip-ticks (trim (car (cdr cells))))
+                             (strip-ticks (trim (car (cdr (cdr cells))))) (strip-links (trim d2)) "builtin"))))))
+
+  ;; Builtin docs of docs/api-reference.md: table rows up to the first library section.
+  (def parse-api-docs ((text str)) -> (list BDoc)
+    (api-lines (split-lf text) nil))
+
+  ;; Collects table rows until a "## " heading that names a lib/ module.
+  (def- api-lines ((lines (list str)) (acc (list BDoc))) -> (list BDoc)
+    (if (null lines)
+      (reverse acc)
+      (let ((ln (strip-cr (car lines))))
+        (cond
+          ((and (starts-with ln "## ") (has-sub ln "lib/")) (reverse acc))
+          ((starts-with ln "| [`") (api-lines (cdr lines) (match (api-row ln) ((r/Some d) (cons d acc)) (_ acc))))
+          (t (api-lines (cdr lines) acc))))))
+
+  ;; Adds doc entries to a table; keywords keep their embedded entry.
+  (def- bdocs-put ((m (map str BDoc)) (ds (list BDoc))) -> (map str BDoc)
+    (cond
+      ((null ds) m)
+      ((match (r/map-get-opt m (bdoc-name (car ds))) ((r/Some old) (equal (bdoc-kind old) "keyword")) (_ nil))
+       (bdocs-put m (cdr ds)))
+      (t (bdocs-put (put m (bdoc-name (car ds)) (car ds)) (cdr ds)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Server state helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
+  (def server-new () -> Server
+    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
+
+  ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
+  (def server-state ((srv Server)) -> i64
+    (server-st srv))
+
+  ;; Number of open documents.
+  (def server-doc-count ((srv Server)) -> i64
+    (len (server-docs srv)))
+
+  ;; Text of an open document, or nil.
+  (def server-doc-text ((srv Server) (uri str)) -> (? str)
+    (match (r/map-get-opt (server-docs srv) uri)
+      ((r/Some d) (doc-text d))
+      (_ nil)))
+
+  ;; Server whose builtin docs are extended by docs/api-reference.md text.
+  (def server-with-api-docs ((srv Server) (text str)) -> Server
+    (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))))
+
+  ;; Server with an imported module indexed from its file text (path is absolute).
+  (def server-add-module ((srv Server) (m str) (p str) (text str)) -> Server
+    (let ((ls (line-starts text)))
+      (server-with-missing (server-with-mods srv (put (server-mods srv) m (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
+                           (del (server-missing srv) m))))
+
+  ;; Server remembering that a module could not be found (no further load commands for it).
+  (def server-missing-module ((srv Server) (m str)) -> Server
+    (server-with-missing srv (put (server-missing srv) m t)))
+
+  ;; Open document by URI.
+  (def- doc-get ((srv Server) (uri str)) -> (r/Option Doc)
+    (r/map-get-opt (server-docs srv) uri))
+
+  ;; Owner key of a document's definitions: its declared module, else its URI.
+  (def- doc-owner ((d Doc)) -> str
+    (let ((m (index-mod (doc-idx d)))) (if (fx> (len m) 0) m (doc-uri d))))
+
+  ;; Open document declaring module m, as a module view.
+  (def- open-module ((srv Server) (m str) (uris (list str))) -> (r/Option Lmod)
+    (if (null uris)
+      (r/None)
+      (match (doc-get srv (car uris))
+        ((r/Some d)
+         (if (equal (index-mod (doc-idx d)) m)
+           (r/Some (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d)))
+           (open-module srv m (cdr uris))))
+        (_ (open-module srv m (cdr uris))))))
+
+  ;; Module m: an open document declaring it, else the copy loaded from disk.
+  (def- find-module ((srv Server) (m str)) -> (r/Option Lmod)
+    (match (open-module srv m (map-keys (server-docs srv)))
+      ((r/Some x) (r/Some x))
+      (_ (r/map-get-opt (server-mods srv) m))))
+
+  ;; Document view of a loaded module (for reference scans).
+  (def- lmod-doc ((m Lmod)) -> Doc
+    (make-doc (lmod-uri m) "" 0 (lmod-text m) (lmod-ls m) (lmod-idx m) nil nil))
+
+  ;; Text and line starts of a known file by URI: an open document, else a loaded module.
+  (def- text-of ((srv Server) (uri str)) -> (r/Option (pair str (vec i64)))
+    (match (doc-get srv uri)
+      ((r/Some d) (r/Some (cons (doc-text d) (doc-ls d))))
+      (_ (mod-text-of (server-mods srv) (map-keys (server-mods srv)) uri))))
+
+  ;; Loaded module text by URI.
+  (def- mod-text-of ((mods (map str Lmod)) (ks (list str)) (uri str)) -> (r/Option (pair str (vec i64)))
+    (if (null ks)
+      (r/None)
+      (match (r/map-get-opt mods (car ks))
+        ((r/Some m) (if (equal (lmod-uri m) uri) (r/Some (cons (lmod-text m) (lmod-ls m))) (mod-text-of mods (cdr ks) uri)))
+        (_ (mod-text-of mods (cdr ks) uri)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSON-RPC and LSP message builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Success response body.
+  (def- response ((id Json) (result Json)) -> str
+    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "id" id) (kv "result" result)))))
+
+  ;; Error response body (id null when the request id is unknown).
+  (def error-response ((id Json) (code i64) (msg str)) -> str
+    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "id" id)
+                           (kv "error" (jo (list (kv "code" (JInt code)) (kv "message" (JStr msg)))))))))
+
+  ;; Notification body.
+  (def- notification ((method str) (params Json)) -> str
+    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "method" (JStr method)) (kv "params" params)))))
+
+  ;; Best-effort id of a raw request body (null when unparsable or invalid), for internal-error replies.
+  (def request-id ((body str)) -> Json
+    (match (json-parse body)
+      ((r/Ok j)
+       (match (jget j "id")
+         ((r/Some (JStr x)) (JStr x))
+         ((r/Some (JInt x)) (JInt x))
+         ((r/Some (JNum x)) (JNum x))
+         (_ (JNull))))
+      (_ (JNull))))
+
+  ;; LSP Position object.
+  (def- pos-json ((p (pair i64 i64))) -> Json
+    (jo (list (kv "line" (JInt (car p))) (kv "character" (JInt (cdr p))))))
+
+  ;; LSP Range object for bytes [a, b) of text.
+  (def- range-json ((text str) (ls (vec i64)) (a i64) (b i64) (enc i64)) -> Json
+    (jo (list (kv "start" (pos-json (offset-to-pos text ls a enc))) (kv "end" (pos-json (offset-to-pos text ls b enc))))))
+
+  ;; LSP Location of bytes [a, b) in a known file, or null.
+  (def- loc-json ((srv Server) (uri str) (a i64) (b i64)) -> Json
+    (match (text-of srv uri)
+      ((r/Some tl) (jo (list (kv "uri" (JStr uri)) (kv "range" (range-json (car tl) (cdr tl) a b (server-enc srv))))))
+      (_ (JNull))))
+
+  ;; Markdown content object.
+  (def- markdown ((md str)) -> Json
+    (jo (list (kv "kind" (JStr "markdown")) (kv "value" (JStr md)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Symbol resolution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Index of the first token ending after off.
+  (def- tok-bs ((v (vec Tok)) (off i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx> (tok-e (at v mid)) off) (tok-bs v off lo mid) (tok-bs v off (fx+ mid 1) hi)))))
+
+  ;; Symbol token containing off, or ending exactly at off.
+  (def- tok-at ((toks (vec Tok)) (off i64)) -> (r/Option Tok)
+    (let* ((n (len toks))
+           (k (tok-bs toks off 0 n)))
+      (cond
+        ((and (fx< k n) (fx<= (tok-s (at toks k)) off)) (r/Some (at toks k)))
+        ((and (fx> k 0) (fx= (tok-e (at toks (fx- k 1))) off)) (r/Some (at toks (fx- k 1))))
+        (t (r/None)))))
+
+  ;; Top-level form spanning off.
+  (def- form-at ((forms (list Sx)) (off i64)) -> (r/Option Sx)
+    (cond
+      ((null forms) (r/None))
+      ((and (fx<= (sx-start (car forms)) off) (fx<= off (sx-end (car forms)))) (r/Some (car forms)))
+      ((fx> (sx-start (car forms)) off) (r/None))
+      (t (form-at (cdr forms) off))))
+
+  ;; Binding name node of a parameter or binding spec: x, or the head of (x Type ...).
+  (def- binder-node ((p Sx)) -> (r/Option Sx)
+    (cond
+      ((sx-sym-p p) (r/Some p))
+      ((and (sx-list-p p) (not (null (sx-kids p))) (sx-sym-p (car (sx-kids p))))
+       (r/Some (car (sx-kids p))))
+      (t (r/None))))
+
+  ;; No binder found.
+  (def- lb-none () -> LB
+    (make-lb nil -1 -1 -1 -1 ""))
+
+  ;; True when off falls inside node x.
+  (def- inside-p ((x Sx) (off i64)) -> bool
+    (and (fx>= off (sx-start x)) (fx<= off (sx-end x))))
+
+  ;; True for a lambda-list marker such as &rest (not a binder).
+  (def- marker-p ((x Sx)) -> bool
+    (let ((t0 (sx-sym x))) (and (fx> (len t0) 0) (fx= (byte t0 0) 38))))
+
+  ;; Parameter named name in a parameter list (scope is the binding form).
+  (def- params-bind ((ps (list Sx)) (name str) (scope Sx) (what str) (best LB)) -> LB
+    (if (null ps)
+      best
+      (match (if (marker-p (car ps)) (r/None) (binder-node (car ps)))
+        ((r/Some b)
+         (if (equal (sx-sym b) name)
+           (make-lb t (sx-start b) (sx-end b) (sx-start scope) (sx-end scope) what)
+           (params-bind (cdr ps) name scope what best)))
+        (_ (params-bind (cdr ps) name scope what best)))))
+
+  ;; Let binding named name visible at off (let: in the body; let*: after its own binding), or the binder itself.
+  (def- let-bind ((xs (list Sx)) (bend i64) (name str) (scope Sx) (off i64) (seq bool) (best LB)) -> LB
+    (if (null xs)
+      best
+      (let* ((b (car xs))
+             (bn (if (and (sx-list-p b) (not (null (sx-kids b)))) (binder-node (car (sx-kids b))) (r/None))))
+        (let-bind (cdr xs) bend name scope off seq
+          (match bn
+            ((r/Some nd)
+             (if (and (equal (sx-sym nd) name)
+                      (or (inside-p nd off) (if seq (fx>= off (sx-end b)) (fx>= off bend))))
+               (make-lb t (sx-start nd) (sx-end nd) (sx-start scope) (sx-end scope) "let binding")
+               best))
+            (_ best))))))
+
+  ;; Binder of name introduced by list node x (kids ks) and visible at off, else best.
+  (def- binder-here ((x Sx) (ks (list Sx)) (name str) (off i64) (best LB)) -> LB
+    (let ((head (if (null ks) "" (sx-sym (car ks))))
+          (n (length ks)))
+      (cond
+        ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
+                             (equal head "defmacro"))
+              (fx>= off (sx-start (car (cdr (cdr ks))))))
+         (params-bind (sx-kids (car (cdr (cdr ks)))) name x "parameter" best))
+        ((and (fx>= n 2) (equal head "lambda")) (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
+        ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+         (let ((bs (car (cdr ks))))
+           (let-bind (sx-kids bs) (sx-end bs) name x off (equal head "let*") best)))
+        ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let"))
+              (or (fx>= off (sx-end (car (cdr (cdr ks))))) (inside-p (car (cdr ks)) off)))
+         (params-bind (sx-kids (car (cdr ks))) name x "multiple-value binding" best))
+        (t best))))
+
+  ;; Innermost binder of name visible at off inside x (nesting walk capped at 256 levels).
+  (def- local-binder ((x Sx) (name str) (off i64) (depth i64) (best LB)) -> LB
+    (if (or (fx> depth 256) (not (inside-p x off)))
+      best
+      (match x
+        ((SList _ _ ks) (local-kids ks name off depth (binder-here x ks name off best)))
+        ((SVec _ _ ks) (local-kids ks name off depth best))
+        ((SQuote _ _ _ y) (local-binder y name off (fx+ depth 1) best))
+        (_ best))))
+
+  ;; Descends into the child spanning off.
+  (def- local-kids ((ks (list Sx)) (name str) (off i64) (depth i64) (best LB)) -> LB
+    (cond
+      ((null ks) best)
+      ((inside-p (car ks) off) (local-binder (car ks) name off (fx+ depth 1) best))
+      (t (local-kids (cdr ks) name off depth best))))
+
+  ;; Names bound by list node x that are visible at off.
+  (def- binders-here ((x Sx) (ks (list Sx)) (off i64) (acc (list str))) -> (list str)
+    (let ((head (if (null ks) "" (sx-sym (car ks))))
+          (n (length ks)))
+      (cond
+        ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
+                             (equal head "defmacro"))
+              (fx>= off (sx-start (car (cdr (cdr ks))))))
+         (binder-names (sx-kids (car (cdr (cdr ks)))) acc))
+        ((and (fx>= n 2) (equal head "lambda")) (binder-names (sx-kids (car (cdr ks))) acc))
+        ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+         (let ((bs (car (cdr ks))))
+           (let-names (sx-kids bs) (sx-end bs) off (equal head "let*") acc)))
+        ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")) (fx>= off (sx-end (car (cdr (cdr ks))))))
+         (binder-names (sx-kids (car (cdr ks))) acc))
+        (t acc))))
+
+  ;; Names of a parameter list.
+  (def- binder-names ((ps (list Sx)) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (binder-names (cdr ps) (match (if (marker-p (car ps)) (r/None) (binder-node (car ps))) ((r/Some b) (cons (sx-sym b) acc)) (_ acc)))))
+
+  ;; Let-bound names visible at off.
+  (def- let-names ((xs (list Sx)) (bend i64) (off i64) (seq bool) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let* ((b (car xs))
+             (vis (if seq (fx>= off (sx-end b)) (fx>= off bend))))
+        (let-names (cdr xs) bend off seq
+          (if (and vis (sx-list-p b) (not (null (sx-kids b))))
+            (match (binder-node (car (sx-kids b))) ((r/Some nd) (cons (sx-sym nd) acc)) (_ acc))
+            acc)))))
+
+  ;; Every local name visible at off inside x.
+  (def- locals-at ((x Sx) (off i64) (depth i64) (acc (list str))) -> (list str)
+    (if (or (fx> depth 256) (not (inside-p x off)))
+      acc
+      (match x
+        ((SList _ _ ks) (locals-kids ks off depth (binders-here x ks off acc)))
+        ((SVec _ _ ks) (locals-kids ks off depth acc))
+        ((SQuote _ _ _ y) (locals-at y off (fx+ depth 1) acc))
+        (_ acc))))
+
+  ;; Descends into the child spanning off, collecting locals.
+  (def- locals-kids ((ks (list Sx)) (off i64) (depth i64) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((inside-p (car ks) off) (locals-at (car ks) off (fx+ depth 1) acc))
+      (t (locals-kids (cdr ks) off depth acc))))
+
+  ;; Import of a document whose alias is a.
+  (def- imp-by-alias ((imps (list Imp)) (a str)) -> (r/Option Imp)
+    (cond
+      ((null imps) (r/None))
+      ((equal (imp-alias (car imps)) a) (r/Some (car imps)))
+      (t (imp-by-alias (cdr imps) a))))
+
+  ;; Import of module m.
+  (def- imp-by-mod ((imps (list Imp)) (m str)) -> (r/Option Imp)
+    (cond
+      ((null imps) (r/None))
+      ((equal (imp-mod (car imps)) m) (r/Some (car imps)))
+      (t (imp-by-mod (cdr imps) m))))
+
+  ;; Definition name in module m (loaded or open), as a resolution.
+  (def- module-def ((srv Server) (m str) (name str)) -> Res
+    (match (find-module srv m)
+      ((r/Some lm)
+       (match (index-lookup (lmod-idx lm) name)
+         ((r/Some d) (RDef d m (lmod-uri lm)))
+         (_ (RNone))))
+      (_ (RNone))))
+
+  ;; Resolves name through the unqualified imports (respecting :only lists).
+  (def- unqualified-def ((srv Server) (imps (list Imp)) (name str)) -> Res
+    (if (null imps)
+      (RNone)
+      (let ((im (car imps)))
+        (if (and (fx= (len (imp-alias im)) 0) (or (null (imp-only im)) (str-member name (imp-only im))))
+          (match (module-def srv (imp-mod im) name)
+            ((RNone) (unqualified-def srv (cdr imps) name))
+            (res res))
+          (unqualified-def srv (cdr imps) name)))))
+
+  ;; Resolution of a qualified alias/name symbol.
+  (def- resolve-qualified ((srv Server) (d Doc) (name str) (slash i64)) -> Res
+    (match (imp-by-alias (index-imps (doc-idx d)) (sub name 0 slash))
+      ((r/Some im) (module-def srv (imp-mod im) (sub name (fx+ slash 1) (len name))))
+      (_ (RNone))))
+
+  ;; Resolves the symbol name at offset off of document d: qualified import, local binder, document definition,
+  ;; unqualified import, imported module name, then builtin docs.
+  (def- resolve ((srv Server) (d Doc) (name str) (off i64)) -> Res
+    (let ((slash (string-find name "/" 0))
+          (idx (doc-idx d)))
+      (if (and (fx> slash 0) (fx< slash (fx- (len name) 1)))
+        (resolve-qualified srv d name slash)
+        (let ((lb (match (form-at (index-forms idx) off)
+                    ((r/Some f) (local-binder f name off 0 (lb-none)))
+                    (_ (lb-none)))))
+          (if (lb-found lb)
+            (RLocal lb name)
+            (match (index-lookup idx name)
+              ((r/Some df) (RDef df (doc-owner d) (doc-uri d)))
+              (_
+               (match (unqualified-def srv (index-imps idx) name)
+                 ((RNone)
+                  (match (imp-by-mod (index-imps idx) name)
+                    ((r/Some _) (RModule name (match (find-module srv name) ((r/Some lm) (lmod-uri lm)) (_ ""))))
+                    (_ (match (r/map-get-opt (server-bdocs srv) name)
+                         ((r/Some b) (RBuiltin b))
+                         (_ (RNone))))))
+                 (res res)))))))))
+
+  ;; Identity of a resolution for reference matching.
+  (def- res-key ((x Res)) -> str
+    (match x
+      ((RDef d owner _) (cat "def:" owner "#" (def-name d)))
+      ((RLocal lb nm) (cat "local:" (str (lb-s lb)) ":" nm))
+      ((RBuiltin b) (cat "builtin:" (bdoc-name b)))
+      ((RModule m _) (cat "module:" m))
+      ((RNone) "")))
+
+  ;; True for definition kinds that carry effects.
+  (def- fn-kind-p ((k str)) -> bool
+    (or (equal k "def") (equal k "def-") (equal k "defun") (equal k "defun-local") (equal k "extern-c")))
+
+  ;; Hover markdown of a resolution (empty when there is nothing to show).
+  (def- hover-md ((d Doc) (x Res)) -> str
+    (match x
+      ((RDef df owner uri)
+       (cat "```alien\n" (def-sig df) "\n```"
+            (if (fx> (len (def-doc df)) 0) (cat "\n\n" (def-doc df)) "")
+            (cond
+              ((not (fn-kind-p (def-kind df))) "")
+              ((fx> (len (def-eff df)) 0) (cat "\n\n*Effects:* `" (def-eff df) "`"))
+              (t "\n\n*Pure* (no effects)"))
+            (if (equal uri (doc-uri d)) "" (cat "\n\n*Defined in* `" owner "`"))))
+      ((RLocal lb nm) (cat "```alien\n" nm "\n```\n\nLocal " (lb-what lb)))
+      ((RBuiltin b)
+       (cat "```alien\n" (bdoc-sig b) "\n```\n\n"
+            (if (equal (bdoc-kind b) "keyword") "Special form. " (cat "Builtin, `" (bdoc-cap b) "`. "))
+            (bdoc-desc b)))
+      ((RModule m uri) (cat "Module `" m "`" (if (fx> (len uri) 0) (cat "\n\n" uri) "")))
+      ((RNone) "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diagnostics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reader diagnostics of an index: the syntax error (try-parse-lisp message) and any reader disagreement.
+  (def- syntax-diags ((text str) (idx Index)) -> (list Diag)
+    (let* ((n (len text))
+           (e (index-err-at idx))
+           (d1 (if (fx> (len (index-err idx)) 0)
+                 (list (make-diag e (min-i (fx+ e 1) n) 1 "alien-reader" "syntax" (index-err idx)))
+                 nil)))
+      (if (fx> (len (index-agree idx)) 0)
+        (cons (make-diag 0 0 2 "alien-lsp" "reader-disagreement" (index-agree idx)) d1)
+        d1)))
+
+  ;; First line of s.
+  (def- first-line ((s str)) -> str
+    (let ((k (bytes-find-byte s 0 10)))
+      (strip-cr (if (fx< k 0) s (sub s 0 k)))))
+
+  ;; Last line of s that starts with "{" (the CLI's --json summary), or "".
+  (def- json-line ((lines (list str)) (best str)) -> str
+    (cond
+      ((null lines) best)
+      ((starts-with (car lines) "{") (json-line (cdr lines) (strip-cr (car lines))))
+      (t (json-line (cdr lines) best))))
+
+  ;; First token whose text is name.
+  (def- tok-named ((toks (vec Tok)) (name str) (i i64)) -> (r/Option Tok)
+    (cond
+      ((fx>= i (len toks)) (r/None))
+      ((equal (tok-text (at toks i)) name) (r/Some (at toks i)))
+      (t (tok-named toks name (fx+ i 1)))))
+
+  ;; Text between the first occurrence of open and the following close in s, or "".
+  (def- between ((s str) (open str) (close str)) -> str
+    (let* ((a (string-find s open 0))
+           (b (if (fx< a 0) -1 (string-find s close (fx+ a (len open))))))
+      (if (fx< b 0) "" (sub s (fx+ a (len open)) b))))
+
+  ;; Byte range a compiler error points at: the named function, an unbound symbol, a missing module's import, or
+  ;; the start of the file.
+  (def- error-range ((idx Index) (fname0 str) (msg str)) -> (pair i64 i64)
+    (let* ((m (index-mod idx))
+           (pfx (cat m "/"))
+           (fname1 (if (fx> (len fname0) 0) fname0 (between msg " in " ":")))
+           (fname (if (and (fx> (len m) 0) (starts-with fname1 pfx)) (sub fname1 (len pfx) (len fname1)) fname1)))
+      (match (if (fx> (len fname) 0) (index-lookup idx fname) (r/None))
+        ((r/Some d) (cons (def-ns d) (def-ne d)))
+        (_
+         (match (if (starts-with msg "Unbound variable: ") (tok-named (index-toks idx) (trim (sub msg 18 (len msg))) 0) (r/None))
+           ((r/Some tk) (cons (tok-s tk) (tok-e tk)))
+           (_
+            (match (imp-by-mod (index-imps idx) (between msg "module '" "'"))
+              ((r/Some im) (cons (imp-ns im) (imp-ne im)))
+              (_ (cons 0 0)))))))))
+
+  ;; Diagnostics of one compiler check (rc, stdout, stderr); tmp marks a check of an unsaved copy, whose
+  ;; "module not found" errors are artifacts of its location and are dropped.
+  (def- compiler-diags ((idx Index) (tmp bool) (rc i64) (out str) (err str)) -> (list Diag)
+    (let ((jl (json-line (split-lf out) "")))
+      (match (if (fx> (len jl) 0) (json-parse jl) (r/Err "no JSON summary"))
+        ((r/Ok j)
+         (if (jget-bool j "ok" nil)
+           nil
+           (let* ((msg (jget-str j "error" "alien check failed"))
+                  (rg (error-range idx (jget-str j "fn" "") msg)))
+             (if (and tmp (starts-with msg "Module error: module") (has-sub msg "not found"))
+               nil
+               (list (make-diag (car rg) (cdr rg) 1 "alien" (jget-str j "kind" "error") msg))))))
+        (_
+         (if (fx= rc 0)
+           nil
+           (list (make-diag 0 0 2 "alien" "check-failed"
+                            (cat "alien check exited with status " (str rc) ": "
+                                 (clip (first-line (if (fx> (len err) 0) err out)) 200)))))))))
+
+  ;; LSP Diagnostic object.
+  (def- diag-json ((text str) (ls (vec i64)) (enc i64) (dg Diag)) -> Json
+    (jo (append (list (kv "range" (range-json text ls (diag-s dg) (diag-e dg) enc)) (kv "severity" (JInt (diag-sev dg)))
+                      (kv "source" (JStr (diag-src dg))))
+                (if (fx> (len (diag-code dg)) 0) (list (kv "code" (JStr (diag-code dg)))) nil)
+                (list (kv "message" (JStr (diag-msg dg)))))))
+
+  ;; LSP Diagnostic objects of a list.
+  (def- diags-json ((text str) (ls (vec i64)) (enc i64) (ds (list Diag)) (acc (list Json))) -> (list Json)
+    (if (null ds) (reverse acc) (diags-json text ls enc (cdr ds) (cons (diag-json text ls enc (car ds)) acc))))
+
+  ;; textDocument/publishDiagnostics notification for a document (reader then compiler diagnostics).
+  (def- publish ((srv Server) (d Doc)) -> str
+    (notification "textDocument/publishDiagnostics"
+      (jo (list (kv "uri" (JStr (doc-uri d))) (kv "version" (JInt (doc-ver d)))
+                (kv "diagnostics" (JArr (diags-json (doc-text d) (doc-ls d) (server-enc srv) (append (doc-syn d) (doc-ext d)) nil)))))))
+
+  ;; Diagnostics array JSON for a source checked by the compiler (used by --oneshot-index and tests).
+  (def compiler-diag-json ((text str) (tmp bool) (rc i64) (out str) (err str)) -> str
+    (let* ((ls (line-starts text))
+           (idx (index-text-ls text ls)))
+      (json-encode (JArr (diags-json text ls 16 (append (syntax-diags text idx) (compiler-diags idx tmp rc out err)) nil)))))
+
+  ;; Command line of a compiler check: one --json line on stdout, typecheck and capability check, no binary.
+  (def check-argv ((alien str) (lib str) (file str) (strict bool) (caps str)) -> (list str)
+    (append (list alien "--json")
+            (if (fx> (len lib) 0) (list "--lib-dir" lib) nil)
+            (if strict (list "--strict-types") nil)
+            (if (fx> (len caps) 0) (list "--caps" caps) nil)
+            (list "--file" file "--emit-air" "--out" "/dev/null")))
+
+  ;; Command line of alien-fmt printing the formatted file to stdout.
+  (def fmt-argv ((fmt str) (file str)) -> (list str)
+    (list fmt "--" file))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Documents and lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Directory part of a path ("" without a slash).
+  (def- dir-of ((p str)) -> str
+    (let ((k (last-slash p (fx- (len p) 1))))
+      (cond
+        ((fx< k 0) "")
+        ((fx= k 0) "/")
+        (t (sub p 0 k)))))
+
+  ;; Index of the last '/' at or before i, or -1.
+  (def- last-slash ((p str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte p i) 47) i)
+      (t (last-slash p (fx- i 1)))))
+
+  ;; Builds an indexed document.
+  (def- new-doc ((uri str) (ver i64) (text str)) -> Doc
+    (let* ((ls (line-starts text))
+           (idx (index-text-ls text ls)))
+      (make-doc uri (match (uri-to-path uri) ((r/Ok p) p) (_ "")) ver text ls idx (syntax-diags text idx) nil)))
+
+  ;; Load commands for a document's imports that are neither loaded, open, known missing nor already queued.
+  (def- load-cmds ((srv Server) (d Doc) (imps (list Imp)) (seen (map str bool)) (acc (list Cmd))) -> (list Cmd)
+    (if (null imps)
+      (reverse acc)
+      (let ((m (imp-mod (car imps))))
+        (if (or (has seen m) (has (server-missing srv) m) (match (find-module srv m) ((r/Some _) t) (_ nil)))
+          (load-cmds srv d (cdr imps) seen acc)
+          (let ((rel (module-rel-path m)))
+            (if (null rel)
+              (load-cmds srv d (cdr imps) (put seen m t) acc)
+              (load-cmds srv d (cdr imps) (put seen m t) (cons (CLoad m rel (dir-of (doc-path d))) acc))))))))
+
+  ;; Stores a (re)indexed document, publishes its reader diagnostics and queues module loads and a compiler check.
+  (def- doc-updated ((srv Server) (d Doc) (check bool)) -> Step
+    (let* ((srv2 (server-with-docs srv (put (server-docs srv) (doc-uri d) d)))
+           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil)))
+      (make-step srv2 "" (list (publish srv2 d))
+                 (if check (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
+
+  ;; Step without output.
+  (def- st-none ((srv Server)) -> Step
+    (make-step srv "" nil nil))
+
+  ;; Step answering a request.
+  (def- st-resp ((srv Server) (id Json) (result Json)) -> Step
+    (make-step srv (response id result) nil nil))
+
+  ;; Step answering a request with an error.
+  (def- st-err ((srv Server) (id Json) (code i64) (msg str)) -> Step
+    (make-step srv (error-response id code msg) nil nil))
+
+  ;; Out of a step: the response (if any) followed by notifications.
+  (def- step-out ((st Step)) -> Out
+    (make-out (step-srv st) (if (fx= (len (step-resp st)) 0) (step-notes st) (cons (step-resp st) (step-notes st)))
+              (step-cmds st)))
+
+  ;; True for a JSON string.
+  (def- json-str-p ((o (r/Option Json))) -> bool
+    (match o
+      ((r/Some (JStr _)) t)
+      (_ nil)))
+
+  ;; True for a JSON integer.
+  (def- json-int-p ((o (r/Option Json))) -> bool
+    (match o
+      ((r/Some (JInt _)) t)
+      (_ nil)))
+
+  ;; Position encoding chosen from the client's general.positionEncodings: utf-8, else utf-32, else utf-16.
+  (def- choose-enc ((encs Json)) -> i64
+    (let ((xs (match encs ((JArr xs) xs) (_ nil))))
+      (cond
+        ((json-member-p xs "utf-8") 8)
+        ((json-member-p xs "utf-32") 32)
+        (t 16))))
+
+  ;; True when a JSON string equal to s occurs in xs.
+  (def- json-member-p ((xs (list Json)) (s str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((match (car xs) ((JStr x) (equal x s)) (_ nil)) t)
+      (t (json-member-p (cdr xs) s))))
+
+  ;; Name of a position encoding.
+  (def- enc-name ((enc i64)) -> str
+    (cond
+      ((fx= enc 8) "utf-8")
+      ((fx= enc 32) "utf-32")
+      (t "utf-16")))
+
+  ;; Workspace root path of initialize params (rootUri, rootPath, then the first workspace folder), or "".
+  (def- init-root ((p Json)) -> str
+    (let ((ru (jget-str p "rootUri" ""))
+          (rp (jget-str p "rootPath" ""))
+          (wf (match (jget p "workspaceFolders") ((r/Some (JArr xs)) (if (null xs) "" (jget-str (car xs) "uri" ""))) (_ ""))))
+      (match (uri-to-path ru)
+        ((r/Ok x) x)
+        (_ (if (and (starts-with rp "/") (not (has-sub rp (bytes-byte 0))))
+             (path/normalize-lexical rp)
+             (match (uri-to-path wf) ((r/Ok x) x) (_ "")))))))
+
+  ;; Capability list option kept only when it is a plain comma list of capability names starting with a letter.
+  (def- safe-caps ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx>= (byte s 0) 97) (fx<= (byte s 0) 122) (caps-chars-p s 0 (len s))) s ""))
+
+  ;; True when s[i..n) holds only lowercase letters, '-' and ','.
+  (def- caps-chars-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 44))) (caps-chars-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; InitializeResult with the server capabilities.
+  (def- init-result ((enc i64)) -> Json
+    (jo (list (kv "capabilities"
+                  (jo (list (kv "positionEncoding" (JStr (enc-name enc)))
+                            (kv "textDocumentSync" (jo (list (kv "openClose" (JBool t)) (kv "change" (JInt 1))
+                                                             (kv "save" (jo (list (kv "includeText" (JBool nil))))))))
+                            (kv "documentSymbolProvider" (JBool t))
+                            (kv "workspaceSymbolProvider" (JBool t))
+                            (kv "hoverProvider" (JBool t))
+                            (kv "definitionProvider" (JBool t))
+                            (kv "referencesProvider" (JBool t))
+                            (kv "completionProvider" (jo (list (kv "triggerCharacters" (JArr (list (JStr "/") (JStr "("))))
+                                                               (kv "resolveProvider" (JBool nil)))))
+                            (kv "documentFormattingProvider" (JBool t)))))
+              (kv "serverInfo" (jo (list (kv "name" (JStr "alien-lsp")) (kv "version" (JStr "0.1.0"))))))))
+
+  ;; initialize: negotiates the position encoding and records the root and initializationOptions.
+  (def- on-initialize ((srv Server) (id Json) (p Json)) -> Step
+    (let* ((enc (choose-enc (jmember (jmember (jmember p "capabilities") "general") "positionEncodings")))
+           (opts (jmember p "initializationOptions"))
+           (lib-opt (jget-str opts "libDir" ""))
+           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
+                              (if (and (starts-with lib-opt "/") (not (has-sub lib-opt (bytes-byte 0)))) lib-opt "")
+                              (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
+                              (jget-bool opts "checkOnChange" t))))
+      (st-resp srv2 id (init-result enc))))
+
+  ;; textDocument/didOpen.
+  (def- on-did-open ((srv Server) (p Json)) -> Step
+    (let* ((td (jmember p "textDocument"))
+           (uri (jget-str td "uri" "")))
+      (match (jget td "text")
+        ((r/Some (JStr text)) (if (fx= (len uri) 0) (st-none srv) (doc-updated srv (new-doc uri (jget-int td "version" 0) text) t)))
+        (_ (st-none srv)))))
+
+  ;; Byte offset of an LSP Position object in text.
+  (def- pos-of ((text str) (ls (vec i64)) (p Json) (enc i64)) -> i64
+    (pos-to-offset text ls (jget-int p "line" 0) (jget-int p "character" 0) enc))
+
+  ;; Applies contentChanges in order: a change with a range edits that span, one without replaces the text.
+  (def- apply-changes ((enc i64) (text str) (xs (list Json))) -> str
+    (if (null xs)
+      text
+      (let ((c (car xs)))
+        (match (jget c "text")
+          ((r/Some (JStr nt))
+           (match (jget c "range")
+             ((r/Some rg)
+              (let* ((ls (line-starts text))
+                     (a (pos-of text ls (jmember rg "start") enc))
+                     (b (pos-of text ls (jmember rg "end") enc)))
+                (apply-changes enc (cat (sub text 0 (min-i a b)) nt (sub text (max-i a b) (len text))) (cdr xs))))
+             (_ (apply-changes enc nt (cdr xs)))))
+          (_ (apply-changes enc text (cdr xs)))))))
+
+  ;; textDocument/didChange (full or incremental changes).
+  (def- on-did-change ((srv Server) (p Json)) -> Step
+    (let* ((td (jmember p "textDocument"))
+           (uri (jget-str td "uri" "")))
+      (match (doc-get srv uri)
+        ((r/Some d)
+         (let ((xs (match (jget p "contentChanges") ((r/Some (JArr xs)) xs) (_ nil))))
+           (doc-updated srv (new-doc uri (jget-int td "version" (fx+ (doc-ver d) 1)) (apply-changes (server-enc srv) (doc-text d) xs))
+                        (server-on-change srv))))
+        (_ (st-none srv)))))
+
+  ;; textDocument/didClose: forgets the document and clears its diagnostics.
+  (def- on-did-close ((srv Server) (p Json)) -> Step
+    (let ((uri (jget-str (jmember p "textDocument") "uri" "")))
+      (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
+                 (list (notification "textDocument/publishDiagnostics"
+                         (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
+                 nil)))
+
+  ;; textDocument/didSave: re-runs the compiler check.
+  (def- on-did-save ((srv Server) (p Json)) -> Step
+    (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+      ((r/Some d) (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))))
+      (_ (st-none srv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Requests
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when params carry textDocument.uri and an integer position.
+  (def- tdp-ok-p ((p Json)) -> bool
+    (let ((pos (jmember p "position")))
+      (and (json-str-p (jget (jmember p "textDocument") "uri")) (json-int-p (jget pos "line")) (json-int-p (jget pos "character")))))
+
+  ;; Open document and byte offset of TextDocumentPositionParams.
+  (def- doc-pos ((srv Server) (p Json)) -> (r/Option (pair Doc i64))
+    (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+      ((r/Some d) (r/Some (cons d (pos-of (doc-text d) (doc-ls d) (jmember p "position") (server-enc srv)))))
+      (_ (r/None))))
+
+  ;; Error step for missing position params.
+  (def- bad-tdp ((srv Server) (id Json)) -> Step
+    (st-err srv id -32602 "Invalid params: expected textDocument.uri and an integer position"))
+
+  ;; Symbol token and its resolution at a request position.
+  (def- res-at ((srv Server) (d Doc) (off i64)) -> (r/Option (pair Tok Res))
+    (match (tok-at (index-toks (doc-idx d)) off)
+      ((r/Some tk) (r/Some (cons tk (resolve srv d (tok-text tk) (tok-s tk)))))
+      (_ (r/None))))
+
+  ;; textDocument/hover: signature, docblock and effects of definitions, builtin docs, locals.
+  (def- on-hover ((srv Server) (id Json) (p Json)) -> Step
+    (if (not (tdp-ok-p p))
+      (bad-tdp srv id)
+      (match (doc-pos srv p)
+        ((r/Some dp)
+         (let ((d (car dp)))
+           (match (res-at srv d (cdr dp))
+             ((r/Some tr)
+              (let ((md (hover-md d (cdr tr)))
+                    (tk (car tr)))
+                (if (fx= (len md) 0)
+                  (st-resp srv id (JNull))
+                  (st-resp srv id (jo (list (kv "contents" (markdown md))
+                                            (kv "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))))))
+             (_ (st-resp srv id (JNull))))))
+        (_ (st-resp srv id (JNull))))))
+
+  ;; Location of a resolution's definition site, or null.
+  (def- res-location ((srv Server) (d Doc) (x Res)) -> Json
+    (match x
+      ((RDef df _ uri) (loc-json srv uri (def-ns df) (def-ne df)))
+      ((RLocal lb _) (loc-json srv (doc-uri d) (lb-s lb) (lb-e lb)))
+      ((RModule _ uri) (if (fx> (len uri) 0) (loc-json srv uri 0 0) (JNull)))
+      (_ (JNull))))
+
+  ;; textDocument/definition: current document, local binders and imported modules.
+  (def- on-definition ((srv Server) (id Json) (p Json)) -> Step
+    (if (not (tdp-ok-p p))
+      (bad-tdp srv id)
+      (match (doc-pos srv p)
+        ((r/Some dp)
+         (match (res-at srv (car dp) (cdr dp))
+           ((r/Some tr) (st-resp srv id (res-location srv (car dp) (cdr tr))))
+           (_ (st-resp srv id (JNull)))))
+        (_ (st-resp srv id (JNull))))))
+
+  ;; Locations of tokens in d (from index i) that resolve to key; locals only scan the binder's scope.
+  (def- refs-in ((srv Server) (d Doc) (key str) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Json))) -> (list Json)
+    (let ((toks (index-toks (doc-idx d))))
+      (if (fx>= i (len toks))
+        acc
+        (let ((tk (at toks i)))
+          (cond
+            ((fx> (tok-s tk) hi) acc)
+            ((and (fx>= (tok-s tk) lo)
+                  (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))
+                  (equal (res-key (resolve srv d (tok-text tk) (tok-s tk))) key))
+             (refs-in srv d key name qual lo hi (fx+ i 1)
+               (cons (jo (list (kv "uri" (JStr (doc-uri d))) (kv "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))
+                     acc)))
+            (t (refs-in srv d key name qual lo hi (fx+ i 1) acc)))))))
+
+  ;; References across every open document and loaded module (modules shadowed by an open document are skipped).
+  (def- refs-all ((srv Server) (docs (list Doc)) (key str) (name str) (acc (list Json))) -> (list Json)
+    (if (null docs)
+      acc
+      (refs-all srv (cdr docs) key name (refs-in srv (car docs) key name (cat "/" name) 0 (len (doc-text (car docs))) 0 acc))))
+
+  ;; Documents searched for references: open documents plus loaded modules that are not open.
+  (def- search-docs ((srv Server)) -> (list Doc)
+    (append (doc-list srv (map-keys (server-docs srv)) nil)
+            (mod-docs srv (map-keys (server-mods srv)) nil)))
+
+  ;; Open documents in URI order.
+  (def- doc-list ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
+    (if (null ks)
+      (reverse acc)
+      (doc-list srv (cdr ks) (match (doc-get srv (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
+
+  ;; Document views of loaded modules that are not open.
+  (def- mod-docs ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
+    (if (null ks)
+      (reverse acc)
+      (mod-docs srv (cdr ks)
+        (match (r/map-get-opt (server-mods srv) (car ks))
+          ((r/Some m) (if (match (open-module srv (car ks) (map-keys (server-docs srv))) ((r/Some _) t) (_ nil)) acc (cons (lmod-doc m) acc)))
+          (_ acc)))))
+
+  ;; Removes the location equal to decl (by URI and start) from locs.
+  (def- drop-decl ((locs (list Json)) (uri str) (start Json) (acc (list Json))) -> (list Json)
+    (cond
+      ((null locs) (reverse acc))
+      ((and (equal (jget-str (car locs) "uri" "") uri) (equal (json-encode (jmember (jmember (car locs) "range") "start")) (json-encode start)))
+       (drop-decl (cdr locs) uri start acc))
+      (t (drop-decl (cdr locs) uri start (cons (car locs) acc)))))
+
+  ;; textDocument/references.
+  (def- on-references ((srv Server) (id Json) (p Json)) -> Step
+    (if (not (tdp-ok-p p))
+      (bad-tdp srv id)
+      (match (doc-pos srv p)
+        ((r/Some dp)
+         (let ((d (car dp)))
+           (match (res-at srv d (cdr dp))
+             ((r/Some tr)
+              (let* ((x (cdr tr))
+                     (key (res-key x))
+                     (incl (jget-bool (jmember p "context") "includeDeclaration" t))
+                     (locs (match x
+                             ((RLocal lb nm) (reverse (refs-in srv d key nm (cat "/" nm) (lb-ss lb) (lb-se lb) 0 nil)))
+                             ((RDef df _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) nil)))
+                             ((RBuiltin b) (reverse (refs-all srv (doc-list srv (map-keys (server-docs srv)) nil) key (bdoc-name b) nil)))
+                             (_ nil)))
+                     (decl (res-location srv d x)))
+                (st-resp srv id (JArr (if (or incl (match decl ((JNull) t) (_ nil)))
+                                        locs
+                                        (drop-decl locs (jget-str decl "uri" "") (jmember (jmember decl "range") "start") nil))))))
+             (_ (st-resp srv id (JArr nil))))))
+        (_ (st-resp srv id (JArr nil))))))
+
+  ;; CompletionItemKind of a definition kind.
+  (def- completion-kind ((sk i64)) -> i64
+    (cond
+      ((fx= sk 12) 3)
+      ((fx= sk 23) 22)
+      ((fx= sk 10) 13)
+      ((fx= sk 22) 20)
+      ((fx= sk 9) 4)
+      ((fx= sk 8) 5)
+      ((fx= sk 6) 2)
+      ((fx= sk 26) 25)
+      ((fx= sk 2) 9)
+      (t 6)))
+
+  ;; True for bytes that end a symbol (reader delimiters).
+  (def- delim-byte-p ((b i64)) -> bool
+    (or (ws-byte-p b) (fx= b 34) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+  ;; Start of the symbol prefix that ends at off.
+  (def- prefix-start ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (not (delim-byte-p (byte s (fx- i 1))))) (prefix-start s (fx- i 1)) i))
+
+  ;; One completion candidate: label, kind, detail, documentation and sort group.
+  (struct Cand (label str) (kind i64) (detail str) (doc str) (group str))
+
+  ;; Adds a candidate when its label extends the prefix and is new.
+  (def- cand-add ((acc (pair (map str bool) (list Cand))) (pfx str) (c Cand)) -> (pair (map str bool) (list Cand))
+    (if (or (has (car acc) (cand-label c)) (not (starts-with (string-downcase (cand-label c)) pfx)))
+      acc
+      (cons (put (car acc) (cand-label c) t) (cons c (cdr acc)))))
+
+  ;; Local names as candidates.
+  (def- cands-locals ((xs (list str)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null xs) acc (cands-locals (cdr xs) pfx (cand-add acc pfx (make-cand (car xs) 6 "local" "" "0")))))
+
+  ;; Definitions as candidates, labelled with an optional qualifier.
+  (def- cands-defs ((ds (list Def)) (qual str) (group str) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null ds)
+      acc
+      (let ((d (car ds)))
+        (cands-defs (cdr ds) qual group pfx
+          (cand-add acc pfx (make-cand (cat qual (def-name d)) (completion-kind (def-sk d)) (clip (def-sig d) 200) (def-doc d) group))))))
+
+  ;; Definitions of a name table, in name order.
+  (def- names-defs ((m (map str Def)) (ks (list str)) (acc (list Def))) -> (list Def)
+    (if (null ks)
+      (reverse acc)
+      (names-defs m (cdr ks) (match (r/map-get-opt m (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
+
+  ;; Exported definitions of a module (every definition when it has no export list), restricted to only.
+  (def- module-exports ((lm Lmod) (only (list str))) -> (list Def)
+    (let* ((idx (lmod-idx lm))
+           (names (cond
+                    ((not (null only)) only)
+                    ((not (null (index-exports idx))) (index-exports idx))
+                    (t (map-keys (index-names idx))))))
+      (names-defs (index-names idx) names nil)))
+
+  ;; Candidates from every import of the document.
+  (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null imps)
+      acc
+      (let ((im (car imps)))
+        (cands-imports srv (cdr imps) pfx
+          (match (find-module srv (imp-mod im))
+            ((r/Some lm)
+             (if (fx> (len (imp-alias im)) 0)
+               (cands-defs (module-exports lm nil) (cat (imp-alias im) "/") "2" pfx acc)
+               (cands-defs (module-exports lm (imp-only im)) "" "2" pfx acc)))
+            (_ acc))))))
+
+  ;; Builtin and keyword docs as candidates.
+  (def- cands-bdocs ((m (map str BDoc)) (ks (list str)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null ks)
+      acc
+      (cands-bdocs m (cdr ks) pfx
+        (match (r/map-get-opt m (car ks))
+          ((r/Some b)
+           (cand-add acc pfx (make-cand (bdoc-name b) (if (equal (bdoc-kind b) "keyword") 14 3) (bdoc-sig b) (bdoc-desc b)
+                                        (if (equal (bdoc-kind b) "keyword") "4" "3"))))
+          (_ acc)))))
+
+  ;; CompletionItem objects (at most limit), replacing the prefix range.
+  (def- cand-items ((cs (list Cand)) (rg Json) (limit i64) (acc (list Json))) -> (list Json)
+    (if (or (null cs) (fx<= limit 0))
+      (reverse acc)
+      (let ((c (car cs)))
+        (cand-items (cdr cs) rg (fx- limit 1)
+          (cons (jo (append (list (kv "label" (JStr (cand-label c))) (kv "kind" (JInt (cand-kind c))) (kv "detail" (JStr (cand-detail c))))
+                            (if (fx> (len (cand-doc c)) 0) (list (kv "documentation" (markdown (cand-doc c)))) nil)
+                            (list (kv "sortText" (JStr (cat (cand-group c) (cand-label c))))
+                                  (kv "textEdit" (jo (list (kv "range" rg) (kv "newText" (JStr (cand-label c)))))))))
+                acc)))))
+
+  ;; textDocument/completion: locals, document definitions, imported definitions, builtins and keywords.
+  (def- on-completion ((srv Server) (id Json) (p Json)) -> Step
+    (if (not (tdp-ok-p p))
+      (bad-tdp srv id)
+      (match (doc-pos srv p)
+        ((r/Some dp)
+         (let* ((d (car dp))
+                (off (cdr dp))
+                (text (doc-text d))
+                (ps (prefix-start text off))
+                (pfx (string-downcase (sub text ps off)))
+                (idx (doc-idx d))
+                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f off 0 nil)) (_ nil)))
+                (acc0 (cons (map) nil))
+                (acc1 (cands-locals locals pfx acc0))
+                (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
+                (acc3 (cands-imports srv (index-imps idx) pfx acc2))
+                (acc4 (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))
+                (cs (reverse (cdr acc4)))
+                (limit 300))
+           (st-resp srv id (jo (list (kv "isIncomplete" (JBool (fx> (length cs) limit)))
+                                     (kv "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))))
+        (_ (st-resp srv id (jo (list (kv "isIncomplete" (JBool nil)) (kv "items" (JArr nil)))))))))
+
+  ;; DocumentSymbol of a definition and its children.
+  (def- doc-symbol ((text str) (ls (vec i64)) (enc i64) (d Def)) -> Json
+    (jo (append (list (kv "name" (JStr (def-name d))) (kv "detail" (JStr (clip (def-sig d) 200))) (kv "kind" (JInt (def-sk d)))
+                      (kv "range" (range-json text ls (def-s d) (def-e d) enc))
+                      (kv "selectionRange" (range-json text ls (def-ns d) (def-ne d) enc)))
+                (if (null (def-kids d)) nil (list (kv "children" (JArr (doc-symbols text ls enc (def-kids d) nil))))))))
+
+  ;; DocumentSymbols of definitions with non-empty names.
+  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (ds (list Def)) (acc (list Json))) -> (list Json)
+    (cond
+      ((null ds) (reverse acc))
+      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc (cdr ds) acc))
+      (t (doc-symbols text ls enc (cdr ds) (cons (doc-symbol text ls enc (car ds)) acc)))))
+
+  ;; textDocument/documentSymbol.
+  (def- on-doc-symbol ((srv Server) (id Json) (p Json)) -> Step
+    (if (not (json-str-p (jget (jmember p "textDocument") "uri")))
+      (st-err srv id -32602 "Invalid params: expected textDocument.uri")
+      (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+        ((r/Some d) (st-resp srv id (JArr (doc-symbols (doc-text d) (doc-ls d) (server-enc srv) (index-defs (doc-idx d)) nil))))
+        (_ (st-resp srv id (JNull))))))
+
+  ;; Flattens a definition tree (children after parents), skipping imports.
+  (def- flat-defs ((ds (list Def)) (acc (list Def))) -> (list Def)
+    (cond
+      ((null ds) acc)
+      ((equal (def-kind (car ds)) "import") (flat-defs (cdr ds) acc))
+      (t (flat-defs (cdr ds) (flat-defs (def-kids (car ds)) (cons (car ds) acc))))))
+
+  ;; SymbolInformation objects of a document's definitions matching the lowercase query.
+  (def- ws-syms ((d Doc) (enc i64) (q str) (ds (list Def)) (limit i64) (acc (list Json))) -> (list Json)
+    (cond
+      ((or (null ds) (fx<= limit 0)) acc)
+      ((and (fx> (len (def-name (car ds))) 0) (has-sub (string-downcase (def-name (car ds))) q))
+       (let ((x (car ds)))
+         (ws-syms d enc q (cdr ds) (fx- limit 1)
+           (cons (jo (list (kv "name" (JStr (def-name x))) (kv "kind" (JInt (def-sk x)))
+                           (kv "location" (jo (list (kv "uri" (JStr (doc-uri d))) (kv "range" (range-json (doc-text d) (doc-ls d) (def-ns x) (def-ne x) enc)))))
+                           (kv "containerName" (JStr (def-cont x)))))
+                 acc))))
+      (t (ws-syms d enc q (cdr ds) limit acc))))
+
+  ;; Workspace symbols across documents, at most limit in total.
+  (def- ws-all ((docs (list Doc)) (enc i64) (q str) (limit i64) (acc (list Json))) -> (list Json)
+    (if (or (null docs) (fx<= limit 0))
+      acc
+      (let ((acc2 (ws-syms (car docs) enc q (reverse (flat-defs (index-defs (doc-idx (car docs))) nil)) limit acc)))
+        (ws-all (cdr docs) enc q (fx- limit (fx- (length acc2) (length acc))) acc2))))
+
+  ;; workspace/symbol over open documents and loaded modules.
+  (def- on-ws-symbol ((srv Server) (id Json) (p Json)) -> Step
+    (st-resp srv id (JArr (reverse (ws-all (search-docs srv) (server-enc srv) (string-downcase (jget-str p "query" "")) 500 nil)))))
+
+  ;; textDocument/formatting: deferred to the shell's alien-fmt run (refused inside a batch).
+  (def- on-formatting ((srv Server) (id Json) (p Json) (batch bool)) -> Step
+    (cond
+      ((not (json-str-p (jget (jmember p "textDocument") "uri"))) (st-err srv id -32602 "Invalid params: expected textDocument.uri"))
+      (batch (st-err srv id -32803 "formatting is not available inside a JSON-RPC batch"))
+      (t
+       (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+         ((r/Some d) (make-step srv "" nil (list (CFmt id (doc-uri d) (doc-ver d) (doc-text d)))))
+         (_ (st-resp srv id (JNull)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Request dispatch for a running server.
+  (def- dispatch-request ((srv Server) (m str) (id Json) (p Json) (batch bool)) -> Step
+    (cond
+      ((equal m "initialize") (st-err srv id -32600 "Invalid Request: initialize was already received"))
+      ((equal m "shutdown") (st-resp (server-with-st srv 2) id (JNull)))
+      ((equal m "textDocument/documentSymbol") (on-doc-symbol srv id p))
+      ((equal m "workspace/symbol") (on-ws-symbol srv id p))
+      ((equal m "textDocument/hover") (on-hover srv id p))
+      ((equal m "textDocument/definition") (on-definition srv id p))
+      ((equal m "textDocument/references") (on-references srv id p))
+      ((equal m "textDocument/completion") (on-completion srv id p))
+      ((equal m "textDocument/formatting") (on-formatting srv id p batch))
+      (t (st-err srv id -32601 (cat "Method not found: " m)))))
+
+  ;; Notification dispatch for a running server (unknown notifications are ignored).
+  (def- dispatch-note ((srv Server) (m str) (p Json)) -> Step
+    (cond
+      ((equal m "textDocument/didOpen") (on-did-open srv p))
+      ((equal m "textDocument/didChange") (on-did-change srv p))
+      ((equal m "textDocument/didClose") (on-did-close srv p))
+      ((equal m "textDocument/didSave") (on-did-save srv p))
+      (t (st-none srv))))
+
+  ;; Lifecycle gate: exit at any time, only initialize before it, nothing but exit after shutdown.
+  (def- dispatch ((srv Server) (m str) (req bool) (id Json) (p Json) (batch bool)) -> Step
+    (let ((st (server-st srv)))
+      (cond
+        ((equal m "exit") (make-step srv "" nil (list (CExit (if (fx= st 2) 0 1)))))
+        ((fx= st 0)
+         (cond
+           ((and req (equal m "initialize")) (on-initialize srv id p))
+           (req (st-err srv id -32002 "Server not initialized"))
+           (t (st-none srv))))
+        ((fx= st 2) (if req (st-err srv id -32600 "Invalid Request: the server is shutting down") (st-none srv)))
+        (req (dispatch-request srv m id p batch))
+        (t (dispatch-note srv m p)))))
+
+  ;; Validates one JSON-RPC 2.0 message object and dispatches it.
+  (def- handle-obj ((srv Server) (j Json) (batch bool)) -> Step
+    (let* ((idm (jget j "id"))
+           (id-ok (match idm
+                    ((r/None) t)
+                    ((r/Some (JStr _)) t)
+                    ((r/Some (JInt _)) t)
+                    ((r/Some (JNum _)) t)
+                    ((r/Some (JNull)) t)
+                    (_ nil)))
+           (id (match idm ((r/Some v) (if id-ok v (JNull))) (_ (JNull))))
+           (req (match idm ((r/Some _) t) (_ nil)))
+           (pm (jget j "params"))
+           (p-ok (match pm ((r/None) t) ((r/Some (JNull)) t) ((r/Some (JObj _)) t) ((r/Some (JArr _)) t) (_ nil))))
+      (cond
+        ((not (equal (jget-str j "jsonrpc" "") "2.0")) (st-err srv id -32600 "Invalid Request: jsonrpc must be \"2.0\""))
+        ((not id-ok) (st-err srv (JNull) -32600 "Invalid Request: id must be a string, number or null"))
+        (t
+         (match (jget j "method")
+           ((r/None)
+            (if (or (match (jget j "result") ((r/Some _) t) (_ nil)) (match (jget j "error") ((r/Some _) t) (_ nil)))
+              (st-none srv)
+              (st-err srv id -32600 "Invalid Request: missing method")))
+           ((r/Some (JStr m))
+            (if p-ok
+              (dispatch srv m req id (jmember j "params") batch)
+              (st-err srv id -32600 "Invalid Request: params must be an object, an array or null")))
+           (_ (st-err srv id -32600 "Invalid Request: method must be a string")))))))
+
+  ;; Prepends xs, reversed, onto acc.
+  (def- (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept.
+  (def- handle-batch ((srv Server) (xs (list Json)) (resps (list str)) (notes (list str)) (cmds (list Cmd))) -> Out
+    (if (null xs)
+      (make-out srv (if (null resps) (reverse notes) (cons (cat "[" (string-join (reverse resps) ",") "]") (reverse notes)))
+                (reverse cmds))
+      (let ((st (match (car xs)
+                  ((JObj _) (handle-obj srv (car xs) t))
+                  (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object")))))
+        (handle-batch (step-srv st) (cdr xs) (if (fx= (len (step-resp st)) 0) resps (cons (step-resp st) resps))
+                      (rev-onto (step-notes st) notes) (rev-onto (step-cmds st) cmds)))))
+
+  ;; Handles one framed message body: decodes it, validates JSON-RPC 2.0 and runs the LSP handler.
+  (def server-handle ((srv Server) (body str)) -> Out
+    (match (json-parse body)
+      ((r/Err e) (make-out srv (list (error-response (JNull) -32700 (cat "Parse error: " e))) nil))
+      ((r/Ok j)
+       (match j
+         ((JObj _) (step-out (handle-obj srv j nil)))
+         ((JArr xs)
+          (if (null xs)
+            (make-out srv (list (error-response (JNull) -32600 "Invalid Request: empty batch")) nil)
+            (handle-batch srv xs nil nil nil)))
+         (_ (make-out srv (list (error-response (JNull) -32600 "Invalid Request: expected a JSON object")) nil))))))
+
+  ;; Records a compiler check result (ignored when the document changed since) and republishes diagnostics.
+  (def server-check-done ((srv Server) (uri str) (ver i64) (tmp bool) (rc i64) (out str) (err str)) -> Out
+    (match (doc-get srv uri)
+      ((r/Some d)
+       (if (not (fx= (doc-ver d) ver))
+         (make-out srv nil nil)
+         (let* ((d2 (doc-with-ext d (compiler-diags (doc-idx d) tmp rc out err)))
+                (srv2 (server-with-docs srv (put (server-docs srv) uri d2))))
+           (make-out srv2 (list (publish srv2 d2)) nil))))
+      (_ (make-out srv nil nil))))
+
+  ;; Answers a deferred formatting request from an alien-fmt run: one whole-document edit, [] when unchanged.
+  (def server-format-done ((srv Server) (id Json) (uri str) (ver i64) (rc i64) (out str) (err str)) -> Out
+    (match (doc-get srv uri)
+      ((r/Some d)
+       (let ((text (doc-text d)))
+         (cond
+           ((not (fx= rc 0))
+            (make-out srv (list (error-response id -32803 (cat "alien-fmt failed: " (clip (first-line (if (fx> (len err) 0) err out)) 300))))
+                      nil))
+           ((not (fx= (doc-ver d) ver)) (make-out srv (list (error-response id -32801 "Content modified")) nil))
+           ((equal out text) (make-out srv (list (response id (JArr nil))) nil))
+           (t
+            (make-out srv (list (response id (JArr (list (jo (list (kv "range" (range-json text (doc-ls d) 0 (len text) (server-enc srv)))
+                                                                   (kv "newText" (JStr out))))))))
+                      nil)))))
+      (_ (make-out srv (list (response id (JNull))) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Batch helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a command list holds an exit.
+  (def- has-exit-p ((cmds (list Cmd))) -> bool
+    (cond
+      ((null cmds) nil)
+      ((match (car cmds) ((CExit _) t) (_ nil)) t)
+      (t (has-exit-p (cdr cmds)))))
+
+  ;; Runs complete framed input through the server without executing commands (they are returned in order);
+  ;; malformed header blocks are answered with -32700 and processing stops after an exit.
+  (def session-run ((srv Server) (input str)) -> Out
+    (session-loop (framer-feed (framer-new) input) srv nil nil))
+
+  ;; Session loop over the framer.
+  (def- session-loop ((fr Framer) (srv Server) (msgs (list str)) (cmds (list Cmd))) -> Out
+    (match (framer-next fr)
+      ((FNeed _) (make-out srv (reverse msgs) (reverse cmds)))
+      ((FBad m fr2) (session-loop fr2 srv (cons (error-response (JNull) -32700 (cat "Parse error: " m)) msgs) cmds))
+      ((FMsg body fr2)
+       (let* ((o (server-handle srv body))
+              (msgs2 (rev-onto (out-msgs o) msgs))
+              (cmds2 (rev-onto (out-cmds o) cmds)))
+         (if (has-exit-p (out-cmds o))
+           (make-out (out-srv o) (reverse msgs2) (reverse cmds2))
+           (session-loop fr2 (out-srv o) msgs2 cmds2))))))
+
+  ;; JSON summary of one file for --oneshot-index: forms, reader error, module, imports and the symbol tree.
+  (def oneshot-json ((uri str) (text str)) -> str
+    (let* ((ls (line-starts text))
+           (idx (index-text-ls text ls))
+           (err (index-err idx)))
+      (json-encode
+        (jo (list (kv "uri" (JStr uri)) (kv "forms" (JInt (index-nforms idx)))
+                  (kv "error" (if (fx= (len err) 0)
+                                (JNull)
+                                (jo (list (kv "message" (JStr err))
+                                          (kv "range" (range-json text ls (index-err-at idx) (min-i (fx+ (index-err-at idx) 1) (len text)) 16))))))
+                  (kv "readerAgrees" (JBool (fx= (len (index-agree idx)) 0)))
+                  (kv "module" (JStr (index-mod idx)))
+                  (kv "imports" (JArr (imports-json (index-imps idx) nil)))
+                  (kv "symbols" (JArr (doc-symbols text ls 16 (index-defs idx) nil))))))))
+
+  ;; Import summaries.
+  (def- imports-json ((imps (list Imp)) (acc (list Json))) -> (list Json)
+    (if (null imps)
+      (reverse acc)
+      (let ((im (car imps)))
+        (imports-json (cdr imps)
+          (cons (jo (list (kv "module" (JStr (imp-mod im))) (kv "alias" (JStr (imp-alias im)))
+                          (kv "only" (JArr (map-strs (imp-only im) nil)))))
+                acc)))))
+
+  ;; JSON strings of a string list.
+  (def- map-strs ((xs (list str)) (acc (list Json))) -> (list Json)
+    (if (null xs) (reverse acc) (map-strs (cdr xs) (cons (JStr (car xs)) acc)))))
