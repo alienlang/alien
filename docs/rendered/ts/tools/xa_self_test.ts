@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 668 fns, 0 structs | 321 effectful]
+// [Alien pure view (ts) | 670 fns, 0 structs | 323 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3252,7 +3252,51 @@ export function xatPhase0T9cSelfcheck(): unknown {
   }
 }
 
-/** Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included). */
+/**
+ * Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+ * cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+ */
+/** @caps !fs-ro */
+export function xatPhase0RegressLint(rdir: unknown): unknown {
+  const st = sysStat(rdir);
+  if (((st === null) || (!((nth(2n, st) & 61440n) === 16384n)))) {
+    return null;
+  } else {
+    return xatPhase0RegressLintLoop(rdir, xatRgCollectFiles(sysReaddir(rdir), null));
+  }
+}
+
+/** Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn. */
+/** @caps !fs-ro */
+export function xatPhase0RegressLintLoop(rdir: unknown, files: unknown): unknown {
+  if ((files === null)) {
+    return null;
+  } else {
+    const f = head(files);
+    const name = al_sub(f, 0n, al_wrap((al_len(f) - 4n)));
+    const hdr = xatFirstLine(readFile(xatPathJoin(rdir, f)));
+    const hdrOk = xatStartswith(hdr, ";; regress:");
+    const mpos = stringFind(hdr, "modes=", 0n);
+    const mres = (
+      al_truthy(hdrOk)
+        ? xatRgModesLoop(((mpos < 0n) ? "o1,o2,gc64k,eval" : al_sub(hdr, al_wrap((mpos + 6n)), al_len(hdr))), null)
+        : cons(null, null)
+    );
+    if ((!al_truthy(hdrOk))) {
+      return (f + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xatTrunc(hdr, 80n) + "')");
+    } else if ((!(head(mres) === null))) {
+      return (f + ": bad header modes: " + head(mres));
+    } else if ((tail(mres) === null)) {
+      return (f + ": no modes would execute");
+    } else if ((!(al_truthy(xatStatExists(xatPathJoin(rdir, (name + ".expected"))))))) {
+      return (f + ": missing " + name + ".expected");
+    } else {
+      return xatPhase0RegressLintLoop(rdir, tail(files));
+    }
+  }
+}
+
+/** Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers. */
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
   const t0 = sysTimeNs();
@@ -3345,6 +3389,18 @@ export function xatRunPhase0(cfg: unknown): unknown {
               ? null
               : xatCheckStdEmbedParity(dir)
           );
+          const rgErr = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr))
+              ? null
+              : xatPhase0RegressLint(cfg.get("regress-dir"))
+          );
           const ms = xatMsSince(t0);
           if ((!(dups === null))) {
             return ("Phase 0 tools/src name collision: " + head(dups));
@@ -3362,10 +3418,12 @@ export function xatRunPhase0(cfg: unknown): unknown {
             return ("Phase 0 objdump sanity self-check: " + objErr);
           } else if (al_truthy(embedErr)) {
             return embedErr;
+          } else if (al_truthy(rgErr)) {
+            return ("Phase 0 regress corpus lint: " + rgErr);
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + al_str(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + al_str(ms) + " ms): " + al_str(ndefs) + " defuns (" + al_str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + al_str(al_len(sibMap)) + " tool defuns (" + al_str(fcnt) + " tools/*.aln + tools/render/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + al_str(ms) + " ms): " + al_str(ndefs) + " defuns (" + al_str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + al_str(al_len(sibMap)) + " tool defuns (" + al_str(fcnt) + " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"));
             return null;
           }
         }

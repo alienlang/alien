@@ -2150,7 +2150,35 @@
            "t9c accepted an impl declaration without a (Trait Type) header")
           (t nil))))))
 
-;; Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
+;; Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+;; cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+(def xat-phase0-regress-lint (rdir) !fs-ro
+  (let ((st (sys-stat rdir)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+      nil
+      (xat-phase0-regress-lint-loop rdir (xat-rg-collect-files (sys-readdir rdir) nil)))))
+
+;; Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn.
+(def xat-phase0-regress-lint-loop (rdir files) !fs-ro
+  (if (null files)
+    nil
+    (let* ((f (car files))
+           (name (sub f 0 (fx- (len f) 4)))
+           (hdr (xat-first-line (read-file (xat-path-join rdir f))))
+           (hdr-ok (xat-startswith hdr ";; regress:"))
+           (mpos (string-find hdr "modes=" 0))
+           (mres (if hdr-ok
+                   (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil)
+                   (cons nil nil))))
+      (cond
+        ((not hdr-ok)
+         (cat f ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')"))
+        ((not (null (car mres))) (cat f ": bad header modes: " (car mres)))
+        ((null (cdr mres)) (cat f ": no modes would execute"))
+        ((not (xat-stat-exists (xat-path-join rdir (cat name ".expected")))) (cat f ": missing " name ".expected"))
+        (t (xat-phase0-regress-lint-loop rdir (cdr files)))))))
+
+;; Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
          (dir (get cfg "dir"))
@@ -2220,6 +2248,9 @@
                           (t9c-sc (xat-phase0-t9c-selfcheck))
                           (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc) nil (xat-objdump-selfcheck)))
                           (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (rg-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc obj-err embed-err)
+                                    nil
+                                    (xat-phase0-regress-lint (get cfg "regress-dir"))))
                           (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
@@ -2237,6 +2268,7 @@
                        (obj-err
                         (cat "Phase 0 objdump sanity self-check: " obj-err))
                        (embed-err embed-err)
+                       (rg-err (cat "Phase 0 regress corpus lint: " rg-err))
                        ((fx< fcnt 8)
                         (cat "Phase 0 tools scan found only " (str fcnt)
                              " tools/*.aln files (expected >= 8) in " tools-dir))
@@ -2247,7 +2279,7 @@
                                                 (str (len assembled)) " B), "
                                                 "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
-                                                (str fcnt) " tools/*.aln + tools/render/*.aln files)"))
+                                                (str fcnt) " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"))
                           nil)))))))))))))))))))
 
 ;;; ============================================================================
