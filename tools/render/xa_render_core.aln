@@ -2091,6 +2091,12 @@
     stbl
     (put (if (null stbl) (map) stbl) "__cur_evset" evset)))
 
+;; Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
+(def xar-stbl-with-hdr-params (stbl tpset tparams)
+  (bind (_vtps evars) (xar-partition-tparams tparams)
+    (let ((evset (if (null evars) nil (xar-tparam-strs-to-set evars (map)))))
+      (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))))
+
 ;; Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
 (def xar-cur-evset (stbl)
   (if (null stbl) nil (get stbl "__cur_evset")))
@@ -2375,15 +2381,22 @@
   (and (equal tp "") (not (null evset)) (xar-bang-sym-p a)
        (has evset (string-downcase (str a)))))
 
+;; Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
+(def xar-builtin-type-ctor-p ((hn str)) -> bool
+  (or (equal hn "?") (equal hn "or") (equal hn "tuple") (equal hn "values")
+      (equal hn "future") (equal hn "pid") (equal hn "list") (equal hn "vec")
+      (equal hn "pvec") (equal hn "map") (equal hn "pair") (equal hn "fn")
+      (equal hn "function") (equal hn "struct") (xar-prim-vec-head-p hn)))
+
 ;; Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
-;; (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
-;; or a declared effect variable applied to an unresolved (imported or external) constructor.
+;; (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+;; filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
 (def xar-eff-type-arg-p (a tp evset) -> bool
   (let ((tp-eff (and (stringp tp) (xar-eff-var-str-p tp))))
     (cond
       ((xar-bang-sym-p a)
        (or (xar-cap-type-arg-p a) tp-eff (xar-evset-eff-arg-p a tp evset)))
-      ((null a) tp-eff)
+      ((null a) (or tp-eff (equal tp "")))
       ((and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p)) t)
       (t nil))))
 
@@ -2412,10 +2425,10 @@
     (t (xar-any-eff-shaped-arg-p (cdr args)))))
 
 ;; Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
-;; type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
-;; view are untouched.
+;; type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+;; and the `compact` view are untouched.
 (def xar-strip-eff-type-args (args hn stbl mod-ctx)
-  (if (not (xar-any-eff-shaped-arg-p args))
+  (if (or (xar-builtin-type-ctor-p hn) (not (xar-any-eff-shaped-arg-p args)))
     args
     (xar-strip-eff-args-loop args (xar-resolve-type-tparams hn stbl mod-ctx)
       (xar-cur-evset stbl) nil)))
@@ -3015,9 +3028,31 @@
     m
     (xar-tparam-strs-to-set (cdr tps) (put m (car tps) t))))
 
+;; Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+;; (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+;; imported/external parameterized types are never split into two untyped fields.
+(def xar-ext-type-app-p (ty evset) -> bool
+  (and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+       (xar-proper-list-p ty) (pairp (cdr ty))
+       (let ((hs (str (car ty))))
+         (or (fx>= (string-find hs "/" 0) 0)
+             (xar-any-eff-arg-for-evset-p (cdr ty) evset)))))
+
+;; True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
+(def xar-any-eff-arg-for-evset-p (args evset) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((let ((a (car args)))
+       (or (null a)
+           (xar-cap-type-arg-p a)
+           (xar-evset-eff-arg-p a "" evset)
+           (and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p))))
+     t)
+    (t (xar-any-eff-arg-for-evset-p (cdr args) evset))))
+
 ;; Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 ;; Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
-;; typed field `(x i64)` from a field list.
+;; typed field `(x i64)` (including imported effect-parameterized types) from a field list.
 (def xar-struct-fields-ctx (form stbl tpset mod-ctx)
   (let ((r2 (cddr form)))
     (cond
@@ -3030,7 +3065,8 @@
            ((symbolp f0) r2)
            ((pairp f0)
             (if (and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
-                     (xar-is-type-expr-ctx-p (cadr f0) stbl tpset mod-ctx))
+                     (or (xar-is-type-expr-ctx-p (cadr f0) stbl tpset mod-ctx)
+                         (xar-ext-type-app-p (cadr f0) (xar-cur-evset stbl))))
               r2
               f0))
            (t r2)))))))
@@ -3039,11 +3075,12 @@
 (def xar-struct-fields-with (form stbl tpset)
   (xar-struct-fields-ctx form stbl tpset nil))
 
-;; Extract normalized struct field specs by deriving the type-parameter set directly from the struct
-;; header.
+;; Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 (def xar-struct-fields (form stbl)
   (bind (_sym _raw tps) (xar-split-type-hdr (cadr form))
-    (xar-struct-fields-with form stbl (xar-tparam-strs-to-set tps (map)))))
+    (let* ((tpset (xar-tparam-strs-to-set (xar-value-tparams tps) (map)))
+           (stbl-tp (xar-stbl-with-hdr-params stbl tpset tps)))
+      (xar-struct-fields-with form stbl-tp tpset))))
 
 ;; Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 (def xar-field-names-loop (fields acc)
@@ -3927,8 +3964,9 @@
                (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_ssym sname tps) (xar-split-type-hdr (cadr f))
                (let* ((slow (string-downcase sname))
-                      (tpset (xar-tparam-strs-to-set tps (map)))
-                      (fields (xar-struct-fields-ctx f stbl tpset mod-ctx))
+                      (tpset (xar-tparam-strs-to-set (xar-value-tparams tps) (map)))
+                      (stbl-tp (xar-stbl-with-hdr-params stbl tpset tps))
+                      (fields (xar-struct-fields-ctx f stbl-tp tpset mod-ctx))
                       (fnames (xar-field-names-loop fields nil))
                       (ftys (xar-field-tys-loop fields tpset nil))
                       (st0
@@ -4138,15 +4176,37 @@
       (t (let ((hit (get stbl (cat "__lamvar_" (string-downcase (str callee))))))
            (if (null hit) -1 hit))))))
 
-;; Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
-(def xar-sized-vec-push (f stk)
+;; Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
+(def xar-sized-vec-push (f tpset stk)
   (if (not (pairp f))
     stk
-    (xar-sized-vec-push (cdr f) (cons (car f) stk))))
+    (xar-sized-vec-push (cdr f) tpset (cons (cons (car f) tpset) stk))))
+
+;; Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+;; so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+;; is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+(def xar-sized-vec-child-tpset (f cur-tpset)
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+    (let ((hn (string-downcase (str (car f)))))
+      (cond
+        ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+         (if (xar-fn-hdr-p (cadr f))
+           (bind (_fs _fr tps) (xar-split-fn-hdr (cadr f))
+             (let ((vtps (xar-value-tparams tps)))
+               (if (null vtps) cur-tpset (xar-tparam-strs-to-set vtps (if (null cur-tpset) (map) cur-tpset)))))
+           cur-tpset))
+        ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+         (if (pairp (cadr f))
+           (bind (_ts _tr tps) (xar-split-type-hdr (cadr f))
+             (let ((vtps (xar-value-tparams tps)))
+               (if (null vtps) cur-tpset (xar-tparam-strs-to-set vtps (if (null cur-tpset) (map) cur-tpset)))))
+           cur-tpset))
+        (t cur-tpset)))
+    cur-tpset))
 
 ;; Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
-;; the element type to reject value forms such as the `(vec 1 2)` vector literal.
-(def xar-sized-vec-form-p (f stbl)
+;; the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
+(def xar-sized-vec-form-p (f stbl tpset)
   (and (pairp f) (symbolp (car f)) (not (null (car f))) (not (eq (car f) t))
        (xar-proper-list-p f)
        (bind (_isb hn) (xar-strip-bang (string-downcase (str (car f))))
@@ -4155,17 +4215,22 @@
              ((xar-prim-vec-head-p hn) (fx>= (xar-prim-vec-len args) 0))
              ((or (equal hn "vec") (equal hn "pvec"))
               (and (fx>= (xar-vec-tail-len args) 0)
-                   (xar-is-type-expr-p (car args) stbl)))
+                   (xar-is-type-expr-ctx-p (car args) stbl (if (null tpset) (map) tpset) nil)))
              (t nil))))))
 
 ;; Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
 ;; `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
 (def xar-prescan-sized-vec-loop (stk stbl)
-  (cond
-    ((not (pairp stk)) stbl)
-    ((not (pairp (car stk))) (xar-prescan-sized-vec-loop (cdr stk) stbl))
-    ((xar-sized-vec-form-p (car stk) stbl) (put stbl "__has_sized_vec" t))
-    (t (xar-prescan-sized-vec-loop (xar-sized-vec-push (car stk) (cdr stk)) stbl))))
+  (if (not (pairp stk))
+    stbl
+    (let* ((it (car stk))
+           (f (car it))
+           (tpset (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((not (pairp f)) (xar-prescan-sized-vec-loop rem stbl))
+        ((xar-sized-vec-form-p f stbl tpset) (put stbl "__has_sized_vec" t))
+        (t (xar-prescan-sized-vec-loop (xar-sized-vec-push f (xar-sized-vec-child-tpset f tpset) rem) stbl))))))
 
 ;; Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 ;; and return the summary stats vector.
@@ -4175,7 +4240,7 @@
          (s2 (xar-prescan-type-fields-loop forms s1b (map) nil))
          (s3 (xar-prescan-varfns-loop forms s2 nil))
          (s4 (xar-prescan-lamvars-loop forms s3))
-         (s5 (xar-prescan-sized-vec-loop (list forms) s4)))
+         (s5 (xar-prescan-sized-vec-loop (list (cons forms nil)) s4)))
     (xar-prescan-top-loop-mod forms df st ef sx jt sp pm io s5 cases (map) nil)))
 
 ;; Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
