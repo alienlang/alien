@@ -1259,11 +1259,11 @@
       (print-err (s/rstrip-nl err-s))
       nil)))
 
-;; Auto-invoke scripts/update-bench-docs.aln on full runs when UPDATE_BENCH_DOCS=1.
+;; Auto-invoke tools/scripts/update-bench-docs.aln on full runs when UPDATE_BENCH_DOCS=1.
 (def maybe-update-bench-docs (root tools base-env full) (!io !fs-ro !exec)
   (let* ((env-upd (sh/getenv-or "UPDATE_BENCH_DOCS" "1"))
          (upd-flag (if (fx= (len env-upd) 0) "1" env-upd))
-         (aln-script (sh/path-join root "scripts/update-bench-docs.aln")))
+         (aln-script (sh/path-join root "tools/scripts/update-bench-docs.aln")))
     (cond
       ((not (and full (equal upd-flag "1"))) 0)
       ((sh/file-p aln-script)
@@ -1283,7 +1283,7 @@
       (t
        (progn
          (print "")
-         (print "[SKIP] Update Benchmark Charts & Docs: scripts/update-bench-docs.aln not found")
+         (print "[SKIP] Update Benchmark Charts & Docs: tools/scripts/update-bench-docs.aln not found")
          0)))))
 
 ;; Construct the map of all source and scratch binary paths under root and tmp-dir.

@@ -1,0 +1,158 @@
+# ACR Protocol Proofs
+
+[`AcrProtocols.lean`](AcrProtocols.lean) is a dependency-free Lean 4 formalization of five concurrency protocols in the Alien Concurrent Runtime (ACR). It imports only `Std.Tactic` and needs neither Lake nor Mathlib.
+
+Each protocol is an abstract transition system (`Step`) with an inductive invariant (`Inv`) that is proven to hold for every reachable state (`reachable_inv`). The models are hand-written abstractions of the runtime source listed below, not mechanically extracted from it. The section [Model assumptions](#model-assumptions) lists every simplification.
+
+## Results (28 public theorems)
+
+The 28 public theorems fall into three groups:
+
+- 5 inductive invariants, one `reachable_inv` per protocol. Each is a real induction over every transition.
+- 4 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model.
+- 19 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
+
+None of them is a tautology that holds by `rfl` or by definition alone.
+
+### 1. Generational socket handle table (`Handle`)
+
+Models slot word `+0` (48-bit generation), the packed `+8` word (fd number, `CLOSING` bit, 32-bit reference count), and ghost bookkeeping that records who holds each reference. Getters are modeled as the real two-step `rt_acr_tcp_fd_get`: a CAS bump of `+8` that compares only the packed word, followed by a `+0` re-check that either validates or rolls back with `rt_acr_tcp_fd_put` on the newer generation `g2`. Any number of getters may sit between their CAS and their re-check at once.
+
+| Model step | Source |
+| --- | --- |
+| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1216-1252` (generation wrap at `:1242-1243`) |
+| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1287-1315` (cap at `:1300`, CAS at `:1305`, rollback at `:1313`) |
+| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1319-1338` |
+| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1342-1384` |
+
+- `Handle.reachable_inv`: the count equals active borrows plus in-flight bumps plus pending rollbacks plus the closer. It stays at or below `2^32 - 1`, and at or below `2^32 - 2` while the slot is open. A live count implies a live fd, every active borrow names the current generation, and the close history has no duplicates.
+- `Handle.handle_no_refcount_overflow`: projection of the count bounds.
+- `Handle.handle_borrow_is_current`: every validated borrow names the slot's current generation and a live fd, so a stale handle never obtains a usable borrow. This holds even after a transient bump on a foreign generation.
+- `Handle.handle_close_only_unreferenced`: the step that closes the fd leaves zero references. After it, no borrower, in-flight getter, pending rollback, or closer remains.
+- `Handle.handle_foreign_generation_bump_reachable` (witness): the ABA window is reachable. The sequence is close, republish with the same fd number, then a getter that checked the old generation wins its CAS on the new one.
+
+### 2. `ST_WAITING_IO` wake tokens and the caller loop (`IO`)
+
+Models one actor across any number of re-armed I/O operations, for both reactor and dirty-I/O waits. The parts modeled are:
+
+- the caller loop `while completion == 0: park_wait_io` (the reactor variant always parks once first);
+- the one-shot `xchg` consumption of `act+216` inside `rt_acr_park_wait_io`;
+- publication of the completion word before the wake;
+- wakes still in flight from earlier operations (`wakePending`);
+- forced-exit cancellation of a reactor wait.
+
+| Model step | Source |
+| --- | --- |
+| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:792-796` |
+| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:1563-1564` |
+| `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:1100-1114` |
+| `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:1117` |
+| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:443-446` |
+| `markDirty` | `act+192 = 2` in `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:64-66` |
+
+- `IO.reachable_inv`: a completer owns the waiter frame exactly while the completion is unpublished, and an owned frame is live. A parked actor is inside `park_wait_io` with no token. If the actor is inside `park_wait_io`, its completion is published, and no token is present, then a wake is still in flight.
+- `IO.completed_cannot_repark`: once the actor has left `park_wait_io` with its completion published, no step can park it. This rules out the reviewed `init, completed, consume, park` trace.
+- `IO.io_parked_published_owes_wake`: a parked actor whose completion is published always has a wake in flight.
+- `IO.io_delivered_not_parked`: if the completion is published, the completer has released the frame, and every wake has been delivered, the actor is not in `ST_WAITING_IO`.
+- `IO.io_no_lost_wakeup`: in the published-but-parked case, a single `deliver` step makes the actor ready. This is conditional progress. It is not a fairness proof.
+- `IO.io_no_premature_stack_reuse`: while a completer owns the frame, the frame is live and the completion is unpublished.
+- `IO.published_can_still_be_parked` (witness): the gap between publication and wake is reachable. A stronger claim such as "`waitingIO` implies not published" is therefore false of the real protocol, and is replaced by the owed-wake theorems above.
+
+### 3. Direct recv handoff and `finish_task_switch` locking (`Handoff`)
+
+Models two workers and unboundedly many actors. Roles rotate along any handoff chain (for example A to B to C to A). The modeled steps are:
+
+- `rt_acr_try_recv_handoff`, which keeps `prev.mlk` locked and starts `next`;
+- `rt_acr_ctx_switch`;
+- `rt_acr_finish_handoff`, which unlocks `prev.mlk`, after which a sender may make `prev` runnable;
+- a receiver wake;
+- a scheduler on either worker resuming any runnable, unlocked actor;
+- the `w+120` streak counter and its reset.
+
+| Model step | Source |
+| --- | --- |
+| `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:702-739` (cap at `:707`, increment at `:735`) |
+| `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:737` |
+| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2200` (`nodeBackoffReturn`) |
+| `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:857` (streak reset at `:906-907`) |
+
+- `Handoff.reachable_inv`: no actor is claimed by two workers at once. A claimed actor is not runnable, `prev` differs from `next`, and every streak is at most 64.
+- `Handoff.handoff_no_concurrent_stack_exec`: no two workers execute the same actor's stack at once, even though the peer worker can resume any runnable actor.
+- `Handoff.handoff_locked_prev_not_runnable`: while `prev.mlk` is held across the switch, `prev` is not runnable, so no worker can resume it before `finish`.
+- `Handoff.handoff_streak_bounded`: projection of the streak bound of 64.
+- `Handoff.handoff_ring_and_peer_resume` (witness): the chain A to B to C to A is reachable on one worker without a streak reset (streak 3), and the peer worker can then resume C.
+
+### 4. Idle-worker sleep protocol (`Dekker`)
+
+Models two workers, each with its own state:
+
+- `w+176` (sleeping flag);
+- `w+32` (wake sequence) and the saved `wseq_s`;
+- run-queue length;
+- an owed `rt_acr_wake_sleeping_peer` call.
+
+The workers move through repeated epochs: publish idle intent, recheck, then `futex_wait`, `EAGAIN`, or return. Any thread may enqueue (and claim the owner's own wake). Active workers dequeue, or steal when `acr_steal_enabled` is set. `rt_acr_wake_sleeping_peer` skips its own worker and returns early when stealing is disabled.
+
+| Model step | Source |
+| --- | --- |
+| `publishIdle`, `recheckEmpty`, `recheckFoundWork`, `futexSleep`, `futexEagain`, `futexReturn` | `rt_acr_worker_entry` sleep path, `src/xa_acr_runtime.aln:961-990` |
+| `enqueue` (claim of the own worker, `head != tail` peer notification) | `rt_acr_deliver_msg` push path, `src/xa_acr_runtime.aln:672-683` (same pattern in `rt_acr_wake_from_io` at `:1142-1156`) |
+| `claim` | `rt_acr_claim_worker_wake`, `src/xa_acr_runtime.aln:504-512` |
+| `wakeSleepingPeer` | `rt_acr_wake_sleeping_peer`, `src/xa_acr_runtime.aln:445-463` (steal gate at `:447`) |
+| `dequeue` (steal case) | `rt_acr_try_steal`, `src/xa_acr_runtime.aln:467-501` |
+
+- `Dekker.reachable_inv`: the claim count and sequence obligations hold on both workers across any number of empty and non-empty cycles. A worker in `checked` or `sleeping` whose sequence is unchanged has an empty queue. With stealing enabled, such a worker also has an owed peer wake whenever its peer holds two or more entries.
+- `Dekker.local_work_not_asleep`: queued work never coexists with its owner blocked in `futex_wait`.
+- `Dekker.remote_work_can_wake`: with stealing enabled, a sleeping peer and two or more queued entries imply an enabled `wakeSleepingPeer` step that makes the peer active.
+- `Dekker.single_claim_per_sleep_epoch`: projection; at most one claim wins per epoch.
+- `Dekker.sleep_wake_sleep_reachable` (witness): a worker sleeps, is woken by an enqueue, drains its queue, and sleeps again.
+
+### 5. Dirty subprocess reaping and forced-exit kill (`DirtyIO`)
+
+Models the following for one process-table slot:
+
+- multi-borrower `acr_dio_proc_refs[slot]`;
+- handle retirement under `rt_w1s_proc_lock`, as a separate step from the later `rt_acr_dio_publish_child`;
+- `waitid(WNOWAIT)`, reaper unpublish, ref draining, and `wait4`.
+
+Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_child` and `rt_acr_otp_force_exit`, including the `target+88 != 0`, `tc != 0`, and job gates.
+
+| Model step | Source |
+| --- | --- |
+| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:977-981`, `:1032-1038`, `:1077-1083` |
+| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1146-1150` (under `rt_w1s_proc_lock`) |
+| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1151` (routine at `:812-822`) |
+| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:843` |
+| `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:53-103` (gates at `:64`, `:72`, `:74`, `:76`) |
+
+- `DirtyIO.reachable_inv`: published borrowers never exceed refs. The PID stays pinned until `wait4`, and a reaped slot has no refs and no publications.
+- `DirtyIO.wait4_implies_zero_published`: observing zero refs while draining implies that no job advertises the PID.
+- `DirtyIO.dio_no_stale_pid_kill`: any advertised kill target is the pinned, unreaped PID.
+- `DirtyIO.reaped_has_no_kill_target`: after `wait4`, no job advertises the old PID.
+- `DirtyIO.retired_blocks_new_refs`: after retirement, no step increases the ref count.
+- `DirtyIO.force_exit_requests_kill`: a mark implies that the actor was live (`target+88 != 0`). A mark together with an attached TC, an attached job, and a published child implies that `SIGKILL` was requested, under either lock order.
+
+## Model assumptions
+
+- **Sequential consistency.** Every step is atomic, and steps interleave in one total order. The source's acquire/release loads, full-barrier CAS/`xchg`/`xadd`, and spinlocks are assumed to provide this. Weak-memory behavior is not modeled.
+- **Abstract fd tokens.** `Handle.Fd` pairs a reusable Linux fd number with a fresh ownership token, and `publish` requires a token that has never been closed. Linux reuses fd numbers; the model allows that through `number`, but tokens are ghost state with no runtime counterpart.
+- **Unbounded naturals.** Generations, counts, and sequences are `Nat`. The 48-bit generation wrap is modeled by `nextGen`; 64-bit `w+32` wraparound is not.
+- **Over-approximated getter check.** `casBump` accepts any expected generation, which covers every stale `+0` read. `rt_acr_tcp_fd_put`'s own generation re-check is not modeled, since the invariant shows a held reference pins the generation.
+- **Scheduler lock check abstracted.** `parkCommit` requires no token, atomically. This stands for the `yk == 5` re-check of `io_done` under `act.mlk` and `w.lock`. A claim plus its `FUTEX_WAKE` is likewise a single step.
+- **Coalesced peer wakes.** Each worker has one Boolean for owed `rt_acr_wake_sleeping_peer` calls. With two workers, the second of two coalesced calls has no other target. The model has exactly two workers; `acr_nworkers <= 1` is not covered.
+- **Abstract resume and receiver wake.** `finish` nondeterministically chooses whether a sender makes `prev` runnable. `Handoff` omits mailbox contents and the forced-exit reduction-budget transfer.
+- **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace.
+- **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
+- **No gate wiring.** This file is not yet run by `make verify` or `bench/verify/run_verify.aln`. Check it by hand with the commands below.
+
+## Reproduce
+
+From the repository root:
+
+```sh
+command -v lean
+lean bench/verify/acr/AcrProtocols.lean
+grep -En '\b(sorry|axiom|admit|native_decide|sorryAx)\b' bench/verify/acr/AcrProtocols.lean
+```
+
+The Lean command exits with status 0 and prints nothing (no warnings, no errors). The grep command exits with status 1 and prints no matches.

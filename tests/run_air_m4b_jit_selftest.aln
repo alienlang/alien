@@ -653,7 +653,7 @@
 ;; ============================================================================
 
 ;; The single-pass Stage-0 C VM expands macros top to bottom, so backend code must not use a macro defined in a later
-;; module: build bootstrap/stage0_vm.c with cc and run both backend selftests inside it ([SKIP] without cc).
+;; module: build tools/bootstrap/stage0_vm.c with cc and run both backend selftests inside it ([SKIP] without cc).
 (def- sec-7-stage0 (ctx pass) (!io !fs-ro !fs !exec !try)
   (let ((cc (sh/which "cc")))
     (if (null cc)
@@ -661,9 +661,9 @@
         (print "[SKIP] Stage-0 VM backend selftests: cc not found")
         (cons t pass))
       (let* ((vm (wpath ctx "stage0_vm"))
-             (rc (sh/exec-cmd (list cc "-O2" "-std=c11" "-o" vm "bootstrap/stage0_vm.c" "-lm") "")))
+             (rc (sh/exec-cmd (list cc "-O2" "-std=c11" "-o" vm "tools/bootstrap/stage0_vm.c" "-lm") "")))
         (if (not (fx= (at rc 0) 0))
-          (cons nil (cat "FAIL: building bootstrap/stage0_vm.c (" (fmt-res rc) ")"))
+          (cons nil (cat "FAIL: building tools/bootstrap/stage0_vm.c (" (fmt-res rc) ")"))
           (run-checks
             (list
               (list "Stage-0 VM runs xa-be-x64-selftest (incl. AIR JIT checks)"

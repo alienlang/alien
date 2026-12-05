@@ -2638,7 +2638,7 @@
                           (cons 'err (cat "audit_verif.aln failed (exit " (str (at audit-res 0)) ")"))
                           (let* ((upd-raw (if (has env-map "UPDATE_BENCH_DOCS") (get env-map "UPDATE_BENCH_DOCS") "1"))
                                  (upd-flag (if (fx= (len upd-raw) 0) "1" upd-raw))
-                                 (docs-aln (sh/path-join root "scripts/update-bench-docs.aln")))
+                                 (docs-aln (sh/path-join root "tools/scripts/update-bench-docs.aln")))
                             (cond
                               ((not (equal upd-flag "1")) (cons 'ok skips0))
                               ((sh/file-p docs-aln)
@@ -2652,7 +2652,7 @@
                                      (progn (print "") (cons 'ok skips0))
                                      (cons 'err (cat "update-bench-docs.aln failed (exit " (str (at dr 0)) ")"))))))
                               (t
-                               (let ((sk "[SKIP] Update Benchmark Charts & Docs: scripts/update-bench-docs.aln not found"))
+                               (let ((sk "[SKIP] Update Benchmark Charts & Docs: tools/scripts/update-bench-docs.aln not found"))
                                  (progn
                                    (print (cat "\n" sk))
                                    (cons 'ok (append skips0 (list sk))))))))))))))))))))))

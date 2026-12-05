@@ -45,8 +45,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 
 | Target | What it does |
 |---|---|
-| `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point), all 14 native tools (`build/alien*`), and incrementally re-renders any changed `.aln` source files into [`src_rendered/`](../src_rendered/) (pass `NO_RENDER=1` to skip rendering). |
-| `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding [`xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into [`src_rendered/`](../src_rendered/)`{py,js,ts,rust,go,erlang}/` via [`./scripts/render-src.aln`](../scripts/render-src.aln) (`RENDER_JOBS=4` default). |
+| `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point), all 14 native tools (`build/alien*`), and incrementally re-renders any changed `.aln` source files into [`docs/rendered/`](rendered/) (pass `NO_RENDER=1` to skip rendering). |
+| `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding [`xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4` default). |
 | `make compiler` | Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 14 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`. |
@@ -61,11 +61,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make examples` | Compiles and runs the five core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) run separately. |
 | `make bench` | Runs the 7-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Node.js, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`). |
 | `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 512 suite proofs (minimum counts asserted by the harness), and the live compiler gates (Lean encoding proofs for AIR-emitted x86-64 code at `-O1`/`-O2`, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..176`) via [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) ([`audit_verif.aln`](../bench/verify/audit_verif.aln) + [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln)), then updates benchmark charts and tables (`update-bench-docs`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.** |
-| `make update-bench-docs` | Regenerates all 11 managed benchmark outputs (7 SVG charts under `docs/assets/bench-*.svg` plus auto-generated tables and highlights in [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), [`docs/concurrency-guide.md`](concurrency-guide.md), and [`docs/ML-GUIDE.md`](ML-GUIDE.md)) from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json) (6-language concurrency), [`bench/ml/results.json`](../bench/ml/results.json) (written by `./bench/ml/run_bench.aln --out-json bench/ml/results.json --with-infer`), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) via [`./scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero `python3`; run `PATH="$PWD/build:$PATH" ./scripts/update-bench-docs.aln --check` to verify freshness). |
-| `make sync-doc-links` | Synchronizes shifted `#L<line>` source deep links and verifies all relative Markdown links and `#anchor` fragments via [`./scripts/sync-doc-links.aln`](../scripts/sync-doc-links.aln) (pure Alien, zero `python3`; `./scripts/sync-doc-links.aln --check` is wired into `make test`). |
-| `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
-| `make setup-deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
-| `make check-deps` / `make deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight. |
+| `make update-bench-docs` | Regenerates all 11 managed benchmark outputs (7 SVG charts under `docs/assets/bench-*.svg` plus auto-generated tables and highlights in [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), [`docs/concurrency-guide.md`](concurrency-guide.md), and [`docs/ML-GUIDE.md`](ML-GUIDE.md)) from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json) (6-language concurrency), [`bench/ml/results.json`](../bench/ml/results.json) (written by `./bench/ml/run_bench.aln --out-json bench/ml/results.json --with-infer`), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) via [`./tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero `python3`; run `PATH="$PWD/build:$PATH" ./tools/scripts/update-bench-docs.aln --check` to verify freshness). |
+| `make sync-doc-links` | Synchronizes shifted `#L<line>` source deep links and verifies all relative Markdown links and `#anchor` fragments via [`./tools/scripts/sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) (pure Alien, zero `python3`; `./tools/scripts/sync-doc-links.aln --check` is wired into `make test`). |
+| `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
+| `make setup-deps` | Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
+| `make check-deps` / `make deps` | Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight. |
 | `make templates` / `make templates-check` | Regenerate (or check the freshness of) the generated x86-64 runtime template shards `src/xa_air_rt_x64_tmpl_*.aln` from the live backend, rewriting only the shards whose bytes changed; `make templates` then runs `make assemble`. Run after changing the runtime, the AIR pipeline, or the x86-64 backend kit. |
 | `make clean` / `make clean-cache` | Removes `build` and `.xao_cache`; `clean-cache` removes `BUILD_CACHE_DIR` and `XAO_CACHE_DIR` only if they carry `.alien-cache-marker`. |
 
@@ -135,7 +135,7 @@ build/alien-test --phases 0,1,8,19 --jobs 8 --regress-dir tests/regress
 - **Compiled Alien binaries and `alien-compiler`**: Require **only the Linux kernel** (x86-64; or AArch64 when targeting `--target aarch64-linux`). Zero `gcc`, zero `as`/`ld`, zero `libc`, zero Python.
 - **Developer tooling (`alien-link --cache-dir`, `alien-test`, `alien-run`, `alien-runner`)**: Prebuilt zero-libc `build/alien*` binaries that additionally assume a POSIX shell and standard coreutils/findutils: `sh`, `find`, `stat`, `mkdir`, `touch`, `mktemp`, `timeout`, `sha256sum`, `realpath`, `id`, `getent`, plus `cat`, `grep`, `sed`, `awk`, and `sort`.
 - **Two stated exceptions**:
-  1. **One-time cold `make bootstrap`**: Requires a C11 compiler (`cc`) + `libm` once on a machine with no prebuilt `build/alien-compiler` to compile [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c).
+  1. **One-time cold `make bootstrap`**: Requires a C11 compiler (`cc`) + `libm` once on a machine with no prebuilt `build/alien-compiler` to compile [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
   2. **`make verify` ([`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln))**: Requires **only `lean`** (zero `python3`: the verification harness, [`bench/verify/audit_verif.aln`](../bench/verify/audit_verif.aln), and [`bench/verify/opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln) are all pure Alien) and **fails closed (exit 1)** if `lean` is missing.
 
 ### Optional Host Tools
@@ -149,21 +149,21 @@ Everything outside the core and the two exceptions above is optional and enables
 | `objdump` | Zero-`(bad)`-opcode disassembly checks, encoder cross-check in `alien-ir-verify` | `[SKIP]` (the `0..176` opcode size check still runs) |
 | `ldd` | Static-binary (zero `libc`) assertions | `[SKIP]` |
 | `node` / `python3` | Purely optional: renderer output execution & syntax checks (`alien-render --self-test`), Node.js & Python benchmark arms ([`bench/mini_alien.js`](../bench/mini_alien.js), [`bench/acr/conc_bench/bench_node.js`](../bench/acr/conc_bench/bench_node.js), [`bench/mini_alien.py`](../bench/mini_alien.py)), and raw-socket wire tests ([`tests/act_auth_check.sh`](../tests/act_auth_check.sh), [`tests/act_tcp_check.sh`](../tests/act_tcp_check.sh)) | `[SKIP]` per missing tool (never required by `make verify` or `make update-bench-docs`) |
-| `cc` (C11 + `libm`) | One-time cold `make bootstrap` ([`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c)) on a host without `build/alien-compiler` (stated exception) | Not needed once a compiler binary exists |
+| `cc` (C11 + `libm`) | One-time cold `make bootstrap` ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)) on a host without `build/alien-compiler` (stated exception) | Not needed once a compiler binary exists |
 | `gcc` / `rustc` (+`cargo`) / `go` / `erlc`+`erl` | C, Rust, Go, and Erlang/OTP baselines in `make bench` | Those arms `[SKIP]`; Alien arms still run |
 | `lean` (`~/.local/lean4/bin/lean`, `~/.local/bin/lean`, `~/.elan/bin/lean`, or `PATH`) | Lean 4 kernel checks (`--verify`, `alien-lean --self-test`, `alien-fuzz --lean-oracle`, and Workload 5 `make verify` via [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) + [`audit_verif.aln`](../bench/verify/audit_verif.aln) + [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln), zero `python3`) | `[SKIP]` in `make test`/`alien-lean --self-test`; **FAIL (exit 1)** in `make verify` (stated exception) |
 | `make` | Convenience build/test targets | Use `build/alien-runner [-j N\|--jobs N] [deps\|test\|examples\|verify\|all\|fuzz\|summary-selftest]` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln); pure Alien, zero Python) |
 
-### Dependency Setup Script (`scripts/setup-deps.sh`)
+### Dependency Setup Script (`tools/scripts/setup-deps.sh`)
 
 Run with `bash` (not plain POSIX `sh`):
 
 ```bash
-./scripts/setup-deps.sh --check          # exit 1 only if a REQUIRED tool is missing
-./scripts/setup-deps.sh --check --strict # exit 1 if ANY tool of the profile is missing
-./scripts/setup-deps.sh --core           # check/install core + bootstrap + test deps only
-./scripts/setup-deps.sh --all            # check/install all deps incl. gcc/rustc (default; same as `make setup-deps`)
-./scripts/setup-deps.sh --allow-unpinned # permit downloads whose SHA-256 is still TODO-PIN
+./tools/scripts/setup-deps.sh --check          # exit 1 only if a REQUIRED tool is missing
+./tools/scripts/setup-deps.sh --check --strict # exit 1 if ANY tool of the profile is missing
+./tools/scripts/setup-deps.sh --core           # check/install core + bootstrap + test deps only
+./tools/scripts/setup-deps.sh --all            # check/install all deps incl. gcc/rustc (default; same as `make setup-deps`)
+./tools/scripts/setup-deps.sh --allow-unpinned # permit downloads whose SHA-256 is still TODO-PIN
 ```
 
 - **Rootless & non-destructive**: Uses `sudo apt-get` when available or installs rootlessly into `~/.local/{bin,opt,share}` and `~/.cargo/bin`. Pre-existing files in `~/.local/bin` and `~/.local/share/nodejs` are moved to timestamped `*.bak.<stamp>` backups rather than deleted.
@@ -540,15 +540,15 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) prese
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
 - **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
 
-### Incremental `src_rendered/` Multi-Language Views (`make render-src`)
+### Incremental `docs/rendered/` Multi-Language Views (`make render-src`)
 
-[`./scripts/render-src.aln`](../scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`src_rendered/`](../src_rendered/)`{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
+[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
 
 ```bash
 make render-src                                            # incremental rerender (RENDER_JOBS=4)
-PATH="$PWD/build:$PATH" ./scripts/render-src.aln --force -j 8             # force all 6 languages
-PATH="$PWD/build:$PATH" ./scripts/render-src.aln --langs "py go erlang"    # render a subset
-NO_RENDER=1 make all                                       # skip src_rendered/ during build
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8             # force all 6 languages
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --langs "py go erlang"    # render a subset
+NO_RENDER=1 make all                                       # skip docs/rendered/ during build
 ```
 
 Change detection hashes both the source `.aln` file and `build/alien-render` into `.build_cache/render-stamps/`, skipping unchanged files and atomically rewriting only modified ones.
@@ -653,8 +653,8 @@ Alien's source reader skips a leading `#!` shebang on line 0, enabling directly 
 
 ```bash
 # Run directly with shebang (or invoke via build/alien-run)
-PATH="$PWD/build:$PATH" ./scripts/render-src.aln --force -j 8
-PATH="$PWD/build:$PATH" ./scripts/sync-doc-links.aln --check
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8
+PATH="$PWD/build:$PATH" ./tools/scripts/sync-doc-links.aln --check
 build/alien-run --caps none --check-contracts my_script.aln arg1 arg2
 
 # Compile/fetch cached ELF binary path only, or bypass cache / offline typechecking
