@@ -220,6 +220,12 @@
       ((equal name "ce") '((5 7)))
       ((equal name "linear") '((2 3 4) (5 4) (5)))
       ((equal name "matmul") '((2 3 4) (4 5)))
+      ((equal name "layernorm-nb") '((3 8) (8)))
+      ((equal name "matmul-nc") '((2 4 3) (4 5)))
+      ((equal name "linear-r4") '((2 2 3 4) (5 4)))
+      ((equal name "swiglu-silu") '((2 5)))
+      ((or (equal name "sdpa-qkt") (equal name "sdpa-vkt")) '((1 2 8 8) (1 2 8 8)))
+      ((equal name "decode-qkt") '((1 2 4 4) (1 2 4 4)))
       (t (error (cat "unknown case " name))))))
 
 ;; Expected backward hint verb per parameter (nil when the cotangent stays primitive).
@@ -233,6 +239,7 @@
       ((equal name "rope") '(rope-neox-bwd))
       ((or (equal name "sdpa") (equal name "decode")) '(sdpa-bwd-q sdpa-bwd-kv sdpa-bwd-kv))
       ((equal name "ce") '(ce-bwd))
+      ((equal name "layernorm-nb") '(layernorm-bwd-dx nil))
       (t '(nil nil nil)))))
 
 ;; Composite output of a case; strip removes the forward hint (the pre-OPT8 primitive VJP path).
@@ -254,6 +261,14 @@
        (uh strip (ops/t-cross-entropy a (ten/tensor-from-i64-list '(5) '(3 -100 0 6 2)) -100)))
       ((equal name "linear") (ops/t-linear a b c))
       ((equal name "matmul") (ops/t-matmul a b))
+      ((equal name "layernorm-nb") (uh strip (ops/t-layernorm a b nil 1.0e-5)))
+      ((equal name "matmul-nc") (ops/t-matmul (ten/t-transpose a 1 2) b))
+      ((equal name "linear-r4") (ops/t-linear a b nil))
+      ;; Interior/hint-input content-ID collisions: the fused path must fall back unannotated.
+      ((equal name "swiglu-silu") (uh strip (ops/t-swiglu a (ops/t-silu a))))
+      ((equal name "sdpa-qkt") (uh strip (ops/t-causal-sdpa (ten/t-transpose a -2 -1) a b)))
+      ((equal name "sdpa-vkt") (uh strip (ops/t-causal-sdpa a b (ten/t-transpose b -2 -1))))
+      ((equal name "decode-qkt") (uh strip (ops/t-decode-attention (ten/t-transpose a -2 -1) a b 0.5)))
       (t (error (cat "unknown case " name))))))
 
 ;; Scalar loss sum(out * cot) with a fixed cotangent, so every composite sees a nontrivial dout.
@@ -515,7 +530,8 @@
          (_h (print "=== M12 OPT8 fused autograd backward suite ==="))
          (_cap (check "daemon negotiated CPU fusion" (rt/rtsession-has-cpu-fused sess)))
          (cases '("rmsnorm" "layernorm" "softmax" "swiglu" "rope" "sdpa" "decode" "ce" "linear" "matmul"
-                  "rmsnorm-sum" "sdpa-sum" "rope-sum"))
+                  "rmsnorm-sum" "sdpa-sum" "rope-sum" "layernorm-nb" "matmul-nc" "linear-r4"
+                  "swiglu-silu" "sdpa-qkt" "sdpa-vkt" "decode-qkt"))
          (f1 (run-cases sess cases 0))
          (f2 (run-2nd sess cases f1))
          (f3 (fx+ f2 (run-check "f64 composites stay primitive and match FD" (lambda () -> bool (run-f64-fallback! sess)))))
