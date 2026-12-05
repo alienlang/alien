@@ -9911,6 +9911,7 @@
 
 ;; Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 ;; counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
+;; A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 (def xa-be-a64-emit-prologue-opts (fn-lbl aliases noguard-p fr st)
   (let* ((counted-p (xa-be-a64-fr-counted-p fr))
          (frameless-p (xa-be-a64-fr-frameless-p fr))
@@ -9922,6 +9923,7 @@
          (_sb-fchk (if (and sb-p (fx> tot-below 32768))
                      (error "Sandbox frame size limit exceeded")
                      t))
+         (_gc-fchk (if counted-p (xa-frame-slots-check n-tot) 0))
          (st0 (xa-be-a64-emit-entry-aliases aliases (xa-be-a64-emit (list 'lbl fn-lbl) st)))
          (st1a (if noguard-p
                  st0
@@ -23345,6 +23347,33 @@
            (a2 (xa-be-a64-emit-store-off-onto 'x 0 29 off 17 a1)))
       (xa-be-a64-q-init-vec-loop (cdr elems) (fx- slot 1) sub-slot m1 cm1 a2))))
 
+;; Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+;; place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into GC slot `next-slot`, then each element, built above
+;; that slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in x0.
+(def xa-be-a64-init-qvec-heap (elems n next-slot max-slot cmod acc)
+  (let* ((voff (xa-be-a64-gc-slot-off next-slot))
+         (a1 (->> acc
+               (xa-be-a64-emit-imm64-onto 0 n)
+               (cons (list 'bl "rt_w2p_alloc_vec_nil"))
+               (xa-be-a64-emit-store-off-onto 'x 0 29 voff 17)))
+         (rv (xa-be-a64-q-init-vec-heap-loop elems 0 voff (fx+ next-slot 1)
+               (xa-be-a64-max2 max-slot (fx+ next-slot 1)) cmod a1)))
+    (list (nth 0 rv) (nth 1 rv) (xa-be-a64-emit-load-off-onto 'x 0 29 voff 17 (nth 2 rv)))))
+
+;; Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[x29+voff]`: build the element
+;; into x0 (nested data uses slots from `sub-slot`), move it to x1, point x0 at element `i` of the reloaded vector
+;; (tagged address + 16 - 5 + 8i) and call `rt_rem_slot`, which stores it and records an old-to-young slot.
+(def xa-be-a64-q-init-vec-heap-loop (elems i voff sub-slot max-slot cmod acc)
+  (if (null elems)
+    (list max-slot cmod acc)
+    (let* ((r0 (xa-be-a64-init-qval (car elems) sub-slot max-slot cmod acc))
+           (a1 (->> (nth 2 r0)
+                 (cons (list 'mov-rr 1 0))
+                 (xa-be-a64-emit-load-off-onto 'x 0 29 voff 17)
+                 (xa-be-a64-emit-add-off-onto 0 0 (fx+ 11 (fx* 8 i)) 17)
+                 (cons (list 'bl "rt_rem_slot")))))
+      (xa-be-a64-q-init-vec-heap-loop (cdr elems) (fx+ i 1) voff sub-slot (nth 0 r0) (nth 1 r0) a1))))
+
 ;; Emit startup code building a quoted cons list right-to-left via `rt_b_cons` with GC-rooted tail.
 (def xa-be-a64-q-init-list-loop (revs stail slot max-slot cmod acc)
   (if (null revs)
@@ -23430,23 +23459,27 @@
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit"))
      (let* ((elems (cdr qv))
             (n (xa-list-len elems)))
-       (if (fx= n 0)
-         (list max-slot cmod
-           (->> acc
-             (cons (list 'movz 0 0 0))
-             (cons (list 'movz 1 0 0))
-             (cons (list 'bl "rt_b_vec"))))
-         (let* ((sub-slot (fx+ next-slot n))
-                (topsl (fx- sub-slot 1))
-                (m1 (xa-be-a64-max2 max-slot sub-slot))
-                (rv (xa-be-a64-q-init-vec-loop elems topsl sub-slot m1 cmod acc))
-                (toff (xa-be-a64-gc-slot-off topsl)))
-           (->> rv
-             (nth 2)
-             (xa-be-a64-emit-imm64-onto 0 n)
-             (xa-be-a64-emit-add-off-onto 1 29 toff 17)
-             (cons (list 'bl "rt_b_vec"))
-             (list (nth 0 rv) (nth 1 rv)))))))
+       (cond
+         ((fx= n 0)
+          (list max-slot cmod
+            (->> acc
+              (cons (list 'movz 0 0 0))
+              (cons (list 'movz 1 0 0))
+              (cons (list 'bl "rt_b_vec")))))
+         ((not (xa-init-qvec-staged-p next-slot n))
+          (xa-be-a64-init-qvec-heap elems n next-slot max-slot cmod acc))
+         (t
+          (let* ((sub-slot (fx+ next-slot n))
+                 (topsl (fx- sub-slot 1))
+                 (m1 (xa-be-a64-max2 max-slot sub-slot))
+                 (rv (xa-be-a64-q-init-vec-loop elems topsl sub-slot m1 cmod acc))
+                 (toff (xa-be-a64-gc-slot-off topsl)))
+            (->> rv
+              (nth 2)
+              (xa-be-a64-emit-imm64-onto 0 n)
+              (xa-be-a64-emit-add-off-onto 1 29 toff 17)
+              (cons (list 'bl "rt_b_vec"))
+              (list (nth 0 rv) (nth 1 rv))))))))
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_map_lit"))
      (xa-be-a64-init-qmap qv next-slot max-slot cmod acc))
     (t
@@ -23474,7 +23507,7 @@
          (nq0 (nth 0 qr))
          (cmod1 (nth 1 qr))
          (quocode-rev (nth 2 qr))
-         (nslots (if (fx= (fxmod (fx+ 1 nq0) 2) 1) (fx+ nq0 1) nq0))
+         (nslots (xa-frame-slots-check (if (fx= (fxmod (fx+ 1 nq0) 2) 1) (fx+ nq0 1) nq0)))
          (tot-below (fx* 8 (fx+ 1 nslots)))
          (sb-p (xa-cmod-sandbox-p cmod1))
          (_sb-fchk (if (and sb-p (fx> tot-below 32768))
@@ -23745,11 +23778,13 @@
         (xa-be-a64-collect-lbls-into (cdr forms) (put tbl (nth 1 f) t))
         (xa-be-a64-collect-lbls-into (cdr forms) tbl)))))
 
-;; Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT.
+;; Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
+;; (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 (def xa-be-a64-extra-roots (cmod0c bclo-flbls uses-jit-p)
   (let* ((base-roots (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                            "rt_err_type" "rt_err_i64_val"
                            "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
+                           "rt_rem_slot" "rt_w2p_alloc_vec_nil"
                            "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
                            "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
                            "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"

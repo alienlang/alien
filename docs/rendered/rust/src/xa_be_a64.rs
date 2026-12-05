@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1188 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15218,6 +15218,7 @@ fn xa_be_a64_save_counted_gc(saved_roots: Val, k_roots: Val, n_tot: Val, st: Val
 
 /// Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 /// counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
+/// A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 pub fn xa_be_a64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, fr: Val, st: Val) -> Val {
     let counted_p = xa_be_a64_fr_counted_p(fr);
     let frameless_p = xa_be_a64_fr_frameless_p(fr);
@@ -15231,6 +15232,7 @@ pub fn xa_be_a64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, f
     } else {
         true
     };
+    let _gc_fchk = (if al_truthy(counted_p) { xa_frame_slots_check(n_tot) } else { 0 });
     let st0 = xa_be_a64_emit_entry_aliases(aliases, xa_be_a64_emit(vec![sym("lbl"), fn_lbl], st));
     let st1a = if al_truthy(noguard_p) {
         st0
@@ -33632,6 +33634,40 @@ pub fn xa_be_a64_q_init_vec_loop(elems: Val, slot: Val, sub_slot: Val, max_slot:
     }
 }
 
+/// Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+/// place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into GC slot `next-slot`, then each element, built above
+/// that slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in x0.
+pub fn xa_be_a64_init_qvec_heap(elems: Val, n: Val, next_slot: Val, max_slot: Val, cmod: Val, acc: Val) -> Val {
+    let voff = xa_be_a64_gc_slot_off(next_slot);
+    let a1 = {
+        let __th_1 = acc;
+        let __th_2 = xa_be_a64_emit_imm64_onto(0, n, __th_1);
+        let __th_3 = cons(vec![sym("bl"), "rt_w2p_alloc_vec_nil"], __th_2);
+        xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, voff, 17, __th_3)
+    };
+    let rv = xa_be_a64_q_init_vec_heap_loop(elems, 0, voff, al_wrap((next_slot + 1)), xa_be_a64_max2(max_slot, al_wrap((next_slot + 1))), cmod, a1);
+    vec![nth(0, rv), nth(1, rv), xa_be_a64_emit_load_off_onto(sym("x"), 0, 29, voff, 17, nth(2, rv))]
+}
+
+/// Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[x29+voff]`: build the element
+/// into x0 (nested data uses slots from `sub-slot`), move it to x1, point x0 at element `i` of the reloaded vector
+/// (tagged address + 16 - 5 + 8i) and call `rt_rem_slot`, which stores it and records an old-to-young slot.
+pub fn xa_be_a64_q_init_vec_heap_loop(elems: Val, i: Val, voff: Val, sub_slot: Val, max_slot: Val, cmod: Val, acc: Val) -> Val {
+    if elems.is_none() {
+        vec![max_slot, cmod, acc]
+    } else {
+        let r0 = xa_be_a64_init_qval(head(elems), sub_slot, max_slot, cmod, acc);
+        let a1 = {
+            let __th_1 = nth(2, r0);
+            let __th_2 = cons(vec![sym("mov-rr"), 1, 0], __th_1);
+            let __th_3 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 29, voff, 17, __th_2);
+            let __th_4 = xa_be_a64_emit_add_off_onto(0, 0, al_wrap((11 + al_wrap((8 * i)))), 17, __th_3);
+            cons(vec![sym("bl"), "rt_rem_slot"], __th_4)
+        };
+        xa_be_a64_q_init_vec_heap_loop(tail(elems), al_wrap((i + 1)), voff, sub_slot, nth(0, r0), nth(1, r0), a1)
+    }
+}
+
 /// Emit startup code building a quoted cons list right-to-left via `rt_b_cons` with GC-rooted tail.
 pub fn xa_be_a64_q_init_list_loop(revs: Val, stail: Val, slot: Val, max_slot: Val, cmod: Val, acc: Val) -> Val {
     if revs.is_none() {
@@ -33747,6 +33783,8 @@ pub fn xa_be_a64_init_qval(qv: Val, next_slot: Val, max_slot: Val, cmod: Val, ac
                     cons(vec![sym("bl"), "rt_b_vec"], __th_3)
                 }
             ]
+        } else if (!(al_truthy(xa_init_qvec_staged_p(next_slot, n)))) {
+            xa_be_a64_init_qvec_heap(elems, n, next_slot, max_slot, cmod, acc)
         } else {
             let sub_slot = al_wrap((next_slot + n));
             let topsl = al_wrap((sub_slot - 1));
@@ -33792,7 +33830,7 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
     let nq0 = nth(0, qr);
     let cmod1 = nth(1, qr);
     let quocode_rev = nth(2, qr);
-    let nslots = (if (al_mod(al_wrap((1 + nq0)), 2) == 1) { al_wrap((nq0 + 1)) } else { nq0 });
+    let nslots = xa_frame_slots_check((if (al_mod(al_wrap((1 + nq0)), 2) == 1) { al_wrap((nq0 + 1)) } else { nq0 }));
     let tot_below = al_wrap((8 * al_wrap((1 + nslots))));
     let sb_p = xa_cmod_sandbox_p(cmod1);
     let _sb_fchk = if (al_truthy(sb_p) && (tot_below > 32768)) {
@@ -34184,7 +34222,8 @@ pub fn xa_be_a64_collect_lbls_into(forms: Val, tbl: Val) -> Val {
     }
 }
 
-/// Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT.
+/// Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
+/// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 pub fn xa_be_a64_extra_roots(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val) -> Val {
     let base_roots = vec![
         "rt_gc_run",
@@ -34198,6 +34237,8 @@ pub fn xa_be_a64_extra_roots(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val) -> V
         "rt_err_not_vec",
         "rt_fatal_str",
         "rt_b_vec",
+        "rt_rem_slot",
+        "rt_w2p_alloc_vec_nil",
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_sigaction_ign_pipe",
