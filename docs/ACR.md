@@ -159,7 +159,7 @@ Zero external dependencies across all 6 languages (`Alien ACR -O2`, `Go 1.27.3`,
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
-These single-run Linux x86-64 measurements were recorded on `devvm53963` at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
+These single-run Linux x86-64 measurements were recorded on Linux x86-64 (AMD EPYC Genoa) at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
 
 | Benchmark | Metric | Stock OS threads | ACR configuration and result |
 | --- | --- | ---: | --- |
