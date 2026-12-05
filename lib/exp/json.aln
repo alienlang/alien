@@ -96,12 +96,20 @@
                            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
                            (bytes-byte (fxor 128 (fxand cp 63))))))))
 
+  ;; Joins the k newest chunks of acc (newest first) into one chunk, so an escape-heavy string keeps one list cell
+  ;; per 64 chunks instead of one or two per escape (out collects the popped chunks back in order).
+  (def- collapse-top ((acc StrParts) (k i64) (out StrParts)) -> StrParts
+    (if (or (fx<= k 0) (null acc))
+      (cons (bytes-concat out) acc)
+      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+
   ;; ---------------------------------------------------------------------------
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error.
-  (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts)) -> (values bool str i64)
+  ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error; k counts the chunks
+  ;; since the last collapse, so an escape-heavy body keeps one list cell per 64 chunks (see collapse-top).
+  (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts) (k i64)) -> (values bool str i64)
     (let ((j (scan/scan-plain s i n)))
       (if (fx>= j n)
         (values nil "unterminated JSON string" j)
@@ -118,18 +126,20 @@
              (values nil "invalid UTF-8 in JSON string" j))
             ((fx>= (fx+ j 1) n)
              (values nil "unterminated escape in JSON string" j))
+            ((fx>= k 62) (parse-str-loop s i n (collapse-top acc k nil) 0))
             (t
              (let ((e (byte s (fx+ j 1)))
-                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
+                   (k1 (if (fx> j i) (fx+ k 2) (fx+ k 1))))
                (case e
-                 (34  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1)))
-                 (92  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1)))
-                 (47  (parse-str-loop s (fx+ j 2) n (cons "/" acc1)))
-                 (98  (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 8) acc1)))
-                 (102 (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 12) acc1)))
-                 (110 (parse-str-loop s (fx+ j 2) n (cons "\n" acc1)))
-                 (114 (parse-str-loop s (fx+ j 2) n (cons "\r" acc1)))
-                 (116 (parse-str-loop s (fx+ j 2) n (cons "\t" acc1)))
+                 (34  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1) k1))
+                 (92  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1) k1))
+                 (47  (parse-str-loop s (fx+ j 2) n (cons "/" acc1) k1))
+                 (98  (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 8) acc1) k1))
+                 (102 (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 12) acc1) k1))
+                 (110 (parse-str-loop s (fx+ j 2) n (cons "\n" acc1) k1))
+                 (114 (parse-str-loop s (fx+ j 2) n (cons "\r" acc1) k1))
+                 (116 (parse-str-loop s (fx+ j 2) n (cons "\t" acc1) k1))
                  (117
                   (let ((u1 (parse-hex4 s (fx+ j 2) n)))
                     (cond
@@ -143,19 +153,19 @@
                          (let ((u2 (parse-hex4 s (fx+ j 8) n)))
                            (if (and (fx>= u2 56320) (fx<= u2 57343))
                              (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
-                               (parse-str-loop s (fx+ j 12) n (cons (utf8-encode cp) acc1)))
+                               (parse-str-loop s (fx+ j 12) n (cons (utf8-encode cp) acc1) k1))
                              (values nil "invalid low surrogate in JSON string" j)))
                          (values nil "unpaired high surrogate in JSON string" j)))
                       ;; Lone low surrogate is invalid UTF-8
                       ((and (fx>= u1 56320) (fx<= u1 57343))
                        (values nil "unpaired low surrogate in JSON string" j))
                       (t
-                       (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1))))))
+                       (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1) k1)))))
                  (else (values nil "unknown escape in JSON string" j))))))))))
 
   ;; Parses a quoted JSON string token starting at opening quote index i.
   (def- parse-string ((s str) (i i64) (n i64)) -> (values bool str i64)
-    (parse-str-loop s (fx+ i 1) n nil))
+    (parse-str-loop s (fx+ i 1) n nil 0))
 
   ;; ---------------------------------------------------------------------------
   ;; Number parser (RFC 8259 strict)
@@ -389,14 +399,19 @@
             (hex-nibble (fxand (fxshr b 4) 15))
             (hex-nibble (fxand b 15))))))
 
-  ;; Appends escaped segments and closing quote directly onto the reversed chunk accumulator.
-  (def- emit-escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> StrParts
-    (let ((chunks (if (fx> j i) (cons (sub s i j) acc) acc)))
+  ;; Appends escaped segments and closing quote directly onto the reversed chunk accumulator; k counts this string's
+  ;; chunks since the last collapse, so every 64 of them become one chunk.
+  (def- emit-escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts) (k i64)) -> StrParts
+    (let* ((run (fx> j i))
+           (chunks (if run (cons (sub s i j) acc) acc)))
       (if (fx>= j n)
         (cons "\"" chunks)
-        (let ((next (fx+ j 1)))
-          (emit-escape-loop s next (scan/scan-plain s next n) n
-                            (cons (esc-byte (byte s j)) chunks))))))
+        (let ((next (fx+ j 1))
+              (c2 (cons (esc-byte (byte s j)) chunks))
+              (k1 (if run (fx+ k 2) (fx+ k 1))))
+          (if (fx< k1 64)
+            (emit-escape-loop s next (scan/scan-plain s next n) n c2 k1)
+            (emit-escape-loop s next (scan/scan-plain s next n) n (collapse-top c2 k1 nil) 0))))))
 
   ;; Appends a double-quoted JSON string literal onto chunks (zero copy when plain ASCII/UTF-8).
   (def- emit-quoted-str ((s str) (chunks StrParts)) -> StrParts
@@ -404,7 +419,7 @@
            (j (scan/scan-plain s 0 n)))
       (if (fx= j n)
         (cons "\"" (cons s (cons "\"" chunks)))
-        (emit-escape-loop s 0 j n (cons "\"" chunks)))))
+        (emit-escape-loop s 0 j n (cons "\"" chunks) 0))))
 
   ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes.
   (def quote-str ((s str)) -> str
@@ -412,22 +427,27 @@
            (j (scan/scan-plain s 0 n)))
       (if (fx= j n)
         (cat "\"" s "\"")
-        (bytes-concat (reverse (emit-escape-loop s 0 j n (list "\"")))))))
+        (bytes-concat (reverse (emit-escape-loop s 0 j n (list "\"") 0))))))
 
   ;; Serializes a raw string into double-quoted JSON string literal (alias for quote-str).
   (def json-quote-str ((s str)) -> str (quote-str s))
 
-  ;; Escapes a map key onto chunks while verifying valid UTF-8 in one pass; returns nil on invalid UTF-8.
-  (def- emit-valid-key-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> (? StrParts)
-    (let ((chunks (if (fx> j i) (cons (sub s i j) acc) acc)))
+  ;; Escapes a map key onto chunks while verifying valid UTF-8 in one pass; returns nil on invalid UTF-8. k counts
+  ;; this key's chunks since the last collapse, so every 64 of them become one chunk.
+  (def- emit-valid-key-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts) (k i64)) -> (? StrParts)
+    (let* ((run (fx> j i))
+           (chunks (if run (cons (sub s i j) acc) acc)))
       (if (fx>= j n)
         (cons "\":" chunks)
         (let ((b (byte s j)))
           (if (fx>= b 128)
             nil
-            (let ((next (fx+ j 1)))
-              (emit-valid-key-loop s next (scan/scan-plain s next n) n
-                                   (cons (esc-byte b) chunks))))))))
+            (let ((next (fx+ j 1))
+                  (c2 (cons (esc-byte b) chunks))
+                  (k1 (if run (fx+ k 2) (fx+ k 1))))
+              (if (fx< k1 64)
+                (emit-valid-key-loop s next (scan/scan-plain s next n) n c2 k1)
+                (emit-valid-key-loop s next (scan/scan-plain s next n) n (collapse-top c2 k1 nil) 0))))))))
 
   ;; Emits "\"<key>\":" onto chunks in one pass when k is valid UTF-8, or returns nil on invalid UTF-8.
   (def- emit-valid-key ((k str) (chunks StrParts)) -> (? StrParts)
@@ -440,17 +460,21 @@
             nil
             (let ((c1 (if (fx> j 0) (cons (sub k 0 j) (cons "\"" chunks)) (cons "\"" chunks))))
               (emit-valid-key-loop k (fx+ j 1) (scan/scan-plain k (fx+ j 1) n) n
-                                   (cons (esc-byte b) c1))))))))
+                                   (cons (esc-byte b) c1) (if (fx> j 0) 2 1))))))))
 
-  ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching quote-str).
-  (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts)) -> str
+  ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching
+  ;; quote-str); k counts the chunks since the last collapse, so every 64 of them become one chunk.
+  (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts) (k i64)) -> str
     (let ((j (scan/scan-utf8 s i n)))
       (if (fx>= j n)
         (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
           (bytes-concat (reverse acc1)))
-        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-              (enc (utf8-encode (byte s j))))
-          (canonical-json-key-loop s (fx+ j 1) n (cons enc acc1))))))
+        (let* ((run (fx> j i))
+               (acc1 (cons (utf8-encode (byte s j)) (if run (cons (sub s i j) acc) acc)))
+               (k1 (if run (fx+ k 2) (fx+ k 1))))
+          (if (fx< k1 64)
+            (canonical-json-key-loop s (fx+ j 1) n acc1 k1)
+            (canonical-json-key-loop s (fx+ j 1) n (collapse-top acc1 k1 nil) 0))))))
 
   ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
   (def- canonical-json-key ((s str)) -> str
@@ -460,7 +484,8 @@
         s
         (canonical-json-key-loop s (fx+ j 1) n
                                  (cons (utf8-encode (byte s j))
-                                       (if (fx> j 0) (list (sub s 0 j)) nil))))))
+                                       (if (fx> j 0) (list (sub s 0 j)) nil))
+                                 (if (fx> j 0) 2 1)))))
 
   ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
   ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
@@ -475,7 +500,8 @@
            (string-key-sets (cdr keys) (put valid k t) (put all k t))
            (let ((ck (canonical-json-key-loop k (fx+ j 1) n
                                               (cons (utf8-encode (byte k j))
-                                                    (if (fx> j 0) (list (sub k 0 j)) nil)))))
+                                                    (if (fx> j 0) (list (sub k 0 j)) nil))
+                                              (if (fx> j 0) 2 1))))
              (string-key-sets (cdr keys) valid (put all ck t))))))
       (t (string-key-sets (cdr keys) valid all))))
 
