@@ -165,6 +165,7 @@ struct RtCompiledPlan {
     uint64_t arena_runs;
     uint64_t arena_builds;
     uint64_t arena_last_host_allocs;
+    uint64_t arena_sig_mismatches;
     /* CR1-W3 end */
 };
 
@@ -224,8 +225,15 @@ static int rt_plan_arena_cmp_cand(const void *a, const void *b) {
     return (ca->op_idx < cb->op_idx) ? -1 : (ca->op_idx > cb->op_idx ? 1 : 0);
 }
 
-static void rt_plan_arena_destroy(RtCompiledPlan *pl) {
+static void rt_plan_arena_destroy(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return;
+    if (pl->arena_buf && pl->arena_bytes > 0) {
+        RT_ASAN_UNPOISON(pl->arena_buf, pl->arena_bytes);
+    }
+    if (st && pl->arena_bytes > 0) {
+        if (st->arena_total_bytes >= pl->arena_bytes) st->arena_total_bytes -= pl->arena_bytes;
+        else st->arena_total_bytes = 0;
+    }
     free(pl->arena_buf);
     free(pl->arena_off);
     free(pl->arena_nbytes);
@@ -263,11 +271,14 @@ static bool rt_plan_arena_sig_match(const RtCompiledPlan *pl, RtSlot *const *in_
 
 /* Greedy descending-size interval packing for CPU non-output plan intermediates.
  * Every placed block is 64-byte aligned and strictly disjoint from all overlapping
- * live intervals [op_idx, last_use[op_idx]]. Falls back cleanly if allocation fails. */
-static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
+ * live intervals [op_idx, last_use[op_idx]]. Under RT_HAS_ASAN, inserts 64-byte
+ * leading/trailing poisoned redzones around every block and poisons the arena on
+ * creation so OOB and use-after-expiry trigger ASan use-after-poison. Disables
+ * arena on build failure so oversized plans never retry O(n_ops^2) packing. */
+static void rt_plan_arena_build(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots,
                                 int ni, const size_t *rec_nbytes) {
     if (!pl || !pl->arena_enable || !pl->last_use || !pl->is_out) return;
-    rt_plan_arena_destroy(pl);
+    rt_plan_arena_destroy(st, pl);
     int n = pl->n_ops;
     size_t *offs = (size_t *)malloc((size_t)(n > 0 ? n : 1) * sizeof(size_t));
     size_t *nbs = (size_t *)calloc((size_t)(n > 0 ? n : 1), sizeof(size_t));
@@ -275,6 +286,7 @@ static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
     RtArenaPlaced *placed = (RtArenaPlaced *)malloc((size_t)(n > 0 ? n : 1) * sizeof(RtArenaPlaced));
     if (!offs || !nbs || !cands || !placed) {
         free(offs); free(nbs); free(cands); free(placed);
+        pl->arena_enable = false;
         return;
     }
     int nc = 0;
@@ -285,10 +297,16 @@ static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
             size_t aligned = 0;
             if (__builtin_add_overflow(rec_nbytes[i], (size_t)63u, &aligned)) {
                 free(offs); free(nbs); free(cands); free(placed);
+                pl->arena_enable = false;
                 return;
             }
             aligned &= ~(size_t)63u;
             if (aligned < 64u) aligned = 64u;
+            if (__builtin_add_overflow(aligned, RT_ARENA_REDZONE, &aligned)) {
+                free(offs); free(nbs); free(cands); free(placed);
+                pl->arena_enable = false;
+                return;
+            }
             cands[nc].op_idx = i;
             cands[nc].end_idx = pl->last_use[i];
             cands[nc].raw_bytes = rec_nbytes[i];
@@ -304,7 +322,7 @@ static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
         int s = cands[ci].op_idx;
         int e = cands[ci].end_idx;
         size_t sz = cands[ci].aligned_bytes;
-        size_t prev_end = 0;
+        size_t prev_end = RT_ARENA_REDZONE;
         size_t best_off = SIZE_MAX;
         size_t best_gap = SIZE_MAX;
         for (int pi = 0; pi < np; ++pi) {
@@ -324,6 +342,7 @@ static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
         size_t block_end = 0;
         if (__builtin_add_overflow(chosen, sz, &block_end) || block_end > RT_PLAN_ARENA_MAX_BYTES) {
             free(offs); free(nbs); free(cands); free(placed);
+            pl->arena_enable = false;
             return;
         }
         if (block_end > total) total = block_end;
@@ -347,8 +366,11 @@ static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
     if (total > 0) {
         if (posix_memalign(&buf, 64, total) != 0 || !buf) {
             free(offs); free(nbs);
+            pl->arena_enable = false;
             return;
         }
+        RT_ASAN_POISON(buf, total);
+        if (st) st->arena_total_bytes += total;
     }
     pl->arena_buf = buf;
     pl->arena_bytes = total;
@@ -377,7 +399,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
         free(pl->ops);
     }
     /* CR1-W3 begin */
-    rt_plan_arena_destroy(pl);
+    rt_plan_arena_destroy(NULL, pl);
     free(pl->last_use);
     free(pl->is_out);
     /* CR1-W3 end */
@@ -391,6 +413,9 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
 static void rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return;
     rt_plan_cg_destroy(st, pl);
+    /* CR1-W3 begin */
+    rt_plan_arena_destroy(st, pl);
+    /* CR1-W3 end */
     rt_plan_free_struct(pl);
 }
 
@@ -2065,12 +2090,18 @@ cg_replay_fail:
     bool rec_cpu_arena = false;
     if (!st->is_cuda && pl->arena_enable) {
         if (pl->arena_built && !rt_plan_arena_sig_match(pl, in_slots, (int)ni)) {
-            rt_plan_arena_destroy(pl);
+            rt_plan_arena_destroy(st, pl);
+            pl->arena_sig_mismatches++;
+            if (pl->arena_sig_mismatches >= 4) {
+                pl->arena_enable = false;
+            }
         }
-        use_cpu_arena = pl->arena_built;
-        rec_cpu_arena = !pl->arena_built;
-        if (rec_cpu_arena && pl->n_ops > 0) {
-            memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
+        if (pl->arena_enable) {
+            use_cpu_arena = pl->arena_built;
+            rec_cpu_arena = !pl->arena_built;
+            if (rec_cpu_arena && pl->n_ops > 0) {
+                memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
+            }
         }
     }
     /* CR1-W3 end */
@@ -2329,8 +2360,12 @@ cg_replay_fail:
         pl->arena_last_host_allocs = st->host_allocs - host_allocs_before;
         if (use_cpu_arena) {
             pl->arena_runs++;
+            pl->arena_sig_mismatches = 0;
+            if (pl->arena_buf && pl->arena_bytes > 0) {
+                RT_ASAN_POISON(pl->arena_buf, pl->arena_bytes);
+            }
         } else if (rec_cpu_arena) {
-            rt_plan_arena_build(pl, in_slots, (int)ni, arena_rec_nbytes);
+            rt_plan_arena_build(st, pl, in_slots, (int)ni, arena_rec_nbytes);
         }
     }
     /* CR1-W3 end */
@@ -2360,8 +2395,12 @@ plan_failed:
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
     /* CR1-W3 begin */
-    if (!st->is_cuda && st->arena_live_slots != 0) {
-        st->poisoned = true;
+    if (!st->is_cuda) {
+        if (st->arena_live_slots != 0) {
+            st->poisoned = true;
+        } else if (use_cpu_arena && pl->arena_buf && pl->arena_bytes > 0) {
+            RT_ASAN_POISON(pl->arena_buf, pl->arena_bytes);
+        }
     }
     /* CR1-W3 end */
     if (mutated_ext || st->poisoned) {
