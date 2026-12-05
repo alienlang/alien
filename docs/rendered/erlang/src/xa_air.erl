@@ -15342,7 +15342,17 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
     HasAttrEff = al_car(Aeres),
     AttrEff = al_cdr(Aeres),
     ExtraCap = xa_air_v_op_extra_cap(Info),
-    E0 = case ((PrivP =:= nil orelse PrivP =:= []) andalso (not ((OpFlags band 1024) =:= 0))) of
+    FfiI2pP = case (Opstr =:= "l.i64.to.ptr") of
+        true ->
+            begin
+                Ca = xa_air_v_get_attr(Attrs, "cap"),
+                ((not (Ca =:= nil orelse Ca =:= [])) andalso (al_str(al_cdr(Ca)) =:= "ffi"))
+            end;
+        false -> nil
+    end,
+    E0 = case ((PrivP =:= nil orelse PrivP =:= []) andalso
+        (FfiI2pP =:= nil orelse FfiI2pP =:= []) andalso
+        (not ((OpFlags band 1024) =:= 0))) of
         true ->
             xa_air_v_push_err(
                 Errs,
