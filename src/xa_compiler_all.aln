@@ -65198,6 +65198,7 @@
     (data "rt_d_w2s_ok" "string" "ok")
     (data "rt_d_w2s_err" "string" "err")
     (data "rt_d_w2s_jit_comp" "string" "xa-jit-compile")
+    (data "rt_d_w2s_jit_dem" "string" "xa-jit-compile-demand")
     (data "rt_d_w2s_jit_sb" "string" "xa-jit-compile-sandbox")
     (data "rt_d_w2s_msg_sb_fuel" "string" "Sandbox fuel limit exceeded")
     (data "rt_d_w2s_msg_sb_mem" "string" "Sandbox memory limit exceeded")
@@ -66980,15 +66981,21 @@
               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
                 (sys-void munmap node 33554432)))))))
 
-    ;; CLI in-process JIT execution: compiles parsed `forms` via `xa-jit-compile`,
+    ;; CLI in-process JIT execution: compiles parsed `forms` via `xa-jit-compile`, or, when `call_name_cstr != 0` and the
+    ;; host exports it, via `xa-jit-compile-demand` with the entry name as a fourth argument (an out-of-band channel only
+    ;; this routine uses, so source forms and nested `xa-jit-call` compiles can never select the demand compile),
     ;; runs `init_fn`, and if `call_name_cstr != 0` invokes the named export with `call_args`.
     ;; Links `jit_buf` onto TC+400 (kind == 2, r_start=r_end=0) before calling `comp_clo` so
     ;; defmacro sandbox OOM retries cannot unmap it via TC+88.
     (routine "rt_w2s_jit_cli_exec" ((forms val) (call_name_cstr i64) (call_args val)) -> (val)
       (let ((comp_clo val (call "rt_w2s_host_export_cached" 8
-                            (+ (- (val->i64 (data "rt_d_w2s_jit_comp")) 2) 16))))
+                            (+ (- (val->i64 (data "rt_d_w2s_jit_comp")) 2) 16)))
+            (dem_clo val (i64->val 0)))
         (if (== (val->i64 comp_clo) 0)
           (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit")) (ret (nil))))
+        (if (!= call_name_cstr 0)
+          (set! dem_clo (call "rt_find_export" (sym-addr "xa_exports_table")
+                          (+ (- (val->i64 (data "rt_d_w2s_jit_dem")) 2) 16))))
         (let* ((tc i64 (tc-load base))
                (saved_jrs i64 (load i64 (i64->ptr (+ tc 280)) 0))
                (saved_jre i64 (load i64 (i64->ptr (+ tc 288)) 0))
@@ -67012,10 +67019,17 @@
           (store i64 (i64->ptr (+ jit_buf 33554424)) 0 saved_chain)
           (store i64 (i64->ptr (+ tc 400)) 0 jit_buf)
           (let* ((symalist val (call "rt_build_jit_symalist"))
-                 (cargs val (call "rt_b_cons" forms
-                              (call "rt_b_cons" symalist
-                                (call "rt_b_cons" (i64->val (shl jit_buf 3)) (nil)))))
-                 (pkg val (call "rt_apply_list" comp_clo cargs)))
+                 (pkg val (nil)))
+            (if (!= (val->i64 dem_clo) 0)
+              (set! pkg (call "rt_apply_list" dem_clo
+                          (call "rt_b_cons" forms
+                            (call "rt_b_cons" symalist
+                              (call "rt_b_cons" (i64->val (shl jit_buf 3))
+                                (call "rt_b_cons" (call "rt_w1s_str_from_cstr" call_name_cstr) (nil)))))))
+              (set! pkg (call "rt_apply_list" comp_clo
+                          (call "rt_b_cons" forms
+                            (call "rt_b_cons" symalist
+                              (call "rt_b_cons" (i64->val (shl jit_buf 3)) (nil)))))))
             (let-mv ((init_fn i64) (jit_exp i64) (r_start i64) (r_end i64))
                 (call "rt_w2s_install_jit" jit_buf pkg)
               (if (== init_fn 0)
@@ -77348,8 +77362,8 @@ AI U27 ^jDIGnDjFiCyHwH+HPDxH $26:KA !AI0 #CA @cA #QA INI7IgUi7jUi1BOSJeNSJiMSFC8
 ;; Templates for 99 of 99 sb portable runtime routines (4 with an -O2 variant).
 ;; Returns the x86-64 template table for the sb portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-sb ()
-  "rt_fatal_str rt_print_backtrace rt_fatal_nl rt_write_cstr rt_d_err_pfx rt_w2s_jev_memo_end rt_jit_invoke_tramp rt_w2s_unwind_try_jit rt_sb_unlock_locks rt_sb_longjmp xstr_19 rt_sb_stack_err rt_d_msg_stk_ovf rt_d_w2s_msg_sb_stack xstr_4 xstr_5 rt_sandbox_fuel_err rt_d_w2s_msg_sb_fuel xstr_2 rt_alloc_slow rt_sandbox_mem_err rt_w1s_arena_grow rt_w2s_large_old_p rt_w2s_alloc_old_large rt_gc_entry rt_gc_grow_for rt_gc_oom rt_prim_oob rt_b_error rt_w2s_error_uncaught rt_d_msg_error rt_w2s_error_join_fatal rt_d_w2s_msg_sb_err rt_w2s_error_format xstr_15 xstr_16 rt_perm_lock rt_sym_lock rt_pool_l0_lock rt_pool_l1_lock rt_ux_fd_lock rt_pool_fut_lock rt_peer_lock rt_w2p_msg_free rt_w2p_pool_try_enc rt_w2p_fut_release_blk rt_d_w2s_msg_clo_jit rt_jit_evacuate_val xstr_33 rt_b_format_sexp rt_w2s_error_join rt_str_append2 rt_d_sp rt_w2s_error_part xstr_18 xstr_20 rt_d_nl xstr_17 rt_sandbox_stack_err rt_d_w2s_msg_sb_mem rt_sandbox_tick rt_sb_chk_cap rt_sb_cap_err rt_w2s_rem_push_obj rt_old_alloc rt_w2s_cstr_len rt_w2s_cstr_eq rt_w2s_str_has_nul rt_w2s_check_no_nul rt_err_not_str rt_w1s_io_err rt_w2s_str_from_buf rt_str_alloc rt_d_empty rt_val_empty_str rt_w2s_str_from_cstr rt_find_export rt_w2s_jit_cache_cells rt_d_w2s_jit_cache xbx_db_ xbx_db_2 rt_w2s_host_export_cached xa_exports_table rt_jit_lookup_sym rt_build_jit_symalist rt_w2s_symalist_heap rt_w2s_symalist_perm rt_jit_symtab rt_perm_alloc_try rt_b_cons rt_apply_list rt_w1s_apply rt_err_notfn rt_w2s_unpack_chunks rt_w2s_install_jit rt_w2s_jit_mmap rt_w2s_now_ns rt_w2s_jev_charge rt_w2s_jev_depth_inc rt_d_w2s_msg_depth rt_w2s_jev_depth_dec rt_w2s_jev_memo_sync rt_w2s_jev_memo_get rt_w2s_jev_memo_put rt_alloc rt_rem_slot rt_w2s_jev_rawbox rt_w2s_jev_tagbox1 rt_w2s_jev_rec rt_w2s_jev_map rt_w2s_jev_hnode rt_w2s_jev_vec rt_w2s_jev_pair_mark_clean rt_w2s_jev_pair_copy_prefix rt_w2s_jev_pair_finish_prefix rt_w2s_jev_pair rt_b_string_to_symbol xstr_85 rt_w2s_cleanup_jit_chain rt_sb_parse_cap_tok rt_w2s_sb_is_all_str rt_w2s_sb_parse_str_csv rt_sb_parse_caps rt_b_xa_jit_call rt_d_w2s_msg_nojit rt_d_w2s_msg_jit_oom rt_err_catch_depth rt_bad_ret rt_d_w2s_msg_notfound rt_d_w2s_jit_comp rt_d_w2s_msg_sb_jitcall xstr_28 xstr_31 xstr_32 xstr_34 rt_w2s_jit_cli_cleanup rt_multicore_active rt_w2s_jit_cli_exec rt_w2s_capture_sb_stats rt_w2s_sb_runner rt_d_w2s_jit_sb xstr_37 xstr_38 xstr_39 rt_w2s_sb_early_err rt_w2s_iso_mk_pair rt_u64_to_val rt_d_w2s_err rt_intern_buf xstr_7 rt_w2s_sb_common rt_d_msg_not_num rt_d_w2s_msg_sb_lim rt_d_msg_not_str rt_d_w1s_io rt_d_w2s_msg_sb_nested rt_d_w2s_msg_sb_arity xstr_42 xstr_43 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_w2s_iso_enc_u8 rt_w2s_iso_enc_u32 rt_w2s_iso_enc_i64 rt_w2s_iso_enc_bytes rt_w2s_iso_count_hnode rt_w2s_iso_enc_hnode rt_w2s_iso_enc_val rt_w2s_iso_encode_into rt_w2s_iso_dec_u8 rt_w2s_iso_dec_u32 rt_w2s_iso_dec_i64 rt_w2s_iso_dec_val rt_big_norm rt_b_map_put rt_b_make_map rt_w2s_iso_decode_from rt_w2s_emit_bpf_ins rt_build_seccomp_bpf rt_w2s_iso_mk_err rt_w2s_iso_now_ms rt_div_zero rt_w2s_iso_write_timed rt_w2s_iso_read_timed rt_w2s_iso_read_exact rt_w2s_iso_write_all_chk rt_w2s_iso_wait_reap rt_w2s_iso_reap_err rt_d_w2s_iso_seccomp rt_d_w2s_iso_xcpu rt_d_w2s_iso_segv rt_d_w2s_iso_term xstr_24 xstr_25 xstr_26 xstr_27 rt_w2s_iso_move_fd_ge2 rt_w2s_iso_dup3_retry rt_b_xa_jit_sandbox_isolated rt_d_w2s_iso_forms rt_d_w2s_iso_fn rt_d_w2s_iso_args rt_d_w2s_iso_caps rt_d_w2s_iso_limits rt_d_w2s_iso_enc rt_d_w2s_iso_pipe rt_d_w2s_iso_fork rt_d_w2s_iso_dashdash rt_d_w2s_iso_notc_flag rt_d_w2s_iso_strict_flag rt_d_w2s_iso_f_call rt_d_w2s_iso_f_args rt_d_w2s_iso_f_arg rt_d_w2s_iso_f_intarg rt_d_w2s_iso_f_farg rt_d_w2s_iso_f_farg2 rt_d_w2s_iso_f_larg rt_d_w2s_iso_f_lman rt_d_w2s_iso_f_out rt_d_w2s_iso_f_oelf rt_d_w2s_iso_f_ohex rt_d_w2s_iso_f_jit rt_d_w2s_iso_f_gcsz rt_d_w2s_iso_f_gcth rt_d_w2s_iso_f_bench rt_d_w2s_iso_f_rinit rt_d_w2s_iso_f_rstep rt_d_w2s_iso_f_rrep rt_d_w2s_iso_f_tsep rt_d_w2s_iso_f_sfile rt_d_w2s_iso_f_s rt_d_w2s_iso_self_exe rt_d_w2s_iso_worker_flag rt_cli_argc rt_cli_argv rt_d_w2s_iso_timeout rt_d_w2s_iso_inv_rep rt_w2p_validate_wire rt_d_w2s_iso_mal_rep rt_d_w2s_ok rt_d_w2s_iso_arity xstr_175 xstr_176 xstr_177 xstr_178 xstr_179 xstr_180 xstr_181 xstr_182 xstr_183 xstr_184 xstr_185 xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 xstr_193 xstr_194 xstr_195 xstr_196 xstr_197 xstr_198 xstr_199 xstr_200 xstr_201 xstr_202 xstr_203 xstr_204 xstr_205 xstr_206 xstr_207 xstr_208 xstr_209 xstr_210 xstr_211 xstr_212 xstr_213 xstr_214 rt_w2s_iso_set_rlimit rt_w2s_iso_prctl rt_sandbox_worker_main rt_parse_lisp rt_d_w2s_iso_none rt_d_w2s_iso_rep_big xstr_86 xstr_87 xstr_88 xstr_89
-I14dC8rAAAAAoD 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM AAAAAg0xAiGEBAA AAAAAk7BAAAAIdMgwBRAAA VhUilrmATFkV VhUilrGAINI7IgO Il43IloxoD lx0icUC+BAAAMlD3PYI lh0xEUC4AAAAAAAAAMM 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAADD 4GAAAAQZIdMBlAOAAAAAAAAADD xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7IgUi9BP6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM xAcMSHTyFFDwBtLBAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAgUis31w IdMw/////XGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAAItYXwjUis31w I1IeCgO 4eAAAAQMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8IlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM IlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM INI7ogUi7jUi1BOSJWF2oD IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRQj0i4BBSLWH4ItYVYjO VhUilr2ATFkV INI7AhUi7jUi1hNSJWF0oD I14Q7z0idhqSLyH2Qg0i1hNSLWF0oD ItYRgi0gAHASJWEoItYRgy0idhKT5gNfDjbAAAAAIlYRwy0idBbTFuNdYkUjGtASL2EqIFc4DgUj8gATJ6P6 MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w VhUilrGBTFkV Il43ItYd4i0idBPTLWH6MtYfgjUis3V6 IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w lh0xEUC4AAAAAAAAAgUifjO Il43ItYdgj0iVhNSL2F8MtYdojUis3V6 ItYXwz0i1hOSJyeXDD IVIwPQogAAAAlh0xEUC4AAAAAAAAAgUifjO lx0icUC4AAAAJlz41BCSJWEolx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB66Fo7BAAAAFFz2lxUicUC4AAAAIVo001ASL2F8MtYdojUis31w JloxIl43IloxoD IlI+lh0xEUC4AAAAAAAAAMM 4aAAAAQZIdMBlAOAAAAAAAAADD 4+LAAAQZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAg0idBPSJyeXDD VhUilrWBTFkV I1IcQ8LCAAAAoD ItYfQjUiGjO ItYfYjUiGjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM lh0xEUC4AAAAAAAAAg0i9hISJaM6 lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFsItYhw9///v+EIdcRweAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/AhkDAAAw0idBaTFuddag0iVhMTL2FwMlomgHAAAw0idhLTJqJ6BAAAItYVIjUiKiRAAAATJKIIBAAAMtYXwyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkM6 MtYXQ3UhbTnPItYfwyUiejO IVIwPQ4oAAAAIl4xMlo9oD lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYRIz0idBJTJiJkBAAAItYfIi7CAAAA+CAAAIwDFgUjFA BAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w IFIwI///Bg0iNhJSLmIKBAAAIlICItYRIiUgAj+//HASHDAAAAAAItYRIiUgAD///HASHDAAAAAAItYRIiUgAj///HATL2FkMlIGItYRYy0idhITJiJkBAAAoD I1IcQ8LEAAAAoD ItYRYj0goLASNCHEItYfAiO IVIwPQoCBAAAIl4xMlo/oD ItYTYyUihCaAAAATLmKcBAAAlh0xEUC8BAAAAAAAAUGSHTQJAFAAAEAAAAASL2EwIdcQQAAAAAASL2EmIdcgAHAAAAAAAAASL2EqIFc6DgUg5DAABAwcFkLAAEAAIFY+AAAQAYXB5CAAABASLWFmIloiYHAAAw0idhaSBuPAAAQAydQuAAAABs+AMlY2INYwBgUiKi//AAASLWFiIFowAAAACgUiHj0i1hI6 Il4wItYRYi0xAidAAAAAAAAAIdMg4/PAAAAAAAATL2FuNV420lASL2HwoD I1IeQ47AAAAAoD AAAAEgUg5DgyauzfGgUiNB76Ig0xFBLAKr5OItYfYjO IdMAoBDAAg0xAhABAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///PSDicBI1YjA8///jUiBw0idC2///PTJmFCI1YP MtYXoWGTJyRJAIAAAUGSHTQJIDAAAEAAAAASJqMTLWEsMtYTA7rAAAAA5GAAAAA6 JloxItYRgy0idhJTJiJGBAAAMtYXQyUiYCSAAAATL2FiMlImoEAAAw0idBITJiJMBAAAMtYn49///zUiYCeAAAATL2Jc////MlImoHAAAw0idi2///PTJiJkBAAAIdMgoGAAAAAAAAATL2F0lxUicUCy/DAAMtYXI3Uhb/AheDAAAg0iFC2///PSLiHGoD Jl4xItYhg9///j0i4BC6 IlYRYj0iFC2///PSLiHKoD IlYRQ/LOAAAAoD IdMAohDAAg0xAhQBAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///fuEAAAAgUwhPASBgMSDCMEMtYXQzUiYg0iFC0///PSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w Il43Mlo9ItYXwz0i1hOTL2H4IlI7dlO ItYvY9///j7CAAAA+CAAAEwDFgUjFA IN4xCg0i1hMSLWFuoD IVIw51BSHD8/////lh0xEUC4AAAAAAAAAg0idBPSJyeXDD IVIw4BFSL2H6ItYdIjO ItYdQj0gGDBSLWFyIFs4Dg0i9hOSL2F8IlI7dlO IVIw4xESL2H6ItYdQjO ItYdgj0gGDBSL2H6ItYVQj0idBPSJyeXpD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD Id8RQAAAAAQMAXGSHTQJgDAAAAAAAAww ItYfgjO IdMQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRgj0xABBAAAAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IdcQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD IN4xCgUis3V6 I1IcQg0i9i0///P6 INIwQkUiDBRSHPEG ItYfAirPAAAA+mAAAAwDFg0i9BI6 I1IeQ4rAAAAAoD ItYf4i7CAAAA+CAEABwDFgUj9A IN4xCg0idBPTLWH6MtYfgjUis3V6 ItYfIi7AAAAAPUASL2Hg46DAAAgvJAAAA8QBItYfAiO ItYfIi7AAAAAPUASL2Hu4uAAAAgvAABQA8QBItYfAi0idBPTLWH6MtYfgjUis3V6 /eAAAAgvEAAAAgO /mAAAAgvAAAAggO /GAAAAgvJAAAAgO /aCAAAgvBAAAAgO M1Ynwz///zUidhKTJ+dM2jO I1Yjw7///j0D/CsZJGASLWEqIlYQIgUiKjbPBAAA/GAAAAgvAAAAA8QBIVIw0xAunDAAA87eAAAAPUAuJAAAA8LAAAAA+CAEABguDAAAAEkuiAAAAk0xA/////fQ5CAAAAwDFgUiFhaSJOMSFCsfJgUg4DA8//vdMg75AAAA/GAAAAwDFg0i9hKSNeHFx8vuEAAAAgO IVIw1xAunDAAA8bAAAAAPUASLWEqEtIWUwUidBaSDufA8lQSBuPAAAEA2xAunDAAA8bAAAAAPUASL2HqI14dYg0iVBaM/jO IVIw1xAunDAAA8bAAAAAPUASNWIA////IlYRYi0i9hKSDeMGItYdgiUiCjO JloxItYRQi0iACXAAAASFCMdDkUiFnUjGtPTLiHEMtIWYwUidBLSNWA Il4xItYRIj6B0dAuAAAQAsOBIFM+DgUg4DAEAAAfUgUg4DAAABgfFgLAAAEAIlYRguOCIdcRgCAEAAASLWHqINoxYg0iVBK6 IVIw+lATL2FoMlD22pESN2D ItYdoi0gGjBSJesuAABAAgO IlYRgmUiDjUhA7XCIFI+AABAAYHD4eOAAAwvBAAAA8QBItYRgi0iNhKSjBdiRRBSNCFBI1YcU8bAAAAAoD 4eOAAAwvAAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4xCg0xFh/BAAAAoD
+  "rt_fatal_str rt_print_backtrace rt_fatal_nl rt_write_cstr rt_d_err_pfx rt_w2s_jev_memo_end rt_jit_invoke_tramp rt_w2s_unwind_try_jit rt_sb_unlock_locks rt_sb_longjmp xstr_19 rt_sb_stack_err rt_d_msg_stk_ovf rt_d_w2s_msg_sb_stack xstr_4 xstr_5 rt_sandbox_fuel_err rt_d_w2s_msg_sb_fuel xstr_2 rt_alloc_slow rt_sandbox_mem_err rt_w1s_arena_grow rt_w2s_large_old_p rt_w2s_alloc_old_large rt_gc_entry rt_gc_grow_for rt_gc_oom rt_prim_oob rt_b_error rt_w2s_error_uncaught rt_d_msg_error rt_w2s_error_join_fatal rt_d_w2s_msg_sb_err rt_w2s_error_format xstr_15 xstr_16 rt_perm_lock rt_sym_lock rt_pool_l0_lock rt_pool_l1_lock rt_ux_fd_lock rt_pool_fut_lock rt_peer_lock rt_w2p_msg_free rt_w2p_pool_try_enc rt_w2p_fut_release_blk rt_d_w2s_msg_clo_jit rt_jit_evacuate_val xstr_33 rt_b_format_sexp rt_w2s_error_join rt_str_append2 rt_d_sp rt_w2s_error_part xstr_18 xstr_20 rt_d_nl xstr_17 rt_sandbox_stack_err rt_d_w2s_msg_sb_mem rt_sandbox_tick rt_sb_chk_cap rt_sb_cap_err rt_w2s_rem_push_obj rt_old_alloc rt_w2s_cstr_len rt_w2s_cstr_eq rt_w2s_str_has_nul rt_w2s_check_no_nul rt_err_not_str rt_w1s_io_err rt_w2s_str_from_buf rt_str_alloc rt_d_empty rt_val_empty_str rt_w2s_str_from_cstr rt_find_export rt_w2s_jit_cache_cells rt_d_w2s_jit_cache xbx_db_ xbx_db_2 rt_w2s_host_export_cached xa_exports_table rt_jit_lookup_sym rt_build_jit_symalist rt_w2s_symalist_heap rt_w2s_symalist_perm rt_jit_symtab rt_perm_alloc_try rt_b_cons rt_apply_list rt_w1s_apply rt_err_notfn rt_w2s_unpack_chunks rt_w2s_install_jit rt_w2s_jit_mmap rt_w2s_now_ns rt_w2s_jev_charge rt_w2s_jev_depth_inc rt_d_w2s_msg_depth rt_w2s_jev_depth_dec rt_w2s_jev_memo_sync rt_w2s_jev_memo_get rt_w2s_jev_memo_put rt_alloc rt_rem_slot rt_w2s_jev_rawbox rt_w2s_jev_tagbox1 rt_w2s_jev_rec rt_w2s_jev_map rt_w2s_jev_hnode rt_w2s_jev_vec rt_w2s_jev_pair_mark_clean rt_w2s_jev_pair_copy_prefix rt_w2s_jev_pair_finish_prefix rt_w2s_jev_pair rt_b_string_to_symbol xstr_85 rt_w2s_cleanup_jit_chain rt_sb_parse_cap_tok rt_w2s_sb_is_all_str rt_w2s_sb_parse_str_csv rt_sb_parse_caps rt_b_xa_jit_call rt_d_w2s_msg_nojit rt_d_w2s_msg_jit_oom rt_err_catch_depth rt_bad_ret rt_d_w2s_msg_notfound rt_d_w2s_jit_comp rt_d_w2s_msg_sb_jitcall xstr_28 xstr_31 xstr_32 xstr_34 rt_w2s_jit_cli_cleanup rt_multicore_active rt_w2s_jit_cli_exec rt_d_w2s_jit_dem rt_w1s_str_from_cstr xstr_21 xstr_22 xstr_25 xstr_26 xstr_27 rt_w2s_capture_sb_stats rt_w2s_sb_runner rt_d_w2s_jit_sb xstr_37 xstr_38 xstr_39 rt_w2s_sb_early_err rt_w2s_iso_mk_pair rt_u64_to_val rt_d_w2s_err rt_intern_buf xstr_7 rt_w2s_sb_common rt_d_msg_not_num rt_d_w2s_msg_sb_lim rt_d_msg_not_str rt_d_w1s_io rt_d_w2s_msg_sb_nested rt_d_w2s_msg_sb_arity xstr_42 xstr_43 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_w2s_iso_enc_u8 rt_w2s_iso_enc_u32 rt_w2s_iso_enc_i64 rt_w2s_iso_enc_bytes rt_w2s_iso_count_hnode rt_w2s_iso_enc_hnode rt_w2s_iso_enc_val rt_w2s_iso_encode_into rt_w2s_iso_dec_u8 rt_w2s_iso_dec_u32 rt_w2s_iso_dec_i64 rt_w2s_iso_dec_val rt_big_norm rt_b_map_put rt_b_make_map rt_w2s_iso_decode_from rt_w2s_emit_bpf_ins rt_build_seccomp_bpf rt_w2s_iso_mk_err rt_w2s_iso_now_ms rt_div_zero rt_w2s_iso_write_timed rt_w2s_iso_read_timed rt_w2s_iso_read_exact rt_w2s_iso_write_all_chk rt_w2s_iso_wait_reap rt_w2s_iso_reap_err rt_d_w2s_iso_seccomp rt_d_w2s_iso_xcpu rt_d_w2s_iso_segv rt_d_w2s_iso_term xstr_24 rt_w2s_iso_move_fd_ge2 rt_w2s_iso_dup3_retry rt_b_xa_jit_sandbox_isolated rt_d_w2s_iso_forms rt_d_w2s_iso_fn rt_d_w2s_iso_args rt_d_w2s_iso_caps rt_d_w2s_iso_limits rt_d_w2s_iso_enc rt_d_w2s_iso_pipe rt_d_w2s_iso_fork rt_d_w2s_iso_dashdash rt_d_w2s_iso_notc_flag rt_d_w2s_iso_strict_flag rt_d_w2s_iso_f_call rt_d_w2s_iso_f_args rt_d_w2s_iso_f_arg rt_d_w2s_iso_f_intarg rt_d_w2s_iso_f_farg rt_d_w2s_iso_f_farg2 rt_d_w2s_iso_f_larg rt_d_w2s_iso_f_lman rt_d_w2s_iso_f_out rt_d_w2s_iso_f_oelf rt_d_w2s_iso_f_ohex rt_d_w2s_iso_f_jit rt_d_w2s_iso_f_gcsz rt_d_w2s_iso_f_gcth rt_d_w2s_iso_f_bench rt_d_w2s_iso_f_rinit rt_d_w2s_iso_f_rstep rt_d_w2s_iso_f_rrep rt_d_w2s_iso_f_tsep rt_d_w2s_iso_f_sfile rt_d_w2s_iso_f_s rt_d_w2s_iso_self_exe rt_d_w2s_iso_worker_flag rt_cli_argc rt_cli_argv rt_d_w2s_iso_timeout rt_d_w2s_iso_inv_rep rt_w2p_validate_wire rt_d_w2s_iso_mal_rep rt_d_w2s_ok rt_d_w2s_iso_arity xstr_175 xstr_176 xstr_177 xstr_178 xstr_179 xstr_180 xstr_181 xstr_182 xstr_183 xstr_184 xstr_185 xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 xstr_193 xstr_194 xstr_195 xstr_196 xstr_197 xstr_198 xstr_199 xstr_200 xstr_201 xstr_202 xstr_203 xstr_204 xstr_205 xstr_206 xstr_207 xstr_208 xstr_209 xstr_210 xstr_211 xstr_212 xstr_213 xstr_214 rt_w2s_iso_set_rlimit rt_w2s_iso_prctl rt_sandbox_worker_main rt_parse_lisp rt_d_w2s_iso_none rt_d_w2s_iso_rep_big xstr_86 xstr_87 xstr_88 xstr_89
+I14dC8rAAAAAoD 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM AAAAAg0xAiGEBAA AAAAAk7BAAAAIdMgwBRAAA VhUilrmATFkV VhUilrGAINI7IgO Il43IloxoD lx0icUC+BAAAMlD3PYI lh0xEUC4AAAAAAAAAMM 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAADD 4GAAAAQZIdMBlAOAAAAAAAAADD xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7IgUi9BP6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM xAcMSHTyFFDwBtLBAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAgUis31w IdMw/////XGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAAItYXwjUis31w I1IeCgO 4eAAAAQMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8IlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM IlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM INI7ogUi7jUi1BOSJWF2oD IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRQj0i4BBSLWH4ItYVYjO VhUilr2ATFkV INI7AhUi7jUi1hNSJWF0oD I14Q7z0idhqSLyH2Qg0i1hNSLWF0oD ItYRgi0gAHASJWEoItYRgy0idhKT5gNfDjbAAAAAIlYRwy0idBbTFuNdYkUjGtASL2EqIFc4DgUj8gATJ6P6 MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w VhUilrGBTFkV Il43ItYd4i0idBPTLWH6MtYfgjUis3V6 IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w lh0xEUC4AAAAAAAAAgUifjO Il43ItYdgj0iVhNSL2F8MtYdojUis3V6 ItYXwz0i1hOSJyeXDD IVIwPQogAAAAlh0xEUC4AAAAAAAAAgUifjO lx0icUC4AAAAJlz41BCSJWEolx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB66Fo7BAAAAFFz2lxUicUC4AAAAIVo001ASL2F8MtYdojUis31w JloxIl43IloxoD IlI+lh0xEUC4AAAAAAAAAMM 4aAAAAQZIdMBlAOAAAAAAAAADD 4+LAAAQZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAg0idBPSJyeXDD VhUilrWBTFkV I1IcQ8LCAAAAoD ItYfQjUiGjO ItYfYjUiGjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IFIww+//Bg0xAIAAAAASLWEgIFIw4+//Bw0idhLTJiBSLWEgIFIwA///Bw0idBLTJiBSLWEgIFIwI///Bw0idhKTJiBSLWEgIFIwQ///Bw0idBKTJiBSLWEgIFIwY///Bw0idhJTJiBSLWEgIFIwg///Bw0idBJTJiBSLWEgIFIwo///Bg0xAAAAAAASLWEgIFIww///Bg0xAAAAAAASLWEgIFIw4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 Ml4/IloxoD Iloxlh0xEUC4AAAAAAAAAg0i9BI6 lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/AhkDAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkM6 MtYXI3UhbTnPItYfoyUiejO IVIwPQ4oAAAAIl4xMlo9oD lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYRAz0idhITJiJkBAAAItYfAi7CAAAA+CAAAIwDFgUjFA BAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w IFIwI///Bg0iNhJSLmIKBAAAIlICItYRIiUgAj+//HASHDAAAAAAItYRIiUgAD///HASHDAAAAAAItYRIiUgAj///HATL2FkMlIGItYRYy0idhITJiJkBAAAoD I1IcQ8LEAAAAoD lh0xEUC4AAAAAAAAAg0i9hISJaM6 ItYRYj0goLASNCHEItYfAiO IVIwPQoCBAAAIl4xMlo/oD ItYTYyUihCaAAAATLmKcBAAAlh0xEUC8BAAAAAAAAUGSHTQJAFAAAEAAAAASL2EwIdcQQAAAAAASL2EmIdcgAHAAAAAAAAASL2EqIFc6DgUg5DAABAwcFkLAAEAAIFY+AAAQAYXB5CAAABASLWFmIloiYHAAAw0idhaSBuPAAAQAydQuAAAABs+AMlY2INYwBgUiKi//AAASLWFiIFowAAAACgUiHj0i1hI6 Il4wItYRYi0xAidAAAAAAAAAIdMg4/PAAAAAAAATL2FuNV420lASL2HwoD I1IeQ47AAAAAoD AAAAEgUg5DgyauzfGgUiNB76Ig0xFBLAKr5OItYfYjO IdMAoBDAAg0xAhABAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///PSDicBI1YjA8///jUiBw0idC2///PTJmFCI1YP MtYXoWGTJyRJAIAAAUGSHTQJIDAAAEAAAAASJqMTLWEsMtYTA7rAAAAA5GAAAAA6 JloxItYRgy0idhJTJiJGBAAAMtYXQyUiYCSAAAATL2FiMlImoEAAAw0idBITJiJMBAAAMtYn49///zUiYCeAAAATL2Jc////MlImoHAAAw0idi2///PTJiJkBAAAIdMgoGAAAAAAAAATL2F0lxUicUCy/DAAMtYXI3Uhb/AheDAAAg0iFC2///PSLiHGoD Jl4xItYhg9///j0i4BC6 IlYRYj0iFC2///PSLiHKoD IlYRQ/LOAAAAoD IdMAohDAAg0xAhQBAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///fuEAAAAgUwhPASBgMSDCMEMtYXQzUiYg0iFC0///PSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w Il43Mlo9ItYXwz0i1hOTL2H4IlI7dlO ItYvY9///j7CAAAA+CAAAEwDFgUjFA IN4xCg0i1hMSLWFuoD IVIw51BSHD8/////lh0xEUC4AAAAAAAAAg0idBPSJyeXDD IVIw4BFSL2H6ItYdIjO ItYdQj0gGDBSLWFyIFs4Dg0i9hOSL2F8IlI7dlO IVIw4xESL2H6ItYdQjO ItYdgj0gGDBSL2H6ItYVQj0idBPSJyeXpD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD Id8RQAAAAAQMAXGSHTQJgDAAAAAAAAww ItYfgjO IdMQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRgj0xABBAAAAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IdcQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD IN4xCgUis3V6 I1IcQg0i9i0///P6 INIwQkUiDBRSHPEG ItYfAirPAAAA+mAAAAwDFg0i9BI6 I1IeQ4rAAAAAoD ItYf4i7CAAAA+CAEABwDFgUj9A IN4xCg0idBPTLWH6MtYfgjUis3V6 ItYfIi7AAAAAPUASL2Hg46DAAAgvJAAAA8QBItYfAiO ItYfIi7AAAAAPUASL2Hu4uAAAAgvAABQA8QBItYfAi0idBPTLWH6MtYfgjUis3V6 /eAAAAgvEAAAAgO /mAAAAgvAAAAggO /GAAAAgvJAAAAgO /aCAAAgvBAAAAgO M1Ynwz///zUidhKTJ+dM2jO I1Yjw7///j0D/CsZJGASLWEqIlYQIgUiKjbPBAAA/GAAAAgvAAAAA8QBIVIw0xAunDAAA87eAAAAPUAuJAAAA8LAAAAA+CAEABguDAAAAEkuiAAAAk0xA/////fQ5CAAAAwDFgUiFhaSJOMSFCsfJgUg4DA8//vdMg75AAAA/GAAAAwDFg0i9hKSNeHFx8vuEAAAAgO IVIw1xAunDAAA8bAAAAAPUASLWEqEtIWUwUidBaSDufA8lQSBuPAAAEA2xAunDAAA8bAAAAAPUASL2HqI14dYg0iVBaM/jO IVIw1xAunDAAA8bAAAAAPUASNWIA////IlYRYi0i9hKSDeMGItYdgiUiCjO JloxItYRQi0iACXAAAASFCMdDkUiFnUjGtPTLiHEMtIWYwUidBLSNWA Il4xItYRIj6B0dAuAAAQAsOBIFM+DgUg4DAEAAAfUgUg4DAAABgfFgLAAAEAIlYRguOCIdcRgCAEAAASLWHqINoxYg0iVBK6 IVIw+lATL2FoMlD22pESN2D ItYdoi0gGjBSJesuAABAAgO IlYRgmUiDjUhA7XCIFI+AABAAYHD4eOAAAwvBAAAA8QBItYRgi0iNhKSjBdiRRBSNCFBI1YcU8bAAAAAoD 4eOAAAwvAAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4xCg0xFh/BAAAAoD
 AA U20 ^BACADAEAFAGAHAIAJA $19:Ml2cwVkcy9mc6AC !AA0 VhUilrWATh0gsDGSJufZItIBlAUAAAASFC8DFmNAAAQZItIBlAAAAAATLiJo3DAAMlYXojO @FA MtYXo3UhbXnVI1YP @KA #AA @DA Ilo3/KAAAAA6 @DA Il43oD @CA oD @BA #BA I1YRQiUiYUGSHTQJAIAAAAAAAAQZIdMBlgMAAAQAAAAAItYfojUiC7bAAAAAxkcRxAcRxkM6 @GA #BA lh0iMUCAAAAAlh0xEUC+BAAAAAAAAg0g4LQdWwUihCaAAAASLGJcBAAAIVo00NQSJWNSDi/A1pSZItIBlAZAAAASFCMdMg0iJC79AAAS5gcdFgUiYvOCIl43oD @HA Il4wIl43oD @IA Il43oD @JA 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w
 LA U6 ^MAAANA $4:TRXYjtGIvZXZyZGbvdnC $5:TFmbkJ2b4Byc0F2YrBCbp1Wa0BSZ4NWZlRWZkB !LA0 lh0iEUCQBAAAINI+CQHEI1YP @OA IN4xCkO @AA I1YP @PA IN4xCkO @AA
 QA U3 ^RAAA $2:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ !QA0 I1YP @SA IN4xCkO @AA
@@ -77412,47 +77426,47 @@ vA U6 ^FAsB !vA0 AZ/xHQXRIN4/HQ3Plx0icUC+BAAAMlD3PYI @LA VhUilrWAThO @sB Il4woD 
 6B U36 ^5B4B3B !6B0 IlI+INI4Hg0g/fwDEqaAAAQVIlY5qFwUINI7Qg0g4LwDEqUAAAASDi/APQIQBAAAINI+B8QheEAAAg0iHdASL+0DINY+H8AhFCAAAgUi7j0xFhOAAAAAM14W/Hk9DfwDF2UAAAASLO0BIlYwINY4Hg0g5LAdMg0g5PAdGg0iFh+6ig0g5LAdEg0iAVASNik/I1YeQg0iwZA6 @3B MtYXozUCYj0ib9ASJWE6M14W/Hk9DfAdvm+9AAAAlh0xEUC4AAAAAAAAAg0idBPSJyeXDjUiBj0ghfASDmvA05BSDm/A0hRMAXGSHTQJgDAAAAAAAAASL2F8IlI7dNMSDmvA0lASLCUBIl4wrPASJOMSJeM6 @4B IVIw1dCSNOk/I1IeQg0izZA6 @3B #uA #uA #UA INI+CQnBIt4XFs+AIl4+Il43oD @4B IVIw0ZRZIdMBlAOAAAAAAAAAItYXwjUis31wIl43ItYXwjUis3V6 @5B ItYRonOA////xAcZIdMBlAOAAAAAAAAADD
 7B U35 ^8BAA9B+B/BACvAaBMBGAeBUBZBfBBCRBEBFBCC $28:4FWLqlGdtM2btBXasVG $31:GVnbjRXav5GIu9GdgY2b15GZ $32:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $33:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK $34:4FWLqlGdtMWYsxGIpNHIu9GdgEGbs92dlRGIp52cpRWZgEGIzFmbkJ2b4B !7B0 #IA @LA #vA BdlaHo2BIFI7wCAAAgUi7nUi2nUiXXGSLSQJAFAAAg0g4LwDE+pBAAATN6l/BZ/wH8QhpZAAAgUi3jO @EB I1YB @DC #wA @RB IlYRYjUhA/AhMYAAAUGTLyRJAAAAAwUidhcZMtIHlAUAAAATJ2FwItYRIz0iYiRAAAATJ2FuMtImgEAAAwUidBLTLiJKBAAAMlYXoy0iYCTAAAATJ2FoItYRIz0iYCeAAAATJ2FmMtImoHAAAwUidBJTLiJkBAAAMlYXIiO @fB IlYRAmUiD3Uhb/gjVVAAAgUgAD7//HATL2FwJN4+D8AlB/gtJjUiIg0iFBISBCMu//fAMtYX4yUiYg0iFBISBCMw//fAMtYXwyUiYg0iFBISBCMy//fAMtYXoyUiYg0iFBISBCM0//fAMtYXgyUiYg0iFBISBCM2//fAMtYXYyUiYg0iFBISBCM4//fAMtYXQyUiYg0iFBISBCM6//fAIdMAAAAAAg0iFBISBCM8//fAIdMAAAAAAg0iFBISBCM+//fAMtYXIyUiYg0iFhMTL2FgMlImQGAAAgO @UB IlYRQj0i9BISBf+A+eAAAAA6 @ZB #xA @ZB #HA @ZB #yA @aB lh0xEUC4AAAAAAAAAg0i9BISJaM6 @eB lx0icUC4AAAAJlz41FESJWIY////lx0icUC2AAAAMlYnQ9///j7BAAAAJN4+Bg0DOBdSDuvAI9gTIn0g7PATP4EwIlYVAj0iFC2////6Tg0xFB8BAAAA5eAAAAQQ4eAAAAQRxsdZMlIHlAOAAAASFC8DEy2AAAQZMtIHlANAAAATJ2Je////ItYVIz0iaCOAAAATJ2Jc////MtYn49///3Uhb/AhmCAAAwUiaj0gCDCSLWHyIFoxgePAAgUOyT3VItYdIjUgGDAEBAAS5IvcSh0iFhMTL2FiMlImQGAAAg0i9BIuLAAAA4LAAAgAPUA6 @+B #zA ItYVIjUgCDEBBAATL2Je////MloGIloaIgUj1Cy///PSJKHEI1YN @/B IlocYUGSJSRJQDAAAw0idhZTFuddeg0iVhMTL2FuMlomgHAAAg0iVhMTL2FsMlomoHAAAg0iVhMSJqIGBAAAItYTIzUiBCSAAAASL2EyMtYXAzUiZiSAAAASL2EyIlYgwEAAAUGSHTQJAIAAAAAAAAQZIdMBlgMAAAQAAAAAIl4xxYfMSHTyFFDwFFTyoD @GA J1oR+jUjwBBSL2HwoD @MB IVIwPQoGBAAAIl4xMlo/oD @aB MtYn49///XGTJyRJQDAAAg0iNhMTL2Jc////MlYmgDAAAUGSHTQJYDAAAAAAAAASLWFgIFowAAAACgUiHj0i1BI6 @vA Il4wlh0i8UCy/DAAIN4/HQXHItYVAiUgCDAAAIASLWHgoD @vA lhUiEUCy/DAAItYRIz0idhLTJiJGBAAAItYRIz0idBLTJiJIBAAAItYRIz0idhKTJiJKBAAAItYRIz0idBKTJiJMBAAAItYRIz0idhJTJiJ4BAAAItYRIz0idBJTJiJ6BAAAItYRIz0idhITJiJkBAAAItYfAi7CAAAA+CAAAIwDFgUiYXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDz0idi3///fZMlIHlANAAAASLWEyMtYnw9///zUiYCOAAAQZIdMBlgNAAAAAAAAAItYRIz0idhLTJiJGBAAAItYRIz0idBLTJiJIBAAAItYRIz0idhKTJiJKBAAAItYRIz0idBKTJiJMBAAAItYRIz0idhJTJiJ4BAAAItYRIz0idBJTJiJ6BAAAItYRIz0idhITJiJkBAAAItYfAi7CAAAA+CAAAIwDFgUjFA @EC #VA @AA #zA ItYRIz0idhITJiJkBAAAItYfAi7CAAAA+CAAAIwDFgUjFA @FC #VA @AA #zA I1YB @FC #VA @AA #zA I1YB @wA #VA @AA #zA oD @FB #zA I1YB @GC #VA @AA #zA
 HC U9 ^IC !HC0 lh0iEUCAAAAAItIuQGAAAgUh/TXDIt4jw+//Bg0g5LAdTg7BAAAAlh0xEUC4AAAAAAAAAMMSL+Iu//fAIlIiYEAAAg0iPC8//HASJiIIBAAAIt4jI///BgUiIiSAAAASL+I0//fAIlIiwEAAAg0iPi9//HASJiI4BAAAIt4jg///BgUiIieAAAASL+I+//fAIlIiQGAAAg0iFA @IC IVIw1xAuLAAAA4LAAAgAPUAuHAAAAUGSHTQJgDAAAAAAAAww
-JC U21 ^8BAA9BHCACaBMBGAeBUBZBfBBCRB $15:4FWLqlGdtM2btBXasVG $18:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $19:GVnbjRXav5GIu9GdgY2b15GZ $20:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !JC0 #IA @LA #iA BdlaHgUgsjJAAAASJuPSJWH0Jlo1I1YB @iA #wA @RB Jl4xIVIwPQolDAAAlx0icUCAAAAAMlYXI30ibiRAAAATJ2FwItYRIz0iYCSAAAATJ2FuMtImoEAAAwUidBLTLiJMBAAAMlYXoy0iYCeAAAATJ2FoMtImoHAAAwUidhJTLiJkBAAAMlYXQiO @fB IlYRIiUhA/gjzLAAAgUgAD7//HASHDgAAAAAItYRIiUgAj7//HATL2FwMlIGItYRIiUgAD8//HATL2FuMlIGItYRIiUgAj8//HATL2FsMlIGItYRIiUgAD9//HATL2FqMlIGItYRIiUgAj9//HATL2FoMlIGItYRIiUgAD+//HATL2FmMlIGItYRIiUgAj+//HASHDAAAAAAItYRIiUgAD///HASHDAAAAAAItYRIiUgAj///HATL2FkMlIGItYRIz0idhITJiJkBAAAoD @UB IlYRYj0i9hISBf+A+eAAAAA6 @ZB #yA @ZB #HA @ZB Ml4/IloxoD @aB #0A @eB #1A @GA #2A @MB #3A @aB #4A oD @HC #zA #5A @2A #VA @AA #zA oD @HC I1YB @KA #VA @AA #zA I1YB @2A #VA @AA #zA I1YB @3A #VA @AA #zA
-KC U25 ^gB !KC0 #QA @gB MtYXwn0iLgUKIjUhAnnAxAMTL2F8Jl4Qok0iDhASFC8DEqKAAAQZItIBlAAAAAQSLuEOMtImIFAAAgUiKzUKajUhSnnAxINS5o8fDgUiRz0idBfSJuEGJt4SAh0iQiaAAAASFKddGh0iQCaAAAASLCLmBAAAItIgQFAAAgUOyfHBxI96DgUKyjUKQnUiDjUiIzUKYjUhAnnAxAMS5g8fDgUiBz0idBfSJuEIrTQSJuEIJd8QQA #6A Jd8QYAAAAAQSHPEIAAAAAk0xDBB #6A
-LC U40 ^gB9BAA8BACKCvAaBMBGAeBUBZBMCRBfB $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !LC0 #IA @LA VhUilrmBTFkVBdlaHo2BqdASByOiAAAAIlYdAj0gvXASL+FEMt4XYwUidhNTL+HIMt4dow0ieBDTJ2FuMtoX4wUidBLTL6FQMlYXoy0iehETJ2Folx0icUCAAAAAMlYXY20ibCZAAAATJ2FkMtYX42UhbTHFMtYXAzUidhI6 @gB MtYXImUiDgO @fB IlYRIiUhA/gj5QAAAA #7A @UB IlYRQj0iFhISBD+AIlYRI77BAAAAMl49oD @ZB ItYfIjUiGjO @ZB #xA @ZB #HA @ZB Il4wI1YB @GC #8A @RB IVIwPQoRDAAAIl4xIlo3oD @aB #0A @eB lx0icUC4AAAAJlz415DSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYnw9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/AhzJAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJCOTJmOSLWFmMtYXwyUiaiUAAAATL2FqMlomQFAAAwUiqCXAAAATJKKmBAAAMloogGAAAg0xCiaAAAAAAAAAMtYXgyUiaCfAAAATpEOTL2FqJlzyzRgTNyCGItYRAj0xAhQAAAAAMtYX42UhbTHFMtYXAzUidBL6 @gB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkM6 @GA #9A @MB #+A @aB #/A @vA #AB @KC #kA I1YB @NC #VA @AA #zA I1YB @OC #VA @AA #zA I1YB @PC #VA @AA #zA I1YB @OC #VA @AA #zA
-QC U8 ^RCgBSCoBTCUC $7:lJnc !QC0 #IA @LA #dA BdFSDyOEIl4+IlYdYjUiVBNSNWA @VC #BB @UC JloxMtYXY3Uhb/AhRCAAAgO @gB MtYXQzUKYjUhAjXBIl4xrLQM/jO @SC Jl4x/iDAAAA6 @oB IdMAohDAAg0xAhQBAAAAFFz2OlIdYDRQ7GAAAAgSJyF2QETyBtrAAAAAKlITYDRQ7OAAAAgSJyE2QE0uEAAAA4Ui8hNEINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjUiHjUiej0idBPTLWH6MtYfgjUis3V6 @RC
-WC U49 ^XCQCYCZCDBaC9BAAKCRCSCoB2BLCGA6BgBbCcC $42:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $43:GlGblBSSv8EIlJncvJnC $44:FhHclNGdlRGIzRncp52ZKA $45:TFmbkJ2b4BSauZXYslGZgwWatlGdzB $46:FhHclNGdlRGIp5GdldWZypA $47:4FWLqlGdtMXYuRmYvhHIjFmbu9GdgIWZg4WZzRXZkBSauNXakVGIhBych5GZi9Geg8mcggXYtQnc5B $48:4FWLqlGdtMXYuRmYvhHIlhHclNGdzBiNgEmcnVXbl5GdzB !WC0 #IA @LA #vA BdlaHo2BIFI7wEAAAgUiVhMSD+vBPU4CHAAAlh0iEUCQBAAAIVIwPUoxGAAAIlYdAjUhSXnCIdcR4CAAAAw6JgO @gB IlYR4i0iFBcRxstSLyB2BtbAAAAAOtINYH0uCAAAA40i8gdQ7OAAAAgTLyB2MlYXYH0uEAAAAo0iEgNSL2EwBtbBAAAAKtIDZjUiFBMSJ2EsoewDFyeBAAASFC8DO2aBAAg9BfwDF6WBAAASFm8DO+SBAAQTN6l/BZ/wH8QhrTAAAwUi3jO @DB IVIwPUIpEAAAItYRAjUw4PASL2EsIFc+DgUg4DAAAQwfGgUiFB86Ig0xFBM #CB @6B IlYRoWGTLyRJAAAAAwUidBaTLuJGBAAAMlYXYi0iFBKTLiJIBAAAMlYXQy0iYiSAAAATJ2FiMtImwEAAAwUidBITLiJ4BAAAMlYn49///z0iYieAAAATJ2Jc////MtImQGAAAwUidi2///fZMtIHlg8/AAATJ2F0I1Yhg6///jUiFC2///PuJAAAA8LAAAAA+CAAAEguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUiFi1///fSJOMSFC8DO+NBAAASBiPAw///Pco0EAAAIl4x4qAAAAgvAAQAAoLAAAAAPUASFC8DIuyAAAAuHAAAAUGSJSQJI/PAAg0iFi1///PSBCMAAIAAlhUiEUCw/DAAItYvg9///Hj96CGAAAASFKtf4gUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38ItYhg9///z0idhMTJiFMMtYXwyUiYhDTL2FwMlIWAx0idhKTJiFS/CDAAAA6 @oB #DB @LC #EB @GA Il4wlh0xEUCw/DAAAAAAAg0i9i1///PuLAAAA4LAAAQAPUATL2FyNV4205BSLWIY////ItIQQgUhATnArzASL2LY////oD @KC I14Q7j0iYBBSLCHGItYvo9///jO @2B #FB @SC #GB @SC #HB @SC #IB @oB #JB #KB @RC #LB @dC #VA @AA #zA I1YP @eC #MB @QC #4A I1YP @fC #MB @QC #4A I1YP @gC #MB @QC #4A I1YP @hC #MB @QC #4A I1YP @gC #MB @QC #4A I1YP @hC #MB @QC #4A I1YB @dC #VA @AA #zA I1YB @iC #VA @AA #zA I1YB @jC #VA @AA #zA
-kC U2 ^WC !kC0 #IA @LA xId6 @WC
-lC U2 ^WC !lC0 #IA @LA 6GAAAAQ6 @WC
-mC U4 ^ !mC0 It4BIt4TIgUOIPnHI9gvODEiIg0gAHASJeQMAXGSHTQJgDAAAAAAAAww #TA
-nC U4 ^ !nC0 It4BIt4TIgUjQRAS5o8dcg0YOnICINIwEgUiHEDwlh0xEUC4AAAAAAAAAMM #TA
-oC U4 ^ !oC0 It4BIt4TIgUjQhAS5o8dagUiwg0gAjASJeQMAXGSHTQJgDAAAAAAAAww #TA
-pC U14 ^ !pC0 IlI0IVo0Pg4pAAAAJlI+Mt4DIt4TIwUKJjUOK/wh8BAAAgUhS/gjdBAAAwUiPjUiCjUhA7nUIlYwINI+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kmUAB3UiIEDwlh0xEUC4AAAAAAAAAMM #TA #TA
-qC U17 ^qC !qC0 INo/A9wj7DAAAUFSJWuaAg0gsjGSJWH8IN47FgUi9hOSLeASBjOCINI6QkUiDnUwrPATJ2F4IdcRYDAAAAASHXE0AAAAAgUiFBMSLWE0MlD2ItYRA/QjkCAAAg0iFBNSBD+AMtYXonUADn0gDDRSLuDSNe0/oeAdChUjHtPqHQnBItYRYvOPItYdwj0gGHA6s9///jUhAjXCMtYXYzUAYveIIdMw/////XGSHTQJgDAAAAAAAAASJyeXDj0iFhNSDCcAItYTQj0gBHASJWE2IlYTQjUiFBMSJiMTL2F4MlD2ItYRA/Ajw9///vuElh0xEUC4AAAAAAAAAgUis31wItYRYvO6IdMw/////XGSHTQJgDAAAAAAAAww
-rC U21 ^sCrC !rC0 INo+A9wjcFAAAUFSJWuaBMFSDyOcIlYfojUiVBOSD6eBIlYdYj0iGgUwojASDiOEJl4wJF86DwUidBNSHXEyAAAAAgUiFBLSLWEyMlD2ItYRw+Qj2DAAAg0iFhMSBD+AMtYXYnUADn0gDDRSLODSNa0/oeAdBhUjGtPqH8QhzBAAAg0iVBOSDKcAItYfojeb////IVIw4Jw6bh0xA/////fZIdMBlAOAAAAAAAAAItYXwjUis31wINo7Bg0iGhASL6FEItYVgj0gCHASL2H6IloxoD @sC IVIw4VFSLWF4INowBg0i9hOSJ6N6 @sC IVIw49BSLWEyINIwBgUiFhMSJWEsMtYXQzUOY/AjG9///vuOIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #RA #UA #TA
-sC U143 ^mCoCnCpCsCrCqC !sC0 IFo+AEAAA8wjssAAAUFSJWuaBMFSDyOQIlYfojUiVBOSJWH2IlI8INI4HkUizj0g+fwDEKvCAAASFC8DESqCAAASDivAPQ43JAAAINI+D8AhWkAAAg0g4bwDE6ACAAASDifAPQIKHAAAINI+F8QhYCAAAw0idhdSDueBMlYXQn0iDgUiBjUghjPAAAASBmP2AAAAPQ4rGAAAINY+49AhTWAAAgUg5jJAAAwDEaYBAAASDmPaPQoVEAAAIFY+oCAAA8AhEOAAAgUg5jIAAAwDEyqAAAASDmPOPQooCAAAINY+Y9AhQHAAAgUg5jLAAAwDEOcAAAASBmP+AAAAPQ4/AAAAIFY+IDAAAQXHIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNcSLOECNt4WQwUidhMSL2E0ItYSYgUiNBMTNil/MlYX4mUiL3Uhb/AiQCAAAkUg7DAAABwDHOIAAAASL2H6+OAAAAA6 @mC IVIw4NFSL2H6ItYdAjO @nC #NB ItYR4iUjwBBTL2FyMFg3ItYfoj0iVBMSL2F8IlI7dlO @pC #RA #RA Nt4WIwUidhcTFu9DImIAAAQSBuPAAAEAPcIfAAAAItYfo7rEAAAAoD @mC IVIw4xESL2H6ItYdIjO @nC #NB ItYdQj0gGDBSL2H6ItYVIj0idBPSJyeXpD @pC #RA #RA Nt4WIwUidhMSDmPW0dgvRAAAAseB+CBAAAQTFu9DIiIAAAQSBuPAAABAPc4eAAAAItYfojO @mC #OB @nC #NB ItYdQj0gGDBSLWFyIFs4Cg0i9hOSL2F8IlI7dlO @pC #RA #RA Nt4WIwUidhMSBmPiAAAA0dgvVAAAAseB+yAAAAQTFu9DIiIAAAQSBuPAAgAAPc4eAAAAItYfojO @mC #OB @nC #NB #PB @pC #RA #RA Jt4WQg0i9huvHAAAAgO @mC IVIwPgYjAAAAIN4+H8AhwBAAAgUifHj9oD @qC IVIw4RESL2H6IloxoD @nC #NB ItYfojUieHj0ItYXwjUis3V6 @rC #RA ItYfoHj9ItYXwjUis3V6 @nC #RA Nt4WIwUidhcTFu9DIiPAAAQSBuPAAEAAPc46AAAAItYfo7rBAAAAoD @mC IVIwPg4tAAAAItYfoj0i1hM6 @nC IVIwPgIhAAAAIdcRADAAAAASLWEwMtYXIzUOY33VItYRQz0idBsSLSH2Qg0iVBOSDKcAItYfojuc6///IVIw4dBSLWEwINIwBgUiFBMTL2FyMlD28h86dg0xA/////fZIdMBlAOAAAAAAAAAItYXwjUis31w #UA #RA #RA #RA IFM6IwUjYBfSBv+AMlYXIj0g5jHdH4rDAAAArXgvNAAAAg0iFBNSLiFCNV42PgowAAAAJF4+AAQAA8wh1CAAAg0i9hO6 @mC IVIwPgohAAAAItYfoj0i1hM6 @nC IVIw4dFSLWF4INowBg0i9hOSJ6N6Sl///jUhAnXHIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #PB @pC #RA #RA #RA ItYfo77CAAAAoD @mC #NB ItYRQj0iwhASL2H6ItYXwjUis3V6 @oC Il48xAMTNu1/BZ/wH8QhtCAAAwUjYFATJ2F0JF4+AAQAA8wj7BAAAg0i9huvFAAAAgO @mC IVIw4tESLO3BItYVgj0gCHASL2H6o/B+//PSFCMeUg0ib9ASLWE0M14W/Hk9DfAdsu+VIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #RA #RA Ilo3ItYVgj0gCHASL2H6ItYXwjUis3V6Te///n0grbATJ2F4Nt4WIwUidBNSLWE4MtIWQwUidhcTFu9DOyLAAAQSBuPAAEAAPc4rAAAA+KAAAAA6 @mC IVIwPg4fAAAAItYfoj0i1BN6 @oC #OB @nC #NB ItYdgj0gGjBSLWFyIFs4Cg0i9hOSL2F8IlI7dlO @pC #RA #RA #RA ItoRFwUjY5PTJ2F4Nt4WIwUidBdTFu9DIWIAAAQSBuPAQAAAPcIeAAAA+SAAAAA6 @mC #QB @nC #NB #RB @pC #RA #RA M1oX+zUidBeTLuFCMlYXQ3Uhb/AiFCAAAkUg7DAAABwDHiHAAAgvDAAAAgO @mC #QB @nC #NB #RB @pC #RA #RA +GAAAAA6 @mC #NB ItYdYjUw+PASL2H6ItYXwjUis3V6 @oC xYPSL2F8IlI7dlO @mC #TA
-tC U4 ^sC !tC0 VhUilrGAINI7ohUi1BPSJ6PTN2FkMlYXojUiFBNTJiNTL2F8MlIGMFg2MtYXonUiThATJ+dMSjO @sC IVIw4BCTL2F6Jt4AMtYXwzUKYXGSHTQJgDAAAAAAAAASJyeXDD #SB
-uC U4 ^ !uC0 It4BIt4TIgUOIPHHI9gtIg0gAHASJeASJicZIdMBlAOAAAAAAAAADD #TB
-vC U4 ^ !vC0 It4BIt4TIgUjQRAS5o8dasICINIwEgUiHgUiIXGSHTQJgDAAAAAAAAww #TB
-wC U4 ^ !wC0 It4BIt4TIgUjQhAS5o8dbg0iIg0gAjASJeASJicZIdMBlAOAAAAAAAAADD #TB
-xC A160 ^wCoBxCvCHBUCyCZBzC0CuC !xC0 IlI+It4TQgUhJ/AhY0AAAUGTLyRJ4HAAAwUOc/gh @LA #FA INI7IhUi9BOSJWH2IFo/AEAAA8wj1yAAAgO @uC IlYRQj0iFBOSLCEEIVIwPQIfMAAAMtYXQ3Uhb/AhQxAAAk0g7HwDEi7CAAQSDu/CPQoPLAAAJN4+N8AhBlAAAk0g77wDEeTCAAQSDu/APQ4rIAAAJN4+E8AhUfAAAk0g7LwDEagBAAQSDufBPQIhEAAAJN4+G8AhvMAAAk0g7fwDEGhAAAQSDuPD0NUSDufF01TSDuPE0dTSDufE0FTSDuvE0tCSLWE4IdMQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #UB @vC IlYRIz0idBdSDuPD0BSSDufF0pRSDuPE0pQSDufE0RQMAveB4KAAAAASJG86Fk7AAAAAJN4+MQnMJN4+VQXIJN4+QQHFJN4+RQ3B4iPAAAw6TgLuAAAArzAuYBAAAseB4iDAAAASJWEwrjASHXEwICAAAw0idhcSTPOTJ2FuItYRgz0iYwUidBLSLiECItIUQgUhS/Ah+DAAAwUKZz0idhbS5s8DH6OAAAQSBuPAAAEAPcY4AAAAItYTwyUAZjUiI0UjbdRSDOO+MlYXoyUifjO @oB ItYToiUwhjATL2FwMlQ2IlICMtYXIzUiYhATL2FqJN4+Q4nEMlY2INY6IwUjcgQSHPAAAAAAMtYX42Uhb/gjiBAAAgUj4BBSLWHsMlo2IVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #VB #UB @vC IlYRIj0iFBOSLCEEIVIwPQ4yAAAAMtYXInUg7DAABAwDHqLAAAA6 @0C Il4wIdcRADAAAAASLWEwMtYXIzUOY/QjwnAAAg0i1hNSDacAItYfgj+v8///JloxItYdYj0gGHASL2H4ovK///PSL2E4ItYSQgUhJTnLIl43Mlo9IlowoD @zC ItYTAj0gBHASJOMSJ2EwIlIyMtYXIzUOYzXppDZCAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #WB #XB #UB @vC IlYRIj0iFBOSLCEEIVIwPQoABAAAMtYXInUg7DAABAwDHGPAAAAuHAAAAs7BAAAAIdcRADAAAAASLWEwMlD29VGSLWH2INoxBg0i9BO6xu///j0iNBOSLmEEIVYy0hCSJeMSJ6N6 @ZB ItYTAj0gBHASJOMSJ2EwIlIyMtYXIzUOYzHvr/BuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wItYRIjUwgPATNiFEMlYXAzUifjO @oB ItYTIj0gpHASLWFwIFs4Ig0gKjGSJCBTL2FyMlIWIseFP8BQAg0iTdASLu1DIlIVIDBSDmeAIVYy5pOSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #XB 7eAAAAQMAzUjYFATJ2FyJF4+AAQAA8wjxEAAAg0i1hNSDacAItYfgjOl6///ItYTgj0iJBBSFm8DECPAAAASJeMSJ6N6 @ZB ItYTgj0iRg0ixhAS5I/DDqKAAAASPYrMINo/FUHJINowBgUiRgUiDj0iFhMTNiVAMlYXInUg7DAABAgfWmuwAAAAIl4wItYdYj0gGHASJ+M6jo///j0iNBOSLmEEIVYy01DSJa86RAJSLu3BIt4WPgO @ZB IloxM14W/Hk9DfAdmjUiwXGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #XA #YB #XA #XB #UB @wC IlYRIj0i9BO6 @vC IlYRAj0iFBOTLiBTJ2FuItISIw0idBcSBPuAMlYXwi0iQBBSFK9DEuVAAAATL2FyJN4+BQnCJN4+//QhHFAAAw0idBcTFu9DOqTAAAQSBuPAAEAAPcYLBAAAMtYX4yUKZz0idBbS5s8DHmRAAAASL2EuItYVAj0gqHAQLyQkIVYyPQY2AAAAItYT4yUAZjUiI0Ujb9RSDOO+MlYXoyUifjO @oB ItYToiUwhjASDmMMIlICMtYXIzUiYhATL2FwMlIWQg0iNhKSDmOCM1IHIk0xDAAAAAASNiHGItYd4i0iVBLSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSDisBIl4xoD @yC #WB #VB #VB #UB @vC ItYTgj0i5g0iRhASLGHEIVo9PQYiAAAAIli+IlD0PcYfAAAAIFI+AABAA8whwBAAAEj0rXxDfAIAAAAAI9gt0cBSFaPdLg0gCHAS5IMftv+JIdcQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wI1IFHgUiRgUiGjO @UC #WB #YB #UB @vC ItYTgj0i5g0iRhASLGHEIVo90pDSpoPS5A9dygUg4DAAABwdpgUjUcASJGBSJaM6 @HB #WB #YB #UB @vC IlYRIz0idBdSDufD0pASHXE0YCAAAsOCIdcRQjHAAAASLWE4ItIQQgUhA/AhOGAAAw0idhcSBuPAAEAAPcYfBAAAItYdYj0gGHASL2H4ord9//PSJOMSLWE4ItIQQgUhA/AhtEAAAwUjb1fQ2P8BPU4HBAAAItYRgj0iQgUiVhNSLiECMtYXInUwjPATJ2FyJl40MlS2MtYXInUOL/whKDAAAkUg7DAAABwDH2LAAAASL2E2MFQ2IlICJN4wQwUidBMTJ+N6 @oB ItYTAjUwhjATL2F0MlQ2IlICIlIWIw0idhcTFu9DOKGAAAASNiHEItYdYzUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD #VB #XB #XB #UB @wC IlYRYj0iFBOSLCEEIVIw0dzvQAAAAgO @oB IdMAYDBAAw0idhNTJiFCINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #XA #UB @wC ItYTgj0iJBBSFmMdZhUiBjUwhPASBn/AIlTw15BSBD+Alh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #XB #XA #XA #XA #VB IlI2pfo9//PuHAAAAUGSHTQJgDAAAAAAAAww
-1C U5 ^xC !1C0 #IA @LA VhUilrGAIFI7ICAAAgUi9BPSJWH6IlYVgjUjFC3///PSJWE2Jl4+IlIOMlY2MtYXozUAZjUiIhASHDEEBAAAAgUiHHj9oD @xC ItYTYj0iJBBSLWF2ItoEIVYy01CSL2E8MtYXozUAZjUOKXXHItYTgj0xBEAAAAQZIdMBlAOAAAAAAAAAIlI7dNMSLWE4IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
-2C U2 ^ !2C0 IFs5DgUA3j0D/KsZJeASP4bwAh4RCk0D+CMQIe0AJNWwJeEB4eAAAAQZIdMBlAOAAAAAAAAADD
-3C U26 ^2C !3C0 VhUilrGAINI7IhUi9BPSFa/DVC8D2CcdME0u+AAAAzUidh+6KE0u3CAAAzUidhOSFCcdKg0xFBOAAAAArjASHXE4/AAAAgUhAXnCIdcRYHAAAAw6Ig0xFhNQAAAAIVIw1pASHXE0JAAAAsOCIdcRQ7NAAAASFCcdKg0xFhsCAAAArjASHXEyiDAAAgUhAXnCIdcRAvAAAAw6Ig0xFB81AAAAIVIw1pASHXEu8AAAAsOCIdcR42FAAAASFCcdKg0xFB75AAAArjASHXEseBAAAEj96CCAAAQMJXUMAHUuEAAAAgO @2C ItYfwz0iNhuvBAAAAobFAAAAxkcQ4CCAAAA6 @2C ItYfw7rAAAAA6CCAAAQMJXUMAXUMJjO @2C ItYfwz0iNBuvDAAAAobFAAAA5aAAAAQRxAM6 @2C ItYfwz0iNhtvEAAAAobFAAAA5mAAAAQRxAM6 @2C ItYfwz0iNBtvFAAAAobFAAAA5yAAAAQRxAM6 @2C ItYfwz0iNhsvGAAAAobFAAAA5WBAAAQRxAM6 @2C ItYfwz0iNBsvHAAAAobFAAAA5mBAAAQRxAM6 @2C ItYfwz0iNhrvIAAAAobFAAAA5iBAAAQRxAM6 @2C ItYfwz0iNBrvJAAAAobFAAAA5eBAAAQQ4iBAAAA6 @2C ItYfw7rCAAAA6CCAAAQMJXUMAHUuUAAAAgO @2C ItYfw77CAAAA6WBAAAQMJHEuWAAAAUUMJjO @2C ItYfw7LDAAAA6CCAAAQMJXUMAHUuQAAAAgO @2C ItYfw7bDAAAA6WBAAAQuTAAAAEEuUAAAAUUMJjO @2C ItYfw7rDAAAA6CCAAAQMJXUMAHUuUAAAAgO @2C ItYfw77DAAAA6WBAAAQMJHEuSAAAAUUMJjO @2C ItYfw7LEAAAA6CCAAAQMJXUMAHUuQAAAAgO @2C ItYfw7bEAAAA6WBAAAQuPAAAAEEuQAAAAEUuBAAAAgO @2C ItYfw7rEAAAA6CCAAAQMJXUMAHUukAAAAgO @2C ItYfw77EAAAA6WBAAAQMJHEuOAAAAUUMJjO @2C ItYfw7LFAAAA6CCAAAQMJXUMAHUugAAAAgO @2C ItYfw7bFAAAA6WEAAAQuMAAAAUUMAHUuEAAAAgO @2C ItYfw7rFAAAA6CCAAAQMJXUMAHUuoAAAAgO @2C ItYfw77FAAAA6WEAAAQMJHEuKAAAAEUugAAAAgO @2C ItYfw7LGAAAA6CCAAAQMJXUMAHUu0AAAAgO @2C ItYfw7bGAAAA6WBAAAQMJHEuIAAAAEUu/////jO @2C ItYfw7rGAAAA6CCAAAQMJXUMAHUuwAAAAgO @2C ItYfw77GAAAA6WBAAAQuFAAAAEEuGAAAAEUu/////jO @2C ItYfw7LHAAAA6CCAAAQMJXUMAHUukAAAAgO @2C ItYfw7bHAAAA6WBAAAQMJHEuEAAAAUUMJjO @2C ItYfw7rHAAAA6CCAAAQMJXUMAHUugAAAAgO @2C ItYfw77HAAAA6WEAAAQMJHEuBAAAAEUuCAAAAgO @2C ItYfw7LIAAAA6WEAAAQuBAAAAUUMAHUuEAAAAgO @2C ItYfw7bIAAAA6aAAAAQMJXUMAHUuAAw//hO @2C ItYfw7rIAAAA6aAAAAQMJXUMAHUuAAAAAiO @2C 4OCAAAQZIdMBlAOAAAAAAAAAIlI7dNM
-RC U2 ^oB !RC0 #IA @LA #FA INI7IgUi7nUi2/LIAAAAoD @oB IdMAoBCAAg0xAhgAAAAAIlIWQwUiwhBSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM
-4C U3 ^RCTCUC $2:lJnc !4C0 #IA @LA VhUilrWAThUi7jUjFA @SA #BB @UC Il4xIlo3ItYXwjUis3V6 @RC
-5C U7 ^6C !5C0 VhUilrGAINI7YhUidBPSN2FoIlo34SOAAAwvBAAAA8QBIVIw4dDSLOASphM6DAAAIt4QIE0uAJ0DAk0g7/PSZm097jUjEEQZIdMBlAOAAAAAAAAAItYXwjUis31w #UA
-7C U32 ^6C5C !7C0 VhUilrGAIFI7YCAAAgUi9BPSJ2E6I1Yhg9///jUiFBOSNWIc////IlYRYjUi1BNSJWFyJl40NV42P4Y3BAAAoD @5C ItYTojUKBjUhJ/gjvGAAAg0iFBOSLWF8INm0JChuEAAAAg0D/KtZJCFBxINSP8r0mlIUGg0i1hdQ7i+AAAASJicSDu//IlZS3vPSJaASLWH2BtL6DAAAIlIyJN4+/jUmJd/+Ilm0AJ0DAgUiWhASL2H4ItYVYj7DBAAA+GAAAAQQ6CAAAAQQ4iAAAAwDFg0g4z/DEiRAAAASFC8DEaPAAAwDIeNAAAASLWE4I9wvAZASBC+//DAAoizDFaKAAAAqE8AhMCAAAw0idhcSBuPAQAAA/VATJq96FoLAQAAAItYfwj0i1BNuBAAAA8QBINI+8TnTINI+1THSIVIw+pCSL2E0IFQwJl4wItYRIzUKYjUiNBNSJWEyJl4wNV42P8I2+///pDLAAAASHD8/////lh0xEUC4AAAAAAAAAgUis31wMtYXI3Uhb/wjt6///nehAAAAMtYXI3Uhb/wjb6///n+cAAAAIdMw/////XGSHTQJgDAAAAAAAAASJyeXDD #SB #ZB MtYXI3Uhb/wj+4///veGIdMw+////XGSHTQJgDAAAAAAAAASJyeXDD #CA
-8C U27 ^6C5C !8C0 VhUilrGAIFI7YCAAAgUi9BPSJ2E6I1Yhg9///jUiFBOSNWIc////IlYRYjUi1BNSJWFyJl40NV42P4IsBAAAoD @5C ItYTojUKBjUhJ/gjCGAAAg0iFBOSLWF8INm0JChuBAAAAg0D/KtZJCFBxINSP8r0mlIUGg0i1hdQ7i+AAAASJicSDu//IlZS3vPSJaASLWH2BtL6DAAAIlIyJN4+/jUmJd/+Ilm0AJ0DAgUiWhASL2H4ItYVYj7DBAAA+GAAAAQQ6CAAAAQQ4iAAAAwDFg0g4z/DEuOAAAASFC8DEmMAAAwDIqKAAAASLWE4I9wvAZASBC+//DAAoGwDEmHAAAASL2H8ItYdQj0iVhMuAAAAA8QBINI+8TnTINI+1THSIVIw+pCSL2E0IFQwJl4wItYRIzUKYjUiNBNSJWEyJl4wNV42P848+///p7JAAAASHD8/////lh0xEUC4AAAAAAAAAgUis31wMtYXI3Uhb/wjI7///n+cAAAAIdMw/////XGSHTQJgDAAAAAAAAASJyeXDD #SB #ZB MtYXI3Uhb/wjr5///veGIdMw+////XGSHTQJgDAAAAAAAAASJyeXDD #CA
-9C A9 ^ !9C0 VhUilrGAINI7YgUidBPTJWH6MlYfgjUi7nUi2nUiXv+VP8BgAAAAA8wHACAAAAAkIl43Mlo9Mlo+4CAAAAwDFg0g4zPdygUhA7XDJFgxJlyxNV4//p96lEDwlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wNV4//NLuBAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD
-+C A9 ^ !+C0 VhUilrGAINI7YgUidBPTJWH6MlYfgjUi7nUi2nUiXneWAAAAP8BgAAAAA8wHEBAAIl43Mlo9Mlo+4GAAAAwDFg0g4zPd3gUhA7XDJFgxJlyxNV4//p96qg0xA/////fZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNcTF+/fuGDwlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
-/C A5 ^ !/C0 VhUilrGAINI7ohUidBPTJWH6I1YXQi0xDAAAAAQSJ6PTJePSJ6Nu9AAAAoLAAAAABpLAAAAAPUASDiP/0J+iDUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w
-AD A28 ^/CBD4CCDDDED $24:JN3bsFGdlRGIzFmbkJ2b4BCdlJXbp5WY0VGZ $25:JN3bsFGdlRGIzFmbkJ2b4BSbl12byl3LzRXYjtGImFWdsRH $26:JN3bsFGdlRGIzFmbkJ2b4ByQQVFIslWbpRHIlh3YlVGZlRG $27:JN3bsFGdlRGIzFmbkJ2b4ByclN2Yv1GcgYXavxWY0l2buB !AD0 #IA @LA VhUilrGAIFI7YCAAAgUi9BPSNWIY////IlYRojUjFC3///PSJWE4IdcRYDAAAAASHXE0AAAAAg0xFhsCAAAApvKAAAwDfAIAAAAAP8BAItYRoj0xAAAAAAASL2H8Ilox42DAAAguBAAAAEkuAAAAA8QBINI+8/AhzBAAAgUhA/XX4xETL2FyJN46BwUidBcTFutfig0iFBOSHDAAAAAAIdMQIA0SMBASJeMujAAAA4LAAAAAPUASLWEwIlYRInUiD3Uhb/wjE+///nutAAAAItYRYj0iVhcuBAAAAs+IItYRovIAItYVInbAAAAArLBTL2FyNV42P8oU////pTIAAAASFmcdZg0i9BPu+AAAA4bCAAAAPUASL2H8oD @/C INI4/h0g4/BdIh0g4jBdug0g4vAdUgUj9A @FD #aB @4C I1YP @GD #aB @4C I1YP @HD #aB @4C I1YP @ID #aB @4C ItYRYj0iNBNTJqd6s9///D
-JD U4 ^ !JD0 IN4/C03H4iEAAAgvAAAAAo7AAAAAPUQZIdMBlAOAAAAAAAAADD #rA
-KD A9 ^ !KD0 VhUilrGAINI7YgUidBPTJWH6Il4+Jlo9Ilz9PQYaAAAAP8BgAAAAA8wHACAAAAAkIl43Mlo94SSAAAguAAAAA8QBINI+8TH6IVIw4xRMAXGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wIdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wxAcZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD
-LD A215 ^MD4CNDODPDQDRDSDTDKDUDCBVDWDXDYDZDaDbDcDdDeDfDgDhDiDjDkDlDmDnDoDpDqDrDsDtDuDvDJD/CwDAD7C8CxDyDzDTCUC0D1C5CtCoB1D+A $175:t0C $176:t0ibv1Cd5BXZjhWZjtG $177:t0yc0JXajRXL0lHclNH $178:t0yYhxGb $179:t0SYyd2c $180:t0SYydG $181:t0SauRXLhJ3Z $182:t0iZpxWZtEmcnB $183:t0iZpxWZtEmcnJD $184:t0SYs5WLmlGbl1SYydG $185:t0SYs5WLtFmbpZWZzRH $186:t0yb1RH $187:t0yb1RXLlxmZ $188:t0yb1RXLlxmZtgWZ4B $189:t0iapRXLhxmb $190:t0yZj1ycppXZ $191:t0yZj1CdoJXZzhG $192:t0iYl52YoB $193:t0iclBHbtkmbpRH $194:t0iclBHbtMHdlBH $195:t0iclBHbtIXZwxWe $196:t0Cd1JnbtMXZwB $197:t0ycjJXawRXLmlGblB $198:tMH $199:vAncvN2LzVGbm9SZ4VG $200:t0ych5GZi9Getc3bytWZyB $201:vtG $202:lJnc $203:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgIXZwxWe $204:JN3bsFGdlRGIzFmbkJ2b4BCdp1WZvVHd $205:JN3bsFGdlRGIzFmbkJ2b4BiZvJ3agYWYpxWZkB $206:JN3bsFGdlRGIzFmbkJ2b4BCcpBXZgYWYpxWZkB $207:JN3bsFGdlRGIzFmbkJ2b4BiclFXdlNHdgUmbj9GZlBiZhlGblRG $208:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgYmbt4WYtVG $209:JN3bsFGdlRGIzFmbkJ2b4BSbhxmZvJXblRGIyVGcslH $210:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgwWatlGdzB $211:JN3bsFGdlRGIzFmbkJ2b4BiclFXdpJXZzByYhB3c942buVG $212:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgEmcnNH $213:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgY2by12c $214:4FWLqlGdtMXYuRmYvhXLpN3bsFGdlRGIlhHclNGdzBiNg8mcgcDIhJ3Z11WZuR3c !LD0 #IA @LA #vA BdlaHo2BIFI7gFAAAUGSLSQJAFAAAg0g4LwDEi9DAAASDifAPQozPAAAIN4/GQnCIN4/H8QhmHBAAUUMbr0ic4dQ7GAAAAgTLSj3BtrAAAAAOtIPeH0uDAAAAo0iE4dQ7SAAAAgTLyh3MlYXYH0uFAAAA40ic4NTJ2F0Ilo2INo4Hg0g7fAdjg0g6HQdCs+GINo+C8QhmFBAAg0iLZASBmPAAABAPcYVRAAAJ1oV+bvwH8QhoEBAAkUjO5PSLGFCINo+B8Aj2DBAAgUg6/PAAAwDPmOEAAQRxA86c8wHACAAAAAkQ60D2yUAQ0UhJ/Ahs8AAAk0gAHQS5ANfon0g/fAdO0Ujf9fQ2P8BPU4jQAAAINI+HQ3LI1IS+bfwH8QhcBBAAg0goLASLiECINY+E8QhqABAAsIQQgUg472buV2DFqBEAAASLWE2ItYTQj6BPUo6PAAA2H8BPUY4PAAAJl4wJF8+DwUidhMSBn/AJN4+B8Ajo+AAAkUg7DAAAQwDPu5DAAASDmfAPwYkPAAAIFY+Aosm78wjE+AAAg0g/fAdKg0xFBMiTAAArHTQ7aAAAAgSLSg3oewDFK0DAAASBj/AINI+B8AjU8AAAgUg4Dm6AAwDPewDAAASJWEw/iDAAAA6 @oB IdMAohDAAg0xAhQBAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhw8///jUiNCy///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFCz///fuEAAAAgUwhPASBgMSDCMEItYjg8///z0idBNTJiBSL2JM////IN4yFgbCAAAA/CAAAAgvAABQAo7AAAAABprIAAAAJdMw/////HUuAAAAA8QBIlYR4iUhA/gjh4AAAgUg4DA8///DHShDAAASNCHGIl436CAAABA6 @tC IlYRwmUiDjUhA/gj7zAAAgUg4DAAABwDH6ODAAASNWIc+///IlYRoiUjFCo///PSJWEoItYfoibJBAAA+CAAIAwDFgUhA/AiPyAAAg0i9BKulEAAA4LAAgAAPUASFC8DI+BDAAASLWEqLCASjBMTjhNTJ2FmItYRouIQEg0YAz0YYzUidBJSLWEoLCASjBMTjhNTJ2FiItYRguIQEg0YAz0YYzUidBKu4AAAA8bEAAAA+CAAAAguAAAAAEkuAAAAAEEuAAAAA8QBIlYRAmUiDjUhA/AiPtAAA8QhkYAAAg0i9hJ6 @JD IlYh49///j0i9BK6 @JD IlYhw9///z0idi3///fTFuNexkUiDjUhAjXKItYv49///Hj9oD @KD IVIw4ZBSL2Lc////+GAAAAA6 @KD IVIw5xAunDAAA87fAAAAPUAuDAAAA8rAAAAAPUATL2Je////JN4+C4nCMl434OAAAAwDFw0idC3///fSDuvA+pATJ+NuDAAAA8QB4SbAAAwvDAAAA47/////6CAAAAwDFgUhAn3SIdch49///PAAAAw6u8wHACAAAAwDfAIAAAAAItYv49///j7AAAAAPUASLWIe////INIwBgUiFi3///PTL2Je////JF4+AQAAA4H0M1YnQ6///zUidi3///PTN2Jw+///MlYnw9///z0idA @uD MlYno9///jUjFA @vD MtIGMlYng9///j0xFi1///PAAAAAIdchQ9///HAAAAASJWIM////ItYhQ9///z0idi2///PT5g9DNySDAAASLWIY////MtYnQ9///70icgNTJ2JS////NV42PQotDAAAI1YB @2D I1IcQwUifjO @CB IVIwPUYkDAAAI1YB @3D #bB @CB IVIwPUoLDAAAI1YB @4D #bB @CB IVIwPU4yCAAAI1YB @5D #bB @CB IVIwPUYfCAAAI1YB @6D #bB @CB IVIwPUYXCAAAI1YB @7D #bB @CB IVIwPUYPCAAAI1YB @8D #bB @CB IVIwPUYHCAAAI1YB @9D #bB @CB IVIwPUY/BAAAI1YB @+D #bB @CB IVIwPUY3BAAAI1YB @/D #bB @CB IVIwPUYvBAAAI1YB @AE #bB @CB IVIwPUYnBAAAI1YB @BE #bB @CB IVIwPUYfBAAAI1YB @CE #bB @CB IVIwPUYXBAAAI1YB @DE #bB @CB IVIwPUYPBAAAI1YB @EE #bB @CB IVIwPUYHBAAAI1YB @FE #bB @CB IVIwPUY/AAAAI1YB @GE #bB @CB IVIwPUY3AAAAI1YB @HE #bB @CB IVIwPUYvAAAAI1YB @IE #bB @CB IVIwPUYnAAAAI1YB @JE #bB @CB IVIwPUYfAAAAI1YB @KE #bB @CB IVIw1FGSNWA @LE #bB @CB IVIw1VESNWA @ME #bB @CB IVIw1lCSNWA @NE #bB @CB IVIw11ASLWIU////INIwBs+CItYhQ9///j0gALASJWIU////IlYhw8///z0idi2///PT5g9DMyL///f6jnAAAg0iFi1///PSDisAItYjQ9///j0gBHASJWIW////IlYjQ9///jUiFCz///PSJiMTL2Ja////MlD2PwYe8///pDaCAAASLWIW////INIyBg0iNC1///PSDGcAIlYhY9///jUiNC1///PSJWIM////IlIyMtYno9///zUOY/Aj2w///neXJAAAItYhY9///v+BItYhY9///jUjNA @OE INYwQw0idi3///fSJuASN2A @PE INYwQkUiLhASDi/A0hESDifA0lCSDivA0pQSHPEEAAAAAsOWI1YB @4D #cB AAAAAs+PI1YB @3D #cB AAAAAsuJI1YB @3D INIwQkUiDBBSNWA @4D INIwQkUiDhRSHPEIAAAAAw0idC3///fSHPAAAAAAMtYn49///n0i7wUiej0iVC3///Pu7AAAA8QB4eOAAAwv/BAAA8QBItYfYi7AAAAAPUASL2Ho4OAAAAwDFgO @5C IlYjw8///jUiBz0idBMTBkNSJ2EwItYR4i0iNBLSjlciIRBSNCHFItYVwi0gCTASL2HkItYTAjO @7C IlYRwi0i9BJuDAAAA8QBMtYXwm0g77/DE2FBAAQTFu9DICCBAAASLWHuINoxUg0i9hISL2Ew6SAAAAA6 @8C INI++/AhoOAAAgUhA/AirNAAAg0iFhLRLiFFMlYXwy0idhcSBuPAQAAA8VRSBuPAAAEA/VATJi96MgLAAAEArXAuAABAAw0idBbSDufAPwo1CAAAJlzwPcYzCAAAItYd4i0gGjBSL2HiMlo2ItYTAjO @8C IlYRAj0i9hIuDAAAA8QBMtYXAn0g77/DE+kAAAQTFu9DI2hAAAA #dB @/C I1YhQ7///j0iNhMSBn+AIFY+AIAAAwHEIFY+AAABA4HD5CAAEAw6FkLACAAAItYVIjUwqjASDqPQ8BBSBqPAAEAA+xguAAQAAseB6CEAAAASL2HuIN4xYgUiFCz///PSJiPTL2FsMFA2IlYRIj0iFCz///PSHDAAEAAAIlISIgUiQBBSLWHyIlYwxIN6 @yD MtYXIzUOY/Qh2EAAAUGTLyRJAAAAAwUidhMSNWI8+///IlYRAzUiYz0idhLTJiFWIdMg4EAAAAAEABQSNuHGItYdwi0iVBM6 @1C Il4wItYRAz0iYwUidBMSLWEyIdMQYBAAAAASHDIOBAAAAAAAAg0i9hLuLAAAA4LAQAEAPUATL2FwNV42PQodEAAAI14S7bfwH8QhJRAAAgUjDtPSLiASBGO+AAAAINY+o9QhRQAAAg0iIhASDmvAPU4AEAAAMtIcQgUjFA @QE #eB @UC Jljx0NETLO3CI1YB @RE #BB @UC JljxPU4oDAAAIlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w #kA #fB @SE #gB @4C ItYf4i7CAAAA+CAEABwDFg0i9BISL2F8MtYdoz0i9BOSJyeXpD @AD #dB @/C #fB @TE #gB @4C #hB @/C #fB @SE #gB @4C #iB @AD #hB @/C #fB @TE #gB @4C #iB @AD #hB @/C #fB @TE #gB @4C ItYfYi7AAAAAPUASL2Hk4OAAAAwDFg0i9hIuDAAAA8QBItYfgi7AAAAAPUASL2Hu4uAAAAgvAABQA8QBI1YP @UE #gB @4C ItYRouIAINGwING+4OAAAAwDFg0iFh6iARASjBMSjhPuDAAAA8QBItYf4i7CAAAA+CAEABwDFgUj9A @VE #gB @4C #fB @VE #gB @4C #fB @WE #gB @4C oD @+A #zA I1YP @XE #gB @4C I1YP @YE #gB @4C I1YP @YE #gB @4C I1YP @YE #gB @4C I1YP @SE #gB @4C I1YP @WE #gB @4C I1YP @ZE #gB @4C I1YP @ZE #gB @4C I1YP @ZE #gB @4C I1YP @ZE #gB @4C I1YP @aE #gB @4C I1YP @aE #gB @4C I1YP @bE #gB @4C I1YP @XE #gB @4C I1YP @XE #gB @4C I1YP @cE #gB @4C I1YP @dE #gB @4C ItYhY9///n+p2///
-eE U11 ^ !eE0 VhUilrGAINI74hUidBPTJWH6MlYfgjUi7nUi2zUj9BITJ2H2Ilo/Nlo+46SAAAwvAAAAAoLAAAAAPUASFCMdFwUiwvODJt4RIwUOwL3AMlI8Jl4BJl4RIgUiej0iVhNuuEAAA8LAAAAABpLAAAAAPUASFCceMg75AAAA/2HAAAwDFg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
-fE U5 ^ !fE0 42JAAAguAAAAAEkuAAAAAEEuAAAAA8QBIVIw5xAunDAAA8LfAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAww
-gE U90 ^9C7A4CRA0DUChEGAiEWCtCjE+C1C3CfEeE $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ $87:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG $88:u9mblB $89:JN3bsFGdlRGIzFmbkJ2b4BiclBHb5BCdv9GIsFmcnVG !gE0 #IA @LA VhUilrWCTFkVBdlaHo2BqdgaHo2BqdASByOwCAAA/SAAAAQM2jO @eE /GAAAAQM2jO @eE /aAAAAQM2jO @eE #jB @eE x8vv8AAAAgO @eE #kB @eE #lB @fE /SAAAAQM2jO @fE #mB @fE #nB @3C #oB @9C #pB @9C #qB @1C Il4wItYRYi0iAgUhAXHD4eOAAAwvBAAAA8QBIlYXgiUjDtPqHQHD4eOAAAwvBAAAA8QBItYRgi0goXASJWEoJl4wItIAIFI44DAAAg0g4jWdOw0idBaSLOECINI+FQHD4eOAAAwvBAAAA8QBMtYXgm0ibBBSJWEgNt4WYwUidhNSLWEoMtIWgwUidBNTLiFKMlYXIz0iYBDTJ2FwIdcR4eAAAAATNul/BZ/wHQ3EItYT4i0iVBMSLWHyxAc6eIAAAgUjD5PTL2FyMlYXgy0idBMTJ2FmItIQIgUg4DAAQAwdUw0idBaQ2P8B1pATL2FmBZ/wHQHD4eOAAAwvBAAAA8QBMtYXgmUw7PATJ2FoMtYXYmUw7PATJ2FmMtYXgm0g7HAfckUg7DAAAQwfTw0idhZSDufA8lQSBuPAKr5O+xAunDAAA8bAAAAAPUASNWIE////lx0icUCAAAAAMlYXQyUie3UijiZAAAQTJuKcBAAAIdshgGAAAAAAAAASHbIqBAAAAAAAAwUimz0idBKTB4NT5YucKwUOuLnArPQSJWPSJiBSN2D @hE lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJKMTLWEmNlY2+GAAAAQuCAAAAgO @GA #rB @1B #eB @UC Jlzx0VBTJGPSLWFwItYdIjbAAAAAp3KAAAASLWEkItIgIFAAAg0iNBJSLmIUBAAAItYVQi0iSiZAAAASLWHkItotoGAAAwUinnUOUfHBx8/6DgUKXjUh2XXBIlS+rLQMJjUhJ7XQIVIw+pBSBH+AIFM4DgUiCjUiOj0iNhLSL2FsxA86ChUj9A @kE IN4xCgO @4C IlYwItYVAj0i1hMuBAAAAsOII1YP @lE IN4xCgO @4C IlYwItYVAj0i1hMuBAAAAgUhATHCIl4zp7HAAAASN2LI////FFz2KlIHfjUiFBISJ2Ic////5GAAAAASBH+AIlI+IFAyMtYXYzUiYkrAAAAAIFc4DgUjE8ATL2F0MlIGI1YB @mE INIwCE0uDAAAAoUiE8dQ7SAAAAgSJSz3BtbBAAAAKlIFfjUi+/rBAAAAxIN6 @WC #sB @tC #tB @nE IN4xCgO @4C #uB @tC #vB @+C #wB
-*JC U21 $15:4FWLqlGdtM2btBXasVG $18:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $19:GVnbjRXav5GIu9GdgY2b15GZ $20:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !JC0 #IA @LA #dA BdFSByOoAAAAIl4+IlYdQnUiWjUjFA @iA #wA @RB Jl4xIVIwPQonDAAAlx0icUCAAAAAMlYXI30ibiRAAAATJ2FwItYRIz0iYCSAAAATJ2FuMtImoEAAAwUidBLTLiJMBAAAMlYXoy0iYCeAAAATJ2FoMtImoHAAAwUidhJTLiJkBAAAMlYXQiO @fB IlYRIiUhA/gj7LAAAgUgAD7//HASHDgAAAAAItYRIiUgAj7//HATL2FwMlIGItYRIiUgAD8//HATL2FuMlIGItYRIiUgAj8//HATL2FsMlIGItYRIiUgAD9//HATL2FqMlIGItYRIiUgAj9//HATL2FoMlIGItYRIiUgAD+//HATL2FmMlIGItYRIiUgAj+//HASHDAAAAAAItYRIiUgAD///HASHDAAAAAAItYRIiUgAj///HATL2FkMlIGItYRIz0idhITJiJkBAAAoD @UB IlYRYj0i9hISBf+A+eAAAAASHXE+EAAAAgO @ZB #yA @ZB #HA @ZB Ml4/IloxoD @aB #0A @eB #1A @GA #2A @MB #3A @aB #4A oD @HC #zA #5A @2A #VA @AA #zA oD @HC I1YB @KA #VA @AA #zA I1YB @2A #VA @AA #zA I1YB @3A #VA @AA #zA
-*LC U40 $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !LC0 #IA @LA #dA BdFSByOoAAAAIlYdAj0gvXASL+FEMt4XYwUidhNTL+HIMt4dow0ieBDTJ2FuMtoX4wUidBLTL6FQMlYXoy0iehETJ2Folx0icUCAAAAAMlYXY20ibCZAAAATJ2FkMtYX42UhbTHHMtYXAzUidhISHXE+EAAAAgO @gB MtYXImUiDg0xFhPBAAAAoD @fB IlYRIiUhA/gjRRAAAA #7A @UB IlYRQj0iFhISBD+AIlYRI77BAAAAMl49IdcR4bAAAAA6 @ZB ItYfIjUiGjO @ZB #xA @ZB #HA @ZB Il4wI1YB @GC #8A @RB IVIwPQoVDAAAIl4xIlo3oD @aB #0A @eB lx0icUC4AAAAJlz415DSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYnw9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/AhDKAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJCOTJmOSLWFmMtYXwyUiaiUAAAATL2FqMlomQFAAAwUiqCXAAAATJKKmBAAAMloogGAAAg0xCiaAAAAAAAAAMtYXgyUiaCfAAAATpEOTL2FqJlzyzRgTNyCGItYRAj0xAhQAAAAAMtYX42UhbTHHMtYXAzUidBLSHXE+EAAAAgO @gB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkMSHXE+EAAAAgO @GA #9A @MB #+A @aB #/A @vA #AB @KC #kA I1YB @NC #VA @AA #zA I1YB @OC #VA @AA #zA I1YB @PC #VA @AA #zA I1YB @OC #VA @AA #zA
-*WC U49 $42:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $43:GlGblBSSv8EIlJncvJnC $44:FhHclNGdlRGIzRncp52ZKA $45:TFmbkJ2b4BSauZXYslGZgwWatlGdzB $46:FhHclNGdlRGIp5GdldWZypA $47:4FWLqlGdtMXYuRmYvhHIjFmbu9GdgIWZg4WZzRXZkBSauNXakVGIhBych5GZi9Geg8mcggXYtQnc5B $48:4FWLqlGdtMXYuRmYvhHIlhHclNGdzBiNgEmcnVXbl5GdzB !WC0 #IA @LA #iA BdFSByOQBAAAIdcRYfAAAAASJWFyIN4/G8QhjcAAAUGSLSQJAFAAAgUhA/QhebAAAgUi1BMSFKddKg0xFhLAAAAArnA6 @gB IlYR4i0iFBcRxstSLyB2BtbAAAAAOtINYH0uCAAAA40i8gdQ7OAAAAgTLyB2MlYXYH0uEAAAAo0iEgNSL2EwBtbBAAAAKtIDZjUiFBMSJ2EsoewDFSgBAAASFC8DOWcBAAg9BfwDFaYBAAASFm8DOeUBAAQTN6l/BZ/wH8QhDUAAAwUi3jO @DB IVIwPUIvEAAAItYRAjUw4PASL2EsIFc+DgUg4DAAAQwfGgUiFB86Ig0xFBM #CB @6B IlYRoWGTLyRJAAAAAwUidBaTLuJGBAAAMlYXYi0iFBKTLiJIBAAAMlYXQy0iYiSAAAATJ2FiMtImwEAAAwUidBITLiJ4BAAAMlYn49///z0iYieAAAATJ2Jc////MtImQGAAAwUidi2///fZMtIHlg8/AAATJ2F0I1Yhg6///jUiFC2///PuJAAAA8LAAAAA+CAAAEguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUiFi1///fSJOMSFC8DOePBAAASBiPAw///Pco6EAAAIl4x4qAAAAgvAAQAAoLAAAAAPUASFC8DIO0AAAAuHAAAAUGSJSQJI/PAAg0iFi1///PSBCMAAIAAlhUiEUCw/DAAItYvg9///Hj96CGAAAASFKtf4gUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38ItYhg9///z0idhMTJiFMMtYXwyUiYhDTL2FwMlIWAx0idhKTJiFS/CDAAAASHXE+FAAAAgO @oB #DB @LC #EB @GA Il4wlh0xEUCw/DAAAAAAAg0i9i1///PuLAAAA4LAAAQAPUATL2FyNV420ZCSLWIY////ItIQQgUhATnArTBSL2LY////IdcR4XAAAAA6 @KC I14Q7j0iYBBSLCHGItYvo9///j0xFhfBAAAAoD @2B #FB @SC #GB @SC #HB @SC #IB @oB #JB #KB @RC #LB @dC #VA @AA #zA I1YP @eC #MB @QC #4A I1YP @fC #MB @QC #4A I1YP @gC #MB @QC #4A I1YP @hC #MB @QC #4A I1YP @gC #MB @QC #4A I1YP @hC #MB @QC #4A I1YB @dC #VA @AA #zA I1YB @iC #VA @AA #zA I1YB @jC #VA @AA #zA
-*gE U90 $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ $87:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG $88:u9mblB $89:JN3bsFGdlRGIzFmbkJ2b4BiclBHb5BCdv9GIsFmcnVG !gE0 #IA @LA #dA BdFSByO8CAAA/SAAAAQM2jO @eE /GAAAAQM2jO @eE /aAAAAQM2jO @eE #jB @eE x8vv8AAAAgO @eE #kB @eE #lB @fE /SAAAAQM2jO @fE #mB @fE #nB @3C #oB @9C #pB @9C #qB @1C Il4wItYRYi0iAgUhAXHD4eOAAAwvBAAAA8QBIlYXgiUjDtPqHQHD4eOAAAwvBAAAA8QBItYRgi0goXASJWEoJl4wItIAIFI44DAAAg0g4jWdOw0idBaSLOECINI+FQHD4eOAAAwvBAAAA8QBMtYXgm0ibBBSJWEgNt4WYwUidhNSLWEoMtIWgwUidBNTLiFKMlYXIz0iYBDTJ2FwIdcR4eAAAAATNul/BZ/wHQ3EItYT4i0iVBMSLWHyxAc6+IAAAgUjD5PTL2FyMlYXgy0idBMTJ2FmItIQIgUg4DAAQAwdUw0idBaQ2P8B1pATL2FmBZ/wHQHD4eOAAAwvBAAAA8QBMtYXgmUw7PATJ2FoMtYXYmUw7PATJ2FmMtYXgm0g7HAfckUg7DAAAQwfTw0idhZSDufA8lQSBuPAKr5O+xAunDAAA8bAAAAAPUASNWIE////lx0icUCAAAAAMlYXQyUie3UijiZAAAQTJuKcBAAAIdshgGAAAAAAAAASHbIqBAAAAAAAAwUimz0idBKTB4NT5YucKwUOuLnArPQSJWPSJiBSN2D @hE lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJKMTLWEmNlY2+GAAAAQuCAAAAg0xFhPCAAAAoD @GA #rB @1B I1IeQ4rAAAAAIdcR4nAAAAA6 @UC Jlzx0VBTJGPSLWFwItYdIjbAAAAAp3LAAAASLWEkItIgIFAAAg0iNBJSLmIUBAAAItYVQi0iSiZAAAASLWHkItotoGAAAwUinnUOUfHBx8/6DgUKXjUh2XXBIlS+rLQMJjUhJ7XSIVIw+pBSBH+AIFM4DgUiCjUiOj0iNhLSL2FsxA86ShUj9A @kE #xB @4C IlYwItYVAj0i1hMuBAAAAsOKI1YP @lE #xB @4C IlYwItYVAj0i1hMuBAAAAgUhATHCIl4zpbJAAAASN2LI////FFz2KlIHfjUiFBISJ2Ic////5GAAAAASBH+AIlI+IFAyMtYXYzUiYkrAAAAAIFc4DgUjE8ATL2F0MlIGI1YB @mE INIwCE0uDAAAAoUiE8dQ7SAAAAgSJSz3BtbBAAAAKlIFfjUi+/rBAAAAxINSHXE2HAAAAg0xFB9BAAAAIdcR4bAAAAA6 @WC #sB @tC #tB @nE IN4xCgO @4C #uB @tC #vB @+C #wB
+JC U28 ^8BAASBKCMB9BLCZBaBHCACGAeBUBfBBCRB $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !JC0 #IA @LA #vA BdlaHo2BIFI7QCAAAgUi7jUi1hcSJaNSNWA @MC #wA @RB Jl4xxAcTF+/DEqBBAAATL2FyNV421ZASJWE2rvBSN2D @SB I1YB @NC I1IcQgO @MB IlYRYXGTLyRJAAAAAwUidBcTLuJGBAAAMlYX4i0iFBMTLiJIBAAAMlYXwy0iYiSAAAATJ2FqMtImwEAAAwUidBKTLiJ4BAAAMlYXYy0iYieAAAATJ2FkMtImQGAAAwUidhI6 @fB IlYRAiUhA/gjNNAAAA #0A @UB IlYRQj0iFhNSFCcd5g0i9BISBf+A+eAAAAA6 @ZB #xA @ZB #HA @ZB #1A @aB Iloxr/ETL2HgJF85Dg0i9hM6 @LC +eAAAAASJeM6 @ZB #1A @ZB #xA @ZB #HA @ZB #yA @aB #2A @eB #3A @GA #4A @MB #5A @aB #6A oD @HC #zA #7A @OC #VA @AA #zA oD @HC I1YB @PC #VA @AA #zA I1YB @OC #VA @AA #zA I1YB @QC #VA @AA #zA
+RC U25 ^gB !RC0 #QA @gB MtYXwn0iLgUKIjUhAnnAxAMTL2F8Jl4Qok0iDhASFC8DEqKAAAQZItIBlAAAAAQSLuEOMtImIFAAAgUiKzUKajUhSnnAxINS5o8fDgUiRz0idBfSJuEGJt4SAh0iQiaAAAASFKddGh0iQCaAAAASLCLmBAAAItIgQFAAAgUOyfHBxI96DgUKyjUKQnUiDjUiIzUKYjUhAnnAxAMS5g8fDgUiBz0idBfSJuEIrTQSJuEIJd8QQA #8A Jd8QYAAAAAQSHPEIAAAAAk0xDBB #8A
+SC U40 ^gB9BAA8BACRCvAaBMBGAeBUBZBTCRBfB $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #IA @LA VhUilrmBTFkVBdlaHo2BqdASByOiAAAAIlYdAj0gvXASL+FEMt4XYwUidhNTL+HIMt4dow0ieBDTJ2FuMtoX4wUidBLTL6FQMlYXoy0iehETJ2Folx0icUCAAAAAMlYXY20ibCZAAAATJ2FkMtYX42UhbTHFMtYXAzUidhI6 @gB MtYXImUiDgO @fB IlYRIiUhA/gj5QAAAA #9A @UB IlYRQj0iFhISBD+AIlYRI77BAAAAMl49oD @ZB ItYfIjUiGjO @ZB #xA @ZB #HA @ZB Il4wI1YB @GC #+A @RB IVIwPQoRDAAAIl4xIlo3oD @aB #/A @eB lx0icUC4AAAAJlz415DSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYnw9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/AhzJAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJCOTJmOSLWFmMtYXwyUiaiUAAAATL2FqMlomQFAAAwUiqCXAAAATJKKmBAAAMloogGAAAg0xCiaAAAAAAAAAMtYXgyUiaCfAAAATpEOTL2FqJlzyzRgTNyCGItYRAj0xAhQAAAAAMtYX42UhbTHFMtYXAzUidBL6 @gB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkM6 @GA #AB @MB #BB @aB #CB @vA #DB @RC #kA I1YB @UC #VA @AA #zA I1YB @VC #VA @AA #zA I1YB @WC #VA @AA #zA I1YB @VC #VA @AA #zA
+XC U8 ^YCgBZCoBaCbC $7:lJnc !XC0 #IA @LA #dA BdFSDyOEIl4+IlYdYjUiVBNSNWA @cC #EB @bC JloxMtYXY3Uhb/AhRCAAAgO @gB MtYXQzUKYjUhAjXBIl4xrLQM/jO @ZC Jl4x/iDAAAA6 @oB IdMAohDAAg0xAhQBAAAAFFz2OlIdYDRQ7GAAAAgSJyF2QETyBtrAAAAAKlITYDRQ7OAAAAgSJyE2QE0uEAAAA4Ui8hNEINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjUiHjUiej0idBPTLWH6MtYfgjUis3V6 @YC
+dC U49 ^eCXCfCgCDBhC9BAARCYCZCoB2BSCGA6BgBiCjC $42:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $43:GlGblBSSv8EIlJncvJnC $44:FhHclNGdlRGIzRncp52ZKA $45:TFmbkJ2b4BSauZXYslGZgwWatlGdzB $46:FhHclNGdlRGIp5GdldWZypA $47:4FWLqlGdtMXYuRmYvhHIjFmbu9GdgIWZg4WZzRXZkBSauNXakVGIhBych5GZi9Geg8mcggXYtQnc5B $48:4FWLqlGdtMXYuRmYvhHIlhHclNGdzBiNgEmcnVXbl5GdzB !dC0 #IA @LA #vA BdlaHo2BIFI7wEAAAgUiVhMSD+vBPU4CHAAAlh0iEUCQBAAAIVIwPUoxGAAAIlYdAjUhSXnCIdcR4CAAAAw6JgO @gB IlYR4i0iFBcRxstSLyB2BtbAAAAAOtINYH0uCAAAA40i8gdQ7OAAAAgTLyB2MlYXYH0uEAAAAo0iEgNSL2EwBtbBAAAAKtIDZjUiFBMSJ2EsoewDFyeBAAASFC8DO2aBAAg9BfwDF6WBAAASFm8DO+SBAAQTN6l/BZ/wH8QhrTAAAwUi3jO @DB IVIwPUIpEAAAItYRAjUw4PASL2EsIFc+DgUg4DAAAQwfGgUiFB86Ig0xFBM #FB @6B IlYRoWGTLyRJAAAAAwUidBaTLuJGBAAAMlYXYi0iFBKTLiJIBAAAMlYXQy0iYiSAAAATJ2FiMtImwEAAAwUidBITLiJ4BAAAMlYn49///z0iYieAAAATJ2Jc////MtImQGAAAwUidi2///fZMtIHlg8/AAATJ2F0I1Yhg6///jUiFC2///PuJAAAA8LAAAAA+CAAAEguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUiFi1///fSJOMSFC8DO+NBAAASBiPAw///Pco0EAAAIl4x4qAAAAgvAAQAAoLAAAAAPUASFC8DIuyAAAAuHAAAAUGSJSQJI/PAAg0iFi1///PSBCMAAIAAlhUiEUCw/DAAItYvg9///Hj96CGAAAASFKtf4gUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38ItYhg9///z0idhMTJiFMMtYXwyUiYhDTL2FwMlIWAx0idhKTJiFS/CDAAAA6 @oB #GB @SC #HB @GA Il4wlh0xEUCw/DAAAAAAAg0i9i1///PuLAAAA4LAAAQAPUATL2FyNV4205BSLWIY////ItIQQgUhATnArzASL2LY////oD @RC I14Q7j0iYBBSLCHGItYvo9///jO @2B #IB @ZC #JB @ZC #KB @ZC #LB @oB #MB #NB @YC #OB @kC #VA @AA #zA I1YP @lC #PB @XC #6A I1YP @mC #PB @XC #6A I1YP @nC #PB @XC #6A I1YP @oC #PB @XC #6A I1YP @nC #PB @XC #6A I1YP @oC #PB @XC #6A I1YB @kC #VA @AA #zA I1YB @pC #VA @AA #zA I1YB @qC #VA @AA #zA
+rC U2 ^dC !rC0 #IA @LA xId6 @dC
+sC U2 ^dC !sC0 #IA @LA 6GAAAAQ6 @dC
+tC U4 ^ !tC0 It4BIt4TIgUOIPnHI9gvODEiIg0gAHASJeQMAXGSHTQJgDAAAAAAAAww #TA
+uC U4 ^ !uC0 It4BIt4TIgUjQRAS5o8dcg0YOnICINIwEgUiHEDwlh0xEUC4AAAAAAAAAMM #TA
+vC U4 ^ !vC0 It4BIt4TIgUjQhAS5o8dagUiwg0gAjASJeQMAXGSHTQJgDAAAAAAAAww #TA
+wC U14 ^ !wC0 IlI0IVo0Pg4pAAAAJlI+Mt4DIt4TIwUKJjUOK/wh8BAAAgUhS/gjdBAAAwUiPjUiCjUhA7nUIlYwINI+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kmUAB3UiIEDwlh0xEUC4AAAAAAAAAMM #TA #TA
+xC U17 ^xC !xC0 INo/A9wj7DAAAUFSJWuaAg0gsjGSJWH8IN47FgUi9hOSLeASBjOCINI6QkUiDnUwrPATJ2F4IdcRYDAAAAASHXE0AAAAAgUiFBMSLWE0MlD2ItYRA/QjkCAAAg0iFBNSBD+AMtYXonUADn0gDDRSLuDSNe0/oeAdChUjHtPqHQnBItYRYvOPItYdwj0gGHA6s9///jUhAjXCMtYXYzUAYveIIdMw/////XGSHTQJgDAAAAAAAAASJyeXDj0iFhNSDCcAItYTQj0gBHASJWE2IlYTQjUiFBMSJiMTL2F4MlD2ItYRA/Ajw9///vuElh0xEUC4AAAAAAAAAgUis31wItYRYvO6IdMw/////XGSHTQJgDAAAAAAAAww
+yC U21 ^zCyC !yC0 INo+A9wjcFAAAUFSJWuaBMFSDyOcIlYfojUiVBOSD6eBIlYdYj0iGgUwojASDiOEJl4wJF86DwUidBNSHXEyAAAAAgUiFBLSLWEyMlD2ItYRw+Qj2DAAAg0iFhMSBD+AMtYXYnUADn0gDDRSLODSNa0/oeAdBhUjGtPqH8QhzBAAAg0iVBOSDKcAItYfojeb////IVIw4Jw6bh0xA/////fZIdMBlAOAAAAAAAAAItYXwjUis31wINo7Bg0iGhASL6FEItYVgj0gCHASL2H6IloxoD @zC IVIw4VFSLWF4INowBg0i9hOSJ6N6 @zC IVIw49BSLWEyINIwBgUiFhMSJWEsMtYXQzUOY/AjG9///vuOIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #RA #UA #TA
+zC U143 ^tCvCuCwCzCyCxC !zC0 IFo+AEAAA8wjssAAAUFSJWuaBMFSDyOQIlYfojUiVBOSJWH2IlI8INI4HkUizj0g+fwDEKvCAAASFC8DESqCAAASDivAPQ43JAAAINI+D8AhWkAAAg0g4bwDE6ACAAASDifAPQIKHAAAINI+F8QhYCAAAw0idhdSDueBMlYXQn0iDgUiBjUghjPAAAASBmP2AAAAPQ4rGAAAINY+49AhTWAAAgUg5jJAAAwDEaYBAAASDmPaPQoVEAAAIFY+oCAAA8AhEOAAAgUg5jIAAAwDEyqAAAASDmPOPQooCAAAINY+Y9AhQHAAAgUg5jLAAAwDEOcAAAASBmP+AAAAPQ4/AAAAIFY+IDAAAQXHIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNcSLOECNt4WQwUidhMSL2E0ItYSYgUiNBMTNil/MlYX4mUiL3Uhb/AiQCAAAkUg7DAAABwDHOIAAAASL2H6+OAAAAA6 @tC IVIw4NFSL2H6ItYdAjO @uC #QB ItYR4iUjwBBTL2FyMFg3ItYfoj0iVBMSL2F8IlI7dlO @wC #RA #RA Nt4WIwUidhcTFu9DImIAAAQSBuPAAAEAPcIfAAAAItYfo7rEAAAAoD @tC IVIw4xESL2H6ItYdIjO @uC #QB ItYdQj0gGDBSL2H6ItYVIj0idBPSJyeXpD @wC #RA #RA Nt4WIwUidhMSDmPW0dgvRAAAAseB+CBAAAQTFu9DIiIAAAQSBuPAAABAPc4eAAAAItYfojO @tC #RB @uC #QB ItYdQj0gGDBSLWFyIFs4Cg0i9hOSL2F8IlI7dlO @wC #RA #RA Nt4WIwUidhMSBmPiAAAA0dgvVAAAAseB+yAAAAQTFu9DIiIAAAQSBuPAAgAAPc4eAAAAItYfojO @tC #RB @uC #QB #SB @wC #RA #RA Jt4WQg0i9huvHAAAAgO @tC IVIwPgYjAAAAIN4+H8AhwBAAAgUifHj9oD @xC IVIw4RESL2H6IloxoD @uC #QB ItYfojUieHj0ItYXwjUis3V6 @yC #RA ItYfoHj9ItYXwjUis3V6 @uC #RA Nt4WIwUidhcTFu9DIiPAAAQSBuPAAEAAPc46AAAAItYfo7rBAAAAoD @tC IVIwPg4tAAAAItYfoj0i1hM6 @uC IVIwPgIhAAAAIdcRADAAAAASLWEwMtYXIzUOY33VItYRQz0idBsSLSH2Qg0iVBOSDKcAItYfojuc6///IVIw4dBSLWEwINIwBgUiFBMTL2FyMlD28h86dg0xA/////fZIdMBlAOAAAAAAAAAItYXwjUis31w #UA #RA #RA #RA IFM6IwUjYBfSBv+AMlYXIj0g5jHdH4rDAAAArXgvNAAAAg0iFBNSLiFCNV42PgowAAAAJF4+AAQAA8wh1CAAAg0i9hO6 @tC IVIwPgohAAAAItYfoj0i1hM6 @uC IVIw4dFSLWF4INowBg0i9hOSJ6N6Sl///jUhAnXHIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #SB @wC #RA #RA #RA ItYfo77CAAAAoD @tC #QB ItYRQj0iwhASL2H6ItYXwjUis3V6 @vC Il48xAMTNu1/BZ/wH8QhtCAAAwUjYFATJ2F0JF4+AAQAA8wj7BAAAg0i9huvFAAAAgO @tC IVIw4tESLO3BItYVgj0gCHASL2H6o/B+//PSFCMeUg0ib9ASLWE0M14W/Hk9DfAdsu+VIdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #RA #RA Ilo3ItYVgj0gCHASL2H6ItYXwjUis3V6Te///n0grbATJ2F4Nt4WIwUidBNSLWE4MtIWQwUidhcTFu9DOyLAAAQSBuPAAEAAPc4rAAAA+KAAAAA6 @tC IVIwPg4fAAAAItYfoj0i1BN6 @vC #RB @uC #QB ItYdgj0gGjBSLWFyIFs4Cg0i9hOSL2F8IlI7dlO @wC #RA #RA #RA ItoRFwUjY5PTJ2F4Nt4WIwUidBdTFu9DIWIAAAQSBuPAQAAAPcIeAAAA+SAAAAA6 @tC #TB @uC #QB #UB @wC #RA #RA M1oX+zUidBeTLuFCMlYXQ3Uhb/AiFCAAAkUg7DAAABwDHiHAAAgvDAAAAgO @tC #TB @uC #QB #UB @wC #RA #RA +GAAAAA6 @tC #QB ItYdYjUw+PASL2H6ItYXwjUis3V6 @vC xYPSL2F8IlI7dlO @tC #TA
+0C U4 ^zC !0C0 VhUilrGAINI7ohUi1BPSJ6PTN2FkMlYXojUiFBNTJiNTL2F8MlIGMFg2MtYXonUiThATJ+dMSjO @zC IVIw4BCTL2F6Jt4AMtYXwzUKYXGSHTQJgDAAAAAAAAASJyeXDD #VB
+1C U4 ^ !1C0 It4BIt4TIgUOIPHHI9gtIg0gAHASJeASJicZIdMBlAOAAAAAAAAADD #WB
+2C U4 ^ !2C0 It4BIt4TIgUjQRAS5o8dasICINIwEgUiHgUiIXGSHTQJgDAAAAAAAAww #WB
+3C U4 ^ !3C0 It4BIt4TIgUjQhAS5o8dbg0iIg0gAjASJeASJicZIdMBlAOAAAAAAAAADD #WB
+4C A160 ^3CoB4C2CHBbC5CZB6C7C1C !4C0 IlI+It4TQgUhJ/AhY0AAAUGTLyRJ4HAAAwUOc/gh @LA #FA INI7IhUi9BOSJWH2IFo/AEAAA8wj1yAAAgO @1C IlYRQj0iFBOSLCEEIVIwPQIfMAAAMtYXQ3Uhb/AhQxAAAk0g7HwDEi7CAAQSDu/CPQoPLAAAJN4+N8AhBlAAAk0g77wDEeTCAAQSDu/APQ4rIAAAJN4+E8AhUfAAAk0g7LwDEagBAAQSDufBPQIhEAAAJN4+G8AhvMAAAk0g7fwDEGhAAAQSDuPD0NUSDufF01TSDuPE0dTSDufE0FTSDuvE0tCSLWE4IdMQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #XB @2C IlYRIz0idBdSDuPD0BSSDufF0pRSDuPE0pQSDufE0RQMAveB4KAAAAASJG86Fk7AAAAAJN4+MQnMJN4+VQXIJN4+QQHFJN4+RQ3B4iPAAAw6TgLuAAAArzAuYBAAAseB4iDAAAASJWEwrjASHXEwICAAAw0idhcSTPOTJ2FuItYRgz0iYwUidBLSLiECItIUQgUhS/Ah+DAAAwUKZz0idhbS5s8DH6OAAAQSBuPAAAEAPcY4AAAAItYTwyUAZjUiI0UjbdRSDOO+MlYXoyUifjO @oB ItYToiUwhjATL2FwMlQ2IlICMtYXIzUiYhATL2FqJN4+Q4nEMlY2INY6IwUjcgQSHPAAAAAAMtYX42Uhb/gjiBAAAgUj4BBSLWHsMlo2IVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #YB #XB @2C IlYRIj0iFBOSLCEEIVIwPQ4yAAAAMtYXInUg7DAABAwDHqLAAAA6 @7C Il4wIdcRADAAAAASLWEwMtYXIzUOY/QjwnAAAg0i1hNSDacAItYfgj+v8///JloxItYdYj0gGHASL2H4ovK///PSL2E4ItYSQgUhJTnLIl43Mlo9IlowoD @6C ItYTAj0gBHASJOMSJ2EwIlIyMtYXIzUOYzXppDZCAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #ZB #aB #XB @2C IlYRIj0iFBOSLCEEIVIwPQoABAAAMtYXInUg7DAABAwDHGPAAAAuHAAAAs7BAAAAIdcRADAAAAASLWEwMlD29VGSLWH2INoxBg0i9BO6xu///j0iNBOSLmEEIVYy0hCSJeMSJ6N6 @ZB ItYTAj0gBHASJOMSJ2EwIlIyMtYXIzUOYzHvr/BuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wItYRIjUwgPATNiFEMlYXAzUifjO @oB ItYTIj0gpHASLWFwIFs4Ig0gKjGSJCBTL2FyMlIWIseFP8BQAg0iTdASLu1DIlIVIDBSDmeAIVYy5pOSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #aB 7eAAAAQMAzUjYFATJ2FyJF4+AAQAA8wjxEAAAg0i1hNSDacAItYfgjOl6///ItYTgj0iJBBSFm8DECPAAAASJeMSJ6N6 @ZB ItYTgj0iRg0ixhAS5I/DDqKAAAASPYrMINo/FUHJINowBgUiRgUiDj0iFhMTNiVAMlYXInUg7DAABAgfWmuwAAAAIl4wItYdYj0gGHASJ+M6jo///j0iNBOSLmEEIVYy01DSJa86RAJSLu3BIt4WPgO @ZB IloxM14W/Hk9DfAdmjUiwXGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #XA #bB #XA #aB #XB @3C IlYRIj0i9BO6 @2C IlYRAj0iFBOTLiBTJ2FuItISIw0idBcSBPuAMlYXwi0iQBBSFK9DEuVAAAATL2FyJN4+BQnCJN4+//QhHFAAAw0idBcTFu9DOqTAAAQSBuPAAEAAPcYLBAAAMtYX4yUKZz0idBbS5s8DHmRAAAASL2EuItYVAj0gqHAQLyQkIVYyPQY2AAAAItYT4yUAZjUiI0Ujb9RSDOO+MlYXoyUifjO @oB ItYToiUwhjASDmMMIlICMtYXIzUiYhATL2FwMlIWQg0iNhKSDmOCM1IHIk0xDAAAAAASNiHGItYd4i0iVBLSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSDisBIl4xoD @5C #ZB #YB #YB #XB @2C ItYTgj0i5g0iRhASLGHEIVo9PQYiAAAAIli+IlD0PcYfAAAAIFI+AABAA8whwBAAAEj0rXxDfAIAAAAAI9gt0cBSFaPdLg0gCHAS5IMftv+JIdcQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wI1IFHgUiRgUiGjO @bC #ZB #bB #XB @2C ItYTgj0i5g0iRhASLGHEIVo90pDSpoPS5A9dygUg4DAAABwdpgUjUcASJGBSJaM6 @HB #ZB #bB #XB @2C IlYRIz0idBdSDufD0pASHXE0YCAAAsOCIdcRQjHAAAASLWE4ItIQQgUhA/AhOGAAAw0idhcSBuPAAEAAPcYfBAAAItYdYj0gGHASL2H4ord9//PSJOMSLWE4ItIQQgUhA/AhtEAAAwUjb1fQ2P8BPU4HBAAAItYRgj0iQgUiVhNSLiECMtYXInUwjPATJ2FyJl40MlS2MtYXInUOL/whKDAAAkUg7DAAABwDH2LAAAASL2E2MFQ2IlICJN4wQwUidBMTJ+N6 @oB ItYTAjUwhjATL2F0MlQ2IlICIlIWIw0idhcTFu9DOKGAAAASNiHEItYdYzUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD #YB #aB #aB #XB @3C IlYRYj0iFBOSLCEEIVIw0dzvQAAAAgO @oB IdMAYDBAAw0idhNTJiFCINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w #XA #XB @3C ItYTgj0iJBBSFmMdZhUiBjUwhPASBn/AIlTw15BSBD+Alh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #aB #XA #XA #XA #YB IlI2pfo9//PuHAAAAUGSHTQJgDAAAAAAAAww
+8C U5 ^4C !8C0 #IA @LA VhUilrGAIFI7ICAAAgUi9BPSJWH6IlYVgjUjFC3///PSJWE2Jl4+IlIOMlY2MtYXozUAZjUiIhASHDEEBAAAAgUiHHj9oD @4C ItYTYj0iJBBSLWF2ItoEIVYy01CSL2E8MtYXozUAZjUOKXXHItYTgj0xBEAAAAQZIdMBlAOAAAAAAAAAIlI7dNMSLWE4IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
+9C U2 ^ !9C0 IFs5DgUA3j0D/KsZJeASP4bwAh4RCk0D+CMQIe0AJNWwJeEB4eAAAAQZIdMBlAOAAAAAAAAADD
++C U26 ^9C !+C0 VhUilrGAINI7IhUi9BPSFa/DVC8D2CcdME0u+AAAAzUidh+6KE0u3CAAAzUidhOSFCcdKg0xFBOAAAAArjASHXE4/AAAAgUhAXnCIdcRYHAAAAw6Ig0xFhNQAAAAIVIw1pASHXE0JAAAAsOCIdcRQ7NAAAASFCcdKg0xFhsCAAAArjASHXEyiDAAAgUhAXnCIdcRAvAAAAw6Ig0xFB81AAAAIVIw1pASHXEu8AAAAsOCIdcR42FAAAASFCcdKg0xFB75AAAArjASHXEseBAAAEj96CCAAAQMJXUMAHUuEAAAAgO @9C ItYfwz0iNhuvBAAAAobFAAAAxkcQ4CCAAAA6 @9C ItYfw7rAAAAA6CCAAAQMJXUMAXUMJjO @9C ItYfwz0iNBuvDAAAAobFAAAA5aAAAAQRxAM6 @9C ItYfwz0iNhtvEAAAAobFAAAA5mAAAAQRxAM6 @9C ItYfwz0iNBtvFAAAAobFAAAA5yAAAAQRxAM6 @9C ItYfwz0iNhsvGAAAAobFAAAA5WBAAAQRxAM6 @9C ItYfwz0iNBsvHAAAAobFAAAA5mBAAAQRxAM6 @9C ItYfwz0iNhrvIAAAAobFAAAA5iBAAAQRxAM6 @9C ItYfwz0iNBrvJAAAAobFAAAA5eBAAAQQ4iBAAAA6 @9C ItYfw7rCAAAA6CCAAAQMJXUMAHUuUAAAAgO @9C ItYfw77CAAAA6WBAAAQMJHEuWAAAAUUMJjO @9C ItYfw7LDAAAA6CCAAAQMJXUMAHUuQAAAAgO @9C ItYfw7bDAAAA6WBAAAQuTAAAAEEuUAAAAUUMJjO @9C ItYfw7rDAAAA6CCAAAQMJXUMAHUuUAAAAgO @9C ItYfw77DAAAA6WBAAAQMJHEuSAAAAUUMJjO @9C ItYfw7LEAAAA6CCAAAQMJXUMAHUuQAAAAgO @9C ItYfw7bEAAAA6WBAAAQuPAAAAEEuQAAAAEUuBAAAAgO @9C ItYfw7rEAAAA6CCAAAQMJXUMAHUukAAAAgO @9C ItYfw77EAAAA6WBAAAQMJHEuOAAAAUUMJjO @9C ItYfw7LFAAAA6CCAAAQMJXUMAHUugAAAAgO @9C ItYfw7bFAAAA6WEAAAQuMAAAAUUMAHUuEAAAAgO @9C ItYfw7rFAAAA6CCAAAQMJXUMAHUuoAAAAgO @9C ItYfw77FAAAA6WEAAAQMJHEuKAAAAEUugAAAAgO @9C ItYfw7LGAAAA6CCAAAQMJXUMAHUu0AAAAgO @9C ItYfw7bGAAAA6WBAAAQMJHEuIAAAAEUu/////jO @9C ItYfw7rGAAAA6CCAAAQMJXUMAHUuwAAAAgO @9C ItYfw77GAAAA6WBAAAQuFAAAAEEuGAAAAEUu/////jO @9C ItYfw7LHAAAA6CCAAAQMJXUMAHUukAAAAgO @9C ItYfw7bHAAAA6WBAAAQMJHEuEAAAAUUMJjO @9C ItYfw7rHAAAA6CCAAAQMJXUMAHUugAAAAgO @9C ItYfw77HAAAA6WEAAAQMJHEuBAAAAEUuCAAAAgO @9C ItYfw7LIAAAA6WEAAAQuBAAAAUUMAHUuEAAAAgO @9C ItYfw7bIAAAA6aAAAAQMJXUMAHUuAAw//hO @9C ItYfw7rIAAAA6aAAAAQMJXUMAHUuAAAAAiO @9C 4OCAAAQZIdMBlAOAAAAAAAAAIlI7dNM
+YC U2 ^oB !YC0 #IA @LA #FA INI7IgUi7nUi2/LIAAAAoD @oB IdMAoBCAAg0xAhgAAAAAIlIWQwUiwhBSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM
+/C U3 ^YCaCbC $2:lJnc !/C0 #IA @LA VhUilrWAThUi7jUjFA @SA #EB @bC Il4xIlo3ItYXwjUis3V6 @YC
+AD U7 ^BD !AD0 VhUilrGAINI7YhUidBPSN2FoIlo34SOAAAwvBAAAA8QBIVIw4dDSLOASphM6DAAAIt4QIE0uAJ0DAk0g7/PSZm097jUjEEQZIdMBlAOAAAAAAAAAItYXwjUis31w #UA
+CD U32 ^BDAD !CD0 VhUilrGAIFI7YCAAAgUi9BPSJ2E6I1Yhg9///jUiFBOSNWIc////IlYRYjUi1BNSJWFyJl40NV42P4Y3BAAAoD @AD ItYTojUKBjUhJ/gjvGAAAg0iFBOSLWF8INm0JChuEAAAAg0D/KtZJCFBxINSP8r0mlIUGg0i1hdQ7i+AAAASJicSDu//IlZS3vPSJaASLWH2BtL6DAAAIlIyJN4+/jUmJd/+Ilm0AJ0DAgUiWhASL2H4ItYVYj7DBAAA+GAAAAQQ6CAAAAQQ4iAAAAwDFg0g4z/DEiRAAAASFC8DEaPAAAwDIeNAAAASLWE4I9wvAZASBC+//DAAoizDFaKAAAAqE8AhMCAAAw0idhcSBuPAQAAA/VATJq96FoLAQAAAItYfwj0i1BNuBAAAA8QBINI+8TnTINI+1THSIVIw+pCSL2E0IFQwJl4wItYRIzUKYjUiNBNSJWEyJl4wNV42P8I2+///pDLAAAASHD8/////lh0xEUC4AAAAAAAAAgUis31wMtYXI3Uhb/wjt6///nehAAAAMtYXI3Uhb/wjb6///n+cAAAAIdMw/////XGSHTQJgDAAAAAAAAASJyeXDD #VB #cB MtYXI3Uhb/wj+4///veGIdMw+////XGSHTQJgDAAAAAAAAASJyeXDD #CA
+DD U27 ^BDAD !DD0 VhUilrGAIFI7YCAAAgUi9BPSJ2E6I1Yhg9///jUiFBOSNWIc////IlYRYjUi1BNSJWFyJl40NV42P4IsBAAAoD @AD ItYTojUKBjUhJ/gjCGAAAg0iFBOSLWF8INm0JChuBAAAAg0D/KtZJCFBxINSP8r0mlIUGg0i1hdQ7i+AAAASJicSDu//IlZS3vPSJaASLWH2BtL6DAAAIlIyJN4+/jUmJd/+Ilm0AJ0DAgUiWhASL2H4ItYVYj7DBAAA+GAAAAQQ6CAAAAQQ4iAAAAwDFg0g4z/DEuOAAAASFC8DEmMAAAwDIqKAAAASLWE4I9wvAZASBC+//DAAoGwDEmHAAAASL2H8ItYdQj0iVhMuAAAAA8QBINI+8TnTINI+1THSIVIw+pCSL2E0IFQwJl4wItYRIzUKYjUiNBNSJWEyJl4wNV42P848+///p7JAAAASHD8/////lh0xEUC4AAAAAAAAAgUis31wMtYXI3Uhb/wjI7///n+cAAAAIdMw/////XGSHTQJgDAAAAAAAAASJyeXDD #VB #cB MtYXI3Uhb/wjr5///veGIdMw+////XGSHTQJgDAAAAAAAAASJyeXDD #CA
+ED A9 ^ !ED0 VhUilrGAINI7YgUidBPTJWH6MlYfgjUi7nUi2nUiXv+VP8BgAAAAA8wHACAAAAAkIl43Mlo9Mlo+4CAAAAwDFg0g4zPdygUhA7XDJFgxJlyxNV4//p96lEDwlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wNV4//NLuBAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD
+FD A9 ^ !FD0 VhUilrGAINI7YgUidBPTJWH6MlYfgjUi7nUi2nUiXneWAAAAP8BgAAAAA8wHEBAAIl43Mlo9Mlo+4GAAAAwDFg0g4zPd3gUhA7XDJFgxJlyxNV4//p96qg0xA/////fZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNcTF+/fuGDwlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
+GD A5 ^ !GD0 VhUilrGAINI7ohUidBPTJWH6I1YXQi0xDAAAAAQSJ6PTJePSJ6Nu9AAAAoLAAAAABpLAAAAAPUASDiP/0J+iDUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w
+HD A28 ^GDID/CJDKDLD $24:JN3bsFGdlRGIzFmbkJ2b4BCdlJXbp5WY0VGZ $25:JN3bsFGdlRGIzFmbkJ2b4BSbl12byl3LzRXYjtGImFWdsRH $26:JN3bsFGdlRGIzFmbkJ2b4ByQQVFIslWbpRHIlh3YlVGZlRG $27:JN3bsFGdlRGIzFmbkJ2b4ByclN2Yv1GcgYXavxWY0l2buB !HD0 #IA @LA VhUilrGAIFI7YCAAAgUi9BPSNWIY////IlYRojUjFC3///PSJWE4IdcRYDAAAAASHXE0AAAAAg0xFhsCAAAApvKAAAwDfAIAAAAAP8BAItYRoj0xAAAAAAASL2H8Ilox42DAAAguBAAAAEkuAAAAA8QBINI+8/AhzBAAAgUhA/XX4xETL2FyJN46BwUidBcTFutfig0iFBOSHDAAAAAAIdMQIA0SMBASJeMujAAAA4LAAAAAPUASLWEwIlYRInUiD3Uhb/wjE+///nutAAAAItYRYj0iVhcuBAAAAs+IItYRovIAItYVInbAAAAArLBTL2FyNV42P8oU////pTIAAAASFmcdZg0i9BPu+AAAA4bCAAAAPUASL2H8oD @GD INI4/h0g4/BdIh0g4jBdug0g4vAdUgUj9A @MD #dB @/C I1YP @OC #dB @/C I1YP @PC #dB @/C I1YP @QC #dB @/C ItYRYj0iNBNTJqd6s9///D
+ND U4 ^ !ND0 IN4/C03H4iEAAAgvAAAAAo7AAAAAPUQZIdMBlAOAAAAAAAAADD #rA
+OD A9 ^ !OD0 VhUilrGAINI7YgUidBPTJWH6Il4+Jlo9Ilz9PQYaAAAAP8BgAAAAA8wHACAAAAAkIl43Mlo94SSAAAguAAAAA8QBINI+8TH6IVIw4xRMAXGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wIdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wxAcZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD
+PD A215 ^QD/CRDSDTDUDVDWDXDODYDCBZDaDbDcDdDeDfDgDhDiDjDkDlDmDnDoDpDqDrDsDtDuDvDwDxDyDzDNDGD0DHDCDDD1D2D3DaCbC4D8CAD0CoB5D+A $175:t0C $176:t0ibv1Cd5BXZjhWZjtG $177:t0yc0JXajRXL0lHclNH $178:t0yYhxGb $179:t0SYyd2c $180:t0SYydG $181:t0SauRXLhJ3Z $182:t0iZpxWZtEmcnB $183:t0iZpxWZtEmcnJD $184:t0SYs5WLmlGbl1SYydG $185:t0SYs5WLtFmbpZWZzRH $186:t0yb1RH $187:t0yb1RXLlxmZ $188:t0yb1RXLlxmZtgWZ4B $189:t0iapRXLhxmb $190:t0yZj1ycppXZ $191:t0yZj1CdoJXZzhG $192:t0iYl52YoB $193:t0iclBHbtkmbpRH $194:t0iclBHbtMHdlBH $195:t0iclBHbtIXZwxWe $196:t0Cd1JnbtMXZwB $197:t0ycjJXawRXLmlGblB $198:tMH $199:vAncvN2LzVGbm9SZ4VG $200:t0ych5GZi9Getc3bytWZyB $201:vtG $202:lJnc $203:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgIXZwxWe $204:JN3bsFGdlRGIzFmbkJ2b4BCdp1WZvVHd $205:JN3bsFGdlRGIzFmbkJ2b4BiZvJ3agYWYpxWZkB $206:JN3bsFGdlRGIzFmbkJ2b4BCcpBXZgYWYpxWZkB $207:JN3bsFGdlRGIzFmbkJ2b4BiclFXdlNHdgUmbj9GZlBiZhlGblRG $208:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgYmbt4WYtVG $209:JN3bsFGdlRGIzFmbkJ2b4BSbhxmZvJXblRGIyVGcslH $210:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgwWatlGdzB $211:JN3bsFGdlRGIzFmbkJ2b4BiclFXdpJXZzByYhB3c942buVG $212:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgEmcnNH $213:JN3bsFGdlRGIzFmbkJ2b4BSauZXYslGZgY2by12c $214:4FWLqlGdtMXYuRmYvhXLpN3bsFGdlRGIlhHclNGdzBiNg8mcgcDIhJ3Z11WZuR3c !PD0 #IA @LA #vA BdlaHo2BIFI7gFAAAUGSLSQJAFAAAg0g4LwDEi9DAAASDifAPQozPAAAIN4/GQnCIN4/H8QhmHBAAUUMbr0ic4dQ7GAAAAgTLSj3BtrAAAAAOtIPeH0uDAAAAo0iE4dQ7SAAAAgTLyh3MlYXYH0uFAAAA40ic4NTJ2F0Ilo2INo4Hg0g7fAdjg0g6HQdCs+GINo+C8QhmFBAAg0iLZASBmPAAABAPcYVRAAAJ1oV+bvwH8QhoEBAAkUjO5PSLGFCINo+B8Aj2DBAAgUg6/PAAAwDPmOEAAQRxA86c8wHACAAAAAkQ60D2yUAQ0UhJ/Ahs8AAAk0gAHQS5ANfon0g/fAdO0Ujf9fQ2P8BPU4jQAAAINI+HQ3LI1IS+bfwH8QhcBBAAg0goLASLiECINY+E8QhqABAAsIQQgUg472buV2DFqBEAAASLWE2ItYTQj6BPUo6PAAA2H8BPUY4PAAAJl4wJF8+DwUidhMSBn/AJN4+B8Ajo+AAAkUg7DAAAQwDPu5DAAASDmfAPwYkPAAAIFY+Aosm78wjE+AAAg0g/fAdKg0xFBMiTAAArHTQ7aAAAAgSLSg3oewDFK0DAAASBj/AINI+B8AjU8AAAgUg4Dm6AAwDPewDAAASJWEw/iDAAAA6 @oB IdMAohDAAg0xAhQBAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhw8///jUiNCy///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFCz///fuEAAAAgUwhPASBgMSDCMEItYjg8///z0idBNTJiBSL2JM////IN4yFgbCAAAA/CAAAAgvAABQAo7AAAAABprIAAAAJdMw/////HUuAAAAA8QBIlYR4iUhA/gjh4AAAgUg4DA8///DHShDAAASNCHGIl436CAAABA6 @0C IlYRwmUiDjUhA/gj7zAAAgUg4DAAABwDH6ODAAASNWIc+///IlYRoiUjFCo///PSJWEoItYfoibJBAAA+CAAIAwDFgUhA/AiPyAAAg0i9BKulEAAA4LAAgAAPUASFC8DI+BDAAASLWEqLCASjBMTjhNTJ2FmItYRouIQEg0YAz0YYzUidBJSLWEoLCASjBMTjhNTJ2FiItYRguIQEg0YAz0YYzUidBKu4AAAA8bEAAAA+CAAAAguAAAAAEkuAAAAAEEuAAAAA8QBIlYRAmUiDjUhA/AiPtAAA8QhkYAAAg0i9hJ6 @ND IlYh49///j0i9BK6 @ND IlYhw9///z0idi3///fTFuNexkUiDjUhAjXKItYv49///Hj9oD @OD IVIw4ZBSL2Lc////+GAAAAA6 @OD IVIw5xAunDAAA87fAAAAPUAuDAAAA8rAAAAAPUATL2Je////JN4+C4nCMl434OAAAAwDFw0idC3///fSDuvA+pATJ+NuDAAAA8QB4SbAAAwvDAAAA47/////6CAAAAwDFgUhAn3SIdch49///PAAAAw6u8wHACAAAAwDfAIAAAAAItYv49///j7AAAAAPUASLWIe////INIwBgUiFi3///PTL2Je////JF4+AQAAA4H0M1YnQ6///zUidi3///PTN2Jw+///MlYnw9///z0idA @yD MlYno9///jUjFA @zD MtIGMlYng9///j0xFi1///PAAAAAIdchQ9///HAAAAASJWIM////ItYhQ9///z0idi2///PT5g9DNySDAAASLWIY////MtYnQ9///70icgNTJ2JS////NV42PQotDAAAI1YB @6D I1IcQwUifjO @CB IVIwPUYkDAAAI1YB @7D #eB @CB IVIwPUoLDAAAI1YB @8D #eB @CB IVIwPU4yCAAAI1YB @9D #eB @CB IVIwPUYfCAAAI1YB @+D #eB @CB IVIwPUYXCAAAI1YB @/D #eB @CB IVIwPUYPCAAAI1YB @AE #eB @CB IVIwPUYHCAAAI1YB @BE #eB @CB IVIwPUY/BAAAI1YB @CE #eB @CB IVIwPUY3BAAAI1YB @DE #eB @CB IVIwPUYvBAAAI1YB @EE #eB @CB IVIwPUYnBAAAI1YB @FE #eB @CB IVIwPUYfBAAAI1YB @GE #eB @CB IVIwPUYXBAAAI1YB @HE #eB @CB IVIwPUYPBAAAI1YB @IE #eB @CB IVIwPUYHBAAAI1YB @JE #eB @CB IVIwPUY/AAAAI1YB @KE #eB @CB IVIwPUY3AAAAI1YB @LE #eB @CB IVIwPUYvAAAAI1YB @ME #eB @CB IVIwPUYnAAAAI1YB @NE #eB @CB IVIwPUYfAAAAI1YB @OE #eB @CB IVIw1FGSNWA @PE #eB @CB IVIw1VESNWA @QE #eB @CB IVIw1lCSNWA @RE #eB @CB IVIw11ASLWIU////INIwBs+CItYhQ9///j0gALASJWIU////IlYhw8///z0idi2///PT5g9DMyL///f6jnAAAg0iFi1///PSDisAItYjQ9///j0gBHASJWIW////IlYjQ9///jUiFCz///PSJiMTL2Ja////MlD2PwYe8///pDaCAAASLWIW////INIyBg0iNC1///PSDGcAIlYhY9///jUiNC1///PSJWIM////IlIyMtYno9///zUOY/Aj2w///neXJAAAItYhY9///v+BItYhY9///jUjNA @SE INYwQw0idi3///fSJuASN2A @TE INYwQkUiLhASDi/A0hESDifA0lCSDivA0pQSHPEEAAAAAsOWI1YB @8D #fB AAAAAs+PI1YB @7D #fB AAAAAsuJI1YB @7D INIwQkUiDBBSNWA @8D INIwQkUiDhRSHPEIAAAAAw0idC3///fSHPAAAAAAMtYn49///n0i7wUiej0iVC3///Pu7AAAA8QB4eOAAAwv/BAAA8QBItYfYi7AAAAAPUASL2Ho4OAAAAwDFgO @AD IlYjw8///jUiBz0idBMTBkNSJ2EwItYR4i0iNBLSjlciIRBSNCHFItYVwi0gCTASL2HkItYTAjO @CD IlYRwi0i9BJuDAAAA8QBMtYXwm0g77/DE2FBAAQTFu9DICCBAAASLWHuINoxUg0i9hISL2Ew6SAAAAA6 @DD INI++/AhoOAAAgUhA/AirNAAAg0iFhLRLiFFMlYXwy0idhcSBuPAQAAA8VRSBuPAAAEA/VATJi96MgLAAAEArXAuAABAAw0idBbSDufAPwo1CAAAJlzwPcYzCAAAItYd4i0gGjBSL2HiMlo2ItYTAjO @DD IlYRAj0i9hIuDAAAA8QBMtYXAn0g77/DE+kAAAQTFu9DI2hAAAA #gB @GD I1YhQ7///j0iNhMSBn+AIFY+AIAAAwHEIFY+AAABA4HD5CAAEAw6FkLACAAAItYVIjUwqjASDqPQ8BBSBqPAAEAA+xguAAQAAseB6CEAAAASL2HuIN4xYgUiFCz///PSJiPTL2FsMFA2IlYRIj0iFCz///PSHDAAEAAAIlISIgUiQBBSLWHyIlYwxIN6 @2D MtYXIzUOY/Qh2EAAAUGTLyRJAAAAAwUidhMSNWI8+///IlYRAzUiYz0idhLTJiFWIdMg4EAAAAAEABQSNuHGItYdwi0iVBM6 @8C Il4wItYRAz0iYwUidBMSLWEyIdMQYBAAAAASHDIOBAAAAAAAAg0i9hLuLAAAA4LAQAEAPUATL2FwNV42PQodEAAAI14S7bfwH8QhJRAAAgUjDtPSLiASBGO+AAAAINY+o9QhRQAAAg0iIhASDmvAPU4AEAAAMtIcQgUjFA @UE #hB @bC Jljx0NETLO3CI1YB @VE #EB @bC JljxPU4oDAAAIlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w #kA #iB @WE #jB @/C ItYf4i7CAAAA+CAEABwDFg0i9BISL2F8MtYdoz0i9BOSJyeXpD @HD #gB @GD #iB @XE #jB @/C #kB @GD #iB @WE #jB @/C #lB @HD #kB @GD #iB @XE #jB @/C #lB @HD #kB @GD #iB @XE #jB @/C ItYfYi7AAAAAPUASL2Hk4OAAAAwDFg0i9hIuDAAAA8QBItYfgi7AAAAAPUASL2Hu4uAAAAgvAABQA8QBI1YP @YE #jB @/C ItYRouIAINGwING+4OAAAAwDFg0iFh6iARASjBMSjhPuDAAAA8QBItYf4i7CAAAA+CAEABwDFgUj9A @ZE #jB @/C #iB @ZE #jB @/C #iB @aE #jB @/C oD @+A #zA I1YP @bE #jB @/C I1YP @cE #jB @/C I1YP @cE #jB @/C I1YP @cE #jB @/C I1YP @WE #jB @/C I1YP @aE #jB @/C I1YP @dE #jB @/C I1YP @dE #jB @/C I1YP @dE #jB @/C I1YP @dE #jB @/C I1YP @eE #jB @/C I1YP @eE #jB @/C I1YP @fE #jB @/C I1YP @bE #jB @/C I1YP @bE #jB @/C I1YP @gE #jB @/C I1YP @hE #jB @/C ItYhY9///n+p2///
+iE U11 ^ !iE0 VhUilrGAINI74hUidBPTJWH6MlYfgjUi7nUi2zUj9BITJ2H2Ilo/Nlo+46SAAAwvAAAAAoLAAAAAPUASFCMdFwUiwvODJt4RIwUOwL3AMlI8Jl4BJl4RIgUiej0iVhNuuEAAA8LAAAAABpLAAAAAPUASFCceMg75AAAA/2HAAAwDFg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
+jE U5 ^ !jE0 42JAAAguAAAAAEkuAAAAAEEuAAAAA8QBIVIw5xAunDAAA8LfAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAww
+kE U90 ^ED7A/CRA4DbClEGAmEdC0CnEFD8C+CjEiE $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ $87:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG $88:u9mblB $89:JN3bsFGdlRGIzFmbkJ2b4BiclBHb5BCdv9GIsFmcnVG !kE0 #IA @LA VhUilrWCTFkVBdlaHo2BqdgaHo2BqdASByOwCAAA/SAAAAQM2jO @iE /GAAAAQM2jO @iE /aAAAAQM2jO @iE #mB @iE x8vv8AAAAgO @iE #nB @iE #oB @jE /SAAAAQM2jO @jE #pB @jE #qB @+C #rB @ED #sB @ED #tB @8C Il4wItYRYi0iAgUhAXHD4eOAAAwvBAAAA8QBIlYXgiUjDtPqHQHD4eOAAAwvBAAAA8QBItYRgi0goXASJWEoJl4wItIAIFI44DAAAg0g4jWdOw0idBaSLOECINI+FQHD4eOAAAwvBAAAA8QBMtYXgm0ibBBSJWEgNt4WYwUidhNSLWEoMtIWgwUidBNTLiFKMlYXIz0iYBDTJ2FwIdcR4eAAAAATNul/BZ/wHQ3EItYT4i0iVBMSLWHyxAc6eIAAAgUjD5PTL2FyMlYXgy0idBMTJ2FmItIQIgUg4DAAQAwdUw0idBaQ2P8B1pATL2FmBZ/wHQHD4eOAAAwvBAAAA8QBMtYXgmUw7PATJ2FoMtYXYmUw7PATJ2FmMtYXgm0g7HAfckUg7DAAAQwfTw0idhZSDufA8lQSBuPAKr5O+xAunDAAA8bAAAAAPUASNWIE////lx0icUCAAAAAMlYXQyUie3UijiZAAAQTJuKcBAAAIdshgGAAAAAAAAASHbIqBAAAAAAAAwUimz0idBKTB4NT5YucKwUOuLnArPQSJWPSJiBSN2D @lE lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJKMTLWEmNlY2+GAAAAQuCAAAAgO @GA #uB @1B #hB @bC Jlzx0VBTJGPSLWFwItYdIjbAAAAAp3KAAAASLWEkItIgIFAAAg0iNBJSLmIUBAAAItYVQi0iSiZAAAASLWHkItotoGAAAwUinnUOUfHBx8/6DgUKXjUh2XXBIlS+rLQMJjUhJ7XQIVIw+pBSBH+AIFM4DgUiCjUiOj0iNhLSL2FsxA86ChUj9A @oE IN4xCgO @/C IlYwItYVAj0i1hMuBAAAAsOII1YP @pE IN4xCgO @/C IlYwItYVAj0i1hMuBAAAAgUhATHCIl4zp7HAAAASN2LI////FFz2KlIHfjUiFBISJ2Ic////5GAAAAASBH+AIlI+IFAyMtYXYzUiYkrAAAAAIFc4DgUjE8ATL2F0MlIGI1YB @qE INIwCE0uDAAAAoUiE8dQ7SAAAAgSJSz3BtbBAAAAKlIFfjUi+/rBAAAAxIN6 @dC #vB @0C #wB @rE IN4xCgO @/C #xB @0C #yB @FD #zB
+*JC U28 $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !JC0 #IA @LA #dA BdFSByOoAAAAIl4+IlYdInUiWjUjFA @MC #wA @RB Jl4xxAcTF+/DEqDBAAATL2FyNV421ZASJWE2rvBSN2D @SB I1YB @NC I1IcQgO @MB IlYRYXGTLyRJAAAAAwUidBcTLuJGBAAAMlYX4i0iFBMTLiJIBAAAMlYXwy0iYiSAAAATJ2FqMtImwEAAAwUidBKTLiJ4BAAAMlYXYy0iYieAAAATJ2FkMtImQGAAAwUidhISHXE+EAAAAgO @fB IlYRAiUhA/gjlNAAAA #0A @UB IlYRQj0iFhNSFCcdJh0i9BISBf+A+eAAAAASHXE2HAAAAg0xFhfBAAAAoD @ZB #xA @ZB #HA @ZB #1A @aB IloxrfFTL2HgJF85Dg0i9hMSHXE+FAAAAgO @LC +eAAAAASJeM6 @ZB #1A @ZB #xA @ZB #HA @ZB #yA @aB #2A @eB #3A @GA #4A @MB #5A @aB #6A oD @HC #zA #7A @OC #VA @AA #zA oD @HC I1YB @PC #VA @AA #zA I1YB @OC #VA @AA #zA I1YB @QC #VA @AA #zA
+*SC U40 $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #IA @LA #dA BdFSByOoAAAAIlYdAj0gvXASL+FEMt4XYwUidhNTL+HIMt4dow0ieBDTJ2FuMtoX4wUidBLTL6FQMlYXoy0iehETJ2Folx0icUCAAAAAMlYXY20ibCZAAAATJ2FkMtYX42UhbTHHMtYXAzUidhISHXE+EAAAAgO @gB MtYXImUiDg0xFhPBAAAAoD @fB IlYRIiUhA/gjRRAAAA #9A @UB IlYRQj0iFhISBD+AIlYRI77BAAAAMl49IdcR4bAAAAA6 @ZB ItYfIjUiGjO @ZB #xA @ZB #HA @ZB Il4wI1YB @GC #+A @RB IVIwPQoVDAAAIl4xIlo3oD @aB #/A @eB lx0icUC4AAAAJlz415DSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYnw9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/AhDKAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJCOTJmOSLWFmMtYXwyUiaiUAAAATL2FqMlomQFAAAwUiqCXAAAATJKKmBAAAMloogGAAAg0xCiaAAAAAAAAAMtYXgyUiaCfAAAATpEOTL2FqJlzyzRgTNyCGItYRAj0xAhQAAAAAMtYX42UhbTHHMtYXAzUidBLSHXE+EAAAAgO @gB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkMSHXE+EAAAAgO @GA #AB @MB #BB @aB #CB @vA #DB @RC #kA I1YB @UC #VA @AA #zA I1YB @VC #VA @AA #zA I1YB @WC #VA @AA #zA I1YB @VC #VA @AA #zA
+*dC U49 $42:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $43:GlGblBSSv8EIlJncvJnC $44:FhHclNGdlRGIzRncp52ZKA $45:TFmbkJ2b4BSauZXYslGZgwWatlGdzB $46:FhHclNGdlRGIp5GdldWZypA $47:4FWLqlGdtMXYuRmYvhHIjFmbu9GdgIWZg4WZzRXZkBSauNXakVGIhBych5GZi9Geg8mcggXYtQnc5B $48:4FWLqlGdtMXYuRmYvhHIlhHclNGdzBiNgEmcnVXbl5GdzB !dC0 #IA @LA #iA BdFSByOQBAAAIdcRYfAAAAASJWFyIN4/G8QhjcAAAUGSLSQJAFAAAgUhA/QhebAAAgUi1BMSFKddKg0xFhLAAAAArnA6 @gB IlYR4i0iFBcRxstSLyB2BtbAAAAAOtINYH0uCAAAA40i8gdQ7OAAAAgTLyB2MlYXYH0uEAAAAo0iEgNSL2EwBtbBAAAAKtIDZjUiFBMSJ2EsoewDFSgBAAASFC8DOWcBAAg9BfwDFaYBAAASFm8DOeUBAAQTN6l/BZ/wH8QhDUAAAwUi3jO @DB IVIwPUIvEAAAItYRAjUw4PASL2EsIFc+DgUg4DAAAQwfGgUiFB86Ig0xFBM #FB @6B IlYRoWGTLyRJAAAAAwUidBaTLuJGBAAAMlYXYi0iFBKTLiJIBAAAMlYXQy0iYiSAAAATJ2FiMtImwEAAAwUidBITLiJ4BAAAMlYn49///z0iYieAAAATJ2Jc////MtImQGAAAwUidi2///fZMtIHlg8/AAATJ2F0I1Yhg6///jUiFC2///PuJAAAA8LAAAAA+CAAAEguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUiFi1///fSJOMSFC8DOePBAAASBiPAw///Pco6EAAAIl4x4qAAAAgvAAQAAoLAAAAAPUASFC8DIO0AAAAuHAAAAUGSJSQJI/PAAg0iFi1///PSBCMAAIAAlhUiEUCw/DAAItYvg9///Hj96CGAAAASFKtf4gUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38ItYhg9///z0idhMTJiFMMtYXwyUiYhDTL2FwMlIWAx0idhKTJiFS/CDAAAASHXE+FAAAAgO @oB #GB @SC #HB @GA Il4wlh0xEUCw/DAAAAAAAg0i9i1///PuLAAAA4LAAAQAPUATL2FyNV420ZCSLWIY////ItIQQgUhATnArTBSL2LY////IdcR4XAAAAA6 @RC I14Q7j0iYBBSLCHGItYvo9///j0xFhfBAAAAoD @2B #IB @ZC #JB @ZC #KB @ZC #LB @oB #MB #NB @YC #OB @kC #VA @AA #zA I1YP @lC #PB @XC #6A I1YP @mC #PB @XC #6A I1YP @nC #PB @XC #6A I1YP @oC #PB @XC #6A I1YP @nC #PB @XC #6A I1YP @oC #PB @XC #6A I1YB @kC #VA @AA #zA I1YB @pC #VA @AA #zA I1YB @qC #VA @AA #zA
+*kE U90 $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ $87:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG $88:u9mblB $89:JN3bsFGdlRGIzFmbkJ2b4BiclBHb5BCdv9GIsFmcnVG !kE0 #IA @LA #dA BdFSByO8CAAA/SAAAAQM2jO @iE /GAAAAQM2jO @iE /aAAAAQM2jO @iE #mB @iE x8vv8AAAAgO @iE #nB @iE #oB @jE /SAAAAQM2jO @jE #pB @jE #qB @+C #rB @ED #sB @ED #tB @8C Il4wItYRYi0iAgUhAXHD4eOAAAwvBAAAA8QBIlYXgiUjDtPqHQHD4eOAAAwvBAAAA8QBItYRgi0goXASJWEoJl4wItIAIFI44DAAAg0g4jWdOw0idBaSLOECINI+FQHD4eOAAAwvBAAAA8QBMtYXgm0ibBBSJWEgNt4WYwUidhNSLWEoMtIWgwUidBNTLiFKMlYXIz0iYBDTJ2FwIdcR4eAAAAATNul/BZ/wHQ3EItYT4i0iVBMSLWHyxAc6+IAAAgUjD5PTL2FyMlYXgy0idBMTJ2FmItIQIgUg4DAAQAwdUw0idBaQ2P8B1pATL2FmBZ/wHQHD4eOAAAwvBAAAA8QBMtYXgmUw7PATJ2FoMtYXYmUw7PATJ2FmMtYXgm0g7HAfckUg7DAAAQwfTw0idhZSDufA8lQSBuPAKr5O+xAunDAAA8bAAAAAPUASNWIE////lx0icUCAAAAAMlYXQyUie3UijiZAAAQTJuKcBAAAIdshgGAAAAAAAAASHbIqBAAAAAAAAwUimz0idBKTB4NT5YucKwUOuLnArPQSJWPSJiBSN2D @lE lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJKMTLWEmNlY2+GAAAAQuCAAAAg0xFhPCAAAAoD @GA #uB @1B I1IeQ4rAAAAAIdcR4nAAAAA6 @bC Jlzx0VBTJGPSLWFwItYdIjbAAAAAp3LAAAASLWEkItIgIFAAAg0iNBJSLmIUBAAAItYVQi0iSiZAAAASLWHkItotoGAAAwUinnUOUfHBx8/6DgUKXjUh2XXBIlS+rLQMJjUhJ7XSIVIw+pBSBH+AIFM4DgUiCjUiOj0iNhLSL2FsxA86ShUj9A @oE #0B @/C IlYwItYVAj0i1hMuBAAAAsOKI1YP @pE #0B @/C IlYwItYVAj0i1hMuBAAAAgUhATHCIl4zpbJAAAASN2LI////FFz2KlIHfjUiFBISJ2Ic////5GAAAAASBH+AIlI+IFAyMtYXYzUiYkrAAAAAIFc4DgUjE8ATL2F0MlIGI1YB @qE INIwCE0uDAAAAoUiE8dQ7SAAAAgSJSz3BtbBAAAAKlIFfjUi+/rBAAAAxINSHXE2HAAAAg0xFB9BAAAAIdcR4bAAAAA6 @dC #vB @0C #wB @rE IN4xCgO @/C #xB @0C #yB @FD #zB
 ")
 ;; END GENERATED AIR-M4B RUNTIME sb
 
@@ -113573,6 +113587,38 @@ FD U2 ^ !FD0 xA8w
     tbl
     (xa-be-x64-jit-collect-irs-lbls (cdr irs) (xa-be-x64-jit-collect-lbls (car irs) tbl))))
 
+;; Add to `need` every string label that a label-referencing opcode in the normalized list `insts` names and the unit
+;; does not define: `jmp`/`jmps`/`call`/`mov-ripr`/`quad-label` keep it in slot 1, `jcc`/`jccs`/`lea-rip`/`mov-rrip`
+;; in slot 2 (exactly the forms `xa-be-x64-jit-rw-ins` and `xa-be-x64-jit-rewrite-data` resolve against the host).
+(def xa-be-x64-jit-need-lbls (insts local-lbls need)
+  (if (null insts)
+    need
+    (let* ((ins (car insts))
+           (lbl (case (car ins)
+                  ((7 8 9 17 47) (nth 1 ins))
+                  ((5 6 15 16) (nth 2 ins))
+                  (else nil))))
+      (xa-be-x64-jit-need-lbls (cdr insts) local-lbls
+        (if (and (stringp lbl) (not (has local-lbls lbl)) (not (has need lbl)))
+          (put need lbl t)
+          need)))))
+
+;; Collect the external labels referenced by every normalized function IR in `irs`.
+(def xa-be-x64-jit-need-irs (irs local-lbls need)
+  (if (null irs)
+    need
+    (xa-be-x64-jit-need-irs (cdr irs) local-lbls (xa-be-x64-jit-need-lbls (car irs) local-lbls need))))
+
+;; Bind the host symbols a unit references to their `rt_jit_symtab` addresses in one pass over the alist. Only names in
+;; `need` are inserted (a later duplicate wins, as in a full-table build), so a unit pays one hash probe per host
+;; symbol instead of two full 1,100+ entry map builds; the result is both the external table and the assembler seed.
+(def xa-be-x64-jit-ext-need (symalist need tbl)
+  (if (null symalist)
+    tbl
+    (let ((ent (car symalist)))
+      (xa-be-x64-jit-ext-need (cdr symalist) need
+        (if (has need (car ent)) (put tbl (car ent) (cdr ent)) tbl)))))
+
 ;; Normalize every function IR in `irs` to numeric opcodes, preserving order.
 (def xa-be-x64-jit-norm-irs (irs acc)
   (if (null irs)
@@ -113702,7 +113748,9 @@ FD U2 ^ !FD0 xA8w
         (xa-stream-add-fn-ir (nth 0 rw) (nth 2 jc) sst)))))
 
 ;; Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
-;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
+;; table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
+;; units); it doubles as the assembler seed since no referenced external is a unit-local label.
 (def xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
   (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
          (init-n (xa-norm-insts init-ir))
@@ -113713,9 +113761,14 @@ FD U2 ^ !FD0 xA8w
                        (xa-be-x64-jit-collect-lbls init-n)
                        (xa-be-x64-jit-collect-irs-lbls top-n)
                        (xa-be-x64-jit-collect-lbls udata-n)))
-         (ext-tbl (xa-be-x64-jit-ext-tbl symalist (map)))
+         (need (->> (map)
+                 (xa-be-x64-jit-need-irs u-n local-lbls)
+                 (xa-be-x64-jit-need-lbls init-n local-lbls)
+                 (xa-be-x64-jit-need-irs top-n local-lbls)
+                 (xa-be-x64-jit-need-lbls udata-n local-lbls)))
+         (ext-tbl (if (fx= (map-len need) 0) (map) (xa-be-x64-jit-ext-need symalist need (map))))
          (jc (list local-lbls ext-tbl jitvbase))
-         (sst0 (xa-stream-new 0 (xa-be-x64-jit-seed-tbl symalist local-lbls nil)))
+         (sst0 (xa-stream-new 0 ext-tbl))
          (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
          (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
          (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
@@ -113762,9 +113815,9 @@ FD U2 ^ !FD0 xA8w
          (b7 (xa-rt-epi-onto b6)))
     (cons smod3 (xa-peephole-for-mod (reverse b7) smod3))))
 
-;; Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
-;; user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-(def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+;; Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
+;; non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
     (let ((res (xa-be-x64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target)))
@@ -113774,8 +113827,179 @@ FD U2 ^ !FD0 xA8w
                (cmod1 (xa-be-x64-cmod-reset-hot (nth 1 payload)))
                (ir (nth 0 payload))
                (opt (if o2-peep-p (xa-peephole-o2 ir) (xa-peephole-for-mod ir cmod1))))
-          (xa-be-x64-jit-compile-irs (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
+          (xa-be-x64-jit-compile-irs-seq (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
             (cons opt acc)))))))
+
+;; Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
+;; labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
+(def xa-be-x64-jit-par-span () 10000000)
+
+;; Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
+;; cold code, intern order lists, quotes and data, and the chunk's private label-id base.
+(def xa-be-x64-jit-par-cmod (mod base-id)
+  (let ((v (cdr (cdr (cdr mod)))))
+    (cons nil (cons nil (cons base-id (put (put (put (put (put v 7 nil) 9 nil) 11 nil) 12 nil) 13 nil))))))
+
+;; `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
+;; fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
+;; what the chunk added (newest first).
+(def xa-be-x64-jit-par-chunk (task)
+  (let* ((r (xa-be-x64-jit-compile-irs-seq (at task 1) (at task 3) (at task 4) (at task 2) (at task 5) (at task 6)
+              (at task 7) (xa-air-ra-target-x64) nil))
+         (cm (cdr r)))
+    (vec (car r) (xa-cmod-xcmsymord cm) (xa-cmod-xcmstrord cm) (xa-cmod-xcmbigord cm) (xa-cmod-xcmquos cm)
+         (xa-cmod-xcmdata cm) (xa-cmod-xcmcold cm) (at task 0) (xa-cmod-xcmid cm))))
+
+;; Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
+(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p acc)
+  (if (null chunks)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((base (fx+ id0 (fx* (fx+ k 1) (xa-be-x64-jit-par-span)))))
+      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p
+        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p)
+              acc)))))
+
+;; Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
+(def xa-be-x64-jit-fn-weight-loop (blks i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-be-x64-jit-fn-weight-loop blks (fx+ i 1) n
+      (fx+ acc (fx+ 1 (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks i))))))))
+
+;; Weights of `funcs` in order.
+(def xa-be-x64-jit-fn-weights (funcs acc)
+  (if (null funcs)
+    (reverse acc)
+    (let ((blks (xa-air-fn-blocks (car funcs))))
+      (xa-be-x64-jit-fn-weights (cdr funcs) (cons (xa-be-x64-jit-fn-weight-loop blks 0 (xa-air-v-nblks blks) 0) acc)))))
+
+;; Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
+(def xa-be-x64-jit-par-next-j (c k wt j)
+  (if (and (fx< j k) (fx>= (fx* c k) (fx* j wt))) (xa-be-x64-jit-par-next-j c k wt (fx+ j 1)) j))
+
+;; Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
+;; closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
+(def xa-be-x64-jit-par-split (funcs ws k wt c j cur acc)
+  (if (null funcs)
+    (reverse (if (null cur) acc (cons (reverse cur) acc)))
+    (let ((c1 (fx+ c (car ws)))
+          (cur1 (cons (car funcs) cur)))
+      (if (and (fx< j k) (fx>= (fx* c1 k) (fx* j wt)))
+        (xa-be-x64-jit-par-split (cdr funcs) (cdr ws) k wt c1 (xa-be-x64-jit-par-next-j c1 k wt j) nil
+          (cons (reverse cur1) acc))
+        (xa-be-x64-jit-par-split (cdr funcs) (cdr ws) k wt c1 j cur1 acc)))))
+
+;; Sum of a weight list.
+(def xa-be-x64-jit-sum (ws acc)
+  (if (null ws) acc (xa-be-x64-jit-sum (cdr ws) (fx+ acc (car ws)))))
+
+;; Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
+;; that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
+;; the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
+(def xa-be-x64-jit-par-merge-ord (fwd pfx mod tbl mord ren)
+  (if (null fwd)
+    (list tbl mord ren)
+    (let* ((it (car fwd))
+           (hit (xa-sb-get-val (cdr it) tbl)))
+      (if (null hit)
+        (xa-be-x64-jit-par-merge-ord (cdr fwd) pfx mod (xa-sb-put (cdr it) (car it) tbl) (cons it mord) ren)
+        (xa-be-x64-jit-par-merge-ord (cdr fwd) pfx mod tbl mord
+          (put ren (xa-obj-sym pfx (car it) mod) (xa-obj-sym pfx hit mod)))))))
+
+;; The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
+;; numeric), or nil when it carries no label from `ren`.
+(def xa-be-x64-jit-par-ren-lbl (ins ren)
+  (let ((op (if (numberp (car ins)) (car ins) (xa-op-id (car ins)))))
+    (case op
+      ((7 8 9 17 47) (get ren (nth 1 ins)))
+      ((5 6 15 16) (get ren (nth 2 ins)))
+      (else nil))))
+
+;; True when some instruction of `insts` references a label renamed in `ren`.
+(def xa-be-x64-jit-par-ren-hit-p (insts ren)
+  (cond
+    ((null insts) nil)
+    ((null (xa-be-x64-jit-par-ren-lbl (car insts) ren)) (xa-be-x64-jit-par-ren-hit-p (cdr insts) ren))
+    (t t)))
+
+;; Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
+(def xa-be-x64-jit-par-ren-insts (insts ren acc)
+  (if (null insts)
+    (reverse acc)
+    (let* ((ins (car insts))
+           (nl (xa-be-x64-jit-par-ren-lbl ins ren))
+           (op (if (numberp (car ins)) (car ins) (xa-op-id (car ins)))))
+      (xa-be-x64-jit-par-ren-insts (cdr insts) ren
+        (cons (cond
+                ((null nl) ins)
+                ((case op ((7 8 9 17 47) t) (else nil)) (cons op (cons nl (cdr (cdr ins)))))
+                (t (cons op (cons (nth 1 ins) (cons nl (cdr (cdr (cdr ins))))))))
+              acc)))))
+
+;; Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
+(def xa-be-x64-jit-par-ren-irs (irs ren acc)
+  (if (null irs)
+    (reverse acc)
+    (xa-be-x64-jit-par-ren-irs (cdr irs) ren
+      (cons (if (xa-be-x64-jit-par-ren-hit-p (car irs) ren) (xa-be-x64-jit-par-ren-insts (car irs) ren nil) (car irs))
+            acc))))
+
+;; Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
+;; above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
+;; sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
+(def xa-be-x64-jit-par-merge (res-vec idx mod syms symord strs strord bigs bigord quos data cold irs-rev)
+  (if (fx>= idx (vec-len res-vec))
+    (let ((v (cdr (cdr (cdr mod)))))
+      (cons (reverse irs-rev)
+        (cons nil
+          (cons cold
+            (cons (fx+ (xa-cmod-xcmid mod) (fx* (fx+ idx 1) (xa-be-x64-jit-par-span)))
+              (put (put (put (put (put (put (put (put v 6 syms) 7 symord) 8 strs) 9 strord) 10 bigs) 11 bigord) 12 quos)
+                13 data))))))
+    (let ((res (at res-vec idx)))
+      (if (fx>= (at res 8) (fx+ (at res 7) (xa-be-x64-jit-par-span)))
+        (error "x86-64 JIT parallel codegen: chunk label-id span exhausted")
+        (let* ((ms (xa-be-x64-jit-par-merge-ord (reverse (at res 1)) "xsym_" mod syms symord (map)))
+               (mt (xa-be-x64-jit-par-merge-ord (reverse (at res 2)) "xstr_" mod strs strord (nth 2 ms)))
+               (mb (xa-be-x64-jit-par-merge-ord (reverse (at res 3)) "xbig_" mod bigs bigord (nth 2 mt)))
+               (ren (nth 2 mb))
+               (dup-p (fx> (map-len ren) 0))
+               (cirs (if dup-p (xa-be-x64-jit-par-ren-irs (at res 0) ren nil) (at res 0)))
+               (cdata (if dup-p (xa-be-x64-jit-par-ren-insts (at res 5) ren nil) (at res 5))))
+          (xa-be-x64-jit-par-merge res-vec (fx+ idx 1) mod (nth 0 ms) (nth 1 ms) (nth 0 mt) (nth 1 mt) (nth 0 mb)
+            (nth 1 mb) (xa-append-fast (at res 4) quos) (xa-append-fast cdata data) (xa-append-fast (at res 6) cold)
+            (xa-rev-prepend cirs irs-rev)))))))
+
+;; Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
+;; `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
+;; non-main thread), then merge them deterministically.
+(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
+  (let* ((ws (xa-be-x64-jit-fn-weights funcs nil))
+         (k (xa-be-x64-jit-par-nchunks n))
+         (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
+         (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
+                  o2-peep-p nil))
+         (res-vec (pmap-vec xa-be-x64-jit-par-chunk tasks)))
+    (xa-be-x64-jit-par-merge res-vec 0 cmod (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod)
+      (xa-cmod-xcmstrord cmod) (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod)
+      (xa-cmod-xcmdata cmod) (xa-cmod-xcmcold cmod) nil)))
+
+;; Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
+(def xa-be-x64-jit-par-nchunks (n)
+  (let ((k (fx/ n 3)))
+    (cond
+      ((fx< k 8) 8)
+      ((fx> k 24) 24)
+      (t k))))
+
+;; Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
+;; fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
+;; to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+(def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+  (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
+    (if (fx>= n 24)
+      (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
+      (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc))))
 
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
@@ -113798,9 +114022,10 @@ FD U2 ^ !FD0 xA8w
          (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
     (xa-be-x64-emit-jit (car upr) (cdr ipr) (car tpr) (xa-build-user-data (car ipr)) symalist jitvbase)))
 
-;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
-;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
-(def xa-be-x64-compile-jit (forms symalist jitvbase) (!jit !io !try)
+;; Run the x86-64 JIT front end over raw Alien forms on the whole program (user macros, std prelude, scan, &rest
+;; lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
+;; error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
+(def xa-be-x64-jit-frontend (forms) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
          (no-tc (xa-cli-no-typecheck-p))
@@ -113812,7 +114037,12 @@ FD U2 ^ !FD0 xA8w
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod mod1f)))
-    (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
+    (cons mod1ty uforms)))
+
+;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+(def xa-be-x64-compile-jit (forms symalist jitvbase) (!jit !io !try)
+  (xa-be-x64-compile-jit-from-cmod (car (xa-be-x64-jit-frontend forms)) symalist jitvbase))
 
 ;; Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 ;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
@@ -184015,12 +184245,186 @@ FD U2 ^ !FD0 xA8w
         ((equal nm "__xa_arch_x64_air") (xa-jit-host-kind (cdr symalist) t))
         (t (xa-jit-host-kind (cdr symalist) air-x64-p))))))
 
+;; Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
+;; shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
+;; (`xa-air-std-roots`), since lowering may call them by label; a root the program does not define is ignored.
+(def xa-jit-aln-std-roots (mod uforms)
+  (let ((aot (xa-air-std-roots nil (xa-air-needed-hook-mask uforms nil nil) (xa-cmod-trace-fn mod))))
+    (cons "xa-std-proper-list-p"
+      (cons "xa-std-parse-lisp"
+        (cons "xa-std-format-sexp"
+          (cons "xa-std-format-program"
+            (cons "xa-std-sort-keys"
+              (cons "xa-std-f64-parse" aot))))))))
+
+;; Restrict a fully checked JIT module to the functions reachable from `entry`, the top-level forms and the stdlib
+;; roots (BFS over the call graph, as AIR builds shake); lowering and codegen then see only the kept functions.
+(def xa-jit-aln-demand-shake (mod uforms entry)
+  (let ((r0 (xa-shake-seed-names (xa-jit-aln-std-roots mod uforms) (xa-cmod-xcmfuns mod) nil nil)))
+    (xa-shake-mod-finish mod (list entry) r0)))
+
+;; True when the module declares an `extern-c` or `export-c` binding. The x86-64 JIT host links no FFI runtime, so such
+;; a unit keeps the whole-program compile and fails exactly as it does, unreachable FFI calls included.
+(def xa-jit-aln-ffi-p (mod)
+  (let ((ffi (xa-cmod-ffi mod)))
+    (and (pairp ffi) (or (not (null (car ffi))) (not (null (cdr ffi)))))))
+
+;; Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
+;; else `need` extended with the name of every `call.rt` runtime target.
+(def xa-jit-aln-scan-insts (insts i n need)
+  (if (fx>= i n)
+    need
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-inst-op ins)))
+      (cond
+        ((or (equal op "call.ext") (equal op "call.ext.raw")) nil)
+        ((equal op "call.rt")
+         (let* ((a0 (car (xa-air-inst-args ins)))
+                (nm (if (and (pairp a0) (eq (car a0) 'imm-sym)) (nth 1 a0) nil)))
+           (xa-jit-aln-scan-insts insts (fx+ i 1) n
+             (if (and (stringp nm) (not (has need nm))) (put need nm t) need))))
+        (t (xa-jit-aln-scan-insts insts (fx+ i 1) n need))))))
+
+;; Scan blocks `i..n-1` of one AIR function with `xa-jit-aln-scan-insts` (nil stays nil).
+(def xa-jit-aln-scan-blks (blks i n need)
+  (cond
+    ((null need) nil)
+    ((fx>= i n) need)
+    (t
+     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+       (xa-jit-aln-scan-blks blks (fx+ i 1) n (xa-jit-aln-scan-insts insts 0 (xa-air-v-ninsts insts) need))))))
+
+;; Scan every function of a lowered AIR module: the set of `call.rt` target names, or nil on an FFI call.
+(def xa-jit-aln-scan-fns (fns need)
+  (cond
+    ((null need) nil)
+    ((null fns) need)
+    (t
+     (let ((blks (xa-air-fn-blocks (car fns))))
+       (xa-jit-aln-scan-fns (cdr fns) (xa-jit-aln-scan-blks blks 0 (xa-air-v-nblks blks) need))))))
+
+;; `vec` or `map` when quoted datum `qv` is a cons headed by the `__xa_vec_lit` / `__xa_map_lit` literal tag that
+;; `xa-init-build-qval` decodes, else nil.
+(def xa-jit-aln-qtag (qv)
+  (if (and (pairp qv) (symbolp (car qv)))
+    (let ((s (str (car qv))))
+      (cond
+        ((equal s "__xa_vec_lit") 'vec)
+        ((equal s "__xa_map_lit") 'map)
+        (t nil)))
+    nil))
+
+;; Push the elements of a quoted list spine and its tail onto `stk`, stopping like `xa-qpair-split` at a cell headed
+;; by a literal tag (the init builder decodes that tail as a vector or map literal).
+(def xa-jit-aln-qspine (xs stk)
+  (cond
+    ((not (pairp xs)) (cons xs stk))
+    ((not (null (xa-jit-aln-qtag xs))) (cons xs stk))
+    (t (xa-jit-aln-qspine (cdr xs) (cons (car xs) stk)))))
+
+;; Push the entries of a quoted map literal's pair list onto `stk`, or `bad` unless it is a proper list whose every
+;; entry builds a cons (`rt_b_map_from_pairs` raises "Expected pair" at JIT init on anything else; conservative).
+(def xa-jit-aln-qmap-entries (pairs stk)
+  (cond
+    ((null pairs) stk)
+    ((not (pairp pairs)) 'bad)
+    ((or (not (pairp (car pairs))) (not (null (xa-jit-aln-qtag (car pairs))))) 'bad)
+    (t (xa-jit-aln-qmap-entries (cdr pairs) (cons (car pairs) stk)))))
+
+;; True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
+;; error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
+;; whose entries are conses. Anything else is reported unsafe.
+(def xa-jit-aln-qv-ok-p (stk)
+  (if (null stk)
+    t
+    (let ((qv (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((or (null qv) (numberp qv) (stringp qv) (symbolp qv) (f64p qv)) (xa-jit-aln-qv-ok-p rest))
+        ((not (pairp qv)) nil)
+        (t
+         (case (xa-jit-aln-qtag qv)
+           (vec (if (fx< (xa-chk-plen (cdr qv) 0) 0) nil (xa-jit-aln-qv-ok-p (xa-append-fast (cdr qv) rest))))
+           (map
+            (let ((s2 (xa-jit-aln-qmap-entries (cdr qv) rest)))
+              (if (eq s2 'bad) nil (xa-jit-aln-qv-ok-p s2))))
+           (else (xa-jit-aln-qv-ok-p (xa-jit-aln-qspine qv rest)))))))))
+
+;; True when elements `i..n-1` of a typed-vector data payload are all fixnums.
+(def xa-jit-aln-tvec-loop (v i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((x (vec-ref v i))) (and (numberp x) (xa-fixnum-fits x))) (xa-jit-aln-tvec-loop v (fx+ i 1) n))
+    (t nil)))
+
+;; True when every data item of a lowered module (`(label kind payload)`) is one the x86-64 backend emits and the JIT
+;; init builds without error: quoted pair/vector/map literals pass `xa-jit-aln-qv-ok-p`, typed-vector payloads are nil
+;; or vectors of fixnums, and other kinds never fail.
+(def xa-jit-aln-data-ok-p (items)
+  (if (null items)
+    t
+    (let* ((it (car items))
+           (kind (nth 1 it))
+           (payload (nth 2 it))
+           (ok (cond
+                 ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
+                  (xa-jit-aln-qv-ok-p (list (xa-be-x64-norm-qval payload))))
+                 ((or (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec"))
+                  (or (null payload) (and (vecp payload) (xa-jit-aln-tvec-loop payload 0 (vec-len payload)))))
+                 (t t))))
+      (if ok (xa-jit-aln-data-ok-p (cdr items)) nil))))
+
+;; True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
+;; an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
+;; reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+(def xa-jit-aln-whole-p (hmod symalist)
+  (let ((need (xa-jit-aln-scan-fns (xa-air-mod-funcs hmod) (map))))
+    (cond
+      ((null need) t)
+      ((not (xa-jit-aln-data-ok-p (xa-air-mod-data hmod))) t)
+      ((fx= (map-len need) 0) nil)
+      (t (not (fx= (map-len (xa-be-x64-jit-ext-need symalist need (map))) (map-len need)))))))
+
+;; Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
+;; the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
+;; every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
+;; lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
+;; the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
+;; codegen, optimized, register-allocated and JIT-compiled.
+(def xa-jit-aln-compile-x64 (forms symalist jitvbase entry) (!jit !io !try)
+  (let* ((fr (xa-be-x64-jit-frontend forms))
+         (full (car fr))
+         (kept (xa-jit-aln-demand-shake full (cdr fr) entry)))
+    (cond
+      ((fx= (xa-list-len (xa-cmod-xcmfunord kept)) (xa-list-len (xa-cmod-xcmfunord full)))
+       (xa-be-x64-compile-jit-from-cmod kept symalist jitvbase))
+      ((xa-jit-aln-ffi-p full) (xa-be-x64-compile-jit-from-cmod full symalist jitvbase))
+      (t
+       (let* ((lr (xa-air-l-lower-mod-cmod-opts full (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0) (list "jit" t nil)))
+              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+         (if (xa-jit-aln-whole-p hmod symalist)
+           (xa-be-x64-compile-jit-from-cmod full symalist jitvbase)
+           (xa-be-x64-compile-jit-from-cmod kept symalist jitvbase)))))))
+
 ;; W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 ;; with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 (def xa-jit-compile (forms symalist jitvbase) (!jit !io !try)
   (case (xa-jit-host-kind symalist nil)
     (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
     (air-x64 (xa-be-x64-compile-jit forms symalist jitvbase))
+    (else (error "xa-jit-compile: the JIT host runtime carries no architecture marker"))))
+
+;; W^X JIT entry `rt_w2s_jit_cli_exec` alone calls (out of band, by export name) for the top-level
+;; `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
+;; backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
+;; whole program.
+(def xa-jit-compile-demand (forms symalist jitvbase entry) (!jit !io !try)
+  (case (xa-jit-host-kind symalist nil)
+    (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
+    (air-x64
+     (if (and (stringp entry) (fx> (len entry) 0))
+       (xa-jit-aln-compile-x64 forms symalist jitvbase entry)
+       (xa-be-x64-compile-jit forms symalist jitvbase)))
     (else (error "xa-jit-compile: the JIT host runtime carries no architecture marker"))))
 
 ;; Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the
