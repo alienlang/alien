@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k
+;; Bottom audit: `(cons (Some r) (list (None)))` kept the tail type `(list (Opt __err__))`.
+
+;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; `!io` callback the laundering would run from a pure function.
+(def io-fn ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Option type whose `None` payload is a phantom bottom slot.
+(data (Opt a) (None) (Some (v a)))
+
+;; Pure launderer reading `r` back out of the cons.
+(def launder ((r (Router !io))) -> i64 (pure-call (Some-v (car (cons (Some r) (list (None))))) 1))
+
+;; Entry handing an `!io` router to the pure launderer.
+(def main () -> i64 !io (launder (make-Router io-fn)))

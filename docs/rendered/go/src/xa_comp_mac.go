@@ -11321,9 +11321,10 @@ func xaChkShapeFormB(hn any, args any, n any) any {
 	}
 }
 
-// Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation.
+// Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation;
+// a dotted `(values i64 . str)` tail is no slot, so it is left to type validation's clean error.
 func xaLamRetHasUniqListP(xs any) any {
-	if (xs == nil) {
+	if (!pairp(xs)) {
 		return nil
 	} else if alTruthy(xaTypeIsUniqueP(alHead(xs))) {
 		return true
