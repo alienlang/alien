@@ -14991,16 +14991,17 @@ func xaAirM4bRtDataPal() any {
 			__th_2 := xaRtDataQ("rt_perm_chunk_head", 0, __th_1)
 			__th_3 := xaRtDataQ("rt_lib_lifecycle_lock", 0, __th_2)
 			__th_4 := xaRtDataQ("rt_lib_init_state", 0, __th_3)
-			__th_5 := xaRtDataQ("rt_lib_init_owner", 0, __th_4)
-			__th_6 := xaRtDataQ("rt_lib_tc_count", 0, __th_5)
-			__th_7 := xaRtDataQ("rt_lib_tc_key", 0, __th_6)
-			__th_8 := xaRtDataQ("rt_lib_thr_live", 0, __th_7)
-			__th_9 := xaRtDataQ("rt_lib_stopping", 0, __th_8)
-			__th_10 := xaRtDataQ("rt_pool_stop", 0, __th_9)
-			__th_11 := xaRtDataQ("rt_lib_orphan_msgs", 0, __th_10)
-			__th_12 := xaRtDataQ("rt_has_fsgsbase", 0, __th_11)
-			__th_13 := xaAirM4bDataZ("rt_lib_pool_thr", 128, __th_12)
-			return xaAirM4bDataZ("rt_lib_init_errbuf", 256, __th_13)
+			__th_5 := xaRtDataQ("rt_lib_err_active", 0, __th_4)
+			__th_6 := xaRtDataQ("rt_lib_init_owner", 0, __th_5)
+			__th_7 := xaRtDataQ("rt_lib_tc_count", 0, __th_6)
+			__th_8 := xaRtDataQ("rt_lib_tc_key", 0, __th_7)
+			__th_9 := xaRtDataQ("rt_lib_thr_live", 0, __th_8)
+			__th_10 := xaRtDataQ("rt_lib_stopping", 0, __th_9)
+			__th_11 := xaRtDataQ("rt_pool_stop", 0, __th_10)
+			__th_12 := xaRtDataQ("rt_lib_orphan_msgs", 0, __th_11)
+			__th_13 := xaRtDataQ("rt_has_fsgsbase", 0, __th_12)
+			__th_14 := xaAirM4bDataZ("rt_lib_pool_thr", 128, __th_13)
+			return xaAirM4bDataZ("rt_lib_init_errbuf", 256, __th_14)
 		}(),
 	)
 }
@@ -19842,10 +19843,10 @@ func xaAirM4bRtPrepIndex(task any, index any) any {
 	}
 }
 
-// The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data).
+// The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 func xaAirM4bStaticPalLabels(pal any) any {
 	if alTruthy(xaAirRtStaticTargetP("x86-64")) {
-		return xaAirRtPalDataLabelSet(pal, map[any]any{})
+		return xaAirRtPalNonffiLabelSet(pal, map[any]any{})
 	} else {
 		return map[any]any{}
 	}

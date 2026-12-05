@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 8 structs | 24 effectful]
+// [Alien pure view (go) | 114 fns, 8 structs | 24 effectful]
 // effects: spawn=6
 package acr_h3
 
@@ -202,7 +202,7 @@ func qintLoop(s string, off int64, acc int64, shift int64) *struct{ Head int64; 
 
 // Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
 func qpackDecodeInt(s string, off int64, n int64) *struct{ Head int64; Tail int64 } {
-	if (off >= alLen(s)) {
+	if ((off < 0) || (off >= alLen(s)) || (n < 1) || (n > 8)) {
 		return nil
 	} else {
 		maxp := alWrap((alWrap(alShl(1, n)) - 1))
@@ -768,7 +768,7 @@ func settingsValid(s string, off int64, seen map[int64]bool) bool {
 			v := q.quicVlqDecode(s, alTail(k))
 			if (v == nil) {
 				return nil
-			} else if ((alHead(k) >= 2) && (alHead(k) <= 5)) {
+			} else if ((alHead(k) == 0) || ((alHead(k) >= 2) && (alHead(k) <= 5))) {
 				return nil
 			} else if alHas(seen, alHead(k)) {
 				return nil
@@ -1073,6 +1073,73 @@ func tokenLower(s string, i int64) bool {
 	}
 }
 
+// True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+// local
+func tchar(c int64) bool {
+	return alOr(((c >= 65) && (c <= 90)), func() any { return tcharLower(c) })
+}
+
+// True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+// local
+func tokenOk(s string, i int64) bool {
+	if (i >= alLen(s)) {
+		return (i > 0)
+	} else if alTruthy(tchar(alAt(s, i))) {
+		return tokenOk(s, alWrap((i + 1)))
+	} else {
+		return nil
+	}
+}
+
+// True for an ASCII letter (A-Z or a-z).
+// local
+func alphaP(c int64) bool {
+	return (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)))
+}
+
+// True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+// local
+func schemeTail(s string, i int64) bool {
+	if (i >= alLen(s)) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if (alTruthy(alphaP(c)) || ((c >= 48) && (c <= 57)) || (c == 43) || (c == 45) || (c == 46)) {
+			return schemeTail(s, alWrap((i + 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// True when s is a valid RFC 3986 URI scheme.
+// local
+func schemeOk(s string) bool {
+	return alAnd(
+		(alLen(s) > 0),
+		func() any {
+			return alAnd(alphaP(alAt(s, 0)), func() any { return schemeTail(s, 1) })
+		},
+	)
+}
+
+// True when s contains ASCII space or horizontal tab.
+// local
+func hasWs(s string) bool {
+	return ((bytesFindByte(s, 0, 32) >= 0) || (bytesFindByte(s, 0, 9) >= 0))
+}
+
+// True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+// local
+func authorityOk(s string) bool {
+	return ((alLen(s) > 0) &&
+		(!alTruthy(hasWs(s))) &&
+		(bytesFindByte(s, 0, 64) < 0) &&
+		(bytesFindByte(s, 0, 47) < 0) &&
+		(bytesFindByte(s, 0, 63) < 0) &&
+		(bytesFindByte(s, 0, 35) < 0))
+}
+
 // True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
 // local
 func nameOk(n string) bool {
@@ -1197,11 +1264,54 @@ func countField(fs []struct{ Head string; Tail string }, name string, acc int64)
 	}
 }
 
-// True for a well-formed request header section: valid names, only request pseudo-headers, each at
-// most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+// True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+// local
+func hostAuthorityOk(fs []struct{ Head string; Tail string }) bool {
+	ac := countField(fs, ":authority", 0)
+	hc := countField(fs, "host", 0)
+	au := h3HeaderGet(fs, ":authority")
+	ho := h3HeaderGet(fs, "host")
+	return alAnd(
+		(hc <= 1),
+		func() any {
+			return alAnd(
+				alOr((ac == 0), func() any { return authorityOk(au) }),
+				func() any {
+					return alOr(
+						(hc == 0),
+						func() any {
+							return alAnd(
+								authorityOk(ho),
+								func() any {
+									return ((ac == 0) || alEqual(lowerLoop(au, 0, nil), lowerLoop(ho, 0, nil)))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+// local
+func pathOk(m string, sc string, p string) bool {
+	sl := lowerLoop(sc, 0, nil)
+	return ((alLen(p) > 0) &&
+		(!alTruthy(hasWs(p))) &&
+		((!(alEqual(sl, "http") || alEqual(sl, "https"))) ||
+			(alAt(p, 0) == 47) ||
+			(alEqual(m, "OPTIONS") && alEqual(p, "*"))))
+}
+
+// True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+// most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
 // local
 func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 	m := h3HeaderGet(fs, ":method")
+	sc := h3HeaderGet(fs, ":scheme")
+	p := h3HeaderGet(fs, ":path")
 	return alAnd(
 		fieldsValid(fs, nil),
 		func() any {
@@ -1209,17 +1319,22 @@ func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 				fieldsAllowed(fs, []any{":method", ":scheme", ":authority", ":path"}, nil),
 				func() any {
 					return alAnd(
-						(!(alEqual(m, ""))),
+						tokenOk(m, 0),
 						func() any {
-							return func() any {
-								if alEqual(m, "CONNECT") {
-									return ((countField(fs, ":scheme", 0) == 0) &&
-										(countField(fs, ":path", 0) == 0) &&
-										(!(alEqual(h3HeaderGet(fs, ":authority"), ""))))
-								} else {
-									return ((!(alEqual(h3HeaderGet(fs, ":scheme"), ""))) && (!(alEqual(h3HeaderGet(fs, ":path"), ""))))
-								}
-							}()
+							return alAnd(
+								hostAuthorityOk(fs),
+								func() any {
+									return func() any {
+										if alEqual(m, "CONNECT") {
+											return ((countField(fs, ":scheme", 0) == 0) &&
+												(countField(fs, ":path", 0) == 0) &&
+												(countField(fs, ":authority", 0) == 1))
+										} else {
+											return alAnd(schemeOk(sc), func() any { return pathOk(m, sc, p) })
+										}
+									}()
+								},
+							)
 						},
 					)
 				},
@@ -1645,10 +1760,14 @@ func controlNext(buf string, got bool, client bool, last int64) H3CtlStep {
 	st := frameStatus(buf, 0)
 	if (st < 0) {
 		return makeH3ctlstep(262, 0, -1, nil)
-	} else if ((alLen(buf) > ctlBufMax()) || (declaredLen(buf) > ctlBufMax())) {
+	} else if (declaredLen(buf) > ctlBufMax()) {
 		return makeH3ctlstep(263, 0, -1, nil)
 	} else if (st == 0) {
-		return makeH3ctlstep(0, 0, -1, nil)
+		if (alLen(buf) > alWrap((ctlBufMax() + 16))) {
+			return makeH3ctlstep(263, 0, -1, nil)
+		} else {
+			return makeH3ctlstep(0, 0, -1, nil)
+		}
 	} else {
 		r := frameAt(buf, 0)
 		if (r == nil) {
