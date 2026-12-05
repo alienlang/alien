@@ -2505,15 +2505,17 @@
                    (cidx (car (cddr bwd-hit)))
                    (tidx (car (cdr (cddr bwd-hit))))
                    (zzidx (car (cddr (cddr bwd-hit))))
+                   (skip-cidx (and (fx= (map-get-or uc cidx 0) 1) (not (has out-set cidx))))
                    (extra-skips
                      (append base-skips
                              (cons gidx
-                                   (append (if (and (fx= (map-get-or uc cidx 0) 1) (not (has out-set cidx))) (list cidx) nil)
+                                   (append (if skip-cidx (list cidx) nil)
                                            (append (if (and (eq (gr/mlnode-op (get node-map tidx)) 'expand)
                                                             (fx= (map-get-or uc tidx 0) 1)
                                                             (not (has out-set tidx)))
                                                      (list tidx) nil)
-                                                   (if (and (eq (gr/mlnode-op (get node-map zzidx)) 'expand)
+                                                   (if (and skip-cidx
+                                                            (eq (gr/mlnode-op (get node-map zzidx)) 'expand)
                                                             (not (fx= zzidx tidx))
                                                             (fx= (map-get-or uc zzidx 0) 1)
                                                             (not (has out-set zzidx)))
@@ -2626,7 +2628,7 @@
              (eq op 'relu) (eq op 'silu) (eq op 'gelu) (eq op 'sin) (eq op 'cos))
          (let* ((in-idx (car (gr/mlnode-input-idxs nd)))
                 (in-nd (get node-map in-idx)))
-           (if (eq (gr/mlnode-dtype in-nd) 'f32)
+           (if (and (not (has skips in-idx)) (eq (gr/mlnode-dtype in-nd) 'f32))
              (list in-idx (str op) -1)
              nil)))
         ((or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div) (eq op 'max) (eq op 'min) (eq op 'pow))

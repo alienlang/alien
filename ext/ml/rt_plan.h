@@ -2875,20 +2875,8 @@ cg_replay_fail:
             }
         }
     }
-    for (uint64_t d = 0; d < nd; ++d) {
-        rt_free_slot_idx(st, donate_slots[d]);
-    }
-    if (st->poisoned) {
-        failed_at = pl->n_ops;
-        strcpy(errcode, "ERR_SESSION_POISONED");
-        goto plan_failed;
-    }
-    uint64_t eager_out_h[RT_PLAN_MAX_IO] = {0};
-    for (int i = 0; i < pl->n_outputs; ++i) eager_out_h[i] = reg_h[pl->out_regs[i]];
-    /* CR1-W2 begin */
-    pl->run_count++;
-    /* CR1-W2 end */
     /* CR1-W3 begin */
+    /* Update CPU arena state before freeing donated input slots so in_slots[i] stay live. */
     if (!st->is_cuda) {
         pl->arena_last_host_allocs = st->host_allocs - host_allocs_before;
         if (use_cpu_arena) {
@@ -2916,6 +2904,19 @@ cg_replay_fail:
         }
     }
     /* CR1-W3 end */
+    for (uint64_t d = 0; d < nd; ++d) {
+        rt_free_slot_idx(st, donate_slots[d]);
+    }
+    if (st->poisoned) {
+        failed_at = pl->n_ops;
+        strcpy(errcode, "ERR_SESSION_POISONED");
+        goto plan_failed;
+    }
+    uint64_t eager_out_h[RT_PLAN_MAX_IO] = {0};
+    for (int i = 0; i < pl->n_outputs; ++i) eager_out_h[i] = reg_h[pl->out_regs[i]];
+    /* CR1-W2 begin */
+    pl->run_count++;
+    /* CR1-W2 end */
     rt_plan_send_outputs(st, fd, req_id, eager_out_h, pl->n_outputs);
     return;
 
