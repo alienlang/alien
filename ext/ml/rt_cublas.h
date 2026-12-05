@@ -51,45 +51,36 @@ static cublasStatus_t rt_cublas_set_stream(RtState *st, CUstream stream) {
     return s;
 }
 
-static bool rt_cublas_init(RtState *st) {
-    memset(&st->cublas, 0, sizeof(st->cublas));
-
-    const char *no_cublas = getenv("ALIEN_ML_NO_CUBLAS");
-    if (no_cublas && strcmp(no_cublas, "1") == 0) {
+/* Explicit .13 libraries require a CUDA 13+ driver API (version >= 13000). */
+static bool rt_cublas_driver_supports_v13(RtState *st) {
+    if (!st || !st->cu.dl_handle) return false;
+    CUresult (*cu_driver_get_version)(int *) = NULL;
+    if (!rt_cublas_load_sym(st->cu.dl_handle, "cuDriverGetVersion", &cu_driver_get_version)) {
         return false;
     }
-    if (!st->is_cuda || !st->cu.loaded) {
-        return false;
-    }
+    int version = 0;
+    return cu_driver_get_version(&version) == CUDA_SUCCESS && version >= 13000;
+}
 
-    const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
-    const char *mock_cublas = getenv("ALIEN_ML_CUBLAS_LIB");
-    const char *mock_cuda = getenv("ALIEN_ML_CUDA_LIB");
-    bool is_mock_mode = (allow_mock && strcmp(allow_mock, "1") == 0);
-
-    void *h = NULL;
-    if (is_mock_mode && mock_cublas && mock_cublas[0] != '\0') {
-        fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock cuBLAS lib: %s\n", mock_cublas);
-        h = dlopen(mock_cublas, RTLD_NOW | RTLD_LOCAL);
-    } else if (is_mock_mode && mock_cuda && mock_cuda[0] != '\0') {
-        /* Mock CUDA active without explicit mock cuBLAS: do not bind system libcublas to mock stream */
-        return false;
-    } else {
-        static const char *const CANDIDATES[] = {
-            "libcublas.so.13",
-            "libcublas.so.12",
-            "libcublas.so.11",
-            "libcublas.so"
-        };
-        for (size_t i = 0; i < sizeof(CANDIDATES) / sizeof(CANDIDATES[0]); ++i) {
-            h = dlopen(CANDIDATES[i], RTLD_NOW | RTLD_LOCAL);
-            if (h) break;
-        }
+static void rt_cublas_close_library(CublasApi *cb) {
+    if (!cb) return;
+    if (cb->handle && cb->cublasDestroy_v2) {
+        (void)cb->cublasDestroy_v2(cb->handle);
+        cb->handle = NULL;
     }
-
-    if (!h) {
-        return false;
+    if (cb->dl_handle) {
+        dlclose(cb->dl_handle);
+        cb->dl_handle = NULL;
     }
+    cb->loaded = false;
+}
+
+/* Open and fully configure one cuBLAS library candidate (symbols, handle,
+ * stream, and pedantic FP32 math mode); clean up completely on failure. */
+static bool rt_cublas_open_library(RtState *st, const char *lib_name, CublasApi *out) {
+    memset(out, 0, sizeof(*out));
+    void *h = dlopen(lib_name, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return false;
 
     CublasApi cb;
     memset(&cb, 0, sizeof(cb));
@@ -104,33 +95,30 @@ static bool rt_cublas_init(RtState *st) {
     ok = ok && rt_cublas_load_sym(h, "cublasSgemmStridedBatched", &cb.cublasSgemmStridedBatched);
     ok = ok && rt_cublas_load_sym(h, "cublasDgemmStridedBatched", &cb.cublasDgemmStridedBatched);
     /* Only enable the fast path when we can request pedantic IEEE FP32 math. */
-    (void)rt_cublas_load_sym(h, "cublasSetMathMode", &cb.cublasSetMathMode);
-    /* Optional: Tensor Core mixed-precision GEMM / StridedBatched GEMM */
-    (void)rt_cublas_load_sym(h, "cublasGemmEx", &cb.cublasGemmEx);
-    (void)rt_cublas_load_sym(h, "cublasGemmStridedBatchedEx", &cb.cublasGemmStridedBatchedEx);
-
+    ok = ok && rt_cublas_load_sym(h, "cublasSetMathMode", &cb.cublasSetMathMode);
     if (!ok) {
-        dlclose(h);
+        rt_cublas_close_library(&cb);
         return false;
     }
 
-    if (cb.cublasCreate_v2(&cb.handle) != CUBLAS_STATUS_SUCCESS) {
-        dlclose(h);
+    if (cb.cublasCreate_v2(&cb.handle) != CUBLAS_STATUS_SUCCESS || !cb.handle) {
+        rt_cublas_close_library(&cb);
         return false;
     }
 
     if (cb.cublasSetStream_v2(cb.handle, st->cu.stream) != CUBLAS_STATUS_SUCCESS) {
-        (void)cb.cublasDestroy_v2(cb.handle);
-        dlclose(h);
+        rt_cublas_close_library(&cb);
         return false;
     }
 
-    if (!cb.cublasSetMathMode ||
-        cb.cublasSetMathMode(cb.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
-        (void)cb.cublasDestroy_v2(cb.handle);
-        dlclose(h);
+    if (cb.cublasSetMathMode(cb.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+        rt_cublas_close_library(&cb);
         return false;
     }
+
+    /* Optional: Tensor Core mixed-precision GEMM / StridedBatched GEMM */
+    (void)rt_cublas_load_sym(h, "cublasGemmEx", &cb.cublasGemmEx);
+    (void)rt_cublas_load_sym(h, "cublasGemmStridedBatchedEx", &cb.cublasGemmStridedBatchedEx);
 
     /* Persistent 32 MiB VRAM workspace (cublasSetWorkspace_v2, cuBLAS >= 11) attached at handle
      * creation: with the default pool cuBLAS may allocate workspace lazily on the first GEMM of
@@ -139,11 +127,63 @@ static bool rt_cublas_init(RtState *st) {
     (void)rt_cublas_load_sym(h, "cublasSetWorkspace_v2", &cb.cublasSetWorkspace_v2);
 
     cb.loaded = true;
+    *out = cb;
+    return true;
+}
+
+static bool rt_cublas_init(RtState *st) {
+    if (!st) return false;
+    memset(&st->cublas, 0, sizeof(st->cublas));
+
+    const char *no_cublas = getenv("ALIEN_ML_NO_CUBLAS");
+    if (no_cublas && strcmp(no_cublas, "1") == 0) {
+        return false;
+    }
+    if (!st->is_cuda || !st->cu.loaded) {
+        return false;
+    }
+
+    const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
+    const char *mock_cublas = getenv("ALIEN_ML_CUBLAS_LIB");
+    const char *mock_cuda = getenv("ALIEN_ML_CUDA_LIB");
+    bool is_mock_mode = (allow_mock && strcmp(allow_mock, "1") == 0);
+    bool mock_cublas_active = is_mock_mode && mock_cublas && mock_cublas[0] != '\0';
+
+    CublasApi cb;
+    memset(&cb, 0, sizeof(cb));
+    bool loaded = false;
+
+    if (mock_cublas_active) {
+        fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock cuBLAS lib: %s\n", mock_cublas);
+        loaded = rt_cublas_open_library(st, mock_cublas, &cb);
+    } else if (st->cu.is_mock || (is_mock_mode && mock_cuda && mock_cuda[0] != '\0')) {
+        /* Mock CUDA active without explicit mock cuBLAS: do not bind system libcublas to mock stream */
+        return false;
+    } else {
+        static const char *const CANDIDATES[] = {
+            "libcublas.so.13",
+            "libcublas.so.12",
+            "libcublas.so.11",
+            "libcublas.so"
+        };
+        size_t first = rt_cublas_driver_supports_v13(st) ? 0 : 1;
+        for (size_t i = first; i < sizeof(CANDIDATES) / sizeof(CANDIDATES[0]); ++i) {
+            if (rt_cublas_open_library(st, CANDIDATES[i], &cb)) {
+                loaded = true;
+                break;
+            }
+        }
+    }
+
+    if (!loaded) {
+        return false;
+    }
+
     st->cublas = cb;
     rt_cublas_attach_workspace(st, st->cu.stream);
     /* Resolve optional Lt once, before capture is possible. The classic path
      * shares graph lease management even if plain Lt GEMMs are disabled. */
-    if (!is_mock_mode && !st->cu.is_mock && !st->cublaslt) {
+    if (!mock_cublas_active && !st->cu.is_mock && !st->cublaslt) {
         char err[256];
         (void)rt_cublaslt_init(st, err, sizeof(err));
         rt_lt_warm_graph_workspace(st);
@@ -269,6 +309,11 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     CUdeviceptr original = 0, graph_ws = 0;
     CublasApi *cb = &st->cublas;
     if (st->cu.is_capturing && !st->cu.is_mock) {
+        if (!cb->cublasSetWorkspace_v2) {
+            rt_cgraph_mark_failed(st);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM capture requires cublasSetWorkspace_v2");
+            return false;
+        }
         graph_ws = rt_cublaslt_classic_graph_workspace(st);
         if (!graph_ws) {
             rt_cgraph_mark_failed(st);
