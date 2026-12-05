@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1008 fns, 0 structs | 74 effectful]
+// [Alien pure view (ts) | 1009 fns, 0 structs | 74 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -26051,6 +26051,25 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
   }
 }
 
+/** Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order. */
+// local
+function xalStPrioritizeJobs(jobs: readonly (readonly string[])[], heavy: readonly (readonly string[])[], rest: readonly (readonly string[])[]): readonly (readonly string[])[] {
+  if ((jobs === null)) {
+    return xalRevAppend(heavy, reverse(rest));
+  } else {
+    const job = head(jobs);
+    const key = head(job);
+    if ((al_equal(key, "fid_pos") ||
+      al_equal(key, "types_audit") ||
+      al_equal(key, "w8_audit") ||
+      al_equal(key, "t9b_parity"))) {
+      return xalStPrioritizeJobs(tail(jobs), cons(job, heavy), rest);
+    } else {
+      return xalStPrioritizeJobs(tail(jobs), heavy, cons(job, rest));
+    }
+  }
+}
+
 /** Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs: unknown, threads: unknown): unknown {
@@ -26076,7 +26095,8 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const p19 = xalStPrepW8(leanBin, tmpDir, true);
     const p20 = xalStPrepT9aTypes(leanBin, tmpDir, true);
     const p21 = xalStPrepT9bTypes(leanBin, tmpDir, true);
-    const allJobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], null);
+    const jobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], null);
+    const allJobs = xalStPrioritizeJobs(jobs, null, null);
     const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
     const k3 = xalStFinishTyped(leanBin, tmpDir, p3, resMap, true);
@@ -26206,8 +26226,9 @@ export function xalRunSelfTestIn(opts: ReadonlyMap<string, unknown>, tmpDir: str
   const t0 = sysTimeNs();
   const leanBin = xalResolveLean(al_map_get_or(opts, "lean", null));
   const cpus = ((leanBin === null) ? 1n : xalStCpus());
-  const njobs = xalMin2(cpus, xalMin2(8n, al_map_get_or(opts, "jobs", 8n)));
-  const threads = xalMin2(3n, al_wrap(al_div(cpus, njobs)));
+  const cap = ((cpus >= 48n) ? 12n : 8n);
+  const njobs = xalMin2(cpus, xalMin2(cap, al_map_get_or(opts, "jobs", 12n)));
+  const threads = xalMin2(3n, al_wrap(al_div(xalMin2(24n, cpus), njobs)));
   const allOk = (
     al_truthy(xalStPreludeOpaque())
       ? (
@@ -26279,16 +26300,16 @@ export function xalPrintHelp(): unknown {
   print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
   print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
   print("  --lean <path>        Explicit lean4 binary path for --self-test");
-  print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)");
+  print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
   print("  --stats              Print LEAN stats line");
   print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)");
   print("  --help, -h           Show this help message");
   return 0n;
 }
 
-/** Build the default CLI options map with an affinity-bounded eight-worker request. */
+/** Default to a wide-host worker request; execution applies the affinity and thread caps. */
 export function xalDefaultOpts(): ReadonlyMap<string, unknown> {
-  return mapPut(mapPut(new Map(), "module", "AlienExtracted"), "jobs", 8n);
+  return mapPut(mapPut(new Map(), "module", "AlienExtracted"), "jobs", 12n);
 }
 
 /** Consumes a required string argument following a CLI flag and resumes argument parsing. */

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1008 fns, 0 structs | 74 effectful]
+// [Alien pure view (go) | 1009 fns, 0 structs | 74 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -27316,6 +27316,25 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 	}
 }
 
+// Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+// local
+func xalStPrioritizeJobs(jobs [][]string, heavy [][]string, rest [][]string) [][]string {
+	if (jobs == nil) {
+		return xalRevAppend(heavy, reverse(rest))
+	} else {
+		job := alHead(jobs)
+		key := alHead(job)
+		if (alEqual(key, "fid_pos") ||
+			alEqual(key, "types_audit") ||
+			alEqual(key, "w8_audit") ||
+			alEqual(key, "t9b_parity")) {
+			return xalStPrioritizeJobs(alTail(jobs), alCons(job, heavy), rest)
+		} else {
+			return xalStPrioritizeJobs(alTail(jobs), heavy, alCons(job, rest))
+		}
+	}
+}
+
 // Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any {
@@ -27341,10 +27360,11 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p19 := xalStPrepW8(leanBin, tmpDir, true)
 		p20 := xalStPrepT9aTypes(leanBin, tmpDir, true)
 		p21 := xalStPrepT9bTypes(leanBin, tmpDir, true)
-		allJobs := xalStCollectJobs(
+		jobs := xalStCollectJobs(
 			[]any{p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18},
 			nil,
 		)
+		allJobs := xalStPrioritizeJobs(jobs, nil, nil)
 		resMap := xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true)
 		k2 := xalStFinishLive(leanBin, tmpDir, p2, resMap, true)
 		k3 := xalStFinishTyped(leanBin, tmpDir, p3, resMap, true)
@@ -27497,8 +27517,9 @@ func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 	t0 := sysTimeNs()
 	leanBin := xalResolveLean(alMapGetOr(opts, "lean", nil))
 	cpus := func() any { if (leanBin == nil) { return 1 }; return xalStCpus() }()
-	njobs := xalMin2(cpus, xalMin2(8, alMapGetOr(opts, "jobs", 8)))
-	threads := xalMin2(3, alWrap(alDiv(cpus, njobs)))
+	cap_2 := func() any { if (cpus >= 48) { return 12 }; return 8 }()
+	njobs := xalMin2(cpus, xalMin2(cap_2, alMapGetOr(opts, "jobs", 12)))
+	threads := xalMin2(3, alWrap(alDiv(xalMin2(24, cpus), njobs)))
 	allOk := alAnd(
 		xalStPreludeOpaque(),
 		func() any {
@@ -27557,16 +27578,16 @@ func xalPrintHelp() any {
 	print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
 	print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
 	print("  --lean <path>        Explicit lean4 binary path for --self-test")
-	print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)")
+	print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
 	print("  --stats              Print LEAN stats line")
 	print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
 	print("  --help, -h           Show this help message")
 	return 0
 }
 
-// Build the default CLI options map with an affinity-bounded eight-worker request.
+// Default to a wide-host worker request; execution applies the affinity and thread caps.
 func xalDefaultOpts() map[string]any {
-	return alPut(alPut(map[any]any{}, "module", "AlienExtracted"), "jobs", 8)
+	return alPut(alPut(map[any]any{}, "module", "AlienExtracted"), "jobs", 12)
 }
 
 // Consumes a required string argument following a CLI flag and resumes argument parsing.

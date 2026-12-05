@@ -11206,23 +11206,55 @@ func xanSGcdNormLoop(act any, bank any, bn any, srev any, outAct any) any {
 	}
 }
 
-// Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
-// Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+// Pack two small term IDs and their relative unit sign into a disjoint key range.
+// The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+// local
+func xanSCsUnitPairKey(p struct{ Head int64; Tail int64 }, q struct{ Head int64; Tail int64 }, fallback []any) any {
+	v := alHead(p)
+	w := alHead(q)
+	c := alTail(p)
+	d := alTail(q)
+	if ((v >= 0) &&
+		(v < w) &&
+		(w < 134217728) &&
+		(alEq(c, 1) || alEq(c, -1)) &&
+		(alEq(d, 1) || alEq(d, -1))) {
+		k := alWrap((func() any { if alEq(c, d) { return 54043195528445952 }; return 36028797018963968 }() + alWrap((alWrap((v * 134217728)) + w))))
+		if alEq(c, 1) {
+			return k
+		} else {
+			return alWrap((-1 - k))
+		}
+	} else {
+		return fallback
+	}
+}
+
+// Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
 // local
 func xanSCsKey(cs []any) any {
-	if (pairp(cs) && (alTail(cs) == nil)) {
+	if (cs == nil) {
+		return cs
+	} else {
 		p := alHead(cs)
-		v := alHead(p)
-		c := alTail(p)
-		if (c == 1) {
-			return v
-		} else if (c == -1) {
-			return alWrap((-1 - v))
+		tail := alTail(cs)
+		if (tail == nil) {
+			v := alHead(p)
+			c := alTail(p)
+			if ((v < 0) || (v >= 36028797018963968)) {
+				return cs
+			} else if alEq(c, 1) {
+				return v
+			} else if alEq(c, -1) {
+				return alWrap((-1 - v))
+			} else {
+				return cs
+			}
+		} else if (alTail(tail) == nil) {
+			return xanSCsUnitPairKey(p, alHead(tail), cs)
 		} else {
 			return cs
 		}
-	} else {
-		return cs
 	}
 }
 
@@ -12380,11 +12412,6 @@ func xanSProveLiaOnlyEx(hypsLe any, hypsTeq any, allTids any, terms any, nlInfo 
 	}
 }
 
-// Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas).
-func xanSProveLiaOnly(hypsLe any, hypsTeq any, allTids any, terms any) any {
-	return xanSProveLiaOnlyEx(hypsLe, hypsTeq, allTids, terms, xanSClassifyNl(allTids, terms))
-}
-
 // Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation.
 func xanSFindVlenId(tids any, terms any, v any) any {
 	if (tids == nil) {
@@ -12403,8 +12430,8 @@ func xanSFindVlenId(tids any, terms any, v any) any {
 	}
 }
 
-// Add vector read-over-write / read-over-make edges verified by LIA bounds proofs (exact int vecs only, NEVER f32vec!)
-func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms any, adj any) any {
+// Add exact integer-vector edges using the same nonlinear inventory for every bound proof in this VC.
+func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms any, nlInfo any, adj any) any {
 	if (tids == nil) {
 		return adj
 	} else {
@@ -12432,17 +12459,19 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 					if (i == j) {
 						return []any{alSym("refl"), i}
 					} else {
-						clt := xanSProveLiaOnly(
+						clt := xanSProveLiaOnlyEx(
 							alCons(xanLinAdd(xanLinSub(xanLinVar(i), xanLinVar(j)), xanLinConst(1)), hypsLe),
 							hypsTeq,
 							allTids,
 							terms,
+							nlInfo,
 						)
-						cgt := xanSProveLiaOnly(
+						cgt := xanSProveLiaOnlyEx(
 							alCons(xanLinAdd(xanLinSub(xanLinVar(j), xanLinVar(i)), xanLinConst(1)), hypsLe),
 							hypsTeq,
 							allTids,
 							terms,
+							nlInfo,
 						)
 						if ((!(clt == nil)) && (!(cgt == nil))) {
 							return []any{alSym("lia-eq"), clt, cgt}
@@ -12452,17 +12481,19 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 					}
 				}()
 				if ((!(vlenId == nil)) && (!(eqIj == nil))) {
-					cGe0 := xanSProveLiaOnly(
+					cGe0 := xanSProveLiaOnlyEx(
 						alCons(xanLinAdd(xanLinVar(i), xanLinConst(1)), hypsLe),
 						hypsTeq,
 						allTids,
 						terms,
+						nlInfo,
 					)
-					cLt := xanSProveLiaOnly(
+					cLt := xanSProveLiaOnlyEx(
 						alCons(xanLinSub(xanLinVar(vlenId), xanLinVar(i)), hypsLe),
 						hypsTeq,
 						allTids,
 						terms,
+						nlInfo,
 					)
 					if ((!(cGe0 == nil)) && (!(cLt == nil))) {
 						return xanSCcAddVecAxioms(
@@ -12471,13 +12502,14 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 							hypsLe,
 							hypsTeq,
 							terms,
+							nlInfo,
 							xanSAdjAdd(adj, tid, x, []any{alSym("vec-ref-set-same"), eqIj, vlenId, cGe0, cLt}),
 						)
 					} else {
-						return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, adj)
+						return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj)
 					}
 				} else {
-					return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, adj)
+					return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj)
 				}
 			} else if (alEq(alAt(ds, 0), alSym("app")) &&
 				pairp(alAt(ds, 1)) &&
@@ -12486,13 +12518,20 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 				(xanProperListLen(alAt(ds, 2)) == 2)) {
 				n := nth(0, alAt(ds, 2))
 				x := nth(1, alAt(ds, 2))
-				cGe0 := xanSProveLiaOnly(
+				cGe0 := xanSProveLiaOnlyEx(
 					alCons(xanLinAdd(xanLinVar(j), xanLinConst(1)), hypsLe),
 					hypsTeq,
 					allTids,
 					terms,
+					nlInfo,
 				)
-				cLt := xanSProveLiaOnly(alCons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe), hypsTeq, allTids, terms)
+				cLt := xanSProveLiaOnlyEx(
+					alCons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe),
+					hypsTeq,
+					allTids,
+					terms,
+					nlInfo,
+				)
 				if ((!(cGe0 == nil)) && (!(cLt == nil))) {
 					return xanSCcAddVecAxioms(
 						alTail(tids),
@@ -12500,16 +12539,17 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 						hypsLe,
 						hypsTeq,
 						terms,
+						nlInfo,
 						xanSAdjAdd(adj, tid, x, []any{alSym("vec-ref-make"), cGe0, cLt}),
 					)
 				} else {
-					return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, adj)
+					return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj)
 				}
 			} else {
-				return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, adj)
+				return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj)
 			}
 		} else {
-			return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, adj)
+			return xanSCcAddVecAxioms(alTail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj)
 		}
 	}
 }
@@ -12660,7 +12700,7 @@ func xanProveRefutationCore(hypsLe any, hypsTeq any, hypsTne any, nextId any, te
 	buckets := xanSCcBuildBuckets(allTids, terms)
 	adj0 := xanSCcInitHyps(hypsTeq, map[any]any{})
 	adj1 := xanSCcAddStructProjs(allTids, terms, adj0)
-	adj2 := xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, adj1)
+	adj2 := xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1)
 	adj3 := xanSCcSaturateBuckets(buckets, terms, adj2, 5)
 	ccHit := alOr(
 		xanSCcCheckTne(hypsTne, adj3),
@@ -22457,36 +22497,59 @@ func xanStSolverKeys() bool {
 	unit := alTail(xanLinVar(vmax))
 	nonunit := []any{alCons(0, 1152921504606846976)}
 	mixed := []any{alCons(0, -1), alCons(1, 1)}
+	same := []any{alCons(0, -1), alCons(1, -1)}
+	edge := []any{alCons(134217726, 1), alCons(134217727, -1)}
+	wide := []any{alCons(134217727, 1), alCons(134217728, -1)}
 	hyps := []any{xanLinVar(0), xanLinConst(7), xanLinConst(8)}
 	first := xanSLoadHyps(hyps, 0, map[any]any{}, nil)
 	return alAnd(
-		alEq(xanSCsKey(unit), vmax),
+		alEqual(xanSCsKey(unit), unit),
 		func() any {
 			return alAnd(
-				alEq(xanSCsOppositeKey(vmax), xanFxMin()),
+				alEqual(xanSCsOppositeKey(xanSCsKey(unit)), []any{alCons(vmax, -1)}),
 				func() any {
 					return alAnd(
-						alEq(xanSCsOppositeKey(xanFxMin()), vmax),
+						alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
 						func() any {
 							return alAnd(
-								alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
+								alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
 								func() any {
 									return alAnd(
-										alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
+										alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
 										func() any {
 											return alAnd(
-												alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
+												alEq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([]any{alCons(0, 1), alCons(1, -1)})),
 												func() any {
 													return alAnd(
-														alEqual(xanSCsOppositeKey(xanSCsKey(mixed)), []any{alCons(0, 1), alCons(1, -1)}),
+														alEq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([]any{alCons(0, 1), alCons(1, 1)})),
 														func() any {
 															return alAnd(
-																alEq(alHead(first), 1),
+																(!(alEq(xanSCsKey(same), xanSCsKey(mixed)))),
 																func() any {
 																	return alAnd(
-																		xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																		numberp(xanSCsKey(edge)),
 																		func() any {
-																			return xanStDirectCg()
+																			return alAnd(
+																				alEqual(xanSCsKey(wide), wide),
+																				func() any {
+																					return alAnd(
+																						alEqual(xanSCsKey([]any{alCons(36028797018963968, 1)}), []any{alCons(36028797018963968, 1)}),
+																						func() any {
+																							return alAnd(
+																								alEq(alHead(first), 1),
+																								func() any {
+																									return alAnd(
+																										xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																										func() any {
+																											return xanStDirectCg()
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
 																		},
 																	)
 																},
