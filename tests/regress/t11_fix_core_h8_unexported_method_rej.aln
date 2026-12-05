@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H8: module export visibility covers trait methods, default methods included. `m` exports
+;; neither the trait nor `lt`, so `(m/lt ...)` outside `m` is rejected. Exporting the trait itself is what
+;; publishes its whole interface (`t11_tr_mod_super_default_ok` covers that side).
+(module m
+  (export cmp)
+  (trait (Ord a)
+    (cmp ((x a) (y a)) -> i64)
+    (def lt ((x a) (y a)) -> bool (< (cmp x y) 0)))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import m)
+(def main () -> bool (m/lt 1 2))

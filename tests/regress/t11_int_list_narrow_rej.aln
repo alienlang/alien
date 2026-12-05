@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: covariance is one-way inside containers too.
+(def bad ((xs (list int))) -> (list i64) xs)
+
+(def main () -> i64 0)

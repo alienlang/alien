@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-H10: `xa-typ-pred-refine-one` killed the `then` branch of an `integerp` or `fixnump` test
+;; whenever the local's current type was a compound `(or ...)` descriptor, because only the `f64` arm looked
+;; past the string case. A union is refined, never declared dead, exactly as `(or f64 str)` is under `f64p`.
+(def pick-int ((x (or int str))) (if (integerp x) x "hi"))
+(def pick-fix ((x (or i64 str))) (if (fixnump x) x "hi"))
+(def pick-num ((x (or num str))) (if (integerp x) x "hi"))
+(def pick-opt ((x (? int))) (if (integerp x) x 0))
+
+(def main () -> (list any)
+  (list (pick-int 5) (pick-int "a") (pick-fix 7) (pick-fix "b")
+        (pick-num 9) (pick-num "c") (pick-opt 3) (pick-opt nil)))
