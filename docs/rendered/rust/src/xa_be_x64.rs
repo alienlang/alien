@@ -873,6 +873,7 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_send") ||
                 (rt_name == "rt_b_sys_rename") ||
                 (rt_name == "rt_b_sys_exec") ||
+                (rt_name == "rt_b_sys_fd_read_bytes") ||
                 (rt_name == "rt_b_slice_ref") ||
                 (rt_name == "rt_b_slice_eq")) {
                 2
@@ -880,8 +881,13 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_string_eq_at") ||
                 (rt_name == "rt_b_string_find") ||
                 (rt_name == "rt_b_slice") ||
-                (rt_name == "rt_b_shm_ring_call")) {
+                (rt_name == "rt_b_shm_ring_call") ||
+                (rt_name == "rt_b_sys_fd_read_ptr") ||
+                (rt_name == "rt_b_sys_fd_read_exact_ptr") ||
+                (rt_name == "rt_b_sys_fd_write_ptr")) {
                 3
+            } else if (rt_name == "rt_b_sys_fd_write_bytes") {
+                4
             } else if ((rt_name == "rt_b_sys_argv") ||
                 (rt_name == "rt_b_sys_time_ns") ||
                 (rt_name == "rt_b_sys_getcwd") ||
@@ -1014,8 +1020,11 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_f64_box") ||
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
-                (rt_name == "rt_fbip_reverse")) {
+                (rt_name == "rt_fbip_reverse") ||
+                (rt_name == "rt_ffi_alloc_buf")) {
                 1
+            } else if (rt_name == "rt_ffi_free_buf") {
+                2
             } else if ((rt_name == "rt_fbip_vec_set") || (rt_name == "rt_fbip_map_put")) {
                 3
             } else {

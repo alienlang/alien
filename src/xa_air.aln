@@ -470,6 +470,7 @@
     ((equal name "try") 128)
     ((equal name "dyn") 256)
     ((equal name "ffi") 512)
+    ((equal name "io+ffi") 513)
     (t 0)))
 
 ;; Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.

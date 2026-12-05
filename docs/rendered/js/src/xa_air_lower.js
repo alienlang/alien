@@ -2945,6 +2945,10 @@ function xaAirLRtBuiltinLo(hn) {
     return [2n, 2n, "rt_ffi_read_f64", "ffi"];
   } else if (al_equal(hn, "ffi-write-f64")) {
     return [3n, 3n, "rt_ffi_write_f64", "ffi"];
+  } else if (al_equal(hn, "ffi-alloc-buf")) {
+    return [1n, 1n, "rt_ffi_alloc_buf", "ffi"];
+  } else if (al_equal(hn, "ffi-free-buf")) {
+    return [2n, 2n, "rt_ffi_free_buf", "ffi"];
   } else if (al_equal(hn, "cli-args")) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
@@ -3047,6 +3051,16 @@ function xaAirLRtBuiltinHi(hn) {
     return [0n, 0n, "rt_b_sys_argv", "io"];
   } else if (al_equal(hn, "sys-time-ns")) {
     return [0n, 0n, "rt_b_sys_time_ns", "io"];
+  } else if (al_equal(hn, "sys-fd-read-ptr")) {
+    return [3n, 3n, "rt_b_sys_fd_read_ptr", "io+ffi"];
+  } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {
+    return [3n, 3n, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
+  } else if (al_equal(hn, "sys-fd-write-ptr")) {
+    return [3n, 3n, "rt_b_sys_fd_write_ptr", "io+ffi"];
+  } else if (al_equal(hn, "sys-fd-read-bytes")) {
+    return [2n, 2n, "rt_b_sys_fd_read_bytes", "io"];
+  } else if (al_equal(hn, "sys-fd-write-bytes")) {
+    return [4n, 4n, "rt_b_sys_fd_write_bytes", "io"];
   } else if (al_equal(hn, "write-file")) {
     return [2n, 2n, "rt_b_write_file", "fs-rw"];
   } else if (al_equal(hn, "write-stdout")) {

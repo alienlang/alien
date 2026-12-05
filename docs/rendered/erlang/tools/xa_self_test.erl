@@ -20008,8 +20008,8 @@ xat_p19_drop_jit(Names, Acc) ->
             )
     end.
 
-%% Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
-%% ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+%% Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
+%% plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
 xat_p19_drop_ffi(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -20017,10 +20017,13 @@ xat_p19_drop_ffi(Names, Acc) ->
             Nm = al_car(Names),
             xat_p19_drop_ffi(
                 al_cdr(Names),
-                case ((al_len(Nm) >= 4) andalso
-                    (al_sub(Nm, 0, 4) =:= "ffi-") andalso
-                    (not (Nm =:= "ffi-null-ptr")) andalso
-                    (not (Nm =:= "ffi-ptr-null?"))) of
+                case (((al_len(Nm) >= 4) andalso
+                        (al_sub(Nm, 0, 4) =:= "ffi-") andalso
+                        (not (Nm =:= "ffi-null-ptr")) andalso
+                        (not (Nm =:= "ffi-ptr-null?"))) orelse
+                    (Nm =:= "sys-fd-read-ptr") orelse
+                    (Nm =:= "sys-fd-read-exact-ptr") orelse
+                    (Nm =:= "sys-fd-write-ptr")) of
                     true -> Acc;
                     false -> al_cons(Nm, Acc)
                 end

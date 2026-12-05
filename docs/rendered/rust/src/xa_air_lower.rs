@@ -2898,6 +2898,10 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_f64", "ffi"]
     } else if (hn == "ffi-write-f64") {
         vec![3, 3, "rt_ffi_write_f64", "ffi"]
+    } else if (hn == "ffi-alloc-buf") {
+        vec![1, 1, "rt_ffi_alloc_buf", "ffi"]
+    } else if (hn == "ffi-free-buf") {
+        vec![2, 2, "rt_ffi_free_buf", "ffi"]
     } else if (hn == "cli-args") {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {
@@ -3000,6 +3004,16 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![0, 0, "rt_b_sys_argv", "io"]
     } else if (hn == "sys-time-ns") {
         vec![0, 0, "rt_b_sys_time_ns", "io"]
+    } else if (hn == "sys-fd-read-ptr") {
+        vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
+    } else if (hn == "sys-fd-read-exact-ptr") {
+        vec![3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"]
+    } else if (hn == "sys-fd-write-ptr") {
+        vec![3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
+    } else if (hn == "sys-fd-read-bytes") {
+        vec![2, 2, "rt_b_sys_fd_read_bytes", "io"]
+    } else if (hn == "sys-fd-write-bytes") {
+        vec![4, 4, "rt_b_sys_fd_write_bytes", "io"]
     } else if (hn == "write-file") {
         vec![2, 2, "rt_b_write_file", "fs-rw"]
     } else if (hn == "write-stdout") {

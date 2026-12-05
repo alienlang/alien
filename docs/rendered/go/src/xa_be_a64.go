@@ -12866,7 +12866,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_u8_vec_ref") ||
 			alEqual(rtName, "rt_b_unix_write") ||
 			alEqual(rtName, "rt_b_write_file") ||
-			alEqual(rtName, "rt_call_clo_vec")) {
+			alEqual(rtName, "rt_call_clo_vec") ||
+			alEqual(rtName, "rt_ffi_free_buf")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_u8_vec_set") ||
 			alEqual(rtName, "rt_fbip_map_put") ||
@@ -12892,6 +12893,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_sys_readdir") ||
 			alEqual(rtName, "rt_b_unix_accept") ||
 			alEqual(rtName, "rt_b_unix_listen") ||
+			alEqual(rtName, "rt_ffi_alloc_buf") ||
 			alEqual(rtName, "rt_unwind_return")) {
 			return 1
 		} else if (alEqual(rtName, "rt_b_append_file") ||
@@ -12991,7 +12993,9 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_map_get_sym_raw") ||
 			alEqual(rtName, "rt_b_map_has_sym_raw")) {
 			return 2
-		} else if (alEqual(rtName, "rt_b_bytes_find_byte") || alEqual(rtName, "rt_b_bytes_patch_u32")) {
+		} else if (alEqual(rtName, "rt_b_bytes_find_byte") ||
+			alEqual(rtName, "rt_b_bytes_patch_u32") ||
+			alEqual(rtName, "rt_b_sys_fd_read_ptr")) {
 			return 3
 		} else if alEqual(rtName, "rt_map_get_str_range") {
 			return 4
@@ -13005,7 +13009,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_symbol_to_string") ||
 			alEqual(rtName, "rt_b_u8_vec_from_list")) {
 			return 1
-		} else if alEqual(rtName, "rt_b_bytes_write_file") {
+		} else if (alEqual(rtName, "rt_b_bytes_write_file") || alEqual(rtName, "rt_b_sys_fd_write_ptr")) {
 			return 3
 		} else {
 			return -1
@@ -13016,6 +13020,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			alEqual(rtName, "rt_b_i32_vec_from_list") ||
 			alEqual(rtName, "rt_b_i64_vec_from_list")) {
 			return 1
+		} else if alEqual(rtName, "rt_b_sys_fd_read_bytes") {
+			return 2
 		} else if alEqual(rtName, "rt_sha256_blocks_shani") {
 			return 3
 		} else {
@@ -13024,12 +13030,20 @@ func xaBeA64RtFixedArity1(rtName any) any {
 	case 23:
 		if alEqual(rtName, "rt_b_unix_write_bounded") {
 			return 3
+		} else if alEqual(rtName, "rt_b_sys_fd_write_bytes") {
+			return 4
 		} else {
 			return -1
 		}
 	case 24:
 		if alEqual(rtName, "rt_arena_unwind_to_depth") {
 			return 2
+		} else {
+			return -1
+		}
+	case 26:
+		if alEqual(rtName, "rt_b_sys_fd_read_exact_ptr") {
+			return 3
 		} else {
 			return -1
 		}

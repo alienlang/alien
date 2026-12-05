@@ -10196,7 +10196,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_u8_vec_ref") ||
                 (rt_name == "rt_b_unix_write") ||
                 (rt_name == "rt_b_write_file") ||
-                (rt_name == "rt_call_clo_vec")) {
+                (rt_name == "rt_call_clo_vec") ||
+                (rt_name == "rt_ffi_free_buf")) {
                 2
             } else if ((rt_name == "rt_b_u8_vec_set") ||
                 (rt_name == "rt_fbip_map_put") ||
@@ -10223,6 +10224,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_sys_readdir") ||
                 (rt_name == "rt_b_unix_accept") ||
                 (rt_name == "rt_b_unix_listen") ||
+                (rt_name == "rt_ffi_alloc_buf") ||
                 (rt_name == "rt_unwind_return")) {
                 1
             } else if ((rt_name == "rt_b_append_file") ||
@@ -10326,7 +10328,9 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_map_get_sym_raw") ||
                 (rt_name == "rt_b_map_has_sym_raw")) {
                 2
-            } else if ((rt_name == "rt_b_bytes_find_byte") || (rt_name == "rt_b_bytes_patch_u32")) {
+            } else if ((rt_name == "rt_b_bytes_find_byte") ||
+                (rt_name == "rt_b_bytes_patch_u32") ||
+                (rt_name == "rt_b_sys_fd_read_ptr")) {
                 3
             } else if (rt_name == "rt_map_get_str_range") {
                 4
@@ -10341,7 +10345,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_symbol_to_string") ||
                 (rt_name == "rt_b_u8_vec_from_list")) {
                 1
-            } else if (rt_name == "rt_b_bytes_write_file") {
+            } else if ((rt_name == "rt_b_bytes_write_file") || (rt_name == "rt_b_sys_fd_write_ptr")) {
                 3
             } else {
                 -1
@@ -10353,6 +10357,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_i32_vec_from_list") ||
                 (rt_name == "rt_b_i64_vec_from_list")) {
                 1
+            } else if (rt_name == "rt_b_sys_fd_read_bytes") {
+                2
             } else if (rt_name == "rt_sha256_blocks_shani") {
                 3
             } else {
@@ -10362,6 +10368,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         23 => {
             if (rt_name == "rt_b_unix_write_bounded") {
                 3
+            } else if (rt_name == "rt_b_sys_fd_write_bytes") {
+                4
             } else {
                 -1
             }
@@ -10369,6 +10377,13 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         24 => {
             if (rt_name == "rt_arena_unwind_to_depth") {
                 2
+            } else {
+                -1
+            }
+        }
+        26 => {
+            if (rt_name == "rt_b_sys_fd_read_exact_ptr") {
+                3
             } else {
                 -1
             }

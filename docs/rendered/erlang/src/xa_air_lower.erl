@@ -3227,23 +3227,29 @@ xa_air_l_rt_builtin_lo(Hn) ->
                                                                                                                                     true -> [2, 2, "rt_ffi_read_f64", "ffi"];
                                                                                                                                     false -> case (Hn =:= "ffi-write-f64") of
                                                                                                                                         true -> [3, 3, "rt_ffi_write_f64", "ffi"];
-                                                                                                                                        false -> case (Hn =:= "cli-args") of
-                                                                                                                                            true -> [0, 0, "rt_b_cli_args", "io"];
-                                                                                                                                            false -> case (Hn =:= "append-file") of
-                                                                                                                                                true -> [2, 2, "rt_b_append_file", "fs-rw"];
-                                                                                                                                                false -> case (Hn =:= "__xa_b_f64") of
-                                                                                                                                                    true -> [1, 1, "rt_b_f64", nil];
-                                                                                                                                                    false -> case (Hn =:= "__xa_slice_chk") of
-                                                                                                                                                        true -> [3, 3, "rt_slice_chk", nil];
-                                                                                                                                                        false -> case (Hn =:= "__xa_str_range_to_str") of
-                                                                                                                                                            true -> [3, 3, "rt_str_range_to_str", nil];
-                                                                                                                                                            false -> case (Hn =:= "__xa_str_range_to_sym") of
-                                                                                                                                                                true -> [3, 3, "rt_str_range_to_sym", nil];
-                                                                                                                                                                false -> case (Hn =:= "__xa_map_get_str_range") of
-                                                                                                                                                                    true -> [4, 4, "rt_map_get_str_range", nil];
-                                                                                                                                                                    false -> case (Hn =:= "__xa_str_range_eq") of
-                                                                                                                                                                        true -> [4, 4, "rt_str_range_eq", nil];
-                                                                                                                                                                        false -> nil
+                                                                                                                                        false -> case (Hn =:= "ffi-alloc-buf") of
+                                                                                                                                            true -> [1, 1, "rt_ffi_alloc_buf", "ffi"];
+                                                                                                                                            false -> case (Hn =:= "ffi-free-buf") of
+                                                                                                                                                true -> [2, 2, "rt_ffi_free_buf", "ffi"];
+                                                                                                                                                false -> case (Hn =:= "cli-args") of
+                                                                                                                                                    true -> [0, 0, "rt_b_cli_args", "io"];
+                                                                                                                                                    false -> case (Hn =:= "append-file") of
+                                                                                                                                                        true -> [2, 2, "rt_b_append_file", "fs-rw"];
+                                                                                                                                                        false -> case (Hn =:= "__xa_b_f64") of
+                                                                                                                                                            true -> [1, 1, "rt_b_f64", nil];
+                                                                                                                                                            false -> case (Hn =:= "__xa_slice_chk") of
+                                                                                                                                                                true -> [3, 3, "rt_slice_chk", nil];
+                                                                                                                                                                false -> case (Hn =:= "__xa_str_range_to_str") of
+                                                                                                                                                                    true -> [3, 3, "rt_str_range_to_str", nil];
+                                                                                                                                                                    false -> case (Hn =:= "__xa_str_range_to_sym") of
+                                                                                                                                                                        true -> [3, 3, "rt_str_range_to_sym", nil];
+                                                                                                                                                                        false -> case (Hn =:= "__xa_map_get_str_range") of
+                                                                                                                                                                            true -> [4, 4, "rt_map_get_str_range", nil];
+                                                                                                                                                                            false -> case (Hn =:= "__xa_str_range_eq") of
+                                                                                                                                                                                true -> [4, 4, "rt_str_range_eq", nil];
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end
+                                                                                                                                                                        end
                                                                                                                                                                     end
                                                                                                                                                                 end
                                                                                                                                                             end
@@ -3386,13 +3392,28 @@ xa_air_l_rt_builtin_hi(Hn) ->
                                                         true -> [0, 0, "rt_b_sys_argv", "io"];
                                                         false -> case (Hn =:= "sys-time-ns") of
                                                             true -> [0, 0, "rt_b_sys_time_ns", "io"];
-                                                            false -> case (Hn =:= "write-file") of
-                                                                true -> [2, 2, "rt_b_write_file", "fs-rw"];
-                                                                false -> case (Hn =:= "write-stdout") of
-                                                                    true -> [1, 1, "rt_b_write_stdout", "io"];
-                                                                    false -> case (Hn =:= "xa-try") of
-                                                                        true -> [1, 1, "rt_b_xa_try", "try"];
-                                                                        false -> nil
+                                                            false -> case (Hn =:= "sys-fd-read-ptr") of
+                                                                true -> [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"];
+                                                                false -> case (Hn =:= "sys-fd-read-exact-ptr") of
+                                                                    true -> [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
+                                                                    false -> case (Hn =:= "sys-fd-write-ptr") of
+                                                                        true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
+                                                                        false -> case (Hn =:= "sys-fd-read-bytes") of
+                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io"];
+                                                                            false -> case (Hn =:= "sys-fd-write-bytes") of
+                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io"];
+                                                                                false -> case (Hn =:= "write-file") of
+                                                                                    true -> [2, 2, "rt_b_write_file", "fs-rw"];
+                                                                                    false -> case (Hn =:= "write-stdout") of
+                                                                                        true -> [1, 1, "rt_b_write_stdout", "io"];
+                                                                                        false -> case (Hn =:= "xa-try") of
+                                                                                            true -> [1, 1, "rt_b_xa_try", "try"];
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end

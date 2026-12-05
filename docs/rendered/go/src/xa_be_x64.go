@@ -883,6 +883,7 @@ func xaBeX64RtFixedArityB(rtName any) any {
 			alEqual(rtName, "rt_b_send") ||
 			alEqual(rtName, "rt_b_sys_rename") ||
 			alEqual(rtName, "rt_b_sys_exec") ||
+			alEqual(rtName, "rt_b_sys_fd_read_bytes") ||
 			alEqual(rtName, "rt_b_slice_ref") ||
 			alEqual(rtName, "rt_b_slice_eq")) {
 			return 2
@@ -890,8 +891,13 @@ func xaBeX64RtFixedArityB(rtName any) any {
 			alEqual(rtName, "rt_b_string_eq_at") ||
 			alEqual(rtName, "rt_b_string_find") ||
 			alEqual(rtName, "rt_b_slice") ||
-			alEqual(rtName, "rt_b_shm_ring_call")) {
+			alEqual(rtName, "rt_b_shm_ring_call") ||
+			alEqual(rtName, "rt_b_sys_fd_read_ptr") ||
+			alEqual(rtName, "rt_b_sys_fd_read_exact_ptr") ||
+			alEqual(rtName, "rt_b_sys_fd_write_ptr")) {
 			return 3
+		} else if alEqual(rtName, "rt_b_sys_fd_write_bytes") {
+			return 4
 		} else if (alEqual(rtName, "rt_b_sys_argv") ||
 			alEqual(rtName, "rt_b_sys_time_ns") ||
 			alEqual(rtName, "rt_b_sys_getcwd") ||
@@ -1015,8 +1021,11 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_f64_box") ||
 			alEqual(rtName, "rt_f64_box_slow") ||
 			alEqual(rtName, "rt_f64_to_str_raw") ||
-			alEqual(rtName, "rt_fbip_reverse")) {
+			alEqual(rtName, "rt_fbip_reverse") ||
+			alEqual(rtName, "rt_ffi_alloc_buf")) {
 			return 1
+		} else if alEqual(rtName, "rt_ffi_free_buf") {
+			return 2
 		} else if (alEqual(rtName, "rt_fbip_vec_set") || alEqual(rtName, "rt_fbip_map_put")) {
 			return 3
 		} else {
