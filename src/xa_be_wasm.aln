@@ -2959,7 +2959,9 @@
                    (xa-obj-wasm-end)
                    (xa-obj-wasm-local-get 0) (xa-obj-wasm-global-set (xa-be-wasm-g-clo))))
              (a1 (xa-be-wasm-thunk-args ptys 0 a0)))
-        (xa-be-wasm-thunk-ret rvt (xa-obj-wasm-call (nth 0 info) a1))))))
+        (if (and (not (null rvt)) (fx= rvt 126))
+          (xa-obj-wasm-return-call (nth 0 info) a1)
+          (xa-be-wasm-thunk-ret rvt (xa-obj-wasm-call (nth 0 info) a1)))))))
 
 ;; Load thunk arguments argv[i] converted to the callee's parameter valtypes.
 (def xa-be-wasm-thunk-args (ptys i acc)
@@ -3328,12 +3330,15 @@
          (info (xa-be-wasm-fn-info afn mc))
          (_ (if (null info) (error (cat "xa-be-wasm: export-c target not found: " (str afn))) t))
          (fx (xa-be-wasm-gen-fx np (if (fx> np 0) np 1)))
+         (ad-loc (fx+ np 13))
          (bt (if (null rvt) 64 rvt))
          (call (let ((a (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-slots 0 np fx nil))))
                  (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a) (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 a))))
          (a0 (->> nil
                (xa-obj-wasm-global-get (xa-be-wasm-g-ssp)) (xa-obj-wasm-local-set (get fx "tc"))
                (xa-obj-wasm-global-get (xa-be-wasm-g-fp)) (xa-obj-wasm-local-set (get fx "tb"))
+               (xa-obj-wasm-i32-const (+ (xa-be-wasm-tc-base) 65496)) (xa-obj-wasm-mem 41 3 0)
+               (xa-obj-wasm-local-set ad-loc)
                (xa-obj-wasm-try bt)
                (xa-obj-wasm-call (xa-be-wasm-fidx "__wasm_rt_init" mc))
                (xa-obj-wasm-i32-const (+ (xa-be-wasm-scratch) 24)) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-mem 54 2 0)
@@ -3343,11 +3348,16 @@
                (xa-be-wasm-acc-append call)
                (xa-be-wasm-ffi-out ret mc)
                (xa-obj-wasm-catch (xa-be-wasm-exit-tag))
+               (xa-obj-wasm-local-get (get fx "tc")) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
+               (xa-obj-wasm-local-get (get fx "tb")) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
+               (xa-obj-wasm-local-get ad-loc)
+               (xa-obj-wasm-i64-const 1)
+               (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
                (xa-be-wasm-ffi-zero ret)
                (xa-obj-wasm-end)
                (xa-obj-wasm-local-get (get fx "tc")) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
                (xa-obj-wasm-local-get (get fx "tb")) (xa-obj-wasm-global-set (xa-be-wasm-g-fp)))))
-    (list csym pvts (if (null rvt) nil (list rvt)) (xa-be-wasm-gen-locals) a0)))
+    (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (list 126)) a0)))
 
 ;; Wasm valtypes of FFI parameters.
 (def xa-be-wasm-ffi-pvts (ps acc)
@@ -3618,6 +3628,7 @@
                         (list "rt_init_main_tc" "rt_intern_buf" "rt_cstr_to_num" "rt_b_cons" "rt_b_vec"
                               "rt_b_map_from_pairs" "rt_err_arity_clo" "rt_err_notfn" "rt_err_not_vec" "rt_fatal_str"
                               "rt_alloc_clo" "rt_rem_slot" "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv"
+                              "rt_arena_unwind_to_depth"
                               "rt_div_zero" "rt_err_type" "rt_b_error" "rt_sb_stack_err" "rt_gc_run"
                               "rt_w1s_io_err" "rt_w1s_chk_cap" "rt_u64_to_val"
                               "rt_ffi_i64_to_val" "rt_ffi_u64_to_val" "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
