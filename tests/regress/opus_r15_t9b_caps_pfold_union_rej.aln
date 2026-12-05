@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; Review a99d404c CRITICAL-2: `pfold` types its result as the union `u` of its seed and combiner results when they
+;; do not unify. Passing that union to `dispatch` used to leave `!e` unbound; both alternatives now bind it.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def (dispatch !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+(def use-pure ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def f ((r (Router !io)) (p (Router !pure))) -> i64
+  (dispatch (pfold (lambda ((x i64)) x) (lambda (a (b i64)) p) r (vec)) 41))
+
+(def main () -> i64 !io (f (make-Router io-fn) (make-Router inc)))

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Wave-T9C v1: trait and impl declarations are global and must sit outside (module ...).
 (module m
   (export go)

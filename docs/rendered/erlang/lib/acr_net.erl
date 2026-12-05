@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 106 fns, 0 structs | 55 effectful]
+% [Alien pure view (erlang) | 107 fns, 0 structs | 56 effectful]
 -module(acr_net).
--export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0]).
+-export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
 -export_type([fdport/0, udpdatagram/0, parseposval/0, dnsanswersres/0, dnsparsedresp/0, xferspec/0]).
 
 %% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
@@ -1727,13 +1727,23 @@ acr_net_splice(SrcFd, DstFd, Count, TimeoutMs) ->
 
 %% Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
 %% errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
-%% The ACR reactor always uses epoll, so this is informational and needs no fallback.
+%% This does not select the backend; use acr-net-uring-shards to check what is running.
 % !caps: !io
 % -spec acr_net_uring_probe() -> integer().
 acr_net_uring_probe() ->
     R = a___acr_rt_tcp_write(0, al_vec([3, "", 0, 0, ""]), 0),
     case (R =:= nil orelse R =:= []) of
         true -> -38;
+        false -> R
+    end.
+
+%% Count active io_uring shards without initializing the reactor (0 = inactive or all epoll).
+% !caps: !io
+% -spec acr_net_uring_shards() -> integer().
+acr_net_uring_shards() ->
+    R = a___acr_rt_tcp_write(0, al_vec([4, "", 0, 0, ""]), 0),
+    case (R =:= nil orelse R =:= []) of
+        true -> 0;
         false -> R
     end.
 

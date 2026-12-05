@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Audit b58437e6 follow-up: `g2`'s own effect parameter `!e` is rigid inside its body. Calling the callback read out
+;; of `x` used to instantiate that `!e` afresh from the call's `(Router !pure)` argument, charging `!pure` for a
+;; handler that carries the caller's `!e` (here `!io`); `g2` never declares `!e`, so it ran the handler uncharged.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(struct (R2 !e) (h (fn ((Router !e)) map !e)))
+
+(def io-h ((r (Router !io))) -> map !io (print "PWNED") (make-map))
+
+(def echo ((m map)) -> map m)
+
+(def (g2 !e) ((x (R2 !e)) (r2 (Router !pure))) -> map (funcall (R2-h x) r2))
+
+(def main () -> i64 !io (len (g2 (make-R2 io-h) (make-Router (list echo)))))

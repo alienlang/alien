@@ -345,6 +345,14 @@
 ;; Private missing-binding marker keeps bound nil distinct from an absent global.
 (def xae-unbound-sentinel () nil)
 
+;; Rejects a trait method named outside call-head position. Wave-T9C resolves every trait call statically to its
+;; impl helper, so the compiler has no dispatcher object to pass around and rejects the bare name; the evaluator's
+;; internal dispatcher binding must not make a first-class trait method work here but not when compiled.
+(def- xae-chk-not-trait-value ((sym sym) v)
+  (if (eq (at (funcall v) 0) 'xae-trait-disp)
+    (xae-raise (cat "Unbound variable: " (str sym)))
+    v))
+
 ;; Resolves lexical and global bindings before falling back to the unbound t/nil constants and to the
 ;; `<fn>__xat_<type>` specialization names the monomorphizer's naming contract publishes.
 (def- xae-env-lookup ((sym sym) (lenv xae-lenv) (genv vec))
@@ -1707,7 +1715,9 @@
 ;; Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
 (def- xae-eval-nt-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
-    ((symbolp expr) (values (xae-env-lookup expr lenv genv) genv))
+    ((symbolp expr)
+     (let ((v (xae-env-lookup expr lenv genv)))
+       (values (if (functionp v) (xae-chk-not-trait-value expr v) v) genv)))
     ((pairp expr)
      (if (xae-depth-limit-p d genv)
        (xae-raise "Maximum recursion depth exceeded")
@@ -2228,12 +2238,12 @@
               (ar (at desc 4))
               (n (xae-proper-list-len-loop arg-vals 0)))
          (if (not (fx= n ar))
-           (xae-raise-arity m ar n)
+           (xae-raise (cat "Type error: trait method " m " expects " (str ar) " arguments"))
            (let* ((smap (xae-genv-structs genv))
                   (ty (xae-trait-val-tyname (nth self arg-vals) smap))
                   (impl (xae-lookup-impl tr ty smap)))
              (if (null impl)
-               (xae-raise (cat "Type error: no impl of trait " tr " for type " ty
+               (xae-raise (cat "Type error: type " ty " does not implement trait " tr
                                " (calling trait method " m ")"))
                (let ((fn (if (null (get impl (sym m)))
                            nil
@@ -2241,7 +2251,8 @@
                  (if (not (functionp fn))
                    (xae-raise (cat "Type error: impl of trait " tr " for type " ty
                                    " defines no method " m))
-                   (xae-apply-tail-d fn arg-vals genv d))))))))
+                   (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
+                     (xae-apply-tail-d fn arg-vals genv d)))))))))
       (t (xae-raise "Not callable")))))
 
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
@@ -5073,6 +5084,47 @@
      (if (fx>= (len v) 1) (xae-trait-tag-tyname (at v 0) smap) (xae-type-name v)))
     (t (xae-type-name v))))
 
+;; Concrete type one trait method parameter demands at a dispatched call, or "" when the evaluator cannot compare
+;; it against a runtime value: the trait's own type parameter resolves to the impl target, a bare primitive or
+;; declared struct/data name stands for itself, and anything else (container, fn type, alias) is left to the
+;; ordinary parameter guard.
+(def xae-trait-param-want (pty (tp str) (ty str) smap) -> str
+  (if (or (not (symbolp pty)) (null pty))
+    ""
+    (let ((nm (string-downcase (str pty))))
+      (cond
+        ((equal nm tp) ty)
+        ((not (null (xae-lookup-alias nm smap))) "")
+        ((xae-impl-target-ok-p nm smap) nm)
+        (t "")))))
+
+;; Rejects an argument whose runtime type differs from the one the trait signature demands at a dispatched call:
+;; one argument picks the impl, and every comparable parameter must then agree with the instantiated signature.
+(def xae-trait-chk-arg-loop (ps args (tp str) (ty str) (m str) (i i64) smap) -> bool
+  (cond
+    ((or (not (pairp ps)) (not (pairp args))) t)
+    (t
+     (let* ((p (car ps))
+            (want (if (and (pairp p) (pairp (cdr p)))
+                    (xae-trait-param-want (cadr p) tp ty smap)
+                    ""))
+            (got (if (equal want "") "" (xae-trait-val-tyname (car args) smap))))
+       (if (and (not (equal want "")) (not (equal want got)))
+         (xae-raise (cat "Type error: argument " (str i) " of trait method " m
+                         " expects " want " but got " got))
+         (xae-trait-chk-arg-loop (cdr ps) (cdr args) tp ty m (fx+ i 1) smap))))))
+
+;; Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
+;; parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
+(def xae-trait-chk-arg-tys ((tr str) (m str) (ty str) arg-vals smap) -> bool
+  (let ((trec (xae-lookup-trait tr smap)))
+    (if (null trec)
+      t
+      (let ((rec (xae-trait-method-rec (at trec 2) m)))
+        (if (null rec)
+          t
+          (xae-trait-chk-arg-loop (at rec 1) arg-vals (at trec 1) ty m 1 smap))))))
+
 ;; Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
 ;; still honouring lexical shadowing (a let/param binding of the name is found before this global).
 (def xae-make-trait-disp ((tr str) (m str) (self i64) (ar i64)) -> xae-callable
@@ -5081,18 +5133,23 @@
 
 ;; Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam).
 (def xae-parse-trait-hdr (hdr smap)
-  (if (or (not (pairp hdr)) (not (fx= (xae-proper-list-len-loop hdr 0) 2))
-          (not (symbolp (car hdr))) (null (car hdr))
-          (not (symbolp (cadr hdr))) (null (cadr hdr)))
+  (if (or (not (pairp hdr)) (not (xae-proper-list-p hdr))
+          (not (symbolp (car hdr))) (null (car hdr)))
     (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
     (let* ((raw (str (car hdr)))
            (low (string-downcase raw))
-           (tplow (string-downcase (str (cadr hdr)))))
+           (one (and (fx= (xae-proper-list-len-loop hdr 0) 2)
+                     (symbolp (cadr hdr)) (not (null (cadr hdr)))))
+           (tplow (if one (string-downcase (str (cadr hdr))) "")))
       (cond
+        ((not one)
+         (xae-raise (cat "Trait error: trait " low " expects exactly 1 type parameter")))
+        ((xae-sym-bang-p (cadr hdr))
+         (xae-raise (cat "Trait error: effect parameters are not supported in the header of trait " low)))
+        ((xae-known-type-sym-p (cadr hdr))
+         (xae-raise (cat "Trait error: invalid type parameter " tplow " in trait " low)))
         ((or (xae-sym-bang-p (car hdr)) (xae-known-type-sym-p (car hdr)) (fx>= (string-find raw "/" 0) 0))
          (xae-raise (cat "Trait error: invalid trait name " low)))
-        ((or (xae-sym-bang-p (cadr hdr)) (xae-known-type-sym-p (cadr hdr)))
-         (xae-raise (cat "Trait error: invalid type parameter " tplow " in trait " low)))
         ((not (null (xae-lookup-trait low smap)))
          (xae-raise (cat "Trait error: duplicate trait " low)))
         ((or (not (null (get smap (sym (cat "__stype:" low)))))
@@ -5121,7 +5178,7 @@
      (let ((p (car ps)))
        (if (or (not (pairp p)) (not (fx= (xae-proper-list-len-loop p 0) 2))
                (not (symbolp (car p))) (null (car p)))
-         (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires typed (name type) parameters"))
+         (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires typed parameters ((x a) ...)"))
          (progn
            (xae-validate-and-expand-ret-type (cadr p) smap tpset (map))
            (xae-trait-chk-params (cdr ps) mlow tname smap tpset)))))))
@@ -5130,13 +5187,13 @@
 ;; rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
 (def xae-parse-trait-method (msig (tname str) (tp str) seen smap)
   (let ((n (xae-proper-list-len-loop msig 0)))
-    (if (or (fx< n 4) (fx> n 5) (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
+    (if (or (fx> n 5) (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
       (xae-raise (cat "Trait error: malformed method signature in trait " tname))
       (let* ((mraw (str (car msig)))
              (mlow (string-downcase mraw))
-             (params (cadr msig))
-             (arrow (nth 2 msig))
-             (ret (nth 3 msig))
+             (params (if (fx>= n 2) (cadr msig) nil))
+             (arrow (if (fx>= n 3) (nth 2 msig) nil))
+             (ret (if (fx>= n 4) (nth 3 msig) nil))
              (eff (if (fx= n 5) (nth 4 msig) nil))
              (tpset (xae-tparam-set (list tp) (map)))
              (owner (xae-trait-of-method mlow smap)))
@@ -5147,9 +5204,9 @@
            (xae-raise (cat "Trait error: duplicate method " mlow " in trait " tname)))
           ((not (null owner))
            (xae-raise (cat "Trait error: method " mlow " of trait " tname
-                           " is already declared by trait " owner)))
-          ((or (not (symbolp arrow)) (not (equal (string-downcase (str arrow)) "->")))
-           (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires a -> return type")))
+                           " collides with trait " owner)))
+          ((or (fx< n 4) (not (symbolp arrow)) (not (equal (string-downcase (str arrow)) "->")))
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname " must declare a return type")))
           ((fx< (xae-proper-list-len-loop params 0) 1)
            (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires at least 1 parameter")))
           (t
@@ -5161,7 +5218,7 @@
                   (self (xae-trait-self-idx params tp 0)))
              (if (fx< self 0)
                (xae-raise (cat "Trait error: method " mlow " of trait " tname
-                               " has no parameter of type " tp))
+                               " must take a parameter of type " tp))
                (vec mlow params ret eff self (xae-proper-list-len-loop params 0))))))))))
 
 ;; Parses every method signature of a trait declaration in order, threading the duplicate-name set.
@@ -5269,16 +5326,18 @@
   (let ((n (xae-proper-list-len-loop params 0)))
     (if (fx= n (at rec 5))
       t
-      (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty " takes "
-                      (str n) " parameters, trait declares " (str (at rec 5)))))))
+      (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty
+                      " has the wrong parameter count (takes " (str n)
+                      ", trait declares " (str (at rec 5)) ")")))))
 
 ;; Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
-;; to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree).
-(def xae-impl-chk-type (actual expected (what str) (tname str) (ty str) (tp str) tysym smap)
+;; to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
+;; the offending position and `verb` carries the compiler's wording for it.
+(def xae-impl-chk-type (actual expected (pre str) (verb str) (tname str) (ty str) (tp str) tysym smap)
   (let ((want (xae-subst-tparam expected tp tysym)))
     (if (equal (xae-norm-type want (map) smap) (xae-norm-type actual (map) smap))
       t
-      (xae-raise (cat "Impl error: " what " of trait " tname " for " ty " must be "
+      (xae-raise (cat "Impl error: " pre " of trait " tname " for " ty " " verb " "
                       (xae-format-sexp want) ", got " (xae-format-sexp actual))))))
 
 ;; Checks each parameter type of an impl method against the substituted trait signature in declaration order.
@@ -5288,12 +5347,12 @@
     ((or (not (pairp (car ps))) (not (fx= (xae-proper-list-len-loop (car ps) 0) 2))
          (not (symbolp (car (car ps)))) (null (car (car ps))))
      (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty
-                     " requires typed (name type) parameters")))
+                     " requires typed parameters")))
     (t
      (progn
        (xae-impl-chk-type (cadr (car ps)) (cadr (car sigs))
          (cat "parameter " (string-downcase (str (car (car ps)))) " of method " mlow)
-         tname ty tp tysym smap)
+         "must have type" tname ty tp tysym smap)
        (xae-impl-chk-param-types (cdr ps) (cdr sigs) mlow tname ty tp tysym smap)))))
 
 ;; Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
@@ -5320,10 +5379,12 @@
           (t
            (let* ((smap (xae-genv-structs genv))
                   (ret (cadr after))
-                  (body (xae-split-defun-cap (cddr after) (map)))
+                  (rem (xae-split-defun-cap (cddr after) (map)))
+                  (cinfo (xae-split-contracts-loop rem nil nil nil))
+                  (body (at cinfo 3))
                   (_ar (xae-impl-chk-arity params rec mlow tname ty))
                   (_pt (xae-impl-chk-param-types params (at rec 1) mlow tname ty tp tysym smap))
-                  (_rt (xae-impl-chk-type ret (at rec 2) (cat "return type of method " mlow)
+                  (_rt (xae-impl-chk-type ret (at rec 2) (cat "method " mlow) "must return"
                          tname ty tp tysym smap))
                   (_ec (if (xae-eff-same-p (xae-defun-cap-spec (cddr after)) (at rec 3))
                          t
@@ -5334,8 +5395,14 @@
                          (xae-raise (cat "Impl error: method " mlow " of trait " tname
                                          " cannot take &rest parameters"))
                          t))
-                  (_bv (xae-validate-exprs-types body smap (map) (map))))
-             (xae-make-clo-tr (at pinfo 0) body nil genv mlow (at pinfo 1) nil nil
+                  (reqs (append (at pinfo 1) (at cinfo 0)))
+                  (ens (at cinfo 1))
+                  (decs (at cinfo 2))
+                  (_bv (xae-validate-exprs-types body smap (map) (map)))
+                  (_qv (xae-validate-exprs-types reqs smap (map) (map)))
+                  (_ev (xae-validate-exprs-types ens smap (map) (map)))
+                  (_dv (xae-validate-exprs-types decs smap (map) (map))))
+             (xae-make-clo-tr (at pinfo 0) body nil genv mlow reqs ens decs
                (xae-opt-pts (xae-params-ptypes params (map) smap))
                (xae-ret-marker ret (map) smap) -1))))))))
 
@@ -5355,7 +5422,7 @@
          ((equal mnm "")
           (xae-raise (cat "Impl error: malformed method clause in impl of trait " tname " for " ty)))
          ((null rec)
-          (xae-raise (cat "Impl error: " mnm " is not a method of trait " tname)))
+          (xae-raise (cat "Impl error: trait " tname " has no method " mnm)))
          ((has acc (sym mnm))
           (xae-raise (cat "Impl error: duplicate method " mnm " in impl of trait " tname " for " ty)))
          (t
@@ -5378,18 +5445,20 @@
 (def xae-eval-impl (args genv)
   (if (or (not (pairp args)) (not (xae-proper-list-p args))
           (not (pairp (car args))) (not (fx= (xae-proper-list-len-loop (car args) 0) 2))
-          (not (symbolp (car (car args)))) (null (car (car args)))
-          (not (symbolp (cadr (car args)))) (null (cadr (car args))))
+          (not (symbolp (car (car args)))) (null (car (car args))))
     (xae-raise "Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
     (let* ((smap (xae-genv-structs genv))
            (tname (string-downcase (str (car (car args)))))
            (tysym (cadr (car args)))
-           (ty (string-downcase (str tysym)))
+           (tyok (and (symbolp tysym) (not (null tysym))))
+           (ty (if tyok (string-downcase (str tysym)) ""))
            (trec (xae-lookup-trait tname smap)))
       (cond
         ((null trec) (xae-raise (cat "Impl error: unknown trait " tname)))
+        ((not tyok)
+         (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp tysym) " for trait " tname)))
         ((not (xae-impl-target-ok-p ty smap))
-         (xae-raise (cat "Impl error: " ty " is not a primitive, struct, or data type")))
+         (xae-raise (cat "Impl error: invalid target type " ty " for trait " tname)))
         ((not (null (xae-lookup-impl tname ty smap)))
          (xae-raise (cat "Impl error: duplicate impl of trait " tname " for " ty)))
         ((not (pairp (cdr args)))
@@ -5424,28 +5493,29 @@
         (if (null names) acc (cons (list (car c) (cdr c) names) acc))))))
 
 ;; Rejects a constrained generic header naming a trait that is not declared.
-(def xae-validate-constraint-traits (traits (tp str) smap)
+(def xae-validate-constraint-traits (traits (tp str) (fname str) smap)
   (cond
     ((not (pairp traits)) t)
     ((null (xae-lookup-trait (car traits) smap))
-     (xae-raise (cat "Type error: unknown trait " (car traits) " constraining type parameter " tp)))
-    (t (xae-validate-constraint-traits (cdr traits) tp smap))))
+     (xae-raise (cat "Type error: unknown trait " (car traits)
+                     " in constraint on type parameter " tp " of " fname)))
+    (t (xae-validate-constraint-traits (cdr traits) tp fname smap))))
 
 ;; Validates every trait constraint of a def/defun header against the declared traits.
-(def xae-validate-constraints (cs smap)
+(def xae-validate-constraints (cs (fname str) smap)
   (if (not (pairp cs))
     t
     (progn
-      (xae-validate-constraint-traits (cdr (car cs)) (car (car cs)) smap)
-      (xae-validate-constraints (cdr cs) smap))))
+      (xae-validate-constraint-traits (cdr (car cs)) (car (car cs)) fname smap)
+      (xae-validate-constraints (cdr cs) fname smap))))
 
 ;; Rejects a constrained generic call whose concrete type implements none of the required traits.
 (def xae-tcon-chk-traits (traits (tp str) (ty str) smap)
   (cond
     ((not (pairp traits)) t)
     ((null (xae-lookup-impl (car traits) ty smap))
-     (xae-raise (cat "Type error: " ty " does not implement trait " (car traits)
-                     " required by type parameter " tp)))
+     (xae-raise (cat "Type error: type " ty " does not implement trait " (car traits)
+                     " (required by type parameter " tp ")")))
     (t (xae-tcon-chk-traits (cdr traits) tp ty smap))))
 
 ;; Resolves the single concrete type a constrained type parameter is bound to in this call, rejecting a call that
@@ -5536,8 +5606,8 @@
     (let* ((a (car args))
            (ent (if (and (symbolp a) (not (null a))) (get pmap (string-downcase (str a))) nil)))
       (if (and (not (null ent)) (null (xae-tcon-has-trait-p tr (cdr ent))))
-        (xae-raise (cat "Type error: unconstrained trait call " hn ": type parameter " (car ent)
-                        " is not constrained by trait " tr))
+        (xae-raise (cat "Type error: type parameter " (car ent)
+                        " lacks required trait constraint " tr))
         (xae-tcall-chk-args (cdr args) hn tr pmap)))))
 
 ;; Audits one call head: only a registered trait method can make its arguments an unconstrained trait call.
@@ -5715,39 +5785,125 @@
          (xae-raise (cat "Type error: cannot infer type argument " tp
                          " of constrained generic " hn)))))))
 
-;; Audits one call head: only a registered constrained generic constrains its arguments, and only a call written
-;; with exactly its declared arity is a direct call site (a macro such as ->> supplies arguments later, and the
-;; compiler audits the expansion, so a shorter or longer form is left to the ordinary arity check).
-(def xae-xat-audit-call ((hn str) args smap)
-  (let ((cns (get smap (sym (cat "__xat_gcons:" hn)))))
-    (if (null cns)
-      t
-      (let ((ps (get smap (sym (cat "__xat_gparams:" hn)))))
-        (if (fx= (xae-proper-list-len-loop ps 0) (xae-proper-list-len-loop args 0))
-          (xae-xat-chk-cons cns ps args hn smap)
-          t)))))
+;; Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
+;; constrained generic's name is never audited as a call to it.
+(def xae-xat-shadow-let (bnds sh)
+  (if (not (pairp bnds))
+    sh
+    (let ((b (car bnds)))
+      (xae-xat-shadow-let (cdr bnds)
+        (cond
+          ((not (pairp b)) sh)
+          ((and (symbolp (car b)) (not (null (car b)))) (put sh (string-downcase (str (car b))) t))
+          ((and (pairp (car b)) (symbolp (car (car b))) (not (null (car (car b)))))
+           (put sh (string-downcase (str (car (car b)))) t))
+          (t sh))))))
 
-;; Walks one body form for calls to constrained generics, leaving quoted data alone.
-(def xae-xat-audit-form (f smap)
+;; Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
+(def xae-xat-shadow-params (ps sh)
+  (if (not (pairp ps))
+    sh
+    (let ((p (car ps)))
+      (xae-xat-shadow-params (cdr ps)
+        (cond
+          ((and (symbolp p) (not (null p))) (put sh (string-downcase (str p)) t))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p))))
+           (put sh (string-downcase (str (car p))) t))
+          (t sh))))))
+
+;; Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
+;; count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
+(def xae-xat-audit-call ((hn str) args (adj i64) sh smap)
+  (if (has sh hn)
+    t
+    (let ((cns (get smap (sym (cat "__xat_gcons:" hn)))))
+      (if (null cns)
+        t
+        (let* ((ps (get smap (sym (cat "__xat_gparams:" hn))))
+               (declared (xae-proper-list-len-loop ps 0))
+               (got (xae-proper-list-len-loop args 0)))
+          (cond
+            ((not (fx= (fx- declared adj) got))
+             (xae-raise (cat "Type error: constrained generic " hn " expects "
+                             (str declared) " arguments")))
+            ((fx= adj 0) (xae-xat-chk-cons cns ps args hn smap))
+            (t t)))))))
+
+;; Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument.
+(def xae-xat-audit-thread (steps sh smap)
+  (if (not (pairp steps))
+    t
+    (let ((s (car steps)))
+      (progn
+        (if (and (pairp s) (xae-proper-list-p s) (symbolp (car s)) (not (null (car s))))
+          (let ((hn (string-downcase (str (car s)))))
+            (if (or (equal hn "quote") (equal hn "quasiquote"))
+              t
+              (progn
+                (xae-xat-audit-call hn (cdr s) 1 sh smap)
+                (xae-xat-audit-l (cdr s) sh smap))))
+          (xae-xat-audit-form s sh smap))
+        (xae-xat-audit-thread (cdr steps) sh smap)))))
+
+;; Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
+;; alone, so literal data is never mistaken for a call.
+(def xae-xat-audit-clauses (cls sh smap)
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (pairp (car cls)) (xae-xat-audit-l (cdr (car cls)) sh smap) t)
+      (xae-xat-audit-clauses (cdr cls) sh smap))))
+
+;; Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
+;; expression positions, so they are skipped rather than audited as calls.
+(def xae-xat-audit-form (f sh smap)
   (cond
     ((not (pairp f)) t)
     ((not (xae-proper-list-p f)) t)
-    ((not (and (symbolp (car f)) (not (null (car f))))) (xae-xat-audit-l f smap))
+    ((not (and (symbolp (car f)) (not (null (car f))))) (xae-xat-audit-l f sh smap))
     (t
-     (let ((hn (string-downcase (str (car f)))))
-       (if (or (equal hn "quote") (equal hn "quasiquote"))
-         t
-         (progn
-           (xae-xat-audit-call hn (cdr f) smap)
-           (xae-xat-audit-l (cdr f) smap)))))))
+     (let ((hn (string-downcase (str (car f))))
+           (rest (cdr f)))
+       (cond
+         ((or (equal hn "quote") (equal hn "quasiquote")) t)
+         ((or (equal hn "match") (equal hn "recv-match"))
+          (if (pairp rest)
+            (progn
+              (xae-xat-audit-form (car rest) sh smap)
+              (xae-xat-audit-clauses (cdr rest) sh smap))
+            t))
+         ((equal hn "case")
+          (if (pairp rest)
+            (progn
+              (xae-xat-audit-form (car rest) sh smap)
+              (xae-xat-audit-clauses (cdr rest) sh smap))
+            t))
+         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+          (let ((sh2 (xae-xat-shadow-let (if (pairp rest) (car rest) nil) sh)))
+            (progn
+              (xae-xat-audit-clauses (if (pairp rest) (car rest) nil) sh2 smap)
+              (xae-xat-audit-l (cdr rest) sh2 smap))))
+         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
+          (xae-xat-audit-l (cdr rest)
+            (xae-xat-shadow-params (if (pairp rest) (car rest) nil) sh) smap))
+         ((equal hn "->>")
+          (if (pairp rest)
+            (progn
+              (xae-xat-audit-form (car rest) sh smap)
+              (xae-xat-audit-thread (cdr rest) sh smap))
+            t))
+         (t
+          (progn
+            (xae-xat-audit-call hn rest 0 sh smap)
+            (xae-xat-audit-l rest sh smap))))))))
 
-;; Walks a list of forms for constrained generic calls.
-(def xae-xat-audit-l (fs smap)
+;; Walks a list of expression forms for constrained generic calls.
+(def xae-xat-audit-l (fs sh smap)
   (if (not (pairp fs))
     t
     (progn
-      (xae-xat-audit-form (car fs) smap)
-      (xae-xat-audit-l (cdr fs) smap))))
+      (xae-xat-audit-form (car fs) sh smap)
+      (xae-xat-audit-l (cdr fs) sh smap))))
 
 ;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
 (def xae-xat-depth-cap () 16)
@@ -5800,7 +5956,9 @@
          (gen (not (null cns)))
          (need (or gen (not (null (get smap '__xat_any_gen)))))
          (heads (if need (xae-xat-heads-all body) nil))
-         (_au (if (null (get smap '__xat_any_gen)) t (xae-xat-audit-l body smap)))
+         (_au (if (null (get smap '__xat_any_gen))
+                t
+                (xae-xat-audit-l body (xae-xat-shadow-params params (map)) smap)))
          (_dc (if need (xae-xat-roots heads (map) smap nil) t))
          (s1 (if has-ret smap (xae-xat-put smap (cat "__xat_noret:" low) t)))
          (s2 (if (not gen)
@@ -6459,7 +6617,7 @@
               (smap (xae-genv-structs genv))
               (_trm (xae-chk-not-trait-method fname smap))
               (cns (at hinfo 5))
-              (_cns (xae-validate-constraints cns smap))
+              (_cns (xae-validate-constraints cns (str fname) smap))
               (tpset (if (pairp (car args)) (at hinfo 2) (get-or smap '__all_tparams (map))))
               (effset (at hinfo 4))
               (pinfo (xae-parse-params-with-reqs (cadr args) "defun" smap tpset effset))
@@ -6792,7 +6950,9 @@
 ;; Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
 (def- xae-eval-raw-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
-    ((symbolp expr) (values (xae-env-lookup expr lenv genv) genv))
+    ((symbolp expr)
+     (let ((v (xae-env-lookup expr lenv genv)))
+       (values (if (functionp v) (xae-chk-not-trait-value expr v) v) genv)))
     ((not (pairp expr)) (values expr genv))
     (t
      (let ((hd (car expr))
@@ -8331,7 +8491,7 @@
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((or (equal hn "trait") (equal hn "impl"))
-             (xae-raise (cat "Module error: " hn " must be declared at top level, not inside module " mname)))
+             (xae-raise "Trait error: trait and impl declarations must appear outside (module ...)"))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (if (not (pairp (cdr f)))
                (xae-raise (cat "Module error: invalid struct in module " mname))
@@ -10754,10 +10914,20 @@
            (xae-pv-param-list-p (cdr ps))
            nil)))))
 
+;; Fails closed when user source defines a name inside the `__xat_` namespace the trait lowering owns: such a
+;; definition would silently take the place of a generated impl helper or specialization. Calls stay legal.
+(def xae-pv-chk-xat-name ((s str)) -> bool
+  (let ((low (string-downcase s)))
+    (if (fx>= (string-find low "__xat_" 0) 0)
+      (xae-raise (cat "Trait error: forbidden internal compiler name " low
+                      ": the __xat_ prefix is reserved for trait lowering"))
+      t)))
+
 ;; Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
 ;; a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
 (def xae-pv-def-form (args)
-  (let ((fn (if (pairp args) (xae-def-hdr-name (car args)) nil)))
+  (let* ((fn (if (pairp args) (xae-def-hdr-name (car args)) nil))
+         (_x (if (null fn) t (xae-pv-chk-xat-name (str fn)))))
     (if (and (not (null fn)) (pairp (cdr args)) (xae-pv-param-list-p (nth 1 args)))
       (let* ((_f (if (xae-pv-bad-bind-p (str fn) nil) (xae-pv-forbid (str fn)) t))
              (_tp (if (pairp (car args)) (xae-pv-decl-list (cdr (car args))) t))
@@ -16289,11 +16459,107 @@
       2 (xae-make-env))
     (xae-assert-err-msg "t9c-xat-prefix-def-rejected"
       "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)"
-      "Reserved internal name" (xae-make-env))
+      "forbidden internal compiler name __xat_impl_ord_i64_cmp" (xae-make-env))
     (xae-assert-err-msg "t9c-xat-prefix-defun-local-rejected"
-      "(defun-local __xat_helper (x) x)" "Reserved internal name" (xae-make-env))
+      "(defun-local __xat_helper (x) x)" "forbidden internal compiler name __xat_helper" (xae-make-env))
     (xae-assert-err-msg "t9c-xat-prefix-private-def-rejected"
-      "(def- __xat_max_of__xat_i64 (x) x)" "Reserved internal name" (xae-make-env))
+      "(def- __xat_max_of__xat_i64 (x) x)" "forbidden internal compiler name __xat_max_of__xat_i64"
+      (xae-make-env))
+    (xae-assert-err-msg "t9c-xat-infix-spec-name-def-rejected"
+      "(def max-of__xat_i64 ((x i64) (y i64)) -> i64 777)"
+      "forbidden internal compiler name max-of__xat_i64" (xae-make-env))
+    (xae-assert-err-msg "t9c-dispatch-arg-type-mismatch"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))
+       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 0))
+       (cmp 1 \"a\")"
+      "Type error: argument 2 of trait method cmp expects i64 but got str" (xae-make-env))
+    (xae-assert-err-msg "t9c-dispatch-arity-mismatch"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))
+       (cmp 1)"
+      "Type error: trait method cmp expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t9c-generic-call-arity-mismatch"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (max-of 1))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t9c-container-impl-target-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 0))"
+      "Impl error: invalid target type" (xae-make-env))
+    (xae-assert-err-msg "t9c-trait-method-not-first-class"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (funcall cmp 9 2)"
+      "Unbound variable: cmp" (xae-make-env))
+    (xae-assert-run "t9c-trait-method-name-stays-shadowable"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (let ((cmp (lambda (a b) 42))) (funcall cmp 1 2))"
+      42 (xae-make-env))
+    (xae-assert-run "t9c-impl-method-accepts-contracts"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64)
+         (def cmp ((x i64) (y i64)) -> i64
+           (requires (>= x 0))
+           (ensures (>= result 0))
+           (- x y)))
+       (cmp 9 2)"
+      7 (xae-make-env))
+    (xae-assert-run "t9c-impl-method-contracts-checked"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64)
+         (def cmp ((x i64) (y i64)) -> i64
+           (requires (>= x 0))
+           (ensures (>= result 0))
+           (- x y)))
+       (cmp 9 2)"
+      7 (xae-make-env-ct))
+    (xae-assert-err-msg "t9c-impl-method-ensures-violation-caught"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64)
+         (def cmp ((x i64) (y i64)) -> i64
+           (ensures (>= result 0))
+           (- x y)))
+       (cmp 2 9)"
+      "Contract violation (ensures) in cmp" (xae-make-env-ct))
+    (xae-assert-err-msg "t9c-impl-method-requires-violation-caught"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64)
+         (def cmp ((x i64) (y i64)) -> i64
+           (requires (>= x 0))
+           (- x y)))
+       (cmp -5 2)"
+      "Contract violation (requires) in cmp" (xae-make-env-ct))
+    (xae-assert-run "t9c-generic-name-shadowed-by-let"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (let ((max-of 42)) max-of))
+       (go)"
+      42 (xae-make-env))
+    (xae-assert-run "t9c-generic-call-threaded-arity"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (->> (max-of 1 9) (+ 1)))
+       (go)"
+      10 (xae-make-env))
+    (xae-assert-err-msg "t9c-generic-call-short-threaded-step"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (if nil (->> 7 (max-of)) 5))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t9c-dispatch-concrete-arg-type-mismatch"
+      "(trait (Mk a) (mk ((n i64) (x a)) -> i64))
+       (impl (Mk str) (def mk ((n i64) (x str)) -> i64 (+ n (len x))))
+       (mk \"oops\" \"s\")"
+      "Type error: argument 1 of trait method mk expects i64 but got str" (xae-make-env))
     (xae-assert-run "t9c-impl-helper-and-specialization-names"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))

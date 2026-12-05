@@ -1391,12 +1391,186 @@
         ((equal nm "__xa_arch_x64_air") (xa-jit-host-kind (cdr symalist) t))
         (t (xa-jit-host-kind (cdr symalist) air-x64-p))))))
 
+;; Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
+;; shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
+;; (`xa-air-std-roots`), since lowering may call them by label; a root the program does not define is ignored.
+(def xa-jit-aln-std-roots (mod uforms)
+  (let ((aot (xa-air-std-roots nil (xa-air-needed-hook-mask uforms nil nil) (xa-cmod-trace-fn mod))))
+    (cons "xa-std-proper-list-p"
+      (cons "xa-std-parse-lisp"
+        (cons "xa-std-format-sexp"
+          (cons "xa-std-format-program"
+            (cons "xa-std-sort-keys"
+              (cons "xa-std-f64-parse" aot))))))))
+
+;; Restrict a fully checked JIT module to the functions reachable from `entry`, the top-level forms and the stdlib
+;; roots (BFS over the call graph, as AIR builds shake); lowering and codegen then see only the kept functions.
+(def xa-jit-aln-demand-shake (mod uforms entry)
+  (let ((r0 (xa-shake-seed-names (xa-jit-aln-std-roots mod uforms) (xa-cmod-xcmfuns mod) nil nil)))
+    (xa-shake-mod-finish mod (list entry) r0)))
+
+;; True when the module declares an `extern-c` or `export-c` binding. The x86-64 JIT host links no FFI runtime, so such
+;; a unit keeps the whole-program compile and fails exactly as it does, unreachable FFI calls included.
+(def xa-jit-aln-ffi-p (mod)
+  (let ((ffi (xa-cmod-ffi mod)))
+    (and (pairp ffi) (or (not (null (car ffi))) (not (null (cdr ffi)))))))
+
+;; Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
+;; else `need` extended with the name of every `call.rt` runtime target.
+(def xa-jit-aln-scan-insts (insts i n need)
+  (if (fx>= i n)
+    need
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-inst-op ins)))
+      (cond
+        ((or (equal op "call.ext") (equal op "call.ext.raw")) nil)
+        ((equal op "call.rt")
+         (let* ((a0 (car (xa-air-inst-args ins)))
+                (nm (if (and (pairp a0) (eq (car a0) 'imm-sym)) (nth 1 a0) nil)))
+           (xa-jit-aln-scan-insts insts (fx+ i 1) n
+             (if (and (stringp nm) (not (has need nm))) (put need nm t) need))))
+        (t (xa-jit-aln-scan-insts insts (fx+ i 1) n need))))))
+
+;; Scan blocks `i..n-1` of one AIR function with `xa-jit-aln-scan-insts` (nil stays nil).
+(def xa-jit-aln-scan-blks (blks i n need)
+  (cond
+    ((null need) nil)
+    ((fx>= i n) need)
+    (t
+     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+       (xa-jit-aln-scan-blks blks (fx+ i 1) n (xa-jit-aln-scan-insts insts 0 (xa-air-v-ninsts insts) need))))))
+
+;; Scan every function of a lowered AIR module: the set of `call.rt` target names, or nil on an FFI call.
+(def xa-jit-aln-scan-fns (fns need)
+  (cond
+    ((null need) nil)
+    ((null fns) need)
+    (t
+     (let ((blks (xa-air-fn-blocks (car fns))))
+       (xa-jit-aln-scan-fns (cdr fns) (xa-jit-aln-scan-blks blks 0 (xa-air-v-nblks blks) need))))))
+
+;; `vec` or `map` when quoted datum `qv` is a cons headed by the `__xa_vec_lit` / `__xa_map_lit` literal tag that
+;; `xa-init-build-qval` decodes, else nil.
+(def xa-jit-aln-qtag (qv)
+  (if (and (pairp qv) (symbolp (car qv)))
+    (let ((s (str (car qv))))
+      (cond
+        ((equal s "__xa_vec_lit") 'vec)
+        ((equal s "__xa_map_lit") 'map)
+        (t nil)))
+    nil))
+
+;; Push the elements of a quoted list spine and its tail onto `stk`, stopping like `xa-qpair-split` at a cell headed
+;; by a literal tag (the init builder decodes that tail as a vector or map literal).
+(def xa-jit-aln-qspine (xs stk)
+  (cond
+    ((not (pairp xs)) (cons xs stk))
+    ((not (null (xa-jit-aln-qtag xs))) (cons xs stk))
+    (t (xa-jit-aln-qspine (cdr xs) (cons (car xs) stk)))))
+
+;; Push the entries of a quoted map literal's pair list onto `stk`, or `bad` unless it is a proper list whose every
+;; entry builds a cons (`rt_b_map_from_pairs` raises "Expected pair" at JIT init on anything else; conservative).
+(def xa-jit-aln-qmap-entries (pairs stk)
+  (cond
+    ((null pairs) stk)
+    ((not (pairp pairs)) 'bad)
+    ((or (not (pairp (car pairs))) (not (null (xa-jit-aln-qtag (car pairs))))) 'bad)
+    (t (xa-jit-aln-qmap-entries (cdr pairs) (cons (car pairs) stk)))))
+
+;; True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
+;; error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
+;; whose entries are conses. Anything else is reported unsafe.
+(def xa-jit-aln-qv-ok-p (stk)
+  (if (null stk)
+    t
+    (let ((qv (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((or (null qv) (numberp qv) (stringp qv) (symbolp qv) (f64p qv)) (xa-jit-aln-qv-ok-p rest))
+        ((not (pairp qv)) nil)
+        (t
+         (case (xa-jit-aln-qtag qv)
+           (vec (if (fx< (xa-chk-plen (cdr qv) 0) 0) nil (xa-jit-aln-qv-ok-p (xa-append-fast (cdr qv) rest))))
+           (map
+            (let ((s2 (xa-jit-aln-qmap-entries (cdr qv) rest)))
+              (if (eq s2 'bad) nil (xa-jit-aln-qv-ok-p s2))))
+           (else (xa-jit-aln-qv-ok-p (xa-jit-aln-qspine qv rest)))))))))
+
+;; True when elements `i..n-1` of a typed-vector data payload are all fixnums.
+(def xa-jit-aln-tvec-loop (v i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((x (vec-ref v i))) (and (numberp x) (xa-fixnum-fits x))) (xa-jit-aln-tvec-loop v (fx+ i 1) n))
+    (t nil)))
+
+;; True when every data item of a lowered module (`(label kind payload)`) is one the x86-64 backend emits and the JIT
+;; init builds without error: quoted pair/vector/map literals pass `xa-jit-aln-qv-ok-p`, typed-vector payloads are nil
+;; or vectors of fixnums, and other kinds never fail.
+(def xa-jit-aln-data-ok-p (items)
+  (if (null items)
+    t
+    (let* ((it (car items))
+           (kind (nth 1 it))
+           (payload (nth 2 it))
+           (ok (cond
+                 ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
+                  (xa-jit-aln-qv-ok-p (list (xa-be-x64-norm-qval payload))))
+                 ((or (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec"))
+                  (or (null payload) (and (vecp payload) (xa-jit-aln-tvec-loop payload 0 (vec-len payload)))))
+                 (t t))))
+      (if ok (xa-jit-aln-data-ok-p (cdr items)) nil))))
+
+;; True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
+;; an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
+;; reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+(def xa-jit-aln-whole-p (hmod symalist)
+  (let ((need (xa-jit-aln-scan-fns (xa-air-mod-funcs hmod) (map))))
+    (cond
+      ((null need) t)
+      ((not (xa-jit-aln-data-ok-p (xa-air-mod-data hmod))) t)
+      ((fx= (map-len need) 0) nil)
+      (t (not (fx= (map-len (xa-be-x64-jit-ext-need symalist need (map))) (map-len need)))))))
+
+;; Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
+;; the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
+;; every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
+;; lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
+;; the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
+;; codegen, optimized, register-allocated and JIT-compiled.
+(def xa-jit-aln-compile-x64 (forms symalist jitvbase entry) (!jit !io !try)
+  (let* ((fr (xa-be-x64-jit-frontend forms))
+         (full (car fr))
+         (kept (xa-jit-aln-demand-shake full (cdr fr) entry)))
+    (cond
+      ((fx= (xa-list-len (xa-cmod-xcmfunord kept)) (xa-list-len (xa-cmod-xcmfunord full)))
+       (xa-be-x64-compile-jit-from-cmod kept symalist jitvbase))
+      ((xa-jit-aln-ffi-p full) (xa-be-x64-compile-jit-from-cmod full symalist jitvbase))
+      (t
+       (let* ((lr (xa-air-l-lower-mod-cmod-opts full (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0) (list "jit" t nil)))
+              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+         (if (xa-jit-aln-whole-p hmod symalist)
+           (xa-be-x64-compile-jit-from-cmod full symalist jitvbase)
+           (xa-be-x64-compile-jit-from-cmod kept symalist jitvbase)))))))
+
 ;; W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 ;; with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 (def xa-jit-compile (forms symalist jitvbase) (!jit !io !try)
   (case (xa-jit-host-kind symalist nil)
     (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
     (air-x64 (xa-be-x64-compile-jit forms symalist jitvbase))
+    (else (error "xa-jit-compile: the JIT host runtime carries no architecture marker"))))
+
+;; W^X JIT entry `rt_w2s_jit_cli_exec` alone calls (out of band, by export name) for the top-level
+;; `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
+;; backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
+;; whole program.
+(def xa-jit-compile-demand (forms symalist jitvbase entry) (!jit !io !try)
+  (case (xa-jit-host-kind symalist nil)
+    (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
+    (air-x64
+     (if (and (stringp entry) (fx> (len entry) 0))
+       (xa-jit-aln-compile-x64 forms symalist jitvbase entry)
+       (xa-be-x64-compile-jit forms symalist jitvbase)))
     (else (error "xa-jit-compile: the JIT host runtime carries no architecture marker"))))
 
 ;; Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the

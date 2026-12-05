@@ -182,7 +182,7 @@
     (_ (error "expected live v2 state"))))
 
 ;; Build the standard set of version specs and register them in reg.
-(def- register-all-specs ((reg AppReg)) -> bool (!io !actors !try)
+(def- register-all-specs ((reg AppReg)) -> bool (!io !actors !try !dyn)
   (let* (((empty-meta (map sym str)) (map))
          (m1 (put empty-meta 'release "1.0.0"))
          (m2 (put empty-meta 'release "2.0.0"))
@@ -407,7 +407,7 @@
 ;; ============================================================================
 
 ;; Verify valid XAO7/XAO1 acceptance and fail-closed rejection of tampered/truncated/bad-SHA/arch.
-(def- run-phase-4-xao-validation ((reg AppReg) (real-xao-path (? str))) -> bool (!io !fs !actors !try)
+(def- run-phase-4-xao-validation ((reg AppReg) (real-xao-path (? str))) -> bool (!io !fs !actors !try !dyn)
   (let* (((empty-meta (map sym str)) (map))
          (xao-spec (reload/make-version-spec 'v4-xao v2-call v2-cast v2-code-change nil nil empty-meta))
          (xao-a64-spec (reload/make-version-spec 'v4-xao-a64 v2-call v2-cast v2-code-change nil nil empty-meta))
@@ -555,7 +555,7 @@
       (assert-restored-workers (cdr workers) (fx+ idx 1) canary-write))))
 
 ;; Reproduce the five-worker p1 failure in both strategies, including the full outcome vector.
-(def- regression-fleet-snapshot ((strategy sym)) -> bool (!io !actors !try)
+(def- regression-fleet-snapshot ((strategy sym)) -> bool (!io !actors !try !dyn)
   (let* (((reg AppReg) (reload/reload-registry-start))
          ((meta (map sym str)) (map))
          (v1 (reload/make-version-spec 'v1 v1-call v1-cast v1-up-only nil nil meta))
@@ -607,7 +607,7 @@
   (pure-spin n 1))
 
 ;; Give code-change and health check identical work, calibrated on this host/target.
-(def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try)
+(def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try !dyn)
   (let* (((meta (map sym str)) (map))
          (start (sys-time-ns))
          (sample (calibrated-spin 50000000))
@@ -652,7 +652,7 @@
 
 ;; Verify one operation deadline, stale queued requests, status during rollback, handler isolation,
 ;; bounded FIFO draining, explicit overflow and lease recovery after a controller exits.
-(def- regression-deadlines-and-mailbox ((reg AppReg)) -> bool (!io !actors !try)
+(def- regression-deadlines-and-mailbox ((reg AppReg)) -> bool (!io !actors !try !dyn)
   (let* ((_cycles (register-slow-spec reg))
          ((meta (map sym str)) (map))
          ((inbox (pid (reload/ReloadSrvReply str))) (self)))
@@ -1003,7 +1003,7 @@
     (if (and (vecp r) (eq (at r 0) 'ok)) (max-call-depth sink inbox (fx+ k 1)) (fx- k 1))))
 
 ;; Requests, casts and upgrade extras at the wire depth limit fail alone; the server keeps serving.
-(def- regression-wire-depth () -> bool (!io !actors !try)
+(def- regression-wire-depth () -> bool (!io !actors !try !dyn)
   (let* (((reg NestReg) (reload/reload-registry-start))
          ((meta (map sym str)) (map))
          ((inbox (pid (reload/ReloadSrvReply str))) (self))
@@ -1052,7 +1052,7 @@
 
 ;; A v2-only canary request succeeds (replay divergence is only recorded), a fleet abort runs the
 ;; version's rollback hook, a zero timeout never mutates state, and duplicate fleet pids are refused.
-(def- regression-canary-and-fleet-rules () -> bool (!io !actors !try)
+(def- regression-canary-and-fleet-rules () -> bool (!io !actors !try !dyn)
   (let* (((reg AppReg) (reload/reload-registry-start))
          ((meta (map sym str)) (map)))
     (require-ok "strict v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 strict-v1-call v1-cast v1-code-change nil nil meta)))
@@ -1102,7 +1102,7 @@
 
 ;; An expired fleet lease restores only on a definitive abort: with the registry unreachable the
 ;; decision is unknown and the staged version stays held instead of splitting the fleet.
-(def- regression-fleet-unknown-decision () -> bool (!io !actors !try)
+(def- regression-fleet-unknown-decision () -> bool (!io !actors !try !dyn)
   (let* (((meta (map sym str)) (map))
          ((reg AppReg) (reload/reload-registry-start))
          ((reg2 AppReg) (reload/reload-registry-start))
@@ -1229,7 +1229,7 @@
 ;; Backlog the version's module actor (reload-register-version spawns it first, so its local id is the
 ;; marker's plus one) from four concurrent flooders, start a call so the server waits linked to that
 ;; dispatcher, kill the server, and let the dispatcher reach the call: it spawns the worker for a dead server.
-(def- dead-server-trial () -> DeadTrial (!io !actors !try !net)
+(def- dead-server-trial () -> DeadTrial (!io !actors !try !net !dyn)
   (let* (((meta (map sym str)) (map))
          ((reg AppReg) (reload/reload-registry-start))
          ((inbox (pid (reload/ReloadSrvReply str))) (self))
@@ -1256,7 +1256,7 @@
 ;; parked until the operation deadline, and killing a server linked to the version's shared module actor
 ;; leaves that dispatcher, and so the version's other servers, running. Trials repeat (up to n) until a
 ;; dispatch landed after the kill, so a loaded host cannot make the check vacuous.
-(def- regression-dead-server-dispatch ((n i64) (late i64)) -> bool (!io !actors !try !net)
+(def- regression-dead-server-dispatch ((n i64) (late i64)) -> bool (!io !actors !try !net !dyn)
   (if (or (fx<= n 0) (fx>= late 2))
     (progn
       (assert-ok "dispatcher spawned workers for already-dead servers" (fx> late 0))
@@ -1270,7 +1270,7 @@
       (regression-dead-server-dispatch (fx- n 1) (fx+ late (if (deadtrial-late tr) 1 0))))))
 
 ;; Start a fleet while a helper stops its registry: a failed start leaves no server running.
-(def- fleet-start-round ((d i64)) -> i64 (!io !actors !try !net)
+(def- fleet-start-round ((d i64)) -> i64 (!io !actors !try !net !dyn)
   (let* (((meta (map sym str)) (map))
          ((reg AppReg) (reload/reload-registry-start))
          ((inbox (pid (reload/ReloadSrvReply str))) (self)))
@@ -1290,7 +1290,7 @@
          1)))))
 
 ;; Run rounds with staggered registry stops so some starts fail part-way.
-(def- regression-fleet-start-cleanup ((d i64) (n i64) (failed i64)) -> bool (!io !actors !try !net)
+(def- regression-fleet-start-cleanup ((d i64) (n i64) (failed i64)) -> bool (!io !actors !try !net !dyn)
   (if (fx>= d n)
     (progn
       (print (cat "  partial fleet starts cleaned up (" (str failed) "/" (str n) " rounds failed part-way or early)"))
@@ -1298,7 +1298,7 @@
     (regression-fleet-start-cleanup (fx+ d 1) n (fx+ failed (fleet-start-round d)))))
 
 ;; Run live reloading, regression probes, and artifact integrity checks.
-(def xa-cli-main () -> i64 (!io !fs !actors !try !net)
+(def xa-cli-main () -> i64 (!io !fs !actors !try !net !dyn)
   (let* ((args (cli-args))
          (real-xao (if (null args) nil (car args)))
          ((reg AppReg) (reload/reload-registry-start)))

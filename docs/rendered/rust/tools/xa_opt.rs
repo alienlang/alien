@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 832 fns, 0 structs | 75 effectful]
+// [Alien pure view (rust) | 833 fns, 0 structs | 75 effectful]
 // effects: sys-exec=25
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -343,11 +343,43 @@ pub fn xao_trait_name_p(x: Val) -> bool {
     }
 }
 
-/// Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
-/// a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+/// Validate every trait name in a constrained generic binder `(tyvar Trait1 Trait2 ...)`, rejecting
+/// non-trait names and duplicate trait bounds on the same type variable.
+// local
+fn xao_trait_names_valid_loop(xs: Val, seen: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if (!al_truthy(xao_trait_name_p(head(xs)))) {
+        None
+    } else {
+        let low = string_downcase(head(xs).to_string());
+        if seen.contains_key(low) {
+            None
+        } else {
+            xao_trait_names_valid_loop(tail(xs), map_put(seen, low, true))
+        }
+    }
+}
+
+/// Recognize a Wave-T9C constrained generic binder `(tyvar Trait1 ...)` in a def header tail; empty or
+/// 1-element lists, non-symbol members, builtin types in trait position, or duplicate trait bounds are rejected.
 pub fn xao_fn_hdr_constraint_p(x: Val) -> bool {
-    if al_truthy(xao_list_len_eq(x, 2)) {
-        (if al_truthy(xao_non_nil_sym_p(head(x))) { xao_trait_name_p(head(tail(x))) } else { None })
+    if pairp(x) {
+        if al_truthy(xao_proper_list_p(x)) {
+            if pairp(tail(x)) {
+                if al_truthy(xao_non_nil_sym_p(head(x))) {
+                    xao_trait_names_valid_loop(tail(x), HashMap::new())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -21091,55 +21123,70 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
                     if (xao_tparams_set(xao_fn_hdr_tparams(vec![sym("max-of"), vec![sym("a"), sym("ord")], vec![sym("b"), sym("show")], sym("!e")]), HashMap::new())).contains_key("a") {
                         if (xao_tparams_set(xao_fn_hdr_tparams(vec![sym("max-of"), vec![sym("a"), sym("ord")], vec![sym("b"), sym("show")], sym("!e")]), HashMap::new())).contains_key("b") {
                             if al_truthy(xao_fn_hdr_valid_p(vec![sym("mix"), sym("a"), vec![sym("b"), sym("ord")], sym("!e")])) {
-                                (
-                                    (xao_fn_hdr_tparams(vec![sym("mix"), sym("a"), vec![sym("b"), sym("ord")], sym("!e")]) == vec![sym("a"), sym("b")]) &&
-                                    (
-                                        (xao_fn_hdr_eparams(vec![sym("mix"), sym("a"), vec![sym("b"), sym("ord")], sym("!e")]) == vec![sym("!e")]) &&
-                                        (
-                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("i64")]])).is_none() &&
+                                if (xao_fn_hdr_tparams(vec![sym("mix"), sym("a"), vec![sym("b"), sym("ord")], sym("!e")]) == vec![sym("a"), sym("b")]) {
+                                    if (xao_fn_hdr_eparams(vec![sym("mix"), sym("a"), vec![sym("b"), sym("ord")], sym("!e")]) == vec![sym("!e")]) {
+                                        if al_truthy(xao_fn_hdr_valid_p(vec![sym("rel"), vec![sym("a"), sym("eq"), sym("ord")]])) {
                                             (
-                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("str")]])).is_none() &&
+                                                (xao_fn_hdr_name(vec![sym("rel"), vec![sym("a"), sym("eq"), sym("ord")], sym("!e")]) == sym("rel")) &&
                                                 (
-                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("bool")]])).is_none() &&
+                                                    (xao_fn_hdr_tparams(vec![sym("rel"), vec![sym("a"), sym("eq"), sym("ord")], sym("!e")]) == vec![sym("a")]) &&
                                                     (
-                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("vec")]])).is_none() &&
+                                                        (xao_fn_hdr_eparams(vec![sym("rel"), vec![sym("a"), sym("eq"), sym("ord")], sym("!e")]) == vec![sym("!e")]) &&
                                                         (
-                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("map")]])).is_none() &&
+                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord"), sym("ord")]])).is_none() &&
                                                             (
-                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("fn")]])).is_none() &&
+                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord"), sym("i64")]])).is_none() &&
                                                                 (
-                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("type")]])).is_none() &&
+                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord"), 7]])).is_none() &&
                                                                     (
-                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a")]])).is_none() &&
+                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("i64")]])).is_none() &&
                                                                         (
-                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord"), sym("extra")]])).is_none() &&
+                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("str")]])).is_none() &&
                                                                             (
-                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), None])).is_none() &&
+                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("bool")]])).is_none() &&
                                                                                 (
-                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), "Ord"]])).is_none() &&
+                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("vec")]])).is_none() &&
                                                                                     (
-                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), 7]])).is_none() &&
+                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("map")]])).is_none() &&
                                                                                         (
-                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![vec![sym("a")], sym("ord")]])).is_none() &&
+                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("fn")]])).is_none() &&
                                                                                             (
-                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("!e"), sym("ord")]])).is_none() &&
+                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("type")]])).is_none() &&
                                                                                                 (
-                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("!e")]])).is_none() &&
+                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a")]])).is_none() &&
                                                                                                     (
-                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![true, sym("ord")]])).is_none() &&
+                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), None])).is_none() &&
                                                                                                         (
-                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("i64"), sym("ord")]])).is_none() &&
+                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), "Ord"]])).is_none() &&
                                                                                                             (
-                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![string_to_symbol("a/b"), sym("ord")]])).is_none() &&
+                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), 7]])).is_none() &&
                                                                                                                 (
-                                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), string_to_symbol("m/Ord")]])).is_none() &&
+                                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![vec![sym("a")], sym("ord")]])).is_none() &&
                                                                                                                     (
-                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![empty_sym, sym("ord")]])).is_none() &&
+                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("!e"), sym("ord")]])).is_none() &&
                                                                                                                         (
-                                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), empty_sym]])).is_none() &&
+                                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("!e")]])).is_none() &&
                                                                                                                             (
-                                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord")], vec![sym("a"), sym("show")]])).is_none() &&
-                                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord")], sym("a")])).is_none()
+                                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![true, sym("ord")]])).is_none() &&
+                                                                                                                                (
+                                                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("i64"), sym("ord")]])).is_none() &&
+                                                                                                                                    (
+                                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![string_to_symbol("a/b"), sym("ord")]])).is_none() &&
+                                                                                                                                        (
+                                                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), string_to_symbol("m/Ord")]])).is_none() &&
+                                                                                                                                            (
+                                                                                                                                                (xao_fn_hdr_valid_p(vec![sym("f"), vec![empty_sym, sym("ord")]])).is_none() &&
+                                                                                                                                                (
+                                                                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), empty_sym]])).is_none() &&
+                                                                                                                                                    (
+                                                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord")], vec![sym("a"), sym("show")]])).is_none() &&
+                                                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), vec![sym("a"), sym("ord")], sym("a")])).is_none()
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
                                                                                                                             )
                                                                                                                         )
                                                                                                                     )
@@ -21161,9 +21208,15 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
                                                     )
                                                 )
                                             )
-                                        )
-                                    )
-                                )
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -21277,7 +21330,7 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
             vec![sym("progn"), vec![sym("fxshl"), sym("n"), 3], sym("x")]
         ]
     ], laws);
-    let r6 = xao_st_check_prog("t9c-malformed-constraint-kept", concat("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), vec![
+    let r6 = xao_st_check_prog("t9c-malformed-constraint-kept", concat("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup-tr (a Ord Ord)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), vec![
         vec![
             sym("def"),
             vec![sym("bad-ty"), vec![sym("a"), sym("i64")]],
@@ -21288,7 +21341,7 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
         ],
         vec![
             sym("def"),
-            vec![sym("bad-arity"), vec![sym("a"), sym("ord"), sym("extra")]],
+            vec![sym("bad-dup-tr"), vec![sym("a"), sym("ord"), sym("ord")]],
             vec![vec![sym("n"), sym("i64")]],
             sym("->"),
             sym("i64"),
@@ -21301,6 +21354,58 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
             sym("->"),
             sym("i64"),
             vec![sym("fx+"), sym("n"), 0]
+        ]
+    ], laws);
+    let r6b = xao_st_check_prog("w10-t9c-multi-constraint-shadow-and-opt", concat("(trait (Eq a) (same ((x a) (y a)) -> bool))\n", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(impl (Eq i64) (def same ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n", "(def (fx+ (a Eq Ord)) ((x a) (y a)) -> i64 (if (same x y) (fx* 50 2) (cmp x y)))\n", "(def caller ((x i64)) -> i64 (fx+ x 0))\n"), vec![
+        vec![
+            sym("trait"),
+            vec![sym("eq"), sym("a")],
+            vec![sym("same"), vec![vec![sym("x"), sym("a")], vec![sym("y"), sym("a")]], sym("->"), sym("bool")]
+        ],
+        vec![
+            sym("trait"),
+            vec![sym("ord"), sym("a")],
+            vec![sym("cmp"), vec![vec![sym("x"), sym("a")], vec![sym("y"), sym("a")]], sym("->"), sym("i64")]
+        ],
+        vec![
+            sym("impl"),
+            vec![sym("eq"), sym("i64")],
+            vec![
+                sym("def"),
+                sym("same"),
+                vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]],
+                sym("->"),
+                sym("bool"),
+                vec![sym("="), sym("x"), sym("y")]
+            ]
+        ],
+        vec![
+            sym("impl"),
+            vec![sym("ord"), sym("i64")],
+            vec![
+                sym("def"),
+                sym("cmp"),
+                vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]],
+                sym("->"),
+                sym("i64"),
+                vec![sym("-"), sym("x"), sym("y")]
+            ]
+        ],
+        vec![
+            sym("def"),
+            vec![sym("fx+"), vec![sym("a"), sym("eq"), sym("ord")]],
+            vec![vec![sym("x"), sym("a")], vec![sym("y"), sym("a")]],
+            sym("->"),
+            sym("i64"),
+            vec![sym("if"), vec![sym("same"), sym("x"), sym("y")], 100, vec![sym("cmp"), sym("x"), sym("y")]]
+        ],
+        vec![
+            sym("def"),
+            sym("caller"),
+            vec![vec![sym("x"), sym("i64")]],
+            sym("->"),
+            sym("i64"),
+            vec![sym("fx+"), sym("x"), 0]
         ]
     ], laws);
     let mg_src = concat("(defmacro twice (e) (list 'fx+ e e))\n", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))", " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n", "(def plain ((n i64)) -> i64 (fx+ n 0))\n");
@@ -21437,7 +21542,11 @@ pub fn xao_st_test_t9c(laws: Val, tmp_dir: Val) -> Val {
             if al_truthy(r3) {
                 if al_truthy(r4) {
                     if al_truthy(r5) {
-                        (if al_truthy(r6) { (if al_truthy(r7) { r8 } else { None }) } else { None })
+                        if al_truthy(r6) {
+                            (if al_truthy(r6b) { (if al_truthy(r7) { r8 } else { None }) } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }

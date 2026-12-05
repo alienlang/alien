@@ -860,13 +860,18 @@ function acr_grpc__grpcParseTimeout(s) {
   }
 }
 
-/** Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large). */
+/**
+ * Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+ * one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
+ */
 /** @param {bigint} ms @returns {string} */
 function acr_grpc__grpcFormatTimeout(ms) {
-  if ((ms <= 99999999n)) {
+  if ((ms <= 0n)) {
+    return "0m";
+  } else if ((ms <= 99999999n)) {
     return (String(ms) + "m");
   } else {
-    return (String(acr_grpc__imin(acr_grpc__ceilDiv(ms, 1000n), 99999999n)) + "S");
+    return (String(acr_grpc__imin(al_wrap((al_wrap(al_div(ms, 1000n)) + ((al_mod(ms, 1000n) === 0n) ? 0n : 1n))), 99999999n)) + "S");
   }
 }
 

@@ -1140,6 +1140,30 @@
                                 (cons (get node-map idx) nds-acc)
                                 (cons (get refs idx) refs-acc))))))
 
+  ;; CR1-W7 begin
+  ;; Lowers a fused Flash-HSTU forward/backward node to its HSTU_ATTN_FWD/BWD wire line (same format as
+  ;; exec_rt), so ml-compile-fast keeps HSTU layers inside one daemon PLAN with no host round-trips.
+  (def- lower-hstu-attn-line ((op sym) (ins (list gr/MlNode)) (in-refs (list str)) (attrs any)
+                              (st ExecState)) -> (pair sym any)
+    (let* ((bwd-p (eq op 'hstu-attn-bwd))
+           (qkv-ins (if bwd-p (cdr ins) ins))
+           (qkv-refs (if bwd-p (cdr in-refs) in-refs))
+           (qsh (gr/mlnode-shape (car qkv-ins)))
+           (offs-nd (car (cdr (cdr (cdr qkv-ins)))))
+           (b (fx- (sh/shape-numel (gr/mlnode-shape offs-nd)) 1))
+           (b-ref (if (pairp (cdr (cdr (cdr (cdr qkv-refs))))) (car (cdr (cdr (cdr (cdr qkv-refs))))) "none"))
+           (scale-f (format-wire-scalar 'f64 (car attrs))))
+      (if (eq (car scale-f) 'err)
+        (cons 'err (cons (cdr scale-f) st))
+        (cons 'ok (emit-op st (cat (if bwd-p (cat "HSTU_ATTN_BWD " (car in-refs) " ") "HSTU_ATTN_FWD ")
+                                   (car qkv-refs) " " (car (cdr qkv-refs)) " " (car (cdr (cdr qkv-refs))) " "
+                                   (car (cdr (cdr (cdr qkv-refs)))) " " b-ref " "
+                                   (str b) " " (str (car qsh)) " " (str (list-nth-i64 qsh 1)) " "
+                                   (str (list-nth-i64 qsh 2)) " " (str (car (cdr (cdr (cdr attrs))))) " "
+                                   (str (car (cdr (cdr (cdr (cdr attrs)))))) " " (cdr scale-f) " "
+                                   (str (car (cdr attrs))) " " (if (car (cdr (cdr attrs))) "1" "0")))))))
+  ;; CR1-W7 end
+
   ;; Lowers a single Tier-1 'rt-op MlNode into BATCH_RUN op lines.
   (def- lower-rt-op-node ((nd gr/MlNode) (node-map any) (st ExecState)) -> (pair sym any)
     (let ((lk (lookup-in-nodes-refs (gr/mlnode-input-idxs nd) node-map (execstate-node-refs st) nil nil)))
@@ -1434,6 +1458,10 @@
                                 (r-zero (car e6))
                                 (e7 (emit-op (cdr e6) (cat "EW_TERNARY where " r-cond " " r-ninf " " r-zero))))
                            (cons 'ok e7))))))
+                   ;; CR1-W7 begin
+                   ((or (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd))
+                    (lower-hstu-attn-line op ins in-refs attrs st))
+                   ;; CR1-W7 end
                    (t (cons 'err (cons (cat "ml-exec-compiled!: unsupported rt-op: " (str op)) st))))))
           (if (eq (car res) 'err)
             res

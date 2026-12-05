@@ -517,11 +517,13 @@
             ((fx= unit 110) (ceil-div v 1000000))
             (t -1))))))
 
-  ;; Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+  ;; Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+  ;; one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
   (def grpc-format-timeout ((ms i64)) -> str
-    (if (fx<= ms 99999999)
-      (cat (str ms) "m")
-      (cat (str (imin (ceil-div ms 1000) 99999999)) "S")))
+    (cond
+      ((fx<= ms 0) "0m")
+      ((fx<= ms 99999999) (cat (str ms) "m"))
+      (t (cat (str (imin (fx+ (fx/ ms 1000) (if (fx= (fxmod ms 1000) 0) 0 1)) 99999999)) "S"))))
 
   ;; Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
   (def grpc-http-status-to-code ((status i64)) -> i64

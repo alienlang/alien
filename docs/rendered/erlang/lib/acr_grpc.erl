@@ -804,12 +804,22 @@ grpc_parse_timeout(S) ->
             end
     end.
 
-%% Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+%% Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+%% one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
 % -spec grpc_format_timeout(integer()) -> string().
 grpc_format_timeout(Ms) ->
-    case (Ms =< 99999999) of
-        true -> (al_str(Ms) ++ "m");
-        false -> (al_str(imin(ceil_div(Ms, 1000), 99999999)) ++ "S")
+    case (Ms =< 0) of
+        true -> "0m";
+        false -> case (Ms =< 99999999) of
+            true -> (al_str(Ms) ++ "m");
+            false -> (al_str(imin(
+    al_wrap((al_wrap(al_div(Ms, 1000)) + case (al_mod(Ms, 1000) =:= 0) of
+        true -> 0;
+        false -> 1
+    end)),
+    99999999
+)) ++ "S")
+        end
     end.
 
 %% Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
