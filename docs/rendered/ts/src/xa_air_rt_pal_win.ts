@@ -576,33 +576,11 @@ export function xaAirRtPalWinRoutines(): unknown {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
-        [[sym("k"), sym("i64"), [sym("call"), "rt_win_fd_kind", sym("fd")]]],
-        [sym("if"), [sym("=="), sym("k"), 0n], [sym("ret"), -9n]],
+        sym("if"),
+        [sym("and"), [sym(">="), sym("fd"), 0n], [sym("<"), sym("fd"), 3n]],
         [
           sym("let"),
           [[sym("h"), sym("i64"), [sym("call"), "rt_win_fd_to_handle", sym("fd")]]],
-          [
-            sym("if"),
-            [sym("=="), sym("k"), 2n],
-            [
-              sym("let"),
-              [
-                [
-                  sym("rc"),
-                  sym("i64"),
-                  [
-                    sym("sext"),
-                    sym("i64"),
-                    [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "closesocket", 0n, sym("h")]]
-                  ]
-                ]
-              ],
-              [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), [sym("call"), "rt_win_wsa_neg_errno"]]],
-              [sym("call-void"), "rt_win_fd_release", sym("fd")],
-              [sym("ret"), 0n]
-            ]
-          ],
           [
             sym("let"),
             [
@@ -617,8 +595,101 @@ export function xaAirRtPalWinRoutines(): unknown {
               ]
             ],
             [sym("if"), [sym("=="), sym("ok"), 0n], [sym("ret"), [sym("call"), "rt_pal_neg_errno"]]],
-            [sym("call-void"), "rt_win_fd_release", sym("fd")],
             [sym("ret"), 0n]
+          ]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("or"), [sym("<"), sym("fd"), 3n], [sym(">="), sym("fd"), 4096n]],
+        [sym("ret"), -9n]
+      ],
+      [
+        sym("let"),
+        [
+          [
+            sym("ft"),
+            sym("i64"),
+            [
+              sym("load-acq"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_pal_futex_table"], 1568n]],
+              0n
+            ]
+          ]
+        ],
+        [sym("if"), [sym("=="), sym("ft"), 0n], [sym("ret"), -9n]],
+        [
+          sym("let*"),
+          [
+            [
+              sym("kp"),
+              sym("ptr"),
+              [sym("i64->ptr"), [sym("+"), sym("ft"), [sym("+"), [sym("shl"), sym("fd"), 4n], 8n]]]
+            ],
+            [sym("k"), sym("i64"), [sym("load-acq"), sym("i64"), sym("kp"), 0n]]
+          ],
+          [sym("if"), [sym("<="), sym("k"), 0n], [sym("ret"), -9n]],
+          [
+            sym("let-mv"),
+            [[sym("old"), sym("i64")], [sym("ok_cas"), sym("b1")]],
+            [sym("cas"), sym("i64"), sym("kp"), 0n, sym("k"), -1n],
+            [sym("if"), [sym("not"), sym("ok_cas")], [sym("ret"), -9n]]
+          ],
+          [
+            sym("let"),
+            [
+              [
+                sym("h"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("ft"), [sym("shl"), sym("fd"), 4n]]], 0n]
+              ],
+              [sym("res"), sym("i64"), 0n]
+            ],
+            [
+              sym("if"),
+              [sym("=="), sym("k"), 2n],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("rc"),
+                    sym("i64"),
+                    [
+                      sym("sext"),
+                      sym("i64"),
+                      [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "closesocket", 0n, sym("h")]]
+                    ]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), sym("rc"), 0n],
+                  [sym("set!"), sym("res"), [sym("call"), "rt_win_wsa_neg_errno"]]
+                ]
+              ],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("ok"),
+                    sym("i64"),
+                    [
+                      sym("zext"),
+                      sym("i64"),
+                      [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "CloseHandle", 0n, sym("h")]]
+                    ]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("=="), sym("ok"), 0n],
+                  [sym("set!"), sym("res"), [sym("call"), "rt_pal_neg_errno"]]
+                ]
+              ]
+            ],
+            [sym("call-void"), "rt_win_fd_release", sym("fd")],
+            [sym("ret"), sym("res")]
           ]
         ]
       ]
@@ -630,6 +701,7 @@ export function xaAirRtPalWinRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("<"), sym("n"), 0n], [sym("ret"), -22n]],
       [
         sym("let"),
         [[sym("k"), sym("i64"), [sym("call"), "rt_win_fd_kind", sym("fd")]]],
@@ -702,6 +774,7 @@ export function xaAirRtPalWinRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("<"), sym("n"), 0n], [sym("ret"), -22n]],
       [
         sym("let"),
         [[sym("k"), sym("i64"), [sym("call"), "rt_win_fd_kind", sym("fd")]]],
@@ -1169,18 +1242,24 @@ export function xaAirRtPalWinRoutines(): unknown {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("<="), sym("ns"), 0n],
+        [sym("progn"), [sym("call-ext-raw-void"), "Sleep", 0n, 0n], [sym("ret"), 0n]]
+      ],
+      [
         sym("let"),
-        [[sym("ms"), sym("i64"), 0n]],
+        [[sym("ms"), sym("i64"), [sym("sdiv"), sym("ns"), 1000000n]]],
+        [sym("if"), [sym("=="), sym("ms"), 0n], [sym("set!"), sym("ms"), 1n]],
         [
-          sym("if"),
-          [sym(">"), sym("ns"), 0n],
+          sym("while"),
+          [sym(">"), sym("ms"), 0n],
           [
-            sym("progn"),
-            [sym("set!"), sym("ms"), [sym("sdiv"), sym("ns"), 1000000n]],
-            [sym("if"), [sym("=="), sym("ms"), 0n], [sym("set!"), sym("ms"), 1n]]
+            sym("let"),
+            [[sym("chunk"), sym("i64"), [sym("if"), [sym(">"), sym("ms"), 2147483647n], 2147483647n, sym("ms")]]],
+            [sym("call-ext-raw-void"), "Sleep", 0n, sym("chunk")],
+            [sym("set!"), sym("ms"), [sym("-"), sym("ms"), sym("chunk")]]
           ]
         ],
-        [sym("call-ext-raw-void"), "Sleep", 0n, sym("ms")],
         [sym("ret"), 0n]
       ]
     ],
@@ -1191,24 +1270,49 @@ export function xaAirRtPalWinRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("<"), sym("n"), 0n], [sym("ret"), -22n]],
       [
         sym("let"),
+        [[sym("off"), sym("i64"), 0n]],
         [
+          sym("while"),
+          [sym("<"), sym("off"), sym("n")],
           [
-            sym("st"),
-            sym("i64"),
+            sym("let*"),
             [
-              sym("zext"),
-              sym("i64"),
+              [sym("rem"), sym("i64"), [sym("-"), sym("n"), sym("off")]],
               [
-                sym("trunc"),
-                sym("i32"),
-                [sym("call-ext-raw"), "BCryptGenRandom", 0n, 0n, sym("buf"), sym("n"), 2n]
+                sym("chunk"),
+                sym("i64"),
+                [sym("if"), [sym(">"), sym("rem"), 2147483647n], 2147483647n, sym("rem")]
+              ],
+              [
+                sym("st"),
+                sym("i64"),
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [
+                    sym("trunc"),
+                    sym("i32"),
+                    [
+                      sym("call-ext-raw"),
+                      "BCryptGenRandom",
+                      0n,
+                      0n,
+                      [sym("+"), sym("buf"), sym("off")],
+                      sym("chunk"),
+                      2n
+                    ]
+                  ]
+                ]
               ]
-            ]
+            ],
+            [sym("if"), [sym("!="), sym("st"), 0n], [sym("ret"), -5n]],
+            [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("chunk")]]
           ]
         ],
-        [sym("if"), [sym("=="), sym("st"), 0n], [sym("ret"), sym("n")], [sym("ret"), -5n]]
+        [sym("ret"), sym("n")]
       ]
     ],
     [
@@ -1512,8 +1616,9 @@ export function xaAirRtPalWinRoutines(): unknown {
           sym("if"),
           [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 0n], 0n],
           [
-            sym("let"),
+            sym("let*"),
             [
+              [sym("wsa"), sym("ptr"), [sym("alloca"), 408n]],
               [
                 sym("rc"),
                 sym("i64"),
@@ -1523,7 +1628,7 @@ export function xaAirRtPalWinRoutines(): unknown {
                   [
                     sym("trunc"),
                     sym("i32"),
-                    [sym("call-ext-raw"), "WSAStartup", 0n, 514n, [sym("+"), sym("tbl"), 1048n]]
+                    [sym("call-ext-raw"), "WSAStartup", 0n, 514n, [sym("ptr->i64"), sym("wsa")]]
                   ]
                 ]
               ]
@@ -1886,6 +1991,7 @@ export function xaAirRtPalWinRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("<"), sym("n"), 0n], [sym("ret"), -22n]],
       [
         sym("let"),
         [
@@ -1950,6 +2056,7 @@ export function xaAirRtPalWinRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("<"), sym("n"), 0n], [sym("ret"), -22n]],
       [
         sym("let"),
         [
@@ -3147,10 +3254,16 @@ export function xaAirRtPalWinRoutines(): unknown {
       ],
       [
         sym("let"),
-        [[sym("tidx"), sym("i64"), [sym("call-ext-raw"), "TlsAlloc", 0n]]],
+        [
+          [
+            sym("tidx"),
+            sym("i64"),
+            [sym("zext"), sym("i64"), [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "TlsAlloc", 0n]]]
+          ]
+        ],
         [
           sym("if"),
-          [sym("=="), [sym("and"), sym("tidx"), 4294967295n], 4294967295n],
+          [sym("=="), sym("tidx"), 4294967295n],
           [
             sym("progn"),
             [
