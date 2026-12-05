@@ -78,7 +78,8 @@
          (st (sys-stat f))
          (names (sys-readdir d))
          (_u (sys-unlink f)))
-    (and (equal body "hello-android") (not (null st)) (fx= (nth 0 st) 13)
+    ;; is-dir needs the arm64 struct stat st_mode offset (16, not x86-64's 24) on aarch64-linux-android.
+    (and (equal body "hello-android") (not (null st)) (fx= (nth 0 st) 13) (null (nth 3 st)) (nth 3 (sys-stat d))
          (not (null (member "f.txt" names))) (null (sys-stat f)))))
 
 ;; AF_UNIX socket round trip in one thread (connect completes against the listen backlog before accept).
