@@ -411,6 +411,33 @@ static void test_q8_and_sdot(void) {
         fail_msg("q8_0_overflow_recovery", "expected finite recovered value 3300.0");
     }
 
+    /* L4: Large-K (> 131072, non-multiple of 32) SDOT overflow check.
+     * 140003 * (-128) * (-128) = 2,293,809,152 > INT32_MAX: must not overflow int32! */
+    const int64_t big_k = 140003;
+    const int64_t big_n = 5;
+    int8_t *big_a = (int8_t *)malloc((size_t)big_k);
+    int8_t *big_w = (int8_t *)malloc((size_t)(big_n * big_k));
+    float big_sw[5] = {1e-6f, 2e-6f, 0.5e-6f, -1e-6f, 1.5e-6f};
+    float big_out[5] = {0};
+    memset(big_a, (uint8_t)(int8_t)-128, (size_t)big_k);
+    memset(big_w, (uint8_t)(int8_t)-128, (size_t)(big_n * big_k));
+    int64_t expect_big_dot = big_k * 128 * 128;
+    int64_t got_big_dot = rt_neon_sdot_i8_row_i64(big_a, big_w, big_k);
+    if (got_big_dot != expect_big_dot) {
+        fprintf(stderr, "[FAIL] sdot_large_k: got %lld expected %lld\n",
+                (long long)got_big_dot, (long long)expect_big_dot);
+        exit(1);
+    }
+    rt_neon_q8_sdot_gemv_f32(big_a, 1e-3f, big_w, big_sw, big_out, big_n, big_k);
+    for (int64_t ni = 0; ni < big_n; ++ni) {
+        float exp_val = (float)((double)expect_big_dot * (double)1e-3f * (double)big_sw[ni]);
+        if (!float_close(big_out[ni], exp_val, 0.0f, 0.0f)) {
+            fail_msg("q8_sdot_large_k", "large-K SDOT GEMV mismatch or int32 overflow");
+        }
+    }
+    free(big_a);
+    free(big_w);
+
     /* Dynamic quantization checks: finite, zero, NaN rejection */
     float qin[17] = {0};
     int8_t qout[17];
@@ -422,7 +449,7 @@ static void test_q8_and_sdot(void) {
     if (rt_neon_quantize_row_q8_s8(qin, qout, 17, &qsc)) {
         fail_msg("quantize_row_q8_s8", "failed to reject NaN");
     }
-    printf("[PASS] Q8_0 dequant-GEMM, bit-exact SDOT, overflow recovery\n");
+    printf("[PASS] Q8_0 dequant-GEMM, bit-exact SDOT (including K=140003), overflow recovery\n");
 }
 
 static void test_q4_g32(void) {
@@ -625,6 +652,17 @@ static void test_paged_attn(void) {
             Vp[i] = rng_f32(-2.0f, 2.0f);
         }
         float scale = 1.0f / sqrtf((float)D);
+        /* L5: verify single-key dot matches dot4 bit-for-bit (group vs tail parity). */
+        float d0, d1, d2, d3;
+        rt_neon_paged_attn_dot4_f32(Q, Kp + 0 * D, Kp + 1 * D, Kp + 2 * D, Kp + 3 * D,
+                                    D, &d0, &d1, &d2, &d3);
+        float ds[4] = {d0, d1, d2, d3};
+        for (int j = 0; j < 4; ++j) {
+            float dj = rt_neon_paged_attn_dot_f32(Q, Kp + j * D, D);
+            if (rt_neon_f32_bits(dj) != rt_neon_f32_bits(ds[j])) {
+                fail_msg("paged_attn_dot_vs_dot4", "single-key dot != dot4 bit-for-bit");
+            }
+        }
         const int64_t lims[] = {0, 1, 3, 4, 5, 9, 13};
         for (size_t il = 0; il < sizeof(lims) / sizeof(lims[0]); ++il) {
             int64_t kl = lims[il];
@@ -728,9 +766,13 @@ static void test_guard_page_oob(void) {
 static void test_metal_contract_and_msl_audit(void) {
     const char *src = rt_metal_msl_source();
     if (!src || src[0] == '\0') fail_msg("msl_audit", "empty MSL source");
-    if (!strstr(src, "#include <metal_stdlib>")) fail_msg("msl_audit", "missing <metal_stdlib>");
-    if (!strstr(src, "using namespace metal;")) fail_msg("msl_audit", "missing using namespace metal");
-    if (strstr(src, "fast::") != NULL) fail_msg("msl_audit", "forbidden fast:: math found");
+    if (!strstr(src, "#include <metal_stdlib>")) fail_msg("msl_check", "missing <metal_stdlib>");
+    if (!strstr(src, "using namespace metal;")) fail_msg("msl_check", "missing using namespace metal");
+    if (strstr(src, "fast::") != NULL) fail_msg("msl_check", "forbidden fast:: math found");
+    /* H1 regression guard: softmax must keep separate ssum[256] + barrier after row_max. */
+    if (!strstr(src, "threadgroup float ssum[256];")) {
+        fail_msg("msl_check", "alien_softmax_f32 missing dedicated ssum[256] buffer");
+    }
 
     int braces = 0, parens = 0, brackets = 0;
     for (const char *p = src; *p; ++p) {
@@ -741,27 +783,65 @@ static void test_metal_contract_and_msl_audit(void) {
         else if (*p == '[') brackets++;
         else if (*p == ']') brackets--;
         if (braces < 0 || parens < 0 || brackets < 0) {
-            fail_msg("msl_audit", "unbalanced delimiters in MSL source");
+            fail_msg("msl_check", "unbalanced delimiters in MSL source");
         }
     }
     if (braces != 0 || parens != 0 || brackets != 0) {
-        fail_msg("msl_audit", "unclosed delimiters in MSL source");
+        fail_msg("msl_check", "unclosed delimiters in MSL source");
     }
 
     int nk = rt_metal_kernel_count();
-    if (nk != 11) fail_msg("msl_audit", "expected 11 Metal kernels");
+    if (nk != 11) fail_msg("msl_check", "expected 11 Metal kernels");
     for (int i = 0; i < nk; ++i) {
         const char *kname = rt_metal_kernel_name(i);
-        if (!kname) fail_msg("msl_audit", "NULL kernel name");
+        if (!kname) fail_msg("msl_check", "NULL kernel name");
         char needle[128];
         snprintf(needle, sizeof(needle), "kernel void %s(", kname);
         if (!strstr(src, needle)) {
-            fprintf(stderr, "[FAIL] msl_audit: missing kernel '%s'\n", needle);
+            fprintf(stderr, "[FAIL] msl_check: missing kernel '%s'\n", needle);
             exit(1);
         }
     }
 
-#ifndef __APPLE__
+#ifdef __APPLE__
+    /* Live Apple Silicon Metal GPU probe (including H1 softmax D=255, 256, 511 regression). */
+    if (rt_metal_is_available()) {
+        RtMetalCtx *mctx = NULL;
+        char merr[256] = {0};
+        if (rt_metal_init(&mctx, merr, sizeof(merr)) != RT_METAL_OK || !mctx) {
+            fail_msg("metal_live_init", merr);
+        }
+        const uint32_t sm_ds[3] = {255u, 256u, 511u};
+        for (int ci = 0; ci < 3; ++ci) {
+            uint32_t D = sm_ds[ci];
+            uint32_t rows = 16u;
+            size_t n = (size_t)rows * (size_t)D;
+            float *hx = (float *)malloc(n * sizeof(float));
+            float *hy = (float *)malloc(n * sizeof(float));
+            float *href = (float *)malloc(n * sizeof(float));
+            for (size_t i = 0; i < n; ++i) hx[i] = rng_f32(-4.0f, 4.0f);
+            ref_softmax(hx, href, (int64_t)rows, (int64_t)D);
+            uint64_t gx = 0, gy = 0;
+            if (rt_metal_alloc(mctx, n * sizeof(float), &gx) != RT_METAL_OK ||
+                rt_metal_alloc(mctx, n * sizeof(float), &gy) != RT_METAL_OK ||
+                rt_metal_upload(mctx, gx, hx, n * sizeof(float)) != RT_METAL_OK ||
+                rt_metal_softmax_f32(mctx, gx, gy, rows, D) != RT_METAL_OK ||
+                rt_metal_download(mctx, gy, hy, n * sizeof(float)) != RT_METAL_OK) {
+                fail_msg("metal_live_softmax", rt_metal_last_error(mctx));
+            }
+            check_array_close("metal_live_softmax", hy, href, (int64_t)n, 1e-5f, 1e-5f);
+            if (rt_metal_free(mctx, gx) != RT_METAL_OK || rt_metal_free(mctx, gy) != RT_METAL_OK) {
+                fail_msg("metal_live_free", "failed to free Metal buffers");
+            }
+            free(hx); free(hy); free(href);
+        }
+        if (rt_metal_active_handles(mctx) != 0) {
+            fail_msg("metal_live_handles", "active_handles != 0 after freeing all buffers");
+        }
+        rt_metal_destroy(mctx);
+        printf("[PASS] Live Apple Metal GPU probe (softmax D=255/256/511, active_handles==0)\n");
+    }
+#else
     if (rt_metal_is_available()) fail_msg("metal_stub", "expected unavailable on Linux");
     RtMetalCtx *ctx = (RtMetalCtx *)(uintptr_t)0x1;
     char err[128] = {0};
@@ -786,7 +866,7 @@ static void test_metal_contract_and_msl_audit(void) {
         fail_msg("metal_stub", "Metal op stub did not return RT_METAL_ERR_UNAVAILABLE");
     }
 #endif
-    printf("[PASS] Metal contract & embedded MSL audit (%d kernels validated)\n", nk);
+    printf("[PASS] Metal stub contract & MSL source structure check (%d kernels)\n", nk);
 }
 
 int main(void) {

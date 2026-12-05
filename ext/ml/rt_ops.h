@@ -7018,6 +7018,8 @@ static inline float rt_dot_f32_vec(const float *a, const float *b, int64_t d) {
         vsum = _mm256_add_ps(vsum, _mm256_mul_ps(va, vb));
     }
     acc = rt_avx2_hsum_ps(vsum);
+#elif defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    return rt_neon_paged_attn_dot_f32(a, b, d);
 #endif
     for (; i < d; ++i) acc += a[i] * b[i];
     return acc;
