@@ -21713,7 +21713,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -22175,7 +22175,16 @@ xae_make_env_ex(IsChild) ->
             'ffi-read-i64',
             'ffi-write-i64',
             'ffi-read-f64',
-            'ffi-write-f64'
+            'ffi-write-f64',
+            'ffi-read-u8',
+            'ffi-write-u8',
+            'ffi-memcpy',
+            'ffi-memset',
+            'ffi-read-f64-vec',
+            'ffi-read-f64-vec-into!',
+            'ffi-write-f64-vec',
+            'ffi-read-i64-vec',
+            'ffi-write-i64-vec'
         ]
     ),
     al_vec([
@@ -22258,7 +22267,16 @@ xae_make_pure_env() ->
             'ffi-read-i64',
             'ffi-write-i64',
             'ffi-read-f64',
-            'ffi-write-f64'
+            'ffi-write-f64',
+            'ffi-read-u8',
+            'ffi-write-u8',
+            'ffi-memcpy',
+            'ffi-memset',
+            'ffi-read-f64-vec',
+            'ffi-read-f64-vec-into!',
+            'ffi-write-f64-vec',
+            'ffi-read-i64-vec',
+            'ffi-write-i64-vec'
         ]
     ),
     al_put(xae_genv_with_bindings(Env, Bm), 7, ['pure-env']).

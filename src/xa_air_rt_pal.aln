@@ -58,6 +58,7 @@
     (list 'data "rt_d_ffi_cstr_nul" "string" "FFI: string contains interior NUL byte\n")
     (list 'data "rt_d_ffi_cstr_term" "string" "FFI: unterminated C string\n")
     (list 'data "rt_d_ffi_oob" "string" "FFI: length or capacity out of bounds\n")
+    (list 'data "rt_d_ffi_not_u8v_or_str" "string" "FFI: expected u8-vec or str\n")
     (list 'data "rt_d_ffi_ptr_ovf" "string" "FFI: pointer arithmetic overflow\n")
     (list 'data "rt_d_lib_init_fail" "string" "alien_lib_init: initialization failed")
     (list 'data "rt_d_lib_init_reent" "string" "alien_lib_init: re-entrant call during library initialization")
@@ -1500,6 +1501,7 @@
 
     ;; Builtin (ffi-write-bytes p cap b): write Alien u8-vec OR str b into foreign buffer p[0..cap); returns len.
     ;; Accepting str directly avoids an intermediate u8-vec copy when writing Alien strings to C buffers.
+    ;; Traps "expected u8-vec or str" when b is neither type (via rt_err_not_u8v_or_str).
     (routine "rt_ffi_write_bytes" ((pv val) (capv val) (b val)) -> (val)
       (attrs noguard)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
@@ -1512,14 +1514,14 @@
             (let* ((obj i64 (- w 5))
                    (hdr i64 (load i64 (i64->ptr obj) 0)))
               (if (!= (and hdr 248) 248)
-                (progn (call-void "rt_err_not_u8v" w) (ret (nil))))
+                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
               (let ((n i64 (load i64 (i64->ptr obj) 8)))
                 (if (or (< cap 0) (u> n cap))
                   (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
                 (if (> n 0)
                   (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n))
                 (tailcall "rt_ffi_i64_to_val" n))))
-          (if (!= tg 2) (progn (call-void "rt_err_not_u8v" w) (ret (nil))))
+          (if (!= tg 2) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
           (let* ((obj i64 (- w 2))
                  (n i64 (load i64 (i64->ptr obj) 8)))
             (if (or (< cap 0) (u> n cap))
@@ -1567,14 +1569,14 @@
             (ret s)))))
 
     ;; Builtin (ffi-read-i64 p off): signed 64-bit load. Fast path for fixnum p>0 + fixnum off with no wrap
-    ;; performs one raw load and inline-encodes fixnums; i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
+    ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
     (routine "rt_ffi_read_i64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
+            (if (and (> sum 0)
                      (if (>= wo 0) (>= sum wp) (<= sum wp)))
               (let* ((x i64 (load i64 (i64->ptr (sar sum 3)) 0))
                      (s i64 (shl x 3)))
@@ -1582,11 +1584,14 @@
                 (tailcall "rt_i64_to_val" x))))))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (x i64 (load i64 (i64->ptr addr) 0)))
-        (tailcall "rt_ffi_i64_to_val" x)))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (let ((x i64 (load i64 (i64->ptr addr) 0)))
+          (tailcall "rt_ffi_i64_to_val" x))))
 
-    ;; Builtin (ffi-write-i64 p off v): signed 64-bit store. Fast path for fixnum p>0 + fixnum off + fixnum v.
+    ;; Builtin (ffi-write-i64 p off v): signed 64-bit store. Fast path for fixnum p>0 + fixnum off + fixnum v,
+    ;; resulting addr > 0 (sum == 0 maps to NULL and traps).
     (routine "rt_ffi_write_i64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
@@ -1594,73 +1599,81 @@
             (wv i64 (val->i64 v)))
         (if (and (== (and (or (or wp wo) wv) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
+            (if (and (> sum 0)
                      (if (>= wo 0) (>= sum wp) (<= sum wp)))
               (progn
                 (store i64 (i64->ptr (sar sum 3)) 0 (sar wv 3))
                 (ret (nil)))))))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (x i64 (call "rt_ffi_val_to_i64" v)))
-        (store i64 (i64->ptr addr) 0 x)
-        (ret (nil))))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (let ((x i64 (call "rt_ffi_val_to_i64" v)))
+          (store i64 (i64->ptr addr) 0 x)
+          (ret (nil)))))
 
     ;; Builtin (ffi-read-f64 p off): IEEE-754 double load. Fast path for fixnum p>0 + fixnum off with no wrap
-    ;; performs one raw f64 load and tail-boxes (rt_f64_box inlines a nursery bump; no nested helper calls).
+    ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); tail-boxes via rt_f64_box (inlined nursery bump).
     (routine "rt_ffi_read_f64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
+            (if (and (> sum 0)
                      (if (>= wo 0) (>= sum wp) (<= sum wp)))
               (tailcall "rt_f64_box" (load f64 (i64->ptr (sar sum 3)) 0))))))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (x f64 (load f64 (i64->ptr addr) 0)))
-        (tailcall "rt_f64_box" x)))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (let ((x f64 (load f64 (i64->ptr addr) 0)))
+          (tailcall "rt_f64_box" x))))
 
-    ;; Builtin (ffi-write-f64 p off v): IEEE-754 double store. Fast path for fixnum p>0 + fixnum off and an
-    ;; already-boxed f64 value avoids the pointer-marshal helper calls (v unbox still handles int/f64 generically).
+    ;; Builtin (ffi-write-f64 p off v): IEEE-754 double store. Fast path for fixnum p>0 + fixnum off and
+    ;; resulting addr > 0 (sum == 0 maps to NULL and traps); rt_f64_unbox handles any numeric v generically.
     (routine "rt_ffi_write_f64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
+            (if (and (> sum 0)
                      (if (>= wo 0) (>= sum wp) (<= sum wp)))
               (let ((x f64 (call "rt_f64_unbox" v)))
                 (store f64 (i64->ptr (sar sum 3)) 0 x)
                 (ret (nil)))))))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (x f64 (call "rt_f64_unbox" v)))
-        (store f64 (i64->ptr addr) 0 x)
-        (ret (nil))))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (let ((x f64 (call "rt_f64_unbox" v)))
+          (store f64 (i64->ptr addr) 0 x)
+          (ret (nil)))))
 
-    ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off, returned as Alien int.
+    ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off (addr > 0 enforced), returned as Alien int.
     (routine "rt_ffi_read_u8" ((pv val) (offv val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
+            (if (and (> sum 0)
                      (if (>= wo 0) (>= sum wp) (<= sum wp)))
               (let ((b i8 (load i8 (i64->ptr (sar sum 3)) 0)))
                 (ret (i64->val (shl (zext i64 b) 3))))))))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (b i8 (load i8 (i64->ptr addr) 0)))
-        (ret (i64->val (shl (zext i64 b) 3)))))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (let ((b i8 (load i8 (i64->ptr addr) 0)))
+          (ret (i64->val (shl (zext i64 b) 3))))))
 
-    ;; Builtin (ffi-write-u8 p off b): unsigned 8-bit store to foreign address p + off; b must be Alien int in [0,255].
+    ;; Builtin (ffi-write-u8 p off b): unsigned 8-bit store to foreign address p + off (addr > 0 enforced); b must be Alien int in [0,255].
     (routine "rt_ffi_write_u8" ((pv val) (offv val) (bv val)) -> (val)
       (attrs noguard)
       (let ((wp i64 (val->i64 pv))
@@ -1669,7 +1682,7 @@
         (if (and (== (and (or (or wp wo) wb) 7) 0) (> wp 0))
           (let ((sum i64 (+ wp wo))
                 (bi i64 (sar wb 3)))
-            (if (and (and (>= sum 0)
+            (if (and (and (> sum 0)
                           (if (>= wo 0) (>= sum wp) (<= sum wp)))
                      (and (>= bi 0) (<= bi 255)))
               (progn
@@ -1679,12 +1692,15 @@
              (off i64 (call "rt_ffi_val_to_i64" offv))
              (addr i64 (call "rt_ffi_ptr_add_raw" p off))
              (bi i64 (call "rt_ffi_val_to_i64" bv)))
+        (if (== addr 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
         (if (or (< bi 0) (> bi 255))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret (nil))))
         (store i8 (i64->ptr addr) 0 (trunc i8 bi))
         (ret (nil))))
 
-    ;; Builtin (ffi-memcpy dst src n): raw foreign memcpy of n bytes (0 <= n <= 256 MiB); returns n. Null-checked.
+    ;; Builtin (ffi-memcpy dst src n): raw NON-OVERLAPPING memcpy of n bytes (0 <= n <= 256 MiB); returns n. Null-checked.
+    ;; dst and src MUST NOT overlap (not memmove); overlapping ranges are undefined behavior.
     (routine "rt_ffi_memcpy" ((dstv val) (srcv val) (nv val)) -> (val)
       (attrs noguard)
       (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
@@ -1740,6 +1756,9 @@
 
     ;; Builtin (ffi-read-f64-vec-into! dst p n): zero-alloc in-place memcpy of n doubles into unique !f64-vec dst
     ;; (must equal len(dst)). Enables zero-alloc AVX2 f64-vec-dot/axpy pipelines on pre-allocated scratch vectors.
+    ;; Runtime ownership guard (mirrors rt_fbip_f64_vec_set): if sandbox denies writes (sandbox==2) or dst lives
+    ;; outside the owned nursery/arena/old-gen region (e.g. frozen global, cross-actor), falls back to allocating
+    ;; a fresh f64-vec via rt_ffi_read_f64_vec so frozen/sandboxed/foreign memory is never mutated in place.
     (routine "rt_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
       (let ((wd i64 (val->i64 dstv)))
@@ -1747,6 +1766,17 @@
         (let* ((ov i64 (- wd 5))
                (hdr i64 (load i64 (i64->ptr ov) 0)))
           (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" wd))
+          (if (== (tc-load sandbox) 2)
+            (tailcall "rt_ffi_read_f64_vec" pv nv))
+          (let* ((ns i64 (tc-load nursery-start))
+                 (ab i64 (tc-load arena-base))
+                 (ne i64 (tc-load nursery-end))
+                 (lo i64 (select (u< ns ab) ab ns)))
+            (if (and (or (u< ov lo) (u>= ov ne))
+                     (or (!= ab 0) (!= (tc-load arena-depth) 0)
+                         (and (!= (tc-load sandbox) 0) (!= (tc-load sandbox) 3))
+                         (u< ov (tc-load old-start)) (u>= ov (tc-load old-bump))))
+              (tailcall "rt_ffi_read_f64_vec" pv nv)))
           (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
                  (n i64 (call "rt_ffi_val_to_i64" nv))
                  (dlen i64 (load i64 (i64->ptr ov) 8)))

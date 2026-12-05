@@ -774,7 +774,37 @@ export function xalImpureOpP(sym_2: unknown): unknown {
                                                                                                                                                                       al_equal(s, "ffi-read-cstr") ||
                                                                                                                                                                       (
                                                                                                                                                                         al_equal(s, "ffi-read-i64") ||
-                                                                                                                                                                        (al_equal(s, "ffi-write-i64") || (al_equal(s, "ffi-read-f64") || al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                        (
+                                                                                                                                                                          al_equal(s, "ffi-write-i64") ||
+                                                                                                                                                                          (
+                                                                                                                                                                            al_equal(s, "ffi-read-f64") ||
+                                                                                                                                                                            (
+                                                                                                                                                                              al_equal(s, "ffi-write-f64") ||
+                                                                                                                                                                              (
+                                                                                                                                                                                al_equal(s, "ffi-read-u8") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                  al_equal(s, "ffi-write-u8") ||
+                                                                                                                                                                                  (
+                                                                                                                                                                                    al_equal(s, "ffi-memcpy") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                      al_equal(s, "ffi-memset") ||
+                                                                                                                                                                                      (
+                                                                                                                                                                                        al_equal(s, "ffi-read-f64-vec") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                          al_equal(s, "ffi-read-f64-vec-into!") ||
+                                                                                                                                                                                          (
+                                                                                                                                                                                            al_equal(s, "ffi-write-f64-vec") ||
+                                                                                                                                                                                            (al_equal(s, "ffi-read-i64-vec") || al_equal(s, "ffi-write-i64-vec"))
+                                                                                                                                                                                          )
+                                                                                                                                                                                        )
+                                                                                                                                                                                      )
+                                                                                                                                                                                    )
+                                                                                                                                                                                  )
+                                                                                                                                                                                )
+                                                                                                                                                                              )
+                                                                                                                                                                            )
+                                                                                                                                                                          )
+                                                                                                                                                                        )
                                                                                                                                                                       )
                                                                                                                                                                     )
                                                                                                                                                                   )

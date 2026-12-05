@@ -20610,7 +20610,7 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
@@ -21196,7 +21196,16 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec")
     ]);
     vec![
         m2,
@@ -21277,7 +21286,16 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec")
     ]);
     map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 }
