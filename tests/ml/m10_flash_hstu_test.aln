@@ -976,12 +976,13 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Resolves the alien_ml_rt daemon path from ALIEN_ML_RT_BIN, ./build/alien_ml_rt, or builds into tmpdir.
+;; Resolves the alien_ml_rt daemon from ALIEN_ML_RT_BIN, else the ext/ml source-hash-verified build cache. A
+;; prebuilt build/alien_ml_rt is never trusted: nothing refreshes it, so it can predate the kernels under test.
 (def resolve-rt-bin! (tmpdir) (!io !fs !fs-ro !exec !try)
   (let ((env-b (sh/getenv "ALIEN_ML_RT_BIN")))
     (cond
       ((and (stringp env-b) (fx> (len env-b) 0) (sh/exec-p env-b)) env-b)
-      ((sh/exec-p "./build/alien_ml_rt") "./build/alien_ml_rt")
+      ((sh/file-p "ext/ml/alien_ml_rt.c") (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
       (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil))))))
 
 ;; Runs all M10 Jagged Flash-HSTU purity, parity, autograd, long-seq, PTX, and benchmark gates.
