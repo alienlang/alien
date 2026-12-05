@@ -5963,6 +5963,36 @@
   (let ((low (string-downcase s)))
     (xae-xat-sanitize-loop low 0 (len low) "")))
 
+;; Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+(def xae-xat-hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t -1)))
+
+;; Decodes one z-encoded component left to right, the inverse of `xae-xat-sanitize-loop` (the compiler's
+;; `xa-tr-zdec-loop`); nil when the component is not a well-formed encoding.
+(def xae-xat-unsanitize-loop ((s str) (i i64) (n i64) (acc str))
+  (cond
+    ((fx>= i n) acc)
+    ((not (fx= (at s i) 122)) (xae-xat-unsanitize-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))
+    ((and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 122)) (xae-xat-unsanitize-loop s (fx+ i 2) n (cat acc "z")))
+    ((fx>= (fx+ i 2) n) nil)
+    (t
+     (let ((hi (xae-xat-hex-val (at s (fx+ i 1))))
+           (lo (xae-xat-hex-val (at s (fx+ i 2)))))
+       (if (or (fx< hi 0) (fx< lo 0))
+         nil
+         (xae-xat-unsanitize-loop s (fx+ i 3) n (cat acc (bytes-byte (fx+ (fx* hi 16) lo)))))))))
+
+;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of (`mz2ford` -> `m/ord`), or nil for
+;; any other name; module privacy checks a helper reference as this trait (the compiler's `xa-tr-helper-trait`).
+(def xae-xat-helper-trait ((nm str))
+  (if (and (fx> (len nm) 11) (fx= (at nm 0) 95) (fx= (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_"))
+    (let ((e (string-find nm "_" 11)))
+      (if (fx< e 12) nil (xae-xat-unsanitize-loop (sub nm 11 e) 0 (fx- e 11) "")))
+    nil))
+
 ;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
 ;; component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
 ;; impl written in another module defines them under its own prefix, while both describe the one method `cmp`
@@ -11265,6 +11295,7 @@
     (if (fx< sl 0) nil (sub low 0 sl))))
 
 ;; Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+;; A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
 (def xae-mod-chk-priv-stk ((stk (list any)) (privmap xae-str-map) ownmod) -> bool
   (if (or (fx= (len privmap) 0) (null stk))
     t
@@ -11272,7 +11303,9 @@
           (rem (cdr stk)))
       (cond
         ((symbolp x)
-         (let* ((low (string-downcase (str x)))
+         (let* ((low0 (string-downcase (str x)))
+                (tr (if (null (get privmap low0)) (xae-xat-helper-trait low0) nil))
+                (low (if (and (not (null tr)) (fx>= (string-find tr "/" 0) 0)) tr low0))
                 (pmod (get privmap low)))
            (if (and (not (null pmod)) (or (null ownmod) (not (equal pmod ownmod))))
              (let* ((sl (xae-mod-last-slash low 0 -1))

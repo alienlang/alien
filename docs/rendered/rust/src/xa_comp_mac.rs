@@ -16496,11 +16496,18 @@ pub fn xa_mod_priv_of_fn(fnm: Val) -> Val {
     }
 }
 
-/// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module.
+/// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+/// reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+/// trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
 pub fn xa_mod_priv_fail(low: Val, privmap: Val, ownmod: Val) -> Val {
     let hit = xa_avl_get(low, privmap);
     if hit.is_none() {
-        true
+        let tr = xa_tr_helper_trait(low);
+        if (tr.is_none() || (string_find(tr, "/", 0) < 0)) {
+            true
+        } else {
+            xa_mod_priv_fail(tr, privmap, ownmod)
+        }
     } else {
         let pmod = tail(hit);
         if (ownmod.is_none() || (!(pmod == ownmod))) {
