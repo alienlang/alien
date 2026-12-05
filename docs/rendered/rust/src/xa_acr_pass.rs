@@ -342,6 +342,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_node_listen"
     } else if (nm == "rt_b_node_connect") {
         "rt_acr_node_connect"
+    } else if (nm == "rt_b_shm_ring_call") {
+        "rt_acr_io_shm_ring_call"
     } else {
         None
     }
@@ -522,6 +524,11 @@ fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
         (s == "rt_b_node_connect") ||
         (s == "rt_clo_node_connect")) {
         "__acr_b_node_connect"
+    } else if ((s == "shm-ring-call") ||
+        (s == "shm_ring_call") ||
+        (s == "rt_b_shm_ring_call") ||
+        (s == "rt_clo_shm_ring_call")) {
+        "__acr_b_shm_ring_call"
     } else {
         None
     }
@@ -606,7 +613,13 @@ fn xa_acr_p_actor_stock_clo_p(lbl: Val) -> Val {
                                                                                                                                                         (lbl == "rt_clo_pmap_vec") ||
                                                                                                                                                         (
                                                                                                                                                             (lbl == "rt_clo_pfold") ||
-                                                                                                                                                            ((lbl == "rt_clo_par_run") || ((lbl == "rt_clo_node_listen") || (lbl == "rt_clo_node_connect")))
+                                                                                                                                                            (
+                                                                                                                                                                (lbl == "rt_clo_par_run") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (lbl == "rt_clo_node_listen") ||
+                                                                                                                                                                    ((lbl == "rt_clo_node_connect") || (lbl == "rt_clo_shm_ring_call"))
+                                                                                                                                                                )
+                                                                                                                                                            )
                                                                                                                                                         )
                                                                                                                                                     )
                                                                                                                                                 )

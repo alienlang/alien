@@ -15027,7 +15027,10 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["unix_write_bounded", 3],
         vec!["unix_write", 2],
         vec!["unix_close", 1],
-        vec!["write_elf_raw", 2]
+        vec!["write_elf_raw", 2],
+        vec!["shm_ring_attach", 1],
+        vec!["shm_ring_call", 3],
+        vec!["shm_ring_close", 1]
     ], HashMap::new());
     let m1 = xa_air_rt_bclo_add_specs(vec![
         vec!["bytes_skip_ws", 2],
@@ -16321,6 +16324,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_ux_fd_lock",
         "rt_ux_fd_generation",
         "rt_unix_fd_tab",
+        "rt_shm_generation",
+        "rt_shm_tab",
         "rt_proc_lock",
         "rt_proc_generation",
         "rt_rl_stdin_poison",
