@@ -341,6 +341,15 @@ sup_check_strategy(Strategy) ->
         false -> error(("supervisor: unsupported strategy: " ++ al_str(Strategy)))
     end.
 
+%% Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
+% @macro
+sup_send_notice(Parent, Tag, Fields) ->
+    Cells = fun(Loop, Xs, Acc) -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> Acc;
+            false -> Loop(Loop, al_cdr(Xs), [cons, al_car(Xs), Acc])
+        end end,
+    [send, Parent, [cons, Tag, Cells(Cells, lists:reverse(Fields), nil)]].
+
 %% Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 %% Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 % local
@@ -350,7 +359,7 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case (Msg =:= stop) of
         true -> sup_kill_all(lists:reverse(Children)),
-        (Parent ! ['sup-stopped' | [self()]]),
+        sup_send_notice(Parent, 'sup-stopped', [self()]),
         stopped;
         false -> case (not (is_list(Msg) andalso Msg =/= [])) of
             true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs);
@@ -378,7 +387,7 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
                                 Cid = al_at(Entry, 1),
                                 case (Reason =:= normal) of
                                     true ->
-                                        (Parent ! ['child-done' | [Cid | [ChildPid]]]),
+                                        sup_send_notice(Parent, 'child-done', [Cid, ChildPid]),
                                         sup_loop(Parent, Strategy, sup_rev_append(PrefixRev, Suffix), RestartTs, MaxRestarts, WindowNs);
                                     false ->
                                         Now = sys_time_ns(),
@@ -386,26 +395,31 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
                                         RecentCount = al_len(Recent),
                                         case (RecentCount > MaxRestarts) of
                                             true -> sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
-                                            (Parent ! ['sup-max-restarts' | [Cid | [ChildPid | [al_wrap((RecentCount - 1))]]]]),
+                                            sup_send_notice(Parent, 'sup-max-restarts', [Cid, ChildPid, al_wrap((RecentCount - 1))]),
                                             'max-restarts';
-                                            false -> case (Strategy =:= 'one-for-all') of
-                                                true -> _Kill = sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
-                                                NextChildren = sup_respawn_all(Children, nil),
-                                                (Parent ! ['children-restarted' | [Strategy | [Cid | [ChildPid | [sup_child_summary(NextChildren, nil) | [RecentCount]]]]]]),
+                                            false -> case ((Strategy =:= 'one-for-all') orelse (Strategy =:= 'rest-for-one')) of
+                                                true -> WholeP = (Strategy =:= 'one-for-all'),
+                                                Victims = case al_truthy(WholeP) of
+                                                    true -> sup_rev_append(Suffix, PrefixRev);
+                                                    false -> lists:reverse(Suffix)
+                                                end,
+                                                _Kill = sup_kill_all(Victims),
+                                                NextChildren = case al_truthy(WholeP) of
+                                                    true -> sup_respawn_all(Children, nil);
+                                                    false -> sup_rev_append(PrefixRev, sup_respawn_all(al_cons(Entry, Suffix), nil))
+                                                end,
+                                                sup_send_notice(
+                                                    Parent,
+                                                    'children-restarted',
+                                                    [Strategy, Cid, ChildPid, sup_child_summary(NextChildren, nil), RecentCount]
+                                                ),
                                                 sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, WindowNs);
-                                                false -> case (Strategy =:= 'rest-for-one') of
-                                                    true -> _Kill_1 = sup_kill_all(lists:reverse(Suffix)),
-                                                    Restarted = sup_respawn_all(al_cons(Entry, Suffix), nil),
-                                                    NextChildren_1 = sup_rev_append(PrefixRev, Restarted),
-                                                    (Parent ! ['children-restarted' | [Strategy | [Cid | [ChildPid | [sup_child_summary(NextChildren_1, nil) | [RecentCount]]]]]]),
-                                                    sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, WindowNs);
-                                                    false -> Spec = al_at(Entry, 2),
-                                                    NewPid = sup_spawn_child(Spec),
-                                                    NewEntry = al_vec([NewPid, Cid, Spec]),
-                                                    NextChildren_2 = sup_rev_append(PrefixRev, al_cons(NewEntry, Suffix)),
-                                                    (Parent ! ['child-restarted' | [Cid | [ChildPid | [NewPid | [RecentCount]]]]]),
-                                                    sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, WindowNs)
-                                                end
+                                                false -> Spec = al_at(Entry, 2),
+                                                NewPid = sup_spawn_child(Spec),
+                                                NewEntry = al_vec([NewPid, Cid, Spec]),
+                                                NextChildren_1 = sup_rev_append(PrefixRev, al_cons(NewEntry, Suffix)),
+                                                sup_send_notice(Parent, 'child-restarted', [Cid, ChildPid, NewPid, RecentCount]),
+                                                sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, WindowNs)
                                             end
                                         end
                                 end
@@ -427,7 +441,7 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
                             ReplyTo_1 = al_car(Rest1),
                             case is_pid(ReplyTo_1) of
                                 true -> (ReplyTo_1 ! ['sup-stopped', self()]);
-                                false -> (Parent ! ['sup-stopped' | [self()]])
+                                false -> sup_send_notice(Parent, 'sup-stopped', [self()])
                             end
                         end,
                         stopped;
@@ -454,7 +468,7 @@ sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     end,
     WindowNs = al_wrap((WinSec * 1000000000)),
     Children = sup_spawn_all(ChildSpecs, nil),
-    (Parent ! ['sup-ready' | [self() | [sup_child_summary(Children, nil)]]]),
+    sup_send_notice(Parent, 'sup-ready', [self(), sup_child_summary(Children, nil)]),
     sup_loop(Parent, Strategy, Children, nil, MaxRestarts, WindowNs).
 
 %% Spawn the supervisor actor itself, which owns starting and restarting the given specs.

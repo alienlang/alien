@@ -87,50 +87,47 @@
         (let ((v (get obj key)))
           (or (null v) (j/json-null-p v)))))
 
+  ;; Leaves missing and null fields at their default; validates a present value in the caller's binding.
+  (defmacro parse-optional-field (obj key fallback value validate)
+    `(if (json-absent-or-null-p ,obj ,key)
+       (cons 'ok ,fallback)
+       (let ((,value (get ,obj ,key))) ,validate)))
+
+  ;; Reject non-finite numbers uniformly, including after promotion from an exact integer.
+  (def- finite-field-result ((key str) (v f64)) -> (pair sym any)
+    (if (num/f64-finite-p v)
+      (cons 'ok v)
+      (cons 'err (cat "parameter '" key "' must be a finite number"))))
+
   ;; Extracts an optional finite f64 field from obj, rejecting wrong types or non-finite values.
   (def- parse-opt-f64 ((obj (map str any)) (key str) (default-val f64)) -> (pair sym any)
-    (if (json-absent-or-null-p obj key)
-      (cons 'ok default-val)
-      (let ((v (get obj key)))
-        (cond
-          ((f64p v)
-           (if (num/f64-finite-p v)
-             (cons 'ok v)
-             (cons 'err (cat "parameter '" key "' must be a finite number"))))
-          ((exact-int-p v)
-           (let ((fv (f64 v)))
-             (if (num/f64-finite-p fv)
-               (cons 'ok fv)
-               (cons 'err (cat "parameter '" key "' must be a finite number")))))
-          (t (cons 'err (cat "parameter '" key "' must be a number")))))))
+    (parse-optional-field obj key default-val v
+      (cond
+        ((f64p v) (finite-field-result key v))
+        ((exact-int-p v) (finite-field-result key (f64 v)))
+        (t (cons 'err (cat "parameter '" key "' must be a number"))))))
 
   ;; Extracts an optional integer representable by the engine's fixnum fields.
   (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
-    (if (json-absent-or-null-p obj key)
-      (cons 'ok default-val)
-      (let ((v (get obj key)))
-        (if (exact-int-p v)
-          (cons 'ok v)
-          (cons 'err (cat "parameter '" key "' must be a supported integer"))))))
+    (parse-optional-field obj key default-val v
+      (if (exact-int-p v)
+        (cons 'ok v)
+        (cons 'err (cat "parameter '" key "' must be a supported integer")))))
 
   ;; Extracts an optional boolean field from obj, rejecting non-booleans.
   (def- parse-opt-bool ((obj (map str any)) (key str) (default-val bool)) -> (pair sym any)
-    (if (json-absent-or-null-p obj key)
-      (cons 'ok default-val)
-      (let ((v (get obj key)))
-        (cond
-          ((or (j/sjtrue-p v) (eq v t)) (cons 'ok t))
-          ((j/sjfalse-p v) (cons 'ok nil))
-          (t (cons 'err (cat "parameter '" key "' must be a boolean")))))))
+    (parse-optional-field obj key default-val v
+      (cond
+        ((or (j/sjtrue-p v) (eq v t)) (cons 'ok t))
+        ((j/sjfalse-p v) (cons 'ok nil))
+        (t (cons 'err (cat "parameter '" key "' must be a boolean"))))))
 
   ;; Extracts an optional string field from obj, rejecting non-strings.
   (def- parse-opt-str ((obj (map str any)) (key str) (default-val str)) -> (pair sym any)
-    (if (json-absent-or-null-p obj key)
-      (cons 'ok default-val)
-      (let ((v (get obj key)))
-        (if (stringp v)
-          (cons 'ok v)
-          (cons 'err (cat "parameter '" key "' must be a string"))))))
+    (parse-optional-field obj key default-val v
+      (if (stringp v)
+        (cons 'ok v)
+        (cons 'err (cat "parameter '" key "' must be a string")))))
 
   ;; Rejects unsupported OpenAI parameters (n != 1, logprobs, top_logprobs, tools, functions).
   (def- check-unsupported-fields ((obj (map str any))) -> (pair sym any)
@@ -705,36 +702,26 @@
            "free_kv_blocks" free-blocks
            "total_kv_blocks" total-blocks)))
 
+  ;; Emits the completion envelope, shared by ordinary responses and the final SSE usage frame.
+  (def- openai-response-envelope ((req-id str) (created i64) (model str) (obj-type str)
+                                    (choices (vec any)) (prompt-toks i64) (comp-toks i64)) -> str
+    (let ((usage (map "prompt_tokens" prompt-toks "completion_tokens" comp-toks
+                      "total_tokens" (fx+ prompt-toks comp-toks))))
+      (j/encode (map "id" req-id "object" obj-type "created" created "model" model
+                     "choices" choices "usage" usage))))
+
   ;; Formats a non-streaming /v1/chat/completions JSON response.
   (def format-chat-response-json ((req-id str) (created i64) (model str) (content str)
                                   (finish-reason str) (prompt-toks i64) (comp-toks i64)) -> str
     (let* ((msg (map "role" "assistant" "content" (utf8-sanitize content)))
-           (choice (map "index" 0 "message" msg "finish_reason" finish-reason))
-           (usage (map "prompt_tokens" prompt-toks
-                       "completion_tokens" comp-toks
-                       "total_tokens" (fx+ prompt-toks comp-toks))))
-      (j/encode
-        (map "id" req-id
-             "object" "chat.completion"
-             "created" created
-             "model" model
-             "choices" (vec choice)
-             "usage" usage))))
+           (choice (map "index" 0 "message" msg "finish_reason" finish-reason)))
+      (openai-response-envelope req-id created model "chat.completion" (vec choice) prompt-toks comp-toks)))
 
   ;; Formats a non-streaming /v1/completions JSON response.
   (def format-completions-response-json ((req-id str) (created i64) (model str) (text str)
                                          (finish-reason str) (prompt-toks i64) (comp-toks i64)) -> str
-    (let* ((choice (map "index" 0 "text" (utf8-sanitize text) "finish_reason" finish-reason))
-           (usage (map "prompt_tokens" prompt-toks
-                       "completion_tokens" comp-toks
-                       "total_tokens" (fx+ prompt-toks comp-toks))))
-      (j/encode
-        (map "id" req-id
-             "object" "text_completion"
-             "created" created
-             "model" model
-             "choices" (vec choice)
-             "usage" usage))))
+    (let ((choice (map "index" 0 "text" (utf8-sanitize text) "finish_reason" finish-reason)))
+      (openai-response-envelope req-id created model "text_completion" (vec choice) prompt-toks comp-toks)))
 
   ;; Quotes a possibly absent SSE field without allocating a JSON null sentinel.
   (def- sse-json-field ((v (? str))) -> str
@@ -762,16 +749,7 @@
   (def format-sse-usage-chunk ((req-id str) (created i64) (model str) (is-chat bool)
                                (prompt-toks i64) (comp-toks i64)) -> str
     (let* ((obj-type (if is-chat "chat.completion.chunk" "text_completion"))
-           (usage (map "prompt_tokens" prompt-toks
-                       "completion_tokens" comp-toks
-                       "total_tokens" (fx+ prompt-toks comp-toks)))
-           (payload (j/encode
-                      (map "id" req-id
-                           "object" obj-type
-                           "created" created
-                           "model" model
-                           "choices" (vec)
-                           "usage" usage))))
+           (payload (openai-response-envelope req-id created model obj-type (vec) prompt-toks comp-toks)))
       (cat "data: " payload "\n\n")))
 
   ;; Formats an in-stream OpenAI SSE error event when a failure occurs after headers are sent.

@@ -672,139 +672,76 @@ func etsFlushStale() bool {
 	}
 }
 
+// Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+// macro
+func etsKeyRpc(tbl any, key any, command any, args any, reply any, field any, errorReply any) any {
+	guard := []any{alSym("fx="), alSym("r2#"), alSym("ref#")}
+	pat := func() any { if alTruthy(field) { return []any{reply, alSym("r2#"), field} }; return []any{reply, alSym("r2#")} }()
+	ok := []any{
+		pat,
+		alSym(":when"),
+		guard,
+		func() any { if alTruthy(field) { return field }; return true }(),
+	}
+	timeout := []any{[]any{alSym(":after"), []any{alSym("ets-wait-ms")}}, nil}
+	clauses := func() any {
+		if alTruthy(errorReply) {
+			return []any{
+				ok,
+				[]any{[]any{errorReply, alSym("r2#"), alSym("_")}, alSym(":when"), guard, nil},
+				timeout,
+			}
+		} else {
+			return []any{ok, timeout}
+		}
+	}()
+	return []any{
+		alSym("progn"),
+		[]any{alSym("ets-flush-stale")},
+		[]any{
+			alSym("let*"),
+			[]any{
+				[]any{[]any{alSym("me#"), []any{alSym("pid"), alSym("etsshardreply")}}, []any{alSym("self")}},
+				[]any{alSym("ref#"), []any{alSym("sys-time-ns")}},
+			},
+			[]any{
+				alSym("send"),
+				[]any{alSym("ets-shard-for"), tbl, key},
+				alCons(command, alCons(key, append(args, []any{alSym("me#"), alSym("ref#"), []any{alSym("ets-deadline")}}))),
+			},
+			alCons(alSym("recv-match"), clauses),
+		},
+	}
+}
+
 // Insert or update a key-value pair in the sharded ETS table.
 // !caps: (!io !actors)
 func etsPut(tbl EtsTable, key string, val string) bool {
-	etsFlushStale()
-	var me AlPid[EtsShardReply] = self()
-	ref := sysTimeNs()
-	send(
-		etsShardFor(tbl, key),
-		EtsCmdPut{Key: key, Val: val, ReplyTo: me, Ref: ref, Deadline: etsDeadline()},
-	)
-	__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(EtsReplyOk); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			if (r2 == ref) {
-				return true
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return etsKeyRpc(tbl, key, etscmdput, val(), etsreplyok, nil, nil)
 }
 
 // Retrieve the value for a key, or nil if absent.
 // !caps: (!io !actors)
 func etsGet(tbl EtsTable, key string) *string {
-	etsFlushStale()
-	var me AlPid[EtsShardReply] = self()
-	ref := sysTimeNs()
-	send(etsShardFor(tbl, key), EtsCmdGet{Key: key, ReplyTo: me, Ref: ref, Deadline: etsDeadline()})
-	__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(EtsReplyVal); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			val := __xar_v.Val
-			_ = val
-			if (r2 == ref) {
-				return val
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return etsKeyRpc(tbl, key, etscmdget, nil, etsreplyval, val, nil)
 }
 
 // Check whether a key exists in the sharded ETS table.
 // !caps: (!io !actors)
 func etsHas(tbl EtsTable, key string) bool {
-	etsFlushStale()
-	var me AlPid[EtsShardReply] = self()
-	ref := sysTimeNs()
-	send(etsShardFor(tbl, key), EtsCmdHas{Key: key, ReplyTo: me, Ref: ref, Deadline: etsDeadline()})
-	__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(EtsReplyBool); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			flag := __xar_v.Flag
-			_ = flag
-			if (r2 == ref) {
-				return flag
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return etsKeyRpc(tbl, key, etscmdhas, nil, etsreplybool, flag, nil)
 }
 
 // Delete a key from the sharded ETS table.
 // !caps: (!io !actors)
 func etsDel(tbl EtsTable, key string) bool {
-	etsFlushStale()
-	var me AlPid[EtsShardReply] = self()
-	ref := sysTimeNs()
-	send(etsShardFor(tbl, key), EtsCmdDel{Key: key, ReplyTo: me, Ref: ref, Deadline: etsDeadline()})
-	__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(EtsReplyOk); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			if (r2 == ref) {
-				return true
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return etsKeyRpc(tbl, key, etscmddel, nil, etsreplyok, nil, nil)
 }
 
-// Atomically add delta to a decimal counter key, returning the new value, or nil when the stored
-// value is not a decimal fixnum, the result would leave the fixnum range, or the call timed out.
+// Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
 // !caps: (!io !actors)
 func etsUpdateCounter(tbl EtsTable, key string, delta int64) *int64 {
-	etsFlushStale()
-	var me AlPid[EtsShardReply] = self()
-	ref := sysTimeNs()
-	send(
-		etsShardFor(tbl, key),
-		EtsCmdUpdateCounter{Key: key, Delta: delta, ReplyTo: me, Ref: ref, Deadline: etsDeadline()},
-	)
-	__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(EtsReplyInt); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			val := __xar_v.Num
-			_ = val
-			if (r2 == ref) {
-				return val
-			}
-		}
-		if __xar_v, ok := __xar_m.(EtsReplyErr); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			if (r2 == ref) {
-				return nil
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return etsKeyRpc(tbl, key, etscmdupdatecounter, delta(), etsreplyint, val, etsreplyerr)
 }
 
 // Group keys by shard; a read does not need to preserve input order.

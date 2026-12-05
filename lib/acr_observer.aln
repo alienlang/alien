@@ -682,24 +682,34 @@
       (cat "[" (join-str (reverse acc) ",") "]")
       (json-str-list-loop (cdr xs) (cons (json-str (car xs)) acc))))
 
+  ;; Build static JSON field prefixes; values must already be JSON-encoded expressions.
+  (defmacro obs-json-object (&rest fields)
+    (let ((parts (lambda (loop remaining prefix acc)
+                   (if (null remaining)
+                     (reverse (cons "}" acc))
+                     (let ((field (car remaining)))
+                       (loop loop (cdr remaining) ","
+                         (cons (car (cdr field)) (cons (cat prefix "\"" (car field) "\":") acc))))))))
+      (if (null fields) "{}"
+        `(bytes-concat (list ,@(parts parts fields "{" nil))))))
+
   ;; Serialize an ObsSummary record into a JSON object string.
   (def- summary-to-json ((s ObsSummary) (node-name str) (allow-kill bool)) -> str
-    (bytes-concat
-      (list "{\"node\":" (json-str node-name)
-            ",\"live\":" (str (obssummary-live s))
-            ",\"dead\":" (str (obssummary-dead s))
-            ",\"crashes\":" (str (obssummary-crashes s))
-            ",\"total_registered\":" (str (obssummary-total-registered s))
-            ",\"total_messages\":" (str (obssummary-total-messages s))
-            ",\"total_events\":" (str (obssummary-total-events s))
-            ",\"event_count\":" (str (obssummary-event-count s))
-            ",\"event_cap\":" (str (obssummary-event-cap s))
-            ",\"uptime_ms\":" (str (obssummary-uptime-ms s))
-            ",\"throughput_per_sec\":" (str (obssummary-throughput-per-sec s))
-            ",\"supervisors\":" (str (obssummary-supervisors s))
-            ",\"ws_clients\":" (str (obssummary-ws-clients s))
-            ",\"allow_kill\":" (if allow-kill "true" "false")
-            "}")))
+    (obs-json-object
+      ("node" (json-str node-name))
+      ("live" (str (obssummary-live s)))
+      ("dead" (str (obssummary-dead s)))
+      ("crashes" (str (obssummary-crashes s)))
+      ("total_registered" (str (obssummary-total-registered s)))
+      ("total_messages" (str (obssummary-total-messages s)))
+      ("total_events" (str (obssummary-total-events s)))
+      ("event_count" (str (obssummary-event-count s)))
+      ("event_cap" (str (obssummary-event-cap s)))
+      ("uptime_ms" (str (obssummary-uptime-ms s)))
+      ("throughput_per_sec" (str (obssummary-throughput-per-sec s)))
+      ("supervisors" (str (obssummary-supervisors s)))
+      ("ws_clients" (str (obssummary-ws-clients s)))
+      ("allow_kill" (if allow-kill "true" "false"))))
 
   ;; Serialize one ObsProcess record into a JSON object string with live uptime calculation.
   (def- process-to-json ((p ObsProcess) (now-ms i64)) -> str
@@ -707,20 +717,19 @@
            (end-ms (if alive-p now-ms (obsprocess-exited-ms p)))
            (up0 (fx- end-ms (obsprocess-registered-ms p)))
            (up-ms (if (fx< up0 0) 0 up0)))
-      (bytes-concat
-        (list "{\"id\":" (str (obsprocess-id p))
-              ",\"pid\":" (json-str (cat "pid#" (str (obsprocess-id p))))
-              ",\"name\":" (json-str (obsprocess-name p))
-              ",\"status\":" (json-str (if alive-p "alive" "dead"))
-              ",\"role\":" (json-str (obsprocess-role p))
-              ",\"tags\":" (json-str-list-loop (obsprocess-tags p) nil)
-              ",\"msg_count\":" (str (obsprocess-msg-count p))
-              ",\"latency_us\":" (str (obsprocess-latency-us p))
-              ",\"uptime_ms\":" (str up-ms)
-              ",\"registered_ms\":" (str (obsprocess-registered-ms p))
-              ",\"exited_ms\":" (str (obsprocess-exited-ms p))
-              ",\"exit_reason\":" (json-str (obsprocess-exit-reason p))
-              "}"))))
+      (obs-json-object
+        ("id" (str (obsprocess-id p)))
+        ("pid" (json-str (cat "pid#" (str (obsprocess-id p)))))
+        ("name" (json-str (obsprocess-name p)))
+        ("status" (json-str (if alive-p "alive" "dead")))
+        ("role" (json-str (obsprocess-role p)))
+        ("tags" (json-str-list-loop (obsprocess-tags p) nil))
+        ("msg_count" (str (obsprocess-msg-count p)))
+        ("latency_us" (str (obsprocess-latency-us p)))
+        ("uptime_ms" (str up-ms))
+        ("registered_ms" (str (obsprocess-registered-ms p)))
+        ("exited_ms" (str (obsprocess-exited-ms p)))
+        ("exit_reason" (json-str (obsprocess-exit-reason p))))))
 
   ;; Serialize a list of ObsProcess records into a JSON array string.
   (def- processes-to-json-loop ((ps (list ObsProcess)) (now-ms i64) (acc (list str))) -> str
@@ -730,15 +739,14 @@
 
   ;; Serialize one ObsEvent record into a JSON object string.
   (def- event-to-json ((ev ObsEvent)) -> str
-    (bytes-concat
-      (list "{\"seq\":" (str (obsevent-seq ev))
-            ",\"ts_ms\":" (str (obsevent-ts-ms ev))
-            ",\"kind\":" (json-str (obsevent-kind ev))
-            ",\"pid_id\":" (str (obsevent-pid-id ev))
-            ",\"name\":" (json-str (obsevent-name ev))
-            ",\"detail\":" (json-str (obsevent-detail ev))
-            ",\"latency_us\":" (str (obsevent-latency-us ev))
-            "}")))
+    (obs-json-object
+      ("seq" (str (obsevent-seq ev)))
+      ("ts_ms" (str (obsevent-ts-ms ev)))
+      ("kind" (json-str (obsevent-kind ev)))
+      ("pid_id" (str (obsevent-pid-id ev)))
+      ("name" (json-str (obsevent-name ev)))
+      ("detail" (json-str (obsevent-detail ev)))
+      ("latency_us" (str (obsevent-latency-us ev)))))
 
   ;; Serialize a list of ObsEvent records into a JSON array string.
   (def- events-to-json-loop ((evs (list ObsEvent)) (acc (list str))) -> str
@@ -1492,6 +1500,13 @@
   ;; Interactive Self-Contained HTML Dashboard (Zero External Dependencies)
   ;; ---------------------------------------------------------------------------
 
+  ;; Pre-render the fixed table skeleton from trusted literal column labels and a body id.
+  (defmacro obs-dashboard-table (body-id &rest labels)
+    (let ((cells (lambda (loop remaining acc)
+                   (if (null remaining) acc
+                     (loop loop (cdr remaining) (cat acc "<th>" (car remaining) "</th>"))))))
+      (cat (cells cells labels "<table><thead><tr>") "</tr></thead><tbody id=\"" body-id "\"></tbody></table>")))
+
   ;; Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
   (def- render-dashboard-html ((opts ObsOpts) (ws-port i64) (kill-token str)) -> str
     (let ((safe-node (obs-html-escape (obsopts-node-name opts)))
@@ -1528,13 +1543,10 @@
           "<button onclick=\"refreshAll()\">Refresh</button></div></div>"
           "<div class=\"cards\" id=\"cards\"></div>"
           "<h2>Processes / Actors</h2>"
-          "<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>"
-          "<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>"
-          "<tbody id=\"procs\"></tbody></table>"
+          (obs-dashboard-table "procs" "ID" "Name" "Role" "Status" "Tags" "Msgs" "Lat(us)" "Uptime(ms)" "Exit" "Action")
           "<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>"
           "<h2>Recent Events</h2>"
-          "<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>"
-          "<tbody id=\"events\"></tbody></table>"
+          (obs-dashboard-table "events" "Seq" "Time(ms)" "Kind" "Actor" "Detail" "Lat(us)")
           "<script>"
           "const WS_PORT=" (str ws-port) ";const ALLOW_KILL=" kill-flag ";const KILL_TOKEN=" js-token ";"
           "function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')"
@@ -1792,10 +1804,6 @@
 
   ;; Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
   (def observer-ws-port ((o Observer)) -> i64
-    (observer-ws-port-raw o))
-
-  ;; Internal accessor helper avoiding name clash with exported observer-ws-port.
-  (def- observer-ws-port-raw ((o Observer)) -> i64
     (match o
       ((Observer _ _ _ wp _ _ _ _) wp)))
 
@@ -1888,114 +1896,69 @@
   ;; Public API: Process Registration, Metrics, Events & Supervisor Topology
   ;; ---------------------------------------------------------------------------
 
+  ;; Send a typed observer request and extract its reply payload, with a per-call fallback.
+  (defmacro obs-call (engine command args reply fallback)
+    (list 'let (list (list 'ref# (list 'next-rpc-ref)))
+      (list 'send engine (cons command (cons '(self) (cons 'ref# args))))
+      (list 'match (list 'await-obs-reply 'ref#)
+        (list (list reply '_ 'value#) 'value#)
+        (list '_ fallback))))
+
   ;; Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
   ;; Returns the assigned stable integer process ID.
   (def (observer-register m) ((o Observer) (target (pid m)) (name str) (role str) (tags (list str)))
                              -> i64 (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsReg (self) ref (as-target-pid target) name role tags))
-      (match (await-obs-reply ref)
-        ((ObsIdReply _ id) id)
-        (_ 0))))
+    (obs-call (observer-engine o) ObsReg ((as-target-pid target) name role tags) ObsIdReply 0))
 
   ;; Remove actor target from the observer registry and log an unregister event.
   (def (observer-unregister m) ((o Observer) (target (pid m))) -> bool (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsUnreg (self) ref (as-target-pid target)))
-      (match (await-obs-reply ref)
-        ((ObsAck _ ok) ok)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsUnreg ((as-target-pid target)) ObsAck nil))
 
   ;; Record message count delta and optional latency sample (microseconds) for target actor.
   (def (observer-record-metric m) ((o Observer) (target (pid m)) (msg-delta i64) (latency-us i64))
                                   -> bool (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsMetric (self) ref (as-target-pid target) msg-delta latency-us))
-      (match (await-obs-reply ref)
-        ((ObsAck _ ok) ok)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsMetric ((as-target-pid target) msg-delta latency-us) ObsAck nil))
 
   ;; Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
   (def observer-record-event ((o Observer) (kind str) (pid-id i64) (name str)
                               (detail str) (latency-us i64)) -> i64 (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsRecordEvent (self) ref kind pid-id name detail latency-us))
-      (match (await-obs-reply ref)
-        ((ObsIdReply _ seq) seq)
-        (_ 0))))
+    (obs-call (observer-engine o) ObsRecordEvent (kind pid-id name detail latency-us) ObsIdReply 0))
 
   ;; Return all currently tracked process records ordered by registration ID.
   (def observer-processes ((o Observer)) -> (list ObsProcess) (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetProcesses (self) ref))
-      (match (await-obs-reply ref)
-        ((ObsProcessesReply _ ps) ps)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsGetProcesses () ObsProcessesReply nil))
 
   ;; Return the tracked ObsProcess record for target actor, or nil if not registered.
   (def (observer-process-info m) ((o Observer) (target (pid m))) -> (? ObsProcess) (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetProcessInfo (self) ref (as-target-pid target)))
-      (match (await-obs-reply ref)
-        ((ObsProcInfoReply _ p) p)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsGetProcessInfo ((as-target-pid target)) ObsProcInfoReply nil))
 
   ;; Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
   (def observer-summary ((o Observer)) -> ObsSummary (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetSummary (self) ref))
-      (match (await-obs-reply ref)
-        ((ObsSummaryReply _ s) s)
-        (_ (make-obssummary 0 0 0 0 0 0 0 0 0 0 0 0)))))
+    (obs-call (observer-engine o) ObsGetSummary () ObsSummaryReply (make-obssummary 0 0 0 0 0 0 0 0 0 0 0 0)))
 
   ;; Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
   (def observer-internals ((o Observer)) -> ObsInternals (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetInternals (self) ref))
-      (match (await-obs-reply ref)
-        ((ObsInternalsReply _ iv) iv)
-        (_ (make-obsinternals 0 0 0 0)))))
+    (obs-call (observer-engine o) ObsGetInternals () ObsInternalsReply (make-obsinternals 0 0 0 0)))
 
   ;; Register or update a supervisor node in the topology tree and monitor its pid.
   ;; Returns the assigned supervisor ID.
   (def (observer-register-supervisor m) ((o Observer) (sup-pid (pid m)) (name str) (strategy str)
                                          (parent-id i64) (children (list i64))
                                          (restarts i64) (health str)) -> i64 (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o)
-        (ObsRegSup (self) ref (as-target-pid sup-pid) name strategy parent-id children restarts health))
-      (match (await-obs-reply ref)
-        ((ObsIdReply _ sid) sid)
-        (_ 0))))
+    (obs-call (observer-engine o) ObsRegSup ((as-target-pid sup-pid) name strategy parent-id children restarts health) ObsIdReply 0))
 
   ;; Remove supervisor node sup-pid from the observer topology registry.
   (def (observer-unregister-supervisor m) ((o Observer) (sup-pid (pid m))) -> bool (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsUnregSup (self) ref (as-target-pid sup-pid)))
-      (match (await-obs-reply ref)
-        ((ObsAck _ ok) ok)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsUnregSup ((as-target-pid sup-pid)) ObsAck nil))
 
   ;; Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
   (def observer-record-restart ((o Observer) (sup-id i64) (detail str)) -> bool (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsRecordRestart (self) ref sup-id detail))
-      (match (await-obs-reply ref)
-        ((ObsAck _ ok) ok)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsRecordRestart (sup-id detail) ObsAck nil))
 
   ;; Return all registered supervisor nodes ordered by supervisor ID.
   (def observer-tree ((o Observer)) -> (list ObsSupNode) (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetTree (self) ref))
-      (match (await-obs-reply ref)
-        ((ObsTreeReply _ ns) ns)
-        (_ nil))))
+    (obs-call (observer-engine o) ObsGetTree () ObsTreeReply nil))
 
   ;; Return the latest retained events from the bounded ring buffer in chronological order.
   (def observer-events ((o Observer)) -> (list ObsEvent) (!io !actors)
-    (let ((ref (next-rpc-ref)))
-      (send (observer-engine o) (ObsGetEvents (self) ref))
-      (match (await-obs-reply ref)
-        ((ObsEventsReply _ evs) evs)
-        (_ nil)))))
+    (obs-call (observer-engine o) ObsGetEvents () ObsEventsReply nil)))

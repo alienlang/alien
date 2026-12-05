@@ -419,57 +419,52 @@ pub mod acr_chaos {
         reverse(simworld_trace_rev(w))
     }
 
+    /// Copy a named world with only the specified (:field expression) overrides.
+    // macro
+    pub fn chaos_world_with(w: Val, changes: Val) -> Val {
+        let field = (|key, keep| {
+            let change = assoc(key, changes);
+            if al_truthy(change) {
+                head(tail(change))
+            } else {
+                keep
+            }
+        });
+        vec![
+            sym("make-simworld"),
+            field(sym(":now-ms"), vec![sym("simworld-now-ms"), w]),
+            field(sym(":step"), vec![sym("simworld-step"), w]),
+            field(sym(":next-seq"), vec![sym("simworld-next-seq"), w]),
+            field(sym(":rng"), vec![sym("simworld-rng"), w]),
+            field(sym(":cfg"), vec![sym("simworld-cfg"), w]),
+            field(sym(":queue"), vec![sym("simworld-queue"), w]),
+            field(sym(":partitions"), vec![sym("simworld-partitions"), w]),
+            field(sym(":crashed"), vec![sym("simworld-crashed"), w]),
+            field(sym(":clock-skew"), vec![sym("simworld-clock-skew"), w]),
+            field(sym(":trace-rev"), vec![sym("simworld-trace-rev"), w])
+        ]
+    }
+
     /// Record control faults and dispatches without advancing the dispatch step.
     // local
     fn record(w: SimWorld, kind: Symbol, a: String, b: String, payload: String) -> SimWorld {
-        make_simworld(
-            simworld_now_ms(w),
-            simworld_step(w),
-            simworld_next_seq(w),
-            simworld_rng(w),
-            simworld_cfg(w),
-            simworld_queue(w),
-            simworld_partitions(w),
-            simworld_crashed(w),
-            simworld_clock_skew(w),
+        chaos_world_with(w, _trace_rev(
             cons(
                 make_traceentry(simworld_step(w), simworld_now_ms(w), kind, a, b, payload),
                 simworld_trace_rev(w)
             )
-        )
+        ))
     }
 
     /// Replace network partitions while retaining every other world component.
     // local
     fn set_parts(w: SimWorld, parts: HashMap<String, bool>) -> SimWorld {
-        make_simworld(
-            simworld_now_ms(w),
-            simworld_step(w),
-            simworld_next_seq(w),
-            simworld_rng(w),
-            simworld_cfg(w),
-            simworld_queue(w),
-            parts,
-            simworld_crashed(w),
-            simworld_clock_skew(w),
-            simworld_trace_rev(w)
-        )
+        chaos_world_with(w, _partitions(parts))
     }
 
     /// Set and trace local skew; it never changes the global scheduler's monotonic ordering.
     pub fn sim_world_set_skew(w: SimWorld, node: String, skew: i64) -> SimWorld {
-        record(make_simworld(
-            simworld_now_ms(w),
-            simworld_step(w),
-            simworld_next_seq(w),
-            simworld_rng(w),
-            simworld_cfg(w),
-            simworld_queue(w),
-            simworld_partitions(w),
-            simworld_crashed(w),
-            map_put(simworld_clock_skew(w), node, skew),
-            simworld_trace_rev(w)
-        ), sym("skew"), node, node, skew.to_string())
+        record(chaos_world_with(w, _clock_skew(map_put(simworld_clock_skew(w), node, skew))), sym("skew"), node, node, skew.to_string())
     }
 
     /// Local perceived time may be negative; positive overflow saturates at i64 max.
@@ -529,18 +524,7 @@ pub mod acr_chaos {
         };
         let seq = simworld_next_seq(w);
         let kind = (if al_truthy(down) { sym("crash") } else { sym("restart") });
-        record(make_simworld(
-            simworld_now_ms(w),
-            simworld_step(w),
-            (seq + 1),
-            simworld_rng(w),
-            simworld_cfg(w),
-            event_insert(make_simevent(sim_world_now(w), seq, kind, node, node, ""), q, None),
-            simworld_partitions(w),
-            map_put(simworld_crashed(w), node, down),
-            simworld_clock_skew(w),
-            simworld_trace_rev(w)
-        ), kind, node, node, "")
+        record(chaos_world_with(w, _next_seq((seq + 1)), _queue(event_insert(make_simevent(sim_world_now(w), seq, kind, node, node, ""), q, None)), _crashed(map_put(simworld_crashed(w), node, down))), kind, node, node, "")
     }
 
     /// Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics.
@@ -582,18 +566,7 @@ pub mod acr_chaos {
     /// Replace queue, RNG, and next sequence together after scheduling.
     // local
     fn set_queue(w: SimWorld, q: Vec<SimEvent>, rng: ChaosRng, seq: i64) -> SimWorld {
-        make_simworld(
-            simworld_now_ms(w),
-            simworld_step(w),
-            seq,
-            rng,
-            simworld_cfg(w),
-            q,
-            simworld_partitions(w),
-            simworld_crashed(w),
-            simworld_clock_skew(w),
-            simworld_trace_rev(w)
-        )
+        chaos_world_with(w, _next_seq(seq), _rng(rng), _queue(q))
     }
 
     /// Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
@@ -615,18 +588,13 @@ pub mod acr_chaos {
         }
     }
 
-    /// Enqueue a message at an absolute deadline with a fresh deterministic identity.
+    /// Queue a transport message or timer with a clamped deadline and a fresh sequence number.
     // local
-    fn enqueue_msg(w: SimWorld, a: String, b: String, payload: String, delay: i64, rng: ChaosRng) -> SimWorld {
+    fn enqueue_event(w: SimWorld, kind: Symbol, a: String, b: String, payload: String, delay: i64, rng: ChaosRng) -> SimWorld {
         let seq = simworld_next_seq(w);
-        set_queue(w, event_insert(make_simevent(
-            sat_add_nonneg(sim_world_now(w), (if (delay < 0) { 0 } else { delay })),
-            seq,
-            sym("msg"),
-            a,
-            b,
-            payload
-        ), simworld_queue(w), None), rng, (seq + 1))
+        let due = sat_add_nonneg(sim_world_now(w), (if (delay < 0) { 0 } else { delay }));
+        let ev = make_simevent(due, seq, kind, a, b, payload);
+        set_queue(w, event_insert(ev, simworld_queue(w), None), rng, (seq + 1))
     }
 
     /// Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
@@ -643,10 +611,10 @@ pub mod acr_chaos {
             } else {
                 let delay = sample_delay(tail(drop), cfg);
                 let dup = chaos_rng_prob(tail(delay), faultconfig_dup_pct(cfg));
-                let w1 = enqueue_msg(w, a, b, payload, head(delay), tail(dup));
+                let w1 = enqueue_event(w, sym("msg"), a, b, payload, head(delay), tail(dup));
                 if al_truthy(head(dup)) {
                     let d2 = sample_delay(tail(dup), cfg);
-                    record(enqueue_msg(w1, a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload)
+                    record(enqueue_event(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload)
                 } else {
                     w1
                 }
@@ -659,15 +627,7 @@ pub mod acr_chaos {
         if al_truthy(chaos_is_crashed(w, node)) {
             record(w, sym("drop"), node, node, payload)
         } else {
-            let seq = simworld_next_seq(w);
-            set_queue(w, event_insert(make_simevent(
-                sat_add_nonneg(sim_world_now(w), (if (delay < 0) { 0 } else { delay })),
-                seq,
-                sym("timer"),
-                node,
-                node,
-                payload
-            ), simworld_queue(w), None), simworld_rng(w), (seq + 1))
+            enqueue_event(w, sym("timer"), node, node, payload, delay, simworld_rng(w))
         }
     }
 
@@ -680,18 +640,7 @@ pub mod acr_chaos {
             let ev = head(q);
             let at_ms = simevent_deliver_ms(ev);
             let now = sim_world_now(w);
-            let w1 = make_simworld(
-                (if (at_ms > now) { at_ms } else { now }),
-                (simworld_step(w) + 1),
-                simworld_next_seq(w),
-                simworld_rng(w),
-                simworld_cfg(w),
-                tail(q),
-                simworld_partitions(w),
-                simworld_crashed(w),
-                simworld_clock_skew(w),
-                simworld_trace_rev(w)
-            );
+            let w1 = chaos_world_with(w, _now_ms((if (at_ms > now) { at_ms } else { now })), _step((simworld_step(w) + 1)), _queue(tail(q)));
             let blocked = if (!(al_eq(simevent_kind(ev), sym("crash")) || al_eq(simevent_kind(ev), sym("restart")))) {
                 al_or(
                     chaos_is_crashed(w, simevent_dst(ev)),
@@ -1337,12 +1286,21 @@ pub mod acr_chaos {
         }
     }
 
+    /// Send a live proxy control command and await its correlated status acknowledgement.
+    // macro
+    pub fn chaos_proxy_ack_call(proxy: Val, command: Val, status: Val, args: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![vec![sym("ref#"), vec![sym("fresh-ref")]]],
+            vec![sym("send"), proxy, cons(command, append(args, vec![sym("ref#"), vec![sym("self")]]))],
+            vec![sym("await-ack"), sym("ref#"), status]
+        ]
+    }
+
     /// Register or replace a typed target; correlates the reply with a fresh monotonic ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_register(proxy: ChaosProxyPid, name: String, target: ChaosNodePid) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyRegister(name, target, ref_, self_()));
-        await_ack(ref_, sym("ok"))
+        chaos_proxy_ack_call(proxy, proxyregister, sym("ok"), name, target)
     }
 
     /// Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt.
@@ -1355,33 +1313,25 @@ pub mod acr_chaos {
     /// Acknowledge installation of a bidirectional live partition using a correlated ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_partition(proxy: ChaosProxyPid, a: String, b: String) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyPartition(a, b, ref_, self_()));
-        await_ack(ref_, sym("ok"))
+        chaos_proxy_ack_call(proxy, proxypartition, sym("ok"), a, b)
     }
 
     /// Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_partition_oneway(proxy: ChaosProxyPid, a: String, b: String) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyPartitionOneway(a, b, ref_, self_()));
-        await_ack(ref_, sym("ok"))
+        chaos_proxy_ack_call(proxy, proxypartitiononeway, sym("ok"), a, b)
     }
 
     /// Acknowledge healing both directed live links using a correlated ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_heal(proxy: ChaosProxyPid, a: String, b: String) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyHeal(a, b, ref_, self_()));
-        await_ack(ref_, sym("ok"))
+        chaos_proxy_ack_call(proxy, proxyheal, sym("ok"), a, b)
     }
 
     /// Acknowledge healing a single directed live link (a -> b only) using a correlated ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_heal_oneway(proxy: ChaosProxyPid, a: String, b: String) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyHealOneway(a, b, ref_, self_()));
-        await_ack(ref_, sym("ok"))
+        chaos_proxy_ack_call(proxy, proxyhealoneway, sym("ok"), a, b)
     }
 
     /// Read current counters via correlated ref; negative counters signal a control timeout.
@@ -1408,9 +1358,7 @@ pub mod acr_chaos {
     /// Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref.
     // !caps: (!io !actors)
     pub fn chaos_proxy_stop(proxy: ChaosProxyPid) -> bool {
-        let ref_ = fresh_ref();
-        send(proxy, acr_chaos::ChaosProxyMsg::ProxyStop(ref_, self_()));
-        await_ack(ref_, sym("stopped"))
+        chaos_proxy_ack_call(proxy, proxystop, sym("stopped"))
     }
 
 }

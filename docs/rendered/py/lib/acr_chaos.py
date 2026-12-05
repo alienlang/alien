@@ -397,19 +397,28 @@ def acr_chaos__sim_world_pending(w: AcrChaos__SimWorld) -> int:
 def acr_chaos__sim_world_trace(w: AcrChaos__SimWorld) -> AcrChaos__SimTrace:
     return reverse(acr_chaos__simworld_trace_rev(w))
 
+# Copy a named world with only the specified (:field expression) overrides.
+# macro
+def acr_chaos__chaos_world_with(w, *changes):
+    field = (lambda key, keep: (lambda change: (head(tail(change)) if al_truthy(change) else keep))(assoc(key, changes)))
+    return [
+        sym("make-simworld"),
+        field(sym(":now-ms"), [sym("simworld-now-ms"), w]),
+        field(sym(":step"), [sym("simworld-step"), w]),
+        field(sym(":next-seq"), [sym("simworld-next-seq"), w]),
+        field(sym(":rng"), [sym("simworld-rng"), w]),
+        field(sym(":cfg"), [sym("simworld-cfg"), w]),
+        field(sym(":queue"), [sym("simworld-queue"), w]),
+        field(sym(":partitions"), [sym("simworld-partitions"), w]),
+        field(sym(":crashed"), [sym("simworld-crashed"), w]),
+        field(sym(":clock-skew"), [sym("simworld-clock-skew"), w]),
+        field(sym(":trace-rev"), [sym("simworld-trace-rev"), w])
+    ]
+
 # Record control faults and dispatches without advancing the dispatch step.
 # local
 def acr_chaos__record(w: AcrChaos__SimWorld, kind: str, a: str, b: str, payload: str) -> AcrChaos__SimWorld:
-    return acr_chaos__make_simworld(
-        acr_chaos__simworld_now_ms(w),
-        acr_chaos__simworld_step(w),
-        acr_chaos__simworld_next_seq(w),
-        acr_chaos__simworld_rng(w),
-        acr_chaos__simworld_cfg(w),
-        acr_chaos__simworld_queue(w),
-        acr_chaos__simworld_partitions(w),
-        acr_chaos__simworld_crashed(w),
-        acr_chaos__simworld_clock_skew(w),
+    return acr_chaos__chaos_world_with(w, _trace_rev(
         cons(
             acr_chaos__make_traceentry(
                 acr_chaos__simworld_step(w),
@@ -421,38 +430,16 @@ def acr_chaos__record(w: AcrChaos__SimWorld, kind: str, a: str, b: str, payload:
             ),
             acr_chaos__simworld_trace_rev(w)
         )
-    )
+    ))
 
 # Replace network partitions while retaining every other world component.
 # local
 def acr_chaos__set_parts(w: AcrChaos__SimWorld, parts: dict[str, bool]) -> AcrChaos__SimWorld:
-    return acr_chaos__make_simworld(
-        acr_chaos__simworld_now_ms(w),
-        acr_chaos__simworld_step(w),
-        acr_chaos__simworld_next_seq(w),
-        acr_chaos__simworld_rng(w),
-        acr_chaos__simworld_cfg(w),
-        acr_chaos__simworld_queue(w),
-        parts,
-        acr_chaos__simworld_crashed(w),
-        acr_chaos__simworld_clock_skew(w),
-        acr_chaos__simworld_trace_rev(w)
-    )
+    return acr_chaos__chaos_world_with(w, _partitions(parts))
 
 # Set and trace local skew; it never changes the global scheduler's monotonic ordering.
 def acr_chaos__sim_world_set_skew(w: AcrChaos__SimWorld, node: str, skew: int) -> AcrChaos__SimWorld:
-    return acr_chaos__record(acr_chaos__make_simworld(
-        acr_chaos__simworld_now_ms(w),
-        acr_chaos__simworld_step(w),
-        acr_chaos__simworld_next_seq(w),
-        acr_chaos__simworld_rng(w),
-        acr_chaos__simworld_cfg(w),
-        acr_chaos__simworld_queue(w),
-        acr_chaos__simworld_partitions(w),
-        acr_chaos__simworld_crashed(w),
-        map_put(acr_chaos__simworld_clock_skew(w), node, skew),
-        acr_chaos__simworld_trace_rev(w)
-    ), sym("skew"), node, node, str(skew))
+    return acr_chaos__record(acr_chaos__chaos_world_with(w, _clock_skew(map_put(acr_chaos__simworld_clock_skew(w), node, skew))), sym("skew"), node, node, str(skew))
 
 # Local perceived time may be negative; positive overflow saturates at i64 max.
 def acr_chaos__sim_world_node_time(w: AcrChaos__SimWorld, node: str) -> int:
@@ -503,18 +490,7 @@ def acr_chaos__node_status(w: AcrChaos__SimWorld, node: str, down: bool) -> AcrC
     )
     seq = acr_chaos__simworld_next_seq(w)
     kind = (sym("crash") if al_truthy(down) else sym("restart"))
-    return acr_chaos__record(acr_chaos__make_simworld(
-        acr_chaos__simworld_now_ms(w),
-        acr_chaos__simworld_step(w),
-        (seq + 1),
-        acr_chaos__simworld_rng(w),
-        acr_chaos__simworld_cfg(w),
-        acr_chaos__event_insert(acr_chaos__make_simevent(acr_chaos__sim_world_now(w), seq, kind, node, node, ""), q, None),
-        acr_chaos__simworld_partitions(w),
-        map_put(acr_chaos__simworld_crashed(w), node, down),
-        acr_chaos__simworld_clock_skew(w),
-        acr_chaos__simworld_trace_rev(w)
-    ), kind, node, node, "")
+    return acr_chaos__record(acr_chaos__chaos_world_with(w, _next_seq((seq + 1)), _queue(acr_chaos__event_insert(acr_chaos__make_simevent(acr_chaos__sim_world_now(w), seq, kind, node, node, ""), q, None)), _crashed(map_put(acr_chaos__simworld_crashed(w), node, down))), kind, node, node, "")
 
 # Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics.
 def acr_chaos__chaos_crash(w: AcrChaos__SimWorld, node: str) -> AcrChaos__SimWorld:
@@ -552,18 +528,7 @@ def acr_chaos__event_insert(ev: AcrChaos__SimEvent, q: list[AcrChaos__SimEvent],
 # Replace queue, RNG, and next sequence together after scheduling.
 # local
 def acr_chaos__set_queue(w: AcrChaos__SimWorld, q: list[AcrChaos__SimEvent], rng: AcrChaos__ChaosRng, seq: int) -> AcrChaos__SimWorld:
-    return acr_chaos__make_simworld(
-        acr_chaos__simworld_now_ms(w),
-        acr_chaos__simworld_step(w),
-        seq,
-        rng,
-        acr_chaos__simworld_cfg(w),
-        q,
-        acr_chaos__simworld_partitions(w),
-        acr_chaos__simworld_crashed(w),
-        acr_chaos__simworld_clock_skew(w),
-        acr_chaos__simworld_trace_rev(w)
-    )
+    return acr_chaos__chaos_world_with(w, _next_seq(seq), _rng(rng), _queue(q))
 
 # Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
 # clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
@@ -582,18 +547,13 @@ def acr_chaos__sample_delay(rng: AcrChaos__ChaosRng, cfg: AcrChaos__FaultConfig)
     else:
         return cons(head(p), tail(r))
 
-# Enqueue a message at an absolute deadline with a fresh deterministic identity.
+# Queue a transport message or timer with a clamped deadline and a fresh sequence number.
 # local
-def acr_chaos__enqueue_msg(w: AcrChaos__SimWorld, a: str, b: str, payload: str, delay: int, rng: AcrChaos__ChaosRng) -> AcrChaos__SimWorld:
+def acr_chaos__enqueue_event(w: AcrChaos__SimWorld, kind: str, a: str, b: str, payload: str, delay: int, rng: AcrChaos__ChaosRng) -> AcrChaos__SimWorld:
     seq = acr_chaos__simworld_next_seq(w)
-    return acr_chaos__set_queue(w, acr_chaos__event_insert(acr_chaos__make_simevent(
-        acr_chaos__sat_add_nonneg(acr_chaos__sim_world_now(w), (0 if (delay < 0) else delay)),
-        seq,
-        sym("msg"),
-        a,
-        b,
-        payload
-    ), acr_chaos__simworld_queue(w), None), rng, (seq + 1))
+    due = acr_chaos__sat_add_nonneg(acr_chaos__sim_world_now(w), (0 if (delay < 0) else delay))
+    ev = acr_chaos__make_simevent(due, seq, kind, a, b, payload)
+    return acr_chaos__set_queue(w, acr_chaos__event_insert(ev, acr_chaos__simworld_queue(w), None), rng, (seq + 1))
 
 # Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
 def acr_chaos__sim_world_send(w: AcrChaos__SimWorld, a: str, b: str, payload: str) -> AcrChaos__SimWorld:
@@ -609,10 +569,10 @@ def acr_chaos__sim_world_send(w: AcrChaos__SimWorld, a: str, b: str, payload: st
         else:
             delay = acr_chaos__sample_delay(tail(drop), cfg)
             dup = acr_chaos__chaos_rng_prob(tail(delay), acr_chaos__faultconfig_dup_pct(cfg))
-            w1 = acr_chaos__enqueue_msg(w, a, b, payload, head(delay), tail(dup))
+            w1 = acr_chaos__enqueue_event(w, sym("msg"), a, b, payload, head(delay), tail(dup))
             if al_truthy(head(dup)):
                 d2 = acr_chaos__sample_delay(tail(dup), cfg)
-                return acr_chaos__record(acr_chaos__enqueue_msg(w1, a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload)
+                return acr_chaos__record(acr_chaos__enqueue_event(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload)
             else:
                 return w1
 
@@ -621,15 +581,7 @@ def acr_chaos__sim_world_schedule_timer(w: AcrChaos__SimWorld, delay: int, node:
     if al_truthy(acr_chaos__chaos_is_crashed(w, node)):
         return acr_chaos__record(w, sym("drop"), node, node, payload)
     else:
-        seq = acr_chaos__simworld_next_seq(w)
-        return acr_chaos__set_queue(w, acr_chaos__event_insert(acr_chaos__make_simevent(
-            acr_chaos__sat_add_nonneg(acr_chaos__sim_world_now(w), (0 if (delay < 0) else delay)),
-            seq,
-            sym("timer"),
-            node,
-            node,
-            payload
-        ), acr_chaos__simworld_queue(w), None), acr_chaos__simworld_rng(w), (seq + 1))
+        return acr_chaos__enqueue_event(w, sym("timer"), node, node, payload, delay, acr_chaos__simworld_rng(w))
 
 # Dispatch exactly one queue entry. nil means empty OR blocked; callers inspect pending count to continue.
 def acr_chaos__sim_world_step(w: AcrChaos__SimWorld) -> tuple[AcrChaos__SimEvent | None, AcrChaos__SimWorld]:
@@ -640,18 +592,7 @@ def acr_chaos__sim_world_step(w: AcrChaos__SimWorld) -> tuple[AcrChaos__SimEvent
         ev = head(q)
         at_ms = acr_chaos__simevent_deliver_ms(ev)
         now = acr_chaos__sim_world_now(w)
-        w1 = acr_chaos__make_simworld(
-            (at_ms if (at_ms > now) else now),
-            (acr_chaos__simworld_step(w) + 1),
-            acr_chaos__simworld_next_seq(w),
-            acr_chaos__simworld_rng(w),
-            acr_chaos__simworld_cfg(w),
-            tail(q),
-            acr_chaos__simworld_partitions(w),
-            acr_chaos__simworld_crashed(w),
-            acr_chaos__simworld_clock_skew(w),
-            acr_chaos__simworld_trace_rev(w)
-        )
+        w1 = acr_chaos__chaos_world_with(w, _now_ms((at_ms if (at_ms > now) else now)), _step((acr_chaos__simworld_step(w) + 1)), _queue(tail(q)))
         blocked = (
             al_or(
                 acr_chaos__chaos_is_crashed(w, acr_chaos__simevent_dst(ev)),
@@ -1200,12 +1141,20 @@ def acr_chaos__await_ack(ref: int, expected: str) -> bool:
             case AcrChaos__ChaosProxyAck(r, status) if (al_num_eq(r, ref) and al_eq(status, expected)):
                 return True
 
+# Send a live proxy control command and await its correlated status acknowledgement.
+# macro
+def acr_chaos__chaos_proxy_ack_call(proxy, command, status, *args):
+    return [
+        sym("let"),
+        [[sym("ref#"), [sym("fresh-ref")]]],
+        [sym("send"), proxy, cons(command, append(args, [sym("ref#"), [sym("self")]]))],
+        [sym("await-ack"), sym("ref#"), status]
+    ]
+
 # Register or replace a typed target; correlates the reply with a fresh monotonic ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_register(proxy: AcrChaos__ChaosProxyPid, name: str, target: AcrChaos__ChaosNodePid) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyRegister(name, target, ref, self()))
-    return acr_chaos__await_ack(ref, sym("ok"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxyregister, sym("ok"), name, target)
 
 # Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt.
 # !caps: !actors
@@ -1216,30 +1165,22 @@ def acr_chaos__chaos_proxy_send(proxy: AcrChaos__ChaosProxyPid, a: str, b: str, 
 # Acknowledge installation of a bidirectional live partition using a correlated ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_partition(proxy: AcrChaos__ChaosProxyPid, a: str, b: str) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyPartition(a, b, ref, self()))
-    return acr_chaos__await_ack(ref, sym("ok"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxypartition, sym("ok"), a, b)
 
 # Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_partition_oneway(proxy: AcrChaos__ChaosProxyPid, a: str, b: str) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyPartitionOneway(a, b, ref, self()))
-    return acr_chaos__await_ack(ref, sym("ok"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxypartitiononeway, sym("ok"), a, b)
 
 # Acknowledge healing both directed live links using a correlated ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_heal(proxy: AcrChaos__ChaosProxyPid, a: str, b: str) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyHeal(a, b, ref, self()))
-    return acr_chaos__await_ack(ref, sym("ok"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxyheal, sym("ok"), a, b)
 
 # Acknowledge healing a single directed live link (a -> b only) using a correlated ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_heal_oneway(proxy: AcrChaos__ChaosProxyPid, a: str, b: str) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyHealOneway(a, b, ref, self()))
-    return acr_chaos__await_ack(ref, sym("ok"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxyhealoneway, sym("ok"), a, b)
 
 # Read current counters via correlated ref; negative counters signal a control timeout.
 # !caps: (!io !actors)
@@ -1258,7 +1199,5 @@ def acr_chaos__chaos_proxy_stats(proxy: AcrChaos__ChaosProxyPid) -> AcrChaos__Ch
 # Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref.
 # !caps: (!io !actors)
 def acr_chaos__chaos_proxy_stop(proxy: AcrChaos__ChaosProxyPid) -> bool:
-    ref = acr_chaos__fresh_ref()
-    send(proxy, AcrChaos__ProxyStop(ref, self()))
-    return acr_chaos__await_ack(ref, sym("stopped"))
+    return acr_chaos__chaos_proxy_ack_call(proxy, acr_chaos__proxystop, sym("stopped"))
 

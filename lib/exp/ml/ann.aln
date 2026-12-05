@@ -132,20 +132,22 @@
   (def ann-minstd-next ((s i64)) -> i64
     (fxmod (fx* s 48271) 2147483647))
 
+  ;; Specialize the SEQ reduction to one term expression, keeping the metric branch out of the loop.
+  (defmacro ann-seq-step (call-prefix j d acc bindings term)
+    `(if (fx>= ,j ,d)
+       ,acc
+       (let* ,bindings (,@call-prefix (fx+ ,j 1) ,d (f32r (f64+ ,acc ,term))))))
+
   ;; SEQ-order squared L2 accumulation over j in [j, d).
   (def- seq-l2-loop ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (d i64) (acc f64)) -> f64
-    (if (fx>= j d)
-      acc
-      (let* ((tv (f32r (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
-             (sq (f32r (f64* tv tv))))
-        (seq-l2-loop a ao b bo (fx+ j 1) d (f32r (f64+ acc sq))))))
+    (ann-seq-step (seq-l2-loop a ao b bo) j d acc
+      ((tv (f32r (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
+       (sq (f32r (f64* tv tv)))) sq))
 
   ;; SEQ-order dot product accumulation over j in [j, d).
   (def- seq-ip-loop ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (d i64) (acc f64)) -> f64
-    (if (fx>= j d)
-      acc
-      (let ((pr (f32r (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j))))))
-        (seq-ip-loop a ao b bo (fx+ j 1) d (f32r (f64+ acc pr))))))
+    (ann-seq-step (seq-ip-loop a ao b bo) j d acc
+      ((pr (f32r (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))) pr))
 
   ;; Raw SEQ-order distance between a[ao..ao+d) and b[bo..bo+d): squared L2 or dot product.
   (def ann-seq-raw ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (d i64) (metric sym)) -> f64
@@ -153,14 +155,14 @@
       (seq-l2-loop a ao b bo 0 d 0.0)
       (seq-ip-loop a ao b bo 0 d 0.0)))
 
+  ;; Converts a minimized score back to the reported distance (L2 distance or IP similarity).
+  (def ann-score-output ((s f64) (metric sym)) -> f64
+    (if (eq metric 'l2) s (num/f64-neg s)))
+
   ;; Converts a raw distance to the minimized score (L2 as is, -dot for IP), mapping NaN to +inf.
   (def ann-raw-score ((raw f64) (metric sym)) -> f64
     (let ((s (if (eq metric 'l2) raw (num/f64-neg raw))))
       (if (num/f64-nan-p s) (num/f64-inf) s)))
-
-  ;; Converts a minimized score back to the reported distance (L2 distance or IP similarity).
-  (def ann-score-output ((s f64) (metric sym)) -> f64
-    (if (eq metric 'l2) s (num/f64-neg s)))
 
   ;; True when (s1, i1) ranks strictly before (s2, i2).
   (def- before-p ((s1 f64) (i1 i64) (s2 f64) (i2 i64)) -> bool
@@ -636,6 +638,14 @@
       ((fx= (i64-vec-ref labels (fx+ ro j)) v) t)
       (t (row-contains labels ro (fx+ j 1) k v))))
 
+  ;; Share the nonempty ground-truth and result extent check across ranking metrics.
+  (defmacro with-ann-metric-rows (who labels lk gt gk nq invalid body)
+    `(if (or (fx<= ,nq 0) (fx<= ,lk 0) (fx<= ,gk 0) ,invalid)
+       0.0
+       (progn (check-rows ,who "labels" ,labels ,lk ,nq)
+              (check-rows ,who "gt" ,gt ,gk ,nq)
+              ,body)))
+
   ;; Smaller of two extents, used to clamp a per-row scan to its row stride.
   (def- min-extent ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
@@ -671,12 +681,8 @@
   ;; own stride (never into the next query), and nq, k, lk or gk <= 0 gives 0.0. The nq * k
   ;; denominator is formed in f64 so an extreme k cannot wrap the fixnum product.
   (def ann-recall-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (if (or (fx<= nq 0) (fx<= k 0) (fx<= lk 0) (fx<= gk 0))
-      0.0
-      (progn
-        (check-rows "ann-recall-at-k" "labels" labels lk nq)
-        (check-rows "ann-recall-at-k" "gt" gt gk nq)
-        (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k))))))
+    (with-ann-metric-rows "ann-recall-at-k" labels lk gt gk nq (fx<= k 0)
+      (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k)))))
 
   ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative
   ;; (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.
@@ -690,12 +696,8 @@
   ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results (a
   ;; negative / -1 padding truth counts as a miss); nq, k, lk or gk <= 0 gives 0.0.
   (def ann-hit-rate-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (if (or (fx<= nq 0) (fx<= k 0) (fx<= lk 0) (fx<= gk 0))
-      0.0
-      (progn
-        (check-rows "ann-hit-rate-at-k" "labels" labels lk nq)
-        (check-rows "ann-hit-rate-at-k" "gt" gt gk nq)
-        (f64/ (f64 (hit-loop labels lk gt gk (min-extent k lk) 0 nq 0)) (f64 nq)))))
+    (with-ann-metric-rows "ann-hit-rate-at-k" labels lk gt gk nq (fx<= k 0)
+      (f64/ (f64 (hit-loop labels lk gt gk (min-extent k lk) 0 nq 0)) (f64 nq))))
 
   ;; Position of v in row [ro, ro+k), or -1.
   (def- rank-of ((labels i64-vec) (ro i64) (j i64) (k i64) (v i64)) -> i64
@@ -715,9 +717,5 @@
   ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row;
   ;; nq, lk or gk <= 0 gives 0.0.
   (def ann-mrr ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64)) -> f64
-    (if (or (fx<= nq 0) (fx<= lk 0) (fx<= gk 0))
-      0.0
-      (progn
-        (check-rows "ann-mrr" "labels" labels lk nq)
-        (check-rows "ann-mrr" "gt" gt gk nq)
-        (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq))))))
+    (with-ann-metric-rows "ann-mrr" labels lk gt gk nq nil
+      (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq)))))
