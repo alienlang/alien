@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 530 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 544 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -711,6 +711,31 @@ export function xaAirCapAllowedP(req: unknown, allowed: unknown): boolean {
   }
 }
 
+/** Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512). */
+export function xaTgtCapDenyIos(): bigint {
+  return (xaAirCapBit("exec") | xaAirCapBit("jit"));
+}
+
+/** Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added). */
+export function xaTgtCapDenyWin64(): bigint {
+  return xaAirCapBit("jit");
+}
+
+/** Return the Android NDK denied capability bitmask (!exec | !actors | !jit). */
+export function xaTgtCapDenyAndroid(): bigint {
+  return (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")));
+}
+
+/** Return the browser wasm32-unknown-unknown denied capability bitmask (!fs-ro | !fs-rw | !net | !exec | !actors | !jit). */
+export function xaTgtCapDenyWasmUnknown(): bigint {
+  return (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit"))))));
+}
+
+/** Return the wasm32-wasi denied capability bitmask (!net | !exec | !actors | !jit). */
+export function xaTgtCapDenyWasmWasi(): bigint {
+  return (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit"))));
+}
+
 /** Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil. */
 export function xaTgtLookup(rawName: unknown): unknown {
   if ((!stringp(rawName))) {
@@ -726,7 +751,7 @@ export function xaTgtLookup(rawName: unknown): unknown {
         "",
         0n,
         0n,
-        ["x86-64-linux", "linux", "x86-64", "portable"]
+        ["x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
       ];
     } else if ((al_equal(s, "aarch64-linux") || al_equal(s, "arm64-linux") || al_equal(s, "aarch64"))) {
       return [
@@ -737,7 +762,7 @@ export function xaTgtLookup(rawName: unknown): unknown {
         "",
         0n,
         0n,
-        ["aarch64-linux", "linux", "aarch64", "portable"]
+        ["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
       ];
     } else if ((al_equal(s, "aarch64-apple-darwin") ||
       al_equal(s, "arm64-apple-darwin") ||
@@ -760,7 +785,7 @@ export function xaTgtLookup(rawName: unknown): unknown {
         "macho64",
         "_",
         2n,
-        80n,
+        xaTgtCapDenyIos(),
         ["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
       ];
     } else if ((al_equal(s, "aarch64-apple-ios-sim") || al_equal(s, "arm64-ios-sim"))) {
@@ -771,8 +796,70 @@ export function xaTgtLookup(rawName: unknown): unknown {
         "macho64",
         "_",
         7n,
-        80n,
+        xaTgtCapDenyIos(),
         ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-linux-android") ||
+      al_equal(s, "arm64-android") ||
+      al_equal(s, "android-arm64"))) {
+      return [
+        "aarch64-linux-android",
+        "aarch64",
+        "android",
+        "elf64",
+        "",
+        0n,
+        xaTgtCapDenyAndroid(),
+        ["aarch64-linux-android", "android", "linux-kernel", "aarch64", "portable"]
+      ];
+    } else if ((al_equal(s, "x86-64-linux-android") ||
+      al_equal(s, "x86_64-linux-android") ||
+      al_equal(s, "android-x64"))) {
+      return [
+        "x86-64-linux-android",
+        "x86-64",
+        "android",
+        "elf64",
+        "",
+        0n,
+        xaTgtCapDenyAndroid(),
+        ["x86-64-linux-android", "android", "linux-kernel", "x86-64", "portable"]
+      ];
+    } else if ((al_equal(s, "x86-64-pc-windows-msvc") ||
+      al_equal(s, "x86_64-pc-windows-msvc") ||
+      al_equal(s, "x86-64-windows") ||
+      al_equal(s, "win64"))) {
+      return [
+        "x86-64-pc-windows-msvc",
+        "x86-64",
+        "windows",
+        "coff64",
+        "",
+        0n,
+        xaTgtCapDenyWin64(),
+        ["x86-64-pc-windows-msvc", "windows", "x86-64", "portable"]
+      ];
+    } else if ((al_equal(s, "wasm32-unknown-unknown") || al_equal(s, "wasm32") || al_equal(s, "wasm32-web"))) {
+      return [
+        "wasm32-unknown-unknown",
+        "wasm32",
+        "wasm",
+        "wasm32",
+        "",
+        0n,
+        xaTgtCapDenyWasmUnknown(),
+        ["wasm32-unknown-unknown", "wasm32", "portable"]
+      ];
+    } else if ((al_equal(s, "wasm32-wasi") || al_equal(s, "wasm32-wasip1"))) {
+      return [
+        "wasm32-wasi",
+        "wasm32",
+        "wasi",
+        "wasm32",
+        "",
+        0n,
+        xaTgtCapDenyWasmWasi(),
+        ["wasm32-wasi", "wasi", "wasm32", "portable"]
       ];
     } else {
       return null;
@@ -785,32 +872,32 @@ export function xaTgtName(td: unknown): unknown {
   return nth(0n, td);
 }
 
-/** Return the ISA string ("x86-64" or "aarch64") of a target descriptor. */
+/** Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor. */
 export function xaTgtIsa(td: unknown): unknown {
   return nth(1n, td);
 }
 
-/** Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor. */
+/** Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi"). */
 export function xaTgtOs(td: unknown): unknown {
   return nth(2n, td);
 }
 
-/** Return the object format string ("elf64" or "macho64") of a target descriptor. */
+/** Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor. */
 export function xaTgtObjFmt(td: unknown): unknown {
   return nth(3n, td);
 }
 
-/** Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor. */
+/** Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple). */
 export function xaTgtSymPfx(td: unknown): unknown {
   return nth(4n, td);
 }
 
-/** Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim). */
+/** Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim). */
 export function xaTgtMachoPlat(td: unknown): unknown {
   return nth(5n, td);
 }
 
-/** Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS). */
+/** Return the bitmask of capabilities denied at compile time on this target. */
 export function xaTgtCapsDeny(td: unknown): unknown {
   return nth(6n, td);
 }
@@ -835,9 +922,54 @@ export function xaTgtIosP(td: unknown): unknown {
   return (al_equal(nth(2n, td), "ios") || al_equal(nth(2n, td), "ios-sim"));
 }
 
-/** Return true when target descriptor represents Linux (x86-64 or AArch64). */
+/** Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64). */
 export function xaTgtLinuxP(td: unknown): unknown {
   return al_equal(nth(2n, td), "linux");
+}
+
+/** Return true when target descriptor represents Android NDK (aarch64 or x86-64). */
+export function xaTgtAndroidP(td: unknown): unknown {
+  return al_equal(nth(2n, td), "android");
+}
+
+/** Return true when target descriptor uses the Linux kernel ABI (Linux or Android). */
+export function xaTgtLinuxKernelP(td: unknown): unknown {
+  return al_or(xaTgtLinuxP(td), () => xaTgtAndroidP(td));
+}
+
+/** Return true when target descriptor represents Windows x64. */
+export function xaTgtWindowsP(td: unknown): unknown {
+  return al_equal(nth(2n, td), "windows");
+}
+
+/** Return true when target descriptor uses the Windows x64 ABI. */
+export function xaTgtWin64AbiP(td: unknown): unknown {
+  return (al_truthy(xaTgtX64P(td)) ? xaTgtWindowsP(td) : null);
+}
+
+/** Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android). */
+export function xaTgtTcR15P(td: unknown): unknown {
+  return al_or(xaTgtWin64AbiP(td), () => (al_truthy(xaTgtX64P(td)) ? xaTgtAndroidP(td) : null));
+}
+
+/** Return true when target descriptor uses the WebAssembly 32-bit ISA. */
+export function xaTgtWasmP(td: unknown): unknown {
+  return al_equal(nth(1n, td), "wasm32");
+}
+
+/** Return true when target descriptor represents WASI Preview 1 (wasm32-wasi). */
+export function xaTgtWasiP(td: unknown): unknown {
+  return al_equal(nth(2n, td), "wasi");
+}
+
+/** Return true when target descriptor emits ELF64 relocatable objects. */
+export function xaTgtElfP(td: unknown): unknown {
+  return al_equal(nth(3n, td), "elf64");
+}
+
+/** Return true when target descriptor emits PE/COFF x86-64 relocatable objects. */
+export function xaTgtCoffP(td: unknown): unknown {
+  return al_equal(nth(3n, td), "coff64");
 }
 
 /** Return true when target descriptor uses the x86-64 ISA. */

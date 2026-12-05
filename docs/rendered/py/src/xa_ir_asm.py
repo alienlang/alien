@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 378 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 379 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6369,4 +6369,8 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
         gdefs_resolved,
         ext_syms
     ]
+
+# Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+def xa_emit_x64_obj_bundle_opts(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
+    return xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
 

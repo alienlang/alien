@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 764 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 769 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -26089,4 +26089,24 @@ def xa_be_x64_emit_x64_c_main(entry_fn_lbl):
         [21]
     ]
     return xa_append_fast(a1, a2)
+
+# Wave 0 interface wrapper: compile AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+def xa_be_x64_compile_fn_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td):
+    return xa_be_x64_compile_fn_with_tgt(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt)
+
+# Wave 0 interface wrapper: emit x86-64 export-c trampoline IR for target descriptor td (SysV/Win64/Android-x64).
+def xa_be_x64_emit_export_c_tramp_lbl_td(export_decl, lib_pfx, flbl, td):
+    return xa_be_x64_emit_export_c_tramp_lbl(export_decl, lib_pfx, flbl)
+
+# Wave 0 interface wrapper: emit x86-64 library lifecycle wrappers for target descriptor td.
+def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
+    return xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+
+# Wave 0 interface wrapper: emit x86-64 standalone C main wrapper for target descriptor td.
+def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
+    return xa_be_x64_emit_x64_c_main(entry_fn_lbl)
+
+# Wave 0 interface wrapper: emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors.
+def xa_be_x64_emit_callback_tramps(cbs, tgt_desc, fn_lbl_map):
+    return None
 

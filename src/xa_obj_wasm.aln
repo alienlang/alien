@@ -1,0 +1,7 @@
+;;; src/xa_obj_wasm.aln -- WebAssembly Binary (.wasm) Module Encoder
+;;;
+;;; Wave 0 Stage-0 skeleton (implemented in Wave 1 by W3).
+
+;; Encode a structured Wasm32 module specification into a valid binary .wasm byte string (Wave 0 stub).
+(def xa-obj-wasm-emit (mod-spec)
+  (error "xa-obj-wasm-emit: not yet implemented"))
