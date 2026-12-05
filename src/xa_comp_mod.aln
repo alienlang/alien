@@ -14506,7 +14506,7 @@
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
          (t2 (xa-air-m4b-tramp-par-sb-ir-opts t1 tc-r15-p))
          (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
-         (exp-ir (xa-obj-x64-emit-tramps-td exps lib-pfx tgt-desc fn-lbl-map nil))
+         (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod) u-irs))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (sa-slots-p (and sa-p (or tc-r15-p win64-p)))
