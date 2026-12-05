@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 405 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 411 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9468,6 +9468,65 @@ function xaObjUnpackChunksLoop(xs, acc) {
   }
 }
 
+/** Grow zero padding geometrically so a large .zero form never allocates one cell per byte. */
+// local
+function xaObjZeroStrLoop(n, zeros) {
+  const sz = al_len(zeros);
+  const left = al_wrap((n - sz));
+  if ((left === 0n)) {
+    return zeros;
+  } else if ((left < 0n)) {
+    return al_sub(zeros, 0n, n);
+  } else if ((left < sz)) {
+    return (zeros + al_sub(zeros, 0n, left));
+  } else {
+    return xaObjZeroStrLoop(n, (zeros + zeros));
+  }
+}
+
+/** Decode one raw-encoder chunk without exploding its packed bytes into individual cells. */
+// local
+function xaObjChunkStr(ch) {
+  if (stringp(ch)) {
+    return ch;
+  } else if ((ch < 0n)) {
+    return xaObjZeroStrLoop(al_wrap((0n - ch)), bytesU64(0n));
+  } else {
+    const n = (ch >> 56n);
+    switch (n) {
+      case 1n:
+      {
+        return bytesByte((ch & 255n));
+      }
+      case 4n:
+      {
+        return bytesU32((ch & 4294967295n));
+      }
+      default:
+      {
+        return al_sub(bytesU64(ch), 0n, n);
+      }
+    }
+  }
+}
+
+/** Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy. */
+// local
+function xaObjChunksStrLoop(xs, blk, nblk, done) {
+  if ((xs === null)) {
+    return bytesConcat(((blk === null) ? done : cons(bytesConcat(blk), done)));
+  } else if ((nblk >= 1024n)) {
+    return xaObjChunksStrLoop(xs, null, 0n, cons(bytesConcat(blk), done));
+  } else {
+    return xaObjChunksStrLoop(tail(xs), cons(xaObjChunkStr(head(xs)), blk), al_wrap((nblk + 1n)), done);
+  }
+}
+
+/** Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives. */
+function xaObjChunksStr(xs) {
+  return xaObjChunksStrLoop(xs, null, 0n, null);
+}
+
 /** Return true when label string starts with '.' (compiler-internal basic-block label). */
 function xaObjDotLblP(s) {
   return (stringp(s) && (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 46n))));
@@ -9545,7 +9604,7 @@ function xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM) {
  */
 function xaObjX64Pass2Code(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc) {
   if ((insts === null)) {
-    return cons(reverse(bytesAcc), reverse(relsAcc));
+    return cons(bytesAcc, reverse(relsAcc));
   } else {
     const ins = head(insts);
     const op = head(ins);
@@ -9643,7 +9702,7 @@ function xaObjX64Pass2Code(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsA
 /** Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries. */
 function xaObjX64Pass2Data(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc) {
   if ((insts === null)) {
-    return cons(reverse(bytesAcc), reverse(relsAcc));
+    return cons(bytesAcc, reverse(relsAcc));
   } else {
     const ins = head(insts);
     const op = head(ins);
@@ -9762,8 +9821,19 @@ function xaObjX64ApplySymNames(syms, nameM, acc) {
   }
 }
 
-/** Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit. */
-function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
+/** Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads. */
+// local
+function xaObjX64SectionPayload(chunks, flatP) {
+  if (al_truthy(flatP)) {
+    return xaObjChunksStr(chunks);
+  } else {
+    return xaObjUnpackChunksLoop(reverse(chunks), null);
+  }
+}
+
+/** Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks. */
+// local
+function xaEmitX64ObjBundleFormat(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts, flatP) {
   const ncode = xaNormInsts(codeInsts);
   const ndata = xaNormInsts(dataInsts);
   const cp1 = xaObjX64Pass1(ncode, 0n, new Map(), null);
@@ -9793,9 +9863,9 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
   const symM = xaObjX64SymMap(localDefs, new Map());
   const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
   const cp2 = xaObjX64Pass2Code(ncode, 0n, textM, dataM, bssM, extM, null, null);
-  const textBytes = xaObjUnpackChunksLoop(head(cp2), null);
+  const textBytes = xaObjX64SectionPayload(head(cp2), flatP);
   const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
-  const dataBytes = xaObjUnpackChunksLoop(head(dp2), null);
+  const dataBytes = xaObjX64SectionPayload(head(dp2), flatP);
   const tmap = xaObjMapNumTrelocs(tail(cp2), textM, dataM, new Map(), null, null);
   const dmap = xaObjMapNumDrelocs(tail(dp2), textM, dataM, nth(2n, tmap), nth(1n, tmap), null);
   const trelocs = nth(0n, tmap);
@@ -9820,6 +9890,11 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
     gdefsResolved,
     extSyms
   ];
+}
+
+/** Preserve the byte-list bundle interface for direct, unoptioned assembler callers. */
+function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
+  return xaEmitX64ObjBundleFormat(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts, null);
 }
 
 /** Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32). */
@@ -9903,7 +9978,7 @@ function xaObjX64Pass1Opts(insts, pos, lmap, revOrd, tcR15P) {
  */
 function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc, tcR15P, win64P) {
   if ((insts === null)) {
-    return cons(reverse(bytesAcc), reverse(relsAcc));
+    return cons(bytesAcc, reverse(relsAcc));
   } else {
     const ins = head(insts);
     const op = head(ins);
@@ -10358,12 +10433,13 @@ function xaObjX64Win64ProbeExpand(insts, acc) {
   }
 }
 
-/** Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options. */
+/** Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections. */
 function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
   const tcR15P = al_bool((!(xaObjX64OptGet(opts, sym("tc-r15"), null) === null)));
   const win64P = al_bool((!(xaObjX64OptGet(opts, sym("win64"), null) === null)));
+  const flatP = al_bool((!(assoc(sym("target"), opts) === null)));
   if (((!al_truthy(tcR15P)) && (!al_truthy(win64P)))) {
-    return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts);
+    return xaEmitX64ObjBundleFormat(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts, flatP);
   } else {
     const ncode0 = xaNormInsts(codeInsts);
     const ncode = (al_truthy(win64P) ? xaObjX64Win64ProbeExpand(ncode0, null) : ncode0);
@@ -10393,10 +10469,10 @@ function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSy
     const symM = xaObjX64SymMap(localDefs, new Map());
     const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
     const cp2 = xaObjX64Pass2CodeOpts(ncode, 0n, textM, dataM, bssM, extM, null, null, tcR15P, win64P);
-    const textBytes = xaObjUnpackChunksLoop(head(cp2), null);
+    const textBytes = xaObjX64SectionPayload(head(cp2), flatP);
     const trelocs = tail(cp2);
     const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
-    const dataBytes = xaObjUnpackChunksLoop(head(dp2), null);
+    const dataBytes = xaObjX64SectionPayload(head(dp2), flatP);
     const drelocs = tail(dp2);
     const libP = xaObjX64OptGet(opts, sym("lib-p"), null);
     const libPfx = xaObjX64OptGet(opts, sym("lib-pfx"), "");

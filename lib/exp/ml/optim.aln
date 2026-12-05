@@ -756,8 +756,11 @@
              (eps-t (ten/tensor-full '() 'f64 1e-6))
              (max-t (ten/tensor-full '() 'f64 max-norm))
              (one-t (ten/tensor-full '() 'f64 1.0))
-             (coef (bin-op 'min 'f64 '() one-t
-                     (bin-op 'div 'f64 '() max-t (bin-op 'add 'f64 '() norm eps-t)))))
+             ;; +Inf max-norm means no clipping; avoid +Inf / +Inf = NaN corrupting finite leaves.
+             (coef (if (num/f64-finite-p max-norm)
+                     (bin-op 'min 'f64 '() one-t
+                             (bin-op 'div 'f64 '() max-t (bin-op 'add 'f64 '() norm eps-t)))
+                     one-t)))
         (clipwalkres-tree (clip-walk grads coef use-wgs wgs (map))))))
 
   ;; Computes a stable global L2 norm; returns f64 if any leaf is f64, otherwise f32.

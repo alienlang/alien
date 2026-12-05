@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 78 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 96 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -383,7 +383,87 @@ function xaObjElfPushCstr(s, acc) {
   return cons(0n, xaObjElfPushStrLoop(s, 0n, al_len(s), acc));
 }
 
-/** Push a byte list in forward order onto reversed byte accumulator. */
+/** Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty). */
+function xaObjElfCloseBlk(blk, done) {
+  if ((blk === null)) {
+    return done;
+  } else {
+    return cons(bytesConcat(reverse(blk)), done);
+  }
+}
+
+/** Join a reversed list of finished chunk strings into one flat string ("" when empty). */
+function xaObjElfJoinDone(done) {
+  if ((done === null)) {
+    return "";
+  } else {
+    return bytesConcat(reverse(done));
+  }
+}
+
+/** Encode a 64-bit signed or unsigned integer as an 8-byte little-endian string. */
+function xaObjElfU64Str(v) {
+  if (((v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
+    return bytesU64(v);
+  } else {
+    const r = al_mod(v, 18446744073709551616n);
+    return bytesU64(((r < 0n) ? (r + 18446744073709551616n) : r));
+  }
+}
+
+/** Stream a byte-integer list into a flat string in bounded 4 KiB blocks (avoids per-byte cons OOM on large objects). */
+function xaObjElfBlistStrLoop(bs, blk, nblk, done) {
+  if ((bs === null)) {
+    return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done));
+  } else if ((nblk >= 1024n)) {
+    return xaObjElfBlistStrLoop(bs, null, 0n, xaObjElfCloseBlk(blk, done));
+  } else if (((!(tail(bs) === null)) && (!(tail(tail(bs)) === null)) && (!(tail(tail(tail(bs))) === null)))) {
+    const w = ((head(bs) & 255n) | (al_wrap(((head(tail(bs)) & 255n) << 8n)) | (al_wrap(((head(tail(tail(bs))) & 255n) << 16n)) | al_wrap(((head(tail(tail(tail(bs)))) & 255n) << 24n)))));
+    return xaObjElfBlistStrLoop(tail(tail(tail(tail(bs)))), cons(bytesU32(w), blk), al_wrap((nblk + 1n)), done);
+  } else {
+    return xaObjElfBlistStrLoop(tail(bs), cons(bytesByte((head(bs) & 255n)), blk), al_wrap((nblk + 1n)), done);
+  }
+}
+
+/** Stream a byte-integer vector directly into a flat string in bounded 4 KiB blocks without building a byte list. */
+function xaObjElfVecStrLoop(v, i, n, blk, nblk, done) {
+  if ((i >= n)) {
+    return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done));
+  } else if ((nblk >= 1024n)) {
+    return xaObjElfVecStrLoop(v, i, n, null, 0n, xaObjElfCloseBlk(blk, done));
+  } else if ((al_wrap((i + 4n)) <= n)) {
+    const w = ((al_vec_ref(v, i) & 255n) | (al_wrap(((al_vec_ref(v, al_wrap((i + 1n))) & 255n) << 8n)) | (al_wrap(((al_vec_ref(v, al_wrap((i + 2n))) & 255n) << 16n)) | al_wrap(((al_vec_ref(v, al_wrap((i + 3n))) & 255n) << 24n)))));
+    return xaObjElfVecStrLoop(v, al_wrap((i + 4n)), n, cons(bytesU32(w), blk), al_wrap((nblk + 1n)), done);
+  } else {
+    return xaObjElfVecStrLoop(v, al_wrap((i + 1n)), n, cons(bytesByte((al_vec_ref(v, i) & 255n)), blk), al_wrap((nblk + 1n)), done);
+  }
+}
+
+/** Normalize a section payload (nil, binary string, byte list, or byte vec) into one flat byte string. */
+function xaObjElfPayloadStr(p) {
+  if ((p === null)) {
+    return "";
+  } else if (stringp(p)) {
+    return p;
+  } else if (pairp(p)) {
+    return xaObjElfBlistStrLoop(p, null, 0n, null);
+  } else if (vecp(p)) {
+    return xaObjElfVecStrLoop(p, 0n, al_len(p), null, 0n, null);
+  } else {
+    throw new Error("xa-obj-elf-emit: section payload must be byte list, string, or vec");
+  }
+}
+
+/** Return a flat string of n zero bytes (used for small ELF section alignment pads). */
+function xaObjElfZerosStr(n) {
+  if ((n <= 0n)) {
+    return "";
+  } else {
+    return xaObjElfBlistStrLoop(xaObjElfPushZeros(n, null), null, 0n, null);
+  }
+}
+
+/** Push a byte list in forward order onto reversed byte accumulator (retained for COFF/small-buffer callers). */
 function xaObjElfPushBytesList(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -563,6 +643,37 @@ function xaObjElfStrtabAdd(s, st) {
   }
 }
 
+/** Intern a symbol name into the chunked .strtab state (off-map next-off blk nblk done). */
+function xaObjElfStrtabAddBlk(s, st) {
+  const om = nth(0n, st);
+  const hit = om.get(s);
+  if ((!(hit === null))) {
+    return cons(hit, st);
+  } else {
+    const off = nth(1n, st);
+    const blk0 = nth(2n, st);
+    const n0 = nth(3n, st);
+    const done0 = nth(4n, st);
+    const flush = al_bool((n0 >= 1024n));
+    const blk = (al_truthy(flush) ? null : blk0);
+    const n = (al_truthy(flush) ? 0n : n0);
+    const done = (al_truthy(flush) ? xaObjElfCloseBlk(blk0, done0) : done0);
+    const blk1 = cons(bytesByte(0n), cons(s, blk));
+    const noff = al_wrap((off + al_wrap((al_len(s) + 1n))));
+    return cons(off, [mapPut(om, s, off), noff, blk1, al_wrap((n + 2n)), done]);
+  }
+}
+
+/** Finalize a chunked .strtab builder state into one flat byte string. */
+function xaObjElfStrtabFinish(st) {
+  return xaObjElfJoinDone(xaObjElfCloseBlk(nth(2n, st), nth(4n, st)));
+}
+
+/** Finalize a bounded-block chunk writer state (blk nblk done) into one flat byte string. */
+function xaObjElfBlkFinish(st) {
+  return xaObjElfJoinDone(xaObjElfCloseBlk(nth(0n, st), nth(2n, st)));
+}
+
 /** Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator. */
 function xaObjElfPushSym(stName, stInfo, stOther, stShndx, stValue, stSize, acc) {
   const __th_1 = acc;
@@ -572,6 +683,53 @@ function xaObjElfPushSym(stName, stInfo, stOther, stShndx, stValue, stSize, acc)
   const __th_5 = xaObjElfPushU16(stShndx, __th_4);
   const __th_6 = xaObjElfPushU64(stValue, __th_5);
   return xaObjElfPushU64(stSize, __th_6);
+}
+
+/** Append one 24-byte Elf64_Sym entry onto a bounded-block chunk writer state (blk nblk done). */
+function xaObjElfSymblkPush(stName, stInfo, stOther, stShndx, stValue, stSize, symSt) {
+  const blk0 = nth(0n, symSt);
+  const n0 = nth(1n, symSt);
+  const done0 = nth(2n, symSt);
+  const flush = al_bool((n0 >= 512n));
+  const blk = (al_truthy(flush) ? null : blk0);
+  const n = (al_truthy(flush) ? 0n : n0);
+  const done = (al_truthy(flush) ? xaObjElfCloseBlk(blk0, done0) : done0);
+  const w1 = ((stInfo & 255n) | (al_wrap(((stOther & 255n) << 8n)) | al_wrap(((stShndx & 65535n) << 16n))));
+  const blk1 = cons(
+    xaObjElfU64Str(stSize),
+    cons(xaObjElfU64Str(stValue), cons(bytesU32(w1), cons(bytesU32((stName & 4294967295n)), blk)))
+  );
+  return [blk1, al_wrap((n + 1n)), done];
+}
+
+/** Append local or global defined symbols to chunked .symtab and .strtab, returning (sym-st . str-st). */
+function xaObjElfEmitDefSymsBlk(defs, bind, symSt, strSt) {
+  if ((defs === null)) {
+    return cons(symSt, strSt);
+  } else {
+    const d = head(defs);
+    const nm = ((bind === 0n) ? xaObjSymDisplayName(d) : xaObjSymName(d));
+    const shndx = xaObjElfSecShndx(xaObjSymSec(d));
+    const off = xaObjSymOff(d);
+    const sz = xaObjSymSize(d);
+    const stt = xaObjElfSymType(xaObjSymKind(d));
+    const info = (al_wrap((bind << 4n)) | stt);
+    const sr = xaObjElfStrtabAddBlk(nm, strSt);
+    const nsym = xaObjElfSymblkPush(head(sr), info, 0n, shndx, off, sz, symSt);
+    return xaObjElfEmitDefSymsBlk(tail(defs), bind, nsym, tail(sr));
+  }
+}
+
+/** Append undefined external symbols to chunked .symtab and .strtab, recording name -> symtab index. */
+function xaObjElfEmitExtSymsBlk(exts, idx, extIdxM, symSt, strSt) {
+  if ((exts === null)) {
+    return [extIdxM, symSt, strSt];
+  } else {
+    const nm = head(exts);
+    const sr = xaObjElfStrtabAddBlk(nm, strSt);
+    const nsym = xaObjElfSymblkPush(head(sr), 16n, 0n, 0n, 0n, 0n, symSt);
+    return xaObjElfEmitExtSymsBlk(tail(exts), al_wrap((idx + 1n)), mapPut(extIdxM, nm, idx), nsym, tail(sr));
+  }
 }
 
 /** Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st). */
@@ -613,6 +771,25 @@ function xaObjElfPushRela(rOff, symIdx, rType, rAddend, acc) {
   return xaObjElfPushU64(rAddend, __th_3);
 }
 
+/** Append one 24-byte Elf64_Rela entry onto a bounded-block chunk writer state (blk nblk done). */
+function xaObjElfRelablkPush(rOff, symIdx, rType, rAddend, relaSt) {
+  const blk0 = nth(0n, relaSt);
+  const n0 = nth(1n, relaSt);
+  const done0 = nth(2n, relaSt);
+  const flush = al_bool((n0 >= 512n));
+  const blk = (al_truthy(flush) ? null : blk0);
+  const n = (al_truthy(flush) ? 0n : n0);
+  const done = (al_truthy(flush) ? xaObjElfCloseBlk(blk0, done0) : done0);
+  const blk1 = cons(
+    xaObjElfU64Str(rAddend),
+    cons(
+      bytesU32((symIdx & 4294967295n)),
+      cons(bytesU32((rType & 4294967295n)), cons(xaObjElfU64Str(rOff), blk))
+    )
+  );
+  return [blk1, al_wrap((n + 1n)), done];
+}
+
 /** Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB). */
 function xaObjElfChkPicAddend(a, ctx) {
   if (((a < -2147483648n) || (a > 2147483647n))) {
@@ -647,8 +824,8 @@ function xaObjElfResolveExt(sname, extIdxM) {
   }
 }
 
-/** Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator. */
-function xaObjElfEmitX64Treloc(r, textSz, localM, extIdxM, acc) {
+/** Validate and resolve one x86-64 .text relocation record into (off sym-idx r-type r-addend). */
+function xaObjElfDecodeX64Treloc(r, textSz, localM, extIdxM) {
   const off = xaObjTrOff(r);
   const kind = xaObjTrKind(r);
   const skind = xaObjTrSkind(r);
@@ -663,32 +840,38 @@ function xaObjElfEmitX64Treloc(r, textSz, localM, extIdxM, acc) {
       const sidx = xaObjElfResolveExt(sname, extIdxM);
       const ra = al_wrap((addend - delta));
       xaObjElfChkPicAddend(ra, sname);
-      return xaObjElfPushRela(off, sidx, 4n, ra, acc);
+      return [off, sidx, 4n, ra];
     } else {
       const lr = xaObjElfResolveLocal(skind, sname, localM);
       const ra = al_wrap(((tail(lr) + addend) - delta));
       xaObjElfChkPicAddend(ra, sname);
-      return xaObjElfPushRela(off, head(lr), 4n, ra, acc);
+      return [off, head(lr), 4n, ra];
     }
   } else if ((al_eq(kind, sym("x64-pc32")) || al_equal(kind, "x64-pc32"))) {
     if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
       const sidx = xaObjElfResolveExt(sname, extIdxM);
       const ra = al_wrap((addend - delta));
       xaObjElfChkPicAddend(ra, sname);
-      return xaObjElfPushRela(off, sidx, 2n, ra, acc);
+      return [off, sidx, 2n, ra];
     } else {
       const lr = xaObjElfResolveLocal(skind, sname, localM);
       const ra = al_wrap(((tail(lr) + addend) - delta));
       xaObjElfChkPicAddend(ra, sname);
-      return xaObjElfPushRela(off, head(lr), 2n, ra, acc);
+      return [off, head(lr), 2n, ra];
     }
   } else {
     throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + al_str(kind)));
   }
 }
 
-/** Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator. */
-function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
+/** Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator. */
+function xaObjElfEmitX64Treloc(r, textSz, localM, extIdxM, acc) {
+  const d = xaObjElfDecodeX64Treloc(r, textSz, localM, extIdxM);
+  return xaObjElfPushRela(nth(0n, d), nth(1n, d), nth(2n, d), nth(3n, d), acc);
+}
+
+/** Validate and resolve one AArch64 .text relocation record into (off sym-idx r-type r-addend). */
+function xaObjElfDecodeA64Treloc(r, textSz, localM, extIdxM) {
   const off = xaObjTrOff(r);
   const kind = xaObjTrKind(r);
   const skind = xaObjTrSkind(r);
@@ -701,18 +884,16 @@ function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
     al_eq(kind, sym("a64-jump26")) ||
     al_equal(kind, "a64-jump26"))) {
     const rtype = ((al_eq(kind, sym("a64-call26")) || al_equal(kind, "a64-call26")) ? 283n : 282n);
-    const sidx = (
-      (al_eq(skind, sym("ext")) || al_equal(skind, "ext"))
-        ? xaObjElfResolveExt(sname, extIdxM)
-        : head(xaObjElfResolveLocal(skind, sname, localM))
-    );
-    const ra = (
-      (al_eq(skind, sym("ext")) || al_equal(skind, "ext"))
-        ? addend
-        : (tail(xaObjElfResolveLocal(skind, sname, localM)) + addend)
-    );
-    xaObjElfChkPicAddend(ra, sname);
-    return xaObjElfPushRela(off, sidx, rtype, ra, acc);
+    if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
+      const sidx = xaObjElfResolveExt(sname, extIdxM);
+      xaObjElfChkPicAddend(addend, sname);
+      return [off, sidx, rtype, addend];
+    } else {
+      const lr = xaObjElfResolveLocal(skind, sname, localM);
+      const ra = (tail(lr) + addend);
+      xaObjElfChkPicAddend(ra, sname);
+      return [off, head(lr), rtype, ra];
+    }
   } else if ((al_eq(kind, sym("a64-adrp")) ||
     al_equal(kind, "a64-adrp") ||
     al_eq(kind, sym("a64-add-lo12")) ||
@@ -742,10 +923,16 @@ function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
         : 284n
     ) : 278n)))));
     xaObjElfChkPicAddend(ra, sname);
-    return xaObjElfPushRela(off, sidx, rtype, ra, acc);
+    return [off, sidx, rtype, ra];
   } else {
     throw new Error(("xa-obj-elf-emit: unsupported AArch64 text reloc kind: " + al_str(kind)));
   }
+}
+
+/** Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator. */
+function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
+  const d = xaObjElfDecodeA64Treloc(r, textSz, localM, extIdxM);
+  return xaObjElfPushRela(nth(0n, d), nth(1n, d), nth(2n, d), nth(3n, d), acc);
 }
 
 /** Encode all .text relocations into reversed .rela.text byte list. */
@@ -759,6 +946,21 @@ function xaObjElfEmitTrelocs(trelocs, isX64, textSz, localM, extIdxM, acc) {
         : xaObjElfEmitA64Treloc(head(trelocs), textSz, localM, extIdxM, acc)
     );
     return xaObjElfEmitTrelocs(tail(trelocs), isX64, textSz, localM, extIdxM, nacc);
+  }
+}
+
+/** Stream all .text relocations into a flat .rela.text byte string in bounded 512-entry blocks. */
+function xaObjElfEmitTrelocsStr(trelocs, isX64, textSz, localM, extIdxM, relaSt) {
+  if ((trelocs === null)) {
+    return xaObjElfBlkFinish(relaSt);
+  } else {
+    const d = (
+      al_truthy(isX64)
+        ? xaObjElfDecodeX64Treloc(head(trelocs), textSz, localM, extIdxM)
+        : xaObjElfDecodeA64Treloc(head(trelocs), textSz, localM, extIdxM)
+    );
+    const nst = xaObjElfRelablkPush(nth(0n, d), nth(1n, d), nth(2n, d), nth(3n, d), relaSt);
+    return xaObjElfEmitTrelocsStr(tail(trelocs), isX64, textSz, localM, extIdxM, nst);
   }
 }
 
@@ -784,6 +986,32 @@ function xaObjElfEmitDrelocs(drelocs, rtype, dataSz, localM, extIdxM, acc) {
           })()
       );
       return xaObjElfEmitDrelocs(tail(drelocs), rtype, dataSz, localM, extIdxM, nacc);
+    }
+  }
+}
+
+/** Stream all .data 64-bit pointer relocations into a flat .rela.data byte string in bounded 512-entry blocks. */
+function xaObjElfEmitDrelocsStr(drelocs, rtype, dataSz, localM, extIdxM, relaSt) {
+  if ((drelocs === null)) {
+    return xaObjElfBlkFinish(relaSt);
+  } else {
+    const r = head(drelocs);
+    const off = xaObjDrOff(r);
+    const skind = xaObjDrSkind(r);
+    const sname = xaObjDrSname(r);
+    const addend = xaObjDrAddend(r);
+    if (((off < 0n) || ((off + 8n) > dataSz))) {
+      throw new Error(("xa-obj-elf-emit: data reloc offset out of bounds: " + al_str(off)));
+    } else {
+      const nst = (
+        (al_eq(skind, sym("ext")) || al_equal(skind, "ext"))
+          ? xaObjElfRelablkPush(off, xaObjElfResolveExt(sname, extIdxM), rtype, addend, relaSt)
+          : (() => {
+            const lr = xaObjElfResolveLocal(skind, sname, localM);
+            return xaObjElfRelablkPush(off, head(lr), rtype, (tail(lr) + addend), relaSt);
+          })()
+      );
+      return xaObjElfEmitDrelocsStr(tail(drelocs), rtype, dataSz, localM, extIdxM, nst);
     }
   }
 }
@@ -861,52 +1089,60 @@ function xaObjElfFilterLocals(defs, gseen, acc) {
   }
 }
 
-/** Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64). */
+/**
+ * Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
+ * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
+ */
 function xaObjElfEmit(bundle) {
   const arch = xaObjBArch(bundle);
+  const textP = xaObjBText(bundle);
+  const dataP = xaObjBData(bundle);
+  const bssSz = xaObjBBss(bundle);
+  const trelocs = xaObjBTrelocs(bundle);
+  const drelocs = xaObjBDrelocs(bundle);
+  const localDefs = xaObjBLocals(bundle);
+  const globalDefs = xaObjBGlobals(bundle);
+  const rawExts = xaObjBExts(bundle);
   const isX64 = al_equal(arch, "x86-64");
   const isA64 = al_equal(arch, "aarch64");
   const eMachine = (al_truthy(isX64) ? 62n : (al_truthy(isA64) ? 183n : (() => { throw new Error(("xa-obj-elf-emit: unsupported arch " + al_str(arch))); })()));
-  const textP = xaObjBText(bundle);
-  const dataP = xaObjBData(bundle);
-  const textSz = xaObjElfPayloadLen(textP);
-  const dataSz = xaObjElfPayloadLen(dataP);
-  const bssSz = xaObjBBss(bundle);
+  const textStr = xaObjElfPayloadStr(textP);
+  const dataStr = xaObjElfPayloadStr(dataP);
+  const textSz = al_len(textStr);
+  const dataSz = al_len(dataStr);
   const _ = (
     ((bssSz < 0n) || (textSz > 2147483647n) || (dataSz > 2147483647n) || (bssSz > 2147483647n))
       ? (() => { throw new Error("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit"); })()
       : true
   );
-  const localDefs = xaObjBLocals(bundle);
-  const globalDefs = xaObjBGlobals(bundle);
-  const extSyms = xaObjElfSortUniqueStrs(xaObjBExts(bundle), null);
+  const extSyms = xaObjElfSortUniqueStrs(rawExts, null);
   const localM = xaObjElfIndexLocals(localDefs, textSz, dataSz, bssSz, new Map());
   const gseen = xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, new Map());
   const __2 = xaObjElfCheckExts(extSyms, gseen);
   const emitLocals = xaObjElfFilterLocals(localDefs, gseen, null);
-  const strSt0 = cons(new Map(), cons(1n, [0n]));
+  const strSt0 = [new Map(), 1n, [bytesByte(0n)], 1n, null];
   const sym0 = (() => {
-    const __th_1 = null;
-    const __th_2 = xaObjElfPushSym(0n, 0n, 0n, 0n, 0n, 0n, __th_1);
-    const __th_3 = xaObjElfPushSym(0n, 3n, 0n, 1n, 0n, 0n, __th_2);
-    const __th_4 = xaObjElfPushSym(0n, 3n, 0n, 2n, 0n, 0n, __th_3);
-    return xaObjElfPushSym(0n, 3n, 0n, 3n, 0n, 0n, __th_4);
+    const __th_1 = [null, 0n, null];
+    const __th_2 = xaObjElfSymblkPush(0n, 0n, 0n, 0n, 0n, 0n, __th_1);
+    const __th_3 = xaObjElfSymblkPush(0n, 3n, 0n, 1n, 0n, 0n, __th_2);
+    const __th_4 = xaObjElfSymblkPush(0n, 3n, 0n, 2n, 0n, 0n, __th_3);
+    return xaObjElfSymblkPush(0n, 3n, 0n, 3n, 0n, 0n, __th_4);
   })();
-  const locR = xaObjElfEmitDefSyms(emitLocals, 0n, sym0, strSt0);
+  const locR = xaObjElfEmitDefSymsBlk(emitLocals, 0n, sym0, strSt0);
   const firstGlobal = al_wrap((4n + xaListLen(emitLocals)));
-  const globR = xaObjElfEmitDefSyms(globalDefs, 1n, head(locR), tail(locR));
+  const globR = xaObjElfEmitDefSymsBlk(globalDefs, 1n, head(locR), tail(locR));
   const extStart = al_wrap((firstGlobal + xaListLen(globalDefs)));
-  const extR = xaObjElfEmitExtSyms(extSyms, extStart, new Map(), head(globR), tail(globR));
+  const extR = xaObjElfEmitExtSymsBlk(extSyms, extStart, new Map(), head(globR), tail(globR));
   const extIdxM = nth(0n, extR);
-  const symBytes = reverse(nth(1n, extR));
+  const symStr = xaObjElfBlkFinish(nth(1n, extR));
   const strStFinal = nth(2n, extR);
-  const strSz = head(tail(strStFinal));
-  const strBytes = reverse(tail(tail(strStFinal)));
-  const symSz = xaListLen(symBytes);
-  const rtBytes = reverse(xaObjElfEmitTrelocs(xaObjBTrelocs(bundle), isX64, textSz, localM, extIdxM, null));
-  const rdBytes = reverse(xaObjElfEmitDrelocs(xaObjBDrelocs(bundle), (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, null));
-  const rtSz = xaListLen(rtBytes);
-  const rdSz = xaListLen(rdBytes);
+  const strSz = nth(1n, strStFinal);
+  const strStr = xaObjElfStrtabFinish(strStFinal);
+  const symSz = al_len(symStr);
+  const rtStr = xaObjElfEmitTrelocsStr(trelocs, isX64, textSz, localM, extIdxM, [null, 0n, null]);
+  const rdStr = xaObjElfEmitDrelocsStr(drelocs, (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, [null, 0n, null]);
+  const rtSz = al_len(rtStr);
+  const rdSz = al_len(rdStr);
   const shstrRev = (() => {
     const __th_1 = [0n];
     const __th_2 = xaObjElfPushCstr(".text", __th_1);
@@ -919,8 +1155,8 @@ function xaObjElfEmit(bundle) {
     const __th_9 = xaObjElfPushCstr(".shstrtab", __th_8);
     return xaObjElfPushCstr(".note.GNU-stack", __th_9);
   })();
-  const shstrBytes = reverse(shstrRev);
-  const shstrSz = xaListLen(shstrBytes);
+  const shstrStr = xaObjElfBlistStrLoop(reverse(shstrRev), null, 0n, null);
+  const shstrSz = al_len(shstrStr);
   const textOff = 64n;
   const dataOff = xaObjElfAlign(al_wrap((textOff + textSz)), 16n);
   const padText = al_wrap((dataOff - al_wrap((textOff + textSz))));
@@ -935,31 +1171,37 @@ function xaObjElfEmit(bundle) {
   const gnustackOff = al_wrap((shstrOff + shstrSz));
   const shdrOff = xaObjElfAlign(gnustackOff, 8n);
   const padShdr = al_wrap((shdrOff - gnustackOff));
-  const outRev = (() => {
+  const ehdrStr = xaObjElfBlistStrLoop(reverse(xaObjElfPushEhdr(eMachine, shdrOff, 10n, 8n, null)), null, 0n, null);
+  const shdrRev = (() => {
     const __th_1 = null;
-    const __th_2 = xaObjElfPushEhdr(eMachine, shdrOff, 10n, 8n, __th_1);
-    const __th_3 = xaObjElfPushPayload(textP, __th_2);
-    const __th_4 = xaObjElfPushZeros(padText, __th_3);
-    const __th_5 = xaObjElfPushPayload(dataP, __th_4);
-    const __th_6 = xaObjElfPushZeros(padRt, __th_5);
-    const __th_7 = xaObjElfPushBytesList(rtBytes, __th_6);
-    const __th_8 = xaObjElfPushBytesList(rdBytes, __th_7);
-    const __th_9 = xaObjElfPushBytesList(symBytes, __th_8);
-    const __th_10 = xaObjElfPushBytesList(strBytes, __th_9);
-    const __th_11 = xaObjElfPushBytesList(shstrBytes, __th_10);
-    const __th_12 = xaObjElfPushZeros(padShdr, __th_11);
-    const __th_13 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_12);
-    const __th_14 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 16n, 0n, __th_13);
-    const __th_15 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_14);
-    const __th_16 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_15);
-    const __th_17 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_16);
-    const __th_18 = xaObjElfPushShdr(29n, 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_17);
-    const __th_19 = xaObjElfPushShdr(40n, 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_18);
-    const __th_20 = xaObjElfPushShdr(48n, 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_19);
-    const __th_21 = xaObjElfPushShdr(56n, 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_20);
-    return xaObjElfPushShdr(66n, 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_21);
+    const __th_2 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_1);
+    const __th_3 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 16n, 0n, __th_2);
+    const __th_4 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
+    const __th_5 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
+    const __th_6 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);
+    const __th_7 = xaObjElfPushShdr(29n, 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_6);
+    const __th_8 = xaObjElfPushShdr(40n, 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_7);
+    const __th_9 = xaObjElfPushShdr(48n, 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_8);
+    const __th_10 = xaObjElfPushShdr(56n, 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_9);
+    return xaObjElfPushShdr(66n, 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_10);
   })();
-  return reverse(outRev);
+  const shdrStr = xaObjElfBlistStrLoop(reverse(shdrRev), null, 0n, null);
+  return bytesConcat(
+    [
+      ehdrStr,
+      textStr,
+      xaObjElfZerosStr(padText),
+      dataStr,
+      xaObjElfZerosStr(padRt),
+      rtStr,
+      rdStr,
+      symStr,
+      strStr,
+      shstrStr,
+      xaObjElfZerosStr(padShdr),
+      shdrStr
+    ]
+  );
 }
 
 /** Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat. */
@@ -971,10 +1213,10 @@ function xaObjBytesToStrs(xs, acc) {
   }
 }
 
-/** Write a raw object byte list (or binary string) directly to disk at path. */
+/** Write a raw object binary string (or byte list, streamed in bounded 4 KiB blocks) directly to disk at path. */
 /** @caps !fs-rw */
 function xaObjWriteFile(path, byteList) {
-  const bin = (stringp(byteList) ? byteList : bytesConcat(xaObjBytesToStrs(byteList, null)));
+  const bin = (stringp(byteList) ? byteList : xaObjElfBlistStrLoop(byteList, null, 0n, null));
   return writeFile(path, bin);
 }
 

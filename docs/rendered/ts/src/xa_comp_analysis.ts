@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2704 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -15651,16 +15651,16 @@ export function xaModRwImplForm(f: unknown, env: unknown): unknown {
 }
 
 /**
- * Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
- * copies, and qualifies forms.
+ * Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+ * processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
  */
-export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
+export function xaModRwTopListU(globalDecls: unknown, partial: unknown, forms: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     if ((stk === null)) {
-      return reverse(acc);
+      return cons(reverse(acc), nth(4n, env));
     } else {
       const top = head(stk);
-      return xaModRwTopList(globalDecls, partial, tail(top), head(top), tail(stk), acc);
+      return xaModRwTopListU(globalDecls, partial, tail(top), head(top), tail(stk), acc);
     }
   } else {
     const f = head(forms);
@@ -15687,7 +15687,7 @@ export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: un
           xaNthSafe(12n, env),
           xaNthSafe(13n, env)
         ];
-        return xaModRwTopList(globalDecls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
+        return xaModRwTopListU(globalDecls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
         const res = xaModProcessImport(f, curmod, nth(1n, env), nth(4n, env), nth(5n, env), nth(6n, env), partial);
         const nenv = [
@@ -15706,29 +15706,29 @@ export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: un
           xaNthSafe(12n, env),
           xaNthSafe(13n, env)
         ];
-        return xaModRwTopList(globalDecls, partial, tail(forms), nenv, stk, acc);
+        return xaModRwTopListU(globalDecls, partial, tail(forms), nenv, stk, acc);
       } else if (al_equal(hn, "export")) {
         if ((curmod === null)) {
-          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(f, acc));
+          return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(f, acc));
         } else {
-          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, acc);
+          return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, acc);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "defun-local"))) {
         const cp = xaModRwDefCopy(f, env);
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, (
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, (
           (cp === null)
             ? cons(xaModRwDefForm(f, env), acc)
             : cons(cp, cons(xaModRwDefForm(f, env), acc))
         ));
       } else if (al_equal(hn, "trait")) {
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(xaModRwTraitForm(f, env), acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(xaModRwTraitForm(f, env), acc));
       } else if (al_equal(hn, "impl")) {
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(xaModRwImplForm(f, env), acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(xaModRwImplForm(f, env), acc));
       } else if (al_equal(hn, "defmacro")) {
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(xaModRwDefmacroForm(f, env), acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(xaModRwDefmacroForm(f, env), acc));
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
         const _pchk = (
@@ -15744,13 +15744,13 @@ export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: un
         const _fchk = xaMacValidateFields(fields, "Struct error", qname, null);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
         const nfs = xaModRwStructFields(fields, tpset, env, null);
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
       } else if (al_equal(hn, "data")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
         const nvs = xaModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
           throw new Error("Type error: expected (type Name Target)");
@@ -15759,19 +15759,24 @@ export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: un
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
           const ntgt = xaModRwType(nth(2n, f), tpset, env);
-          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc));
+          return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc));
         }
       } else {
         const nf = xaModRwExpr(f, null, env);
         const outf = ((curmod === null) ? nf : [sym("__xa_mod_top"), curmod, nf]);
-        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
+        return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
       }
     } else {
       const nf = xaModRwExpr(f, null, env);
       const outf = ((curmod === null) ? nf : [sym("__xa_mod_top"), curmod, nf]);
-      return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
+      return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
     }
   }
+}
+
+/** Explicit-stack Pass 2 of module expansion returning only the rewritten forms. */
+export function xaModRwTopList(globalDecls: unknown, partial: unknown, forms: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
+  return head(xaModRwTopListU(globalDecls, partial, forms, env, stk, acc));
 }
 
 /** Records every non-exported `mod/name` symbol of one module into the module-privacy map. */
@@ -16446,9 +16451,14 @@ export function xaModIfmTypes(ifm: unknown, acc: unknown): unknown {
   }
 }
 
+/** Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks. */
+export function xaExpandModulesIfExt(forms: unknown, ifm: unknown): unknown {
+  return xaExpandModulesWithModsExt(forms, xaModIfmTypes(ifm, null), xaModIfmMods(ifm, null), ifm, null);
+}
+
 /** Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag. */
 export function xaExpandModulesIfOpt(forms: unknown, ifm: unknown, partial: unknown): unknown {
-  return xaExpandModulesWithModsOpt(forms, xaModIfmTypes(ifm, null), xaModIfmMods(ifm, null), partial);
+  return head(xaExpandModulesWithModsExt(forms, xaModIfmTypes(ifm, null), xaModIfmMods(ifm, null), ifm, partial));
 }
 
 /** Module-system expander with optional sibling type and module metadata for XAO builds. */
@@ -16457,10 +16467,10 @@ export function xaExpandModulesIf(forms: unknown, ifm: unknown): unknown {
 }
 
 /**
- * Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
- * sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+ * Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+ * trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
  */
-export function xaExpandModulesWithModsOpt(forms: unknown, outerTypes: unknown, seedMods: unknown, partial: unknown): unknown {
+export function xaExpandModulesWithModsExt(forms: unknown, outerTypes: unknown, seedMods: unknown, trIfm: unknown, partial: unknown): unknown {
   const globalTypes = xaModPrescanTypes(forms, outerTypes);
   const globalDecls = xaModPutTdecls(xaAvlKeysStk([globalTypes], null), globalTypes, null);
   const seedExptyps = ((seedMods === null) ? null : xaModSeedExptyps(xaAvlKeysStk([seedMods], null), seedMods, null));
@@ -16487,14 +16497,28 @@ export function xaExpandModulesWithModsOpt(forms: unknown, outerTypes: unknown, 
     toptypes,
     topadt
   ];
-  const rws = xaModRwTopList(globalDecls, partial, forms, env0, null, null);
-  if ((modmap === null)) {
-    return rws;
-  } else {
-    const privmap = xaModBuildPrivmapLoop(xaAvlKeysStk([modmap], null), modmap, null);
-    const authcounts = xaModBuildAuthcounts(globalDecls, rws, null);
-    return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws);
-  }
+  const rwp = xaModRwTopListU(globalDecls, partial, forms, env0, null, null);
+  const rws = head(rwp);
+  const topUnqual = tail(rwp);
+  const _tic = xaTrChkUnqualImports(forms, trIfm, topUnqual);
+  const out = (
+    (modmap === null)
+      ? rws
+      : (() => {
+        const privmap = xaModBuildPrivmapLoop(xaAvlKeysStk([modmap], null), modmap, null);
+        const authcounts = xaModBuildAuthcounts(globalDecls, rws, null);
+        return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws);
+      })()
+  );
+  return cons(out, topUnqual);
+}
+
+/**
+ * Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+ * sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+ */
+export function xaExpandModulesWithModsOpt(forms: unknown, outerTypes: unknown, seedMods: unknown, partial: unknown): unknown {
+  return head(xaExpandModulesWithModsExt(forms, outerTypes, seedMods, null, partial));
 }
 
 /**
@@ -21540,21 +21564,44 @@ export function xaTrMacroHitMs(ms: unknown, tlow: unknown, mset: unknown, meta: 
   }
 }
 
+/** Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`. */
+export function xaTrChkMacroSet(forms: unknown, ifm: unknown, mset: unknown): unknown {
+  if ((mset === null)) {
+    return true;
+  } else {
+    const hit = xaTrMacroHit(((ifm === null) ? forms : xaAppendFast(forms, ifm)), mset);
+    if ((hit === null)) {
+      return true;
+    } else {
+      throw new Error(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with the definition of " + (head(hit) + " in this unit")))))));
+    }
+  }
+}
+
 /**
  * Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
  * silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
  * expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
  */
 export function xaTrChkMacroCollide(forms: unknown, ifm: unknown): unknown {
-  const mset = xaTrMacroNames(forms, null);
-  if ((mset === null)) {
+  return xaTrChkMacroSet(forms, ifm, xaTrMacroNames(forms, null));
+}
+
+/**
+ * Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+ * unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+ */
+export function xaTrChkUnqualImports(forms: unknown, ifm: unknown, unqual: unknown): unknown {
+  if ((unqual === null)) {
     return true;
   } else {
-    const hit = xaTrMacroHit(xaAppendFast(forms, ifm), mset);
+    const hit = xaTrMacroHit(((ifm === null) ? forms : xaAppendFast(forms, ifm)), unqual);
     if ((hit === null)) {
       return true;
     } else {
-      throw new Error(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with the definition of " + (head(hit) + " in this unit")))))));
+      const uhit = xaAvlGet(head(hit), unqual);
+      const qn = ((uhit === null) ? head(hit) : tail(tail(uhit)));
+      throw new Error(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with imported " + (qn + " in this unit")))))));
     }
   }
 }

@@ -4528,6 +4528,40 @@
           ((< ch 0) (xa-obj-unpack-zeros (- 0 ch) acc))
           (t (xa-obj-unpack-pk ch (fxshr ch 56) acc)))))))
 
+;; Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
+(def- xa-obj-zero-str-loop (n zeros)
+  (let* ((sz (len zeros))
+         (left (fx- n sz)))
+    (cond
+      ((fx= left 0) zeros)
+      ((fx< left 0) (sub zeros 0 n))
+      ((fx< left sz) (cat zeros (sub zeros 0 left)))
+      (t (xa-obj-zero-str-loop n (cat zeros zeros))))))
+
+;; Decode one raw-encoder chunk without exploding its packed bytes into individual cells.
+(def- xa-obj-chunk-str (ch)
+  (cond
+    ((stringp ch) ch)
+    ((fx< ch 0) (xa-obj-zero-str-loop (fx- 0 ch) (bytes-u64 0)))
+    (t
+     (let ((n (fxshr ch 56)))
+       (case n
+         (1 (bytes-byte (fxand ch 255)))
+         (4 (bytes-u32 (fxand ch 4294967295)))
+         (else (sub (bytes-u64 ch) 0 n)))))))
+
+;; Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy.
+(def- xa-obj-chunks-str-loop (xs blk nblk done)
+  (cond
+    ((null xs) (bytes-concat (if (null blk) done (cons (bytes-concat blk) done))))
+    ((fx>= nblk 1024)
+     (xa-obj-chunks-str-loop xs nil 0 (cons (bytes-concat blk) done)))
+    (t (xa-obj-chunks-str-loop (cdr xs) (cons (xa-obj-chunk-str (car xs)) blk) (fx+ nblk 1) done))))
+
+;; Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
+(def xa-obj-chunks-str (xs)
+  (xa-obj-chunks-str-loop xs nil 0 nil))
+
 ;; Return true when label string starts with '.' (compiler-internal basic-block label).
 (def xa-obj-dot-lbl-p (s)
   (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
@@ -4584,7 +4618,7 @@
 ;; RIP and external PLT32 relocs.
 (def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size ins pos)))
@@ -4631,7 +4665,7 @@
 ;; Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 (def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size ins pos)))
@@ -4708,8 +4742,12 @@
       (xa-obj-x64-apply-sym-names (cdr syms) name-m
         (cons (if (stringp hit) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) hit) s) acc)))))
 
-;; Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
-(def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
+;; Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
+(def- xa-obj-x64-section-payload (chunks flat-p)
+  (if flat-p (xa-obj-chunks-str chunks) (xa-obj-unpack-chunks-loop (reverse chunks) nil)))
+
+;; Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
+(def- xa-emit-x64-obj-bundle-format (code-insts data-insts bss-size global-defs ext-syms opts flat-p)
   (let* ((ncode (xa-norm-insts code-insts))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
@@ -4738,9 +4776,9 @@
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
          (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
-         (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+         (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-         (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+         (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
          ;; Numeric AIR block labels (catch-return handlers) referenced by relocations get local `.Lxa_blk_<n>` defs.
          (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
@@ -4752,6 +4790,10 @@
     (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
           text-bytes data-bytes bss-size
           trelocs drelocs local-defs-all gdefs-resolved ext-syms)))
+
+;; Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
+(def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
+  (xa-emit-x64-obj-bundle-format code-insts data-insts bss-size global-defs ext-syms opts nil))
 
 ;; Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
 (def xa-enc-r15op-raw (opc r off acc)
@@ -4814,7 +4856,7 @@
 ;; are resolved in place).
 (def xa-obj-x64-pass2-code-opts (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size-opts ins pos tc-r15-p)))
@@ -5064,12 +5106,13 @@
         (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins (xa-obj-x64-win64-probes 4096 (nth 2 ins) acc)))
         (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins acc))))))
 
-;; Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+;; Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 (def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
   (let* ((tc-r15-p (not (null (xa-obj-x64-opt-get opts 'tc-r15 nil))))
-         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil)))))
+         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil))))
+         (flat-p (not (null (assoc 'target opts)))))
     (if (and (not tc-r15-p) (not win64-p))
-      (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts)
+      (xa-emit-x64-obj-bundle-format code-insts data-insts bss-size global-defs ext-syms opts flat-p)
       (let* ((ncode0 (xa-norm-insts code-insts))
              (ncode (if win64-p (xa-obj-x64-win64-probe-expand ncode0 nil) ncode0))
              (ndata (xa-norm-insts data-insts))
@@ -5097,10 +5140,10 @@
              (sym-m (xa-obj-x64-sym-map local-defs (map)))
              (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
              (cp2 (xa-obj-x64-pass2-code-opts ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p))
-             (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+             (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
              (trelocs (cdr cp2))
              (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-             (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+             (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
              (drelocs (cdr dp2))
              (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
              (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))

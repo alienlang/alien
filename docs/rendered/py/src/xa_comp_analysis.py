@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2699 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2704 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -13252,15 +13252,15 @@ def xa_mod_rw_impl_form(f, env):
     nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None)
     return cons(head(f), cons([ntr, nty], nds))
 
-# Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-# copies, and qualifies forms.
-def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
+# Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+# processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+def xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc):
     if (forms is None):
         if (stk is None):
-            return reverse(acc)
+            return cons(reverse(acc), nth(4, env))
         else:
             top = head(stk)
-            return xa_mod_rw_top_list(global_decls, partial, tail(top), head(top), tail(stk), acc)
+            return xa_mod_rw_top_list_u(global_decls, partial, tail(top), head(top), tail(stk), acc)
     else:
         f = head(forms)
         curmod = nth(0, env)
@@ -13286,7 +13286,7 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ]
-                return xa_mod_rw_top_list(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             elif al_equal(hn, "import"):
                 res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial)
                 nenv = [
@@ -13305,28 +13305,28 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ]
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), nenv, stk, acc)
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), nenv, stk, acc)
             elif al_equal(hn, "export"):
                 if (curmod is None):
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(f, acc))
                 else:
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, acc)
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, acc)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
                 al_equal(hn, "defun-local")):
                 cp = xa_mod_rw_def_copy(f, env)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, (
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, (
                     cons(xa_mod_rw_def_form(f, env), acc)
                     if (cp is None)
                     else cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 ))
             elif al_equal(hn, "trait"):
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
             elif al_equal(hn, "impl"):
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
             elif al_equal(hn, "defmacro"):
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 _pchk = (True if al_truthy(xa_proper_list_p(f)) else raise_err("Struct error: malformed struct form"))
@@ -13338,13 +13338,13 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                 _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nfs = xa_mod_rw_struct_fields(fields, tpset, env, None)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
                     raise RuntimeError("Type error: expected (type Name Target)")
@@ -13353,15 +13353,19 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                     ntgt = xa_mod_rw_type(nth(2, f), tpset, env)
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
             else:
                 nf = xa_mod_rw_expr(f, None, env)
                 outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
         else:
             nf = xa_mod_rw_expr(f, None, env)
             outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-            return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+            return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+
+# Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
+    return head(xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc))
 
 # Records every non-exported `mod/name` symbol of one module into the module-privacy map.
 def xa_mod_priv_keys_loop(ks, mname, expmap, acc):
@@ -13927,17 +13931,21 @@ def xa_mod_ifm_types(ifm, acc):
             arity = (nth(2, m) if al_equal(hn, sym("__xa_type_meta")) else (nth(4, m) if (pairp(tail(tail(tail(tail(m))))) and numberp(nth(4, m))) else 0))
             return xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
 
+# Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+def xa_expand_modules_if_ext(forms, ifm):
+    return xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, None)
+
 # Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 def xa_expand_modules_if_opt(forms, ifm, partial):
-    return xa_expand_modules_with_mods_opt(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), partial)
+    return head(xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, partial))
 
 # Module-system expander with optional sibling type and module metadata for XAO builds.
 def xa_expand_modules_if(forms, ifm):
     return xa_expand_modules_if_opt(forms, ifm, None)
 
-# Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-# sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
+# Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+# trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+def xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, tr_ifm, partial):
     global_types = xa_mod_prescan_types(forms, outer_types)
     global_decls = xa_mod_put_tdecls(xa_avl_keys_stk([global_types], None), global_types, None)
     seed_exptyps = (
@@ -13968,13 +13976,24 @@ def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
         toptypes,
         topadt
     ]
-    rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None)
-    if (modmap is None):
-        return rws
-    else:
-        privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk([modmap], None), modmap, None)
-        authcounts = xa_mod_build_authcounts(global_decls, rws, None)
-        return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+    rwp = xa_mod_rw_top_list_u(global_decls, partial, forms, env0, None, None)
+    rws = head(rwp)
+    top_unqual = tail(rwp)
+    _tic = xa_tr_chk_unqual_imports(forms, tr_ifm, top_unqual)
+    out = (
+        rws
+        if (modmap is None)
+        else (
+            lambda privmap, authcounts:
+                cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+        )(xa_mod_build_privmap_loop(xa_avl_keys_stk([modmap], None), modmap, None), xa_mod_build_authcounts(global_decls, rws, None))
+    )
+    return cons(out, top_unqual)
+
+# Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+# sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
+    return head(xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, None, partial))
 
 # Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
 # collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
@@ -18128,19 +18147,36 @@ def xa_tr_macro_hit_ms(ms, tlow, mset, meta):
         else:
             return xa_tr_macro_hit_ms(tail(ms), tlow, mset, meta)
 
-# Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
-# silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
-# expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
-def xa_tr_chk_macro_collide(forms, ifm):
-    mset = xa_tr_macro_names(forms, None)
+# Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+def xa_tr_chk_macro_set(forms, ifm, mset):
     if (mset is None):
         return True
     else:
-        hit = xa_tr_macro_hit(xa_append_fast(forms, ifm), mset)
+        hit = xa_tr_macro_hit((forms if (ifm is None) else xa_append_fast(forms, ifm)), mset)
         if (hit is None):
             return True
         else:
             raise RuntimeError(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with the definition of " + (head(hit) + " in this unit")))))))
+
+# Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
+# silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
+# expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
+def xa_tr_chk_macro_collide(forms, ifm):
+    return xa_tr_chk_macro_set(forms, ifm, xa_tr_macro_names(forms, None))
+
+# Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+# unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+def xa_tr_chk_unqual_imports(forms, ifm, unqual):
+    if (unqual is None):
+        return True
+    else:
+        hit = xa_tr_macro_hit((forms if (ifm is None) else xa_append_fast(forms, ifm)), unqual)
+        if (hit is None):
+            return True
+        else:
+            uhit = xa_avl_get(head(hit), unqual)
+            qn = (head(hit) if (uhit is None) else tail(tail(uhit)))
+            raise RuntimeError(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with imported " + (qn + " in this unit")))))))
 
 # Fails closed when a trait method takes the name of a definition, macro or FFI import of this unit (generated
 # struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
