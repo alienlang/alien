@@ -184,7 +184,7 @@ Every target uses the same tagged-word model.
 - **Header word** = `size<<8 | kind`, kind a multiple of 8 (Appendix A).
 - **Forwarding**: the header is replaced by the new tagged pointer; `header & 7 != 0` means forwarded.
 - **Generations and freezing by address range**: nursery, old, perm (frozen constants, symbols) and static data are told apart by address, so headers carry no GC bits.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt.aln#L3693) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L562) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt.aln#L3700) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L562) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -452,7 +452,7 @@ The register allocator and frame builder implement R1–R4; the front end never 
 - The object is initialised by plain stores and tagged with `l.tag` **before the next safepoint** (P1), and every `val` field holds a GC-safe word by then (otherwise use `l.alloc.fill`); the verifier checks both. The initialising stores may skip the barrier only if `p` is `young` (constant `N` at most `YOUNG_MAX`); a large or variable-size allocation may come from the old generation, so it uses `l.alloc.fill` and `l.store.wb` for `val` fields.
 - `l.alloc.fill N HDR v`: `v` is stored into the new object *after* the allocation slow path, so the backend keeps `v` rooted across that safepoint and reloads it before the fill loop.
 - `hp`/`hl` are pinned registers on every target (x86-64 `r12`/`r13`, AArch64 `x27`/`x26`), so the fast path is 3–5 instructions.
-- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt.aln#L3660) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L4734): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
+- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt.aln#L3667) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L4734): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Coalescing** (an L pass) merges consecutive constant allocations with no safepoint, `move`, `hp` or `trap` between them into one bump.
 
 ### 6.4 Write barrier
