@@ -93,12 +93,13 @@
     ((equal s (car xs)) t)
     (t (xa-ffi-str-in-p s (cdr xs)))))
 
-;; Normalize an FFI type token (symbol or string) to a lowercase string, or nil if invalid.
+;; Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`.
 (def xa-ffi-type-tok (x)
-  (cond
-    ((symbolp x) (string-downcase (str x)))
-    ((stringp x) (string-downcase x))
-    (t nil)))
+  (let ((ty (cond
+              ((symbolp x) (string-downcase (str x)))
+              ((stringp x) (string-downcase x))
+              (t nil))))
+    (if (equal ty "int") "i64" ty)))
 
 ;; Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 (def xa-ffi-atomic-param-type-valid-p (ty)
@@ -260,6 +261,8 @@
       (cond
         ((or (null (symbolp aname-sym)) (null aname-sym) (eq aname-sym t))
          (error "FFI error: extern-c alien-name must be a non-reserved symbol"))
+        ((equal (string-downcase (str aname-sym)) "ffi-callback")
+         (error "FFI error: extern-c alien-name ffi-callback is a reserved form"))
         ((let ((low (string-downcase (str aname-sym))))
            (and (fx>= (len low) 5) (equal (sub low 0 5) "__xa_")))
          (error (cat "FFI error: extern-c alien-name cannot start with __xa_: " (str aname-sym))))
@@ -1049,21 +1052,23 @@
 (def xa-ffi-last-elem (xs)
   (if (null (pairp (cdr xs))) (car xs) (xa-ffi-last-elem (cdr xs))))
 
-;; Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
-;; functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
+;; Reject callbacks outside object mode and check targets and call sites before dead code can be removed.
 (def xa-ffi-check-callbacks-early (mod)
   (let* ((cbs (car (xa-ffi-collect-callbacks-full mod)))
          (ffi (xa-cmod-ffi mod))
          (exts (if (pairp ffi) (car ffi) nil)))
-    (if (null cbs)
-      (if (null exts) t (xa-ffi-check-callback-call-sites mod exts nil))
+    (cond
+      ((null cbs) (if (null exts) t (xa-ffi-check-callback-call-sites mod exts nil)))
+      ((not (xa-cmod-out-obj-p mod))
+       (error "FFI error: ffi-callback requires --out-obj <path.o>"))
+      (t
       (let* ((td (xa-cmod-target-desc mod))
              (isa (if (null td) nil (xa-tgt-isa td)))
              (tt (xa-cmod-typtbl mod))
              (ftypes (if (null tt) nil (car tt)))
              (stypes (if (null tt) nil (car (cdr tt))))
              (_v (xa-ffi-validate-callbacks-loop cbs mod isa (xa-cmod-xcmfuns mod) ftypes stypes nil)))
-        (xa-ffi-check-callback-call-sites mod exts cbs)))))
+        (xa-ffi-check-callback-call-sites mod exts cbs))))))
 
 ;; Run full §2.1, §3.3, and §6 static validation for FFI declarations, callbacks, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
 (def xa-ffi-validate-mod (mod)
