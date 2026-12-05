@@ -159,17 +159,17 @@ Zero external dependencies across all 6 languages (`Alien ACR -O2`, `Go 1.27.3`,
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
-These Linux x86-64 measurements were recorded on `7f516d9`; they are not pass thresholds. Re-run `make bench-acr` for the stock-versus-ACR actor workloads. The [HTTP benchmark](../bench/acr/acr_http_bench.aln) runs separately and reports ACR throughput, with no stock baseline.
+These single-run Linux x86-64 measurements were recorded on `devvm53963` at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
 
-| Benchmark | Variant | Primary Metric | Wall (ms) | Notes |
-| --- | --- | --- | ---: | --- |
-| `pingpong 50000` | stock OS threads | `4,200 ns/hop` | 420 | `clone` OS threads |
-| `pingpong 50000` | ACR `W=1` / `W=4` (`FSGSBASE=1`) | **`150 ns/hop` (`W=1`) / `129 ns/hop` (`W=4`, 32.6x faster)** | 15 / 12 | `wrgsbase` + direct recv handoff + `finish_task_switch` |
-| `churn 5000` (`batch=8`) | stock OS threads | `273.79 us/actor` | 1,368 | `clone` OS threads |
-| `churn 5000` (`batch=8`) | ACR `W=1` / `W=4` (`POOL_CAP=64`) | **`1.36 us/actor` (`W=1`, 201x faster) / `5.79 us/actor` (`W=4`)** | 6 / 28 | Coalesced mapping + selective TC clear + pooled freelist |
-| [`acr_http_bench`](../bench/acr/acr_http_bench.aln) (`64` clients, `W=4`) | ACR HTTP/1.1 (`lib/acr_http.aln`) | **`109,875 req/sec`** keep-alive (`p50=398 us`) / **`11,164 req/sec`** fresh-conn | 58 / 143 | Supervised green-actor HTTP/1.1 + SSE (8-stripe CAS handles + ET epoll) |
-| `fanout 1000` | stock OS threads | `298 ms` (1,001 OS threads) | 298 | OS thread limit |
-| `fanout 1000` | ACR `W=4` | **`87 ms` (3.4x faster, 5 OS threads)** | 87 | Coalesced single-`mmap` actor regions |
-| `fanout 10000` (`t07` scale gate) | ACR `W=4` | **`825 ms` (10k live actors, 5 OS threads)** | 825 | `VmHWM = 284 MB` |
-| `hog 200` (CPU hog, `W=1`) | ACR `--acr-coop` | starves `4,533 ms` | -- | Cooperative baseline |
-| `hog 200` (CPU hog, `W=1`) | ACR preemptive | **`p50=6 us`, `p99=145 us`, `max=275 us`** | 15 | Preemptive reduction scheduling under 200M-iter CPU hog |
+| Benchmark | Metric | Stock OS threads | ACR configuration and result |
+| --- | --- | ---: | --- |
+| `pingpong 50000` | ns/hop (wall ms) | 6,666 (669) | `W=1`: **71** (10); `W=4`: **70** (10) |
+| `pingpong 50000` | ns/hop (wall ms) | 6,666 (669) | `W=1`, `FSGSBASE=0`: 216 (25); `FSGSBASE=1`: 71 (10) |
+| `churn 5000` | us/actor (wall ms) | 84.76 (427) | `W=1`, `POOL_CAP=0`: **4.63** (27); `POOL_CAP=16`: **3.70** (22) |
+| `fanout 200` | elapsed ms (wall ms) | 6 (12) | `W=4`: **1** (4) |
+| `fanout 1000` | elapsed ms (wall ms) | 76 (82) | `W=4`: **3** (7) |
+| `fanout 10000` | elapsed ms (wall ms) | not run | `W=4`: **17** (22) |
+| `fanout 100000` | elapsed ms (wall ms) | not run | `W=4`: **167** (179) |
+| `hog 200` | p50 / p99 / max us | 13 / 22 / 49 | `W=1`: **6 / 12 / 25**; `W=4`: **1 / 17 / 27** |
+| HTTP/1.1 keep-alive (64 x 100) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **301,151** (149 / 695; 21) |
+| HTTP/1.1 fresh connection (32 x 50) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **23,310** (1,288 / 2,507; 68) |

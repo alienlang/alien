@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k
+;; opus r16 (Neon d30c73bc HIGH-3): a future block is one rt_w2p_msg_alloc slab node (16 KiB on AArch64), and every
+;; free path must restore that size before rt_w2p_msg_free. A hardcoded 4096 unmapped a quarter node per forced
+;; future, leaking 12 KiB plus one orphan mapping each (+300 over 400 futures under qemu-aarch64). The header also
+;; runs the AArch64 builds (O1, O2, GC64K), where the leak lived; x86-64 nodes are 4 KiB and must stay leak-free.
+
+;; Count the newline bytes of s[i..n).
+(def- count-nl ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (count-nl s (+ i 1) n (if (= (byte s i) 10) (+ acc 1) acc))))
+
+;; Number of mappings listed in /proc/self/maps.
+(def- vmas () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/maps")))
+    (count-nl s 0 (len s) 0)))
+
+;; Force one fresh future per index in [i, n), summing their values.
+(def- spin ((i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (spin (+ i 1) n (+ acc (force (future (+ i 1)))))))
+
+;; Warm up 200 futures, then require the next 400 to add at most 4 mappings (the leak added about 300).
+(def main () !fs-ro
+  (let* ((a (spin 0 200 0))
+         (v1 (vmas))
+         (b (spin 200 600 0))
+         (v2 (vmas)))
+    (list (+ a b) (<= (- v2 v1) 4))))

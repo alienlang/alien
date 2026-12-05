@@ -83,6 +83,11 @@ typedef struct {
 typedef struct AmIosHost AmIosHost;
 
 AmIosHost *am_ios_host_create(uint32_t host_policy_mask, const AMUIKitOps *ops, void *ops_ctx);
+/* feat-compact-slab: create a host with an explicit slab tier (COMPACT /
+ * FEED / MAX) instead of the historical ~114 MiB worst-case default.
+ * Returns NULL when ops is incomplete or cfg fails am_slab_config_valid(). */
+AmIosHost *am_ios_host_create_with_config(uint32_t host_policy_mask, const AMUIKitOps *ops,
+                                           void *ops_ctx, const AmSlabConfig *cfg);
 void am_ios_host_destroy(AmIosHost *host);
 int am_ios_host_load_bytecode(AmIosHost *host, const uint8_t *ambc, size_t len);
 int am_ios_host_register_aot(AmIosHost *host, const AmAotVTable *vtable);

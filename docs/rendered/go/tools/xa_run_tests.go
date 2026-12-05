@@ -2788,6 +2788,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_dns_scale_test.aln",
 		"tests/exp_graphql_test.aln",
 		"tests/exp_graphql_dos_time.aln",
+		"tests/exp_asn1_test.aln",
+		"tests/exp_asn1_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3260,6 +3262,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-graphql-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"graphql"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-asn1-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"asn1"}),
 			envS,
 			wd,
 			nil,
