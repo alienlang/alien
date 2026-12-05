@@ -432,25 +432,23 @@
 
 ;; Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
 ;; xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
-(def xa-air-ra-ivsort-asc (xs prev acc)
+(def- xa-air-ra-ivsort-asc (xs prev (sp i64) acc)
   (if (null xs)
     (cons acc xs)
     (let* ((x (car xs))
-           (sx (vec-ref x 2))
-           (sp (vec-ref prev 2)))
+           (sx (vec-ref x 2)))
       (if (or (fx< sx sp) (and (fx= sx sp) (fx< (vec-ref x 0) (vec-ref prev 0))))
         (cons acc xs)
-        (xa-air-ra-ivsort-asc (cdr xs) x (cons x acc))))))
+        (xa-air-ra-ivsort-asc (cdr xs) x sx (cons x acc))))))
 
 ;; Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`.
-(def xa-air-ra-ivsort-desc (xs prev acc)
+(def- xa-air-ra-ivsort-desc (xs prev (sp i64) acc)
   (if (null xs)
     (cons acc xs)
     (let* ((x (car xs))
-           (sx (vec-ref x 2))
-           (sp (vec-ref prev 2)))
+           (sx (vec-ref x 2)))
       (if (or (fx< sx sp) (and (fx= sx sp) (fx< (vec-ref x 0) (vec-ref prev 0))))
-        (xa-air-ra-ivsort-desc (cdr xs) x (cons x acc))
+        (xa-air-ra-ivsort-desc (cdr xs) x sx (cons x acc))
         (cons acc xs)))))
 
 ;; Natural ascending runs of an interval list by (start, vreg ID), in order: xa-air-ra-nat-runs specialized to the
@@ -458,16 +456,16 @@
 (def xa-air-ra-ivsort-runs (xs acc)
   (if (null xs)
     (reverse acc)
-    (let ((x0 (car xs))
-          (rest (cdr xs)))
+    (let* ((x0 (car xs))
+           (rest (cdr xs))
+           (s0 (vec-ref x0 2)))
       (if (and (pairp rest)
                (let* ((x1 (car rest))
-                      (s1 (vec-ref x1 2))
-                      (s0 (vec-ref x0 2)))
+                      (s1 (vec-ref x1 2)))
                  (or (fx< s1 s0) (and (fx= s1 s0) (fx< (vec-ref x1 0) (vec-ref x0 0))))))
-        (let ((r (xa-air-ra-ivsort-desc rest x0 (list x0))))
+        (let ((r (xa-air-ra-ivsort-desc rest x0 s0 (list x0))))
           (xa-air-ra-ivsort-runs (cdr r) (cons (car r) acc)))
-        (let ((r (xa-air-ra-ivsort-asc rest x0 (list x0))))
+        (let ((r (xa-air-ra-ivsort-asc rest x0 s0 (list x0))))
           (xa-air-ra-ivsort-runs (cdr r) (cons (reverse (car r)) acc)))))))
 
 ;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
@@ -3155,7 +3153,7 @@
 ;; Linearly numbers one block's instructions (2 slots per inst) while tracking spans, fixed/tied hint events (newest
 ;; first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
 ;; `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
-(def xa-air-ra-iv-walk-insts (minsts i n blk-start bid id-map astk st-p spans fixed-ev tied-ev arena-m cand
+(def- xa-air-ra-iv-walk-insts ((minsts vec) (i i64) (n i64) (blk-start i64) (bid i64) id-map astk st-p spans fixed-ev tied-ev arena-m cand
                               flag-open fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc csp-acc soft-acc dlist cand-l
                               x64-p cold-p tied2-ev)
   (if (fx>= i n)
@@ -3664,7 +3662,7 @@
 
 ;; Backward walk over one block, closing defs before opening uses at each instruction. Keep both
 ;; operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
-(def xa-air-ra-rngl-insts (minsts i defs uses ipos rng lm nlm lout)
+(def- xa-air-ra-rngl-insts ((minsts vec) (i i64) defs uses (ipos i64) rng lm nlm lout)
   (cond
     ((pairp defs)
      (let* ((d (car defs))
@@ -3940,19 +3938,48 @@
         (xa-air-ra-ccd-count (cdr dlist) n (i64-vec-set cnt v (fx+ (i64-vec-ref cnt v) 1)))
         (xa-air-ra-ccd-count (cdr dlist) n cnt)))))
 
+;; Materializes only the single-definition copy links. Subsequent walks need no map lookups or count checks.
+(def- xa-air-ra-ccd-links (ds cand (cnt i64-vec) (links !i64-vec)) -> !i64-vec
+  (if (null ds)
+    links
+    (let* ((d (car ds))
+           (u (get cand d)))
+      (xa-air-ra-ccd-links (cdr ds) cand cnt
+        (if (and (fx= (i64-vec-ref cnt d) 1) (fx= (i64-vec-ref cnt u) 1))
+          (i64-vec-set links d u)
+          links)))))
+
+;; Same 64-hop cutoff as the checker, including cycles and exactly-64-hop paths to a terminal root.
+(def- xa-air-ra-ccd-follow ((v i64) (links i64-vec) (k i64)) -> i64
+  (let ((u (i64-vec-ref links v)))
+    (cond
+      ((fx< u 0) v)
+      ((fx<= k 0) -1)
+      (t (xa-air-ra-ccd-follow u links (fx- k 1))))))
+
+;; Looks up qualifying copy roots in the dense link table; emits events in the same order as the sparse walk.
+(def- xa-air-ra-ccd-roots (ds (links i64-vec) acc)
+  (if (null ds)
+    acc
+    (let* ((d (car ds))
+           (u (i64-vec-ref links d))
+           (r (if (fx< u 0) -1 (xa-air-ra-ccd-follow u links 63))))
+      (xa-air-ra-ccd-roots (cdr ds) links (if (fx< r 0) acc (cons (cons d r) acc))))))
+
 ;; Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
-;; def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
-;; walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
-;; (at most 4000 slots, so the in-place vector stays in the nursery).
+;; def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
+;; and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
 (def xa-air-ra-cc-roots (cand cand-l dlist n)
   (if (null cand-l)
     nil
     (xa-air-ra-sort-car
-      (xa-air-ra-cc-roots-loop cand-l cand
-        (if (and (fx<= n 4000) (xa-air-ra-ccd-ok-p cand-l cand n))
-          (xa-air-ra-ccd-count dlist n (xa-air-ra-ccd-want cand-l cand (i64-vec-make n -1)))
-          (xa-air-ra-cc-count-list dlist (xa-air-ra-cc-want cand-l cand (map))))
-        nil))))
+      (if (and (fx<= n 4000) (xa-air-ra-ccd-ok-p cand-l cand n))
+        (let ((cnt (xa-air-ra-ccd-count dlist n (xa-air-ra-ccd-want cand-l cand (i64-vec-make n -1)))))
+          (if (pairp (cdr (cdr (cdr (cdr cand-l)))))
+            (xa-air-ra-ccd-roots cand-l (xa-air-ra-ccd-links cand-l cand cnt (i64-vec-make n -1)) nil)
+            (xa-air-ra-cc-roots-loop cand-l cand cnt nil)))
+        (xa-air-ra-cc-roots-loop cand-l cand
+          (xa-air-ra-cc-count-list dlist (xa-air-ra-cc-want cand-l cand (map))) nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Compact crossing scan (allocator path). Per live range, the kind bits and register clobber masks of the interesting
@@ -4124,7 +4151,7 @@
 ;; positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
 ;; hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
 ;; `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
-(def xa-air-ra-iv-build-list-loop (vregs i n spans arena-m must-spill-m xpc rng has-arena has-ms xq-mode xq zip-p
+(def- xa-air-ra-iv-build-list-loop ((vregs vec) (i i64) (n i64) spans arena-m must-spill-m xpc rng has-arena has-ms xq-mode xq zip-p
                                    fe te ie oe ce le t2e acc)
   (if (fx>= i n)
     (reverse acc)
@@ -8282,6 +8309,28 @@
   (let ((mfn (xa-air-ra-cc-chain-mfn n)))
     (not (null (nth 0 (xa-air-ra-check-result mfn target (xa-air-ra-allocate mfn target)))))))
 
+;; Compare both root walkers directly so the test cannot take the sparse dispatch in both arms.
+(def- xa-air-ra-ccd-parity-p (cand ds defs n expected)
+  (let* ((cnt (xa-air-ra-ccd-count defs n (xa-air-ra-ccd-want ds cand (i64-vec-make n -1))))
+         (links (xa-air-ra-ccd-links ds cand cnt (i64-vec-make n -1)))
+         (dense (xa-air-ra-sort-car (xa-air-ra-ccd-roots ds links nil)))
+         (sparse-cnt (xa-air-ra-cc-count-list defs (xa-air-ra-cc-want ds cand (map))))
+         (sparse (xa-air-ra-sort-car (xa-air-ra-cc-roots-loop ds cand sparse-cnt nil))))
+    (and (equal dense sparse) (equal dense expected))))
+
+;; Build a chain rooted at 0. The 64th copy qualifies and the 65th must not get a root event.
+(def- xa-air-ra-ccd-test-chain ((d i64) cand ds expected)
+  (if (fx= d 0)
+    (xa-air-ra-ccd-parity-p cand ds (cons 0 ds) 66 expected)
+    (xa-air-ra-ccd-test-chain (fx- d 1) (put cand d (fx- d 1)) (cons d ds)
+      (if (fx<= d 64) (cons (cons d 0) expected) expected))))
+
+;; Exercise the hop boundary, a cycle, and links with redefined or missing sources.
+(def- xa-air-ra-ccd-test-p ()
+  (and (xa-air-ra-ccd-test-chain 65 (map) nil nil)
+       (xa-air-ra-ccd-parity-p (map 0 1 1 2 2 3 3 4 4 5 6 7 7 6 8 9)
+         '(0 1 2 3 4 6 7 8) '(0 1 2 3 4 5 5 6 7 8) 10 '((0 . 4) (1 . 4) (2 . 4) (3 . 4)))))
+
 ;; Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 (def xa-air-ra-bench-run (mfn target)
   (let* ((r-full (xa-air-ra-allocate mfn target))
@@ -9218,7 +9267,8 @@
                       (xa-air-ra-res-counted-p bs-res)
                       (null (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad)))))
          ;; 64- and 65-deep pure-copy chains: allocator and checker agree on the 64-hop copy-class limit.
-         (cc-chain-ok (and (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
+         (cc-chain-ok (and (xa-air-ra-ccd-test-p)
+                           (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
                            (xa-air-ra-cc-chain-ok-p 64 ta64) (xa-air-ra-cc-chain-ok-p 65 ta64)))
          ;; Fast RA arena-exit scrubbing (rev-4 R10 fixture): the exit block 1 jumps to block 3 while the cold sibling 2,
          ;; which still reads arena-born v1, is laid out last (order 0 1 3 2). v1's linear span crosses the exit although
