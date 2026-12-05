@@ -32252,7 +32252,9 @@ xa_be_x64_compile_jit(Forms, Symalist, Jitvbase) ->
     xa_be_x64_compile_jit_from_cmod(al_car(xa_be_x64_jit_frontend(Forms)), Symalist, Jitvbase).
 
 %% Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
-%% compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
+%% compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
+%% budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
+%% `__xat_` helpers and reject them.
 % !caps: !io
 xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Forms = xa_norm_vec_lits(Forms0),
@@ -32297,7 +32299,7 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     ),
     Mod0a = xa_cmod_new(),
     Mod0 = xa_be_x64_cmod_set_pure_o2(Mod0a, [nil, nil, nil, Cf]),
-    Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(Pforms, Mod0)),
+    Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
     Mod1s = xa_shake_mod(Mod1u, nil),
     Mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(Mod1s, true)),

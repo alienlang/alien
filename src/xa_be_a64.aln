@@ -24063,6 +24063,7 @@
     (xa-be-a64-emit-jit code-forms udata ext-tbl jitvbase)))
 
 ;; Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
+;; The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
 (def xa-be-a64-compile-jit (forms symalist jitvbase) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
@@ -24070,13 +24071,14 @@
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
          (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop mforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre mforms mod0)))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod mod1f)))
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
+;; Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
 (def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (mscratch (xa-macro-scratch-caps-p caps))
@@ -24097,7 +24099,7 @@
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop pforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (xa-shake-mod mod1u nil))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
