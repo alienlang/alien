@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: `(vec T N)` takes exactly an element type and one length.
+(def bad ((v (vec i64 4 5))) -> i64 0)
+
+(def main () -> i64 0)

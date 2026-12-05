@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 652 fns, 0 structs | 317 effectful]
+// [Alien pure view (ts) | 653 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1327,9 +1327,12 @@ export function xatDefHdrSym(hdr: unknown): unknown {
   return xatHdrSym(hdr, true);
 }
 
-/** Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters. */
+/**
+ * Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
+ * (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
+ */
 export function xatTypeHdrSym(hdr: unknown): unknown {
-  return xatHdrSym(hdr, null);
+  return xatHdrSym(hdr, true);
 }
 
 /** Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation. */
@@ -2825,7 +2828,7 @@ export function xatPhase0T7Selfcheck(): unknown {
   const okTnames = xatCollectTypeNamesLoop(okForms, null);
   const okTdecls = xatMapPutList(new Map(), okTnames);
   const badTrForms = xaStdParseLisp(("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n" + "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n" + "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"));
-  const badStForms = xaStdParseLisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !e) i64)\n" + "(struct (xa-t7-bad-se !e) (x i64))\n" + "(data (xa-t7-bad-de !e) (xa-c i64))\n"));
+  const badStForms = xaStdParseLisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !io) i64)\n" + "(struct (xa-t7-bad-se !vec) (x i64))\n" + "(data (xa-t7-bad-de !dyn) (xa-c i64))\n"));
   const badCapForms = xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n");
   const badUniqForms = xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n");
   const badEmptyForms = xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n");
@@ -2928,6 +2931,50 @@ export function xatPhase0T9aSelfcheck(): unknown {
   }
 }
 
+/**
+ * Verify the Phase 0 auditor handles Wave-T9B forms (effect-parameterized struct/data/type headers and
+ * length-indexed vector annotations) while still catching body bugs and rejecting concrete capability binders.
+ */
+export function xatPhase0T9bSelfcheck(): unknown {
+  const okSrc = ("(type (xa-t9b-handler !e) (fn (i64) i64 !e))\n" + "(type xa-t9b-v4 (f64-vec 4))\n" + "(struct (xa-s-t9b !e) (h (fn (i64) i64 !e)) (v (f64-vec 4)))\n" + "(data (xa-d-t9b !e) (xa-t9b-mk (f (fn () i64 !e))))\n" + "(def (xa-t9b-run !e) ((s (xa-s-t9b !e)) (x i64)) -> i64 !e (funcall (xa-s-t9b-h s) x))\n" + "(def xa-t9b-lanes ((v (f64-vec 4)) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n" + "  (fx+ (f64-vec-len v) (fx+ (len w) (i64-vec-len b))))\n" + "(def xa-t9b-use ((s (xa-s-t9b !io)) (v xa-t9b-v4) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n" + "  (fx+ (xa-t9b-run s 1) (xa-t9b-lanes v w b)))\n");
+  const okForms = xaStdParseLisp(okSrc);
+  const okTnames = xatCollectTypeNamesLoop(okForms, null);
+  const okTdecls = xatMapPutList(new Map(), okTnames);
+  const badForms = xaStdParseLisp("(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n");
+  const badHdrTnames = xatCollectTypeNamesLoop(xaStdParseLisp(("(struct (xa-s-t9b-bad !io) (x i64))\n" + "(type (xa-t9b-bad-u !vec) i64)\n" + "(struct (xa-s-t9b-dup !e !e) (x i64))\n")), null);
+  const [okAr, okNames] = xatCollectAritiesLoop(okForms, new Map(), null, okTdecls);
+  const [badAr, _bn] = xatCollectAritiesLoop(badForms, new Map(), null, new Map());
+  const okIss = xatStaticAudit(okForms, okAr);
+  const okTr = xatAuditTailRec(okForms);
+  const okNs = xatAppendList(xatCheckNsLoop(okNames, null), xatCheckTypeNsLoop(okTnames, null));
+  const badIss = xatStaticAudit(badForms, badAr);
+  if ((!(okIss === null))) {
+    return ("t9b positive static issues: " + stringJoin(okIss, ", "));
+  } else if ((!(okTr === null))) {
+    return ("t9b positive false non-tail: " + head(okTr));
+  } else if ((!(okNs === null))) {
+    return ("t9b positive false ns: " + head(okNs));
+  } else if ((member("xa-s-t9b", okTnames) === null)) {
+    return "t9b dropped an effect-parameterized struct type name";
+  } else if ((member("xa-t9b-handler", okTnames) === null)) {
+    return "t9b dropped an effect-parameterized type alias name";
+  } else if ((!(al_map_get_or(okAr, "xa-t9b-run", -1n) === 2n))) {
+    return "t9b miscounted the arity of a def taking an effect-parameterized struct";
+  } else if ((!(al_map_get_or(okAr, "xa-t9b-lanes", -1n) === 3n))) {
+    return "t9b miscounted the arity of a def taking length-indexed vector parameters";
+  } else if ((!(al_map_get_or(okAr, "make-xa-s-t9b", -1n) === 2n))) {
+    return "t9b miscounted the constructor arity of an effect-parameterized struct";
+  } else if ((!(al_map_get_or(okAr, "xa-s-t9b-h", -1n) === 1n))) {
+    return "t9b lost a field accessor of an effect-parameterized struct";
+  } else if ((!(badHdrTnames === null))) {
+    return "t9b accepted a concrete capability, uniqueness, or duplicate effect binder in a type header";
+  } else if ((member("xa-t9b-bad-ub:unbound:qq", badIss) === null)) {
+    return "t9b missed an unbound variable in a length-indexed vector def body";
+  } else {
+    return null;
+  }
+}
+
 /** Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
@@ -2995,8 +3042,9 @@ export function xatRunPhase0(cfg: unknown): unknown {
           const w12Sc = xatPhase0Wave12Selfcheck();
           const t7Sc = xatPhase0T7Selfcheck();
           const t9aSc = xatPhase0T9aSelfcheck();
+          const t9bSc = xatPhase0T9bSelfcheck();
           const objErr = (
-            (al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc) || al_truthy(t9aSc))
+            (al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc) || al_truthy(t9aSc) || al_truthy(t9bSc))
               ? null
               : xatObjdumpSelfcheck()
           );
@@ -3005,6 +3053,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
               al_truthy(w12Sc) ||
               al_truthy(t7Sc) ||
               al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
               al_truthy(objErr))
               ? null
               : xatCheckStdEmbedParity(dir)
@@ -3018,6 +3067,8 @@ export function xatRunPhase0(cfg: unknown): unknown {
             return ("Phase 0 Wave T7 auditor self-check: " + t7Sc);
           } else if ((!(t9aSc === null))) {
             return ("Phase 0 Wave T9A auditor self-check: " + t9aSc);
+          } else if ((!(t9bSc === null))) {
+            return ("Phase 0 Wave T9B auditor self-check: " + t9bSc);
           } else if (al_truthy(objErr)) {
             return ("Phase 0 objdump sanity self-check: " + objErr);
           } else if (al_truthy(embedErr)) {

@@ -726,9 +726,10 @@
 (def xat-def-hdr-sym (hdr)
   (xat-hdr-sym hdr t))
 
-;; Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+;; Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
+;; (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
 (def xat-type-hdr-sym (hdr)
-  (xat-hdr-sym hdr nil))
+  (xat-hdr-sym hdr t))
 
 ;; Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 (def xat-hdr-tparams-map-loop (tps acc)
@@ -1787,9 +1788,9 @@
                "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n"
                "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n"
                "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n"
-               "(type (xa-t7-bad-te !e) i64)\n"
-               "(struct (xa-t7-bad-se !e) (x i64))\n"
-               "(data (xa-t7-bad-de !e) (xa-c i64))\n")))
+               "(type (xa-t7-bad-te !io) i64)\n"
+               "(struct (xa-t7-bad-se !vec) (x i64))\n"
+               "(data (xa-t7-bad-de !dyn) (xa-c i64))\n")))
          (bad-cap-forms (xa-std-parse-lisp "(def (xa-t7-bad-cap !io) ((x i64)) x)\n"))
          (bad-uniq-forms (xa-std-parse-lisp "(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"))
          (bad-empty-forms (xa-std-parse-lisp "(def (xa-t7-bad-empty !) ((x i64)) x)\n")))
@@ -1908,6 +1909,63 @@
                "t9a missed an over-applied call to a fixed-arity def")
               (t nil))))))))
 
+;; Verify the Phase 0 auditor handles Wave-T9B forms (effect-parameterized struct/data/type headers and
+;; length-indexed vector annotations) while still catching body bugs and rejecting concrete capability binders.
+(def xat-phase0-t9b-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type (xa-t9b-handler !e) (fn (i64) i64 !e))\n"
+             "(type xa-t9b-v4 (f64-vec 4))\n"
+             "(struct (xa-s-t9b !e) (h (fn (i64) i64 !e)) (v (f64-vec 4)))\n"
+             "(data (xa-d-t9b !e) (xa-t9b-mk (f (fn () i64 !e))))\n"
+             "(def (xa-t9b-run !e) ((s (xa-s-t9b !e)) (x i64)) -> i64 !e (funcall (xa-s-t9b-h s) x))\n"
+             "(def xa-t9b-lanes ((v (f64-vec 4)) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n"
+             "  (fx+ (f64-vec-len v) (fx+ (len w) (i64-vec-len b))))\n"
+             "(def xa-t9b-use ((s (xa-s-t9b !io)) (v xa-t9b-v4) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n"
+             "  (fx+ (xa-t9b-run s 1) (xa-t9b-lanes v w b)))\n"))
+         (ok-forms (xa-std-parse-lisp ok-src))
+         (ok-tnames (xat-collect-type-names-loop ok-forms nil))
+         (ok-tdecls (xat-map-put-list (map) ok-tnames))
+         (bad-forms
+           (xa-std-parse-lisp
+             (cat
+               "(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n")))
+         (bad-hdr-tnames
+           (xat-collect-type-names-loop
+             (xa-std-parse-lisp
+               (cat
+                 "(struct (xa-s-t9b-bad !io) (x i64))\n"
+                 "(type (xa-t9b-bad-u !vec) i64)\n"
+                 "(struct (xa-s-t9b-dup !e !e) (x i64))\n"))
+             nil)))
+    (bind (ok-ar ok-names) (xat-collect-arities-loop ok-forms (map) nil ok-tdecls)
+      (bind (bad-ar _bn) (xat-collect-arities-loop bad-forms (map) nil (map))
+        (let ((ok-iss (xat-static-audit ok-forms ok-ar))
+              (ok-tr (xat-audit-tail-rec ok-forms))
+              (ok-ns (xat-append-list (xat-check-ns-loop ok-names nil) (xat-check-type-ns-loop ok-tnames nil)))
+              (bad-iss (xat-static-audit bad-forms bad-ar)))
+          (cond
+            ((not (null ok-iss)) (cat "t9b positive static issues: " (string-join ok-iss ", ")))
+            ((not (null ok-tr)) (cat "t9b positive false non-tail: " (car ok-tr)))
+            ((not (null ok-ns)) (cat "t9b positive false ns: " (car ok-ns)))
+            ((null (member "xa-s-t9b" ok-tnames))
+             "t9b dropped an effect-parameterized struct type name")
+            ((null (member "xa-t9b-handler" ok-tnames))
+             "t9b dropped an effect-parameterized type alias name")
+            ((not (fx= (map-get-or ok-ar "xa-t9b-run" -1) 2))
+             "t9b miscounted the arity of a def taking an effect-parameterized struct")
+            ((not (fx= (map-get-or ok-ar "xa-t9b-lanes" -1) 3))
+             "t9b miscounted the arity of a def taking length-indexed vector parameters")
+            ((not (fx= (map-get-or ok-ar "make-xa-s-t9b" -1) 2))
+             "t9b miscounted the constructor arity of an effect-parameterized struct")
+            ((not (fx= (map-get-or ok-ar "xa-s-t9b-h" -1) 1))
+             "t9b lost a field accessor of an effect-parameterized struct")
+            ((not (null bad-hdr-tnames))
+             "t9b accepted a concrete capability, uniqueness, or duplicate effect binder in a type header")
+            ((null (member "xa-t9b-bad-ub:unbound:qq" bad-iss))
+             "t9b missed an unbound variable in a length-indexed vector def body")
+            (t nil)))))))
+
 ;; Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
@@ -1970,8 +2028,9 @@
                           (w12-sc (xat-phase0-wave12-selfcheck))
                           (t7-sc (xat-phase0-t7-selfcheck))
                           (t9a-sc (xat-phase0-t9a-selfcheck))
-                          (obj-err (if (or dups w12-sc t7-sc t9a-sc) nil (xat-objdump-selfcheck)))
-                          (embed-err (if (or dups w12-sc t7-sc t9a-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (t9b-sc (xat-phase0-t9b-selfcheck))
+                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc) nil (xat-objdump-selfcheck)))
+                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc obj-err) nil (xat-check-std-embed-parity dir)))
                           (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
@@ -1982,6 +2041,8 @@
                         (cat "Phase 0 Wave T7 auditor self-check: " t7-sc))
                        ((not (null t9a-sc))
                         (cat "Phase 0 Wave T9A auditor self-check: " t9a-sc))
+                       ((not (null t9b-sc))
+                        (cat "Phase 0 Wave T9B auditor self-check: " t9b-sc))
                        (obj-err
                         (cat "Phase 0 objdump sanity self-check: " obj-err))
                        (embed-err embed-err)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 517 fns, 0 structs | 199 effectful]
+# [Alien pure view (python) | 521 fns, 0 structs | 199 effectful]
 # effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7200,6 +7200,38 @@ def xac_fn_eff_syntax_p(eff: Any) -> bool:
     else:
         return None
 
+# Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
+def xac_vec_len_max() -> int:
+    return 1048576
+
+# Check whether an AST node is a usable length index of `(vec T N)` / `(f64-vec N)`: an integer in `0..1048576`.
+def xac_vec_len_ok_p(x: Any) -> bool:
+    return (
+        numberp(x) and
+        (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= xac_vec_len_max()))))
+    )
+
+# Recognize the five unboxed typed-array heads that accept a length index, e.g. `(f64-vec 4)`.
+def xac_typed_vec_head_p(s: str) -> bool:
+    return (
+        al_equal(s, "f64-vec") or
+        (
+            al_equal(s, "i64-vec") or
+            (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+        )
+    )
+
+# Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
+# (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+def xac_targ_list_p(xs: Any, tmap: XacStrIntMap) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and
+        (al_truthy(xac_fn_eff_sym_p(head(xs), True)) or al_truthy(xac_type_expr_p(head(xs), tmap)))):
+        return xac_targ_list_p(tail(xs), tmap)
+    else:
+        return None
+
 # Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 def xac_type_expr_p(expr: Any, tmap: XacStrIntMap) -> bool:
     if symbolp(expr):
@@ -7215,11 +7247,15 @@ def xac_type_expr_p(expr: Any, tmap: XacStrIntMap) -> bool:
         hs = string_downcase(str(hd))
         s = xac_unbang_str(hd)
         n = xac_proper_list_len_loop(args, 0)
-        if (al_equal(hs, "list") or
-            al_equal(hs, "pvec") or
-            al_equal(hs, "?") or
-            al_equal(hs, "future") or
-            al_equal(s, "vec")):
+        if al_equal(s, "vec"):
+            return (
+                xac_type_expr_p(head(args), tmap)
+                if al_truthy((True if al_num_eq(n, 1) else (xac_vec_len_ok_p(head(tail(args))) if al_num_eq(n, 2) else None)))
+                else None
+            )
+        elif al_truthy(xac_typed_vec_head_p(s)):
+            return (xac_vec_len_ok_p(head(args)) if al_num_eq(n, 1) else None)
+        elif (al_equal(hs, "list") or al_equal(hs, "pvec") or al_equal(hs, "?") or al_equal(hs, "future")):
             return (xac_type_expr_p(head(args), tmap) if al_num_eq(n, 1) else None)
         elif (al_equal(hs, "pair") or al_equal(s, "map")):
             return (xac_type_expr_list_p(args, tmap) if al_num_eq(n, 2) else None)
@@ -7249,7 +7285,7 @@ def xac_type_expr_p(expr: Any, tmap: XacStrIntMap) -> bool:
             )
         else:
             nt = al_map_get_or(tmap, hs, 0)
-            return ((xac_type_expr_list_p(args, tmap) if al_num_eq(n, nt) else None) if (nt > 0) else None)
+            return ((xac_targ_list_p(args, tmap) if al_num_eq(n, nt) else None) if (nt > 0) else None)
     else:
         return None
 
@@ -8250,28 +8286,33 @@ def xac_lean_scan_loop(s: str, i: int, n: int, thm: int, thm_names: XacStrList, 
 # Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 def xac_prelude_thm_p(tname: str) -> bool:
     return (
-        al_equal(tname, "aTruth_aBool") or
-        (
-            al_equal(tname, "aTruth_if_true_nil") or
-            (
-                al_equal(tname, "aMapGetList_remove_ne") or
-                (
-                    al_equal(tname, "aMapGetOrList_remove_ne") or
+        True
+        if al_equal(tname, "aTruth_aBool")
+        else (
+            True
+            if al_equal(tname, "aTruth_if_true_nil")
+            else al_or(
+                xac_str_starts_with_p(tname, "__xal_vlen_"),
+                lambda: (
+                    al_equal(tname, "aMapGetList_remove_ne") or
                     (
-                        al_equal(tname, "aMapHasList_put_eq") or
+                        al_equal(tname, "aMapGetOrList_remove_ne") or
                         (
-                            al_equal(tname, "aMapHasList_put_ne") or
+                            al_equal(tname, "aMapHasList_put_eq") or
                             (
-                                al_equal(tname, "aMapHasList_remove_eq") or
+                                al_equal(tname, "aMapHasList_put_ne") or
                                 (
-                                    al_equal(tname, "aMapHasList_remove_ne") or
+                                    al_equal(tname, "aMapHasList_remove_eq") or
                                     (
-                                        al_equal(tname, "aI64VecLenTyped_set") or
+                                        al_equal(tname, "aMapHasList_remove_ne") or
                                         (
-                                            al_equal(tname, "aI32VecLenTyped_set") or
+                                            al_equal(tname, "aI64VecLenTyped_set") or
                                             (
-                                                al_equal(tname, "aU8VecLenTyped_set") or
-                                                (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                al_equal(tname, "aI32VecLenTyped_set") or
+                                                (
+                                                    al_equal(tname, "aU8VecLenTyped_set") or
+                                                    (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                )
                                             )
                                         )
                                     )

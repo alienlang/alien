@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 1468 fns, 0 structs | 105 effectful]
-// effects: sys-exec=53, spawn=1
+// [Alien pure view (go) | 1507 fns, 0 structs | 106 effectful]
+// effects: sys-exec=54, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -2890,6 +2890,26 @@ func xarStblWithTpset(stbl any, tpset any) any {
 	}
 }
 
+// Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
+// application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
+// argument instead of leaking an undeclared target type parameter.
+func xarStblWithEvset(stbl any, evset any) any {
+	if (evset == nil) {
+		return stbl
+	} else {
+		return alPut(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__cur_evset", evset)
+	}
+}
+
+// Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
+func xarCurEvset(stbl any) any {
+	if (stbl == nil) {
+		return nil
+	} else {
+		return alGet(stbl, "__cur_evset")
+	}
+}
+
 // Resolve the active generic type-parameter set from an explicit argument or the symbol table's scoped slot.
 func xarEffTpset(tpset any, stbl any) any {
 	if (!(tpset == nil)) {
@@ -2956,6 +2976,217 @@ func xarPartitionTparamsLoop(tps any, accT any, accE any) (any, any) {
 // Split a generic header parameter list into `(values value-tparams effect-vars)` preserving declaration order.
 func xarPartitionTparams(tps any) any {
 	return xarPartitionTparamsLoop(tps, nil, nil)
+}
+
+// Value (non-effect) parameters of a declared type header, the arity a target type application carries.
+func xarValueTparams(tps any) any {
+	vtps, _evs := xarPartitionTparams(tps)
+	return vtps
+}
+
+// Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
+// `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
+func xarBangSymP(x any) bool {
+	return alAnd(
+		symbolp(x),
+		func() any {
+			return func() any {
+				s := alStr(x)
+				return ((alLen(s) > 1) && (alAt(s, 0) == 33))
+			}()
+		},
+	)
+}
+
+// Lowercased name of a `!`-prefixed symbol with the sigil removed (`!fs-ro` -> `fs-ro`).
+func xarBangSymName(x any) string {
+	s := alStr(x)
+	return stringDowncase(alSub(s, 1, alLen(s)))
+}
+
+// Recognize a static capability argument (`!io`, `!fs-ro`, ...) applied to an effect-parameterized type.
+func xarCapTypeArgP(x any) bool {
+	return alAnd(xarBangSymP(x), func() any { return xarCapNameValidP(xarBangSymName(x)) })
+}
+
+// Recognize an effect argument filling a slot the applied header does not resolve: when the type constructor is
+// imported or otherwise unknown, a `!`-symbol naming one of the enclosing function's declared effect variables is
+// an effect argument, never a value type (a `!Node` uniqueness sigil names no effect variable and stays a value).
+func xarEvsetEffArgP(a any, tp any, evset any) bool {
+	return alAnd(
+		alEqual(tp, ""),
+		func() any {
+			return alAnd(
+				(!(evset == nil)),
+				func() any {
+					return alAnd(xarBangSymP(a), func() any { return alHas(evset, stringDowncase(alStr(a))) })
+				},
+			)
+		},
+	)
+}
+
+// Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
+// (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
+// or a declared effect variable applied to an unresolved (imported or external) constructor.
+func xarEffTypeArgP(a any, tp any, evset any) bool {
+	tpEff := alAnd(stringp(tp), func() any { return xarEffVarStrP(tp) })
+	if alTruthy(xarBangSymP(a)) {
+		return alOr(
+			xarCapTypeArgP(a),
+			func() any {
+				return alOr(tpEff, func() any { return xarEvsetEffArgP(a, tp, evset) })
+			},
+		)
+	} else if (a == nil) {
+		return tpEff
+	} else if (pairp(a) && alTruthy(xarProperListP(a)) && alTruthy(xarAllP(a, xarEffSymValidP))) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Walk a type application's arguments against the applied declaration's header parameters in
+// lockstep, dropping every argument that fills an `!e` effect slot (or names a capability directly).
+func xarStripEffArgsLoop(args any, tps any, evset any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(args)
+		tp := func() any { if pairp(tps) { return alHead(tps) }; return "" }()
+		remTps := func() any { if pairp(tps) { return alTail(tps) }; return nil }()
+		if alTruthy(xarEffTypeArgP(a, tp, evset)) {
+			return xarStripEffArgsLoop(alTail(args), remTps, evset, acc)
+		} else {
+			return xarStripEffArgsLoop(alTail(args), remTps, evset, alCons(a, acc))
+		}
+	}
+}
+
+// Cheap guard: could any argument be an effect spec at all (so the applied header is resolved only
+// for the rare effect-parameterized application)?
+func xarAnyEffShapedArgP(args any) bool {
+	if (!pairp(args)) {
+		return nil
+	} else if ((alHead(args) == nil) ||
+		alTruthy(xarBangSymP(alHead(args))) ||
+		(pairp(alHead(args)) &&
+			alTruthy(xarProperListP(alHead(args))) &&
+			alTruthy(xarAllP(alHead(args), xarEffSymValidP)))) {
+		return true
+	} else {
+		return xarAnyEffShapedArgP(alTail(args))
+	}
+}
+
+// Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
+// type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
+// view are untouched.
+func xarStripEffTypeArgs(args any, hn any, stbl any, modCtx any) any {
+	if (!alTruthy(xarAnyEffShapedArgP(args))) {
+		return args
+	} else {
+		return xarStripEffArgsLoop(args, xarResolveTypeTparams(hn, stbl, modCtx), xarCurEvset(stbl), nil)
+	}
+}
+
+// Literal natural-number length of a length-indexed vector annotation, or -1 when the argument is
+// missing, is not an integer literal, is negative, or exceeds i64 (`(vec T n)` with a symbolic `n`
+// stays unindexed).
+func xarVecLenLit(x any) int64 {
+	if (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= 9223372036854775807)) {
+		return x
+	} else {
+		return -1
+	}
+}
+
+// Declared length of `(vec T N)` / `(pvec T N)`, or -1 for a plain one-argument vector annotation.
+func xarVecTailLen(args any) int64 {
+	if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+		return xarVecLenLit(alHead(alTail(args)))
+	} else {
+		return -1
+	}
+}
+
+// Declared length of a primitive `(f64-vec N)`-style annotation, or -1 when it carries no literal length.
+func xarPrimVecLen(args any) int64 {
+	if (pairp(args) && (alTail(args) == nil)) {
+		return xarVecLenLit(alHead(args))
+	} else {
+		return -1
+	}
+}
+
+// Recognize the five length-indexable primitive vector heads (`f64-vec`, `i64-vec`, `f32-vec`, `i32-vec`, `u8-vec`).
+func xarPrimVecHeadP(nm string) bool {
+	return (alEqual(nm, "f64-vec") ||
+		alEqual(nm, "i64-vec") ||
+		alEqual(nm, "f32-vec") ||
+		alEqual(nm, "i32-vec") ||
+		alEqual(nm, "u8-vec"))
+}
+
+// `/* len=N */` provenance comment appended to targets whose type system cannot carry the length itself.
+func xarLenCmt(n int64) string {
+	return alCat(" /* len=", alStr(n), " */")
+}
+
+// Element type of a primitive length-indexed vector in Python, JS/TS, or Rust (Rust uses it to build `[T; N]`).
+func xarPrimVecElem(nm string, lang string) string {
+	if alEqual(nm, "f64-vec") {
+		return xarLangCase(lang, "float", "number", "f64")
+	} else if alEqual(nm, "f32-vec") {
+		return xarLangCase(lang, "float", "number", "f32")
+	} else if alEqual(nm, "i64-vec") {
+		return xarLangCase(lang, "int", "bigint", "i64")
+	} else if alEqual(nm, "i32-vec") {
+		return xarLangCase(lang, "int", "number", "i32")
+	} else {
+		return xarLangCase(lang, "int", "number", "u8")
+	}
+}
+
+// Go element type of a primitive length-indexed vector, used to build `[]T /* len=N */`.
+func xarGoPrimVecElem(nm string) string {
+	if alEqual(nm, "f64-vec") {
+		return "float64"
+	} else if alEqual(nm, "f32-vec") {
+		return "float32"
+	} else if alEqual(nm, "i64-vec") {
+		return "int64"
+	} else if alEqual(nm, "i32-vec") {
+		return "int32"
+	} else {
+		return "uint8"
+	}
+}
+
+// C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N */`.
+func xarCppPrimVecElem(nm string) string {
+	if alEqual(nm, "f64-vec") {
+		return "double"
+	} else if alEqual(nm, "f32-vec") {
+		return "float"
+	} else if alEqual(nm, "i64-vec") {
+		return "int64_t"
+	} else if alEqual(nm, "i32-vec") {
+		return "int32_t"
+	} else {
+		return "uint8_t"
+	}
+}
+
+// Erlang element type of a primitive length-indexed vector: Erlang lists carry no length, so
+// `(f64-vec N)` is the same `list(float())` its unindexed spelling renders as.
+func xarErlPrimVecElem(nm string) string {
+	if (alEqual(nm, "f64-vec") || alEqual(nm, "f32-vec")) {
+		return "float()"
+	} else {
+		return "integer()"
+	}
 }
 
 // Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map.
@@ -3148,16 +3379,26 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 		args := alTail(ty)
 		n := xarProperListLen(args)
 		if (alTruthy(isb) && alEqual(hn, "vec")) {
-			return alAnd((n == 1), func() any { return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx) })
+			return alAnd(
+				((n == 1) || ((n == 2) && (xarVecTailLen(args) >= 0))),
+				func() any {
+					return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx)
+				},
+			)
 		} else if (alTruthy(isb) && alEqual(hn, "map")) {
 			return alAnd((n == 2), func() any { return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) })
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			return ((n == 1) && (xarPrimVecLen(args) >= 0))
 		} else if alTruthy(isb) {
 			return nil
-		} else if (alEqual(hn, "list") ||
-			alEqual(hn, "vec") ||
-			alEqual(hn, "pvec") ||
-			alEqual(hn, "?") ||
-			alEqual(hn, "future")) {
+		} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+			return alAnd(
+				((n == 1) || ((n == 2) && (xarVecTailLen(args) >= 0))),
+				func() any {
+					return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx)
+				},
+			)
+		} else if (alEqual(hn, "list") || alEqual(hn, "?") || alEqual(hn, "future")) {
 			return alAnd((n == 1), func() any { return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx) })
 		} else if alTruthy(xarStrEq2(hn, "map", "pair")) {
 			return alAnd((n == 2), func() any { return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) })
@@ -3192,14 +3433,16 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 				},
 			)
 		} else {
-			tps := xarResolveTypeTparams(stringDowncase(alStr(alHead(ty))), stbl, modCtx)
+			lowhd := stringDowncase(alStr(alHead(ty)))
+			tps := xarResolveTypeTparams(lowhd, stbl, modCtx)
+			vargs := xarStripEffTypeArgs(args, lowhd, stbl, modCtx)
 			return alAnd(
 				(!(tps == nil)),
 				func() any {
 					return alAnd(
-						(n == xarProperListLen(tps)),
+						(xarProperListLen(vargs) == xarProperListLen(xarValueTparams(tps))),
 						func() any {
-							return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)
+							return xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx)
 						},
 					)
 				},
@@ -3563,7 +3806,7 @@ func xarRenderTypeIn(ty0 any, lang any, kw any, env any, stbl any) any {
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
-		args := alTail(ty)
+		args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 		stblSub := xarStblRustDyn(stbl, lang)
 		if alEqual(hn, "?") {
 			inner := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
@@ -3606,21 +3849,43 @@ func xarRenderTypeIn(ty0 any, lang any, kw any, env any, stbl any) any {
 			)
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
-			return xarLangCase(
-				lang,
-				alCat("list[", elem, "]"),
-				func() any {
-					if ((alTruthy(xarStrContainsP(elem, "=>")) ||
-							alTruthy(xarStrContainsP(elem, " | ")) ||
-							((alLen(elem) >= 9) && alEqual(alSub(elem, 0, 9), "readonly "))) &&
-						(!alTruthy(xarParenWrappedP(elem)))) {
-						return alCat("readonly (", elem, ")[]")
-					} else {
-						return alCat("readonly ", elem, "[]")
-					}
-				}(),
-				alCat("Vec<", elem, ">"),
-			)
+			vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
+			tsArr := func() any {
+				if ((alTruthy(xarStrContainsP(elem, "=>")) ||
+						alTruthy(xarStrContainsP(elem, " | ")) ||
+						alTruthy(xarStrContainsP(elem, "/*")) ||
+						((alLen(elem) >= 9) && alEqual(alSub(elem, 0, 9), "readonly "))) &&
+					(!alTruthy(xarParenWrappedP(elem)))) {
+					return alCat("readonly (", elem, ")[]")
+				} else {
+					return alCat("readonly ", elem, "[]")
+				}
+			}()
+			if (vlen < 0) {
+				return xarLangCase(lang, alCat("list[", elem, "]"), tsArr, alCat("Vec<", elem, ">"))
+			} else if alEqual(lang, "py") {
+				return alCat("Annotated[list[", elem, "], ", alStr(vlen), "]")
+			} else if alEqual(lang, "js") {
+				return alCat("Array<", elem, ">")
+			} else if alEqual(lang, "ts") {
+				return alCat(tsArr, xarLenCmt(vlen))
+			} else {
+				return alCat("[", elem, "; ", alStr(vlen), "]")
+			}
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			vlen := xarPrimVecLen(args)
+			base := xarRenderTypeIn(alHead(ty), lang, kw, env, stbl)
+			if (vlen < 0) {
+				return base
+			} else if alEqual(lang, "py") {
+				return alCat("Annotated[", base, ", ", alStr(vlen), "]")
+			} else if alEqual(lang, "js") {
+				return base
+			} else if alEqual(lang, "ts") {
+				return alCat(base, xarLenCmt(vlen))
+			} else {
+				return alCat("[", xarPrimVecElem(hn, lang), "; ", alStr(vlen), "]")
+			}
 		} else if alEqual(hn, "map") {
 			kt := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
 			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
@@ -5439,6 +5704,70 @@ func xarLamvarCallK(callee any, stbl any) any {
 	}
 }
 
+// Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
+func xarSizedVecPush(f any, stk any) any {
+	if (!pairp(f)) {
+		return stk
+	} else {
+		return xarSizedVecPush(alTail(f), alCons(alHead(f), stk))
+	}
+}
+
+// Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
+// the element type to reject value forms such as the `(vec 1 2)` vector literal.
+func xarSizedVecFormP(f any, stbl any) any {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				symbolp(alHead(f)),
+				func() any {
+					return alAnd(
+						(!(alHead(f) == nil)),
+						func() any {
+							return alAnd(
+								(!(alEq(alHead(f), true))),
+								func() any {
+									return alAnd(
+										xarProperListP(f),
+										func() any {
+											return func() any {
+												_isb, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
+												args := alTail(f)
+												if alTruthy(xarPrimVecHeadP(hn)) {
+													return (xarPrimVecLen(args) >= 0)
+												} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+													return alAnd((xarVecTailLen(args) >= 0), func() any { return xarIsTypeExprP(alHead(args), stbl) })
+												} else {
+													return nil
+												}
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
+// `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
+func xarPrescanSizedVecLoop(stk any, stbl any) any {
+	if (!pairp(stk)) {
+		return stbl
+	} else if (!pairp(alHead(stk))) {
+		return xarPrescanSizedVecLoop(alTail(stk), stbl)
+	} else if alTruthy(xarSizedVecFormP(alHead(stk), stbl)) {
+		return alPut(stbl, "__has_sized_vec", true)
+	} else {
+		return xarPrescanSizedVecLoop(xarSizedVecPush(alHead(stk), alTail(stk)), stbl)
+	}
+}
+
 // Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 // and return the summary stats vector.
 func xarPrescanTopLoop(forms any, df any, st any, ef any, sx any, jt any, sp any, pm any, io any, stbl any, cases any) any {
@@ -5447,7 +5776,8 @@ func xarPrescanTopLoop(forms any, df any, st any, ef any, sx any, jt any, sp any
 	s2 := xarPrescanTypeFieldsLoop(forms, s1b, map[any]any{}, nil)
 	s3 := xarPrescanVarfnsLoop(forms, s2, nil)
 	s4 := xarPrescanLamvarsLoop(forms, s3)
-	return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s4, cases, map[any]any{}, nil)
+	s5 := xarPrescanSizedVecLoop([]any{forms}, s4)
+	return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, map[any]any{}, nil)
 }
 
 // Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
@@ -5524,7 +5854,8 @@ func xarRenderBanner(stats any, lang any) any {
 			return ""
 		}
 	}()
-	return alCat(head, effLine, intLine, pyDc, pyGen)
+	pyAnn := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_sized_vec")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Annotated\n") }; return "" }()
+	return alCat(head, effLine, intLine, pyDc, pyGen, pyAnn)
 }
 
 // Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
@@ -11405,8 +11736,8 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 	fnName := func() any { if ((!(cm == nil)) && alTruthy(xarStrEq2(lang, "py", "js"))) { return xarFixIdentHead(alCat(xarModFlatPfx(cm, lang, kw), "__", baseFn), kw) }; return baseFn }()
 	modCtx := xarEnvToModCtx(env0)
 	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
-	stblTp := xarStblWithTpset(stbl, tpset)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
+	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	tgenPy := func() any { if (tvars == nil) { return "" }; return alCat("[", stringJoin(tvars, ", "), "]") }()
 	tgenBr := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
 	tmplAcc := func() any { if (tvars == nil) { return nil }; return []any{alCat("@template ", stringJoin(tvars, ", "))} }()
@@ -16345,7 +16676,7 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
-		args := alTail(ty)
+		args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 		if alEqual(hn, "?") {
 			inner := func() any { if pairp(args) { return xarGoRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "any" }()
 			if (alEqual(inner, "any") ||
@@ -16361,7 +16692,21 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 			return "any"
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarGoRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "any" }()
-			return alCat("[]", elem)
+			vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
+			if (vlen < 0) {
+				return alCat("[]", elem)
+			} else if alTruthy(xarStrContainsP(elem, "/* len=")) {
+				return alCat("[]", xarLenCmt(vlen), " ", elem)
+			} else {
+				return alCat("[]", elem, xarLenCmt(vlen))
+			}
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			vlen := xarPrimVecLen(args)
+			if (vlen < 0) {
+				return xarGoRenderTypeTp(alHead(ty), kw, env, stbl, tpset)
+			} else {
+				return alCat("[]", xarGoPrimVecElem(hn), xarLenCmt(vlen))
+			}
 		} else if alEqual(hn, "map") {
 			kt := func() any { if pairp(args) { return xarGoRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "any" }()
 			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarGoRenderTypeTp(alHead(alTail(args)), kw, env, stbl, tpset) }; return "any" }()
@@ -18803,7 +19148,7 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat("var ", fnName, " = ", xarGoRenderExpr(params, env0, stbl), "\n\n")
 	} else {
@@ -20425,7 +20770,7 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
-		args := alTail(ty)
+		args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 		rawHd := func() any { if alTruthy(isb) { return alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty)))) }; return alStr(alHead(ty)) }()
 		if alEqual(hn, "?") {
 			el := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
@@ -20438,6 +20783,12 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			el := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
 			return alCat("list(", el, ")")
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			if (xarPrimVecLen(args) < 0) {
+				return xarErlRenderType(alHead(ty), env, stbl, effTp)
+			} else {
+				return alCat("list(", xarErlPrimVecElem(hn), ")")
+			}
 		} else if alEqual(hn, "map") {
 			kt := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
 			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, effTp) }; return "any()" }()
@@ -22677,7 +23028,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	modCtx := xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)))
 	tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
 	hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
 	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
@@ -23183,9 +23534,12 @@ func xarErlTypeSafeP(ty any, env any, stbl any, tpset any, safeSet any) any {
 			)
 		} else if alEqual(hn, "pid") {
 			return true
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			return (xarPrimVecLen(args) >= 0)
 		} else {
 			tatom, isRem := xarErlResolveTypeAtom(rawHd, env, stbl)
-			n := xarProperListLen(args)
+			vargs := xarStripEffTypeArgs(args, stringDowncase(alStr(alHead(ty))), stbl, xarEnvToModCtx(env))
+			n := xarProperListLen(vargs)
 			return alAnd(
 				(!alTruthy(isRem)),
 				func() any {
@@ -23195,7 +23549,7 @@ func xarErlTypeSafeP(ty any, env any, stbl any, tpset any, safeSet any) any {
 							return alAnd(
 								alHas(safeSet, alCat(tatom, "/", alStr(n))),
 								func() any {
-									return xarErlTypeSafeListP(args, env, stbl, tpset, safeSet)
+									return xarErlTypeSafeListP(vargs, env, stbl, tpset, safeSet)
 								},
 							)
 						},
@@ -24941,7 +25295,7 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
-		args := alTail(ty)
+		args := xarStripEffTypeArgs(alTail(ty), hn, stbl, xarEnvToModCtx(env))
 		stblNobox := func() any { if (boxSet == nil) { return stbl }; return alPut(stbl, "__cpp_box_types", nil) }()
 		if alEqual(hn, "?") {
 			inner := func() any { if pairp(args) { return xarCppRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "AlVal" }()
@@ -24957,7 +25311,19 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 			return "AlVal"
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarCppRenderTypeTp(alHead(args), kw, env, stblNobox, tpset) }; return "AlVal" }()
-			return alCat("std::vector<", elem, ">")
+			vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
+			if (vlen < 0) {
+				return alCat("std::vector<", elem, ">")
+			} else {
+				return alCat("std::vector<", elem, ">", xarLenCmt(vlen))
+			}
+		} else if alTruthy(xarPrimVecHeadP(hn)) {
+			vlen := xarPrimVecLen(args)
+			if (vlen < 0) {
+				return xarCppRenderTypeTp(alHead(ty), kw, env, stbl, tpset)
+			} else {
+				return alCat("std::vector<", xarCppPrimVecElem(hn), ">", xarLenCmt(vlen))
+			}
 		} else if alEqual(hn, "map") {
 			kt := func() any { if pairp(args) { return xarCppRenderTypeTp(alHead(args), kw, env, stblNobox, tpset) }; return "AlVal" }()
 			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarCppRenderTypeTp(alHead(alTail(args)), kw, env, stblNobox, tpset) }; return "AlVal" }()
@@ -29223,7 +29589,7 @@ func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 		tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
 		tdecl := xarCppFmtTparamsDeclOpts(tvars, true, nil)
 		evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
-		stblTp := xarStblWithTpset(stbl, tpset)
+		stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 		hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body := xarSplitDefunPartsEv(rest, evset)
 		retTyExpr, _hrp, _rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 		pnames, ptypes, hasRest, _pr, _up, env1 := xarCppBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
@@ -29497,7 +29863,7 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
 	tdecl := xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat("inline const auto ", fnName, " = ", xarCppRenderExpr(params, env0, stbl), ";\n\n")
 	} else {
@@ -38778,7 +39144,673 @@ func xarStCppRegress(td any) any {
 	}
 }
 
-// Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses.
+// Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
+// declarations and their `!io` applications, plus all six length-indexed vector annotations.
+func xarStT9bSrc() any {
+	return alCat("(struct (Router !e) (id i64))\n", "(struct (Route v w !e) (k v) (val w))\n", "(data (Res a !e) (Ok (v a)) (Err (m str)))\n", "(type RouterIo (Router !io))\n", "(type RouterPure (Router ()))\n", "(type RouteIo (Route str i64 !io))\n", "(type RouteFs (Route str i64 (!io !fs)))\n", "(type ResIo (Res i64 !io))\n", "(type Cells (f64-vec 4))\n", "(type Tags (vec str 3))\n", "(type Mask (u8-vec 8))\n", "(type Counts (i64-vec 5))\n", "(type Mixf (f32-vec 6))\n", "(type Idx (i32-vec 7))\n", "(type Grid (vec (vec i64 2) 3))\n", "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n", "(def t9b-router-id ((r (Router !io))) -> i64 (Router-id r))\n", "(def t9b-route-key ((r (Route str i64 !io))) -> str (Route-k r))\n", "(def t9b-board-cells ((b Board)) -> (f64-vec 4) (Board-cells b))\n", "(def t9b-tag-count ((ts (vec str 3))) -> i64 (len ts))\n", "(def t9b-cells-len ((cs (f64-vec 4))) -> i64 (len cs))\n", "(def t9b-mask-len ((m (u8-vec 8))) -> i64 (len m))\n", "(def t9b-grid-rows ((g (vec (vec i64 2) 3))) -> i64 (len g))\n", "(def t9b-demo () -> i64\n", "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n", "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n")
+}
+
+// Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
+// effect parameters and the `[T; N]` length-indexed arrays for real.
+func xarStT9bRsSrc() any {
+	return alCat("(struct (Router !e) (id i64))\n", "(struct (Route v w !e) (k v) (val w))\n", "(data (Res a !e) (Ok (v a)) (Err (m str)))\n", "(type RouterIo (Router !io))\n", "(type RouterPure (Router ()))\n", "(type RouteIo (Route str i64 !io))\n", "(type RouteFs (Route str i64 (!io !fs)))\n", "(type ResIo (Res i64 !io))\n", "(type Cells (f64-vec 4))\n", "(type Mask (u8-vec 8))\n", "(type Counts (i64-vec 5))\n", "(type Mixf (f32-vec 6))\n", "(type Idx (i32-vec 7))\n", "(type Tags (vec str 3))\n", "(type Grid (vec (vec i64 2) 3))\n", "(def t9b-rs-cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n", "(def t9b-rs-mask ((m (u8-vec 8))) -> (u8-vec 8) m)\n", "(def t9b-rs-counts ((c (i64-vec 5))) -> (i64-vec 5) c)\n", "(def t9b-rs-mix ((m (f32-vec 6))) -> (f32-vec 6) m)\n", "(def t9b-rs-idx ((i (i32-vec 7))) -> (i32-vec 7) i)\n", "(def t9b-rs-tags ((ts (vec str 3))) -> (vec str 3) ts)\n", "(def t9b-rs-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3) g)\n", "(def t9b-rs-router ((r (Router !io))) -> (Router !io) r)\n", "(def t9b-rs-route ((r (Route str i64 !io))) -> (Route str i64 !io) r)\n", "(def t9b-rs-res ((r (Res i64 !io))) -> (Res i64 !io) r)\n")
+}
+
+// Python tail invoking the rendered demo so the length-indexed view runs end to end under python3.
+func xarStT9bPyTail() any {
+	return "print(t9b_demo())\n"
+}
+
+// Node tail invoking the rendered demo so the JSDoc view runs end to end under node.
+func xarStT9bJsTail() any {
+	return "console.log(String(t9bDemo()));\n"
+}
+
+// Assert the Python view erases `!e`/`!io` from class and alias type parameters and spells every
+// length-indexed vector as an imported `Annotated[list[T], N]`.
+func xarStT9bPyOk(py any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(py, "Io]")))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xarStrContainsP(py, "class Router(Generic")))),
+				func() any {
+					return xarHasAll(
+						py,
+						"from typing import Annotated",
+						"class Route(Generic[V, W]):",
+						"type RouterIo = Router",
+						"type RouterPure = Router",
+						"type RouteIo = Route[str, int]",
+						"type RouteFs = Route[str, int]",
+						"type ResIo = Res[int]",
+						"type Cells = Annotated[list[float], 4]",
+						"type Tags = Annotated[list[str], 3]",
+						"type Mask = Annotated[list[int], 8]",
+						"type Counts = Annotated[list[int], 5]",
+						"type Mixf = Annotated[list[float], 6]",
+						"type Idx = Annotated[list[int], 7]",
+						"type Grid = Annotated[list[Annotated[list[int], 2]], 3]",
+						"    cells: Annotated[list[float], 4]",
+						"    tags: Annotated[list[str], 3]",
+						"def t9b_router_id(r: Router) -> int:",
+						"def t9b_route_key(r: Route[str, int]) -> str:",
+						"def t9b_board_cells(b: Board) -> Annotated[list[float], 4]:",
+						"def t9b_grid_rows(g: Annotated[list[Annotated[list[int], 2]], 3]) -> int:",
+					)
+				},
+			)
+		},
+	)
+}
+
+// Assert the JSDoc view drops effect arguments from `@typedef` applications and spells a
+// length-indexed `(vec T N)` as `Array<T>` (JSDoc types carry no comments) with typed arrays intact.
+func xarStT9bJsOk(js any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(js, "<Io>")))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xarStrContainsP(js, "Io>")))),
+				func() any {
+					return xarHasAll(
+						js,
+						"/** @typedef {Router} RouterIo */",
+						"/** @typedef {Route<string, bigint>} RouteIo */",
+						"/** @typedef {Res<bigint>} ResIo */",
+						"/** @typedef {Float64Array} Cells */",
+						"/** @typedef {Array<string>} Tags */",
+						"/** @typedef {Uint8Array} Mask */",
+						"/** @typedef {bigint[]} Counts */",
+						"/** @typedef {Float32Array} Mixf */",
+						"/** @typedef {Int32Array} Idx */",
+						"/** @typedef {Array<Array<bigint>>} Grid */",
+						"@param {Router} r",
+						"@param {Route<string, bigint>} r",
+					)
+				},
+			)
+		},
+	)
+}
+
+// Assert the TypeScript view erases effect arguments and carries every vector length in a
+// `/* len=N */` comment, parenthesizing a commented element before the array suffix.
+func xarStT9bTsOk(ts any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(ts, "<Io>")))),
+		func() any {
+			return xarHasAll(
+				ts,
+				"export interface Route<V, W> {",
+				"export type RouterIo = Router;",
+				"export type RouterPure = Router;",
+				"export type RouteIo = Route<string, bigint>;",
+				"export type RouteFs = Route<string, bigint>;",
+				"export type ResIo = Res<bigint>;",
+				"export type Cells = Float64Array /* len=4 */;",
+				"export type Tags = readonly string[] /* len=3 */;",
+				"export type Mask = Uint8Array /* len=8 */;",
+				"export type Counts = bigint[] /* len=5 */;",
+				"export type Mixf = Float32Array /* len=6 */;",
+				"export type Idx = Int32Array /* len=7 */;",
+				"export type Grid = readonly (readonly bigint[] /* len=2 */)[] /* len=3 */;",
+				"  readonly cells: Float64Array /* len=4 */;",
+				"  readonly tags: readonly string[] /* len=3 */;",
+				"export function t9bRouterId(r: Router): bigint {",
+				"export function t9bTagCount(ts: readonly string[] /* len=3 */): bigint {",
+			)
+		},
+	)
+}
+
+// Assert the Rust view erases effect parameters from struct and alias generics and lowers every
+// length-indexed vector to a native fixed-size array `[T; N]`.
+func xarStT9bRsOk(rs any, rsLive any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(rs, "<Io>")))),
+		func() any {
+			return alAnd(
+				xarHasAll(
+					rs,
+					"pub struct Route<V, W> {",
+					"pub type RouterIo = Router;",
+					"pub type RouteIo = Route<String, i64>;",
+					"pub type ResIo = Res<i64>;",
+					"pub type Cells = [f64; 4];",
+					"pub type Tags = [String; 3];",
+					"pub type Grid = [[i64; 2]; 3];",
+					"    pub cells: [f64; 4],",
+				),
+				func() any {
+					return xarHasAll(
+						rsLive,
+						"pub type RouterPure = Router;",
+						"pub type RouteFs = Route<String, i64>;",
+						"pub type Mask = [u8; 8];",
+						"pub type Counts = [i64; 5];",
+						"pub type Mixf = [f32; 6];",
+						"pub type Idx = [i32; 7];",
+						"pub fn t9b_rs_cells(c: [f64; 4]) -> [f64; 4] {",
+						"pub fn t9b_rs_mask(m: [u8; 8]) -> [u8; 8] {",
+						"pub fn t9b_rs_grid(g: [[i64; 2]; 3]) -> [[i64; 2]; 3] {",
+						"pub fn t9b_rs_router(r: Router) -> Router {",
+						"pub fn t9b_rs_route(r: Route<String, i64>) -> Route<String, i64> {",
+						"pub fn t9b_rs_res(r: Res<i64>) -> Res<i64> {",
+					)
+				},
+			)
+		},
+	)
+}
+
+// Assert the Go view erases effect arguments from instantiations and documents each slice length in
+// a `/* len=N */` comment, keeping a nested length with its own `[]`.
+func xarStT9bGoOk(goOut any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(goOut, "[Io]")))),
+		func() any {
+			return xarHasAll(
+				goOut,
+				"type Route[V any, W any] struct {",
+				"type RouterIo = Router",
+				"type RouterPure = Router",
+				"type RouteIo = Route[string, int64]",
+				"type RouteFs = Route[string, int64]",
+				"type ResIo = Res[int64]",
+				"type Cells = []float64 /* len=4 */",
+				"type Tags = []string /* len=3 */",
+				"type Mask = []uint8 /* len=8 */",
+				"type Counts = []int64 /* len=5 */",
+				"type Mixf = []float32 /* len=6 */",
+				"type Idx = []int32 /* len=7 */",
+				"type Grid = [] /* len=3 */ []int64 /* len=2 */",
+				"\tCells []float64 /* len=4 */",
+				"func t9bRouterId(r Router) int64 {",
+				"func t9bCellsLen(cs []float64 /* len=4 */) int64 {",
+			)
+		},
+	)
+}
+
+// Assert the Erlang view erases the effect argument of a record-backed type and emits real `-type`
+// attributes for the length-indexed vectors, whose lists carry no length.
+func xarStT9bErlOk(erlOut any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(erlOut, "router(io())")))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xarStrContainsP(erlOut, "f64_vec(")))),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xarStrContainsP(erlOut, "%% -type cells")))),
+						func() any {
+							return xarHasAll(
+								erlOut,
+								"-export_type([cells/0, tags/0, mask/0, counts/0, mixf/0, idx/0, grid/0]).",
+								"-type cells() :: list(float()).",
+								"-type tags() :: list(string()).",
+								"-type mask() :: list(integer()).",
+								"-type counts() :: list(integer()).",
+								"-type mixf() :: list(float()).",
+								"-type idx() :: list(integer()).",
+								"-type grid() :: list(list(integer())).",
+								"%% -type routerio() :: router().",
+								"%% -type routerpure() :: router().",
+								"%% -type routeio() :: route(string(), integer()).",
+								"%% -type routefs() :: route(string(), integer()).",
+								"%% -type resio() :: res(integer()).",
+								"% -spec t9b_router_id(router()) -> integer().",
+								"% -spec t9b_cells_len(list(float())) -> integer().",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Assert the C++20 view erases effect arguments from alias templates and documents each
+// `std::vector` length in a non-nesting `/* len=N */` comment.
+func xarStT9bCppOk(cppOut any) any {
+	return alAnd(
+		(!(alTruthy(xarStrContainsP(cppOut, "Router<")))),
+		func() any {
+			return xarHasAll(
+				cppOut,
+				"using RouterIo = Router;",
+				"using RouterPure = Router;",
+				"using RouteIo = Route<std::string, int64_t>;",
+				"using RouteFs = Route<std::string, int64_t>;",
+				"using ResIo = Res<int64_t>;",
+				"using Cells = std::vector<double> /* len=4 */;",
+				"using Tags = std::vector<std::string> /* len=3 */;",
+				"using Mask = std::vector<uint8_t> /* len=8 */;",
+				"using Counts = std::vector<int64_t> /* len=5 */;",
+				"using Mixf = std::vector<float> /* len=6 */;",
+				"using Idx = std::vector<int32_t> /* len=7 */;",
+				"using Grid = std::vector<std::vector<int64_t> /* len=2 */> /* len=3 */;",
+				"  std::vector<double> /* len=4 */ cells;",
+				"[[nodiscard]] int64_t t9b_router_id(Router r) {",
+			)
+		},
+	)
+}
+
+// Assert both compact rewriters round-trip every Wave-T9B form verbatim (effect parameters and
+// vector lengths preserved) and still re-read as Alien.
+func xarStT9bCmpOk(cmpSrc any, cmpAst any) any {
+	return alAnd(
+		(!(alHead(xarParseLisp(cmpSrc)) == nil)),
+		func() any {
+			return alAnd(
+				(!(alHead(xarParseLisp(cmpAst)) == nil)),
+				func() any {
+					return alAnd(
+						xarHasAll(
+							cmpSrc,
+							"(struct (Router !e) (id i64))",
+							"(struct (Route v w !e) (k v) (val w))",
+							"(data (Res a !e) (Ok (v a)) (Err (m str)))",
+							"(type RouterIo (Router !io))",
+							"(type RouterPure (Router ()))",
+							"(type RouteIo (Route str i64 !io))",
+							"(type RouteFs (Route str i64 (!io !fs)))",
+							"(type Cells (f64-vec 4))",
+							"(type Grid (vec (vec i64 2) 3))",
+							"(struct Board (cells (f64-vec 4)) (tags (vec str 3)))",
+							"(def t9b-tag-count ((ts (vec str 3))) -> i64",
+						),
+						func() any {
+							return xarHasAll(
+								cmpAst,
+								"(struct (router !e) (id i64))",
+								"(struct (route v w !e) (k v) (val w))",
+								"(type routerio (router !io))",
+								"(type routerpure (router nil))",
+								"(type routeio (route str i64 !io))",
+								"(type routefs (route str i64 (!io !fs)))",
+								"(type cells (f64-vec 4))",
+								"(type grid (vec (vec i64 2) 3))",
+								"(def t9b-tag-count ((ts (vec str 3))) -> i64",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
+// their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
+// `!Node` uniqueness argument and a real value type parameter.
+func xarStT9bExtSrc() any {
+	return alCat("(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n", "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n", "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n", "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n", "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n", "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n")
+}
+
+// Render the external-constructor fixture into one target view, so the erasure assertions cover all 8 targets
+// with no external toolchain and therefore no optional-tool skips.
+func xarStT9bExtView(src any, forms any, lang any) any {
+	if alEqual(lang, "go") {
+		o, _a, _b, _c, _d := xarRenderGoProgramSrc(src, forms, nil)
+		return o
+	} else if alEqual(lang, "compact") {
+		o, _a, _b, _c, _d := xarRenderCompactSrc(src, forms, map[any]any{})
+		return o
+	} else {
+		o, _a, _b, _c, _d := xarRenderProgramSrc(src, forms, lang, nil)
+		return o
+	}
+}
+
+// Assert that an imported or external type constructor erases its effect argument on every target, so no view
+// can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+func xarStT9bExtOk() any {
+	src := xarStT9bExtSrc()
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return nil
+	} else {
+		forms := alTail(pres)
+		py := xarStT9bExtView(src, forms, "py")
+		js := xarStT9bExtView(src, forms, "js")
+		ts := xarStT9bExtView(src, forms, "ts")
+		rs := xarStT9bExtView(src, forms, "rust")
+		goOut := xarStT9bExtView(src, forms, "go")
+		erlOut := xarStT9bExtView(src, forms, "erl")
+		cppOut := xarStT9bExtView(src, forms, "cpp")
+		cmp := xarStT9bExtView(src, forms, "compact")
+		return alAnd(
+			(!(alTruthy(xarStrContainsP(py, "Extrouter[E]")))),
+			func() any {
+				return alAnd(
+					(!(alTruthy(xarStrContainsP(py, "Extbox[A, E]")))),
+					func() any {
+						return alAnd(
+							(!(alTruthy(xarStrContainsP(js, "Extrouter<E>")))),
+							func() any {
+								return alAnd(
+									(!(alTruthy(xarStrContainsP(js, "Extbox<A, E>")))),
+									func() any {
+										return alAnd(
+											(!(alTruthy(xarStrContainsP(ts, "Extrouter<E>")))),
+											func() any {
+												return alAnd(
+													(!(alTruthy(xarStrContainsP(ts, "<A, E>")))),
+													func() any {
+														return alAnd(
+															(!(alTruthy(xarStrContainsP(rs, "Extrouter<E>")))),
+															func() any {
+																return alAnd(
+																	(!(alTruthy(xarStrContainsP(rs, "<A, E>")))),
+																	func() any {
+																		return alAnd(
+																			(!(alTruthy(xarStrContainsP(goOut, "Extrouter[E]")))),
+																			func() any {
+																				return alAnd(
+																					(!(alTruthy(xarStrContainsP(goOut, "[A any, E any]")))),
+																					func() any {
+																						return alAnd(
+																							(!(alTruthy(xarStrContainsP(erlOut, "extrouter(e())")))),
+																							func() any {
+																								return alAnd(
+																									(!(alTruthy(xarStrContainsP(cppOut, "Extrouter<E>")))),
+																									func() any {
+																										return alAnd(
+																											(!(alTruthy(xarStrContainsP(cppOut, "typename A, typename E")))),
+																											func() any {
+																												return alAnd(
+																													xarHasAll(
+																														py,
+																														"def t9b_ext_var(r: Extrouter) -> int:",
+																														"def t9b_ext_io(r: Extrouter) -> int:",
+																														"def t9b_ext_pure(r: Extrouter) -> int:",
+																														"def t9b_ext_ret(r: Extrouter) -> Extrouter:",
+																														"def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:",
+																														"def t9b_ext_uniq(r: Extrouter[Node]) -> int:",
+																													),
+																													func() any {
+																														return alAnd(
+																															xarHasAll(
+																																js,
+																																"/** @param {Extrouter} r @caps !e @returns {bigint} */",
+																																"/** @param {Extrouter} r @caps !io @returns {bigint} */",
+																																"/** @param {Extrouter} r @returns {bigint} */",
+																																"/** @param {Extrouter} r @caps !e @returns {Extrouter} */",
+																																"/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */",
+																																"/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */",
+																															),
+																															func() any {
+																																return alAnd(
+																																	xarHasAll(
+																																		ts,
+																																		"export function t9bExtVar(r: Extrouter): bigint {",
+																																		"export function t9bExtIo(r: Extrouter): bigint {",
+																																		"export function t9bExtPure(r: Extrouter): bigint {",
+																																		"export function t9bExtRet(r: Extrouter): Extrouter {",
+																																		"export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {",
+																																		"export function t9bExtUniq(r: Extrouter<Node>): bigint {",
+																																	),
+																																	func() any {
+																																		return alAnd(
+																																			xarHasAll(
+																																				rs,
+																																				"pub fn t9b_ext_var(r: Extrouter) -> i64 {",
+																																				"pub fn t9b_ext_io(r: Extrouter) -> i64 {",
+																																				"pub fn t9b_ext_pure(r: Extrouter) -> i64 {",
+																																				"pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {",
+																																				"pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {",
+																																				"pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {",
+																																			),
+																																			func() any {
+																																				return alAnd(
+																																					xarHasAll(
+																																						goOut,
+																																						"func t9bExtVar(r Extrouter) int64 {",
+																																						"func t9bExtIo(r Extrouter) int64 {",
+																																						"func t9bExtPure(r Extrouter) int64 {",
+																																						"func t9bExtRet(r Extrouter) Extrouter {",
+																																						"func t9bExtVal[A any](r Extbox[A]) Extbox[A] {",
+																																						"func t9bExtUniq(r Extrouter[Node]) int64 {",
+																																					),
+																																					func() any {
+																																						return alAnd(
+																																							xarHasAll(
+																																								erlOut,
+																																								"% -spec t9b_ext_var(extrouter()) -> integer().",
+																																								"% -spec t9b_ext_io(extrouter()) -> integer().",
+																																								"% -spec t9b_ext_pure(extrouter()) -> integer().",
+																																								"% -spec t9b_ext_ret(extrouter()) -> extrouter().",
+																																								"% -spec t9b_ext_val(extbox(A)) -> extbox(A).",
+																																								"% -spec t9b_ext_uniq(extrouter(node())) -> integer().",
+																																							),
+																																							func() any {
+																																								return alAnd(
+																																									xarHasAll(
+																																										cppOut,
+																																										"[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {",
+																																										"[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {",
+																																										"[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {",
+																																										"[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {",
+																																										"[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {",
+																																										"[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {",
+																																									),
+																																									func() any {
+																																										return xarHasAll(
+																																											cmp,
+																																											"(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))",
+																																											"(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))",
+																																											"(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))",
+																																											"(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)",
+																																											"(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)",
+																																											"(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)",
+																																										)
+																																									},
+																																								)
+																																							},
+																																						)
+																																					},
+																																				)
+																																			},
+																																		)
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Wave-T9B typing parity: effect-parameterized `struct`/`data`/`type` (`!e` erased in every target
+// type parameter list, preserved in compact), imported or external constructors (`(ExtRouter !e)`),
+// and length-indexed vectors `(vec T N)` / `(f64-vec N)` .. `(u8-vec N)` rendered idiomatically across
+// all 8 targets, with live python3 and node runs (`15`), Node TS stripping, `rustc`, `gofmt`, `erlc`
+// and `g++ -std=c++20` checks.
+// !caps: (!io !fs !exec)
+func xarStT9bTypesAllLangs(td any) any {
+	src := xarStT9bSrc()
+	rsSrc := xarStT9bRsSrc()
+	pres := xarParseLisp(src)
+	rsPres := xarParseLisp(rsSrc)
+	if ((alHead(pres) == nil) || (alHead(rsPres) == nil)) {
+		return xarStReport("t9b-types-all-langs", nil, "parse error in t9b-types-all-langs fixtures")
+	} else {
+		forms := alTail(pres)
+		rsForms := alTail(rsPres)
+		py, _a1, _b1, _c1, _d1 := xarRenderProgramSrc(src, forms, "py", nil)
+		js, _a2, _b2, _c2, _d2 := xarRenderProgramSrc(src, forms, "js", nil)
+		ts, _a3, _b3, _c3, _d3 := xarRenderProgramSrc(src, forms, "ts", nil)
+		rs, _a4, _b4, _c4, _d4 := xarRenderProgramSrc(src, forms, "rust", nil)
+		goOut, _a5, _b5, _c5, _d5 := xarRenderGoProgramSrc(src, forms, nil)
+		erlOut, _a6, _b6, _c6, _d6 := xarRenderProgramSrc(src, forms, "erl", nil)
+		cmpSrc, _a7, _b7, _c7, _d7 := xarRenderCompactSrc(src, forms, map[any]any{})
+		cmpAst, _a8, _b8, _c8, _d8 := xarRenderCompact(forms, "", map[any]any{})
+		rsLive, _a9, _b9, _c9, _d9 := xarRenderProgramSrc(rsSrc, rsForms, "rust", nil)
+		cppOut, _a10, _b10, _c10, _d10 := xarRenderProgramSrc(src, forms, "cpp", nil)
+		return xarWithPyJsCheck(
+			td,
+			"t9bty",
+			py,
+			js,
+			pySynOk,
+			pySynErr,
+			jsSynOk,
+			jsSynErr,
+			func() any {
+				tsp := xarPathJoin(td, "t9b_typing.ts")
+				gp := xarPathJoin(td, "t9b_typing.go")
+				rsp := xarPathJoin(td, "t9b_typing.rs")
+				ep := xarPathJoin(td, "alien_mod.erl")
+				writeFile(tsp, ts)
+				writeFile(gp, goOut)
+				writeFile(rsp, rsLive)
+				writeFile(ep, erlOut)
+				tsOk, tsErr := xarValidateTs(tsp)
+				goOk, goErr := xarValidateGo(gp)
+				rsOk, rsErr := xarValidateRust(rsp, td)
+				erlOk, erlErr := xarValidateErl(ep, td)
+				cppOk, cppErr := xarStCppCheckOne(td, "t9b_cpp", cppOut)
+				xarSafeUnlink(tsp)
+				xarSafeUnlink(gp)
+				xarSafeUnlink(rsp)
+				xarSafeUnlink(ep)
+				xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
+				nodeb := xarWhichCached("node", td)
+				jr := func() any {
+					if alEqual(nodeb, "") {
+						xarSkip("node", "t9b-types node", alCat(td, "/x"))
+						return []any{0, "15", ""}
+					} else {
+						return sysExec([]any{nodeb, "-"}, alCat(js, "\n", xarStT9bJsTail()))
+					}
+				}()
+				pyRun := xarStRunPy(td, "t9b-types python", py, xarStT9bPyTail(), "15")
+				jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "15"))
+				pyChk := xarStT9bPyOk(py)
+				jsChk := xarStT9bJsOk(js)
+				tsChk := xarStT9bTsOk(ts)
+				rsChk := xarStT9bRsOk(rs, rsLive)
+				goChk := xarStT9bGoOk(goOut)
+				erlChk := xarStT9bErlOk(erlOut)
+				cppChk := xarStT9bCppOk(cppOut)
+				cmpOk := xarStT9bCmpOk(cmpSrc, cmpAst)
+				extOk := xarStT9bExtOk()
+				ok := alAnd(
+					pySynOk,
+					func() any {
+						return alAnd(
+							jsSynOk,
+							func() any {
+								return alAnd(
+									tsOk,
+									func() any {
+										return alAnd(
+											goOk,
+											func() any {
+												return alAnd(
+													rsOk,
+													func() any {
+														return alAnd(
+															erlOk,
+															func() any {
+																return alAnd(
+																	cppOk,
+																	func() any {
+																		return alAnd(
+																			pyRun,
+																			func() any {
+																				return alAnd(
+																					jsRun,
+																					func() any {
+																						return alAnd(
+																							pyChk,
+																							func() any {
+																								return alAnd(
+																									jsChk,
+																									func() any {
+																										return alAnd(
+																											tsChk,
+																											func() any {
+																												return alAnd(
+																													rsChk,
+																													func() any {
+																														return alAnd(
+																															goChk,
+																															func() any {
+																																return alAnd(
+																																	erlChk,
+																																	func() any {
+																																		return alAnd(cppChk, func() any { return alAnd(cmpOk, func() any { return extOk }) })
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+				return xarStReport(
+					"t9b-types-all-langs",
+					ok,
+					func() any { if alTruthy(ok) { return "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok" }; return alCat("py-syn=", xarOkstr(pySynOk, pySynErr), " js-syn=", xarOkstr(jsSynOk, jsSynErr), " ts=", xarOkstr(tsOk, tsErr), " go=", xarOkstr(goOk, goErr), " rs=", xarOkstr(rsOk, rsErr), " erl=", xarOkstr(erlOk, erlErr), " cpp=", xarOkstr(cppOk, cppErr), " py-run=", func() any { if alTruthy(pyRun) { return "t" }; return "nil" }(), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", alHead(alTail(jr)), "|", nth(2, jr), ")") }(), " py=", func() any { if alTruthy(pyChk) { return "t" }; return "nil" }(), " js=", func() any { if alTruthy(jsChk) { return "t" }; return "nil" }(), " ts-c=", func() any { if alTruthy(tsChk) { return "t" }; return "nil" }(), " rs-c=", func() any { if alTruthy(rsChk) { return "t" }; return "nil" }(), " go-c=", func() any { if alTruthy(goChk) { return "t" }; return "nil" }(), " erl-c=", func() any { if alTruthy(erlChk) { return "t" }; return "nil" }(), " cpp-c=", func() any { if alTruthy(cppChk) { return "t" }; return "nil" }(), " ext=", func() any { if alTruthy(extOk) { return "t" }; return "nil" }(), " cmp=", func() any { if alTruthy(cmpOk) { return "t" }; return "nil" }()) }(),
+				)
+			}(),
+		)
+	}
+}
+
+// Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -38865,6 +39897,8 @@ func xarStRunOne(idx any, td any) any {
 		return xarStT9aFixes(td)
 	case 41:
 		return xarStCppRegress(td)
+	case 42:
+		return xarStT9bTypesAllLangs(td)
 	default:
 		return nil
 	}
@@ -39008,7 +40042,7 @@ func xarStCollect(i any, n any, td any, rmap any, allOk any, nskip any) (any, an
 	}
 }
 
-// Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+// Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 // time, clean up the temp dir, and return exit code 0 or 1.
 // !caps: (!io !fs !exec !actors !try)
 func xarRunSelfTest() any {
@@ -39026,6 +40060,7 @@ func xarRunSelfTest() any {
 			15,
 			41,
 			40,
+			42,
 			38,
 			39,
 			37,
@@ -39068,7 +40103,7 @@ func xarRunSelfTest() any {
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 41, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 42, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
@@ -39274,8 +40309,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 41)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..41): ", sidx))
+			if ((idx < 1) || (idx > 42)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..42): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

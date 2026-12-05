@@ -3946,7 +3946,9 @@ static void s0_validate_type_decl(VM *vm, Val args) {
         sym_id(as_pair(thdr)->car) == vm->sp_syms.t) {
         vm_errorf(vm, "Malformed type declaration header");
     }
-    s0_validate_tparams(vm, as_pair(thdr)->cdr, "type", false);
+    /* Effect parameters are allowed in a type alias header ((type (Name !e) (fn () i64 !e))), exactly as in a
+       def/struct/data header: the shared validator still rejects reserved and malformed effect names. */
+    s0_validate_tparams(vm, as_pair(thdr)->cdr, "type", true);
 }
 
 /* Special-form heads that cannot be ->> steps. Compared by length + bytes so a symbol with an embedded
@@ -11023,7 +11025,6 @@ static int run_self_test(bool gc_stress) {
         "(type (DupTp a a) (pair a a))",
         "(type (ResTp t) i64)",
         "(type t i64)",
-        "(type (Bad !e) i64)",
         "(def (empty-tp) (x) x)",
         "(def (bad-tp 42) (x) x)",
         "(def (dup-tp a a) ((x a)) x)",
@@ -11261,6 +11262,62 @@ static int run_self_test(bool gc_stress) {
                 ok3 = false;
             }
             vm_destroy(&pvm);
+        }
+        /* Wave-T9B: effect-parameterized `type` headers and length-indexed vector types ((vec T N),
+           (f64-vec N) .. (u8-vec N)) must parse in every Stage-0 annotation position, and a user macro named
+           after a vector type head must never run in a type position. */
+        {
+            static const char *const t9b_src =
+                "(defmacro vec (x) '(error \"VEC-MACRO-RAN\"))\n"
+                "(defmacro f64-vec (x) '(error \"F64VEC-MACRO-RAN\"))\n"
+                "(defmacro u8-vec (x) '(error \"U8VEC-MACRO-RAN\"))\n"
+                "(type (T9BEff !e) (fn () i64 !e))\n"
+                "(type T9BV4 (vec i64 4))\n"
+                "(type T9BF16 (f64-vec 16))\n"
+                "(def t9b-plain ((v (vec i64 4))) -> (vec i64 4) v)\n"
+                "(def (t9b-eff !e) ((v (vec i64 4)) (f (fn () i64 !e))) -> (vec i64 4) !e v)\n"
+                "(def t9b-typed ((a (f64-vec 16)) (b (i64-vec 15)) (c (f32-vec 8))\n"
+                "                (d (i32-vec 4)) (e (u8-vec 16))) -> i64\n"
+                "  (let (((x (vec i64 4)) #(1 2 3 4)))\n"
+                "    (let* (((y (? (f64-vec 16))) a))\n"
+                "      (par-let (((z (or (i64-vec 15) nil)) b))\n"
+                "        (bind ((w (u8-vec 16))) (values e)\n"
+                "          ((lambda ((q (f32-vec 8))) -> (? (i32-vec 4)) d) c))))))\n"
+                "(def t9b-rest ((h (vec i64 4)) &rest (xs (list (f64-vec 16)))) -> (vec i64 4) h)\n"
+                "(len (list (t9b-plain #(1 2 3 4)) (t9b-eff #(1 2 3 4) (lambda () 1))\n"
+                "           (t9b-typed 1 2 3 4 5) (t9b-rest #(1 2 3 4) 7)))\n";
+            VM tvm2;
+            vm_init(&tvm2, gc_stress);
+            Val t9r = vm_run_source(&tvm2, t9b_src, strlen(t9b_src), NULL);
+            if (!(is_fix(t9r) && unbox_fix(t9r) == 4)) {
+                fprintf(stderr, "[stage0_vm --self-test] T9B length-indexed/effect type header block FAILED\n");
+                ok3 = false;
+            }
+            vm_destroy(&tvm2);
+        }
+        static const struct { const char *src; const char *want; } t9b_rej[] = {
+            { "(type (T9BBad !io) i64)", "Invalid effect parameter !io in type" },
+            { "(type (T9BBad !f64-vec) i64)", "Invalid effect parameter !f64-vec in type" },
+            { "(type (T9BBad !a/b) i64)", "Invalid effect parameter !a/b in type" },
+            { "(type (T9BBad !e !e) i64)", "Duplicate type parameter !e in type" },
+            { "(type (T9BBad a/b) i64)", "Invalid type parameter a/b in type" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t9b_rej) / sizeof(t9b_rej[0]); ti++) {
+            VM tvm3;
+            vm_init(&tvm3, gc_stress);
+            TrapFrame ttf3;
+            vm_trap_push(&tvm3, &ttf3);
+            if (setjmp(ttf3.env) == 0) {
+                vm_run_source(&tvm3, t9b_rej[ti].src, strlen(t9b_rej[ti].src), NULL);
+                fprintf(stderr, "[stage0_vm --self-test] T9B expected error for: %s\n", t9b_rej[ti].src);
+                ok3 = false;
+            } else if (!strstr(tvm3.err_msg, t9b_rej[ti].want)) {
+                fprintf(stderr, "[stage0_vm --self-test] T9B msg mismatch for %s: got '%s', want '%s'\n",
+                        t9b_rej[ti].src, tvm3.err_msg, t9b_rej[ti].want);
+                ok3 = false;
+            }
+            vm_trap_pop(&tvm3, &ttf3);
+            vm_destroy(&tvm3);
         }
     }
     {
