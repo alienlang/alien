@@ -1,0 +1,768 @@
+/- Abstract safety model for local ACR sessions, bounded channels, and
+   one-shot session calls in `lib/acr_session.aln`.
+
+   What is proved (0 sorry, 0 axiom, 0 admit):
+   1. Finite-state (including cyclic and renumbered) binary protocol graphs
+      (`ProtoGraph`, `dualGraph`, `DualCompatible`) matching `Protocol` and
+      `protocol-compatible-p`: dual involution, self-duality compatibility,
+      preservation of residual duality and lane credit balance across send,
+      recv, credit grant, close, and crash/DOWN transitions, deadlock freedom
+      for active states with `0 < cap`, crash-termination cleanup to
+      `bothClosed`, and empty lanes at normal termination.
+   2. Batched-credit bounded SPSC channels (`ChanState`, `ChanStep`) with
+      `batch = (cap + 1) / 2`, explicit EOF, drain/join, consumer crash, and
+      non-blocking post-crash send/close: credit conservation, at-most-2
+      in-flight credit-batch message bound (`3 * batch > cap` for all
+      `0 < cap`), clean normal join, and immediate post-crash close.
+   3. One-shot `session-call` (`CallState`): orphan freedom and exact exit
+      reason preservation under early exit, unanswered crash, or normal reply.
+
+   Known limits (honest scope):
+   This is an abstract transition-system model, not a machine-checked
+   refinement proof of the Alien compiler or ACR runtime. Liveness relies on
+   ACR fair scheduling and reliable monitor DOWN delivery within the bounded
+   mailbox headroom. Payloads are modeled by type tags rather than concrete
+   runtime values, and delegation or unrelated mailbox traffic is excluded. -/
+namespace AcrSession
+
+/-- DOWN distinguishes a monitor installed after exit from an observed exit. -/
+inductive DownReason where
+  | exited (reason : Nat)
+  | noproc
+  deriving DecidableEq
+
+/-- Wire frames on a bidirectional session lane. -/
+inductive Frame where
+  | data (tag : Nat)
+  | branch (right : Bool)
+  deriving DecidableEq
+
+/-- Finite-state protocol graph node with in-bounds state indices (`Fin n`).
+    Back edges are allowed, directly modeling cyclic `Protocol` graphs. -/
+inductive ProtoNode (n : Nat) where
+  | end
+  | send (tag : Nat) (next : Fin n)
+  | recv (tag : Nat) (next : Fin n)
+  | offer (left right : Fin n)
+  | select (left right : Fin n)
+
+/-- A finite-state protocol automaton over `n` states. -/
+abbrev ProtoGraph (n : Nat) := Fin n → ProtoNode n
+
+/-- Swap node directions without changing graph topology or tags. -/
+def dualNode : ProtoNode n → ProtoNode n
+  | .end => .end
+  | .send k nxt => .recv k nxt
+  | .recv k nxt => .send k nxt
+  | .offer l r => .select l r
+  | .select l r => .offer l r
+
+/-- Construct the dual finite-state protocol graph. -/
+def dualGraph (g : ProtoGraph n) : ProtoGraph n := fun i => dualNode (g i)
+
+theorem dualNode_involutive (nd : ProtoNode n) : dualNode (dualNode nd) = nd := by
+  cases nd <;> rfl
+
+theorem dualGraph_involutive (g : ProtoGraph n) : dualGraph (dualGraph g) = g := by
+  funext i
+  exact dualNode_involutive (g i)
+
+/-- Coinductive-style compatibility witness `R` between two finite-state graphs
+    (allowing cycles and arbitrary state renumbering). -/
+def DualCompatible (gA : ProtoGraph n) (gB : ProtoGraph m) (R : Fin n → Fin m → Prop) : Prop :=
+  ∀ i j, R i j →
+    (gA i = .end ∧ gB j = .end) ∨
+    (∃ k i' j', gA i = .send k i' ∧ gB j = .recv k j' ∧ R i' j') ∨
+    (∃ k i' j', gA i = .recv k i' ∧ gB j = .send k j' ∧ R i' j') ∨
+    (∃ lA rA lB rB, gA i = .offer lA rA ∧ gB j = .select lB rB ∧ R lA lB ∧ R rA rB) ∨
+    (∃ lA rA lB rB, gA i = .select lA rA ∧ gB j = .offer lB rB ∧ R lA lB ∧ R rA rB)
+
+theorem DualCompatible.symm {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    (h : DualCompatible gA gB R) : DualCompatible gB gA (fun j i => R i j) := by
+  intro j i hij
+  rcases h i j hij with ⟨ha, hb⟩ | ⟨k, i', j', ha, hb, hr⟩ | ⟨k, i', j', ha, hb, hr⟩ |
+    ⟨lA, rA, lB, rB, ha, hb, hl, hr⟩ | ⟨lA, rA, lB, rB, ha, hb, hl, hr⟩
+  · exact Or.inl ⟨hb, ha⟩
+  · exact Or.inr (Or.inr (Or.inl ⟨k, j', i', hb, ha, hr⟩))
+  · exact Or.inr (Or.inl ⟨k, j', i', hb, ha, hr⟩)
+  · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨lB, rB, lA, rA, hb, ha, hl, hr⟩)))
+  · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨lB, rB, lA, rA, hb, ha, hl, hr⟩)))
+
+/-- Any protocol graph is compatible with its own dual via the identity relation. -/
+theorem dualGraph_compatible (g : ProtoGraph n) :
+    DualCompatible g (dualGraph g) (fun i j => i = j) := by
+  intro i j hij
+  subst hij
+  cases hg : g i with
+  | «end» => exact Or.inl ⟨rfl, by simp [dualGraph, hg, dualNode]⟩
+  | send k nxt => exact Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩)
+  | recv k nxt => exact Or.inr (Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩))
+  | offer l r => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
+  | select l r => exact Or.inr (Or.inr (Or.inr (Or.inr ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
+
+/-- Output transition on a finite-state protocol graph. -/
+inductive GraphOutput (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
+  | data (h : g i = .send k nxt) : GraphOutput g i (.data k) nxt
+  | left (h : g i = .select l r) : GraphOutput g i (.branch false) l
+  | right (h : g i = .select l r) : GraphOutput g i (.branch true) r
+
+/-- Input transition on a finite-state protocol graph. -/
+inductive GraphInput (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
+  | data (h : g i = .recv k nxt) : GraphInput g i (.data k) nxt
+  | left (h : g i = .offer l r) : GraphInput g i (.branch false) l
+  | right (h : g i = .offer l r) : GraphInput g i (.branch true) r
+
+theorem graphOutput_compat {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    (hR : DualCompatible gA gB R) (hij : R i j) (ho : GraphOutput gA i f i') :
+    ∃ j', GraphInput gB j f j' ∧ R i' j' := by
+  rcases hR i j hij with ⟨ha, _⟩ | ⟨k, ia, jb, ha, hb, hr⟩ | ⟨k, ia, jb, ha, _, _⟩ |
+    ⟨lA, rA, lB, rB, ha, _, _, _⟩ | ⟨lA, rA, lB, rB, ha, hb, hl, hr⟩
+  · cases ho with
+    | data h => rw [ha] at h; cases h
+    | left h => rw [ha] at h; cases h
+    | right h => rw [ha] at h; cases h
+  · cases ho with
+    | data h =>
+      rw [ha] at h; injection h with hk hi; subst hk; subst hi
+      exact ⟨jb, .data hb, hr⟩
+    | left h => rw [ha] at h; cases h
+    | right h => rw [ha] at h; cases h
+  · cases ho with
+    | data h => rw [ha] at h; cases h
+    | left h => rw [ha] at h; cases h
+    | right h => rw [ha] at h; cases h
+  · cases ho with
+    | data h => rw [ha] at h; cases h
+    | left h => rw [ha] at h; cases h
+    | right h => rw [ha] at h; cases h
+  · cases ho with
+    | data h => rw [ha] at h; cases h
+    | left h =>
+      rw [ha] at h; injection h with hl' hr'; subst hl'
+      exact ⟨lB, .left hb, hl⟩
+    | right h =>
+      rw [ha] at h; injection h with hl' hr'; subst hr'
+      exact ⟨rB, .right hb, hr⟩
+
+theorem graphInput_det {g : ProtoGraph n} (h : GraphInput g i f j) (h' : GraphInput g i f k) : j = k := by
+  cases h with
+  | data ha => cases h' with | data hb => rw [ha] at hb; injection hb
+  | left ha => cases h' with | left hb => rw [ha] at hb; injection hb
+  | right ha => cases h' with | right hb => rw [ha] at hb; injection hb
+
+theorem graphOutput_input_disjoint {g : ProtoGraph n} (ho : GraphOutput g i f j) (hi : GraphInput g i g' k) : False := by
+  cases ho with
+  | data ha => cases hi with
+    | data hb => rw [ha] at hb; cases hb
+    | left hb => rw [ha] at hb; cases hb
+    | right hb => rw [ha] at hb; cases hb
+  | left ha => cases hi with
+    | data hb => rw [ha] at hb; cases hb
+    | left hb => rw [ha] at hb; cases hb
+    | right hb => rw [ha] at hb; cases hb
+  | right ha => cases hi with
+    | data hb => rw [ha] at hb; cases hb
+    | left hb => rw [ha] at hb; cases hb
+    | right hb => rw [ha] at hb; cases hb
+
+/-- Multi-step FIFO consumption of queued frames on a finite-state graph. -/
+inductive GraphConsume (g : ProtoGraph n) : Fin n → List Frame → Fin n → Prop where
+  | nil : GraphConsume g i [] i
+  | cons : GraphInput g i f j → GraphConsume g j fs k → GraphConsume g i (f :: fs) k
+
+theorem graphConsume_append {g : ProtoGraph n} (h : GraphConsume g i fs j) (hi : GraphInput g j f k) :
+    GraphConsume g i (fs ++ [f]) k := by
+  induction h with
+  | nil => exact .cons hi .nil
+  | cons h _ ih => exact .cons h (ih hi)
+
+theorem graphConsume_nil {g : ProtoGraph n} (h : GraphConsume g i [] j) : i = j := by
+  cases h
+  rfl
+
+theorem graphConsume_cons {g : ProtoGraph n} (h : GraphConsume g i (f :: fs) k) :
+    ∃ j, GraphInput g i f j ∧ GraphConsume g j fs k := by
+  cases h with
+  | cons hi hs => exact ⟨_, hi, hs⟩
+
+theorem graphConsume_end_empty {g : ProtoGraph n} (hend : g i = .end) (h : GraphConsume g i fs j) : fs = [] := by
+  cases h with
+  | nil => rfl
+  | cons hi _ =>
+    cases hi with
+    | data h => rw [hend] at h; cases h
+    | left h => rw [hend] at h; cases h
+    | right h => rw [hend] at h; cases h
+
+/-- Spare capacity not yet granted is tracked separately from sender credits.
+    Receiving releases a slot; granting moves that slot into the credit bank. -/
+structure Lane where
+  queue : List Frame
+  credits : Nat
+  pending : Nat
+
+def Lane.push (l : Lane) (f : Frame) : Lane := { l with queue := l.queue ++ [f], credits := l.credits - 1 }
+def Lane.pop (l : Lane) (fs : List Frame) : Lane := { l with queue := fs, pending := l.pending + 1 }
+def Lane.grant (l : Lane) : Lane := { l with credits := l.credits + 1, pending := l.pending - 1 }
+def Lane.empty : Lane := { queue := [], credits := 0, pending := 0 }
+
+def Lane.Balanced (l : Lane) (cap : Nat) : Prop := l.queue.length + l.credits + l.pending = cap
+def Lane.Bounded (l : Lane) (cap : Nat) : Prop := l.queue.length + l.credits ≤ cap
+
+theorem Lane.balanced_bounded {l : Lane} (h : l.Balanced cap) : l.Bounded cap := by
+  unfold Lane.Balanced at h
+  unfold Lane.Bounded
+  omega
+
+theorem Lane.push_balanced {l : Lane} (h : l.Balanced cap) (hc : 0 < l.credits) : (l.push f).Balanced cap := by
+  simp [Lane.Balanced, Lane.push] at *
+  omega
+
+theorem Lane.pop_balanced {l : Lane} (h : l.Balanced cap) (hq : l.queue = f :: fs) : (l.pop fs).Balanced cap := by
+  simp [Lane.Balanced, Lane.pop, hq] at *
+  omega
+
+theorem Lane.grant_balanced {l : Lane} (h : l.Balanced cap) (hp : 0 < l.pending) : l.grant.Balanced cap := by
+  simp [Lane.Balanced, Lane.grant] at *
+  omega
+
+theorem Lane.empty_bounded : Lane.empty.Bounded cap := by
+  simp [Lane.Bounded, Lane.empty]
+
+/-- Lifecycle phase of a monitored binary session, including explicit crash/DOWN
+    notifications and terminal cleanup. -/
+inductive SessionPhase where
+  | active
+  | leftDown (reason : DownReason)
+  | rightDown (reason : DownReason)
+  | bothClosed
+
+/-- Configuration of a binary session executing two finite-state protocol graphs. -/
+structure GraphConfig (n m : Nat) where
+  left : Fin n
+  right : Fin m
+  lr : Lane
+  rl : Lane
+  phase : SessionPhase
+
+def GraphConfig.flip (c : GraphConfig n m) : GraphConfig m n :=
+  ⟨c.right, c.left, c.rl, c.lr,
+    match c.phase with
+    | .active => .active
+    | .leftDown r => .rightDown r
+    | .rightDown r => .leftDown r
+    | .bothClosed => .bothClosed⟩
+
+theorem GraphConfig.flip_flip (c : GraphConfig n m) : c.flip.flip = c := by
+  cases c with
+  | mk l r lr rl ph => cases ph <;> rfl
+
+/-- Active residual duality: consuming any in-flight FIFO frames reaches a
+    pair of states in the compatibility witness `R`. -/
+def GraphConfig.ActiveCompatible (gA : ProtoGraph n) (gB : ProtoGraph m)
+    (R : Fin n → Fin m → Prop) (c : GraphConfig n m) (cap : Nat) : Prop :=
+  c.phase = .active ∧ c.lr.Balanced cap ∧ c.rl.Balanced cap ∧
+  ((c.rl.queue = [] ∧ ∃ j', GraphConsume gB c.right c.lr.queue j' ∧ R c.left j') ∨
+   (c.lr.queue = [] ∧ ∃ i', GraphConsume gA c.left c.rl.queue i' ∧ R i' c.right))
+
+/-- Global safety invariant covering active, crashing, and closed phases. -/
+def GraphConfig.Safe (gA : ProtoGraph n) (gB : ProtoGraph m)
+    (R : Fin n → Fin m → Prop) (c : GraphConfig n m) (cap : Nat) : Prop :=
+  match c.phase with
+  | .active => c.ActiveCompatible gA gB R cap
+  | .leftDown _ => c.lr.Bounded cap ∧ c.rl.Bounded cap
+  | .rightDown _ => c.lr.Bounded cap ∧ c.rl.Bounded cap
+  | .bothClosed => c.lr.queue = [] ∧ c.rl.queue = [] ∧ c.lr.Bounded cap ∧ c.rl.Bounded cap
+
+def GraphConfig.Terminated (gA : ProtoGraph n) (gB : ProtoGraph m) (c : GraphConfig n m) : Prop :=
+  c.phase = .bothClosed ∨ (c.phase = .active ∧ gA c.left = .end ∧ gB c.right = .end)
+
+theorem GraphConfig.activeCompatible_flip {gA : ProtoGraph n} {gB : ProtoGraph m}
+    {R : Fin n → Fin m → Prop} {c : GraphConfig n m}
+    (h : c.ActiveCompatible gA gB R cap) :
+    c.flip.ActiveCompatible gB gA (fun j i => R i j) cap := by
+  obtain ⟨hph, hlr, hrl, hdu⟩ := h
+  refine ⟨by simp [GraphConfig.flip, hph], hrl, hlr, ?_⟩
+  cases hdu with
+  | inl h => exact Or.inr h
+  | inr h => exact Or.inl h
+
+def initialGraph (i0 : Fin n) (j0 : Fin m) (cap : Nat) : GraphConfig n m :=
+  ⟨i0, j0, ⟨[], cap, 0⟩, ⟨[], cap, 0⟩, .active⟩
+
+theorem initialGraph_safe (h0 : R i0 j0) :
+    (initialGraph i0 j0 cap).Safe gA gB R cap := by
+  refine ⟨rfl, by simp [initialGraph, Lane.Balanced], by simp [initialGraph, Lane.Balanced], ?_⟩
+  exact Or.inl ⟨rfl, j0, .nil, h0⟩
+
+/-- Normal active steps from the left endpoint. -/
+inductive GraphLeftStep (gA : ProtoGraph n) : GraphConfig n m → GraphConfig n m → Prop where
+  | send (hph : c.phase = .active) (h : GraphOutput gA c.left f t) (hc : 0 < c.lr.credits) :
+      GraphLeftStep gA c { c with left := t, lr := c.lr.push f }
+  | recv (hph : c.phase = .active) (h : GraphInput gA c.left f t) (hq : c.rl.queue = f :: fs) :
+      GraphLeftStep gA c { c with left := t, rl := c.rl.pop fs }
+  | grant (hph : c.phase = .active) (hp : 0 < c.rl.pending) :
+      GraphLeftStep gA c { c with rl := c.rl.grant }
+
+/-- Full session transition system including send, recv, grant, normal close,
+    peer crash/DOWN, and cleanup to `bothClosed`. -/
+inductive GraphStep (gA : ProtoGraph n) (gB : ProtoGraph m) : GraphConfig n m → GraphConfig n m → Prop where
+  | left (h : GraphLeftStep gA c d) : GraphStep gA gB c d
+  | right (h : GraphLeftStep gB c.flip d) : GraphStep gA gB c d.flip
+  | closeNormal (hph : c.phase = .active) (ha : gA c.left = .end) (hb : gB c.right = .end) :
+      GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
+  | crashLeft (hph : c.phase = .active) (reason : DownReason) :
+      GraphStep gA gB c { c with phase := .leftDown reason }
+  | crashRight (hph : c.phase = .active) (reason : DownReason) :
+      GraphStep gA gB c { c with phase := .rightDown reason }
+  | cleanupRight (hph : c.phase = .leftDown reason) :
+      GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
+  | cleanupLeft (hph : c.phase = .rightDown reason) :
+      GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
+
+theorem graphLeft_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    (hR : DualCompatible gA gB R) (h : c.ActiveCompatible gA gB R cap) (step : GraphLeftStep gA c d) :
+    d.ActiveCompatible gA gB R cap := by
+  obtain ⟨hph, hlr, hrl, hdu⟩ := h
+  cases step with
+  | send _ hout hcred =>
+    refine ⟨hph, Lane.push_balanced hlr hcred, hrl, Or.inl ?_⟩
+    cases hdu with
+    | inl h =>
+      obtain ⟨hrl_nil, j', hcon, hr⟩ := h
+      obtain ⟨j'', hin, hr'⟩ := graphOutput_compat hR hr hout
+      exact ⟨hrl_nil, j'', graphConsume_append hcon hin, hr'⟩
+    | inr h =>
+      obtain ⟨hlr_nil, i', hcon, hr⟩ := h
+      cases hq : c.rl.queue with
+      | nil =>
+        rw [hq] at hcon
+        have hi : c.left = i' := graphConsume_nil hcon
+        subst hi
+        obtain ⟨j'', hin, hr'⟩ := graphOutput_compat hR hr hout
+        refine ⟨rfl, j'', ?_, hr'⟩
+        simpa [Lane.push, hlr_nil] using (GraphConsume.cons hin .nil)
+      | cons f fs =>
+        rw [hq] at hcon
+        obtain ⟨_, hi, _⟩ := graphConsume_cons hcon
+        exact (graphOutput_input_disjoint hout hi).elim
+  | recv _ hin hq =>
+    refine ⟨hph, hlr, Lane.pop_balanced hrl hq, Or.inr ?_⟩
+    cases hdu with
+    | inl h =>
+      have bad := h.1.symm.trans hq
+      cases bad
+    | inr h =>
+      obtain ⟨hlr_nil, i', hcon, hr⟩ := h
+      rw [hq] at hcon
+      obtain ⟨j, hi, hs⟩ := graphConsume_cons hcon
+      cases graphInput_det hin hi
+      exact ⟨hlr_nil, i', hs, hr⟩
+  | grant _ hp => exact ⟨hph, hlr, Lane.grant_balanced hrl hp, hdu⟩
+
+/-- Every transition (normal, close, crash, or cleanup) preserves `GraphConfig.Safe`. -/
+theorem graph_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap) (step : GraphStep gA gB c d) :
+    d.Safe gA gB R cap := by
+  cases step with
+  | left hs =>
+    have hph : c.phase = .active := by cases hs <;> assumption
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    have hd := graphLeft_preservation hR ha hs
+    simpa [GraphConfig.Safe, hd.1] using hd
+  | right hs =>
+    have hphf : c.flip.phase = .active := by cases hs <;> assumption
+    have hph : c.phase = .active := by
+      cases hc : c.phase <;> simp [GraphConfig.flip, hc] at hphf
+      rfl
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    have hd := graphLeft_preservation hR.symm (GraphConfig.activeCompatible_flip ha) hs
+    have hd' := GraphConfig.activeCompatible_flip hd
+    simpa [GraphConfig.Safe, hd'.1] using hd'
+  | closeNormal _ _ _ =>
+    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
+  | crashLeft hph _ =>
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
+  | crashRight hph _ =>
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
+  | cleanupRight _ =>
+    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
+  | cleanupLeft _ =>
+    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
+
+/-- Every safe configuration (active, crashing, or closed) respects the credit bound. -/
+theorem graph_credit_bound {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    {c : GraphConfig n m} (h : c.Safe gA gB R cap) : c.lr.Bounded cap ∧ c.rl.Bounded cap := by
+  cases hph : c.phase with
+  | active =>
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
+  | leftDown r => simpa [GraphConfig.Safe, hph] using h
+  | rightDown r => simpa [GraphConfig.Safe, hph] using h
+  | bothClosed =>
+    have hc : c.lr.queue = [] ∧ c.rl.queue = [] ∧ c.lr.Bounded cap ∧ c.rl.Bounded cap := by
+      simpa [GraphConfig.Safe, hph] using h
+    exact hc.2.2
+
+theorem graph_progress_send {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
+    (hph : c.phase = .active) (h : c.lr.Balanced cap) (hq : c.lr.queue = []) (pos : 0 < cap)
+    (out : GraphOutput gA c.left f t) : ∃ d, GraphStep gA gB c d := by
+  by_cases hc : 0 < c.lr.credits
+  · exact ⟨_, .left (.send hph out hc)⟩
+  · have hp : 0 < c.lr.pending := by
+      simp [Lane.Balanced, hq] at h
+      omega
+    have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
+    exact ⟨_, .right (.grant hphf hp)⟩
+
+theorem graphStep_flip {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfig n m}
+    (h : GraphStep gA gB c d) : GraphStep gB gA c.flip d.flip := by
+  cases h with
+  | left h =>
+    have h' : GraphLeftStep gA c.flip.flip d := by simpa [GraphConfig.flip_flip] using h
+    exact .right h'
+  | right h =>
+    simpa [GraphConfig.flip_flip] using (GraphStep.left (gB := gA) h)
+  | closeNormal hph ha hb =>
+    exact .closeNormal (by simp [GraphConfig.flip, hph]) hb ha
+  | crashLeft hph r =>
+    exact .crashRight (by simp [GraphConfig.flip, hph]) r
+  | crashRight hph r =>
+    exact .crashLeft (by simp [GraphConfig.flip, hph]) r
+  | @cleanupRight _ r hph =>
+    have hf : c.flip.phase = .rightDown r := by simp [GraphConfig.flip, hph]
+    exact .cleanupLeft hf
+  | @cleanupLeft _ r hph =>
+    have hf : c.flip.phase = .leftDown r := by simp [GraphConfig.flip, hph]
+    exact .cleanupRight hf
+
+theorem graph_progress_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    {c : GraphConfig n m} (hR : DualCompatible gA gB R)
+    (hph : c.phase = .active) (hlr : c.lr.queue = []) (hrl : c.rl.queue = [])
+    (hr : R c.left c.right) (bl : c.lr.Balanced cap) (br : c.rl.Balanced cap)
+    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) : ∃ d, GraphStep gA gB c d := by
+  rcases hR c.left c.right hr with ⟨ha, hb⟩ | ⟨k, i', _, ha, _, _⟩ | ⟨k, _, j', _, hb, _⟩ |
+    ⟨_, _, lB, _, _, hb, _, _⟩ | ⟨lA, _, _, _, ha, _, _, _⟩
+  · exact (live (Or.inr ⟨hph, ha, hb⟩)).elim
+  · exact graph_progress_send hph bl hlr pos (.data ha)
+  · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
+    obtain ⟨d, step⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.data hb)
+    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step⟩
+  · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
+    obtain ⟨d, step⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.left hb)
+    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step⟩
+  · exact graph_progress_send hph bl hlr pos (.left ha)
+
+/-- Progress and crash-termination: every non-terminated safe configuration
+    (whether active with `0 < cap` or in a `leftDown`/`rightDown` crash state)
+    can take a step toward either continuing the protocol or clean `bothClosed`. -/
+theorem graph_progress_or_cleanup {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    {c : GraphConfig n m} (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap)
+    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) : ∃ d, GraphStep gA gB c d := by
+  cases hph : c.phase with
+  | bothClosed => exact (live (Or.inl hph)).elim
+  | leftDown r => exact ⟨_, .cleanupRight hph⟩
+  | rightDown r => exact ⟨_, .cleanupLeft hph⟩
+  | active =>
+    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
+    obtain ⟨_, bl, br, hdu⟩ := ha
+    cases hdu with
+    | inl h =>
+      obtain ⟨hrl, j', hcon, hr⟩ := h
+      cases hq : c.lr.queue with
+      | nil =>
+        rw [hq] at hcon
+        have hj : c.right = j' := graphConsume_nil hcon
+        subst hj
+        exact graph_progress_empty hR hph hq hrl hr bl br pos live
+      | cons f fs =>
+        rw [hq] at hcon
+        obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
+        have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
+        exact ⟨_, .right (.recv hphf hin hq)⟩
+    | inr h =>
+      obtain ⟨hlr, i', hcon, hr⟩ := h
+      cases hq : c.rl.queue with
+      | nil =>
+        rw [hq] at hcon
+        have hi : c.left = i' := graphConsume_nil hcon
+        subst hi
+        exact graph_progress_empty hR hph hlr hq hr bl br pos live
+      | cons f fs =>
+        rw [hq] at hcon
+        obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
+        exact ⟨_, .left (.recv hph hin hq)⟩
+
+/-- Active completion at `(.end, .end)` leaves both lanes empty. -/
+theorem graph_terminated_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    {c : GraphConfig n m} (h : c.ActiveCompatible gA gB R cap)
+    (ha : gA c.left = .end) (hb : gB c.right = .end) :
+    c.lr.queue = [] ∧ c.rl.queue = [] := by
+  cases h.2.2.2 with
+  | inl h =>
+    obtain ⟨hrl, _, hcon, _⟩ := h
+    exact ⟨graphConsume_end_empty hb hcon, hrl⟩
+  | inr h =>
+    obtain ⟨hlr, _, hcon, _⟩ := h
+    exact ⟨hlr, graphConsume_end_empty ha hcon⟩
+
+/-! ### Batched-Credit Bounded SPSC Channel Model (`BoundedChan`) -/
+
+/-- Batch threshold `ceil(cap / 2)` used by `bounded-chan-new`. -/
+def creditBatch (cap : Nat) : Nat := (cap + 1) / 2
+
+/-- For every positive capacity `cap`, `batch = ceil(cap / 2)` satisfies
+    `2 * batch >= cap` and `3 * batch > cap`, so at most 2 credit-return
+    messages can ever be in flight simultaneously (leaving headroom for DOWN
+    even when `cap = ALIEN_ACR_MAX_MBOX = 4`). -/
+theorem batch_credit_msgs_bound (cap : Nat) (pos : 0 < cap) :
+    0 < creditBatch cap ∧ cap ≤ 2 * creditBatch cap ∧ cap < 3 * creditBatch cap := by
+  unfold creditBatch
+  omega
+
+/-- Lifecycle state of a bounded SPSC channel with coordinator. -/
+inductive ChanPhase where
+  | open
+  | closing (eofSent : Bool) (drained : Bool)
+  | dead (reason : DownReason)
+  | closedClean
+  | closedError (reason : DownReason)
+
+/-- Abstract state of `BoundedChan` + `ChanCtrl` + `BoundedReceiver`. -/
+structure ChanState where
+  items : Nat
+  credits : Nat
+  consumerPending : Nat
+  inFlightCredits : Nat
+  inFlightCreditMsgs : Nat
+  phase : ChanPhase
+
+def ChanState.initial (cap : Nat) : ChanState :=
+  ⟨0, cap, 0, 0, 0, .open⟩
+
+/-- Conservation invariant: total tokens across items, producer credits,
+    consumer local batch count, and in-flight credit batches never exceed `cap`,
+    and at most 2 credit-batch messages are in flight. -/
+def ChanState.Valid (s : ChanState) (cap : Nat) : Prop :=
+  match s.phase with
+  | .open =>
+    s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+    s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+    s.inFlightCreditMsgs ≤ 2
+  | .closing _ _ =>
+    s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+    s.inFlightCreditMsgs ≤ 2
+  | .dead _ =>
+    s.inFlightCreditMsgs ≤ 2
+  | .closedClean =>
+    s.items = 0 ∧ s.inFlightCreditMsgs = 0
+  | .closedError _ =>
+    s.inFlightCreditMsgs = 0
+
+theorem chan_initial_valid (cap : Nat) : (ChanState.initial cap).Valid cap := by
+  simp [ChanState.Valid, ChanState.initial]
+
+/-- Transitions of the batched-credit bounded channel, including EOF, join,
+    consumer crash, and non-blocking post-crash send/close. -/
+inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
+  | send (hph : s.phase = .open) (hc : 0 < s.credits) :
+      ChanStep cap s { s with items := s.items + 1, credits := s.credits - 1 }
+  | recvLocal (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 < creditBatch cap) :
+      ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
+  | recvFlush (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 = creditBatch cap) :
+      ChanStep cap s { s with
+        items := s.items - 1
+        consumerPending := 0
+        inFlightCredits := s.inFlightCredits + creditBatch cap
+        inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
+  | deliverCredits (hph : s.phase = .open) (hm : 0 < s.inFlightCreditMsgs)
+      (hc : creditBatch cap ≤ s.inFlightCredits) :
+      ChanStep cap s { s with
+        credits := s.credits + creditBatch cap
+        inFlightCredits := s.inFlightCredits - creditBatch cap
+        inFlightCreditMsgs := s.inFlightCreditMsgs - 1 }
+  | sendEof (hph : s.phase = .open) (hc : 0 < s.credits) :
+      ChanStep cap s { s with credits := s.credits - 1, phase := .closing true false }
+  | recvEof (hph : s.phase = .closing true false) (hi : s.items = 0) :
+      ChanStep cap s { s with consumerPending := 0, phase := .closing true true }
+  | joinNormal (hph : s.phase = .closing true true) (hi : s.items = 0) :
+      ChanStep cap s { s with inFlightCreditMsgs := 0, phase := .closedClean }
+  | consumerCrashOpen (hph : s.phase = .open) (reason : DownReason) :
+      ChanStep cap s { s with phase := .dead reason }
+  | consumerCrashClosing (hph : s.phase = .closing eof d) (reason : DownReason) :
+      ChanStep cap s { s with phase := .dead reason }
+  | sendAfterCrash (hph : s.phase = .dead reason) :
+      ChanStep cap s s
+  | closeAfterCrash (hph : s.phase = .dead reason) :
+      ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .closedError reason }
+
+theorem chan_preservation (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep cap s t) :
+    t.Valid cap := by
+  have hbnd := batch_credit_msgs_bound cap pos
+  cases step with
+  | send hph hc =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2⟩ :
+      (s.items + 1) + (s.credits - 1) + s.consumerPending + s.inFlightCredits = cap ∧
+      s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+      s.inFlightCreditMsgs ≤ 2)
+  | recvLocal hph hi _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2⟩ :
+      (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits = cap ∧
+      s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+      s.inFlightCreditMsgs ≤ 2)
+  | recvFlush hph hi hb =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) = cap := by omega
+    have hmul : (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap := by
+      calc (s.inFlightCreditMsgs + 1) * creditBatch cap
+          = s.inFlightCreditMsgs * creditBatch cap + creditBatch cap := by rw [Nat.add_mul, Nat.one_mul]
+        _ ≤ s.inFlightCredits + creditBatch cap := Nat.add_le_add_right h.2.1 _
+    have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
+      by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
+      · exact hle
+      · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
+        have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
+          Nat.mul_le_mul_right (creditBatch cap) hge3
+        omega
+    simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2⟩ :
+      (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) = cap ∧
+      (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap ∧
+      s.inFlightCreditMsgs + 1 ≤ 2)
+  | deliverCredits hph hm hc =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    have hmul : (s.inFlightCreditMsgs - 1) * creditBatch cap ≤ s.inFlightCredits - creditBatch cap := by
+      have hsub : (s.inFlightCreditMsgs - 1) * creditBatch cap + creditBatch cap =
+                  s.inFlightCreditMsgs * creditBatch cap := by
+        rw [← Nat.add_one_mul, Nat.sub_add_cancel hm]
+      omega
+    simpa [ChanState.Valid, hph] using (⟨by omega, hmul, by omega⟩ :
+      s.items + (s.credits + creditBatch cap) + s.consumerPending + (s.inFlightCredits - creditBatch cap) = cap ∧
+      (s.inFlightCreditMsgs - 1) * creditBatch cap ≤ s.inFlightCredits - creditBatch cap ∧
+      s.inFlightCreditMsgs - 1 ≤ 2)
+  | sendEof hph hc =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simp [ChanState.Valid]
+    exact ⟨by omega, h.2.2⟩
+  | recvEof hph _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simp [ChanState.Valid]
+    exact ⟨by omega, h.2⟩
+  | joinNormal _ hi => exact ⟨hi, rfl⟩
+  | consumerCrashOpen hph _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    exact h.2.2
+  | consumerCrashClosing hph _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    exact h.2
+  | sendAfterCrash _ => exact hv
+  | closeAfterCrash _ => rfl
+
+/-- Post-crash `send` and `close` are always immediately enabled (non-blocking),
+    and `close` reaches `closedError reason` with zero remaining credit messages. -/
+theorem chan_crash_close_nonblocking (hph : s.phase = .dead reason) :
+    (∃ t, ChanStep cap s t ∧ t.phase = .dead reason) ∧
+    (∃ t, ChanStep cap s t ∧ t.phase = .closedError reason ∧ t.inFlightCreditMsgs = 0) :=
+  ⟨⟨s, .sendAfterCrash hph, hph⟩, ⟨_, .closeAfterCrash hph, rfl, rfl⟩⟩
+
+/-! ### One-Shot `session-call` Orphan Freedom (`CallState`) -/
+
+/-- Control states encode the pending FIFO: `answerThenDown` has two
+    notices in that order, `joinDown` has only DOWN plus a saved reply.
+    The caller is assumed live; its own crash needs no reply delivery. -/
+inductive CallState (α : Type) where
+  | unmonitored
+  | alreadyDead
+  | waiting
+  | answerPending (value : α)
+  | joining (value : α)
+  | answerThenDown (value : α) (down : DownReason)
+  | joinDown (value : α) (down : DownReason)
+  | downPending (down : DownReason)
+  | replied (value : α)
+  | closed (down : DownReason)
+
+def CallState.Terminal : CallState α → Prop
+  | .replied _ | .closed _ => True
+  | _ => False
+
+/-- Publishing a reply requires the gate after monitor installation; the
+    new state contains the unique pending reply, so no second publication
+    can occur. The server may exit with or without publishing. -/
+inductive Publish : CallState α → CallState α → Prop where
+  | answer : Publish .waiting (.answerPending value)
+
+inductive ServerExit : CallState α → Nat → CallState α → Prop where
+  | early : ServerExit .unmonitored reason .alreadyDead
+  | unanswered : ServerExit .waiting reason (.downPending (.exited reason))
+  | answered : ServerExit (.answerPending value) reason (.answerThenDown value (.exited reason))
+  | joining : ServerExit (.joining value) reason (.joinDown value (.exited reason))
+
+inductive CallerStep : CallState α → CallState α → Prop where
+  | monitorLive : CallerStep .unmonitored .waiting
+  | monitorDead : CallerStep .alreadyDead (.downPending .noproc)
+  | readLiveAnswer : CallerStep (.answerPending value) (.joining value)
+  | readDeadAnswer : CallerStep (.answerThenDown value down) (.joinDown value down)
+  | flush : CallerStep (.joinDown value down) (.replied value)
+  | close : CallerStep (.downPending down) (.closed down)
+
+theorem CallerStep.deterministic (h : CallerStep s d) (h' : CallerStep s d') : d = d' := by
+  cases h <;> cases h' <;> rfl
+
+/-- Until completion, a scheduled caller takes its enabled FIFO step.
+    Fair scheduling and reliable monitor delivery are hypotheses about
+    ACR, not consequences of this abstract transition system. -/
+theorem orphan_freedom (exited : ServerExit (α := α) before reason after)
+    (next : CallState α → CallState α)
+    (scheduled : ∀ s, (∃ d, CallerStep s d) → CallerStep s (next s)) :
+    (next after).Terminal ∨ (next (next after)).Terminal := by
+  cases exited with
+  | early =>
+    have hm := (scheduled .alreadyDead ⟨_, .monitorDead⟩).deterministic .monitorDead
+    have hc := (scheduled (.downPending .noproc) ⟨_, .close⟩).deterministic .close
+    right
+    rw [hm, hc]
+    trivial
+  | unanswered =>
+    have hc := (scheduled (.downPending (.exited reason)) ⟨_, .close⟩).deterministic .close
+    left
+    rw [hc]
+    trivial
+  | @answered value =>
+    have ha := (scheduled (.answerThenDown value (.exited reason)) ⟨_, .readDeadAnswer⟩).deterministic .readDeadAnswer
+    have hf := (scheduled (.joinDown value (.exited reason)) ⟨_, .flush⟩).deterministic .flush
+    right
+    rw [ha, hf]
+    trivial
+  | @joining value =>
+    have hf := (scheduled (.joinDown value (.exited reason)) ⟨_, .flush⟩).deterministic .flush
+    left
+    rw [hf]
+    trivial
+
+/-- A monitored crash/drop without a reply preserves the exact exit reason
+    and closes on the first caller step. -/
+theorem unanswered_exit_closes (exit : ServerExit (α := α) .waiting reason queued)
+    (receive : CallerStep queued finished) : finished = .closed (.exited reason) := by
+  cases exit
+  cases receive
+  rfl
+
+end AcrSession
