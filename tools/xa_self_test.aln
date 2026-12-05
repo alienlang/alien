@@ -603,7 +603,7 @@
 ;;;            tools/ vs src/ Name Collision Audit (100% Native Lisp + Persistent HAMT!)
 ;;; ============================================================================
 
-;; Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
+;; Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
 (def xat-compiler-modules ()
   (list "xa_ir_asm" "xa_obj_elf" "xa_obj_macho" "xa_obj_coff" "xa_obj_wasm" "xa_stdlib" "xa_stdlib_embed"
         "xa_air" "xa_air_lower" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_pal" "xa_air_rt_pal_win"
@@ -611,7 +611,8 @@
         "xa_air_rt_w2_sb" "xa_air_rt_w2_par" "xa_air_rt_x64_tmpl"
         "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
         "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_ra"
-        "xa_be_x64" "xa_be_a64" "xa_be_wasm" "xa_comp_analysis" "xa_comp_mod"
+        "xa_be_x64" "xa_be_a64" "xa_be_wasm"
+        "xa_comp_mac" "xa_comp_traits" "xa_comp_types" "xa_comp_o2" "xa_comp_caps" "xa_comp_mod"
         "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
         "xa_acr_runtime" "xa_acr_dirty_io" "xa_acr_reactor" "xa_acr_par" "xa_acr_pass"
         "xa_acr_compile" "xa_acr_compile_a64"))
@@ -1635,7 +1636,7 @@
   (let ((n (len txt)))
     (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
 
-;; Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+;; Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 (def xat-scan-siblings-loop (parent-dir files sib-map fcnt) !fs-ro
   (if (null files)
     (values sib-map fcnt)
@@ -2169,7 +2170,7 @@
                  "t9c accepted an impl declaration without a (Trait Type) header")
                 (t nil)))))))))
 
-;; Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+;; Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
          (dir (get cfg "dir"))
@@ -2179,7 +2180,7 @@
          (assembled (xat-read-mods-loop dir (xat-compiler-modules) nil))
          (existing (if (xat-stat-exists all-path) (read-file all-path) "")))
     (if (and (not (equal existing "")) (not (equal assembled existing)))
-      (cat "Phase 0: 29-module concat != xa_compiler_all.aln ("
+      (cat "Phase 0: 48-module concat != xa_compiler_all.aln ("
                      (str (len assembled)) " vs "
                      (str (len existing)) ")")
       (let* ((raw-forms (xa-std-parse-lisp assembled))
@@ -2224,9 +2225,13 @@
                (cat "Phase 0 namespace violation: " (car bad-ns)))
               (t
                (let* ((tools-dir (if (xat-contains dir "/") (xat-path-join parent-dir "tools") "tools"))
-                      (entries (sys-readdir tools-dir)))
-                 (bind (sib-map fcnt)
+                      (entries (sys-readdir tools-dir))
+                      (render-dir (xat-path-join tools-dir "render"))
+                      (render-entries (sys-readdir render-dir)))
+                 (bind (sib-map0 fcnt0)
                    (xat-scan-siblings-loop tools-dir entries (map) 0)
+                 (bind (sib-map fcnt)
+                   (xat-scan-siblings-loop render-dir render-entries sib-map0 fcnt0)
                    (let* ((dups (xat-find-collisions-loop names sib-map nil))
                           (w12-sc (xat-phase0-wave12-selfcheck))
                           (t7-sc (xat-phase0-t7-selfcheck))
@@ -2260,10 +2265,10 @@
                           (print (cat "  [PASS] Phase 0 (" (str ms) " ms): "
                                                 (str ndefs) " defuns ("
                                                 (str (len assembled)) " B), "
-                                                "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
+                                                "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
-                                                (str fcnt) " tools/*.aln files)"))
-                          nil))))))))))))))))))
+                                                (str fcnt) " tools/*.aln + tools/render/*.aln files)"))
+                          nil)))))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 4: Phase 1 -- Direct IR Opcodes (0..75), GAS & Direct ELF64 Encoders,
@@ -13912,7 +13917,7 @@
 ;; ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 ;; since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 ;; must all accept it: a builtin that is missing from one of them fails this test.
-;; Scan `xa_comp_analysis.aln` for every non-internal builtin name in `xa-builtin-info*`.
+;; Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 (def xat-p19-collect-names (txt pos lim acc)
   (let ((p (string-find txt "(equal name \"" pos)))
     (if (or (fx< p 0) (fx>= p lim))
@@ -13985,7 +13990,7 @@
 ;; Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 (def xat-p19-builtin-parity (cfg cli-bin comp td) (!fs !exec)
   (let* ((dir (get cfg "dir"))
-         (anal (read-file (xat-path-join dir "xa_comp_analysis.aln")))
+         (anal (read-file (xat-path-join dir "xa_comp_mac.aln")))
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
