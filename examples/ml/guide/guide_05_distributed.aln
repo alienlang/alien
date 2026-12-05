@@ -13,11 +13,14 @@
     (cdr res)
     (error (cat label ": " (format-sexp res)))))
 
-;; Reads a CLI flag value (--flag val) from args, or returns default-val.
-(def cli-get (args flag default-val)
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str) (default-val str)) -> str
   (cond
-    ((or (null args) (null (cdr args))) default-val)
-    ((equal (car args) flag) (car (cdr args)))
+    ((null args) default-val)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
     (t (cli-get (cdr args) flag default-val))))
 
 ;; Generates n deterministic f32 values starting at base with step stride.

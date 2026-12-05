@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R17 alien-verify --equiv-orig trap model, accepted side: each orig/opt pair performs the same runtime checks
+;; (reordered comparisons, a return guard implied by a range, the same call/ctor/updater/unvalidated add, a recomputed
+;; add, case-of-known-constructor, a generic-field round trip), so on valid and forged inputs both sides agree.
+(data Sm (S0) (S1 (v i64)))
+(struct bx (a i64) (s str))
+(struct (G a) (v a))
+;; Identity behind an opaque call so forged inputs reach the typed entry guards unchanged.
+(def- id (q) q)
+;; Reads an unvalidated vector element and traps unless it is an integer.
+(def h ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))
+;; Original with short-circuit comparisons in one order.
+(def a1 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (< e 5) (> e 0)) (+ e 1) 0)))
+;; Optimized form of a1 with the comparisons swapped.
+(def b1 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ 1 e) 0)))
+;; Original returning the element itself through the i64 return guard.
+(def a2 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) e 0)))
+;; Optimized form of a2 returning a validated copy.
+(def b2 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ e 0) 0)))
+;; Original calling h then adding zero.
+(def a3 ((v (vec i64))) -> i64 (+ (h v) 0))
+;; Optimized form of a3.
+(def b3 ((v (vec i64))) -> i64 (h v))
+;; Original building an ADT value from the element.
+(def a4 ((v (vec i64))) -> Sm (S1 (vec-get-or v 0 0)))
+;; Optimized form of a4 through a let.
+(def b4 ((v (vec i64))) -> Sm (let ((e (vec-get-or v 0 0))) (S1 e)))
+;; Original updating a struct with the element.
+(def a5 ((v (vec i64)) (p bx)) -> bx (bx-with-a p (vec-get-or v 0 0)))
+;; Optimized form of a5 through a let.
+(def b5 ((v (vec i64)) (p bx)) -> bx (let ((e (vec-get-or v 0 0))) (bx-with-a p e)))
+;; Original doubling a residue of an add of two unvalidated elements.
+(def a6 ((v (vec i64))) -> i64 (* 2 (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9)))
+;; Optimized form of a6 adding the residue to itself.
+(def b6 ((v (vec i64))) -> i64 (let ((m (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9))) (+ m m)))
+;; Original matching a freshly built constructor.
+(def a7 ((x i64)) -> i64 (requires (< x 100)) (match (S1 (+ x 1)) ((S1 q) (+ q 0)) ((S0) 0)))
+;; Optimized form of a7 after case-of-known-constructor.
+(def b7 ((x i64)) -> i64 (requires (< x 100)) (+ (+ x 1) 0))
+;; Original reading back a generic struct field.
+(def a8 ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G (+ x 1))) 0))
+;; Optimized form of a8.
+(def b8 ((x i64)) -> i64 (requires (< x 100)) (+ x 1))
+;; Read back the S1 payload through the i64 return guard (-1 for S0).
+(def pay ((m Sm)) -> i64 (match m ((S1 q) q) ((S0) -1)))
+;; Run a thunk and keep its value, or the tag err when it traps (trap messages differ between backends).
+(def run ((f (fn () any))) !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) 'err)))
+;; Each pair on a valid then a forged input: orig and opt results side by side.
+(def main () !try
+  (let ((ok3 (id (vec 3 4)))
+        (fv (id (vec (id 1.5) (id 2.5))))
+        (bv (id (vec (id 4611686018427387904) 1)))
+        (gp (make-bx 1 "k")))
+    (list (list (run (lambda () (a1 ok3))) (run (lambda () (b1 ok3))) (run (lambda () (a1 fv))) (run (lambda () (b1 fv))))
+          (list (run (lambda () (a2 ok3))) (run (lambda () (b2 ok3))) (run (lambda () (a2 bv))) (run (lambda () (b2 bv))))
+          (list (run (lambda () (a3 ok3))) (run (lambda () (b3 ok3))) (run (lambda () (a3 fv))) (run (lambda () (b3 fv))))
+          (list (run (lambda () (pay (a4 ok3)))) (run (lambda () (pay (b4 ok3)))) (run (lambda () (a4 fv))) (run (lambda () (b4 fv))))
+          (list (run (lambda () (bx-a (a5 ok3 gp)))) (run (lambda () (bx-a (b5 ok3 gp)))) (run (lambda () (a5 fv gp))) (run (lambda () (b5 fv gp))))
+          (list (run (lambda () (a6 ok3))) (run (lambda () (b6 ok3))) (run (lambda () (a6 fv))) (run (lambda () (b6 fv))))
+          (list (a7 5) (b7 5) (a8 5) (b8 5)))))

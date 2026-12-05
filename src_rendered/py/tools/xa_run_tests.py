@@ -2326,9 +2326,9 @@ def xrt_run_examples_work(st, cfg, work, jobs):
     script_path = cfg.get("script-path")
     env_s = [cons("PATH", script_path)]
     ex_jobs = [
-        xrt_cmd_job("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
-        xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, need_cd, script_path, work])
     ]

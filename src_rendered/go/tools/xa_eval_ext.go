@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1093 fns, 0 structs | 145 effectful]
+// [Alien pure view (go) | 1096 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -9630,18 +9630,59 @@ func xaeMapDelEq(m any, k any, plain bool) any {
 	}
 }
 
-// Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-func xaePushEqMap(ma map[any]any, mb map[any]any, ks []any, nd int64, stk []any, plain bool) any {
+// Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
+// (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
+func xaeEqualMapGet(mb map[any]any, k any, plain bool) any {
+	v := func() any { if alTruthy(plain) { return alMapGetOr(mb, k, xaeUnboundSentinel) }; return xaeMapGetEq(mb, k, xaeUnboundSentinel, nil) }()
+	if alEq(v, xaeUnboundSentinel) {
+		return nil
+	} else {
+		return []any{v}
+	}
+}
+
+// Orders map keys scalar-first (their lookups never reach the depth cap), then compound, so xae-equal-map-entries
+// settles every scalar-keyed entry before a compound key lookup that might raise.
+func xaeEqualMapKeyOrder(ks []any, sc []any, cp []any) []any {
 	if (ks == nil) {
-		return alCons(true, stk)
+		return append(reverse(sc), reverse(cp))
+	} else if (pairp(alHead(ks)) || vecp(alHead(ks)) || mapp(alHead(ks))) {
+		return xaeEqualMapKeyOrder(alTail(ks), sc, alCons(alHead(ks), cp))
+	} else {
+		return xaeEqualMapKeyOrder(alTail(ks), alCons(alHead(ks), sc), cp)
+	}
+}
+
+// Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+// nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
+// nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
+func xaeEqualMapEntries(ma map[any]any, mb map[any]any, ks []any, nd int64, undec bool, okSelf []any, okCnt int64, plain bool) (any, any, any) {
+	if (ks == nil) {
+		return func() any { if alTruthy(undec) { return alSym("undec") }; return true }(), okSelf, okCnt
 	} else {
 		k := alHead(ks)
-		vb := func() any { if alTruthy(plain) { return alMapGetOr(mb, k, xaeUnboundSentinel) }; return xaeMapGetEq(mb, k, xaeUnboundSentinel, nil) }()
-		if alEq(vb, xaeUnboundSentinel) {
-			return nil
+		hit := xaeEqualMapGet(mb, k, plain)
+		if (hit == nil) {
+			return nil, okSelf, okCnt
 		} else {
-			return xaePushEqMap(ma, mb, alTail(ks), nd, alCons(alCons(nd, alCons(alGet(ma, k), vb)), stk), plain)
+			r, ok2, cnt2 := xaeEqualLoop([]any{alCons(nd, alCons(alGet(ma, k), alHead(hit)))}, okSelf, okCnt, true, plain)
+			if (r == nil) {
+				return nil, ok2, cnt2
+			} else if alEq(r, true) {
+				return xaeEqualMapEntries(ma, mb, alTail(ks), nd, undec, ok2, cnt2, plain)
+			} else {
+				return xaeEqualMapEntries(ma, mb, alTail(ks), nd, true, ok2, cnt2, plain)
+			}
 		}
+	}
+}
+
+// Resolves a depth-cap hit while expanding a container in xae-equal-loop: 'undec in probe mode, else the AOT error.
+func xaeEqualDepthHit(probe bool) any {
+	if alTruthy(probe) {
+		return alSym("undec")
+	} else {
+		return xaeRaise("Maximum recursion depth exceeded")
 	}
 }
 
@@ -9656,72 +9697,106 @@ func xaeMemq(x any, xs []any) bool {
 	}
 }
 
-// Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
-// IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-func xaeEqualLoop(stk []any, okSelf []any, okCnt int64, plain bool) bool {
+// Iteratively compares depth-tagged pairs on stk like AOT rt_w1d_eq_rec (IEEE NaN != NaN, raw-struct vs boxed-vec
+// equality): identical operands are equal iff NaN-free (depth-unlimited DAG-safe xae-has-nan-p, memoized for up to
+// 1024 objects in ok-self), and only expanding a non-identical container (pair, non-empty vec or map, raw struct) at
+// depth 512 or deeper hits the cap. Returns (values res ok-self ok-cnt) with res t, nil, or 'undec in probe mode.
+func xaeEqualLoop(stk []any, okSelf []any, okCnt int64, probe bool, plain bool) (any, any, any) {
 	if (stk == nil) {
-		return true
+		return true, okSelf, okCnt
 	} else {
 		ent := alHead(stk)
 		rem := alTail(stk)
 		d := alHead(ent)
 		p := alTail(ent)
-		if (d < 0) {
-			if (okCnt < 1024) {
-				return xaeEqualLoop(rem, alCons(p, okSelf), alWrap((okCnt + 1)), plain)
+		a := alHead(p)
+		b := alTail(p)
+		if (alEq(a, b) && ((a == nil) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
+			return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
+		} else if alEq(a, b) {
+			if alTruthy(xaeMemq(a, okSelf)) {
+				return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
+			} else if alTruthy(xaeHasNanP(a)) {
+				return nil, okSelf, okCnt
+			} else if (okCnt < 1024) {
+				return xaeEqualLoop(rem, alCons(a, okSelf), alWrap((okCnt + 1)), probe, plain)
 			} else {
-				return xaeEqualLoop(rem, okSelf, okCnt, plain)
+				return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
 			}
-		} else if (d > 512) {
-			return xaeRaise("Maximum recursion depth exceeded")
-		} else {
-			a := alHead(p)
-			b := alTail(p)
-			if (alEq(a, b) && ((a == nil) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
-				return xaeEqualLoop(rem, okSelf, okCnt, plain)
-			} else if (alEq(a, b) && alTruthy(xaeMemq(a, okSelf))) {
-				return xaeEqualLoop(rem, okSelf, okCnt, plain)
+		} else if (alTruthy(xaeNanMapP(a)) || alTruthy(xaeNanMapP(b))) {
+			if ((d >= 512) &&
+				alTruthy(xaeMapp(a)) &&
+				alTruthy(xaeMapp(b)) &&
+				(xaeMapLenVal(a) == xaeMapLenVal(b))) {
+				return xaeEqualDepthHit(probe), okSelf, okCnt
 			} else {
-				aa := func() any { if alTruthy(xaeRawStructP(a)) { return xaeRawStructInner(a) }; return a }()
-				bb := func() any { if alTruthy(xaeRawStructP(b)) { return xaeRawStructInner(b) }; return b }()
-				rem2 := func() any { if alEq(a, b) { return alCons(alCons(-1, a), rem) }; return rem }()
-				if (alTruthy(xaeNanMapP(a)) || alTruthy(xaeNanMapP(b))) {
-					return nil
-				} else if (pairp(aa) && pairp(bb)) {
-					nd := alWrap((d + 1))
+				return nil, okSelf, okCnt
+			}
+		} else {
+			aa := func() any { if alTruthy(xaeRawStructP(a)) { return xaeRawStructInner(a) }; return a }()
+			bb := func() any { if alTruthy(xaeRawStructP(b)) { return xaeRawStructInner(b) }; return b }()
+			if (alTruthy(xaeRawStructP(a)) &&
+				alTruthy(xaeRawStructP(b)) &&
+				(!(alEq(xaeRawStructRkind(a), xaeRawStructRkind(b))))) {
+				return nil, okSelf, okCnt
+			} else if (pairp(aa) && pairp(bb)) {
+				if (d >= 512) {
+					return xaeEqualDepthHit(probe), okSelf, okCnt
+				} else {
 					return xaeEqualLoop(
-						alCons(alCons(nd, alCons(alHead(aa), alHead(bb))), alCons(alCons(d, alCons(alTail(aa), alTail(bb))), rem2)),
+						alCons(alCons(alWrap((d + 1)), alCons(alHead(aa), alHead(bb))), alCons(alCons(d, alCons(alTail(aa), alTail(bb))), rem)),
 						okSelf,
 						okCnt,
+						probe,
 						plain,
 					)
-				} else if (vecp(aa) && vecp(bb)) {
-					if (alLen(aa) == alLen(bb)) {
-						return xaeEqualLoop(
-							xaePushEqVec(aa, bb, alWrap((alLen(aa) - 1)), alWrap((d + 1)), rem2),
-							okSelf,
-							okCnt,
-							plain,
-						)
-					} else {
-						panic("non-exhaustive")
-					}
-				} else if (mapp(aa) && mapp(bb)) {
-					if (alLen(aa) == alLen(bb)) {
-						pushed := xaePushEqMap(aa, bb, mapKeys(aa), alWrap((d + 1)), rem2, plain)
-						if alTruthy(pushed) {
-							return xaeEqualLoop(alTail(pushed), okSelf, okCnt, plain)
-						} else {
-							panic("non-exhaustive")
-						}
-					} else {
-						panic("non-exhaustive")
-					}
-				} else if alEqual(aa, bb) {
-					return xaeEqualLoop(rem, okSelf, okCnt, plain)
-				} else {
-					return nil
 				}
+			} else if (vecp(aa) && vecp(bb)) {
+				if (!(alLen(aa) == alLen(bb))) {
+					return nil, okSelf, okCnt
+				} else if (alLen(aa) == 0) {
+					return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
+				} else if (d >= 512) {
+					return xaeEqualDepthHit(probe), okSelf, okCnt
+				} else {
+					return xaeEqualLoop(
+						xaePushEqVec(aa, bb, alWrap((alLen(aa) - 1)), alWrap((d + 1)), rem),
+						okSelf,
+						okCnt,
+						probe,
+						plain,
+					)
+				}
+			} else if (mapp(aa) && mapp(bb)) {
+				if (!(alLen(aa) == alLen(bb))) {
+					return nil, okSelf, okCnt
+				} else if (alLen(aa) == 0) {
+					return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
+				} else if (d >= 512) {
+					return xaeEqualDepthHit(probe), okSelf, okCnt
+				} else {
+					r, ok2, cnt2 := xaeEqualMapEntries(
+	aa,
+	bb,
+	xaeEqualMapKeyOrder(mapKeys(aa), nil, nil),
+	alWrap((d + 1)),
+	nil,
+	okSelf,
+	okCnt,
+	plain,
+)
+					if (r == nil) {
+						return nil, ok2, cnt2
+					} else if alEq(r, true) {
+						return xaeEqualLoop(rem, ok2, cnt2, probe, plain)
+					} else {
+						return xaeEqualDepthHit(probe), ok2, cnt2
+					}
+				}
+			} else if alEqual(aa, bb) {
+				return xaeEqualLoop(rem, okSelf, okCnt, probe, plain)
+			} else {
+				return nil, okSelf, okCnt
 			}
 		}
 	}
@@ -9731,13 +9806,16 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64, plain bool) bool {
 // local
 func xaeEqualMode(a any, b any, plain bool) bool {
 	if (pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b)) {
-		return xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0, plain)
+		r, _ok, _cnt := xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0, nil, plain)
+		return alEq(r, true)
 	} else {
 		return alEqual(a, b)
 	}
 }
 
-// Structural equality uses the conservative raw-struct path when no program provenance is available.
+// Structural equality matching AOT semantics (512-level container cap, identical operands NaN-checked at any depth,
+// order-independent map entries, raw-struct vs boxed-vec parity); uses the conservative raw-struct path when no
+// program provenance is available.
 func xaeEqual(a any, b any) bool {
 	return xaeEqualMode(a, b, nil)
 }

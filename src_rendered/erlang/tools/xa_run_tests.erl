@@ -2962,7 +2962,7 @@ xrt_run_examples_work(St, Cfg, Work, Jobs) ->
         xrt_cmd_job(
             "example: hello_pure.aln",
             "",
-            ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"],
+            ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"],
             EnvS,
             Wd,
             nil
@@ -2978,7 +2978,7 @@ xrt_run_examples_work(St, Cfg, Work, Jobs) ->
         xrt_cmd_job(
             "example: multicore_actors.aln",
             "",
-            ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"],
+            ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"],
             EnvS,
             Wd,
             nil

@@ -5,6 +5,8 @@
 ;;; and SASS instruction profiles (HMMA, LDGSTS, FFMA, LDS, STS, SHFL), computes exact
 ;;; analytical sm_80 (A100) / sm_90 (H100) active warp occupancy, filters spills & bank
 ;;; conflicts, ranks candidates, and provides a clean hook for live GPU cuEventElapsedTime.
+;;; ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override tool discovery (with the same ownership and permission
+;;; checks as PATH and CUDA_HOME); a failed live timing rejects the candidate instead of scoring it.
 
 (module exp.ml.triton_autotune
   (import exp.str :as strx)
@@ -276,15 +278,17 @@
   ;; Exact Analytical SM Occupancy Model (sm_80 A100 & sm_90 H100)
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes exact active blocks/SM, active warps/SM, and warp occupancy for sm_80 or sm_90
-  ;; using exact 4-subpartition register file granularity (16384 regs per subpartition).
+  ;; Computes exact active blocks/SM, active warps/SM, and warp occupancy for sm_80 or sm_90 using
+  ;; 4-subpartition register granularity (16384 regs per subpartition), the 1 KB per-block shared memory
+  ;; the driver reserves on sm_80+, and the per-block shared memory limit (163 KB / 227 KB).
   (def compute-sm-occupancy ((arch sym) (threads-per-block i64) (regs-per-thread i64) (smem-bytes i64)) -> OccupancyInfo
     (let* ((max-warps-sm 64)
-           (max-smem-sm (if (eq arch 'sm_90) 233472 167936)))
+           (max-smem-sm (if (eq arch 'sm_90) 233472 167936))
+           (max-smem-blk (if (eq arch 'sm_90) 232448 166912)))
       (if (or (not (or (eq arch 'sm_80) (eq arch 'sm_90)))
               (fx> threads-per-block 1024) (fx<= threads-per-block 0)
               (fx< regs-per-thread 0) (fx> regs-per-thread 255)
-              (fx< smem-bytes 0) (fx> smem-bytes max-smem-sm))
+              (fx< smem-bytes 0) (fx> smem-bytes max-smem-blk))
         (make-occupancyinfo 0 0 max-warps-sm 0.0)
         (let* ((regs-per-subp 16384)
                (num-subp 4)
@@ -300,10 +304,8 @@
                                  (fx/ regs-per-subp regs-per-warp)
                                  0))
                (blk-by-regs (fx/ (fx* warps-per-subp num-subp) warps-per-blk))
-               (smem-aligned (align-up smem-bytes smem-gran))
-               (blk-by-smem (if (fx<= smem-aligned 0)
-                              max-blocks-sm
-                              (fx/ max-smem-sm smem-aligned)))
+               (smem-aligned (align-up (fx+ smem-bytes 1024) smem-gran))
+               (blk-by-smem (fx/ max-smem-sm smem-aligned))
                (active-blks (min-i64 max-blocks-sm
                                      (min-i64 blk-by-warps (min-i64 blk-by-regs blk-by-smem))))
                (active-warps (fx* active-blks warps-per-blk))
@@ -372,17 +374,40 @@
       (trusted-cuda-tool-path (sh/path-join (sh/path-join root "bin") tool-name))
       nil))
 
-  ;; Applies the same trust checks to PATH hits, CUDA_HOME, and the system installation.
+  ;; Returns the non-empty ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override for tool-name, or nil.
+  (def- cuda-tool-override ((tool-name str)) -> any !exec
+    (let* ((var (cond
+                  ((equal tool-name "ptxas") "ALIEN_ML_PTXAS")
+                  ((equal tool-name "nvdisasm") "ALIEN_ML_NVDISASM")
+                  (t nil)))
+           (v (if (null var) nil (sh/getenv var))))
+      (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+  ;; Applies the same trust checks to an ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, PATH hits, CUDA_HOME,
+  ;; and the system installation. A set override wins and yields nil unless it names a trusted absolute
+  ;; executable (never a silent fallback); nvdisasm then prefers the trusted sibling of an overriding ptxas.
   (def resolve-cuda-tool ((tool-name str)) -> any (!fs-ro !exec)
-    (if (not (cuda-tool-name-p tool-name))
-      nil
-      (let* ((hit (sh/which tool-name))
-             (trusted (if (stringp hit) (trusted-cuda-tool-path hit) nil)))
-        (if (not (null trusted))
-          trusted
-          (let* ((home (sh/getenv "CUDA_HOME"))
-                 (env-hit (if (stringp home) (resolve-cuda-tool-in-root tool-name home) nil)))
-            (if (null env-hit) (resolve-cuda-tool-in-root tool-name "/usr/local/cuda") env-hit))))))
+    (let ((override (if (cuda-tool-name-p tool-name) (cuda-tool-override tool-name) nil))
+          (ptxas-ovr (cuda-tool-override "ptxas")))
+      (cond
+        ((not (cuda-tool-name-p tool-name)) nil)
+        ((not (null override)) (trusted-cuda-tool-path override))
+        (t
+         (let* ((ptxas-dir (if (and (equal tool-name "nvdisasm") (not (null ptxas-ovr)))
+                             (let ((tp (trusted-cuda-tool-path ptxas-ovr)))
+                               (if (null tp) nil (sh/dirname tp)))
+                             nil))
+                (sib (if (null ptxas-dir) nil (trusted-cuda-tool-path (sh/path-join ptxas-dir tool-name))))
+                (hit (if (null sib) (sh/which tool-name) nil))
+                (trusted (cond
+                           ((not (null sib)) sib)
+                           ((stringp hit) (trusted-cuda-tool-path hit))
+                           (t nil))))
+           (if (not (null trusted))
+             trusted
+             (let* ((home (sh/getenv "CUDA_HOME"))
+                    (env-hit (if (stringp home) (resolve-cuda-tool-in-root tool-name home) nil)))
+               (if (null env-hit) (resolve-cuda-tool-in-root tool-name "/usr/local/cuda") env-hit))))))))
 
   ;; Compiles and probes one kernel in an already-private directory, passing paths as argv.
   (def- measure-ptxas-in-dir ((ptxas-bin str) (nvdisasm-bin any) (dir str)
@@ -506,12 +531,18 @@
                               ((fx> bc-after 1) (cat "bank_conflicts=" (str bc-after) "x"))
                               ((fx<= (occupancyinfo-active-blocks occ) 0) "zero_occupancy")
                               (t "")))
-                       (valid-p (equal rej ""))
-                       (live-ms (if (and valid-p (not (null bench-fn)))
+                       (static-ok (equal rej ""))
+                       (live-ms (if (and static-ok (not (null bench-fn)))
                                   (funcall bench-fn k cfg)
                                   0.0))
+                       ;; With a live benchmark every valid candidate must be timed, so scores never mix
+                       ;; 1000/ms with the analytical heuristic (a failed timing would otherwise win).
+                       (live-bad (and static-ok (not (null bench-fn))
+                                      (not (and (f64> live-ms 0.0) (f64< live-ms 1.0e300)))))
+                       (valid-p (and static-ok (not live-bad)))
+                       (rej2 (if live-bad (cat "live_bench_failed(ms=" (str live-ms) ")") rej))
                        (sc (if valid-p (score-candidate occ ai rep sstats live-ms) 0.0)))
-                  (make-autotunecandidate label cfg arch rep pstats sstats occ ai sc valid-p rej live-ms)))))))))
+                  (make-autotunecandidate label cfg arch rep pstats sstats occ ai sc valid-p rej2 live-ms)))))))))
 
   ;; Evaluates a list of (label . TileOptConfig) candidates in sequence.
   (def- (eval-candidates-loop !e) ((spec tr/TileSpec) (cands (list any)) (arch sym)
@@ -546,26 +577,47 @@
       (cons "32x16x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 16 16 4 2 1 t   t 1))
       (cons "32x32x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 32 16 4 2 1 t   t 1))))
 
+  ;; Returns t iff every candidate-grid entry is a (label-string . TileOptConfig) pair.
+  (def- grid-entries-ok-p ((xs any)) -> bool
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      ((and (pairp (car xs)) (stringp (car (car xs))) (tr/tileoptconfig-p (cdr (car xs))))
+       (grid-entries-ok-p (cdr xs)))
+      (t nil)))
+
   ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning with an optional live GPU benchmark hook.
+  ;; An unusable ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, a missing tmpdir, or a malformed grid is an error.
   (def (autotune-tile-kernel-live !e) ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym)
                                        (tmpdir str)
                                        (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
     -> (pair sym any) (!fs !fs-ro !exec !e)
     (let ((ptxas-bin (resolve-cuda-tool "ptxas"))
-          (nvdisasm-bin (resolve-cuda-tool "nvdisasm")))
-      (if (null ptxas-bin)
-        (err "autotune-tile-kernel: ptxas not found in PATH, CUDA_HOME/bin, or /usr/local/cuda/bin")
-        (let* ((evaled (eval-candidates-loop spec candidate-grid arch ptxas-bin nvdisasm-bin tmpdir bench-fn nil))
-               (ranked (sort-candidates evaled nil))
-               (winner (first-valid-cand ranked)))
-          (ok (make-autotuneresult
-                (tr/tilespec-name spec)
-                arch
-                winner
-                evaled
-                ranked
-                ptxas-bin
-                (if (stringp nvdisasm-bin) nvdisasm-bin "")))))))
+          (nvdisasm-bin (resolve-cuda-tool "nvdisasm"))
+          (ptxas-ovr (cuda-tool-override "ptxas"))
+          (nvd-ovr (cuda-tool-override "nvdisasm")))
+      (cond
+        ((and (not (null ptxas-ovr)) (null ptxas-bin))
+         (err (cat "autotune-tile-kernel: ALIEN_ML_PTXAS does not name a trusted absolute executable ptxas: " ptxas-ovr)))
+        ((and (not (null nvd-ovr)) (null nvdisasm-bin))
+         (err (cat "autotune-tile-kernel: ALIEN_ML_NVDISASM does not name a trusted absolute executable nvdisasm: " nvd-ovr)))
+        ((null ptxas-bin)
+         (err "autotune-tile-kernel: ptxas not found in ALIEN_ML_PTXAS, PATH, CUDA_HOME/bin, or /usr/local/cuda/bin"))
+        ((not (sh/dir-p tmpdir)) (err (cat "autotune-tile-kernel: tmpdir is not a directory: " tmpdir)))
+        ((not (grid-entries-ok-p candidate-grid))
+         (err "autotune-tile-kernel: candidate-grid entries must be (label-string . TileOptConfig)"))
+        (t
+         (let* ((evaled (eval-candidates-loop spec candidate-grid arch ptxas-bin nvdisasm-bin tmpdir bench-fn nil))
+                (ranked (sort-candidates evaled nil))
+                (winner (first-valid-cand ranked)))
+           (ok (make-autotuneresult
+                 (tr/tilespec-name spec)
+                 arch
+                 winner
+                 evaled
+                 ranked
+                 ptxas-bin
+                 (if (stringp nvdisasm-bin) nvdisasm-bin ""))))))))
 
   ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning (analytical SM occupancy scoring).
   (def autotune-tile-kernel ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym) (tmpdir str))

@@ -38,11 +38,14 @@
        (if (< idx n64)
          (put! out idx (fma alpha (at x idx) (at y idx)))))))
 
-;; Selects "auto" (CUDA if present, else CPU) unless --backend <name> is passed on CLI.
-(def pick-backend (args)
+;; Defaults to auto (CUDA if present, else CPU); an explicit --backend requires a value.
+(def- pick-backend ((args (list str))) -> str
   (cond
-    ((or (null args) (null (cdr args))) "auto")
-    ((equal (car args) "--backend") (car (cdr args)))
+    ((null args) "auto")
+    ((equal (car args) "--backend")
+     (if (null (cdr args))
+       (error "Missing value for --backend")
+       (car (cdr args))))
     (t (pick-backend (cdr args)))))
 
 ;; Uploads inputs, launches the compiled kernel on sess, and downloads outputs.

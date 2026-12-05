@@ -16306,7 +16306,8 @@ function xaBeA64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null);
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
     const abnSuccs = abnEdgesM.get(i);
-    const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
+    const normSuccs = xaAirRaIsetFromList(xaAppendFast(head(hcaseRefs), head(trefs)));
+    const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
     const ceTargets = (
       (!((bodyFmask & 64n) === 0n))
@@ -16315,7 +16316,11 @@ function xaBeA64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     );
     const blkCatch = (al_truthy(handlerP) ? handlerP : ((!((allFmask & 192n) === 0n)) ? true : cretP));
     const blkSp = (al_truthy(blkCatch) ? blkCatch : al_bool((!((allFmask & 1n) === 0n))));
-    const mblk = xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets);
+    const mblk = (
+      (abnSuccs === null)
+        ? xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
+        : xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs)
+    );
     return xaBeA64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch));
   }
 }

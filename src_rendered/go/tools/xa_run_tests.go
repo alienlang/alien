@@ -3063,7 +3063,7 @@ func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 		xrtCmdJob(
 			"example: hello_pure.aln",
 			"",
-			[]any{"build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"},
+			[]any{"build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"},
 			envS,
 			wd,
 			nil,
@@ -3079,7 +3079,14 @@ func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 		xrtCmdJob(
 			"example: multicore_actors.aln",
 			"",
-			[]any{"build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"},
+			[]any{
+				"build/alien",
+				"--strict-types",
+				"--file",
+				"examples/multicore_actors.aln",
+				"--run",
+				"demo",
+			},
 			envS,
 			wd,
 			nil,

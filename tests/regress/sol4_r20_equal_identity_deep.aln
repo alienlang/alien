@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-4 R20: equal decides identical operands with the depth-unlimited, DAG-safe NaN scan at any nesting level, so
+;; (equal x x), member, assoc and map values sharing one 600-deep object compare without the 512-level cap. AOT always
+;; did; alien-eval expanded identical containers level by level and raised "Maximum recursion depth exceeded" instead.
+
+;; Builds an n-link car-nested chain around x.
+(def deepcar (n x) (if (<= n 0) x (deepcar (- n 1) (cons x nil))))
+
+;; Builds an n-level nest of one-element vectors around x.
+(def deepvec (n x) (if (<= n 0) x (deepvec (- n 1) (vec x))))
+
+;; Runs thunk f, reducing an error to the symbol err so every runtime prints the same line.
+(def tr (f) !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) 'err)))
+
+;; Identity comparisons through shared 600-deep structure (a NaN inside makes the shared object unequal to itself),
+;; then two distinct deep copies, which still hit the cap.
+(def main () !try
+  (let ((x (deepcar 600 1))
+        (v (deepvec 600 "s"))
+        (n (deepcar 600 (/ 0.0 0.0))))
+    (list (tr (lambda () (equal x x)))
+          (tr (lambda () (equal v v)))
+          (tr (lambda () (equal n n)))
+          (tr (lambda () (equal (list 1 x) (list 1 x))))
+          (tr (lambda () (equal (vec x v) (vec x v))))
+          (tr (lambda () (equal (cons x x) (cons x x))))
+          (tr (lambda () (equal (list n) (list n))))
+          (tr (lambda () (not (null (member x (list 1 x))))))
+          (tr (lambda () (cdr (assoc x (list (cons 0 1) (cons x 7))))))
+          (tr (lambda () (equal (put (map) 'k x) (put (map) 'k x))))
+          (tr (lambda () (let ((m (put (map) 'k v))) (equal m m))))
+          (tr (lambda () (get (put (map) x 'a) x)))
+          (tr (lambda () (equal (list x) (list (deepcar 600 1))))))))

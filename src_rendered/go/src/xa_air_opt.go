@@ -1315,25 +1315,29 @@ func xaAirOptDenseCap() int64 {
 // Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 // local
 func xaAirOptRpoDense(blocks any, blkidx any, scanInstsP any, succs any) any {
-	s0 := xaAirOptSuccsAt(succs, 0, blocks, blkidx, scanInstsP)
 	nb := alLen(blocks)
-	if (s0 == nil) {
-		return []any{0}
-	} else if (nb <= xaAirOptDenseCap()) {
-		return xaAirOptRpoDfsDense(
-			0,
-			s0,
-			nil,
-			i64VecSet(i64VecMake(nb, 0), 0, 1),
-			nil,
-			blocks,
-			blkidx,
-			scanInstsP,
-			succs,
-		)
+	if (nb <= 0) {
+		return nil
 	} else {
-		sm := func() any { if (succs == nil) { return xaAirOptRpoSuccs(blocks, 1, nb, blkidx, scanInstsP, alPut(map[any]any{}, 0, s0)) }; return succs }()
-		return xaAirVDfsRpoLoop([]any{alCons(0, s0)}, alPut(map[any]any{}, 0, true), nil, sm)
+		s0 := xaAirOptSuccsAt(succs, 0, blocks, blkidx, scanInstsP)
+		if (s0 == nil) {
+			return []any{0}
+		} else if (nb <= xaAirOptDenseCap()) {
+			return xaAirOptRpoDfsDense(
+				0,
+				s0,
+				nil,
+				i64VecSet(i64VecMake(nb, 0), 0, 1),
+				nil,
+				blocks,
+				blkidx,
+				scanInstsP,
+				succs,
+			)
+		} else {
+			sm := func() any { if (succs == nil) { return xaAirOptRpoSuccs(blocks, 1, nb, blkidx, scanInstsP, alPut(map[any]any{}, 0, s0)) }; return succs }()
+			return xaAirVDfsRpoLoop([]any{alCons(0, s0)}, alPut(map[any]any{}, 0, true), nil, sm)
+		}
 	}
 }
 
@@ -16052,6 +16056,13 @@ func xaAirOptSelftest() any {
 		xaAirOptStCheck(
 			((!(alHead(effV) == nil)) && (!(fnEffUnpriv == nil)) && (xaAirFnEffects(fnEffUnpriv) == 127)),
 			"l-unpriv-callrt-no-eff-forge",
+		),
+		xaAirOptStCheck(
+			func() any {
+				er := xaAirOptBlksRpoOpt([]any{}, nil, nil)
+				return ((alHead(er) == nil) && (alLen(alTail(er)) == 0))
+			}(),
+			"rpo-empty-blocks",
 		),
 	}
 	fails := xaAirOptStCollectFails(checks, nil)

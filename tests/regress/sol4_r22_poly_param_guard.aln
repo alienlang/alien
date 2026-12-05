@@ -1,0 +1,43 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R22 (rev-1 R34 HIGH-1) runtime witnesses: a polymorphic parameter with a concrete outer type ((list a), (G a),
+;; (vec a), (map k v), (pair a b), (fn (a) b)) still gets a runtime entry guard on that outer type, so each h-* below
+;; traps on a forged argument while the bare type-parameter h-any never checks. The old alien-verify skipped its contract
+;; guard check on such parameters, so r1/r2/r4 verified although the calls in their requires (which never run, so r1/r2/r4
+;; still return 0) would trap; it now rejects them fail-closed and still accepts h-any.
+(struct (G a) (v a) (n i64))
+;; Guarded on (list a): traps unless the argument is a list.
+(def (h-list a) ((xs (list a))) -> i64 0)
+;; Guarded on (G a): traps unless the argument is a G struct.
+(def (h-g a) ((g (G a))) -> i64 0)
+;; Guarded on (vec a): traps unless the argument is a vector.
+(def (h-vec a) ((v (vec a))) -> i64 0)
+;; Guarded on (map k v): traps unless the argument is a map.
+(def (h-map k v) ((m (map k v))) -> i64 0)
+;; Guarded on (pair a b): traps unless the argument is a pair.
+(def (h-pair a b) ((p (pair a b))) -> i64 0)
+;; Guarded on (fn (a) b): traps unless the argument is a function.
+(def (h-fn a b) ((f (fn (a) b))) -> i64 0)
+;; A bare type parameter: no entry guard.
+(def (h-any a) ((x a)) -> i64 0)
+;; Contracts the old verifier accepted: each calls a guarded polymorphic function on an unvalidated element.
+(def r1 ((v (vec (list i64)))) -> i64 (requires (= (h-list (vec-get-or v 0 nil)) 0)) 0)
+;; As r1 for a generic struct parameter.
+(def r2 ((v (vec (G i64)))) -> i64 (requires (= (h-g (vec-get-or v 0 (make-G 1 2))) 0)) 0)
+;; As r1 for a vector parameter.
+(def r4 ((xs (list (vec i64))) (d (vec i64))) -> i64 (requires (= (h-vec (list-head-or xs d)) 0)) 0)
+;; Identity behind an opaque call so forged inputs reach the typed entry guards unchanged.
+(def- id (q) q)
+;; Run a thunk and keep only its outcome tag (ok or err), since trap messages differ between backends.
+(def tag ((th (fn () any))) !try (at (xa-try th) 0))
+;; (h-list h-g h-vec h-map h-pair h-fn on forged values, h-any on a float, then r1 r2 r4 on forged elements).
+(def main () !try
+  (let ((fv (id (vec (id 1.5))))
+        (nv (id (vec (id (vec 1))))))
+    (list (tag (lambda () (h-list fv)))
+          (tag (lambda () (h-g fv)))
+          (tag (lambda () (h-vec (id (list 1)))))
+          (tag (lambda () (h-map (id 5))))
+          (tag (lambda () (h-pair (id 5))))
+          (tag (lambda () (h-fn (id 5))))
+          (tag (lambda () (h-any (id 1.5))))
+          (r1 nv) (r2 nv) (r4 (id (list (id (list 1)))) (vec 2)))))
