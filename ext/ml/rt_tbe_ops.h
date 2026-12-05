@@ -136,6 +136,21 @@ static void rt_tbe_scratch_free(RtState *st) {
     st->tbe_scratch = NULL;
 }
 
+static size_t rt_tbe_scratch_bytes(const RtState *st) {
+    if (!st || !st->tbe_scratch) return 0;
+    const RtTbeScratch *sc = (const RtTbeScratch *)st->tbe_scratch;
+    size_t total = sizeof(RtTbeScratch);
+    total += sc->t_cap * (4 * sizeof(int64_t) + sizeof(int));
+    for (int r = 0; r < RT_POOL_MAX_THREADS; ++r) {
+        const RtTbeThreadArena *ta = &sc->thr[r];
+        total += ta->ht_cap * 2 * sizeof(int64_t);
+        total += ta->active_rows_cap * sizeof(int64_t);
+        total += ta->active_grads_cap * sizeof(float);
+        total += ta->wf32_cap * sizeof(float);
+    }
+    return total;
+}
+
 static RtTbeScratch *rt_tbe_scratch_get(RtState *st) {
     if (!st->tbe_scratch) {
         st->tbe_scratch = calloc(1, sizeof(RtTbeScratch));

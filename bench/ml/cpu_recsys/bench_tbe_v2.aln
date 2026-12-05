@@ -2,10 +2,10 @@
 ;;; bench/ml/cpu_recsys/bench_tbe_v2.aln -- Interleaved A/B/C CPU benchmarks for TBE v2 + fused DLRM dot interaction
 ;;;
 ;;; Measures (median / p10 / p90, matched threads, single-loop interleaved, with live parity checks):
-;;;   1. Multi-GB (8.65 GB) 26-table x 1.3M rows x D=64 non-constant Zipf TBE_FWD
+;;;   1. Multi-GB (8.12 GB) 26-table x 1.22M rows x D=64 non-constant Zipf TBE_FWD
 ;;;      (NEW f32 / NEW bf16 / BASE 8c418d1e f32 / PyTorch 2.5.1) and
 ;;;      Parallel Deterministic TBE_BWD_ADAGRAD (NEW PF=12+arena / NEW PF=0+arena / BASE parallel+malloc)
-;;;   2. Small L2-resident (213 KB) 26-table TBE_FWD (zero regression vs BASE)
+;;;   2. Small L2-resident (213 KB) 26-table TBE_FWD (150 interleaved reps, zero regression vs BASE)
 ;;;   3. End-to-end 26-table DLRM Inference & Train Step at B in {20, 256, 2048}:
 ;;;      dlrm-forward-tbe (TBE + INTERACT_DOT_FWD/BWD + PLAN_RUN) vs dlrm-forward-csr vs PyTorch 2.5.1
 ;;;      using identical exported weights, biases, dense inputs, labels, and Zipf indices.
@@ -206,7 +206,7 @@
       t)))
 
 ;; ---------------------------------------------------------------------------
-;; Bench 1: Multi-GB (8.65 GB) TBE_FWD (NEW f32/bf16 vs BASE vs PyTorch) & Parallel BWD
+;; Bench 1: Multi-GB (8.12 GB) TBE_FWD (NEW f32/bf16 vs BASE vs PyTorch) & Parallel BWD
 ;; ---------------------------------------------------------------------------
 
 ;; Tiles a [pat-rows, d] f32 pattern handle reps-pat times into [reps-pat*pat-rows, d] via COPY_STRIDED.
@@ -218,6 +218,14 @@
                                  (list 0 d 1)
                                  total 0
                                  (list (fx* pat-rows d) d 1)))))
+
+;; Downloads a contiguous 1D slice [off, off + cnt) of an f32 handle without copying the full tensor.
+(def download-slice-f32! (sess h off cnt) (!io !fs-ro !net !try)
+  (let* ((sh (must-ok "slice copy"
+                      (rt/rt-copy-strided sess h off (list cnt) (list 1) cnt 0 (list 1))))
+         (v (must-ok "slice dl" (rt/rt-download-f32 sess sh)))
+         (_f (rt/rt-free sess sh)))
+    v))
 
 ;; Runs one timed TBE_FWD on a daemon session and frees the output handle.
 (def time-one-tbe-fwd! (sess w-h ro-h i-h bo-h batch n-tables d tag) (!io !net !try)
@@ -235,7 +243,7 @@
          (t1 (sys-time-ns)))
     (elapsed-ms t0 t1)))
 
-;; Interleaved A/B/C/D timing loop for 8.65 GB TBE_FWD (NEW f32, NEW bf16, BASE f32, optional PyTorch f32).
+;; Interleaved A/B/C/D timing loop for 8.12 GB TBE_FWD (NEW f32, NEW bf16, BASE f32, optional PyTorch f32).
 (def bench-large-fwd-loop! (rep warmup total s-new s-base pt
                             w-new-f32 w-new-bf16 ro-new i-new bo-new
                             w-base-f32 ro-base i-base bo-base
@@ -276,7 +284,7 @@
                                (cons ms-nf t-nf) (cons ms-nbf t-nbf)
                                (cons ms-bf t-bf) (cons ms-pt t-pt))))))
 
-;; Interleaved A/B/C timing loop for 8.65 GB TBE_BWD_ADAGRAD: NEW PF=12+arena vs NEW PF=0+arena vs BASE parallel+malloc.
+;; Interleaved A/B/C timing loop for 8.12 GB TBE_BWD_ADAGRAD: NEW PF=12+arena vs NEW PF=0+arena vs BASE parallel+malloc.
 (def bench-large-bwd-loop! (rep warmup total s-new s-pf0 s-base
                             wn an dn ron in-h bon
                             wp ap dp rop ip bop
@@ -313,7 +321,7 @@
                                wn an dn ron in-h bon wp ap dp rop ip bop wb ab db rob ib bob
                                batch n-tables d (cons ms-n tn) (cons ms-p tp) (cons ms-b tb))))))
 
-;; Runs Bench 1: 8.65 GB non-constant 26-table x 1.3M rows x D=64 TBE_FWD (+ PyTorch interleaved) & TBE_BWD_ADAGRAD.
+;; Runs Bench 1: 8.12 GB non-constant 26-table x 1.22M rows x D=64 TBE_FWD (+ PyTorch interleaved) & TBE_BWD_ADAGRAD.
 (def run-bench-large-tbe! (s-new s-pf0 s-base pt tmpdir warmup reps) (!io !fs !fs-ro !net !try)
   (let* ((n-tables 26)
          (vocab 1220000)
@@ -406,17 +414,55 @@
              (acc-new (must-ok "acc n" (rt/rt-fill s-new "f32" total-rows 0.1)))
              (acc-pf0 (must-ok "acc p" (rt/rt-fill s-pf0 "f32" total-rows 0.1)))
              (acc-base (must-ok "acc b" (rt/rt-fill s-base "f32" total-rows 0.1)))
-             (dout-new (must-ok "dout n" (rt/rt-fill s-new "f32" (fx* (fx* batch n-tables) d) 0.05)))
-             (dout-pf0 (must-ok "dout p" (rt/rt-fill s-pf0 "f32" (fx* (fx* batch n-tables) d) 0.05)))
-             (dout-base (must-ok "dout b" (rt/rt-fill s-base "f32" (fx* (fx* batch n-tables) d) 0.05)))
+             ;; Non-constant dout tiled from [16, n-tables, d] across B=256 so every bag/table/col has distinct gradients
+             (dout-pat-rows (fx* 16 n-tables))
+             (dout-pat-t (ten/tensor-from-f32-list (list dout-pat-rows d)
+                                                   (make-det-f32-list 0 (fx* dout-pat-rows d) 91 '())))
+             (dp-n (ten/tensor-rt-handle (must-ok "dp n" (xrt/ml-upload-tensor! s-new dout-pat-t))))
+             (dp-p (ten/tensor-rt-handle (must-ok "dp p" (xrt/ml-upload-tensor! s-pf0 dout-pat-t))))
+             (dp-b (ten/tensor-rt-handle (must-ok "dp b" (xrt/ml-upload-tensor! s-base dout-pat-t))))
+             (dout-new (tile-pattern-f32! s-new dp-n 16 dout-pat-rows d))
+             (dout-pf0 (tile-pattern-f32! s-pf0 dp-p 16 dout-pat-rows d))
+             (dout-base (tile-pattern-f32! s-base dp-b 16 dout-pat-rows d))
+             (_fdp1 (rt/rt-free s-new dp-n))
+             (_fdp2 (rt/rt-free s-pf0 dp-p))
+             (_fdp3 (rt/rt-free s-base dp-b))
              (bwd-res (bench-large-bwd-loop! 0 warmup (fx+ warmup reps) s-new s-pf0 s-base
                                              w-new-f32 acc-new dout-new ro-new i-new bo-new
                                              w-pf0 acc-pf0 dout-pf0 ro-pf0 i-pf0 bo-pf0
                                              w-base-f32 acc-base dout-base ro-base i-base bo-base
                                              batch n-tables d '() '() '()))
+             ;; Live BWD parity check: compare table 0 and table 25 weight & row_acc slices after identical steps
+             (chk-rows 4096)
+             (t25-row-off (fx* 25 vocab))
+             (w0-n (download-slice-f32! s-new w-new-f32 0 (fx* chk-rows d)))
+             (w0-p (download-slice-f32! s-pf0 w-pf0 0 (fx* chk-rows d)))
+             (w0-b (download-slice-f32! s-base w-base-f32 0 (fx* chk-rows d)))
+             (w25-n (download-slice-f32! s-new w-new-f32 (fx* t25-row-off d) (fx* chk-rows d)))
+             (w25-b (download-slice-f32! s-base w-base-f32 (fx* t25-row-off d) (fx* chk-rows d)))
+             (a0-n (download-slice-f32! s-new acc-new 0 chk-rows))
+             (a0-p (download-slice-f32! s-pf0 acc-pf0 0 chk-rows))
+             (a0-b (download-slice-f32! s-base acc-base 0 chk-rows))
+             (a25-n (download-slice-f32! s-new acc-new t25-row-off chk-rows))
+             (a25-b (download-slice-f32! s-base acc-base t25-row-off chk-rows))
+             (dw-nb0 (max-abs-diff-f32v w0-n w0-b))
+             (dw-np0 (max-abs-diff-f32v w0-n w0-p))
+             (dw-nb25 (max-abs-diff-f32v w25-n w25-b))
+             (da-nb0 (max-abs-diff-f32v a0-n a0-b))
+             (da-np0 (max-abs-diff-f32v a0-n a0-p))
+             (da-nb25 (max-abs-diff-f32v a25-n a25-b))
+             (dw-max (if (f64> dw-nb0 dw-nb25) dw-nb0 dw-nb25))
+             (da-max (if (f64> da-nb0 da-nb25) da-nb0 da-nb25))
+             (_bwd-chk
+               (if (or (f64> dw-max 0.0) (f64> dw-np0 0.0) (f64> da-max 0.0) (f64> da-np0 0.0))
+                 (error (cat "Bench 1 BWD parity failed: dw=" (str dw-max) " dw_pf0=" (str dw-np0)
+                             " da=" (str da-max) " da_pf0=" (str da-np0)))
+                 t))
              (st-bn (fmt-stats (nth 0 bwd-res)))
              (st-bp (fmt-stats (nth 1 bwd-res)))
              (st-bb (fmt-stats (nth 2 bwd-res))))
+        (print (cat "  Parity BWD f32 NEW vs BASE (t0+t25 w/acc): w_diff=" (str dw-max)
+                    " acc_diff=" (str da-max) " (vs PF=0: w=" (str dw-np0) " acc=" (str da-np0) ")"))
         (print-stat "TBE_BWD_ADAGRAD BASE (8c418d1e parallel+malloc)  " st-bb)
         (print-stat "TBE_BWD_ADAGRAD NEW  (PF=0  + arena)             " st-bp)
         (print-stat "TBE_BWD_ADAGRAD NEW  (PF=12 + arena)             " st-bn)
@@ -453,26 +499,40 @@
         (bench-small-fwd-loop! (fx+ rep 1) warmup total s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d
                                (cons ms-n tn) (cons ms-b tb))))))
 
-;; Runs Bench 2: Small L2-resident tables (26 x 32 x 64 = 213 KB).
-(def run-bench-small-tbe! (s-new s-base warmup reps) (!io !fs !net !try)
+;; Runs Bench 2: Small L2-resident tables (26 x 32 x 64 = 213 KB) with high rep count and bit-parity check.
+(def run-bench-small-tbe! (s-new s-base warmup reps) (!io !fs !fs-ro !net !try)
   (let* ((n-tables 26) (vocab 32) (d 64) (batch 256) (pf 20)
-         (total-elems (fx* (fx* n-tables vocab) d))
+         (small-warmup (if (fx< warmup 20) 20 warmup))
+         (small-reps (if (fx< reps 150) 150 reps))
+         (total-rows (fx* n-tables vocab))
          (nnz (fx* (fx* n-tables batch) pf))
          (ro-t (make-uniform-offs-tensor n-tables vocab))
          (bo-t (make-uniform-offs-tensor (fx* n-tables batch) pf))
          (idx-t (make-zipf-idx-tensor nnz vocab 333))
-         (wn (must-ok "wn" (rt/rt-fill s-new "f32" total-elems 0.025)))
-         (wb (must-ok "wb" (rt/rt-fill s-base "f32" total-elems 0.025)))
+         (w-t (ten/tensor-from-f32-list (list total-rows d)
+                                        (make-det-f32-list 0 (fx* total-rows d) 53 '())))
+         (wn (ten/tensor-rt-handle (must-ok "wn" (xrt/ml-upload-tensor! s-new w-t))))
+         (wb (ten/tensor-rt-handle (must-ok "wb" (xrt/ml-upload-tensor! s-base w-t))))
          (ron (ten/tensor-rt-handle (must-ok "ron" (xrt/ml-upload-tensor! s-new ro-t))))
          (in-h (ten/tensor-rt-handle (must-ok "in" (xrt/ml-upload-tensor! s-new idx-t))))
          (bon (ten/tensor-rt-handle (must-ok "bon" (xrt/ml-upload-tensor! s-new bo-t))))
          (rob (ten/tensor-rt-handle (must-ok "rob" (xrt/ml-upload-tensor! s-base ro-t))))
          (ib (ten/tensor-rt-handle (must-ok "ib" (xrt/ml-upload-tensor! s-base idx-t))))
          (bob (ten/tensor-rt-handle (must-ok "bob" (xrt/ml-upload-tensor! s-base bo-t))))
-         (res (bench-small-fwd-loop! 0 warmup (fx+ warmup reps) s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d '() '()))
+         ;; Live bit-parity check on non-constant small weights
+         (chk-n (must-ok "sm chk n" (rt/rt-tbe-fwd s-new wn ron in-h bon nil batch n-tables d 0)))
+         (chk-b (must-ok "sm chk b" (rt/rt-tbe-fwd s-base wb rob ib bob nil batch n-tables d 0)))
+         (vn (must-ok "sm dl n" (rt/rt-download-f32 s-new chk-n)))
+         (vb (must-ok "sm dl b" (rt/rt-download-f32 s-base chk-b)))
+         (sdiff (max-abs-diff-f32v vn vb))
+         (_fc1 (rt/rt-free s-new chk-n))
+         (_fc2 (rt/rt-free s-base chk-b))
+         (_schk (if (f64> sdiff 0.0) (error (cat "Bench 2 small TBE parity failed: diff=" (str sdiff))) t))
+         (res (bench-small-fwd-loop! 0 small-warmup (fx+ small-warmup small-reps) s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d '() '()))
          (st-n (fmt-stats (car res)))
          (st-b (fmt-stats (cdr res))))
-    (print "\n[Bench 2] Small L2-resident TBE_FWD (T=26, rows=32/tbl, D=64 => 213 KB, PF=20, B=256)")
+    (print (cat "\n[Bench 2] Small L2-resident TBE_FWD (T=26, rows=32/tbl, D=64 => 213 KB, PF=20, B=256, reps="
+                (str small-reps) ", parity=" (str sdiff) ")"))
     (print-stat "TBE_FWD small BASE (8c418d1e)   " st-b)
     (print-stat "TBE_FWD small NEW  (v2)         " st-n)
     (print (cat "  Speedup small NEW vs BASE: " (str (f64/ (nth 0 st-b) (nth 0 st-n))) "x"))

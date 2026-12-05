@@ -91,6 +91,9 @@ typedef struct {
     int64_t out_st[8];
     double fparams[4];
     RtPlanKernelLaunch *klaunch;
+    /* CR1-W2 begin */
+    const uint64_t *run_count_ptr;
+    /* CR1-W2 end */
 } RtPlanOp;
 
 typedef struct {
@@ -977,6 +980,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             strcpy(errcode, "ERR_PARSE");
             return false;
         }
+        /* CR1-W2 begin */
+        ops[i].run_count_ptr = &pl->run_count;
+        /* CR1-W2 end */
     }
     free(copy);
     for (int i = (int)k - 1; i >= 0; --i) {
@@ -1005,7 +1011,6 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
 
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                             const uint64_t *reg_h, RtSlot *const *in_slots,
-                            uint64_t plan_run_idx,
                             uint64_t *out_h, bool *mutated_ext,
                             char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
@@ -1285,6 +1290,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             }
             int64_t active_rows = 0;
             /* CR1-W2 begin */
+            uint64_t plan_run_idx = op->run_count_ptr ? *op->run_count_ptr : 0;
             uint64_t sr_step = (uint64_t)op->dims[7] + plan_run_idx;
             if (op->refs[7].kind != REF_NONE) {
                 RtSlot *sstep = rt_plan_resolve_slot(st, &op->refs[7], reg_h, in_slots);
@@ -1628,7 +1634,7 @@ cg_replay_fail:
             for (int i = 0; i < pl->n_ops && warm_ok; ++i) {
                 uint64_t woh = 0;
                 wec[0] = '\0'; web[0] = '\0';
-                if (!rt_plan_exec_op(st, &pl->ops[i], warm_reg_h, in_slots, 0,
+                if (!rt_plan_exec_op(st, &pl->ops[i], warm_reg_h, in_slots,
                                      &woh, NULL, wec, web, sizeof(web))) {
                     warm_ok = false; break;
                 }
@@ -1688,7 +1694,7 @@ cg_replay_fail:
         errcode[0] = '\0';
         errbuf[0] = '\0';
         RtSlot *const *exec_in = cg_in_slot_ptrs_for_exec ? cg_in_slot_ptrs_for_exec : in_slots;
-        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, pl->run_count, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
+        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
         /* Error paths in delegated ops may already have released their result. */
         reg_h[i] = (ok || rt_lookup_handle(st, out_h)) ? out_h : 0;
         n_written = i + 1;
