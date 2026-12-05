@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 14 structs | 45 effectful]
+// [Alien pure view (go) | 57 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 package acr_otp
 
@@ -131,7 +131,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_otp
 
-// export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop
+// export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
 // import acr_supervisor as sup
 
@@ -1665,15 +1665,16 @@ func psFanout[Q any](ks []AlPid[PubSubSubMsg[Q]], topic AlSym, payload Q) bool {
 	}
 }
 
-// Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+// Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+// cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+// instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
 // local
 // !caps: !actors
 func psPrune[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored map[AlPid[PubSubSubMsg[Q]]]int64, who AlPid[PubSubSubMsg[Q]]) map[AlPid[PubSubSubMsg[Q]]]int64 {
-	if (alHas(monitored, who) && (!(alTruthy(psSubscribedP(topics, mapKeys(topics), who))))) {
-		mref := alGet(monitored, who)
-		if (mref > 0) {
-			otpDemonitor(mref)
-		}
+	if (alHas(monitored, who) &&
+		(alGet(monitored, who) > 0) &&
+		(!(alTruthy(psSubscribedP(topics, mapKeys(topics), who))))) {
+		otpDemonitor(alGet(monitored, who))
 		return alDel(monitored, who)
 	} else {
 		return monitored
@@ -1703,9 +1704,25 @@ func psAckStop(to_2 AlPid[PubSubReply], reply PubSubReply, retries int64) bool {
 	}
 }
 
-// Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
-// the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
-// monitored stores remote refs, or 0 for local subscribers.
+// Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+// monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+// per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+// !caps: !actors
+func acrOtpSelfCheck() bool {
+	var who AlPid[PubSubSubMsg[string]] = self()
+	topics := alPut(map[any]any{}, alSym("other"), alPut(map[any]any{}, who, true))
+	local := alPut(map[any]any{}, who, 0)
+	remote := alPut(map[any]any{}, who, 7)
+	return (alHas(psPrune(map[any]any{}, local, who), who) &&
+		alHas(psPrune(topics, local, who), who) &&
+		alHas(psPrune(topics, remote, who), who))
+}
+
+// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+// watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+// (kept until its 'down, since the runtime cannot cancel it).
+//   Runtime monitor delivery is best effort when the broker mailbox fills;
+//   an explicit unsubscribe does not depend on a monitor notice.
 // local
 // !caps: (!actors !try)
 func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored map[AlPid[PubSubSubMsg[Q]]]int64) AlSym {

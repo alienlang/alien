@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 56 fns, 14 structs | 45 effectful]
+// [Alien pure view (js) | 57 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -53,7 +53,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_otp
 
-// export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop
+// export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
 // import acr_supervisor as sup
 
@@ -1330,15 +1330,18 @@ function acr_otp__psFanout(ks, topic, payload) {
   }
 }
 
-/** Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor. */
+/**
+ * Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+ * cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+ * instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
+ */
 // local
 /** @template Q @param {ReadonlyMap<string, ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, boolean>>} topics @param {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} monitored @param {Pid<AcrOtp__PubSubSubMsg<Q>>} who @caps !actors @returns {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} */
 function acr_otp__psPrune(topics, monitored, who) {
-  if ((monitored.has(who) && (!(al_truthy(acr_otp__psSubscribedP(topics, mapKeys(topics), who)))))) {
-    const mref = monitored.get(who);
-    if ((mref > 0n)) {
-      acr_otp__otpDemonitor(mref);
-    }
+  if ((monitored.has(who) &&
+    (monitored.get(who) > 0n) &&
+    (!(al_truthy(acr_otp__psSubscribedP(topics, mapKeys(topics), who)))))) {
+    acr_otp__otpDemonitor(monitored.get(who));
     return mapDel(monitored, who);
   } else {
     return monitored;
@@ -1369,9 +1372,31 @@ function acr_otp__psAckStop(to_2, reply, retries) {
 }
 
 /**
- * Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
- * the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
- * monitored stores remote refs, or 0 for local subscribers.
+ * Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+ * monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+ * per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+ */
+/** @caps !actors @returns {boolean} */
+function acr_otp__acrOtpSelfCheck() {
+  const who = self();
+  const topics = mapPut(new Map(), sym("other"), mapPut(new Map(), who, true));
+  const local = mapPut(new Map(), who, 0n);
+  const remote = mapPut(new Map(), who, 7n);
+  return (
+    al_bool((acr_otp__psPrune(new Map(), local, who)).has(who)) &&
+    (
+      al_bool((acr_otp__psPrune(topics, local, who)).has(who)) &&
+      al_bool((acr_otp__psPrune(topics, remote, who)).has(who))
+    )
+  );
+}
+
+/**
+ * Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+ * watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+ * (kept until its 'down, since the runtime cannot cancel it).
+ *   Runtime monitor delivery is best effort when the broker mailbox fills;
+ *   an explicit unsubscribe does not depend on a monitor notice.
  */
 // local
 /** @template Q @param {ReadonlyMap<string, ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, boolean>>} topics @param {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} monitored @caps (!actors !try) @returns {string} */
