@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1085 fns, 0 structs | 117 effectful]
+// [Alien pure view (rust) | 1087 fns, 0 structs | 119 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19759,6 +19759,13 @@ pub fn xa_obj_cb_fn_names(cbs: Val, acc: Val) -> Val {
 /// `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, mt_opts: Val) -> Val {
+    xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, None)
+}
+
+/// `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
+/// `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
+// !caps: (!jit !try)
+pub fn xa_air_prep_cmod_mt_stash(forms: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, mt_opts: Val, allow_stash: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let cflags0 = if (al_truthy(contracts) || (!cspec.is_none())) {
         vec![contracts, cspec, None, None]
@@ -19769,7 +19776,7 @@ pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contrac
     let no_tc = ((!al_truthy(strict_tc)) && (!tc_mode.is_none()));
     let cflags1 = xa_cflags_with_tc(cflags0, no_tc, strict_tc);
     let cflags = xa_cflags_with_mt(cflags1, mt_opts);
-    let uforms = xa_expand_user_macros_opts(forms, None);
+    let uforms = xa_expand_user_macros_opts(forms, allow_stash);
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, true, has_user_std);
     let needs_plp = xa_air_rest_apply_plp_p(uforms);
@@ -19778,7 +19785,7 @@ pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contrac
     } else {
         (if al_truthy(needs_plp) { needs_plp } else { (!((hmask & 96) == 0)) })
     };
-    let pforms = xa_prep_forms_opts(uforms, need_embed, None);
+    let pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash);
     let std_roots0a = xa_air_std_roots(true, (if al_truthy(shk) { 0 } else { hmask }), None);
     let std_roots0 = (if al_truthy(needs_plp) { cons("xa-std-proper-list-p", std_roots0a) } else { std_roots0a });
     let mod0a = xa_cmod_new();
@@ -20825,6 +20832,13 @@ pub fn xa_obj_modmap_name(lib_pfx: Val, hdr_path: Val) -> Val {
 /// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
 pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val) -> Val {
+    xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
+}
+
+/// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+/// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+// !caps: (!io !fs !try !jit)
+pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val) -> Val {
     let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
     let _tchk = if td.is_none() {
         panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
@@ -20845,7 +20859,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     let mt_opts = xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk);
-    let cmod0 = xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts);
+    let cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash);
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
@@ -20983,6 +20997,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(rest, map_put(opts, "shake", None))
         } else if (a == "--check-contracts") {
             xa_obj_cli_parse(rest, map_put(opts, "contracts", true))
+        } else if (a == "--eval-host") {
+            xa_obj_cli_parse(rest, map_put(opts, "eval-host", true))
         } else if (a == "--file") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         } else if (a == "--aln-manifest") {
@@ -21051,7 +21067,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
     let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td);
-    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes);
+    xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, (!opts.get("eval-host").is_none()));
     0
 }
 
