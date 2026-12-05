@@ -176988,26 +176988,26 @@ UE U2 ^ !UE0 xA8w
     (xa-tr-stub-tmps (cdr args) (+ i 1) (cons (list (sym (cat "__xat_a" (str i))) (car args)) acc))))
 
 ;; Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
-;; nil when it is pure.
+;; `!pure` when it is pure (omitting the 3rd `fn` slot would leave the stub unannotated and require `!dyn` in any
+;; module that also has escaping effectful closures).
 (def xa-tr-stub-caps (effs)
   (cond
-    ((null effs) nil)
+    ((null effs) '!pure)
     ((null (cdr effs)) (sym (car effs)))
     (t (xa-tr-syms effs nil))))
 
 ;; Stands in for a trait method call on a template type variable inside the template's abstract check copy:
 ;;   (let ((__xat_a0 arg0) ...)
-;;     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+;;     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R !eff))))
 ;;       (funcall __xat_stub __xat_a0 ...)))
 ;; (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
 ;; outside every generated binder, and the declared function type carries the method's exact signature and
-;; effects at that type variable, so the typechecker and the capability checker see the call the trait declares
-;; while no impl is chosen. The copy is never called, so the stub body never runs.
+;; effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
+;; trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
 (def xa-tr-stub-call (mrec tp dty args)
   (let* ((ptys (xa-tr-stub-ptys (nth 2 mrec) tp dty nil))
          (rty (xa-tr-subst-tp (nth 3 mrec) tp dty))
-         (cap (xa-tr-stub-caps (nth 4 mrec)))
-         (fty (cons 'fn (cons ptys (cons rty (if (null cap) nil (list cap))))))
+         (fty (list 'fn ptys rty (xa-tr-stub-caps (nth 4 mrec))))
          (lam (list 'lambda (xa-tr-stub-params ptys 0 nil) '-> rty
                 (list 'error (cat "unreachable trait method stub " (nth 1 mrec)))))
          (tmps (xa-tr-stub-tmps args 0 nil)))
@@ -201609,10 +201609,41 @@ UE U2 ^ !UE0 xA8w
          (xa-fncap-bind-lam-params (cdr rawps) (xa-avl-put (str p) t bnd)))
         (t (xa-fncap-bind-lam-params (cdr rawps) bnd))))))
 
+;; True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+;; `error` parameter shadowing the builtin `error`.
+(def xa-fncap-stub-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    (t
+     (let ((p (car ps)))
+       (if (and (pairp p) (xa-proper-list-p p) (equal (xa-list-len p) 2)
+                (symbolp (car p))
+                (not (equal (string-downcase (str (car p))) "error"))
+                (not (equal (string-downcase (str (car p))) "&rest")))
+         (xa-fncap-stub-params-ok-p (cdr ps))
+         nil)))))
+
+;; True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+;; contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+;; declared effect annotation stays sound even under `--no-typecheck`.
+(def xa-fncap-pure-err-lam-p (val bnd funs)
+  (and (pairp val) (xa-proper-list-p val) (equal (xa-list-len val) 5)
+       (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda")
+       (xa-fncap-stub-params-ok-p (nth 1 val))
+       (symbolp (nth 2 val)) (equal (str (nth 2 val)) "->")
+       (null (xa-sb-has-p "error" bnd))
+       (null (xa-sb-has-p "error" funs))
+       (let ((body (nth 4 val)))
+         (and (pairp body) (xa-proper-list-p body) (equal (xa-list-len body) 2)
+              (symbolp (car body)) (equal (str (car body)) "error")
+              (stringp (nth 1 body))))))
+
 ;; Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-;; RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-(def xa-fncap-let-bnd-peff (b notc)
-  (if (or notc (null (pairp b)) (null (pairp (cdr b))))
+;; RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+;; `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+(def xa-fncap-let-bnd-peff (b notc bnd funs)
+  (if (or (null (pairp b)) (null (pairp (cdr b))))
     nil
     (let ((rhs (nth 1 b)))
       (if (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "__xa_uniq")
@@ -201620,7 +201651,8 @@ UE U2 ^ !UE0 xA8w
                (pairp (nth 3 rhs)) (equal (car (nth 3 rhs)) 'quote) (pairp (cdr (nth 3 rhs))))
         (let ((pe (xa-fncap-rawt-fn-eff (nth 1 (nth 3 rhs))))
               (val (nth 2 rhs)))
-          (if (and (pairp val) (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda"))
+          (if (and (pairp val) (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda")
+                   (or (null notc) (and (not (eq funs 'no-funs)) (xa-fncap-pure-err-lam-p val bnd funs))))
             pe
             nil))
         nil))))
@@ -201632,7 +201664,7 @@ UE U2 ^ !UE0 xA8w
     (let ((b (car bnds)))
       (if (and (pairp b) (pairp (cdr b)))
         (let* ((nm (str (xa-mac-bnd-var b)))
-               (pe (xa-fncap-let-bnd-peff b notc)))
+               (pe (xa-fncap-let-bnd-peff b notc bnd 'no-funs)))
           (xa-fncap-bind-let-bnds (cdr bnds) (xa-fncap-put-bnd nm (if (null pe) t pe) bnd) notc))
         (xa-fncap-bind-let-bnds (cdr bnds) bnd notc)))))
 
@@ -201645,7 +201677,7 @@ UE U2 ^ !UE0 xA8w
         (xa-fncap-push-letstar-eff (cdr bnds) bnd stk notc)
         (let* ((s1 (cons (cons (nth 1 b) bnd) stk))
                (nm (str (xa-mac-bnd-var b)))
-               (pe (xa-fncap-let-bnd-peff b notc)))
+               (pe (xa-fncap-let-bnd-peff b notc bnd 'no-funs)))
           (xa-fncap-push-letstar-eff (cdr bnds) (xa-fncap-put-bnd nm (if (null pe) t pe) bnd) s1 notc))))))
 
 ;; Effect carried by a parameter whose EFFECT-POLYMORPHIC callbacks sit INSIDE a container
@@ -201870,8 +201902,8 @@ UE U2 ^ !UE0 xA8w
 ;; Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 ;; annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 ;; calling the name later stays an accounted dynamic call), else an opaque `t`.
-(def xa-fncap-let-bnd-val (b rhs bnd effctx)
-  (let ((pe (xa-fncap-let-bnd-peff b (xa-nth-safe 3 effctx))))
+(def xa-fncap-let-bnd-val (b rhs bnd funs effctx)
+  (let ((pe (xa-fncap-let-bnd-peff b (xa-nth-safe 3 effctx) bnd funs)))
     (cond
       ((not (null pe)) pe)
       ((xa-fncap-eff-tracked-ctx-p rhs bnd effctx) 'tracked-val)
@@ -202600,12 +202632,12 @@ UE U2 ^ !UE0 xA8w
 ;; Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 ;; the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 ;; scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-(def xa-fncap-scan-let-bnds (bnds allb body obnd nbnd st stk effctx)
+(def xa-fncap-scan-let-bnds (bnds allb body obnd nbnd funs st stk effctx)
   (if (null (pairp bnds))
     (list nbnd st stk)
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
-        (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd nbnd st stk effctx)
+        (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd nbnd funs st stk effctx)
         (let* ((v0 (car b))
                (rhs (nth 1 b))
                (nm (str (xa-mac-bnd-var b))))
@@ -202620,19 +202652,19 @@ UE U2 ^ !UE0 xA8w
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
-              (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd (xa-avl-put nm 'local-lam nbnd) st2 stk1 effctx))
+              (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd (xa-avl-put nm 'local-lam nbnd) funs st2 stk1 effctx))
             (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd
-              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs obnd effctx) nbnd)
-              st (cons (cons rhs (xa-fncap-noret obnd effctx)) stk) effctx)))))))
+              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs obnd funs effctx) nbnd)
+              funs st (cons (cons rhs (xa-fncap-noret obnd effctx)) stk) effctx)))))))
 
 ;; Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 ;; into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-(def xa-fncap-scan-letstar-bnds (bnds body cbnd st stk effctx)
+(def xa-fncap-scan-letstar-bnds (bnds body cbnd funs st stk effctx)
   (if (null (pairp bnds))
     (list cbnd st stk)
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
-        (xa-fncap-scan-letstar-bnds (cdr bnds) body cbnd st stk effctx)
+        (xa-fncap-scan-letstar-bnds (cdr bnds) body cbnd funs st stk effctx)
         (let* ((v0 (car b))
                (rhs (nth 1 b))
                (nm (str (xa-mac-bnd-var b)))
@@ -202648,10 +202680,10 @@ UE U2 ^ !UE0 xA8w
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
-              (xa-fncap-scan-letstar-bnds tail body (xa-avl-put nm 'local-lam cbnd) st2 stk1 effctx))
+              (xa-fncap-scan-letstar-bnds tail body (xa-avl-put nm 'local-lam cbnd) funs st2 stk1 effctx))
             (xa-fncap-scan-letstar-bnds tail body
-              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd effctx) cbnd)
-              st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
+              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd funs effctx) cbnd)
+              funs st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
 
 ;; Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 (def xa-fncap-values-comps (rawret)
@@ -202739,13 +202771,13 @@ UE U2 ^ !UE0 xA8w
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((bnds (car args))
                          (body (cdr args))
-                         (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd st rem effctx)))
+                         (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd funs st rem effctx)))
                     (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
                (let*
                 (if (or (null (pairp args)) (null (pairp (cdr args))))
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((body (cdr args))
-                         (lr (xa-fncap-scan-letstar-bnds (car args) body bnd st rem effctx)))
+                         (lr (xa-fncap-scan-letstar-bnds (car args) body bnd funs st rem effctx)))
                     (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
                ((mv-let bind)
                 (if (or (null (pairp args))
@@ -220248,18 +220280,23 @@ UE U2 ^ !UE0 xA8w
 ;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
 ;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 (def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
+  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
+
+;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
+;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
+(def xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags1 (xa-cflags-with-tc cflags0 no-tc strict-tc))
          (cflags (xa-cflags-with-mt cflags1 mt-opts))
-         (uforms (xa-expand-user-macros-opts forms nil))
+         (uforms (xa-expand-user-macros-opts forms allow-stash))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
          (needs-plp (xa-air-rest-apply-plp-p uforms))
          (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
-         (pforms (xa-prep-forms-opts uforms need-embed nil))
+         (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
          (std-roots0a (xa-air-std-roots t (if shk 0 hmask) nil))
          (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
@@ -220991,6 +221028,12 @@ UE U2 ^ !UE0 xA8w
 
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 (def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes) (!io !fs !try !jit)
+  (xa-compile-air-obj-opts-stash forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2
+    contracts tc-mode nursery-bytes nil))
+
+;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+(def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -221003,7 +221046,7 @@ UE U2 ^ !UE0 xA8w
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          (mt-opts (xa-mt-opts-mk td t lib-p pfx minos sdk))
-         (cmod0 (xa-air-prep-cmod-mt forms caps-str shk o2 contracts tc-mode mt-opts))
+         (cmod0 (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -221094,6 +221137,7 @@ UE U2 ^ !UE0 xA8w
         ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
         ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
         ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
+        ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
         (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
@@ -221150,7 +221194,8 @@ UE U2 ^ !UE0 xA8w
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
          (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
-    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode nursery-bytes)
+    (xa-compile-air-obj-opts-stash forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode
+      nursery-bytes (not (null (get opts "eval-host"))))
     0))
 
 ;;; ============================================================================

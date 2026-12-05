@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 312 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -595,10 +595,94 @@ pub fn xa_fncap_bind_lam_params(rawps: Val, bnd: Val) -> Val {
     }
 }
 
+/// True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+/// `error` parameter shadowing the builtin `error`.
+pub fn xa_fncap_stub_params_ok_p(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if pairp(ps).is_none() {
+        None
+    } else {
+        let p = head(ps);
+        if (pairp(p) &&
+            al_truthy(xa_proper_list_p(p)) &&
+            (xa_list_len(p) == 2) &&
+            symbolp(head(p)) &&
+            (!(string_downcase(head(p).to_string()) == "error")) &&
+            (!(string_downcase(head(p).to_string()) == "&rest"))) {
+            xa_fncap_stub_params_ok_p(tail(ps))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+/// contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+/// declared effect annotation stays sound even under `--no-typecheck`.
+pub fn xa_fncap_pure_err_lam_p(val: Val, bnd: Val, funs: Val) -> Val {
+    if pairp(val) {
+        if al_truthy(xa_proper_list_p(val)) {
+            if (xa_list_len(val) == 5) {
+                if symbolp(head(val)) {
+                    if (string_downcase(head(val).to_string()) == "lambda") {
+                        if al_truthy(xa_fncap_stub_params_ok_p(nth(1, val))) {
+                            if symbolp(nth(2, val)) {
+                                if ((nth(2, val)).to_string() == "->") {
+                                    if (xa_sb_has_p("error", bnd)).is_none() {
+                                        if (xa_sb_has_p("error", funs)).is_none() {
+                                            {
+                                                let body = nth(4, val);
+                                                if pairp(body) {
+                                                    if al_truthy(xa_proper_list_p(body)) {
+                                                        (
+                                                            (xa_list_len(body) == 2) &&
+                                                            (symbolp(head(body)) && ((head(body).to_string() == "error") && stringp(nth(1, body))))
+                                                        )
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-/// RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-pub fn xa_fncap_let_bnd_peff(b: Val, notc: Val) -> Val {
-    if (al_truthy(notc) || pairp(b).is_none() || pairp(tail(b)).is_none()) {
+/// RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+/// `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+pub fn xa_fncap_let_bnd_peff(b: Val, notc: Val, bnd: Val, funs: Val) -> Val {
+    if (pairp(b).is_none() || pairp(tail(b)).is_none()) {
         None
     } else {
         let rhs = nth(1, b);
@@ -613,7 +697,11 @@ pub fn xa_fncap_let_bnd_peff(b: Val, notc: Val) -> Val {
             pairp(tail(nth(3, rhs)))) {
             let pe = xa_fncap_rawt_fn_eff(nth(1, nth(3, rhs)));
             let val = nth(2, rhs);
-            if (pairp(val) && symbolp(head(val)) && (string_downcase(head(val).to_string()) == "lambda")) {
+            if (pairp(val) &&
+                symbolp(head(val)) &&
+                (string_downcase(head(val).to_string()) == "lambda") &&
+                (notc.is_none() ||
+                    ((!(al_eq(funs, sym("no-funs")))) && al_truthy(xa_fncap_pure_err_lam_p(val, bnd, funs))))) {
                 pe
             } else {
                 None
@@ -632,7 +720,7 @@ pub fn xa_fncap_bind_let_bnds(bnds: Val, bnd: Val, notc: Val) -> Val {
         let b = head(bnds);
         if (pairp(b) && pairp(tail(b))) {
             let nm = xa_mac_bnd_var(b).to_string();
-            let pe = xa_fncap_let_bnd_peff(b, notc);
+            let pe = xa_fncap_let_bnd_peff(b, notc, bnd, sym("no-funs"));
             xa_fncap_bind_let_bnds(tail(bnds), xa_fncap_put_bnd(nm, (if pe.is_none() { true } else { pe }), bnd), notc)
         } else {
             xa_fncap_bind_let_bnds(tail(bnds), bnd, notc)
@@ -651,7 +739,7 @@ pub fn xa_fncap_push_letstar_eff(bnds: Val, bnd: Val, stk: Val, notc: Val) -> Va
         } else {
             let s1 = cons(cons(nth(1, b), bnd), stk);
             let nm = xa_mac_bnd_var(b).to_string();
-            let pe = xa_fncap_let_bnd_peff(b, notc);
+            let pe = xa_fncap_let_bnd_peff(b, notc, bnd, sym("no-funs"));
             xa_fncap_push_letstar_eff(tail(bnds), xa_fncap_put_bnd(nm, (if pe.is_none() { true } else { pe }), bnd), s1, notc)
         }
     }
@@ -1027,8 +1115,8 @@ pub fn xa_fncap_eff_tracked_ctx_p(rhs: Val, bnd: Val, effctx: Val) -> Val {
 /// Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 /// annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 /// calling the name later stays an accounted dynamic call), else an opaque `t`.
-pub fn xa_fncap_let_bnd_val(b: Val, rhs: Val, bnd: Val, effctx: Val) -> Val {
-    let pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(3, effctx));
+pub fn xa_fncap_let_bnd_val(b: Val, rhs: Val, bnd: Val, funs: Val, effctx: Val) -> Val {
+    let pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(3, effctx), bnd, funs);
     if (!pe.is_none()) {
         pe
     } else if al_truthy(xa_fncap_eff_tracked_ctx_p(rhs, bnd, effctx)) {
@@ -2025,13 +2113,13 @@ pub fn xa_fncap_var_direct_loop(stk: Val, nm: Val) -> Val {
 /// Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 /// the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 /// scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: Val, st: Val, stk: Val, effctx: Val) -> Val {
+pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
     if pairp(bnds).is_none() {
         vec![nbnd, st, stk]
     } else {
         let b = head(bnds);
         if (pairp(b).is_none() || pairp(tail(b)).is_none()) {
-            xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, nbnd, st, stk, effctx)
+            xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, nbnd, funs, st, stk, effctx)
         } else {
             let v0 = head(b);
             let rhs = nth(1, b);
@@ -2054,9 +2142,9 @@ pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: 
                 let st1 = (if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) { xa_fncap_st_uniq(st) } else { st });
                 let st2 = xa_fncap_st_uniq_bit(st1, (if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) || al_truthy(nth(2, lh))) { 10 } else { 8 }));
                 let stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh));
-                xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_avl_put(nm, sym("local-lam"), nbnd), st2, stk1, effctx)
+                xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_avl_put(nm, sym("local-lam"), nbnd), funs, st2, stk1, effctx)
             } else {
-                xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, obnd, effctx), nbnd), st, cons(cons(rhs, xa_fncap_noret(obnd, effctx)), stk), effctx)
+                xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, obnd, funs, effctx), nbnd), funs, st, cons(cons(rhs, xa_fncap_noret(obnd, effctx)), stk), effctx)
             }
         }
     }
@@ -2064,13 +2152,13 @@ pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: 
 
 /// Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 /// into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-pub fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, st: Val, stk: Val, effctx: Val) -> Val {
+pub fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
     if pairp(bnds).is_none() {
         vec![cbnd, st, stk]
     } else {
         let b = head(bnds);
         if (pairp(b).is_none() || pairp(tail(b)).is_none()) {
-            xa_fncap_scan_letstar_bnds(tail(bnds), body, cbnd, st, stk, effctx)
+            xa_fncap_scan_letstar_bnds(tail(bnds), body, cbnd, funs, st, stk, effctx)
         } else {
             let v0 = head(b);
             let rhs = nth(1, b);
@@ -2096,9 +2184,9 @@ pub fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, st: Val, stk:
                 let st1 = (if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) { xa_fncap_st_uniq(st) } else { st });
                 let st2 = xa_fncap_st_uniq_bit(st1, (if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) || al_truthy(nth(2, lh))) { 10 } else { 8 }));
                 let stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh));
-                xa_fncap_scan_letstar_bnds(tail_2, body, xa_avl_put(nm, sym("local-lam"), cbnd), st2, stk1, effctx)
+                xa_fncap_scan_letstar_bnds(tail_2, body, xa_avl_put(nm, sym("local-lam"), cbnd), funs, st2, stk1, effctx)
             } else {
-                xa_fncap_scan_letstar_bnds(tail_2, body, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, cbnd, effctx), cbnd), st, cons(cons(rhs, xa_fncap_noret(cbnd, effctx)), stk), effctx)
+                xa_fncap_scan_letstar_bnds(tail_2, body, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, cbnd, funs, effctx), cbnd), funs, st, cons(cons(rhs, xa_fncap_noret(cbnd, effctx)), stk), effctx)
             }
         }
     }
@@ -2209,7 +2297,7 @@ pub fn xa_fncap_scan_loop(stk: Val, funs: Val, st: Val, effctx: Val) -> Val {
                     } else {
                         let bnds = head(args);
                         let body = tail(args);
-                        let lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, st, rem, effctx);
+                        let lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx);
                         xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                     }
                 } else if __xar_case_k == sym("let*") {
@@ -2217,7 +2305,7 @@ pub fn xa_fncap_scan_loop(stk: Val, funs: Val, st: Val, effctx: Val) -> Val {
                         xa_fncap_scan_loop(rem, funs, st, effctx)
                     } else {
                         let body = tail(args);
-                        let lr = xa_fncap_scan_letstar_bnds(head(args), body, bnd, st, rem, effctx);
+                        let lr = xa_fncap_scan_letstar_bnds(head(args), body, bnd, funs, st, rem, effctx);
                         xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                     }
                 } else if __xar_case_k == sym("mv-let") || __xar_case_k == sym("bind") {
