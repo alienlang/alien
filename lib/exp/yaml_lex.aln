@@ -1,0 +1,1142 @@
+;;; Internal to exp.yaml. Cursor and lexical scanners for YAML streams, properties, and scalar styles.
+
+(module exp.yaml_lex
+  (export check-line-end comment-start-at? consume-nl cur-col digit-byte? doc-marker-at? end-or-ws-or-flow?
+          end-or-ws? err-snippet flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
+          make-pstate nl-byte? oct-byte? parse-directives-loop parse-props-loop PProps PPropsErr PPropsOk
+          PState pstate-active pstate-anchor-count pstate-anchors pstate-exp-bytes pstate-exp-nodes pstate-len
+          pstate-line-start pstate-opts pstate-pos pstate-raw-nodes pstate-src pstate-with-active
+          pstate-with-anchor-count pstate-with-anchors pstate-with-exp-bytes pstate-with-exp-nodes
+          pstate-with-tag-handles PStep PStepErr PStepOk PStrErr PStrOk scan-anchor-end
+          scan-block-scalar scan-digits scan-dquote scan-plain-block scan-plain-flow scan-plain-line
+          scan-squote set-node-counts set-pos skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
+          validate-source-loop)
+  (import exp.json_scan :as jscan)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level character, UTF-8, and YAML 1.2 printable validation helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t when byte b is an ASCII line-break character (LF or CR).
+  (def- nl-byte? ((b i64)) -> bool
+    (or (fx= b 10) (fx= b 13)))
+
+  ;; Returns t when byte b is YAML horizontal space (SP or HTAB).
+  (def- hspace-byte? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Returns t when byte b is an ASCII whitespace or line-break byte.
+  (def- ws-byte? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Returns t when byte b is a YAML 1.2 flow collection indicator (, [ ] { }).
+  (def- flow-ind-byte? ((b i64)) -> bool
+    (or (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)))
+
+  ;; Returns t when byte b is an ASCII decimal digit 0..9.
+  (def- digit-byte? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Returns t when byte b is an ASCII octal digit 0..7.
+  (def- oct-byte? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 55)))
+
+  ;; Steps backward from cut over UTF-8 continuation bytes (10xxxxxx) so truncation stays valid UTF-8.
+  (def- utf8-cut-back ((s str) (cut i64)) -> i64
+    (if (and (fx> cut 0) (fx= (fxand (byte s cut) 192) 128))
+      (utf8-cut-back s (fx- cut 1))
+      cut))
+
+  ;; Truncates attacker-controlled error fragments to at most 64 bytes + "..." so errors never exceed 64 MiB.
+  (def- err-snippet ((s str)) -> str
+    (if (fx<= (len s) 64)
+      s
+      (cat (sub s 0 (utf8-cut-back s 64)) "...")))
+
+  ;; Returns 0..15 for an ASCII hex digit, or -1 otherwise.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Encodes a validated Unicode scalar value into UTF-8 bytes directly onto a strbuf.
+  (def- push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+         (strbuf-push-byte! sb1 (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
+      (t
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 12) 63))))
+              ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
+
+  ;; Validates UTF-8 and YAML 1.2 section 5.1 printable characters in one pass, returning nil or an error message.
+  (def- validate-source-loop ((s str) (i i64) (n i64)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 32) (fx<= b 126))
+           (validate-source-loop s (fx+ i 1) n))
+          ((or (fx= b 9) (fx= b 10) (fx= b 13))
+           (validate-source-loop s (fx+ i 1) n))
+          ((fx< b 128)
+           "yaml: forbidden control character in input")
+          (t
+           (let ((ulen (jscan/utf8-len s i n)))
+             (cond
+               ((fx= ulen 0) "yaml: invalid UTF-8 byte sequence in input")
+               ;; Reject C1 controls U+0080..U+009F (0xC2 0x80..0x9F) except U+0085 (NEL).
+               ((and (fx= ulen 2) (fx= b 194)
+                     (let ((b1 (byte s (fx+ i 1))))
+                       (and (fx>= b1 128) (fx<= b1 159) (not (fx= b1 133)))))
+                "yaml: forbidden C1 control character in input")
+               ;; Reject BMP non-characters U+FFFE (EF BF BE) and U+FFFF (EF BF BF) excluded by YAML 1.2 c-printable.
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
+                     (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191))))
+                "yaml: forbidden non-character U+FFFE/U+FFFF in input")
+               (t (validate-source-loop s (fx+ i ulen) n)))))))))
+
+  ;; Returns t when s begins with a 3-byte UTF-8 BOM (EF BB BF).
+  (def- has-bom? ((s str)) -> bool
+    (and (fx>= (len s) 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)))
+
+  ;; Advances past contiguous decimal digits starting at i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-byte? (byte s i)))
+      (scan-digits s (fx+ i 1) n)
+      i))
+
+  ;; Immutable cursor, budget counters, anchor store, active-cycle set, and the current document's
+  ;; %TAG handle table threaded across parser steps.
+  (struct (PState o a)
+    (src str)
+    (len i64)
+    (pos i64)
+    (line-start i64)
+    (opts o)
+    (raw-nodes i64)
+    (exp-nodes i64)
+    (exp-bytes i64)
+    (anchor-count i64)
+    (anchors (map str a))
+    (active (map str bool))
+    (tag-handles (map str str)))
+
+  ;; Outcome of scanning whitespace, lines, or properties without constructing a value.
+  (data (PStep o a)
+    (PStepOk (st (PState o a)))
+    (PStepErr (msg str)))
+
+  ;; Outcome of scanning a raw scalar string (plain, quoted, or block).
+  (data (PStr o a)
+    (PStrOk (text str) (st (PState o a)))
+    (PStrErr (msg str)))
+
+  ;; Outcome of scanning node properties (&anchor and !tag in either order).
+  (data (PProps o a)
+    (PPropsOk (anchor str) (tag str) (had-props bool) (st (PState o a)))
+    (PPropsErr (msg str)))
+
+  ;; Returns the current 0-based byte column relative to line-start in O(1).
+  (def- (cur-col o a) ((st (PState o a))) -> i64
+    (fx- (pstate-pos st) (pstate-line-start st)))
+
+  ;; Updates cursor offset without changing line-start.
+  (def- (set-pos o a) ((st (PState o a)) (p i64)) -> (PState o a)
+    (pstate-with-pos st p))
+
+  ;; Advances to a new line with one cursor allocation instead of two field updates.
+  (def- (set-line o a) ((st (PState o a)) (p i64)) -> (PState o a)
+    (make-pstate (pstate-src st) (pstate-len st) p p (pstate-opts st)
+                 (pstate-raw-nodes st) (pstate-exp-nodes st) (pstate-exp-bytes st)
+                 (pstate-anchor-count st) (pstate-anchors st) (pstate-active st) (pstate-tag-handles st)))
+
+  ;; Records both checked node counters in one parser-state update.
+  (def- (set-node-counts o a) ((st (PState o a)) (raw i64) (expanded i64)) -> (PState o a)
+    (make-pstate (pstate-src st) (pstate-len st) (pstate-pos st) (pstate-line-start st) (pstate-opts st)
+                 raw expanded (pstate-exp-bytes st) (pstate-anchor-count st)
+                 (pstate-anchors st) (pstate-active st) (pstate-tag-handles st)))
+
+  ;; Advances past one CRLF, LF, or CR line break if present, updating line-start.
+  (def- (consume-nl o a) ((st (PState o a))) -> (PState o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (fx>= p n)
+        st
+        (let ((b (byte s p)))
+          (cond
+            ((fx= b 10) (set-line st (fx+ p 1)))
+            ((fx= b 13)
+             (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 10))
+               (set-line st (fx+ p 2))
+               (set-line st (fx+ p 1))))
+            (t st))))))
+
+  ;; Advances i past ASCII spaces (0x20) only.
+  (def- skip-spaces-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32))
+      (skip-spaces-idx s (fx+ i 1) n)
+      i))
+
+  ;; Advances i past ASCII spaces and tabs (0x20, 0x09).
+  (def- skip-hspace-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hspace-byte? (byte s i)))
+      (skip-hspace-idx s (fx+ i 1) n)
+      i))
+
+  ;; Advances i to the next LF, CR, or EOF.
+  (def- skip-to-eol-idx ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (nl-byte? (byte s i)))
+      i
+      (skip-to-eol-idx s (fx+ i 1) n)))
+
+  ;; Returns t when byte at idx is EOF, space, tab, LF, or CR.
+  (def- end-or-ws? ((s str) (idx i64) (n i64)) -> bool
+    (or (fx>= idx n) (ws-byte? (byte s idx))))
+
+  ;; Returns t when byte at idx is EOF, whitespace, or a flow collection indicator.
+  (def- end-or-ws-or-flow? ((s str) (idx i64) (n i64)) -> bool
+    (or (fx>= idx n) (ws-byte? (byte s idx)) (flow-ind-byte? (byte s idx))))
+
+  ;; Returns t when s at column 0 offset p begins a YAML document marker ("---" or "...") followed by ws/nl/EOF.
+  (def- doc-marker-at? ((s str) (p i64) (n i64) (b i64)) -> bool
+    (and (fx<= (fx+ p 3) n)
+         (fx= (byte s p) b)
+         (fx= (byte s (fx+ p 1)) b)
+         (fx= (byte s (fx+ p 2)) b)
+         (end-or-ws? s (fx+ p 3) n)))
+
+  ;; Skips spaces, tabs, comments, and blank lines in block context, rejecting tabs used as indentation.
+  (def- (skip-block-lines-loop o a) ((st (PState o a))) -> (PStep o a)
+    (let* ((s (pstate-src st))
+           (n (pstate-len st))
+           (ls (pstate-line-start st))
+           (p1 (skip-spaces-idx s ls n)))
+      (if (fx>= p1 n)
+        (PStepOk (set-pos st n))
+        (let ((b (byte s p1)))
+          (cond
+            ((nl-byte? b)
+             (skip-block-lines-loop (consume-nl (set-pos st p1))))
+            ((fx= b 35)
+             (let ((eol (skip-to-eol-idx s p1 n)))
+               (if (fx>= eol n)
+                 (PStepOk (set-pos st n))
+                 (skip-block-lines-loop (consume-nl (set-pos st eol))))))
+            ((fx= b 9)
+             (let ((p2 (skip-hspace-idx s p1 n)))
+               (cond
+                 ((fx>= p2 n) (PStepOk (set-pos st n)))
+                 ((nl-byte? (byte s p2))
+                  (skip-block-lines-loop (consume-nl (set-pos st p2))))
+                 ((fx= (byte s p2) 35)
+                  (let ((eol (skip-to-eol-idx s p2 n)))
+                    (if (fx>= eol n)
+                      (PStepOk (set-pos st n))
+                      (skip-block-lines-loop (consume-nl (set-pos st eol))))))
+                 (t (PStepErr "yaml: tab character not allowed in indentation")))))
+            (t (PStepOk (set-pos st p1))))))))
+
+  ;; Returns t when byte at p1 is '#' preceded by horizontal space or line start (YAML 1.2 section 6.6 comment).
+  (def- comment-start-at? ((s str) (p1 i64) (ls i64)) -> bool
+    (and (fx= (byte s p1) 35)
+         (or (fx= p1 ls) (hspace-byte? (byte s (fx- p1 1))))))
+
+  ;; Advances past trailing horizontal whitespace and optional comment on the current line, then all blank/comment lines.
+  (def- (skip-blanks-and-comments o a) ((st (PState o a))) -> (PStep o a)
+    (let* ((s (pstate-src st))
+           (n (pstate-len st))
+           (p (pstate-pos st))
+           (ls (pstate-line-start st)))
+      (if (fx= p ls)
+        (skip-block-lines-loop st)
+        (let ((p1 (skip-hspace-idx s p n)))
+          (cond
+            ((fx>= p1 n) (PStepOk (set-pos st n)))
+            ((nl-byte? (byte s p1))
+             (skip-block-lines-loop (consume-nl (set-pos st p1))))
+            ((comment-start-at? s p1 ls)
+             (let ((eol (skip-to-eol-idx s p1 n)))
+               (if (fx>= eol n)
+                 (PStepOk (set-pos st n))
+                 (skip-block-lines-loop (consume-nl (set-pos st eol))))))
+            (t (PStepOk (set-pos st p1))))))))
+
+  ;; Verifies that only optional spaces/tabs and optional space-preceded comment remain on the current line.
+  (def- (check-line-end o a) ((st (PState o a))) -> (PStep o a)
+    (let* ((s (pstate-src st))
+           (n (pstate-len st))
+           (p (pstate-pos st))
+           (ls (pstate-line-start st))
+           (p1 (skip-hspace-idx s p n)))
+      (cond
+        ((fx>= p1 n) (PStepOk (set-pos st n)))
+        ((nl-byte? (byte s p1)) (PStepOk (set-pos st p1)))
+        ((comment-start-at? s p1 ls)
+         (PStepOk (set-pos st (skip-to-eol-idx s p1 n))))
+        (t (PStepErr "yaml: unexpected trailing content on line")))))
+
+  ;; Skips whitespace, newlines, and comments inside flow collections while rejecting column-0 document markers.
+  (def- (skip-flow-ws o a) ((st (PState o a))) -> (PStep o a)
+    (let* ((s (pstate-src st))
+           (n (pstate-len st))
+           (p (pstate-pos st))
+           (ls (pstate-line-start st))
+           (p1 (skip-hspace-idx s p n)))
+      (if (fx>= p1 n)
+        (PStepOk (set-pos st n))
+        (let ((b (byte s p1)))
+          (cond
+            ((nl-byte? b)
+             (let* ((st1 (consume-nl (set-pos st p1)))
+                    (np (pstate-pos st1)))
+               (if (or (doc-marker-at? s np n 45) (doc-marker-at? s np n 46))
+                 (PStepErr "yaml: unexpected document marker inside flow collection")
+                 (skip-flow-ws st1))))
+            ((comment-start-at? s p1 ls)
+             (let ((eol (skip-to-eol-idx s p1 n)))
+               (if (fx>= eol n)
+                 (PStepOk (set-pos st n))
+                 (skip-flow-ws (set-pos st eol)))))
+            (t (PStepOk (set-pos st p1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Anchor and tag property scanners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t when byte b is allowed inside a YAML 1.2 anchor or alias name (ns-anchor-char).
+  (def- anchor-char? ((b i64)) -> bool
+    (and (not (ws-byte? b)) (not (flow-ind-byte? b))))
+
+  ;; Advances past ns-anchor-char bytes starting at i.
+  (def- scan-anchor-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (anchor-char? (byte s i)))
+      (scan-anchor-end s (fx+ i 1) n)
+      i))
+
+  ;; Scans a YAML 1.2 tag token starting at '!' (verbatim !<...> or shorthand !...), returning end offset or -1.
+  (def- scan-tag-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 60))
+      (scan-verbatim-tag s (fx+ i 2) n)
+      (scan-short-tag s (fx+ i 1) n)))
+
+  ;; Scans a verbatim tag body up to its closing '>' without whitespace or line breaks.
+  (def- scan-verbatim-tag ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 62) (fx+ i 1))
+      ((ws-byte? (byte s i)) -1)
+      (t (scan-verbatim-tag s (fx+ i 1) n))))
+
+  ;; Scans a shorthand tag body stopping at whitespace or flow indicators.
+  (def- scan-short-tag ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws-byte? (byte s i))) (not (flow-ind-byte? (byte s i))))
+      (scan-short-tag s (fx+ i 1) n)
+      i))
+
+  ;; Returns t when byte b is a YAML 1.2 ns-word-char ([0-9A-Za-z-]) allowed inside a named tag handle.
+  (def- word-char? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 45)))
+
+  ;; Returns the index of the closing '!' of a named tag handle (!word!) starting at i, or -1 when absent.
+  (def- named-handle-end ((tg str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte tg i) 33) (if (fx> i 1) i -1))
+      ((word-char? (byte tg i)) (named-handle-end tg (fx+ i 1) n))
+      (t -1)))
+
+  ;; Expands handle h of shorthand tag tg through the %TAG table into verbatim !<prefix suffix> form.
+  ;; Undeclared '!' / '!!' handles keep their YAML 1.2 defaults; an undeclared named handle is an error.
+  (def- expand-tag-handle ((handles (map str str)) (h str) (tg str) (suffix-start i64) (named? bool))
+    -> (values (? str) str)
+    (cond
+      ((has handles h)
+       (let ((pfx (get handles h)))
+         (if (fx> (fx+ (fx+ (len pfx) (fx- (len tg) suffix-start)) 3) 67108864)
+           (values "yaml: expanded tag exceeds 64 MiB" "")
+           (values nil (cat "!<" pfx (sub tg suffix-start (len tg)) ">")))))
+      (named? (values (cat "yaml: undefined tag handle: " (err-snippet h)) ""))
+      (t (values nil tg))))
+
+  ;; Resolves a scanned tag token against the current document's %TAG directives (YAML 1.2 section 6.8.2),
+  ;; returning (values err-msg tag) where tag is unchanged for verbatim, non-specific, and default-handle tags.
+  (def- resolve-tag-handle ((handles (map str str)) (tg str)) -> (values (? str) str)
+    (let ((n (len tg)))
+      (cond
+        ((or (fx< n 2) (fx= (byte tg 1) 60)) (values nil tg))
+        ((fx= (byte tg 1) 33) (expand-tag-handle handles "!!" tg 2 nil))
+        (t
+         (let ((e (named-handle-end tg 1 n)))
+           (if (fx> e 0)
+             (expand-tag-handle handles (sub tg 0 (fx+ e 1)) tg (fx+ e 1) t)
+             (expand-tag-handle handles "!" tg 1 nil)))))))
+
+  ;; Parses at most one &anchor and one !tag property on the current line (or flow context) in either order.
+  (def- (parse-props-loop o a) ((st (PState o a)) (anchor str) (tag str) (had bool) (in-flow? bool)) -> (PProps o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (fx>= p n)
+        (PPropsOk anchor tag had st)
+        (let ((b (byte s p)))
+          (cond
+            ((fx= b 38)
+             (if (fx> (len anchor) 0)
+               (PPropsErr "yaml: duplicate anchor on single node")
+               (let ((e (scan-anchor-end s (fx+ p 1) n)))
+                 (if (fx= e (fx+ p 1))
+                   (PPropsErr "yaml: empty anchor name")
+                   (let* ((nm (sub s (fx+ p 1) e))
+                          (st1 (set-pos st e)))
+                     (if in-flow?
+                       (match (skip-flow-ws st1)
+                         ((PStepErr msg) (PPropsErr msg))
+                         ((PStepOk st2) (parse-props-loop st2 nm tag t t)))
+                       (let ((p2 (skip-hspace-idx s e n)))
+                         (if (and (fx< p2 n) (fx= p2 e) (not (nl-byte? (byte s p2))))
+                           (PPropsErr "yaml: missing space after anchor")
+                           (parse-props-loop (set-pos st1 p2) nm tag t nil)))))))))
+            ((fx= b 33)
+             (if (fx> (len tag) 0)
+               (PPropsErr "yaml: duplicate tag on single node")
+               (let ((e (scan-tag-end s p n)))
+                 (if (fx< e 0)
+                   (PPropsErr "yaml: unterminated verbatim tag")
+                   (bind (terr tg) (resolve-tag-handle (pstate-tag-handles st) (sub s p e))
+                     (if (not (null terr))
+                       (PPropsErr terr)
+                       (let ((st1 (set-pos st e)))
+                         (if in-flow?
+                           (match (skip-flow-ws st1)
+                             ((PStepErr msg) (PPropsErr msg))
+                             ((PStepOk st2) (parse-props-loop st2 anchor tg t t)))
+                           (let ((p2 (skip-hspace-idx s e n)))
+                             (if (and (fx< p2 n) (fx= p2 e) (not (nl-byte? (byte s p2))))
+                               (PPropsErr "yaml: missing space after tag")
+                               (parse-props-loop (set-pos st1 p2) anchor tg t nil)))))))))))
+            (t (PPropsOk anchor tag had st)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Double-quoted and single-quoted scalar scanners (YAML 1.2 section 7.3.1/7.3.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes k hexadecimal digits at s[i..i+k) into an integer, or -1 if truncated or non-hex.
+  (def- parse-hex-n ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx= k 0) acc)
+      ((fx>= i n) -1)
+      (t (let ((d (hex-val (byte s i))))
+           (if (fx< d 0) -1 (parse-hex-n s (fx+ i 1) n (fx- k 1) (fxor (fxshl acc 4) d)))))))
+
+  ;; Appends cnt copies of byte b onto a strbuf.
+  (def- push-repeat-byte! ((sb !strbuf) (b i64) (cnt i64)) -> !strbuf
+    (if (fx<= cnt 0)
+      sb
+      (let (((sb1 !strbuf) (strbuf-push-byte! sb b)))
+        (push-repeat-byte! sb1 b (fx- cnt 1)))))
+
+  ;; Skips one or more line breaks inside a multiline quoted scalar, returning (values err-msg breaks next-st).
+  (def- (scan-quoted-breaks o a) ((st (PState o a)) (breaks i64) (in-flow? bool) (min-indent i64))
+    -> (values (? str) i64 (PState o a))
+    (let* ((st1 (consume-nl st))
+           (s (pstate-src st1))
+           (n (pstate-len st1))
+           (p0 (pstate-pos st1)))
+      (cond
+        ((fx>= p0 n) (values "yaml: unterminated quoted string" 0 st1))
+        ((or (doc-marker-at? s p0 n 45) (doc-marker-at? s p0 n 46))
+         (values "yaml: document marker inside quoted string" 0 st1))
+        (t
+         (let* ((sp (skip-spaces-idx s p0 n))
+                (p1 (skip-hspace-idx s sp n)))
+           (cond
+             ((fx>= p1 n) (values "yaml: unterminated quoted string" 0 st1))
+             ((nl-byte? (byte s p1))
+              (scan-quoted-breaks (set-pos st1 p1) (fx+ breaks 1) in-flow? min-indent))
+             ((and (not in-flow?) (fx< (fx- sp p0) (fx+ min-indent 1)))
+              (if (and (fx< sp n) (fx= (byte s sp) 9))
+                (values "yaml: tab character not allowed in indentation" 0 st1)
+                (values "yaml: insufficient indentation in multiline quoted string" 0 st1)))
+             (t (values nil (fx+ breaks 1) (set-pos st1 p1)))))))))
+
+  ;; Scans a double-quoted YAML 1.2 string with full escape decoding and multiline folding.
+  (def- (scan-dquote-loop o a) ((st (PState o a)) (in-flow? bool) (min-indent i64)
+                          (ws-start i64) (sb !strbuf)) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (fx>= p n)
+        (PStrErr "yaml: unterminated double-quoted string")
+        (let ((b (byte s p)))
+          (cond
+            ((fx= b 34)
+             (let* (((sb1 !strbuf) (if (fx>= ws-start 0) (strbuf-push-slice! sb s ws-start p) sb)))
+               (PStrOk (strbuf-to-str sb1) (set-pos st (fx+ p 1)))))
+            ((hspace-byte? b)
+             (scan-dquote-loop (set-pos st (fx+ p 1)) in-flow? min-indent
+                               (if (fx>= ws-start 0) ws-start p) sb))
+            ((nl-byte? b)
+             ;; Discard buffered unescaped trailing spaces/tabs before folding line breaks.
+             (bind (err breaks st1) (scan-quoted-breaks st 0 in-flow? min-indent)
+               (if (not (null err))
+                 (PStrErr err)
+                 (let (((sb1 !strbuf)
+                        (if (fx= breaks 1)
+                          (strbuf-push-byte! sb 32)
+                          (push-repeat-byte! sb 10 (fx- breaks 1)))))
+                   (scan-dquote-loop st1 in-flow? min-indent -1 sb1)))))
+            ((fx= b 92)
+             (let* (((sb1 !strbuf) (if (fx>= ws-start 0) (strbuf-push-slice! sb s ws-start p) sb))
+                    (p1 (fx+ p 1)))
+               (if (fx>= p1 n)
+                 (PStrErr "yaml: unterminated escape in double-quoted string")
+                 (let ((e (byte s p1)))
+                   (cond
+                     ;; Escaped line break: discard newline and leading horizontal space on next line.
+                     ((nl-byte? e)
+                      (let* ((st1 (consume-nl (set-pos st p1)))
+                             (p2 (pstate-pos st1)))
+                        (cond
+                          ((fx>= p2 n) (PStrErr "yaml: unterminated double-quoted string"))
+                          ((or (doc-marker-at? s p2 n 45) (doc-marker-at? s p2 n 46))
+                           (PStrErr "yaml: document marker inside double-quoted string"))
+                          (t
+                           (let* ((sp (skip-spaces-idx s p2 n))
+                                  (p3 (skip-hspace-idx s sp n)))
+                             (cond
+                               ((and (fx< p3 n) (nl-byte? (byte s p3)))
+                                ;; Empty line after escaped break contributes literal newlines (YAML 1.2 section 7.3.1).
+                                (bind (err breaks st2) (scan-quoted-breaks (set-pos st1 p3) 1 in-flow? min-indent)
+                                  (if (not (null err))
+                                    (PStrErr err)
+                                    (scan-dquote-loop st2 in-flow? min-indent -1
+                                                      (push-repeat-byte! sb1 10 (fx- breaks 1))))))
+                               ((and (not in-flow?) (fx< p3 n)
+                                     (fx< (fx- sp p2) (fx+ min-indent 1)))
+                                (if (and (fx< sp n) (fx= (byte s sp) 9))
+                                  (PStrErr "yaml: tab character not allowed in indentation")
+                                  (PStrErr "yaml: insufficient indentation in multiline double-quoted string")))
+                               (t (scan-dquote-loop (set-pos st1 p3) in-flow? min-indent -1 sb1))))))))
+                     ((fx= e 48) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 0)))
+                     ((fx= e 97) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 7)))
+                     ((fx= e 98) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 8)))
+                     ((or (fx= e 116) (fx= e 9))
+                      (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 9)))
+                     ((fx= e 110) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 10)))
+                     ((fx= e 118) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 11)))
+                     ((fx= e 102) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 12)))
+                     ((fx= e 114) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 13)))
+                     ((fx= e 101) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 27)))
+                     ((fx= e 32) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 32)))
+                     ((fx= e 34) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 34)))
+                     ((fx= e 47) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 47)))
+                     ((fx= e 92) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 92)))
+                     ((fx= e 78) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (push-utf8! sb1 133)))
+                     ((fx= e 95) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (push-utf8! sb1 160)))
+                     ((fx= e 76) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (push-utf8! sb1 8232)))
+                     ((fx= e 80) (scan-dquote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (push-utf8! sb1 8233)))
+                     ((fx= e 120)
+                      (let ((cp (parse-hex-n s (fx+ p 2) n 2 0)))
+                        (if (fx< cp 0)
+                          (PStrErr "yaml: invalid \\xXX escape in double-quoted string")
+                          (scan-dquote-loop (set-pos st (fx+ p 4)) in-flow? min-indent -1 (push-utf8! sb1 cp)))))
+                     ((fx= e 117)
+                      (let ((u1 (parse-hex-n s (fx+ p 2) n 4 0)))
+                        (cond
+                          ((fx< u1 0) (PStrErr "yaml: invalid \\uXXXX escape in double-quoted string"))
+                          ((and (fx>= u1 55296) (fx<= u1 56319))
+                           (if (and (fx<= (fx+ p 12) n) (fx= (byte s (fx+ p 6)) 92) (fx= (byte s (fx+ p 7)) 117))
+                             (let ((u2 (parse-hex-n s (fx+ p 8) n 4 0)))
+                               (if (and (fx>= u2 56320) (fx<= u2 57343))
+                                 (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                                   (scan-dquote-loop (set-pos st (fx+ p 12)) in-flow? min-indent -1 (push-utf8! sb1 cp)))
+                                 (PStrErr "yaml: invalid low surrogate in double-quoted string")))
+                             (PStrErr "yaml: unpaired high surrogate in double-quoted string")))
+                          ((and (fx>= u1 56320) (fx<= u1 57343))
+                           (PStrErr "yaml: unpaired low surrogate in double-quoted string"))
+                          (t (scan-dquote-loop (set-pos st (fx+ p 6)) in-flow? min-indent -1 (push-utf8! sb1 u1))))))
+                     ((fx= e 85)
+                      (let ((cp (parse-hex-n s (fx+ p 2) n 8 0)))
+                        (cond
+                          ((fx< cp 0) (PStrErr "yaml: invalid \\UXXXXXXXX escape in double-quoted string"))
+                          ((or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
+                           (PStrErr "yaml: out-of-range Unicode scalar in \\UXXXXXXXX escape"))
+                          (t (scan-dquote-loop (set-pos st (fx+ p 10)) in-flow? min-indent -1 (push-utf8! sb1 cp))))))
+                     (t (PStrErr "yaml: invalid escape sequence in double-quoted string")))))))
+            (t
+             (let* (((sb1 !strbuf) (if (fx>= ws-start 0) (strbuf-push-slice! sb s ws-start p) sb))
+                    ((sb2 !strbuf) (strbuf-push-byte! sb1 b)))
+               (scan-dquote-loop (set-pos st (fx+ p 1)) in-flow? min-indent -1 sb2))))))))
+
+  ;; Parses a double-quoted YAML 1.2 string starting at its opening quote.
+  (def- (scan-dquote o a) ((st (PState o a)) (in-flow? bool) (min-indent i64)) -> (PStr o a)
+    (scan-dquote-loop (set-pos st (fx+ (pstate-pos st) 1)) in-flow? min-indent -1 (strbuf-new 32)))
+
+  ;; Scans a single-quoted YAML 1.2 string with '' unescaping and multiline folding.
+  (def- (scan-squote-loop o a) ((st (PState o a)) (in-flow? bool) (min-indent i64)
+                          (ws-start i64) (sb !strbuf)) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (fx>= p n)
+        (PStrErr "yaml: unterminated single-quoted string")
+        (let ((b (byte s p)))
+          (cond
+            ((fx= b 39)
+             (let* (((sb1 !strbuf) (if (fx>= ws-start 0) (strbuf-push-slice! sb s ws-start p) sb)))
+               (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 39))
+                 (scan-squote-loop (set-pos st (fx+ p 2)) in-flow? min-indent -1 (strbuf-push-byte! sb1 39))
+                 (PStrOk (strbuf-to-str sb1) (set-pos st (fx+ p 1))))))
+            ((hspace-byte? b)
+             (scan-squote-loop (set-pos st (fx+ p 1)) in-flow? min-indent
+                               (if (fx>= ws-start 0) ws-start p) sb))
+            ((nl-byte? b)
+             (bind (err breaks st1) (scan-quoted-breaks st 0 in-flow? min-indent)
+               (if (not (null err))
+                 (PStrErr err)
+                 (let (((sb1 !strbuf)
+                        (if (fx= breaks 1)
+                          (strbuf-push-byte! sb 32)
+                          (push-repeat-byte! sb 10 (fx- breaks 1)))))
+                   (scan-squote-loop st1 in-flow? min-indent -1 sb1)))))
+            (t
+             (let* (((sb1 !strbuf) (if (fx>= ws-start 0) (strbuf-push-slice! sb s ws-start p) sb))
+                    ((sb2 !strbuf) (strbuf-push-byte! sb1 b)))
+               (scan-squote-loop (set-pos st (fx+ p 1)) in-flow? min-indent -1 sb2))))))))
+
+  ;; Parses a single-quoted YAML 1.2 string starting at its opening quote.
+  (def- (scan-squote o a) ((st (PState o a)) (in-flow? bool) (min-indent i64)) -> (PStr o a)
+    (scan-squote-loop (set-pos st (fx+ (pstate-pos st) 1)) in-flow? min-indent -1 (strbuf-new 32)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Block scalar scanner (| literal and > folded with -/clip/+ chomping and |N)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses optional chomping (-/+) and indent digit (1..9) indicators in either order after | or >.
+  ;; chomp: 0=clip, 1=strip (-), 2=keep (+); exp-ind: 0=auto or 1..9.
+  (def- parse-block-hdr ((s str) (p i64) (n i64) (chomp i64) (exp-ind i64)) -> (values (? str) i64 i64 i64)
+    (if (fx>= p n)
+      (values nil chomp exp-ind p)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 45)
+           (if (not (fx= chomp 0))
+             (values "yaml: duplicate chomping indicator in block scalar header" 0 0 p)
+             (parse-block-hdr s (fx+ p 1) n 1 exp-ind)))
+          ((fx= b 43)
+           (if (not (fx= chomp 0))
+             (values "yaml: duplicate chomping indicator in block scalar header" 0 0 p)
+             (parse-block-hdr s (fx+ p 1) n 2 exp-ind)))
+          ((and (fx>= b 49) (fx<= b 57))
+           (if (not (fx= exp-ind 0))
+             (values "yaml: invalid indentation indicator in block scalar header" 0 0 p)
+             (parse-block-hdr s (fx+ p 1) n chomp (fx- b 48))))
+          ((fx= b 48)
+           (values "yaml: block scalar indentation indicator cannot be 0" 0 0 p))
+          ((hspace-byte? b)
+           (let ((p1 (skip-hspace-idx s p n)))
+             (cond
+               ((fx>= p1 n) (values nil chomp exp-ind n))
+               ((nl-byte? (byte s p1)) (values nil chomp exp-ind p1))
+               ((fx= (byte s p1) 35) (values nil chomp exp-ind (skip-to-eol-idx s p1 n)))
+               (t (values "yaml: unexpected content in block scalar header" 0 0 p1)))))
+          ((nl-byte? b) (values nil chomp exp-ind p))
+          (t (values "yaml: invalid character in block scalar header" 0 0 p))))))
+
+  ;; Auto-detects block scalar content indentation from the first non-empty line above parent-indent.
+  ;; Returns (values err-msg detected-indent) where detected-indent = -1 when the block has no content lines.
+  (def- detect-block-indent ((s str) (p i64) (n i64) (parent-indent i64) (max-blank i64)) -> (values (? str) i64)
+    (cond
+      ((fx>= p n) (values nil -1))
+      ((or (doc-marker-at? s p n 45) (doc-marker-at? s p n 46))
+       (values nil -1))
+      (t
+       (let* ((sp (skip-spaces-idx s p n))
+              (indent (fx- sp p)))
+         (cond
+           ((fx>= sp n) (values nil -1))
+           ((nl-byte? (byte s sp))
+            (let ((nxt (if (and (fx= (byte s sp) 13) (fx< (fx+ sp 1) n) (fx= (byte s (fx+ sp 1)) 10))
+                         (fx+ sp 2) (fx+ sp 1))))
+              (detect-block-indent s nxt n parent-indent (if (fx> indent max-blank) indent max-blank))))
+           ((and (fx= (byte s sp) 9) (fx<= indent parent-indent))
+            (values "yaml: tab character not allowed in indentation" -1))
+           ((fx<= indent parent-indent)
+            (values nil -1))
+           ((fx> max-blank indent)
+            (values "yaml: leading blank line is more indented than block scalar content" -1))
+           (t (values nil indent)))))))
+
+  ;; Appends the separator implied by pend preceding empty lines and the previous line kind (0 none yet,
+  ;; 1 normal, 2 more-indented), then the line text s[a..b), following YAML 1.2 sections 8.1.2/8.1.3.
+  (def- push-block-line! ((sb !strbuf) (s str) (a i64) (b i64) (folded? bool) (pend i64) (kind i64) (more? bool))
+    -> !strbuf
+    (let (((sb1 !strbuf)
+           (cond
+             ((fx= kind 0) (push-repeat-byte! sb 10 pend))
+             ((not folded?) (push-repeat-byte! sb 10 (fx+ pend 1)))
+             ((and (fx= kind 1) (not more?))
+              (if (fx= pend 0) (strbuf-push-byte! sb 32) (push-repeat-byte! sb 10 pend)))
+             (t (push-repeat-byte! sb 10 (fx+ pend 1))))))
+      (strbuf-push-slice! sb1 s a b)))
+
+  ;; Applies strip (1), clip (0), or keep (2) chomping to streamed block scalar text (YAML 1.2 section 8.1.1.2).
+  ;; cbrk?: the last content line ended in a break; lbrk?: the last line ended in a break; pend: trailing empty lines.
+  (def- finish-block-text ((sb !strbuf) (pend i64) (kind i64) (cbrk? bool) (lbrk? bool) (nlines i64) (chomp i64))
+    -> str
+    (cond
+      ((fx= kind 0)
+       ;; No content lines: only keep (+) preserves the empty lines' breaks.
+       (if (fx= chomp 2)
+         (strbuf-to-str (push-repeat-byte! sb 10 (if (and (fx> nlines 0) (not lbrk?)) (fx- pend 1) pend)))
+         (strbuf-to-str sb)))
+      ((fx= chomp 1) (strbuf-to-str sb))
+      ((fx= chomp 2)
+       (let ((trail (if (and (fx> pend 0) (not lbrk?)) (fx- pend 1) pend)))
+         (strbuf-to-str (push-repeat-byte! sb 10 (if cbrk? (fx+ 1 trail) 0)))))
+      (t (strbuf-to-str (if cbrk? (strbuf-push-byte! sb 10) sb)))))
+
+  ;; Returns the offset just past the line break at eol (CRLF, LF, or CR), or eol itself at EOF.
+  (def- next-line-idx ((s str) (eol i64) (n i64)) -> i64
+    (cond
+      ((fx>= eol n) eol)
+      ((and (fx= (byte s eol) 13) (fx< (fx+ eol 1) n) (fx= (byte s (fx+ eol 1)) 10)) (fx+ eol 2))
+      (t (fx+ eol 1))))
+
+  ;; Streams every line of a literal or folded block scalar at content-indent straight into sb in one index-only
+  ;; pass (zero per-line allocation, so a 16 MiB run of empty lines needs O(1) extra memory), then chomps.
+  ;; p is the current offset and ls its line start; returns (values err-msg text next-state) with next-state at
+  ;; the first line that does not belong to the scalar.
+  (def- (stream-block-lines o a) ((st (PState o a)) (p i64) (ls i64) (parent-indent i64) (content-indent i64) (folded? bool)
+                            (chomp i64) (sb !strbuf) (pend i64) (kind i64) (cbrk? bool) (lbrk? bool) (nlines i64))
+    -> (values (? str) str (PState o a))
+    (let ((s (pstate-src st)) (n (pstate-len st)))
+      (if (or (fx>= p n) (doc-marker-at? s p n 45) (doc-marker-at? s p n 46))
+        (values nil (finish-block-text sb pend kind cbrk? lbrk? nlines chomp)
+                (pstate-with-line-start (pstate-with-pos st p) ls))
+        (let* ((sp (skip-spaces-idx s p n))
+               (indent (fx- sp p))
+               (eol (skip-to-eol-idx s sp n))
+               (has-brk (fx< eol n))
+               (np (next-line-idx s eol n))
+               (nls (if has-brk np p)))
+          (cond
+            ;; Blank or spaces-only line: more-indented spaces are content (YAML 1.2 section 8.1.1.2).
+            ((fx= sp eol)
+             (if (and (fx>= content-indent 0) (fx> indent content-indent))
+               (stream-block-lines st np nls parent-indent content-indent folded? chomp
+                                   (push-block-line! sb s (fx+ p content-indent) eol folded? pend kind t)
+                                   0 2 has-brk has-brk (fx+ nlines 1))
+               (stream-block-lines st np nls parent-indent content-indent folded? chomp sb
+                                   (fx+ pend 1) kind cbrk? has-brk (fx+ nlines 1))))
+            ;; Non-empty line ends a scalar with no content lines or a less-indented one.
+            ((fx< content-indent 0)
+             (values nil (finish-block-text sb pend kind cbrk? lbrk? nlines chomp) (set-line st p)))
+            ((fx< indent content-indent)
+             (if (and (fx= (byte s sp) 9) (fx> indent parent-indent))
+               (values "yaml: tab character not allowed in block scalar indentation" "" (set-line st p))
+               (values nil (finish-block-text sb pend kind cbrk? lbrk? nlines chomp) (set-line st p))))
+            (t
+             (let* ((cstart (fx+ p content-indent))
+                    (more? (and (fx< cstart eol) (hspace-byte? (byte s cstart)))))
+               (stream-block-lines st np nls parent-indent content-indent folded? chomp
+                                   (push-block-line! sb s cstart eol folded? pend kind more?)
+                                   0 (if more? 2 1) has-brk has-brk (fx+ nlines 1)))))))))
+
+  ;; Parses a literal (|) or folded (>) block scalar starting at its indicator character.
+  (def- (scan-block-scalar o a) ((st (PState o a)) (parent-indent i64)) -> (PStr o a)
+    (let* ((s (pstate-src st))
+           (p (pstate-pos st))
+           (n (pstate-len st))
+           (folded? (fx= (byte s p) 62)))
+      (bind (err chomp exp-ind hdr-end) (parse-block-hdr s (fx+ p 1) n 0 0)
+        (cond
+          ((not (null err)) (PStrErr err))
+          ((fx>= hdr-end n) (PStrOk "" (set-pos st n)))
+          (t
+           (let ((st1 (consume-nl (set-pos st hdr-end))))
+             (bind (derr cind)
+                   (if (fx> exp-ind 0)
+                     (values nil (fx+ (if (fx< parent-indent 0) 0 parent-indent) exp-ind))
+                     (detect-block-indent s (pstate-pos st1) n parent-indent 0))
+               (if (not (null derr))
+                 (PStrErr derr)
+                 (bind (cerr txt st2)
+                       (stream-block-lines st1 (pstate-pos st1) (pstate-line-start st1) parent-indent cind folded? chomp
+                                           (strbuf-new 64) 0 0 nil nil 0)
+                   (if (not (null cerr))
+                     (PStrErr cerr)
+                     (PStrOk txt st2)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plain scalar scanners (key, block multiline, flow multiline)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t when byte b is forbidden as the very first byte of a plain scalar (YAML 1.2 section 7.3.3).
+  (def- plain-forbidden-first? ((s str) (p i64) (n i64) (in-flow? bool)) -> bool
+    (let ((b (byte s p)))
+      (cond
+        ((or (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)
+             (fx= b 35) (fx= b 38) (fx= b 42) (fx= b 33) (fx= b 124) (fx= b 62)
+             (fx= b 39) (fx= b 34) (fx= b 37) (fx= b 64) (fx= b 96))
+         t)
+        ((or (fx= b 45) (fx= b 63) (fx= b 58))
+         (if in-flow? (end-or-ws-or-flow? s (fx+ p 1) n) (end-or-ws? s (fx+ p 1) n)))
+        (t nil))))
+
+  ;; Scans one line of a plain scalar, returning (values trimmed-end raw-end hit-colon?).
+  (def- scan-plain-line ((s str) (p i64) (n i64) (in-flow? bool) (last-nonws i64) (prev-ws? bool))
+    -> (values i64 i64 bool)
+    (if (fx>= p n)
+      (values last-nonws p nil)
+      (let ((b (byte s p)))
+        (cond
+          ((nl-byte? b) (values last-nonws p nil))
+          ((and (fx= b 35) prev-ws?) (values last-nonws p nil))
+          ((and in-flow? (flow-ind-byte? b)) (values last-nonws p nil))
+          ((and (fx= b 58)
+                (if in-flow? (end-or-ws-or-flow? s (fx+ p 1) n) (end-or-ws? s (fx+ p 1) n)))
+           (values last-nonws p t))
+          ((hspace-byte? b) (scan-plain-line s (fx+ p 1) n in-flow? last-nonws t))
+          (t (scan-plain-line s (fx+ p 1) n in-flow? (fx+ p 1) nil))))))
+
+  ;; Looks ahead across blank lines for the next block-plain continuation line above min-indent.
+  ;; Returns (values err-msg breaks next-st) with breaks = 0 when the plain scalar ends.
+  (def- (peek-plain-block-cont o a) ((st (PState o a)) (min-indent i64) (breaks i64)) -> (values (? str) i64 (PState o a))
+    (let* ((st1 (consume-nl st))
+           (s (pstate-src st1))
+           (n (pstate-len st1))
+           (p0 (pstate-pos st1)))
+      (cond
+        ((fx>= p0 n) (values nil 0 st1))
+        ((or (doc-marker-at? s p0 n 45) (doc-marker-at? s p0 n 46)) (values nil 0 st1))
+        (t
+         (let* ((sp (skip-spaces-idx s p0 n))
+                (indent (fx- sp p0)))
+           (cond
+             ((fx>= sp n) (values nil 0 st1))
+             ((nl-byte? (byte s sp))
+              (peek-plain-block-cont (set-pos st1 sp) min-indent (fx+ breaks 1)))
+             ((fx= (byte s sp) 35)
+              ;; Comment terminates multiline plain scalar.
+              (values nil 0 st1))
+             ((fx= (byte s sp) 9)
+              (let ((p2 (skip-hspace-idx s sp n)))
+                (cond
+                  ((fx>= p2 n) (values nil 0 st1))
+                  ((nl-byte? (byte s p2))
+                   (peek-plain-block-cont (set-pos st1 p2) min-indent (fx+ breaks 1)))
+                  ((fx= (byte s p2) 35) (values nil 0 st1))
+                  ((fx<= indent min-indent) (values "yaml: tab character not allowed in indentation" 0 st1))
+                  (t (values nil (fx+ breaks 1) (set-pos st1 p2))))))
+             ((fx<= indent min-indent) (values nil 0 st1))
+             (t (values nil (fx+ breaks 1) (set-pos st1 sp)))))))))
+
+  ;; Continues folding lines of a multiline block plain scalar into sb.
+  (def- (scan-plain-block-cont o a) ((st (PState o a)) (min-indent i64) (sb !strbuf)) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (or (fx>= p n) (not (nl-byte? (byte s p))))
+        (PStrOk (strbuf-to-str sb) st)
+        (bind (err breaks st1) (peek-plain-block-cont st min-indent 0)
+          (cond
+            ((not (null err)) (PStrErr err))
+            ((fx= breaks 0) (PStrOk (strbuf-to-str sb) st))
+            (t
+             (let ((p1 (pstate-pos st1)))
+               (bind (t-end r-end hit-col?) (scan-plain-line s p1 n nil p1 nil)
+                 (if hit-col?
+                   (PStrErr "yaml: mapping value ':' not allowed in multiline plain scalar")
+                   (let* (((sb1 !strbuf)
+                           (if (fx= breaks 1)
+                             (strbuf-push-byte! sb 32)
+                             (push-repeat-byte! sb 10 (fx- breaks 1))))
+                          ((sb2 !strbuf) (strbuf-push-slice! sb1 s p1 t-end))
+                          (st2 (set-pos st1 r-end)))
+                     (if (and (fx< r-end n) (fx= (byte s r-end) 35))
+                       ;; Trailing comment ends the multiline plain scalar cleanly.
+                       (PStrOk (strbuf-to-str sb2) (set-pos st2 (skip-to-eol-idx s r-end n)))
+                       (scan-plain-block-cont st2 min-indent sb2))))))))))))
+
+  ;; Parses a block-context plain scalar (possibly multiline above min-indent).
+  (def- (scan-plain-block o a) ((st (PState o a)) (min-indent i64)) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (plain-forbidden-first? s p n nil)
+        (PStrErr "yaml: unexpected indicator at start of plain scalar")
+        (bind (t-end r-end hit-col?) (scan-plain-line s p n nil p nil)
+          (if hit-col?
+            (PStrErr "yaml: mapping value ':' not allowed in plain scalar")
+            (let ((st1 (set-pos st r-end)))
+              (cond
+                ((and (fx< r-end n) (fx= (byte s r-end) 35))
+                 (PStrOk (sub s p t-end) (set-pos st1 (skip-to-eol-idx s r-end n))))
+                ((or (fx>= r-end n) (not (nl-byte? (byte s r-end))))
+                 (PStrOk (sub s p t-end) st1))
+                (t
+                 ;; Fast path: check if next line actually continues before allocating strbuf.
+                 (bind (err breaks st2) (peek-plain-block-cont st1 min-indent 0)
+                   (cond
+                     ((not (null err)) (PStrErr err))
+                     ((fx= breaks 0) (PStrOk (sub s p t-end) st1))
+                     (t
+                      (let* (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end))
+                             (p2 (pstate-pos st2)))
+                        (bind (t2 r2 hc2) (scan-plain-line s p2 n nil p2 nil)
+                          (if hc2
+                            (PStrErr "yaml: mapping value ':' not allowed in multiline plain scalar")
+                            (let* (((sb1 !strbuf)
+                                    (if (fx= breaks 1)
+                                      (strbuf-push-byte! sb0 32)
+                                      (push-repeat-byte! sb0 10 (fx- breaks 1))))
+                                   ((sb2 !strbuf) (strbuf-push-slice! sb1 s p2 t2))
+                                   (st3 (set-pos st2 r2)))
+                              (if (and (fx< r2 n) (fx= (byte s r2) 35))
+                                (PStrOk (strbuf-to-str sb2) (set-pos st3 (skip-to-eol-idx s r2 n)))
+                                (scan-plain-block-cont st3 min-indent sb2)))))))))))))))))
+
+  ;; Peeks ahead across line breaks for flow-context plain scalar continuation lines.
+  (def- (peek-plain-flow-cont o a) ((st (PState o a)) (breaks i64)) -> (values (? str) i64 (PState o a))
+    (let* ((st1 (consume-nl st))
+           (s (pstate-src st1))
+           (n (pstate-len st1))
+           (p0 (pstate-pos st1)))
+      (cond
+        ((fx>= p0 n) (values nil 0 st1))
+        ((or (doc-marker-at? s p0 n 45) (doc-marker-at? s p0 n 46))
+         (values "yaml: unexpected document marker inside flow collection" 0 st1))
+        (t
+         (let ((p1 (skip-hspace-idx s p0 n)))
+           (cond
+             ((fx>= p1 n) (values nil 0 st1))
+             ((nl-byte? (byte s p1)) (peek-plain-flow-cont (set-pos st1 p1) (fx+ breaks 1)))
+             ((or (fx= (byte s p1) 35) (flow-ind-byte? (byte s p1))) (values nil 0 st1))
+             ((and (fx= (byte s p1) 58) (end-or-ws-or-flow? s (fx+ p1 1) n)) (values nil 0 st1))
+             (t (values nil (fx+ breaks 1) (set-pos st1 p1)))))))))
+
+  ;; Continues folding lines of a multiline flow plain scalar into sb.
+  (def- (scan-plain-flow-cont o a) ((st (PState o a)) (sb !strbuf)) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (or (fx>= p n) (not (nl-byte? (byte s p))))
+        (PStrOk (strbuf-to-str sb) st)
+        (bind (err breaks st1) (peek-plain-flow-cont st 0)
+          (cond
+            ((not (null err)) (PStrErr err))
+            ((fx= breaks 0) (PStrOk (strbuf-to-str sb) st))
+            (t
+             (let ((p1 (pstate-pos st1)))
+               (bind (t-end r-end _hc) (scan-plain-line s p1 n t p1 nil)
+                 (let* (((sb1 !strbuf)
+                         (if (fx= breaks 1)
+                           (strbuf-push-byte! sb 32)
+                           (push-repeat-byte! sb 10 (fx- breaks 1))))
+                        ((sb2 !strbuf) (strbuf-push-slice! sb1 s p1 t-end)))
+                   (scan-plain-flow-cont (set-pos st1 r-end) sb2))))))))))
+
+  ;; Parses a flow-context plain scalar (stopping at flow indicators, comments, or ':'+ws/flow).
+  (def- (scan-plain-flow o a) ((st (PState o a))) -> (PStr o a)
+    (let ((s (pstate-src st)) (p (pstate-pos st)) (n (pstate-len st)))
+      (if (plain-forbidden-first? s p n t)
+        (PStrErr "yaml: unexpected indicator at start of flow plain scalar")
+        (bind (t-end r-end _hc) (scan-plain-line s p n t p nil)
+          (let ((st1 (set-pos st r-end)))
+            (if (or (fx>= r-end n) (not (nl-byte? (byte s r-end))))
+              (PStrOk (sub s p t-end) st1)
+              (bind (err breaks st2) (peek-plain-flow-cont st1 0)
+                (cond
+                  ((not (null err)) (PStrErr err))
+                  ((fx= breaks 0) (PStrOk (sub s p t-end) st1))
+                  (t
+                   (let* (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end))
+                          (p2 (pstate-pos st2)))
+                     (bind (t2 r2 _hc2) (scan-plain-line s p2 n t p2 nil)
+                       (let* (((sb1 !strbuf)
+                               (if (fx= breaks 1)
+                                 (strbuf-push-byte! sb0 32)
+                                 (push-repeat-byte! sb0 10 (fx- breaks 1))))
+                              ((sb2 !strbuf) (strbuf-push-slice! sb1 s p2 t2)))
+                         (scan-plain-flow-cont (set-pos st2 r2) sb2)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-line lookahead for block mapping implicit keys
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans a single-line double-quoted string for mapping-key lookahead, returning end index or -1.
+  (def- scan-dquote-oneline ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((nl-byte? b) -1)
+          ((fx= b 34) (fx+ i 1))
+          ((fx= b 92) (if (and (fx< (fx+ i 1) n) (not (nl-byte? (byte s (fx+ i 1)))))
+                        (scan-dquote-oneline s (fx+ i 2) n) -1))
+          (t (scan-dquote-oneline s (fx+ i 1) n))))))
+
+  ;; Scans a single-line single-quoted string for mapping-key lookahead, returning end index or -1.
+  (def- scan-squote-oneline ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((nl-byte? b) -1)
+          ((fx= b 39)
+           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+             (scan-squote-oneline s (fx+ i 2) n)
+             (fx+ i 1)))
+          (t (scan-squote-oneline s (fx+ i 1) n))))))
+
+  ;; Scans a single-line balanced flow collection for complex-key lookahead, returning end index or -1.
+  (def- scan-flow-oneline ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx> depth 128)) -1)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((nl-byte? b) -1)
+           ((fx= b 34)
+            (let ((e (scan-dquote-oneline s (fx+ i 1) n)))
+              (if (fx< e 0) -1 (scan-flow-oneline s e n depth))))
+           ((fx= b 39)
+            (let ((e (scan-squote-oneline s (fx+ i 1) n)))
+              (if (fx< e 0) -1 (scan-flow-oneline s e n depth))))
+           ((or (fx= b 91) (fx= b 123))
+            (scan-flow-oneline s (fx+ i 1) n (fx+ depth 1)))
+           ((or (fx= b 93) (fx= b 125))
+            (if (fx= depth 1) (fx+ i 1) (scan-flow-oneline s (fx+ i 1) n (fx- depth 1))))
+           (t (scan-flow-oneline s (fx+ i 1) n depth)))))))
+
+  ;; Skips inline properties (&anchor / !tag) on the same line during block-mapping key lookahead.
+  (def- skip-props-oneline ((s str) (p i64) (n i64)) -> i64
+    (if (fx>= p n)
+      p
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 38)
+           (let ((e (scan-anchor-end s (fx+ p 1) n)))
+             (if (fx= e (fx+ p 1)) p (skip-props-oneline s (skip-hspace-idx s e n) n))))
+          ((fx= b 33)
+           (let ((e (scan-tag-end s p n)))
+             (if (fx< e 0) p (skip-props-oneline s (skip-hspace-idx s e n) n))))
+          (t p)))))
+
+  ;; Returns t when the current line at p contains an implicit block mapping key followed by ':' + ws/nl/EOF.
+  (def- line-has-block-map-colon? ((s str) (p i64) (n i64)) -> bool
+    (let ((p1 (skip-props-oneline s p n)))
+      (if (fx>= p1 n)
+        nil
+        (let ((b (byte s p1)))
+          (cond
+            ((or (nl-byte? b) (fx= b 35) (fx= b 124) (fx= b 62)) nil)
+            ((and (fx= b 58) (end-or-ws? s (fx+ p1 1) n)) t)
+            ((and (or (fx= b 45) (fx= b 63)) (end-or-ws? s (fx+ p1 1) n)) nil)
+            ((fx= b 34)
+             (let ((e (scan-dquote-oneline s (fx+ p1 1) n)))
+               (if (fx< e 0)
+                 nil
+                 (let ((c (skip-hspace-idx s e n)))
+                   (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
+            ((fx= b 39)
+             (let ((e (scan-squote-oneline s (fx+ p1 1) n)))
+               (if (fx< e 0)
+                 nil
+                 (let ((c (skip-hspace-idx s e n)))
+                   (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
+            ((or (fx= b 91) (fx= b 123))
+             (let ((e (scan-flow-oneline s p1 n 0)))
+               (if (fx< e 0)
+                 nil
+                 (let ((c (skip-hspace-idx s e n)))
+                   (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
+            ((fx= b 42)
+             (let* ((e (scan-anchor-end s (fx+ p1 1) n))
+                    (c (skip-hspace-idx s e n)))
+               (and (fx> e (fx+ p1 1)) (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))
+            ((plain-forbidden-first? s p1 n nil) nil)
+            (t
+             (bind (_t _r hit-col?) (scan-plain-line s p1 n nil p1 nil)
+               hit-col?)))))))
+
+  ;; Returns t when byte at p starts a JSON-like flow key ('"', '\'', '[', '{').
+  (def- starts-json-like-key? ((s str) (p i64) (n i64)) -> bool
+    (if (fx>= p n)
+      nil
+      (let ((b (byte s p)))
+        (or (fx= b 34) (fx= b 39) (fx= b 91) (fx= b 123)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stream, directive, and multi-document parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates %YAML, records per-document %TAG handles, and ignores reserved directives before a --- marker.
+  (def- (parse-directives-loop o a) ((st (PState o a)) (saw-yaml? bool) (saw-any? bool)) -> (values (? str) bool (PState o a))
+    (match (skip-blanks-and-comments st)
+      ((PStepErr msg) (values msg nil st))
+      ((PStepOk st0)
+       (let ((s (pstate-src st0)) (p (pstate-pos st0)) (n (pstate-len st0)))
+         (if (and (fx< p n) (fx= (cur-col st0) 0) (fx= (byte s p) 37))
+           (let* ((eol (skip-to-eol-idx s p n))
+                  (line (sub s p eol))
+                  (st1 (if (fx< eol n) (consume-nl (set-pos st0 eol)) (set-pos st0 eol))))
+             (cond
+               ((and (fx>= (len line) 5) (string-eq-at line 0 "%YAML")
+                     (or (fx= (len line) 5) (hspace-byte? (byte line 5))))
+                (if saw-yaml?
+                  (values "yaml: duplicate %YAML directive" nil st1)
+                  (let* ((vp (skip-hspace-idx line 5 (len line)))
+                         (vdot (scan-digits line vp (len line))))
+                    (if (and (fx> vdot vp) (fx< vdot (len line)) (fx= (byte line vdot) 46)
+                             (equal (sub line vp vdot) "1"))
+                      (let* ((vend (scan-digits line (fx+ vdot 1) (len line)))
+                             (tail (skip-hspace-idx line vend (len line))))
+                        (if (and (fx> vend (fx+ vdot 1))
+                                 (or (fx= tail (len line)) (and (fx> tail vend) (fx= (byte line tail) 35))))
+                          (parse-directives-loop st1 t t)
+                          (values "yaml: invalid %YAML directive syntax" nil st1)))
+                      (values "yaml: unsupported YAML version in %YAML directive" nil st1)))))
+               ((and (fx>= (len line) 4) (string-eq-at line 0 "%TAG")
+                     (or (fx= (len line) 4) (hspace-byte? (byte line 4))))
+                (bind (terr h pfx) (parse-tag-directive line)
+                  (cond
+                    ((not (null terr)) (values terr nil st1))
+                    ((has (pstate-tag-handles st1) h)
+                     (values (cat "yaml: duplicate %TAG directive for handle " (err-snippet h)) nil st1))
+                    (t (parse-directives-loop (pstate-with-tag-handles st1 (put (pstate-tag-handles st1) h pfx))
+                                              saw-yaml? t)))))
+               ;; YAML 1.2 section 6.8: reserved directives (any other ns-directive-name) are ignored.
+               ((and (fx>= (len line) 2) (not (ws-byte? (byte line 1))))
+                (parse-directives-loop st1 saw-yaml? t))
+               (t (values "yaml: invalid directive" nil st1))))
+           (values nil saw-any? st0))))))
+
+  ;; Advances i past non-whitespace bytes of a directive parameter.
+  (def- scan-nonws-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws-byte? (byte s i))))
+      (scan-nonws-idx s (fx+ i 1) n)
+      i))
+
+  ;; Returns t when h is a YAML 1.2 tag handle: "!", "!!", or "!" ns-word-char+ "!".
+  (def- valid-tag-handle? ((h str)) -> bool
+    (let ((n (len h)))
+      (cond
+        ((or (fx= n 0) (not (fx= (byte h 0) 33)) (not (fx= (byte h (fx- n 1)) 33))) nil)
+        ((fx<= n 2) t)
+        (t (fx= (named-handle-end h 1 n) (fx- n 1))))))
+
+  ;; Parses "%TAG <handle> <prefix>" (YAML 1.2 section 6.8.2) into (values err-msg handle prefix).
+  (def- parse-tag-directive ((line str)) -> (values (? str) str str)
+    (let* ((n (len line))
+           (p0 (skip-hspace-idx line 4 n))
+           (he (scan-nonws-idx line p0 n))
+           (p1 (skip-hspace-idx line he n))
+           (pe (scan-nonws-idx line p1 n))
+           (tail (skip-hspace-idx line pe n)))
+      (cond
+        ((or (fx= p0 4) (fx= he p0) (fx= p1 he) (fx= pe p1))
+         (values "yaml: invalid %TAG directive syntax" "" ""))
+        ((not (valid-tag-handle? (sub line p0 he)))
+         (values "yaml: invalid %TAG directive handle" "" ""))
+        ((not (or (fx= tail n) (and (fx> tail pe) (fx= (byte line tail) 35))))
+         (values "yaml: invalid %TAG directive syntax" "" ""))
+        (t (values nil (sub line p0 he) (sub line p1 pe)))))))

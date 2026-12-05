@@ -1,0 +1,70 @@
+;; GraphQL validation over name sets and fragment dependencies, without AST traversal.
+(module exp.graphql_validate
+  (import result :as res)
+  (import exp.graphql_lex :only (clip))
+  (export verr qn FragInfo reach-all dup-names name-set op-closure undef-errs)
+
+  ;; Formats a validation error tagged with its rule name.
+  (def- verr ((rule str) (msg str)) -> str
+    (cat "graphql: [" rule "] " msg))
+
+  ;; Quotes a clipped name.
+  (def- qn ((name str)) -> str
+    (cat "\"" (clip name) "\""))
+
+  ;; Per fragment name, (variable usages . spread names) of its last definition; computed once per validation.
+  (type FragInfo (map str (pair (list str) (list str))))
+
+  ;; Fragment names reachable from the stack of spread names (each name expanded once, last definition wins).
+  (def- reach-all ((stack (list str)) (info FragInfo) (seen (!map str bool))) -> (map str bool)
+    (cond
+      ((null stack) seen)
+      ((has seen (car stack)) (reach-all (cdr stack) info seen))
+      (t (reach-all (match (res/map-get-opt info (car stack)) ((res/Some fi) (append (cdr fi) (cdr stack))) ((res/None) (cdr stack)))
+           info (put seen (car stack) t)))))
+
+  ;; Occurrence counts of names.
+  (def- count-names ((xs (list str)) (m (!map str i64))) -> (!map str i64)
+    (if (null xs) m (let ((k (get-or m (car xs) 0))) (count-names (cdr xs) (put m (car xs) (fx+ k 1))))))
+
+  ;; Reports each name counted more than once, once, in order of first occurrence.
+  (def- dup-report ((xs (list str)) (m (!map str i64)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((x (car xs)))
+        (if (fx> (get-or m x 0) 1)
+          (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
+          (dup-report (cdr xs) m rule pre acc)))))
+
+  ;; One error per name occurring more than once in xs (graphql-js groupBy semantics).
+  (def- dup-names ((xs (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) acc (dup-report xs (count-names xs (make-map)) rule pre acc)))
+
+  ;; Set of names.
+  (def- name-set ((xs (list str)) (m (!map str bool))) -> (map str bool)
+    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
+
+  ;; Variable usages of every fragment reachable from the spread stack, each name expanded once per operation;
+  ;; budget is charged one step per fragment, usage and spread and goes negative when exhausted.
+  (def- op-closure ((stack (list str)) (info FragInfo) (seen (!map str bool)) (uses (list str)) (budget i64))
+                    -> (values (list str) i64)
+    (cond
+      ((or (null stack) (fx< budget 0)) (values uses budget))
+      ((has seen (car stack)) (op-closure (cdr stack) info seen uses budget))
+      (t (match (res/map-get-opt info (car stack))
+           ((res/None) (op-closure (cdr stack) info (put seen (car stack) t) uses budget))
+           ((res/Some fi)
+            (let ((fu (car fi)) (sp (cdr fi)))
+              (op-closure (append sp (cdr stack)) info (put seen (car stack) t) (append fu uses)
+                (fx- budget (fx+ 1 (fx+ (len fu) (len sp)))))))))))
+
+  ;; NoUndefinedVariables: one error per usage (in the operation and its fragments) of an undefined variable.
+  (def- undef-errs ((uses (list str)) (defined (map str bool)) (op str) (acc (list str))) -> (list str)
+    (if (null uses)
+      acc
+      (undef-errs (cdr uses) defined op
+        (if (has defined (car uses))
+          acc
+          (cons (verr "NoUndefinedVariables"
+                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
+            acc))))))

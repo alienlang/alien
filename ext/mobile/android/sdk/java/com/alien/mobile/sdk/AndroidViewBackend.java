@@ -2,6 +2,7 @@ package com.alien.mobile.sdk;
 
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -18,6 +19,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CompoundButton;
@@ -80,11 +82,34 @@ public final class AndroidViewBackend implements AlienViewBackend {
             this.isLazyList = isLazyList;
             this.bindIncarnation = bindIncarnation;
             this.surface = new AlienLayoutViewGroup(ctx);
+            this.surface.setClipChildren(true);
+            this.surface.setClipToPadding(true);
+            setClipChildren(true);
+            setClipToPadding(true);
+            setOutlineProvider(ViewOutlineProvider.BOUNDS);
+            setClipToOutline(true);
             setFillViewport(false);
             setVerticalScrollBarEnabled(true);
             addView(surface, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int save = canvas.save();
+            try {
+                int sx = getScrollX();
+                int sy = getScrollY();
+                int left = sx + getPaddingLeft();
+                int top = sy + getPaddingTop();
+                int right = Math.max(left, sx + getWidth() - getPaddingRight());
+                int bottom = Math.max(top, sy + getHeight() - getPaddingBottom());
+                canvas.clipRect(left, top, right, bottom);
+                super.dispatchDraw(canvas);
+            } finally {
+                canvas.restoreToCount(save);
+            }
         }
 
         /**
@@ -1158,7 +1183,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_CLIP:
-                if (v instanceof ViewGroup) {
+                if (rec.scrollView != null) {
+                    /* AlienScrollView always clips its scrolled viewport to its own bounds. */
+                    rec.scrollView.setClipChildren(true);
+                    rec.scrollView.setClipToPadding(true);
+                    rec.scrollView.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+                    rec.scrollView.setClipToOutline(true);
+                    rec.scrollView.surface.setClipChildren(true);
+                    rec.scrollView.surface.setClipToPadding(true);
+                } else if (v instanceof ViewGroup) {
                     ((ViewGroup) v).setClipChildren(value != 0);
                     ((ViewGroup) v).setClipToPadding(value != 0);
                 }

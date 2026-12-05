@@ -8,7 +8,7 @@
 ;;;   (gql/gql-analyze doc)                      ; (res/Ok GqlAnalysis): expanded depth, fields, aliases, cost
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
 ;;;
-;;; 100% pure, importing only `result`. The lexer and parser follow the October 2021 grammar for executable and
+;;; 100% pure. The lexer and parser follow the October 2021 grammar for executable and
 ;;; type system documents, the printer reproduces the graphql-js 16 reference printer byte for byte (keeping `query`
 ;;; where a bare `{` would not reparse), and every resource limit (bytes, tokens, bracket nesting, AST nodes, aliases,
 ;;; directives per location, cost) is enforced while parsing or analyzing, so hostile input fails fast with
@@ -16,6 +16,14 @@
 
 (module exp.graphql
   (import result :as res)
+  (import exp.graphql_lex :only (clip Px fail fail-limit peek-at name-start? digit? name-end skip-ignored
+    st-pos peek adv nodes+ alias+ tok-desc expected expect open kw? expect-kw scan-string scan-block
+    scan-number p-name op-kind p-delimited opt-byte p-locations ext-check type-system-kw? make-px parser-source
+    parser-length parser-directive-limit))
+  (import exp.graphql_print :only (op-word nl bs-plan b01 m-block-str e-block-str ps-size e-str m-names e-names
+    e-block-open e-block-close c-space c-word c-names k-word k-str k-names))
+  (import exp.graphql_validate :only (verr qn FragInfo reach-all dup-names name-set op-closure undef-errs))
+  (import exp.graphql_limits :only (sat-cap clamp-limit s+ s* imax int-sat))
   (export GqlDoc gqldoc-p GqlOpts gqlopts-p GqlAnalysis gqlanalysis-p
           gql-default-opts gql-opts
           gqlopts-with-max-bytes gqlopts-with-max-tokens gqlopts-with-max-depth gqlopts-with-max-nodes
@@ -31,10 +39,6 @@
   ;; Options and limits
   ;; ---------------------------------------------------------------------------
 
-  ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in f64 and in JavaScript).
-  (def- sat-cap () -> i64
-    9007199254740991)
-
   ;; Resource limits; only gql-default-opts, gql-opts and the clamping gqlopts-with-* setters build one.
   (struct GqlOpts (cap-bytes i64) (cap-tokens i64) (cap-depth i64) (cap-nodes i64) (cap-aliases i64)
     (cap-dirs i64) (cap-cost i64))
@@ -42,14 +46,6 @@
   ;; Defaults: 64 MiB, 200,000 tokens, nesting 128, 200,000 nodes, 1,000 aliases, 200 directives, cost 10,000.
   (def gql-default-opts () -> GqlOpts
     (make-gqlopts 67108864 200000 128 200000 1000 200 10000))
-
-  ;; Clamps any value to 0..ceiling without raising: exact integers (BigInts too) saturate, others give 0. Every
-  ;; ceiling is at most 2^53 - 1, so comparing in f64 cannot change the result.
-  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
-    (if (and (numberp n) (not (f64p n)))
-      (let ((v (f64 n)))
-        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
-      0))
 
   ;; Builds options from seven limits, each clamped to its hard ceiling (64 MiB, 2^24 tokens, nesting 512, 2^25
   ;; nodes, 2^24 aliases, 65,536 directives, cost 2^53 - 1); never raises.
@@ -177,404 +173,14 @@
   (def gql-definition-count ((doc GqlDoc)) -> i64
     (len (gqldoc-defs doc)))
 
-  ;; Keyword spelling of an operation kind.
-  (def- op-word ((k i64)) -> str
-    (cond ((fx= k 0) "query") ((fx= k 1) "mutation") (t "subscription")))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Diagnostics
-  ;; ---------------------------------------------------------------------------
-
-  ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
-  (def- clip ((s str)) -> str
-    (if (fx<= (len s) 64) s (cat (sub s 0 (clip-at s 64)) "...")))
-
-  ;; Backs a cut offset off UTF-8 continuation bytes.
-  (def- clip-at ((s str) (i i64)) -> i64
-    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (clip-at s (fx- i 1)) i))
-
-  ;; Uppercase hexadecimal digit of a nibble.
-  (def- hex-digit ((d i64)) -> i64
-    (if (fx< d 10) (fx+ d 48) (fx+ d 55)))
-
-  ;; Four uppercase hex digits of v (0..FFFF).
-  (def- hex4-str ((v i64)) -> str
-    (cat (bytes-byte (hex-digit (fxand (fxshr v 12) 15))) (bytes-byte (hex-digit (fxand (fxshr v 8) 15)))
-      (bytes-byte (hex-digit (fxand (fxshr v 4) 15))) (bytes-byte (hex-digit (fxand v 15)))))
-
-  ;; 1-based line and column (in Unicode scalar values) of byte offset pos; CR, LF and CRLF each end a line.
-  (def- line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
-    (if (fx>= i pos)
-      (values line col)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 10) (line-col s (fx+ i 1) pos (fx+ line 1) 1))
-          ((fx= b 13)
-           (line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
-          ((fx= (fxand b 192) 128) (line-col s (fx+ i 1) pos line col))
-          (t (line-col s (fx+ i 1) pos line (fx+ col 1)))))))
-
-  ;; Read-only parser state: source, length, and the token, depth, node, alias and directive limits.
-  (struct Px (s str) (n i64) (tokens i64) (depth i64) (nodes i64) (aliases i64) (dirs i64))
-
-  ;; Aborts the enclosing catch-return with a positioned syntax error.
-  (def- (fail a) ((c Px) (pos i64) (msg str)) -> a
-    (bind (line col) (line-col (px-s c) 0 pos 1 1)
-      (return-val (res/Err (cat "graphql: Syntax Error: " msg " (line " (str line) ", column " (str col) ")")))))
-
-  ;; Aborts the enclosing catch-return with a positioned resource-limit error.
-  (def- (fail-limit a) ((c Px) (pos i64) (what str) (cap i64)) -> a
-    (bind (line col) (line-col (px-s c) 0 pos 1 1)
-      (return-val (res/Err (cat "graphql: document exceeds " what " (" (str cap) ") (line " (str line) ", column "
-                             (str col) ")")))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Lexer
-  ;; ---------------------------------------------------------------------------
-
-  ;; Byte at i, or -1 at or past n.
-  (def- peek-at ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx>= i 0) (fx< i n)) (byte s i) -1))
-
-  ;; NameStart: '_' or an ASCII letter.
-  (def- name-start? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
-
-  ;; ASCII decimal digit.
-  (def- digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
-  ;; NameContinue: NameStart or a digit.
-  (def- name-char? ((b i64)) -> bool
-    (or (name-start? b) (digit? b)))
-
-  ;; End offset of the name continuation starting at i.
-  (def- name-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (name-char? (byte s i))) (name-end s (fx+ i 1) n) i))
-
-  ;; True when byte i exists and lies in lo..hi.
-  (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
-
-  ;; Length of the well-formed UTF-8 scalar at i (lead byte b >= 0x80), or 0 when malformed, overlong, a
-  ;; surrogate, or above U+10FFFF.
-  (def- utf8-size ((s str) (i i64) (n i64) (b i64)) -> i64
-    (let ((c1 (fx+ i 1)) (c2 (fx+ i 2)) (c3 (fx+ i 3)))
-      (cond
-        ((and (fx>= b 194) (fx<= b 223)) (if (cont? s c1 n 128 191) 2 0))
-        ((fx= b 224) (if (and (cont? s c1 n 160 191) (cont? s c2 n 128 191)) 3 0))
-        ((fx= b 237) (if (and (cont? s c1 n 128 159) (cont? s c2 n 128 191)) 3 0))
-        ((and (fx>= b 225) (fx<= b 239)) (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191)) 3 0))
-        ((fx= b 240) (if (and (cont? s c1 n 144 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
-        ((and (fx>= b 241) (fx<= b 243))
-         (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
-        ((fx= b 244) (if (and (cont? s c1 n 128 143) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
-        (t 0))))
-
-  ;; Offset of the line break or EOF that ends a comment body; malformed UTF-8 fails.
-  (def- skip-comment ((c Px) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 10) (fx= b 13)) i)
-          ((fx< b 128) (skip-comment c s (fx+ i 1) n))
-          (t (let ((k (utf8-size s i n b)))
-               (if (fx= k 0) (fail c i "Invalid UTF-8 in comment") (skip-comment c s (fx+ i k) n))))))))
-
-  ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) and returns the next token offset.
-  (def- skip-ignored ((c Px) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 32) (fx= b 10) (fx= b 44) (fx= b 9) (fx= b 13)) (skip-ignored c s (fx+ i 1) n))
-          ((fx= b 35) (skip-ignored c s (skip-comment c s (fx+ i 1) n) n))
-          ((and (fx= b 239) (cont? s (fx+ i 1) n 187 187) (cont? s (fx+ i 2) n 191 191)) (skip-ignored c s (fx+ i 3) n))
-          (t i)))))
-
-  ;; Byte offset of the current token in packed parser position st (low 27 bits; the rest counts tokens).
-  (def- st-pos ((st i64)) -> i64
-    (fxand st 134217727))
-
-  ;; Byte at the current token, or -1 at EOF.
-  (def- peek ((c Px) (st i64)) -> i64
-    (peek-at (px-s c) (st-pos st) (px-n c)))
-
-  ;; Consumes the token ending at end: skips Ignored text after it and counts it against max-tokens.
-  (def- adv ((c Px) (st i64) (end i64)) -> i64
-    (let ((tok (fx+ (fxshr st 27) 1)))
-      (if (fx> tok (px-tokens c))
-        (fail-limit c (st-pos st) "max-tokens" (px-tokens c))
-        (fxor (skip-ignored c (px-s c) end (px-n c)) (fxshl tok 27)))))
-
-  ;; Adds k AST nodes to packed counters cnt (low 30 bits nodes, high bits aliases), enforcing max-nodes.
-  (def- nodes+ ((c Px) (st i64) (cnt i64) (k i64)) -> i64
-    (let ((total (fx+ cnt k)))
-      (if (fx> (fxand total 1073741823) (px-nodes c)) (fail-limit c (st-pos st) "max-nodes" (px-nodes c)) total)))
-
-  ;; Counts one alias, enforcing max-aliases.
-  (def- alias+ ((c Px) (st i64) (cnt i64)) -> i64
-    (let ((total (fx+ cnt 1073741824)))
-      (if (fx> (fxshr total 30) (px-aliases c)) (fail-limit c (st-pos st) "max-aliases" (px-aliases c)) total)))
-
-  ;; Describes the token at pos for diagnostics; a name is scanned and copied for at most 65 bytes, then clipped.
-  (def- tok-desc ((c Px) (pos i64)) -> str
-    (let* ((s (px-s c)) (n (px-n c)) (b (peek-at s pos n)))
-      (cond
-        ((fx< b 0) "<EOF>")
-        ((name-start? b) (cat "Name \"" (clip (sub s pos (name-end s pos (imin n (fx+ pos 65))))) "\""))
-        ((or (digit? b) (fx= b 45)) "Number")
-        ((fx= b 34) "String")
-        ((string-eq-at s pos "...") "\"...\"")
-        ((and (fx> b 32) (fx< b 127)) (cat "\"" (bytes-byte b) "\""))
-        ((fx< b 128) (cat "character U+" (hex4-str b)))
-        (t "non-ASCII character"))))
-
-  ;; Fails with "Expected what, found <token>".
-  (def- (expected a) ((c Px) (st i64) (what str)) -> a
-    (fail c (st-pos st) (cat "Expected " what ", found " (tok-desc c (st-pos st)))))
-
-  ;; Consumes the single-byte punctuator b.
-  (def- expect ((c Px) (st i64) (b i64) (what str)) -> i64
-    (if (fx= (peek c st) b) (adv c st (fx+ (st-pos st) 1)) (expected c st what)))
-
-  ;; Consumes opening bracket b, failing when the new nesting level exceeds max-depth.
-  (def- open ((c Px) (st i64) (b i64) (what str) (d i64)) -> i64
-    (if (fx>= d (px-depth c)) (fail-limit c (st-pos st) "max-depth" (px-depth c)) (expect c st b what)))
-
-  ;; True when the token at st is exactly the Name kw.
-  (def- kw? ((c Px) (st i64) (kw str)) -> bool
-    (let ((s (px-s c)) (pos (st-pos st)))
-      (and (fx<= (fx+ pos (len kw)) (px-n c)) (string-eq-at s pos kw)
-        (not (name-char? (peek-at s (fx+ pos (len kw)) (px-n c)))))))
-
-  ;; Consumes the keyword kw.
-  (def- expect-kw ((c Px) (st i64) (kw str)) -> i64
-    (if (kw? c st kw) (adv c st (fx+ (st-pos st) (len kw))) (expected c st (cat "\"" kw "\""))))
-
-  ;; Value of a hex digit byte, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((digit? b) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
-
-  ;; Value of four hex digits at i, or -1 when any is missing or not hex.
-  (def- hex4 ((s str) (i i64) (n i64)) -> i64
-    (let ((a (hex-val (peek-at s i n))) (b (hex-val (peek-at s (fx+ i 1) n)))
-          (c (hex-val (peek-at s (fx+ i 2) n))) (d (hex-val (peek-at s (fx+ i 3) n))))
-      (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d))))))
-
-  ;; Unicode scalar value: 0..D7FF or E000..10FFFF.
-  (def- scalar? ((v i64)) -> bool
-    (and (fx>= v 0) (or (fx<= v 55295) (and (fx>= v 57344) (fx<= v 1114111)))))
-
-  ;; Appends scalar cp as UTF-8.
-  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048)
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 192 (fxshr cp 6)))))
-         (strbuf-push-byte! o (fxor 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 224 (fxshr cp 12))))
-              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! p (fxor 128 (fxand cp 63)))))
-      (t
-       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 240 (fxshr cp 18))))
-              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 12) 63))))
-              ((q !strbuf) (strbuf-push-byte! p (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! q (fxor 128 (fxand cp 63)))))))
-
-  ;; Decodes the braced escape \u{...} whose digits start at k: any number of hex digits naming a scalar value.
-  (def- escape-braced ((c Px) (s str) (n i64) (j i64) (k i64) (v i64) (digits i64)) -> (values i64 i64)
-    (let* ((b (peek-at s k n)) (h (hex-val b)))
-      (cond
-        ((fx>= h 0) (escape-braced c s n j (fx+ k 1) (if (fx> v 1114111) v (fxor (fxshl v 4) h)) (fx+ digits 1)))
-        ((and (fx= b 125) (fx> digits 0) (scalar? v)) (values v (fx- (fx+ k 1) j)))
-        (t (fail c j "Invalid Unicode escape sequence")))))
-
-  ;; Decodes the escape at backslash j as (values scalar size), joining a fixed-width surrogate pair.
-  (def- escape-at ((c Px) (s str) (n i64) (j i64)) -> (values i64 i64)
-    (let ((e (peek-at s (fx+ j 1) n)))
-      (cond
-        ((or (fx= e 34) (fx= e 92) (fx= e 47)) (values e 2))
-        ((fx= e 98) (values 8 2))
-        ((fx= e 102) (values 12 2))
-        ((fx= e 110) (values 10 2))
-        ((fx= e 114) (values 13 2))
-        ((fx= e 116) (values 9 2))
-        ((fx= e 117)
-         (if (fx= (peek-at s (fx+ j 2) n) 123)
-           (escape-braced c s n j (fx+ j 3) 0 0)
-           (let ((h (hex4 s (fx+ j 2) n)))
-             (cond
-               ((scalar? h) (values h 6))
-               ((and (fx>= h 55296) (fx<= h 56319) (string-eq-at s (fx+ j 6) "\\u")
-                  (let ((lo (hex4 s (fx+ j 8) n))) (and (fx>= lo 56320) (fx<= lo 57343))))
-                (values (fx+ 65536 (fxor (fxshl (fx- h 55296) 10) (fx- (hex4 s (fx+ j 8) n) 56320))) 12))
-               (t (fail c j "Invalid Unicode escape sequence"))))))
-        (t (fail c j "Invalid character escape sequence")))))
-
-  ;; Offset of the first quote or backslash at or after i; fails on a line break, EOF or malformed UTF-8.
-  (def- plain-str-end ((c Px) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      (fail c i "Unterminated string")
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92)) i)
-          ((or (fx= b 10) (fx= b 13)) (fail c i "Unterminated string"))
-          ((fx< b 128) (plain-str-end c s (fx+ i 1) n))
-          (t (let ((k (utf8-size s i n b)))
-               (if (fx= k 0) (fail c i "Invalid UTF-8 within String") (plain-str-end c s (fx+ i k) n))))))))
-
-  ;; Copies plain runs and decoded escapes of a string body into out until the closing quote.
-  (def- str-escaped ((c Px) (s str) (n i64) (i i64) (j i64) (out !strbuf)) -> (values str i64)
-    (let* (((o1 !strbuf) (strbuf-push-slice! out s i j)))
-      (if (fx= (byte s j) 34)
-        (values (strbuf-to-str o1) (fx+ j 1))
-        (bind (cp k) (escape-at c s n j)
-          (let* (((o2 !strbuf) (push-utf8 o1 cp)) (next (fx+ j k)))
-            (str-escaped c s n next (plain-str-end c s next n) o2))))))
-
-  ;; Scans a single-line string body from i: (values decoded-value offset-after-closing-quote).
-  (def- scan-string ((c Px) (i i64)) -> (values str i64)
-    (let* ((s (px-s c)) (n (px-n c)) (j (plain-str-end c s i n)))
-      (if (fx= (byte s j) 34)
-        (values (sub s i j) (fx+ j 1))
-        (str-escaped c s n i j (strbuf-new (fx+ (fx- j i) 16))))))
-
-  ;; Pass 1 over a block string body: (values end cmin first last escaped multiline), where end is the closing
-  ;; quotes' offset, cmin the common indent of non-blank lines after the first, first/last the non-blank line
-  ;; indices (-1 when all lines are blank). Line state: ind leading whitespace, content a non-blank line.
-  (def- block-scan ((c Px) (s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
-                    (last i64) (esc bool) (multi bool)) -> (values i64 i64 i64 i64 bool bool)
-    (if (fx>= k n)
-      (fail c k "Unterminated string")
-      (let ((b (byte s k)))
-        (cond
-          ((and (fx= b 34) (string-eq-at s k "\"\"\""))
-           (values k (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
-             (if content li last) esc multi))
-          ((and (fx= b 92) (string-eq-at s (fx+ k 1) "\"\"\""))
-           (block-scan c s n (fx+ k 4) li ind t cmin first last t multi))
-          ((or (fx= b 10) (fx= b 13))
-           (block-scan c s n (if (and (fx= b 13) (fx= (peek-at s (fx+ k 1) n) 10)) (fx+ k 2) (fx+ k 1)) (fx+ li 1) 0 nil
-             (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
-             (if content li last) esc t))
-          ((or (fx= b 32) (fx= b 9)) (block-scan c s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
-          ((fx< b 128) (block-scan c s n (fx+ k 1) li ind t cmin first last esc multi))
-          (t (let ((sz (utf8-size s k n b)))
-               (if (fx= sz 0)
-                 (fail c k "Invalid UTF-8 within String")
-                 (block-scan c s n (fx+ k sz) li ind t cmin first last esc multi))))))))
-
-  ;; Offset of the next line break at or after k, or end.
-  (def- line-end ((s str) (k i64) (end i64)) -> i64
-    (if (or (fx>= k end) (let ((b (byte s k))) (or (fx= b 10) (fx= b 13)))) k (line-end s (fx+ k 1) end)))
-
-  ;; Skips at most m spaces or tabs from k before le.
-  (def- skip-ws-upto ((s str) (k i64) (le i64) (m i64)) -> i64
-    (if (and (fx> m 0) (fx< k le) (let ((b (byte s k))) (or (fx= b 32) (fx= b 9))))
-      (skip-ws-upto s (fx+ k 1) le (fx- m 1))
-      k))
-
-  ;; Offset of the next \""" at or after k, or -1; a miss is remembered by the caller so the tail is scanned once.
-  (def- next-esc ((s str) (k i64)) -> i64
-    (string-find s "\\\"\"\"" k))
-
-  ;; Copies raw block-string text [k, le) to out, turning each \""" into """; ne is the next escape offset at or
-  ;; after k, or -1 when none remain.
-  (def- push-unescaped ((s str) (k i64) (le i64) (ne i64) (out !strbuf)) -> !strbuf
-    (if (or (fx< ne 0) (fx>= ne le))
-      (strbuf-push-slice! out s k le)
-      (let* (((o1 !strbuf) (strbuf-push-slice! out s k ne)) ((o2 !strbuf) (strbuf-push-str! o1 "\"\"\"")))
-        (push-unescaped s (fx+ ne 4) le (next-esc s (fx+ ne 4)) o2))))
-
-  ;; Next escape cursor after the line ending at le: unchanged while it lies beyond le, else searched once more.
-  (def- esc-after ((s str) (le i64) (ne i64)) -> i64
-    (cond ((fx< ne 0) ne) ((fx>= ne le) ne) (t (esc-after s le (next-esc s (fx+ ne 4))))))
-
-  ;; Pass 2: emits lines first..last of the raw body [k, end), removing cmin indentation from all but line 0; ne is
-  ;; the next \""" offset (-1 when none), so the escape search covers each byte at most once.
-  (def- block-emit ((s str) (k i64) (end i64) (li i64) (first i64) (last i64) (cmin i64) (ne i64) (out !strbuf)) -> !strbuf
-    (if (fx> li last)
-      out
-      (let* ((le (line-end s k end))
-             (next (cond ((fx>= le end) end)
-                     ((and (fx= (byte s le) 13) (fx< (fx+ le 1) end) (fx= (byte s (fx+ le 1)) 10)) (fx+ le 2))
-                     (t (fx+ le 1)))))
-        (if (fx< li first)
-          (block-emit s next end (fx+ li 1) first last cmin (esc-after s le ne) out)
-          (let* ((start (if (fx= li 0) k (skip-ws-upto s k le cmin)))
-                 ((o1 !strbuf) (if (fx> li first) (strbuf-push-byte! out 10) out))
-                 ((o2 !strbuf) (push-unescaped s start le ne o1)))
-            (block-emit s next end (fx+ li 1) first last cmin (esc-after s le ne) o2))))))
-
-  ;; Scans a block string body from i (after the opening quotes) per BlockStringValue (spec 2.9.4):
-  ;; (values value offset-after-closing-quotes).
-  (def- scan-block ((c Px) (i i64)) -> (values str i64)
-    (let ((s (px-s c)) (n (px-n c)))
-      (bind (end cmin first last esc multi)
-            (if (fx< (string-find s "\"\"\"" i) 0) (fail c n "Unterminated string") (block-scan c s n i 0 0 nil (sat-cap) -1 -1 nil nil))
-        (values
-          (cond
-            ((fx< first 0) "")
-            ((and (not esc) (not multi)) (sub s i end))
-            (t (strbuf-to-str (block-emit s i end 0 first last cmin (if esc (next-esc s i) -1) (strbuf-new (fx+ (fx- end i) 1))))))
-          (fx+ end 3)))))
-
-  ;; End of a digit run starting at i.
-  (def- digit-run ((s str) (n i64) (i i64)) -> i64
-    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) i))
-
-  ;; End of a non-empty digit run at i; fails when i is not a digit.
-  (def- digits-end ((c Px) (s str) (n i64) (i i64)) -> i64
-    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) (fail c i "Invalid number, expected digit")))
-
-  ;; True when decimal text txt rounds to a finite binary64.
-  (def- finite-float? ((txt str)) -> bool
-    (let ((v (f64 txt)) (inf (f64 "inf")))
-      (and (f64< v inf) (f64> v (f64- 0.0 inf)))))
-
-  ;; Scans an IntValue or FloatValue at i as (values end float?): rejects leading zeros, missing digits, a trailing
-  ;; NameStart or '.', and floats that round to infinity.
-  (def- scan-number ((c Px) (i i64)) -> (values i64 bool)
-    (let* ((s (px-s c)) (n (px-n c))
-           (j0 (if (fx= (byte s i) 45) (fx+ i 1) i))
-           (j1 (if (fx= (peek-at s j0 n) 48)
-                 (if (digit? (peek-at s (fx+ j0 1) n)) (fail c (fx+ j0 1) "Invalid number, unexpected digit after 0") (fx+ j0 1))
-                 (digits-end c s n j0)))
-           (frac (fx= (peek-at s j1 n) 46))
-           (j2 (if frac (digits-end c s n (fx+ j1 1)) j1))
-           (b2 (peek-at s j2 n))
-           (expo (or (fx= b2 101) (fx= b2 69)))
-           (k (fx+ j2 1))
-           (j3 (if expo (digits-end c s n (if (or (fx= (peek-at s k n) 43) (fx= (peek-at s k n) 45)) (fx+ k 1) k)) j2))
-           (b3 (peek-at s j3 n)))
-      (cond
-        ((or (fx= b3 46) (name-start? b3)) (fail c j3 "Invalid number, expected digit"))
-        ((and (or frac expo) (not (finite-float? (sub s i j3)))) (fail c i "Float value is not finite"))
-        (t (values j3 (or frac expo))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Parser: every rule returns (values node st cnt) and fails through catch-return
   ;; ---------------------------------------------------------------------------
 
-  ;; Parses a Name token, counting one Name node.
-  (def- p-name ((c Px) (st i64) (cnt i64)) -> (values str i64 i64)
-    (let* ((s (px-s c)) (n (px-n c)) (pos (st-pos st)))
-      (if (name-start? (peek-at s pos n))
-        (let ((e (name-end s pos n)))
-          (values (sub s pos e) (adv c st e) (nodes+ c st cnt 1)))
-        (expected c st "Name"))))
-
   ;; Parses a string or block string token as a StringValue.
   (def- p-string ((c Px) (st i64) (cnt i64)) -> (values GVal i64 i64)
     (let ((pos (st-pos st)))
-      (if (string-eq-at (px-s c) pos "\"\"\"")
+      (if (string-eq-at (parser-source c) pos "\"\"\"")
         (bind (val e) (scan-block c (fx+ pos 3)) (values (VStr val t) (adv c st e) (nodes+ c st cnt 1)))
         (bind (val e) (scan-string c (fx+ pos 1)) (values (VStr val nil) (adv c st e) (nodes+ c st cnt 1))))))
 
@@ -595,7 +201,7 @@
 
   ;; Parses a Value (Value[Const] when const) at nesting level d.
   (def- p-value ((c Px) (st i64) (cnt i64) (d i64) (const bool)) -> (values GVal i64 i64)
-    (let* ((s (px-s c)) (n (px-n c)) (pos (st-pos st)) (b (peek-at s pos n)))
+    (let* ((s (parser-source c)) (n (parser-length c)) (pos (st-pos st)) (b (peek-at s pos n)))
       (cond
         ((fx= b 91) (p-list-items c (open c st 91 "\"[\"" d) (nodes+ c st cnt 1) (fx+ d 1) const nil))
         ((fx= b 123) (p-obj-fields c (open c st 123 "\"{\"" d) (nodes+ c st cnt 1) (fx+ d 1) const nil))
@@ -634,7 +240,7 @@
   (def- p-dirs ((c Px) (st i64) (cnt i64) (d i64) (const bool) (k i64) (acc (list GDir))) -> (values (list GDir) i64 i64)
     (cond
       ((not (fx= (peek c st) 64)) (values (reverse acc) st cnt))
-      ((fx>= k (px-dirs c)) (fail-limit c (st-pos st) "max-directives" (px-dirs c)))
+      ((fx>= k (parser-directive-limit c)) (fail-limit c (st-pos st) "max-directives" (parser-directive-limit c)))
       (t (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 1)) (nodes+ c st cnt 1))
            (bind (args st2 cnt2) (p-args c st1 cnt1 d const)
              (p-dirs c st2 cnt2 d const (fx+ k 1) (cons (make-gdir name args) acc)))))))
@@ -671,7 +277,7 @@
   ;; Parses a field, fragment spread, or inline fragment.
   (def- p-selection ((c Px) (st i64) (cnt i64) (d i64)) -> (values GSel i64 i64)
     (let ((pos (st-pos st)))
-      (if (string-eq-at (px-s c) pos "...")
+      (if (string-eq-at (parser-source c) pos "...")
         (let ((st1 (adv c st (fx+ pos 3))))
           (cond
             ((kw? c st1 "on")
@@ -713,10 +319,6 @@
                 (values (reverse acc2) (adv c st4 (fx+ (st-pos st4) 1)) cnt4)
                 (p-var-items c st4 cnt4 d acc2))))))))
 
-  ;; Operation kind of the keyword at st, or -1.
-  (def- op-kind ((c Px) (st i64)) -> i64
-    (cond ((kw? c st "query") 0) ((kw? c st "mutation") 1) ((kw? c st "subscription") 2) (t -1)))
-
   ;; Parses an OperationDefinition, including the `{ ... }` shorthand.
   (def- p-operation ((c Px) (st i64) (cnt i64)) -> (values GDef i64 i64)
     (if (fx= (peek c st) 123)
@@ -749,17 +351,6 @@
       (bind (v st1 cnt1) (p-string c st cnt)
         (match v ((VStr val block) (values (Desc val block) st1 cnt1)) (_ (values (NoDesc) st1 cnt1))))
       (values (NoDesc) st cnt)))
-
-  ;; Parses NamedType (delim NamedType)* (implements lists, union members).
-  (def- p-delimited ((c Px) (st i64) (cnt i64) (delim i64) (acc (list str))) -> (values (list str) i64 i64)
-    (bind (name st1 cnt1) (p-name c st (nodes+ c st cnt 1))
-      (if (fx= (peek c st1) delim)
-        (p-delimited c (adv c st1 (fx+ (st-pos st1) 1)) cnt1 delim (cons name acc))
-        (values (reverse (cons name acc)) st1 cnt1))))
-
-  ;; Skips an optional leading delimiter byte.
-  (def- opt-byte ((c Px) (st i64) (b i64)) -> i64
-    (if (fx= (peek c st) b) (adv c st (fx+ (st-pos st) 1)) st))
 
   ;; Parses root operation type definitions up to '}'.
   (def- p-optypes ((c Px) (st i64) (cnt i64) (acc (list GOpType))) -> (values (list GOpType) i64 i64)
@@ -815,29 +406,6 @@
                 (values (reverse acc2) (adv c st3 (fx+ (st-pos st3) 1)) cnt3)
                 (p-enum-vals c st3 cnt3 acc2))))))))
 
-  ;; True for the 19 October 2021 directive locations.
-  (def- location? ((w str)) -> bool
-    (str-member? w (list "QUERY" "MUTATION" "SUBSCRIPTION" "FIELD" "FRAGMENT_DEFINITION" "FRAGMENT_SPREAD"
-                     "INLINE_FRAGMENT" "VARIABLE_DEFINITION" "SCHEMA" "SCALAR" "OBJECT" "FIELD_DEFINITION"
-                     "ARGUMENT_DEFINITION" "INTERFACE" "UNION" "ENUM" "ENUM_VALUE" "INPUT_OBJECT"
-                     "INPUT_FIELD_DEFINITION")))
-
-  ;; True when w equals some element of xs.
-  (def- str-member? ((w str) (xs (list str))) -> bool
-    (cond ((null xs) nil) ((equal w (car xs)) t) (t (str-member? w (cdr xs)))))
-
-  ;; Parses DirectiveLocation (| DirectiveLocation)*.
-  (def- p-locations ((c Px) (st i64) (cnt i64) (acc (list str))) -> (values (list str) i64 i64)
-    (bind (name st1 cnt1) (p-name c st cnt)
-      (cond
-        ((not (location? name)) (fail c (st-pos st) (cat "Unexpected Name \"" (clip name) "\"")))
-        ((fx= (peek c st1) 124) (p-locations c (adv c st1 (fx+ (st-pos st1) 1)) cnt1 (cons name acc)))
-        (t (values (reverse (cons name acc)) st1 cnt1)))))
-
-  ;; Fails at st when an extension adds nothing.
-  (def- ext-check ((c Px) (st i64) (empty bool)) -> i64
-    (if empty (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st)))) st))
-
   ;; Parses a type system definition or extension whose keyword is the current token.
   (def- p-type-system ((c Px) (st i64) (cnt i64) (desc GDesc) (ext bool)) -> (values GDef i64 i64)
     (cond
@@ -889,11 +457,6 @@
                (values (DDirective desc name args rep locs) st4 cnt4))))))
       (t (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st)))))))
 
-  ;; True when the token at st starts a type system definition keyword.
-  (def- type-system-kw? ((c Px) (st i64)) -> bool
-    (or (kw? c st "schema") (kw? c st "scalar") (kw? c st "type") (kw? c st "interface") (kw? c st "union")
-      (kw? c st "enum") (kw? c st "input") (kw? c st "directive")))
-
   ;; Parses one Definition, dispatching like the reference parser (descriptions only on type system definitions).
   (def- p-definition ((c Px) (st i64) (cnt i64)) -> (values GDef i64 i64)
     (let ((b (peek c st)))
@@ -918,7 +481,7 @@
 
   ;; Parses definitions until EOF.
   (def- p-defs ((c Px) (st i64) (cnt i64) (acc (list GDef))) -> (values (list GDef) i64 i64)
-    (if (fx>= (st-pos st) (px-n c))
+    (if (fx>= (st-pos st) (parser-length c))
       (values (reverse acc) st cnt)
       (bind (def st1 cnt1) (p-definition c st cnt)
         (p-defs c st1 cnt1 (cons def acc)))))
@@ -948,132 +511,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Canonical printer (graphql-js 16 `print`), with an exact size pass before any allocation
   ;; ---------------------------------------------------------------------------
-
-  ;; Sixty-four spaces, the indentation chunk.
-  (def- spaces64 () -> str
-    "                                                                ")
-
-  ;; Appends k spaces.
-  (def- push-spaces ((out !strbuf) (k i64)) -> !strbuf
-    (cond
-      ((fx<= k 0) out)
-      ((fx>= k 64) (let* (((o !strbuf) (strbuf-push-str! out (spaces64)))) (push-spaces o (fx- k 64))))
-      (t (strbuf-push-slice! out (spaces64) 0 k))))
-
-  ;; Appends a line break indented to level lvl (2 spaces per level).
-  (def- nl ((out !strbuf) (lvl i64)) -> !strbuf
-    (let* (((o !strbuf) (strbuf-push-byte! out 10))) (push-spaces o (fx* 2 lvl))))
-
-  ;; Facts about a block-string value: (values line-breaks triple-quotes lines-after-first-blank-or-indented
-  ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does.
-  (def- bs-scan ((v str) (i i64) (n i64) (nls i64) (tqs i64) (lead-ok bool) (tq-end bool) (u16 i64))
-                 -> (values i64 i64 bool bool i64)
-    (if (fx>= i n)
-      (values nls tqs lead-ok tq-end u16)
-      (let ((b (byte v i)))
-        (cond
-          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
-           (bs-scan v (fx+ i 3) n nls (fx+ tqs 1) lead-ok (fx= (fx+ i 3) n) (fx+ u16 3)))
-          ((fx= b 10)
-           (let ((nb (peek-at v (fx+ i 1) n)))
-             (bs-scan v (fx+ i 1) n (fx+ nls 1) tqs (and lead-ok (or (fx< nb 0) (fx= nb 10) (fx= nb 32) (fx= nb 9)))
-               nil (fx+ u16 1))))
-          (t (bs-scan v (fx+ i 1) n nls tqs lead-ok nil
-               (cond ((fx< b 128) (fx+ u16 1)) ((fx< b 192) u16) ((fx< b 240) (fx+ u16 1)) (t (fx+ u16 2)))))))))
-
-  ;; printBlockString layout of v as (values lead trail line-breaks triple-quotes utf16-length): lead and trail
-  ;; add a line break after the opening and before the closing quotes; minimize drops the optional ones.
-  (def- bs-plan ((v str) (minimize bool)) -> (values bool bool i64 i64 i64)
-    (let ((n (len v)))
-      (bind (nls tqs lead-ok tq-end u16) (bs-scan v 0 n 0 0 t nil 0)
-        (let* ((single (fx= nls 0))
-               (force-lead (and (not single) lead-ok))
-               (last (if (fx> n 0) (byte v (fx- n 1)) -1))
-               (force-trail (or (and (fx= last 34) (not tq-end)) (fx= last 92)))
-               (multi (and (not minimize) (or (not single) (fx> u16 70) force-trail force-lead tq-end)))
-               (skip-lead (and single (fx> n 0) (or (fx= (byte v 0) 32) (fx= (byte v 0) 9))))
-               (lead (or (and multi (not skip-lead)) force-lead)))
-          (values lead (or multi force-trail) nls tqs u16)))))
-
-  ;; One if b holds, else zero.
-  (def- b01 ((b bool)) -> i64
-    (if b 1 0))
-
-  ;; Printed bytes of a block string at level lvl.
-  (def- m-block-str ((v str) (minimize bool) (lvl i64)) -> i64
-    (bind (lead trail nls tqs u16) (bs-plan v minimize)
-      (fx+ (fx+ 6 (fx+ (len v) tqs)) (fx+ (fx* (fx+ (b01 lead) (b01 trail)) (fx+ 1 (fx* 2 lvl)))
-                                       (fx* nls (fx* 2 lvl))))))
-
-  ;; Appends the body of printBlockString(v), escaping """ and indenting each line break to lvl.
-  (def- e-bs-body ((v str) (i i64) (run i64) (n i64) (lvl i64) (out !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (strbuf-push-slice! out v run n)
-      (let ((b (byte v i)))
-        (cond
-          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
-           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 "\\\"\"\"")))
-             (e-bs-body v (fx+ i 3) (fx+ i 3) n lvl o2)))
-          ((fx= b 10)
-           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (nl o1 lvl)))
-             (e-bs-body v (fx+ i 1) (fx+ i 1) n lvl o2)))
-          (t (e-bs-body v (fx+ i 1) run n lvl out))))))
-
-  ;; Appends printBlockString(v) at level lvl.
-  (def- e-block-str ((v str) (minimize bool) (lvl i64) (out !strbuf)) -> !strbuf
-    (bind (lead trail nls tqs u16) (bs-plan v minimize)
-      (let* (((o1 !strbuf) (strbuf-push-str! out "\"\"\""))
-             ((o2 !strbuf) (if lead (nl o1 lvl) o1))
-             ((o3 !strbuf) (e-bs-body v 0 0 (len v) lvl o2))
-             ((o4 !strbuf) (if trail (nl o3 lvl) o3)))
-        (strbuf-push-str! o4 "\"\"\""))))
-
-  ;; True when byte i starts a C1 control (U+0080..U+009F).
-  (def- c1-at? ((v str) (i i64) (n i64)) -> bool
-    (and (fx= (byte v i) 194) (cont? v (fx+ i 1) n 128 159)))
-
-  ;; Byte and UTF-16 lengths of printString(v) without its quotes.
-  (def- ps-size ((v str) (i i64) (n i64) (bytes i64) (u16 i64)) -> (values i64 i64)
-    (if (fx>= i n)
-      (values bytes u16)
-      (let ((b (byte v i)))
-        (cond
-          ((fx< b 32)
-           (let ((k (if (or (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)) 2 6)))
-             (ps-size v (fx+ i 1) n (fx+ bytes k) (fx+ u16 k))))
-          ((or (fx= b 34) (fx= b 92)) (ps-size v (fx+ i 1) n (fx+ bytes 2) (fx+ u16 2)))
-          ((fx= b 127) (ps-size v (fx+ i 1) n (fx+ bytes 6) (fx+ u16 6)))
-          ((fx< b 128) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
-          ((c1-at? v i n) (ps-size v (fx+ i 2) n (fx+ bytes 6) (fx+ u16 6)))
-          ((fx< b 192) (ps-size v (fx+ i 1) n (fx+ bytes 1) u16))
-          ((fx< b 240) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
-          (t (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 2)))))))
-
-  ;; Escape sequence printString uses for an ASCII byte that needs one.
-  (def- esc-ascii ((b i64)) -> str
-    (cond
-      ((fx= b 8) "\\b") ((fx= b 9) "\\t") ((fx= b 10) "\\n") ((fx= b 12) "\\f") ((fx= b 13) "\\r")
-      ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") (t (cat "\\u" (hex4-str b)))))
-
-  ;; Appends the body of printString(v), copying unescaped runs in bulk.
-  (def- e-pstr ((v str) (i i64) (run i64) (n i64) (out !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (strbuf-push-slice! out v run n)
-      (let ((b (byte v i)))
-        (cond
-          ((or (fx< b 32) (fx= b 34) (fx= b 92) (fx= b 127))
-           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 (esc-ascii b))))
-             (e-pstr v (fx+ i 1) (fx+ i 1) n o2)))
-          ((c1-at? v i n)
-           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i))
-                  ((o2 !strbuf) (strbuf-push-str! o1 (cat "\\u" (hex4-str (byte v (fx+ i 1)))))))
-             (e-pstr v (fx+ i 2) (fx+ i 2) n o2)))
-          (t (e-pstr v (fx+ i 1) run n out))))))
-
-  ;; Appends a quoted printString(v).
-  (def- e-str ((v str) (out !strbuf)) -> !strbuf
-    (let* (((o1 !strbuf) (strbuf-push-byte! out 34)) ((o2 !strbuf) (e-pstr v 0 0 (len v) o1)))
-      (strbuf-push-byte! o2 34)))
 
   ;; True when the printed value contains a line break (only block strings can).
   (def- val-nl? ((v GVal)) -> bool
@@ -1278,10 +715,6 @@
     (if (null os)
       acc
       (m-optypes (cdr os) (fx+ acc (fx+ (fx+ 2 (len (op-word (goptype-op (car os))))) (len (goptype-type (car os))))))))
-
-  ;; Bytes of names joined by a separator of sep bytes.
-  (def- m-names ((xs (list str)) (sep i64) (k i64) (acc i64)) -> i64
-    (if (null xs) acc (m-names (cdr xs) sep (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) sep 0) (len (car xs)))))))
 
   ;; Printed bytes of a top-level definition; after-open forces the explicit `query` keyword (see def-open?).
   (def- m-def ((d GDef) (after-open bool)) -> i64
@@ -1531,21 +964,6 @@
              ((o3 !strbuf) (strbuf-push-str! o2 ": ")) ((o4 !strbuf) (strbuf-push-str! o3 (goptype-type (car os)))))
         (e-optypes (cdr os) lvl o4))))
 
-  ;; Appends names joined by sep.
-  (def- e-names ((xs (list str)) (sep str) (k i64) (out !strbuf)) -> !strbuf
-    (if (null xs)
-      out
-      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out sep) out)) ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
-        (e-names (cdr xs) sep (fx+ k 1) o2))))
-
-  ;; Opens a top-level `{ ... }` block after a definition head.
-  (def- e-block-open ((out !strbuf)) -> !strbuf
-    (strbuf-push-str! out " {"))
-
-  ;; Closes a block opened at level 0.
-  (def- e-block-close ((out !strbuf)) -> !strbuf
-    (strbuf-push-str! out "\n}"))
-
   ;; Appends the keyword of a type system definition, its description, name and directives.
   (def- e-head ((desc GDesc) (kw str) (name str) (dirs (list GDir)) (out !strbuf)) -> !strbuf
     (let* (((o1 !strbuf) (e-desc desc 0 out)) ((o2 !strbuf) (strbuf-push-str! o1 kw)) ((o3 !strbuf) (strbuf-push-str! o2 name)))
@@ -1627,14 +1045,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Compact printer (stripIgnoredCharacters of the canonical print), with an exact size pass
   ;; ---------------------------------------------------------------------------
-
-  ;; Appends a space when the previous token was a word (Name, number or string).
-  (def- c-space ((out !strbuf) (pw bool)) -> !strbuf
-    (if pw (strbuf-push-byte! out 32) out))
-
-  ;; Appends a word token, space-separated from a preceding word.
-  (def- c-word ((out !strbuf) (pw bool) (w str)) -> !strbuf
-    (let* (((o !strbuf) (c-space out pw))) (strbuf-push-str! o w)))
 
   ;; Last directive of a non-empty list.
   (def- last-dir ((ds (list GDir))) -> GDir
@@ -1813,13 +1223,6 @@
              ((o3 !strbuf) (strbuf-push-str! o2 (goptype-type (car os)))))
         (c-optypes (cdr os) t o3))))
 
-  ;; Appends names joined by a punctuator byte.
-  (def- c-names ((xs (list str)) (sep i64) (pw bool) (out !strbuf)) -> !strbuf
-    (if (null xs)
-      out
-      (let* (((o !strbuf) (c-word out pw (car xs))))
-        (if (null (cdr xs)) o (let* (((p !strbuf) (strbuf-push-byte! o sep))) (c-names (cdr xs) sep nil p))))))
-
   ;; Appends the description, keyword words and name of a type system definition head.
   (def- c-head ((desc GDesc) (ext bool) (kw str) (name str) (pw bool) (out !strbuf)) -> !strbuf
     (let* (((o1 !strbuf) (c-desc desc pw out))
@@ -1892,14 +1295,6 @@
     (if (null ds)
       out
       (let* (((o !strbuf) (c-def (car ds) pw prev-open out))) (c-defs (cdr ds) (def-word? (car ds)) (def-open? (car ds)) o))))
-
-  ;; Compact bytes of a word token after a word (pw adds one space).
-  (def- k-word ((pw bool) (w str)) -> i64
-    (fx+ (b01 pw) (len w)))
-
-  ;; Compact bytes of a string value or description.
-  (def- k-str ((val str) (block bool)) -> i64
-    (if block (m-block-str val t 0) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b))))
 
   ;; Compact bytes of a value.
   (def- k-val ((v GVal) (pw bool)) -> i64
@@ -1998,10 +1393,6 @@
       acc
       (k-optypes (cdr os) t
         (fx+ acc (fx+ (fx+ 1 (k-word pw (op-word (goptype-op (car os))))) (len (goptype-type (car os))))))))
-
-  ;; Compact bytes of names joined by one-byte punctuators.
-  (def- k-names ((xs (list str)) (pw bool) (acc i64)) -> i64
-    (if (null xs) acc (k-names (cdr xs) nil (fx+ acc (fx+ (k-word pw (car xs)) (if (null (cdr xs)) 0 1))))))
 
   ;; Compact bytes of a type system definition head.
   (def- k-head ((desc GDesc) (ext bool) (kw str) (name str) (pw bool)) -> i64
@@ -2225,14 +1616,6 @@
   ;; Static validation: the October 2021 section 5 rules that need no schema, with graphql-js 16 error counts
   ;; ---------------------------------------------------------------------------
 
-  ;; Formats a validation error tagged with its rule name.
-  (def- verr ((rule str) (msg str)) -> str
-    (cat "graphql: [" rule "] " msg))
-
-  ;; Quotes a clipped name.
-  (def- qn ((name str)) -> str
-    (cat "\"" (clip name) "\""))
-
   ;; Fragment definitions by name; the last definition of a name wins, as in graphql-js getFragment.
   (def- last-frags ((ds (list GDef)) (m (!map str GDef))) -> (map str GDef)
     (if (null ds) m (last-frags (cdr ds) (match (car ds) ((DFrag name _ _ _) (put m name (car ds))) (_ m)))))
@@ -2287,9 +1670,6 @@
           ((SField _ _ args dirs sub) (u-sels sub (u-dirs dirs (u-args args acc))))
           ((SSpread _ dirs) (u-dirs dirs acc))
           ((SInline _ dirs sub) (u-sels sub (u-dirs dirs acc)))))))
-
-  ;; Per fragment name, (variable usages . spread names) of its last definition; computed once per validation.
-  (type FragInfo (map str (pair (list str) (list str))))
 
   ;; Builds the FragInfo of ds in place.
   (def- frag-info ((ds (list GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
@@ -2353,14 +1733,6 @@
       (r-known (cdr ds) info
         (match (car ds) ((DOp _ _ _ _ sel) (r-known-sels sel info acc)) ((DFrag _ _ _ sel) (r-known-sels sel info acc)) (_ acc)))))
 
-  ;; Fragment names reachable from the stack of spread names (each name expanded once, last definition wins).
-  (def- reach-all ((stack (list str)) (info FragInfo) (seen (!map str bool))) -> (map str bool)
-    (cond
-      ((null stack) seen)
-      ((has seen (car stack)) (reach-all (cdr stack) info seen))
-      (t (reach-all (match (res/map-get-opt info (car stack)) ((res/Some fi) (append (cdr fi) (cdr stack))) ((res/None) (cdr stack)))
-           info (put seen (car stack) t)))))
-
   ;; NoUnusedFragments: every fragment definition not reachable from an operation is an error.
   (def- r-unused-frags ((ds (list GDef)) (used (map str bool)) (acc (list str))) -> (list str)
     (if (null ds)
@@ -2370,9 +1742,8 @@
           ((DFrag name _ _ _) (if (has used name) acc (cons (verr "NoUnusedFragments" (cat "Fragment " (qn name) " is never used.")) acc)))
           (_ acc)))))
 
-  ;; Iterative graphql-js NoFragmentCycles DFS over frames (fragment . remaining spreads). When the stack is empty a
-  ;; new search starts at the next fragment definition of ds whose name is unvisited; state maps a name to 1 while it
-  ;; is on the DFS stack and 2 once finished, and every spread of a fragment in state 1 is one error.
+  ;; Iterative NoFragmentCycles DFS over (fragment . remaining spreads), restarting at each unvisited definition.
+  ;; State 1 marks names on the stack (error on a back edge); state 2 marks finished names.
   (def- r-cycles ((stack (list (pair str (list str)))) (ds (list GDef)) (info FragInfo) (state (!map str i64))
                   (acc (list str))) -> (list str)
     (if (null stack)
@@ -2403,23 +1774,6 @@
                         (r-cycles (cons (cons s sp) stack2) ds info (put state s 1) acc))))
                    ((res/None) (r-cycles stack2 ds info state acc))))))))))
 
-  ;; Occurrence counts of names.
-  (def- count-names ((xs (list str)) (m (!map str i64))) -> (!map str i64)
-    (if (null xs) m (let ((k (get-or m (car xs) 0))) (count-names (cdr xs) (put m (car xs) (fx+ k 1))))))
-
-  ;; Reports each name counted more than once, once, in order of first occurrence.
-  (def- dup-report ((xs (list str)) (m (!map str i64)) (rule str) (pre str) (acc (list str))) -> (list str)
-    (if (null xs)
-      acc
-      (let ((x (car xs)))
-        (if (fx> (get-or m x 0) 1)
-          (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
-          (dup-report (cdr xs) m rule pre acc)))))
-
-  ;; One error per name occurring more than once in xs (graphql-js groupBy semantics).
-  (def- dup-names ((xs (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
-    (if (or (null xs) (null (cdr xs))) acc (dup-report xs (count-names xs (make-map)) rule pre acc)))
-
   ;; Names of variable definitions in order.
   (def- var-names ((vs (list GVarDef)) (acc (list str))) -> (list str)
     (if (null vs) (reverse acc) (var-names (cdr vs) (cons (gvardef-name (car vs)) acc))))
@@ -2436,35 +1790,6 @@
         (match (car ds)
           ((DOp _ _ vars _ _) (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))
           (_ acc)))))
-
-  ;; Set of names.
-  (def- name-set ((xs (list str)) (m (!map str bool))) -> (map str bool)
-    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
-
-  ;; Variable usages of every fragment reachable from the spread stack, each name expanded once per operation;
-  ;; budget is charged one step per fragment, usage and spread and goes negative when exhausted.
-  (def- op-closure ((stack (list str)) (info FragInfo) (seen (!map str bool)) (uses (list str)) (budget i64))
-                    -> (values (list str) i64)
-    (cond
-      ((or (null stack) (fx< budget 0)) (values uses budget))
-      ((has seen (car stack)) (op-closure (cdr stack) info seen uses budget))
-      (t (match (res/map-get-opt info (car stack))
-           ((res/None) (op-closure (cdr stack) info (put seen (car stack) t) uses budget))
-           ((res/Some fi)
-            (let ((fu (car fi)) (sp (cdr fi)))
-              (op-closure (append sp (cdr stack)) info (put seen (car stack) t) (append fu uses)
-                (fx- budget (fx+ 1 (fx+ (len fu) (len sp)))))))))))
-
-  ;; NoUndefinedVariables: one error per usage (in the operation and its fragments) of an undefined variable.
-  (def- undef-errs ((uses (list str)) (defined (map str bool)) (op str) (acc (list str))) -> (list str)
-    (if (null uses)
-      acc
-      (undef-errs (cdr uses) defined op
-        (if (has defined (car uses))
-          acc
-          (cons (verr "NoUndefinedVariables"
-                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
-            acc)))))
 
   ;; NoUnusedVariables: one error per variable definition never used by the operation or its fragments.
   (def- unused-errs ((vars (list GVarDef)) (used (map str bool)) (op str) (acc (list str))) -> (list str)
@@ -2630,22 +1955,6 @@
   ;; Security analysis: expanded depth, fields, aliases, directives and complexity in O(V + E)
   ;; ---------------------------------------------------------------------------
 
-  ;; Saturating addition on 0..2^53-1.
-  (def- s+ ((a i64) (b i64)) -> i64
-    (if (fx> a (fx- (sat-cap) b)) (sat-cap) (fx+ a b)))
-
-  ;; Saturating multiplication on 0..2^53-1.
-  (def- s* ((a i64) (b i64)) -> i64
-    (cond ((or (fx= a 0) (fx= b 0)) 0) ((fx> a (fx/ (sat-cap) b)) (sat-cap)) (t (fx* a b))))
-
-  ;; Larger of two integers.
-  (def- imax ((a i64) (b i64)) -> i64
-    (if (fx> a b) a b))
-
-  ;; Smaller of two integers.
-  (def- imin ((a i64) (b i64)) -> i64
-    (if (fx< a b) a b))
-
   ;; Expanded metrics: depth (deepest field chain), fields, aliases, directive applications and complexity.
   (struct GqlAnalysis (depth i64) (fields i64) (aliases i64) (directives i64) (complexity i64))
 
@@ -2668,13 +1977,6 @@
     (make-gqlanalysis (imax (gqlanalysis-depth a) (gqlanalysis-depth b)) (imax (gqlanalysis-fields a) (gqlanalysis-fields b))
       (imax (gqlanalysis-aliases a) (gqlanalysis-aliases b)) (imax (gqlanalysis-directives a) (gqlanalysis-directives b))
       (imax (gqlanalysis-complexity a) (gqlanalysis-complexity b))))
-
-  ;; Decimal digits of raw from i, saturating at 2^53-1.
-  (def- int-sat ((raw str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len raw))
-      acc
-      (let ((d (fx- (byte raw i) 48)))
-        (int-sat raw (fx+ i 1) (if (fx> acc (fx/ (fx- (sat-cap) d) 10)) (sat-cap) (fx+ (fx* acc 10) d))))))
 
   ;; List multiplier of a field: the largest positive Int literal given as `first` or `last`, else 1.
   (def- mult ((as (list GArg)) (m i64)) -> i64
