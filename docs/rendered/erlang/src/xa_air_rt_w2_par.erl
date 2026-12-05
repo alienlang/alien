@@ -904,9 +904,11 @@ xa_air_rt_w2p_lock_codec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [os, i64, ['tc-load', 'old-start']],
                         [oe, i64, ['tc-load', 'old-end']],
+                        [sb_mc, i64, ['tc-load', sandbox]],
                         [need_gc, i64, 0],
                         [bkt, i64, 0]
                     ],
+                    ['if', ['==', sb_mc, 3], ['tc-store', sandbox, 0]],
                     [
                         while,
                         ['<', bkt, 16384],
@@ -1048,7 +1050,8 @@ xa_air_rt_w2p_lock_codec_routines() ->
                         'if',
                         ['!=', ['or', [call, "rt_w2s_freeze_chain_roots"], need_gc], 0],
                         [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
-                    ]
+                    ],
+                    ['if', ['==', sb_mc, 3], ['tc-store', sandbox, 3]]
                 ]
             ]
         ],

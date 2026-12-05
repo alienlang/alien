@@ -4124,6 +4124,18 @@
       ((eq op 'concat)
        (bind (ok text) (xaire-byte-concat (car args) dgen mem nil)
          (if (null ok) (values nil text) (values t (list (xaire-wrap-arena text astk))))))
+      ;; Match native rt_b_bytes_find_byte_in: validate the byte fixnum before checking the string receiver.
+      ((eq op 'find-in)
+       (bind (ok-byte n) (xaire-deref-mem (nth 3 args) dgen mem)
+         (cond
+           ((null ok-byte) (values nil n))
+           ((not (xaire-fixnum-p n)) (values nil (list 'trap "bounds" "Index out of bounds")))
+           (t
+            (bind (ok v) (xaire-deref-mem (car args) dgen mem)
+              (cond
+                ((null ok) (values nil v))
+                ((not (stringp v)) (values nil (list 'trap "type" "Expected string")))
+                (t (xaire-byte-indexed op (nth 3 spec) v (cdr args) dgen astk mem))))))))
       (t
        (bind (ok v) (xaire-deref-mem (car args) dgen mem)
          (cond

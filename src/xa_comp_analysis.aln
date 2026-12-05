@@ -1374,6 +1374,7 @@
                (cond
                  ((or (equal (len ename) 0)
                     (equal ename "pure")
+                    (equal ename "unique")
                     (xa-cap-name-valid-p ename)
                     (xa-type-fbip-base-p ename))
                   (error (cat "Type error: invalid effect parameter " (cat raw (cat " in " nstr)))))
@@ -1454,6 +1455,7 @@
                (cond
                  ((or (equal (len ename) 0)
                     (equal ename "pure")
+                    (equal ename "unique")
                     (xa-cap-name-valid-p ename)
                     (xa-type-fbip-base-p ename))
                   (error (cat "Type error: invalid effect parameter " (cat raw (cat " in " nstr)))))
@@ -3762,7 +3764,10 @@
            (mkparams (xa-mac-struct-mk-params fspecs nil))
            (vsym (sym vname))
            (vpredsym (sym (cat vname "-p")))
-           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkbody (if (fx= m 0)
+                     (list '__xa_vec_lit tagk)
+                     (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym mkbody))
            (vpredfn (list 'defun vpredsym (list 'x) '-> 'bool
                       (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)
                         (list 'if (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ m 1))
@@ -8178,6 +8183,53 @@
         (error (cat "Module error: identifier cannot contain '/': " s))
         (string-downcase s)))))
 
+;; Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+(def xa-mod-trait-decl-name (f mname)
+  (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
+    (if (and (pairp hdr) (symbolp (car hdr)))
+      (xa-mod-check-no-slash-sym (car hdr) (cat "trait in module " mname))
+      (error (cat "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " mname)))))
+
+;; Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+;; malformed method is left for the trait validator to report.
+(def xa-mod-trait-method-names (ms mname acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (let* ((m (car ms))
+           (mh (if (pairp m) (car m) nil)))
+      (xa-mod-trait-method-names (cdr ms) mname
+        (if (and (symbolp mh) (not (null mh)))
+          (cons (xa-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
+          acc)))))
+
+;; Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+;; kept private and imported exactly as the module's functions and types are.
+(def xa-mod-add-trait-defs (names defmap)
+  (if (null names)
+    defmap
+    (xa-mod-add-trait-defs (cdr names) (xa-avl-put (car names) t defmap))))
+
+;; Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+(def xa-mod-trait-exp-map (body mname acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait") (pairp (cdr f)))
+        (xa-mod-trait-exp-map (cdr body) mname
+          (xa-avl-put (xa-mod-trait-decl-name f mname)
+            (xa-mod-trait-method-names (cdr (cdr f)) mname nil) acc))
+        (xa-mod-trait-exp-map (cdr body) mname acc)))))
+
+;; Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+;; declares, while an unexported trait and its methods stay private to the module.
+(def xa-mod-add-trait-exports (exps tmap acc)
+  (if (null exps)
+    (reverse acc)
+    (let* ((e (car exps))
+           (hit (xa-avl-get e tmap))
+           (nacc (if (null hit) (cons e acc) (xa-rev-prepend (cdr hit) (cons e acc)))))
+      (xa-mod-add-trait-exports (cdr exps) tmap nacc))))
+
 ;; Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
 ;; at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 (def xa-mod-add-struct-defs (nstr fields defmap)
@@ -8431,6 +8483,12 @@
                       (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: type alias name cannot contain '/': " tname)) t))
                       (_bchk (xa-mod-chk-type-name tname mname)))
                  (xa-mod-scan-body (cdr body) mname exps (xa-avl-put tname t defmap) (xa-avl-put tname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))
+            ((equal hn "trait")
+             (xa-mod-scan-body (cdr body) mname exps
+               (xa-mod-add-trait-defs
+                 (cons (xa-mod-trait-decl-name f mname) (xa-mod-trait-method-names (cdr (cdr f)) mname nil))
+                 defmap)
+               typmap adtset field-decls mod-exptyps))
             (t (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps))))
         (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps)))))
 
@@ -8475,7 +8533,8 @@
                    (t
                     (let* ((pretyps (xa-mod-prescan-types (cdr (cdr f)) nil))
                            (sc (xa-mod-scan-body (cdr (cdr f)) mname nil nil pretyps nil global-decls mod-exptyps))
-                           (exps (nth 0 sc))
+                           (exps (xa-mod-add-trait-exports (nth 0 sc)
+                                   (xa-mod-trait-exp-map (cdr (cdr f)) mname nil) nil))
                            (defmap (nth 1 sc))
                            (typmap (nth 2 sc))
                            (adtset (nth 3 sc))
@@ -10191,6 +10250,34 @@
         (xa-nth-safe 8 env) (xa-nth-safe 9 env) (xa-nth-safe 10 env) tpset
         (xa-nth-safe 12 env) (xa-nth-safe 13 env)))
 
+;; Resolves the trait names of one `(a Ord ...)` constrained type parameter of a `def` header in the module's
+;; scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+(def xa-mod-rw-hdr-tnames (ts env acc)
+  (cond
+    ((null ts) (reverse acc))
+    ((not (pairp ts)) (xa-rev-prepend acc ts))
+    (t (xa-mod-rw-hdr-tnames (cdr ts) env
+         (cons (if (symbolp (car ts)) (xa-mod-rw-sym (car ts) nil nil env) (car ts)) acc)))))
+
+;; Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+(def xa-mod-rw-hdr-tcon (p env)
+  (if (and (pairp p) (xa-proper-list-p p) (symbolp (car p)) (pairp (cdr p)))
+    (cons (car p) (xa-mod-rw-hdr-tnames (cdr p) env nil))
+    p))
+
+;; Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+(def xa-mod-rw-hdr-tcons (ps env acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((not (pairp ps)) (xa-rev-prepend acc ps))
+    (t (xa-mod-rw-hdr-tcons (cdr ps) env (cons (xa-mod-rw-hdr-tcon (car ps) env) acc)))))
+
+;; Resolves the trait constraints of a definition header before it is qualified.
+(def xa-mod-rw-def-hdr-cons (hdr env)
+  (if (and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
+    (cons (car hdr) (xa-mod-rw-hdr-tcons (cdr hdr) env nil))
+    hdr))
+
 ;; Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
 ;; qualifies signature/body.
 (def xa-mod-rw-def-form (f env)
@@ -10200,7 +10287,7 @@
          (isgen (pairp hdr))
          (hinfo (if isgen (xa-parse-fn-hdr hdr "Function error") nil))
          (lowfn (if isgen (nth 0 hinfo) (string-downcase (str hdr))))
-         (nhdr (xa-mod-rw-top-hdr hdr curmod))
+         (nhdr (xa-mod-rw-top-hdr (xa-mod-rw-def-hdr-cons hdr env) curmod))
          (env1 (if isgen (xa-mod-env-with-tpset env (xa-str-list-to-avl (nth 2 hinfo) nil)) env))
          (expmap (if (null curmod) nil (nth 0 (cdr (xa-avl-get curmod (nth 6 env))))))
          (isloc
@@ -10290,6 +10377,135 @@
            (nbody (xa-mod-rw-exprs-rev (cdr (cdr (cdr f))) lex0 env2 nil)))
       (cons 'defmacro (cons nfnm (cons ps nbody))))))
 
+;; Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+;; binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+;; qualified binder would otherwise claim a name another module owns.
+(def xa-mod-rw-trait-name (s curmod)
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((>= (string-find nm "/" 0) 0)
+       (error (cat "Trait error: invalid trait name " nm)))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod (cat "/" nm)))))))
+
+;; Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+;; another module's trait defines its methods under the module writing it, which is what keeps each impl body
+;; with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+(def xa-mod-rw-method-name (s curmod tdisp)
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((>= (string-find nm "/" 0) 0)
+       (error (cat "Trait error: invalid method name " (cat nm (cat " in trait " tdisp)))))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod (cat "/" nm)))))))
+
+;; Collects the type-parameter names of a `(Name a)` trait header into a lexical set, so the trait's own type
+;; parameter stays unqualified in every method signature.
+(def xa-mod-tp-set (ps acc)
+  (if (null (pairp ps))
+    acc
+    (xa-mod-tp-set (cdr ps)
+      (if (symbolp (car ps)) (xa-avl-put (string-downcase (str (car ps))) t acc) acc))))
+
+;; Qualifies the `requires` / `ensures` / `decreases` clauses that may follow a trait method's signature (no body
+;; follows them, so unlike a function's contracts every remaining clause is one).
+(def xa-mod-rw-trait-ctrs (cs lex env acc)
+  (if (null (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (if (and (pairp c) (symbolp (car c)) (xa-proper-list-p c))
+        (let ((elex (if (equal (string-downcase (str (car c))) "ensures") (xa-avl-put "result" t lex) lex)))
+          (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons (cons (car c) (xa-mod-rw-exprs (cdr c) elex env)) acc)))
+        (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
+
+;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+;; the trait validator to report.
+(def xa-mod-rw-trait-msig (rest lex env)
+  (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
+    rest
+    (let* ((nret (xa-mod-rw-type (nth 1 rest) (xa-nth-safe 11 env) env))
+           (tail (cdr (cdr rest)))
+           (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
+           (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
+           (wcap (if has (cons (car tail) ctrs) ctrs)))
+      (cons (car rest) (cons nret wcap)))))
+
+;; Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+;; module and every type and contract expression is resolved in the module's scope.
+(def xa-mod-rw-trait-method (m curmod tpset env tdisp)
+  (if (null (and (pairp m) (symbolp (car m)) (not (null (car m))) (xa-proper-list-p m) (pairp (cdr m))))
+    m
+    (let* ((nm (xa-mod-rw-method-name (car m) curmod tdisp))
+           (env1 (xa-mod-env-with-tpset env tpset))
+           (pr (xa-mod-rw-params (nth 1 m) nil env1))
+           (nsig (xa-mod-rw-trait-msig (cdr (cdr m)) (nth 1 pr) env1)))
+      (cons nm (cons (nth 0 pr) nsig)))))
+
+;; Qualifies every method declaration of one trait.
+(def xa-mod-rw-trait-methods (ms curmod tpset env tdisp acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
+      (cons (xa-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc))))
+
+;; Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
+;; each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
+;; and aliased exactly as a struct or a function of the same module is.
+(def xa-mod-rw-trait-form (f env)
+  (let* ((curmod (nth 0 env))
+         (hdr (if (pairp (cdr f)) (nth 1 f) nil))
+         (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
+                t
+                (error "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")))
+         (tdisp (string-downcase (str (car hdr))))
+         (nname (xa-mod-rw-trait-name (car hdr) curmod))
+         (tpset (xa-mod-tp-set (cdr hdr) nil))
+         (nms (xa-mod-rw-trait-methods (cdr (cdr f)) curmod tpset env tdisp nil)))
+    (cons (car f) (cons (cons nname (cdr hdr)) nms))))
+
+;; Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+;; module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+(def xa-mod-rw-impl-method (d curmod env tdisp)
+  (if (null (and (pairp d) (symbolp (car d)) (xa-proper-list-p d)
+               (xa-str-in (string-downcase (str (car d))) "def" "defun")
+               (pairp (cdr d)) (symbolp (nth 1 d)) (not (null (nth 1 d))) (pairp (cdr (cdr d)))))
+    d
+    (let* ((nm (xa-mod-rw-method-name (nth 1 d) curmod tdisp))
+           (pr (xa-mod-rw-params (nth 2 d) nil env))
+           (lex (nth 1 pr))
+           (sig (xa-split-defun-sig (cdr (cdr (cdr d)))))
+           (hasret (nth 0 sig))
+           (nret (if hasret (xa-mod-rw-ret-sig (nth 1 sig) lex env) nil))
+           (hascap (nth 2 sig))
+           (nbody (xa-mod-rw-contracts-body (nth 4 sig) lex env nil))
+           (withcap (if hascap (cons (nth 3 sig) nbody) nbody))
+           (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+      (cons (car d) (cons nm (cons (nth 0 pr) nrest))))))
+
+;; Qualifies every method of one impl block.
+(def xa-mod-rw-impl-methods (ds curmod env tdisp acc)
+  (if (null (pairp ds))
+    (reverse acc)
+    (xa-mod-rw-impl-methods (cdr ds) curmod env tdisp
+      (cons (xa-mod-rw-impl-method (car ds) curmod env tdisp) acc))))
+
+;; Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+;; declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
+;; and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
+;; impl across the whole program wherever either side was declared.
+(def xa-mod-rw-impl-form (f env)
+  (let* ((curmod (nth 0 env))
+         (hdr (if (pairp (cdr f)) (nth 1 f) nil))
+         (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr))
+                    (pairp (cdr hdr)) (null (cdr (cdr hdr))))
+                t
+                (error "Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")))
+         (tdisp (string-downcase (str (car hdr))))
+         (ntr (xa-mod-rw-sym (car hdr) nil nil env))
+         (nty (xa-mod-rw-type (nth 1 hdr) nil env))
+         (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
+    (cons (car f) (cons (list ntr nty) nds))))
+
 ;; Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 ;; copies, and qualifies forms.
 (def xa-mod-rw-top-list (global-decls partial forms env stk acc)
@@ -10329,10 +10545,12 @@
                  (if (null cp)
                    (cons (xa-mod-rw-def-form f env) acc)
                    (cons cp (cons (xa-mod-rw-def-form f env) acc))))))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (if (null curmod)
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons f acc))
-               (error "Trait error: trait and impl declarations must appear outside (module ...)")))
+            ((equal hn "trait")
+             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (cons (xa-mod-rw-trait-form f env) acc)))
+            ((equal hn "impl")
+             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (cons (xa-mod-rw-impl-form f env) acc)))
             ((equal hn "defmacro")
              (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -11230,6 +11448,29 @@
     (equal (sub nm 0 7) "__xam_p")
     (let ((c (at nm 7))) (and (>= c 48) (<= c 57)))))
 
+;; Owning module of a definition the enforcement pass walks: the module prefix of a `mod/name` definition, or,
+;; for an impl helper the trait lowering generated under the shared global naming contract, the module whose
+;; `(impl ...)` wrote it, recorded by Pass B under `__xat_own:<helper>`.
+(def xa-mod-own-of-def (lowfn hassl privmap)
+  (if hassl
+    (xa-mod-priv-of-fn lowfn)
+    (let ((hit (if (xa-tr-impl-helper-p lowfn) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
+      (if (null hit) nil (cdr hit)))))
+
+;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
+(def xa-tr-impl-helper-p (nm)
+  (and (stringp nm) (>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
+
+;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+;; wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+(def xa-mod-decl-own (f)
+  (let ((hn (string-downcase (str (car f)))))
+    (if (equal hn "trait")
+      (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
+        (if (and (pairp hdr) (symbolp (car hdr))) (xa-tr-name-mod (string-downcase (str (car hdr)))) nil))
+      (xa-tr-impl-owner f))))
+
 ;; Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 ;; authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
 (def xa-mod-enforce-loop (forms privmap hasauth authcounts chk-types-p acc)
@@ -11262,7 +11503,7 @@
                         (_auth (if (null (car cr))
                                  (error (cat "Module error: identifier cannot contain '/': " (str fn0)))
                                  t))
-                        (ownmod (if hassl (xa-mod-priv-of-fn lowfn) nil))
+                        (ownmod (xa-mod-own-of-def lowfn hassl privmap))
                         (_ok (xa-mod-chk-defun-priv-in-ex f privmap ownmod chk-types-p))
                         (nf (if (and (or (equal hn "defun") (equal hn "def"))
                                      (not (null (xa-sb-has-p lowfn privmap))))
@@ -11306,6 +11547,9 @@
                  (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc)))))
             ((equal hn "export")
              (let ((_ok (xa-mod-chk-export-priv (cdr f) privmap)))
+               (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
+            ((or (equal hn "trait") (equal hn "impl"))
+             (let ((_ok (xa-mod-chk-priv-loop-ex (list f) privmap (xa-mod-decl-own f) chk-types-p)))
                (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)))
@@ -12151,11 +12395,39 @@
   (let ((low (string-downcase s)))
     (xa-tr-zenc-loop low 0 (len low) "")))
 
-;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+;; Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
+;; it carries no module prefix.
+(def xa-tr-base-name (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (< sl 0) nm (sub nm (+ sl 1) (len nm)))))
+
+;; Module a qualified lowercase name belongs to, or nil for an unqualified one.
+(def xa-tr-name-mod (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (<= sl 0) nil (sub nm 0 sl))))
+
+;; Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+;; gives a declaration written inside `(module ...)`: one `/`, a valid module name before it and a non-empty base
+;; name after it. User source can spell neither (`xa-mod-rw-mem-name` rejects a `/` in a declared name), so this
+;; keeps a forged qualified name out of the trait table.
+(def xa-tr-qual-name-ok-p (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (cond
+      ((equal (len nm) 0) nil)
+      ((< sl 0) t)
+      ((or (equal sl 0) (equal sl (- (len nm) 1))) nil)
+      ((>= (string-find (sub nm 0 sl) "/" 0) 0) nil)
+      (t (xa-mod-valid-name-p (sub nm 0 sl))))))
+
+;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
+;; component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
+;; and an impl written inside another module defines them under its own prefix, while both describe the one
+;; method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
+;; trait's.
 (def xa-tr-impl-name (tr ty m)
   (cat "__xat_impl_"
     (cat (xa-tr-zenc tr)
-      (cat "_" (cat (xa-tr-zenc ty) (cat "_" (xa-tr-zenc m)))))))
+      (cat "_" (cat (xa-tr-zenc ty) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
 
 ;; Appends one `_<type>` component per concrete type argument of a monomorphized instance.
 (def xa-tr-spec-sfx (tys acc)
@@ -12446,12 +12718,12 @@
          (mdisp (str (car m)))
          (mlow (string-downcase mdisp))
          (_nm (cond
-                ((or (equal (len mdisp) 0) (>= (string-find mdisp "/" 0) 0) (xa-sym-bang-p (car m)))
+                ((or (equal (len mdisp) 0) (null (xa-tr-qual-name-ok-p mlow)) (xa-sym-bang-p (car m)))
                  (error (cat "Trait error: invalid method name " (cat mdisp (cat " in trait " tdisp)))))
                 ((xa-tr-reserved-name-p mlow)
                  (error (cat "Trait error: forbidden internal compiler name " (cat mlow
                    ": the __xat_ prefix is reserved for trait lowering"))))
-                ((xa-tr-builtin-name-p mlow)
+                ((xa-tr-builtin-name-p (xa-tr-base-name mlow))
                  (error (cat "Trait error: method " (cat mdisp (cat " of trait " (cat tdisp
                    " may not take the name of a builtin, special form or keyword"))))))
                 (t t)))
@@ -12503,6 +12775,17 @@
     ctx
     (xa-tr-add-methods (cdr recs) tlow (xa-avl-put (cat "m:" (nth 0 (car recs))) tlow ctx))))
 
+;; Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
+;; method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
+;; qualified method on an unqualified trait) could only come from a forged lowered form.
+(def xa-tr-chk-method-mods (recs tmod tdisp)
+  (cond
+    ((null recs) t)
+    ((equal (xa-tr-name-mod (nth 0 (car recs))) tmod) (xa-tr-chk-method-mods (cdr recs) tmod tdisp))
+    (t
+     (error (cat "Trait error: method " (cat (nth 1 (car recs))
+       (cat " of trait " (cat tdisp " is not owned by the module declaring the trait"))))))))
+
 ;; Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
 (def xa-tr-add-trait (f ctx)
   (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
@@ -12523,7 +12806,7 @@
          (_tpok (if (or (xa-builtin-type-name-p tp) (>= (string-find tpraw "/" 0) 0))
                   (error (cat "Trait error: invalid type parameter " (cat tpraw (cat " in trait " disp))))
                   t))
-         (_nmok (if (or (xa-builtin-type-name-p low) (>= (string-find disp "/" 0) 0))
+         (_nmok (if (or (xa-builtin-type-name-p (xa-tr-base-name low)) (null (xa-tr-qual-name-ok-p low)))
                   (error (cat "Trait error: invalid trait name " disp))
                   t))
          (_dup (if (xa-sb-has-p (cat "t:" low) ctx)
@@ -12532,6 +12815,7 @@
          (ms (cdr (cdr f)))
          (_m0 (if (pairp ms) t (error (cat "Trait error: trait " (cat disp " declares no methods")))))
          (recs (xa-tr-exp-recs (xa-tr-parse-methods ms disp tp ctx nil nil) tp ctx nil))
+         (_mm (xa-tr-chk-method-mods recs (xa-tr-name-mod low) disp))
          (ctx1 (xa-avl-put (cat "t:" low) (list disp tp recs) ctx)))
     (xa-tr-add-methods recs low ctx1)))
 
@@ -12625,6 +12909,7 @@
   (cond
     ((null recs) nil)
     ((equal (nth 0 (car recs)) mlow) (car recs))
+    ((equal (xa-tr-base-name (nth 0 (car recs))) (xa-tr-base-name mlow)) (car recs))
     (t (xa-tr-find-method (cdr recs) mlow))))
 
 ;; Validates that an impl method's declared parameters match the trait signature at the target type, both sides
@@ -12658,9 +12943,10 @@
                 (error (cat "Impl error: expected (def method ((x T) ...) -> R body) in impl of trait "
                          (cat tdisp (cat " for " tydisp))))))
          (mdisp (str (nth 1 d)))
-         (mlow (string-downcase mdisp))
+         (mlow0 (string-downcase mdisp))
          (tp (nth 1 trec))
-         (mrec (xa-tr-find-method (nth 2 trec) mlow))
+         (mrec (xa-tr-find-method (nth 2 trec) mlow0))
+         (mlow (if (null mrec) mlow0 (nth 0 mrec)))
          (_known (if (null mrec)
                    (error (cat "Impl error: trait " (cat tdisp (cat " has no method " mdisp))))
                    t))
@@ -12956,6 +13242,25 @@
         t
         (xa-tr-ifm-needs-p (cdr ifm))))))
 
+;; Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
+;; or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
+;; privacy, so its methods may call the module's own private helpers exactly as its functions do.
+(def xa-tr-impl-owner (f)
+  (if (null (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))))
+    nil
+    (let* ((d (nth 2 f))
+           (nm (if (and (pairp d) (pairp (cdr d)) (symbolp (nth 1 d))) (string-downcase (str (nth 1 d))) nil)))
+      (if (null nm) nil (xa-tr-name-mod nm)))))
+
+;; Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
+;; `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
+;; say which module's private helpers their bodies may call.
+(def xa-tr-note-owners (ds owner ctx)
+  (if (null ds)
+    ctx
+    (let ((nm (xa-tr-def-name (car ds))))
+      (xa-tr-note-owners (cdr ds) owner (if (null nm) ctx (xa-avl-put (cat "io:" nm) owner ctx))))))
+
 ;; Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
 (def xa-tr-lower-loop (forms ctx acc)
   (if (null forms)
@@ -12966,8 +13271,10 @@
           (cond
             ((equal hn "trait") (xa-tr-lower-loop (cdr forms) ctx acc))
             ((equal hn "impl")
-             (let ((r (xa-tr-lower-impl f ctx)))
-               (xa-tr-lower-loop (cdr forms) (cdr r) (xa-append-fast (reverse (car r)) acc))))
+             (let* ((r (xa-tr-lower-impl f ctx))
+                    (own (xa-tr-impl-owner f))
+                    (ctx1 (if (null own) (cdr r) (xa-tr-note-owners (car r) own (cdr r)))))
+               (xa-tr-lower-loop (cdr forms) ctx1 (xa-append-fast (reverse (car r)) acc))))
             (t (xa-tr-lower-loop (cdr forms) ctx (cons f acc)))))
         (xa-tr-lower-loop (cdr forms) ctx (cons f acc))))))
 
@@ -13026,7 +13333,7 @@
     (let* ((d (car ds))
            (nm (if (and (pairp d) (symbolp (car d)) (pairp (cdr d)) (symbolp (nth 1 d))
                      (xa-str-in (string-downcase (str (car d))) "def" "defun"))
-                 (string-downcase (str (nth 1 d)))
+                 (xa-tr-base-name (string-downcase (str (nth 1 d))))
                  nil)))
       (xa-tr-impl-meta-methods (cdr ds) tlow tylow
         (if (null nm) acc (cons (list nm (xa-tr-impl-name tlow tylow nm)) acc))))))
@@ -13639,16 +13946,30 @@
                 p)
           acc)))))
 
-;; Queues one monomorphized instance, failing closed past the specialization depth cap.
-(def xa-tr-enqueue (fnlow spec tyargs st)
-  (if (xa-sb-has-p (cat "s:" spec) (nth 0 st))
-    st
-    (let ((d (+ (nth 2 st) 1)))
-      (if (> d (xa-tr-depth-cap))
-        (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
-        (list (xa-avl-put (cat "s:" spec) t (nth 0 st))
-          (cons (list fnlow spec tyargs d) (nth 1 st))
-          (nth 2 st))))))
+;; Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
+;; type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+(def xa-tr-spec-owner-loop (names acc)
+  (if (null names)
+    acc
+    (xa-tr-spec-owner-loop (cdr names) (cat acc (cat "|" (car names))))))
+
+;; Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap overflow.
+(def xa-tr-enqueue (fnlow spec names tyargs st)
+  (let* ((owner (xa-tr-spec-owner-loop names fnlow))
+         (prev (xa-avl-get (cat "s:" spec) (nth 0 st))))
+    (cond
+      ((and (not (null prev)) (equal (cdr prev) owner)) st)
+      ((not (null prev))
+       (error (cat "Impl error: trait specializations "
+         (cat (cdr prev) (cat " and " (cat owner (cat " both generate "
+           (cat spec "; rename one so the generated names stay distinct"))))))))
+      (t
+       (let ((d (+ (nth 2 st) 1)))
+         (if (> d (xa-tr-depth-cap))
+           (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
+           (list (xa-avl-put (cat "s:" spec) owner (nth 0 st))
+             (cons (list fnlow spec tyargs d) (nth 1 st))
+             (nth 2 st))))))))
 
 ;;; ---- the rewriter ---------------------------------------------------------
 ;;; `tps` carries the rewriter's mode. Outside a specialization it is the set of type parameters still free in
@@ -13897,7 +14218,7 @@
       (let* ((names (xa-tr-cp-names tyargs cps hn nil))
              (_im (xa-tr-chk-impls cps names ctx))
              (spec (xa-tr-spec-name hn names))
-             (st1 (xa-tr-enqueue hn spec tyargs st)))
+             (st1 (xa-tr-enqueue hn spec names tyargs st)))
         (list (cons (sym spec) args) rty st1)))))
 
 ;; Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
@@ -14161,7 +14482,8 @@
      (let* ((nm (sub (car ks) 2 (len (car ks))))
             (tlow (cdr (xa-avl-get (car ks) ctx))))
        (cond
-         ((or (>= (string-find nm "/" 0) 0) (xa-tr-reserved-name-p nm) (xa-tr-builtin-name-p nm))
+         ((or (null (xa-tr-qual-name-ok-p nm)) (xa-tr-reserved-name-p nm)
+            (xa-tr-builtin-name-p (xa-tr-base-name nm)))
           (error (cat "Trait error: invalid method name " (cat nm (cat " in trait " tlow)))))
          ((or (xa-sb-has-p (cat "f:" nm) ctx) (xa-sb-has-p (cat "g:" nm) ctx) (xa-sb-has-p (cat "x:" nm) ctx))
           (error (cat "Trait error: method " (cat nm (cat " of trait " (cat tlow
@@ -14361,23 +14683,47 @@
            (tm (xa-avl-get (sub nm 0 (xa-tr-last-xat nm 0 0)) pm)))
       (xa-tr-auth-priv (cdr names) (if (null tm) pm (xa-avl-put nm (cdr tm) pm))))))
 
-;; Rewrites the first module privacy record with the generated names authorized.
-(def xa-tr-auth-mod-loop (forms names done acc)
+;; Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
+;; `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
+;; reference, so it extends the map without changing what it says about any name.
+(def xa-tr-own-privs (owners pm)
+  (if (null owners)
+    pm
+    (xa-tr-own-privs (cdr owners)
+      (xa-avl-put (cat "__xat_own:" (car (car owners))) (cdr (car owners)) pm))))
+
+;; Rewrites the first module privacy record with the generated names authorized and every module impl helper's
+;; owning module recorded.
+(def xa-tr-auth-mod-loop (forms names owners done acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (null done) (pairp f) (equal (car f) '__xa_mod_priv_meta) (pairp (cdr f)))
-        (xa-tr-auth-mod-loop (cdr forms) names t
-          (cons (list '__xa_mod_priv_meta (xa-tr-auth-priv names (nth 1 f)) (xa-tr-auth-counts names (xa-nth-safe 2 f)))
+        (xa-tr-auth-mod-loop (cdr forms) names owners t
+          (cons (list '__xa_mod_priv_meta (xa-tr-auth-priv names (xa-tr-own-privs owners (nth 1 f)))
+                  (xa-tr-auth-counts names (xa-nth-safe 2 f)))
             acc))
-        (xa-tr-auth-mod-loop (cdr forms) names done (cons f acc))))))
+        (xa-tr-auth-mod-loop (cdr forms) names owners done (cons f acc))))))
 
 ;; Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 ;; one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
-;; name, so the generated names are authorized here, keeping each owned by its module for privacy.
-(def xa-tr-auth-mod (forms)
-  (let ((names (xa-tr-gen-qual-names forms nil)))
-    (if (null names) forms (xa-tr-auth-mod-loop forms names nil nil))))
+;; name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
+;; helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
+(def xa-tr-auth-mod (forms ctx)
+  (let ((names (xa-tr-gen-qual-names forms nil))
+        (owners (xa-tr-own-ks (xa-avl-keys-stk (list ctx) nil) ctx nil)))
+    (if (and (null names) (null owners)) forms (xa-tr-auth-mod-loop forms names owners nil nil))))
+
+;; The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
+;; `io:` keys of the trait table.
+(def xa-tr-own-ks (ks ctx acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (xa-tr-own-ks (cdr ks) ctx
+        (if (and (> (len k) 3) (equal (sub k 0 3) "io:"))
+          (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx))) acc)
+          acc)))))
 
 ;; Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 ;; abstract check copy per template, and every reachable monomorphized instance, appended in order.
@@ -14386,7 +14732,7 @@
          (_col (xa-tr-chk-collisions (xa-avl-keys-stk (list ctx) nil) ctx))
          (r (xa-tr-rw-top forms ctx (list nil nil 0) nil))
          (d (xa-tr-drain (nth 1 r) ctx nil)))
-    (xa-tr-auth-mod (xa-append-fast (nth 0 r) (car d)))))
+    (xa-tr-auth-mod (xa-append-fast (nth 0 r) (car d)) ctx)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Cross-module interface seeding (incremental .xao linker).
@@ -16187,7 +16533,8 @@
 (def xa-cmod-declared-retcnt (fname mod)
   (xa-sb-get-val fname (xa-nth-safe 5 (xa-cmod-cflags mod))))
 
-;; Explicit-stack validator checking that every `(fn (A ...) R eff)` inside `stk` only references effect variables declared in `effset`.
+;; Explicit-stack validator checking that every `(fn (A ...) R eff)` and effect-list type argument inside `stk`
+;; only references effect variables declared in `effset`.
 (def xa-validate-fn-type-effs (stk effset)
   (if (null stk)
     t
@@ -16196,10 +16543,16 @@
       (if (and (pairp x) (xa-proper-list-p x) (symbolp (car x)))
         (let ((hs (string-downcase (str (car x))))
               (args (cdr x)))
-          (if (and (equal hs "fn") (equal (xa-list-len args) 3) (xa-proper-list-p (car args)))
-            (let ((_eok (xa-parse-fn-type-eff (nth 2 args) effset t)))
-              (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset))
-            (xa-validate-fn-type-effs (xa-rev-prepend args rem) effset)))
+          (cond
+            ((and (equal hs "fn") (equal (xa-list-len args) 3) (xa-proper-list-p (car args)))
+             (let ((_eok (xa-parse-fn-type-eff (nth 2 args) effset t)))
+               (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset)))
+            ((and (equal hs "fn") (equal (xa-list-len args) 2) (xa-proper-list-p (car args)))
+             (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset))
+            ((xa-eff-list-targ-p x)
+             (let ((_eok (xa-parse-fn-type-eff x effset t)))
+               (xa-validate-fn-type-effs rem effset)))
+            (t (xa-validate-fn-type-effs (xa-rev-prepend args rem) effset))))
         (let ((ev (xa-eff-token-name x)))
           (if (and (stringp ev) (or (null effset) (null (xa-sb-has-p ev effset))))
             (error (cat "Capability error: undeclared effect variable !" ev))
@@ -17951,7 +18304,7 @@
     ((null (stringp tp)) nil)
     ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp)) t)
     (t
-     (xa-str-in tp "f64" "str" "sym" "slice" "pid" "vec" "pvec" "map" "pair" "fn" "future"
+     (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
        "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))))
 
 ;; Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
@@ -18071,6 +18424,19 @@
                     (list dstr ftypes)
                     nil))
                 nil))))))
+    nil))
+
+;; Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+(def xa-typ-nullary-adt-literal (args fn stypes)
+  (if (and (pairp args) (null (cdr args)) (numberp (car args)) (not (f64p (car args))))
+    (let* ((tag (car args))
+           (spec (xa-typ-vec-adt-spec "vec" args stypes)))
+      (if (null spec)
+        nil
+        (let* ((ty (car spec))
+               (rec (xa-sb-get-val (cat "data:" (sub ty 7 (len ty))) stypes))
+               (variant (nth (- tag (car rec)) (nth 1 rec))))
+          (if (equal fn (str (car variant))) ty nil))))
     nil))
 
 ;; Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
@@ -18325,7 +18691,8 @@
            (cond
              ((equal hn "quote")
               (xa-typ-cont (xa-typ-quote-type (car args)) kstk state))
-             ((equal hn "__xa_vec_lit") (xa-typ-cont "vec" kstk state))
+             ((equal hn "__xa_vec_lit")
+              (xa-typ-cont (or (xa-typ-nullary-adt-literal args (nth 0 state) (nth 2 state)) "vec") kstk state))
              ((or (equal hn "progn") (equal hn "with-arena"))
               (if (null args)
                 (xa-typ-cont 0 kstk state)
@@ -19294,11 +19661,12 @@
      t)
     (t (xa-gtyp-or-non-vec-p (cdr ms)))))
 
-;; Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, a function
+;; Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, `strbuf`, a function
 ;; value), so `len` / `vec-len` / `at` never silently report `i64` for a value that traps at runtime.
 (def xa-gtyp-no-len-p (t0)
   (or (equal t0 "pid")
     (equal t0 "future")
+    (equal t0 "strbuf")
     (and (pairp t0) (equal (car t0) "fn"))
     (and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))
       (xa-str-in (nth 1 t0) "pid" "future"))))
@@ -19376,7 +19744,9 @@
 ;; effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 (def xa-gtyp-eff-term (x tmap)
   (if (xa-eff-list-targ-p x)
-    (xa-gtyp-subst-eff (xa-parse-fn-type-eff x nil nil) tmap)
+    (let* ((eff (xa-parse-fn-type-eff x nil nil))
+           (_chk (xa-gtyp-chk-eff-var-names (nth 2 eff))))
+      (xa-gtyp-subst-eff eff tmap))
     (let ((nm (xa-eff-token-name x)))
       (if (eq nm 'cap)
         (xa-parse-fn-type-eff x nil nil)
@@ -19384,6 +19754,20 @@
           (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
             (cdr hit)
             (list "eff" 0 (list nm))))))))
+
+;; Tests whether an effect variable token (string or `("euv" id)`) already appears in `xs`.
+(def xa-gtyp-eff-var-mem-p (v xs)
+  (cond
+    ((null xs) nil)
+    ((equal v (car xs)) t)
+    (t (xa-gtyp-eff-var-mem-p v (cdr xs)))))
+
+;; Prepends each effect variable of `xs` not already present in `acc`, keeping substituted effect sets duplicate-free.
+(def xa-gtyp-eff-add-uniq (xs acc)
+  (cond
+    ((null xs) acc)
+    ((xa-gtyp-eff-var-mem-p (car xs) acc) (xa-gtyp-eff-add-uniq (cdr xs) acc))
+    (t (xa-gtyp-eff-add-uniq (cdr xs) (cons (car xs) acc)))))
 
 ;; Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 ;; `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
@@ -19393,7 +19777,7 @@
     (xa-gtyp-subst-eff-loop (nth 2 eff) tmap (nth 1 eff) nil)))
 
 ;; Tail-recursive worker of `xa-gtyp-subst-eff` folding each formal effect variable into the substituted
-;; capability mask and residual effect-variable list.
+;; capability mask and deduplicated residual effect-variable list.
 (def xa-gtyp-subst-eff-loop (evs tmap mask acc)
   (if (null evs)
     (list "eff" mask (reverse acc))
@@ -19401,8 +19785,9 @@
            (hit (if (stringp ev) (xa-avl-get (cat "!" ev) tmap) nil)))
       (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
         (xa-gtyp-subst-eff-loop (cdr evs) tmap (fxor mask (nth 1 (cdr hit)))
-          (xa-rev-prepend (nth 2 (cdr hit)) acc))
-        (xa-gtyp-subst-eff-loop (cdr evs) tmap mask (cons ev acc))))))
+          (xa-gtyp-eff-add-uniq (nth 2 (cdr hit)) acc))
+        (xa-gtyp-subst-eff-loop (cdr evs) tmap mask
+          (if (xa-gtyp-eff-var-mem-p ev acc) acc (cons ev acc)))))))
 
 ;; Rejects `!unique` and any other reserved word used as an effect VARIABLE. `!unique` reads as a
 ;; uniqueness annotation everywhere else in the surface syntax, so binding it as an effect parameter
@@ -19411,6 +19796,13 @@
   (if (equal nm "unique")
     (error "Type error: !unique is not a valid effect variable")
     t))
+
+;; Validates every effect variable name in an effect-list type argument against `xa-gtyp-chk-eff-var-name`.
+(def xa-gtyp-chk-eff-var-names (evs)
+  (if (null evs)
+    t
+    (let ((_c (xa-gtyp-chk-eff-var-name (car evs))))
+      (xa-gtyp-chk-eff-var-names (cdr evs)))))
 
 ;; Raises the kind mismatch between a declared type parameter and the argument written at a use site:
 ;; an effect parameter (`!e`) demands an effect argument (`!io`, `!pure`, `!e2`) and a type parameter
@@ -21193,19 +21585,27 @@
       ((xa-gtyp-or-p db) nil)
       (t t))))
 
-;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
-;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-;; narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
-;; (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
+;; Element-position guard for the covariant containers `(list T)`, `(vec T)`, `(pvec T)` and `(map K V)` values:
+;; a narrower actual element may flow into a wider closed union or a nullable `(? T)` whose inner type accepts it,
+;; an open type variable binds to an actual union element, and an effect-free union element also flows into gradual
+;; `any` (`xa-gtyp-gradual-union-ok-p`), while narrowing into a smaller union or concrete non-union element stays rejected.
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
+      ((and (pairp db) (equal (car db) "?")) (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
+
+;; Order-insensitive equality of two optional effect terms (`nil` or `("eff" mask evars)`), used by invariant
+;; container comparison (`(pid ...)`) so `(!e1 !e2)` and `(!e2 !e1)` denote the same effect set.
+(def xa-gtyp-eff-eq-p (e1 e2)
+  (cond
+    ((and (null e1) (null e2)) t)
+    ((or (null e1) (null e2)) nil)
+    (t (and (xa-gtyp-eff-sub-p e1 e2) (xa-gtyp-eff-sub-p e2 e1)))))
 
 ;; Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
 ;; so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
@@ -21238,9 +21638,11 @@
            (cons (cons (nth 1 a) (nth 1 b)) (cons (cons (nth 2 a) (nth 2 b)) rem)) subst))
         ((equal (car a) "tp")
          (if (equal (nth 1 a) (nth 1 b)) (xa-gtyp-inv-eq-loop rem subst) nil))
+        ((equal (car a) "eff")
+         (if (xa-gtyp-eff-eq-p a b) (xa-gtyp-inv-eq-loop rem subst) nil))
         ((equal (car a) "fn")
          (if (and (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))
-               (equal (xa-gtyp-fmt-eff (xa-gtyp-fn-eff a)) (xa-gtyp-fmt-eff (xa-gtyp-fn-eff b))))
+               (xa-gtyp-eff-eq-p (xa-gtyp-fn-eff a) (xa-gtyp-fn-eff b)))
            (xa-gtyp-inv-eq-loop
              (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) (cons (cons (nth 2 a) (nth 2 b)) rem)) subst)
            nil))
@@ -22747,7 +23149,7 @@
 ;; Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 (def xa-gtyp-scalar-str-p (t0)
   (and (stringp t0)
-    (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "pid" "fn" "future" "nil")))
+    (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil")))
 
 ;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
 ;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
@@ -22928,7 +23330,7 @@
 (def xa-gtyp-nolen-known-p (t0)
   (cond
     ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-nolen-known-p (nth 1 t0)))
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-len-p (nth 1 t0)))
@@ -22939,7 +23341,7 @@
 ;; vectors stay legal.
 (def xa-gtyp-noidx-known-p (t0)
   (cond
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future" "map"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future" "map"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "map" "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-idx-p (nth 1 t0)))
@@ -24880,49 +25282,91 @@
           (xa-gtyp-bind-eff-evars-k (cdr pevs) aef fneff (xa-avl-put ev nval emap) invp))
         (xa-gtyp-bind-eff-evars-k (cdr pevs) aef fneff emap invp)))))
 
-;; Rejects a second, different effect bound to the same effect variable at an invariant occurrence; an unbound
-;; variable, a dynamic binding, an unknown actual effect, or an identical effect all bind without complaint.
+;; Rejects a second, different effect bound to the same effect variable at an invariant occurrence, comparing
+;; effect sets order-insensitively and rejecting a definite non-!dyn effect paired with an unknown/dynamic one.
 (def xa-gtyp-chk-eff-invariant (ev hit aef invp)
-  (if (and (not (null invp)) (not (null hit)) (not (eq (cdr hit) 'dyn)) (not (eq (cdr hit) 'ndyn)) (not (null aef))
-        (null (equal (xa-gtyp-fmt-eff (cdr hit)) (xa-gtyp-fmt-eff aef))))
-    (error
-      (cat "Type error: effect argument !"
-        (cat ev
-          (cat " of an invariant type is bound to both "
-            (cat (xa-gtyp-fmt-eff (cdr hit)) (cat " and " (xa-gtyp-fmt-eff aef)))))))
-    t))
+  (cond
+    ((or (null invp) (null hit) (null aef)) t)
+    ((or (eq (cdr hit) 'dyn) (eq (cdr hit) 'ndyn))
+     (if (xa-gtyp-eff-definite-p aef)
+       (error
+         (cat "Type error: effect argument !"
+           (cat ev (cat " of an invariant type is bound to both !dyn and " (xa-gtyp-fmt-eff aef)))))
+       t))
+    ((null (xa-gtyp-eff-eq-p (cdr hit) aef))
+     (error
+       (cat "Type error: effect argument !"
+         (cat ev
+           (cat " of an invariant type is bound to both "
+             (cat (xa-gtyp-fmt-eff (cdr hit)) (cat " and " (xa-gtyp-fmt-eff aef))))))))
+    (t t)))
+
+;; Marks each effect variable of `fneff` in `evs` as `'ndyn` in invariant map `imap`, rejecting a conflict with an
+;; already-pinned definite non-!dyn invariant effect.
+(def xa-gtyp-bind-eff-inv-unk (evs fneff imap)
+  (if (null evs)
+    imap
+    (let ((ev (car evs)))
+      (if (and (stringp ev) (xa-str-in-list-p ev fneff))
+        (let ((hit (xa-avl-get ev imap)))
+          (if (and (not (null hit)) (pairp (cdr hit)) (xa-gtyp-eff-definite-p (cdr hit)))
+            (error
+              (cat "Type error: effect argument !"
+                (cat ev
+                  (cat " of an invariant type is bound to both "
+                    (cat (xa-gtyp-fmt-eff (cdr hit)) " and !dyn")))))
+            (xa-gtyp-bind-eff-inv-unk (cdr evs) fneff (xa-avl-put ev 'ndyn imap))))
+        (xa-gtyp-bind-eff-inv-unk (cdr evs) fneff imap)))))
 
 ;; Covariant binding of effect variables, used where a wider effect still accepts a narrower actual one
 ;; (a callback parameter's own `(fn ... !e)` annotation).
 (def xa-gtyp-bind-eff-evars (pevs aef fneff emap)
   (xa-gtyp-bind-eff-evars-k pevs aef fneff emap nil))
 
-;; Pushes parallel `(param-type . actual-type)` pairs onto the effect-binding worklist `stk`.
+;; Pushes parallel `(param-type . actual-type)` pairs onto a worklist `stk`.
 (def xa-gtyp-push-type-pairs (ps as stk)
   (if (or (null ps) (null as))
     stk
     (xa-gtyp-push-type-pairs (cdr ps) (cdr as) (cons (cons (car ps) (car as)) stk))))
+
+;; Pushes parallel `(list param-type actual-type invp)` items onto the effect-binding worklist `stk`.
+(def xa-gtyp-push-eff-pairs (ps as invp stk)
+  (if (or (null ps) (null as))
+    stk
+    (xa-gtyp-push-eff-pairs (cdr ps) (cdr as) invp (cons (list (car ps) (car as) invp) stk))))
+
+;; Pushes `(list pt at_i invp)` for every actual type in `ats` onto `stk`.
+(def xa-gtyp-push-eff-one-to-all (pt ats invp stk)
+  (if (null ats)
+    stk
+    (xa-gtyp-push-eff-one-to-all pt (cdr ats) invp (cons (list pt (car ats) invp) stk))))
+
+;; Pushes `(list pt_i at invp)` for every parameter type in `pts` onto `stk`.
+(def xa-gtyp-push-eff-all-to-one (pts at invp stk)
+  (if (null pts)
+    stk
+    (xa-gtyp-push-eff-all-to-one (cdr pts) at invp (cons (list (car pts) at invp) stk))))
 
 ;; Tests whether a union member has the same head shape as the actual argument type, so only the member
 ;; that can really be instantiated at this call site contributes effect bindings.
 (def xa-gtyp-eff-or-shape-p (m at)
   (and (pairp m) (pairp at) (equal (car m) (car at))))
 
-;; Pushes the shape-matching members of a closed union onto the effect-binding worklist, so a
-;; union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
-(def xa-gtyp-push-eff-or (ms at stk)
+;; Pushes the shape-matching members of a closed union onto the effect-binding worklist, carrying `invp`
+;; so a union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
+(def xa-gtyp-push-eff-or (ms at invp stk)
   (cond
     ((null ms) stk)
     ((xa-gtyp-eff-or-shape-p (car ms) at)
-     (xa-gtyp-push-eff-or (cdr ms) at (cons (cons (car ms) at) stk)))
-    (t (xa-gtyp-push-eff-or (cdr ms) at stk))))
+     (xa-gtyp-push-eff-or (cdr ms) at invp (cons (list (car ms) at invp) stk)))
+    (t (xa-gtyp-push-eff-or (cdr ms) at invp stk))))
 
 ;; Pushes the shape-matching cross product of a union parameter's members and a union ACTUAL's members, so
 ;; `(or (Router !e) i64)` still binds `!e` when the argument is itself the union `(or (Router !io) i64)`.
-(def xa-gtyp-push-eff-or-ors (ms ats stk)
+(def xa-gtyp-push-eff-or-ors (ms ats invp stk)
   (if (null ats)
     stk
-    (xa-gtyp-push-eff-or-ors ms (cdr ats) (xa-gtyp-push-eff-or ms (car ats) stk))))
+    (xa-gtyp-push-eff-or-ors ms (cdr ats) invp (xa-gtyp-push-eff-or ms (car ats) invp stk))))
 
 ;; Element terms an actual vector-like type offers to one parameter element position: `(vec T)` and
 ;; `(vec T N)` offer their element, a heterogeneous or tuple term offers each slot, so a cross-tag
@@ -24953,42 +25397,85 @@
             val))
         (xa-gtyp-bind-eff-mark (cdr evs) fneff emap val)))))
 
-;; Splits the effect variables a worklist of parameter types mentions into `(fnevs . nomevs)`: those in a
-;; function type's own effect slot, where the capability pass checks every callable passed for the effect it
-;; instantiates, and those passed as a NOMINAL effect argument (`!e` of `(Router !e)`), which nothing but this
-;; checker accounts for. Parameter types are finite trees with no unification variable followed, so the walk ends.
+;; Tags every type in `pts` with invariant flag `invp`, prepending `(cons ty invp)` items onto `acc`.
+(def xa-gtyp-tag-inv-list (pts invp acc)
+  (if (null (pairp pts)) acc (xa-gtyp-tag-inv-list (cdr pts) invp (cons (cons (car pts) invp) acc))))
+
+;; Splits the effect variables a worklist of `(type . invp)` items mentions into `(fnevs . nomevs)`:
+;; covariant callback effect slots go to `fnevs`, while nominal effect arguments (`!e` of `(Router !e)`)
+;; and anything nested inside a strict invariant container (`(pid M)`) go to `nomevs`.
 (def xa-gtyp-type-evars-split (stk fnevs nomevs)
   (if (null stk)
     (cons fnevs nomevs)
-    (let ((t0 (car stk))
-          (rem (cdr stk)))
+    (let* ((it (car stk))
+           (t0 (car it))
+           (invp (cdr it))
+           (rem (cdr stk)))
       (cond
         ((null (pairp t0)) (xa-gtyp-type-evars-split rem fnevs nomevs))
         ((equal (car t0) "eff")
          (xa-gtyp-type-evars-split rem fnevs (xa-fncap-union-caps (nth 2 t0) nomevs)))
         ((equal (car t0) "fn")
          (let ((ef (xa-gtyp-fn-eff t0))
-               (r1 (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem))))
-           (xa-gtyp-type-evars-split r1 (if (pairp ef) (xa-fncap-union-caps (nth 2 ef) fnevs) fnevs) nomevs)))
+               (r1 (cons (cons (nth 2 t0) invp) (xa-gtyp-tag-inv-list (nth 1 t0) invp rem))))
+           (if invp
+             (xa-gtyp-type-evars-split r1 fnevs (if (pairp ef) (xa-fncap-union-caps (nth 2 ef) nomevs) nomevs))
+             (xa-gtyp-type-evars-split r1 (if (pairp ef) (xa-fncap-union-caps (nth 2 ef) fnevs) fnevs) nomevs))))
         ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let ((lits (xa-nth-safe 3 t0)))
-           (xa-gtyp-type-evars-split (xa-rev-prepend (nth 2 t0) (if (pairp lits) (xa-rev-prepend lits rem) rem))
+         (let ((lits (xa-nth-safe 3 t0))
+               (ninv (or invp (eq (xa-gtyp-inv-mode (nth 1 t0)) 'strict))))
+           (xa-gtyp-type-evars-split
+             (xa-gtyp-tag-inv-list (nth 2 t0) ninv (if (pairp lits) (xa-gtyp-tag-inv-list lits ninv rem) rem))
              fnevs nomevs)))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-type-evars-split (if (pairp lits) (xa-rev-prepend lits rem) rem) fnevs nomevs)))
+           (xa-gtyp-type-evars-split (if (pairp lits) (xa-gtyp-tag-inv-list lits invp rem) rem) fnevs nomevs)))
         ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-type-evars-split (xa-rev-prepend (nth 1 t0) rem) fnevs nomevs))
-        ((equal (car t0) "?") (xa-gtyp-type-evars-split (cons (nth 1 t0) rem) fnevs nomevs))
-        ((equal (car t0) "u") (xa-gtyp-type-evars-split (cons (nth 1 t0) (cons (nth 2 t0) rem)) fnevs nomevs))
-        ((equal (car t0) "vn") (xa-gtyp-type-evars-split (cons (nth 2 t0) rem) fnevs nomevs))
+         (xa-gtyp-type-evars-split (xa-gtyp-tag-inv-list (nth 1 t0) invp rem) fnevs nomevs))
+        ((equal (car t0) "?") (xa-gtyp-type-evars-split (cons (cons (nth 1 t0) invp) rem) fnevs nomevs))
+        ((equal (car t0) "u")
+         (xa-gtyp-type-evars-split (cons (cons (nth 1 t0) invp) (cons (cons (nth 2 t0) invp) rem)) fnevs nomevs))
+        ((equal (car t0) "vn") (xa-gtyp-type-evars-split (cons (cons (nth 2 t0) invp) rem) fnevs nomevs))
         (t (xa-gtyp-type-evars-split rem fnevs nomevs))))))
 
-;; Binds every effect variable of `fneff` the parameter-type worklist `pts` mentions to an unknown effect, as an
-;; argument of unknown type demands: `'dyn` in a callback's own effect slot, `'ndyn` everywhere else.
-(def xa-gtyp-bind-eff-unknown (pts fneff emap)
-  (let ((sp (xa-gtyp-type-evars-split pts nil nil)))
-    (xa-gtyp-bind-eff-mark (cdr sp) fneff (xa-gtyp-bind-eff-mark (car sp) fneff emap 'dyn) 'ndyn)))
+;; Binds every effect variable of `fneff` mentioned in `pts` (under invariant flag `invp`) to an unknown effect,
+;; updating `(emap . imap)`: covariant slots mark `'dyn` in `emap`, nominal/strict invariant slots mark `'ndyn` in `imap`.
+(def xa-gtyp-bind-eff-unknown-pair (pts invp fneff emap imap)
+  (let ((sp (xa-gtyp-type-evars-split (xa-gtyp-tag-inv-list pts invp nil) nil nil)))
+    (cons (xa-gtyp-bind-eff-mark (car sp) fneff emap 'dyn)
+      (xa-gtyp-bind-eff-inv-unk (cdr sp) fneff imap))))
+
+;; Reconciles invariant (`imap`) and covariant (`emap`) effect bindings for every callee effect parameter:
+;; each invariant binding pins the parameter's exact effect, and any covariant binding must be a sub-effect of it.
+(def xa-gtyp-reconcile-eff-maps (fneff emap imap)
+  (if (null fneff)
+    emap
+    (let* ((ev (car fneff))
+           (ihit (xa-avl-get ev imap))
+           (chit (xa-avl-get ev emap)))
+      (cond
+        ((null ihit) (xa-gtyp-reconcile-eff-maps (cdr fneff) emap imap))
+        ((or (eq (cdr ihit) 'ndyn) (eq (cdr ihit) 'dyn))
+         (let ((nval (if (or (eq (cdr ihit) 'ndyn) (and (not (null chit)) (eq (cdr chit) 'ndyn))) 'ndyn 'dyn)))
+           (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev nval emap) imap)))
+        ((null chit)
+         (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap))
+        ((or (eq (cdr chit) 'dyn) (eq (cdr chit) 'ndyn))
+         (if (xa-gtyp-eff-definite-p (cdr ihit))
+           (error
+             (cat "Type error: effect argument !"
+               (cat ev
+                 (cat " of an invariant type is bound to both "
+                   (cat (xa-gtyp-fmt-eff (cdr ihit)) " and !dyn")))))
+           (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap)))
+        ((xa-gtyp-eff-sub-p (cdr chit) (cdr ihit))
+         (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap))
+        (t
+         (error
+           (cat "Type error: effect argument !"
+             (cat ev
+               (cat " of an invariant type is bound to both "
+                 (cat (xa-gtyp-fmt-eff (cdr ihit)) (cat " and " (xa-gtyp-fmt-eff (cdr chit)))))))))))))
 
 ;; Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
 ;; them, so no argument can bind them.
@@ -25046,104 +25533,116 @@
     (t nil)))
 
 ;; Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
-;; types. An argument of unknown type binds the variables it meets to an unknown effect (`xa-gtyp-bind-eff-unknown`),
-;; and so does an actual effect that still holds a call-site placeholder; the `nil` literal binds nothing.
-(def xa-gtyp-bind-eff-work (stk fneff subst emap)
+;; types. Each worklist entry carries `(list pt at invp)` so nominal effect arguments and types nested inside a
+;; strict invariant container (`(pid M)`) pin exact bindings in `imap`, while covariant callback occurrences collect
+;; lower bounds in `emap` checked as sub-effects by `xa-gtyp-reconcile-eff-maps`.
+(def xa-gtyp-bind-eff-work (stk fneff subst emap imap)
   (if (null stk)
-    emap
-    (let* ((pr (car stk))
+    (xa-gtyp-reconcile-eff-maps fneff emap imap)
+    (let* ((it (car stk))
            (rem (cdr stk))
-           (pt (car pr))
-           (at (xa-gtyp-deref (cdr pr) subst)))
+           (pt (nth 0 it))
+           (at (xa-gtyp-deref (nth 1 it) subst))
+           (invp (nth 2 it)))
       (if (or (null pt) (null (pairp pt)) (equal at "nil") (equal at "__err__"))
-        (xa-gtyp-bind-eff-work rem fneff subst emap)
+        (xa-gtyp-bind-eff-work rem fneff subst emap imap)
         (let ((tg (car pt)))
           (cond
             ((and (null (xa-str-in tg "eff" "fn" "?" "or")) (xa-gtyp-eff-at-unknown-p pt at))
-             (xa-gtyp-bind-eff-work rem fneff subst (xa-gtyp-bind-eff-unknown (list pt) fneff emap)))
+             (let ((res (xa-gtyp-bind-eff-unknown-pair (list pt) invp fneff emap imap)))
+               (xa-gtyp-bind-eff-work rem fneff subst (car res) (cdr res))))
             ;; A union or optional actual may be any one of its alternatives at runtime, so each alternative binds
-            ;; what it meets (an invariant nominal argument then rejects alternatives that disagree): none is dropped.
+            ;; what it meets (an invariant nominal argument or strict pid then rejects alternatives that disagree).
             ((and (pairp at) (equal (car at) "u"))
-             (xa-gtyp-bind-eff-work (cons (cons pt (nth 1 at)) (cons (cons pt (nth 2 at)) rem)) fneff subst emap))
+             (xa-gtyp-bind-eff-work (cons (list pt (nth 1 at) invp) (cons (list pt (nth 2 at) invp) rem))
+               fneff subst emap imap))
             ((and (not (equal tg "or")) (xa-gtyp-or-p at))
-             (xa-gtyp-bind-eff-work (xa-gtyp-push-one-to-all pt (nth 1 at) rem) fneff subst emap))
+             (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-one-to-all pt (nth 1 at) invp rem) fneff subst emap imap))
             ((and (not (equal tg "?")) (pairp at) (equal (car at) "?"))
-             (xa-gtyp-bind-eff-work (cons (cons pt (nth 1 at)) rem) fneff subst emap))
+             (xa-gtyp-bind-eff-work (cons (list pt (nth 1 at) invp) rem) fneff subst emap imap))
             ((equal tg "fn")
              (let* ((pef (xa-gtyp-fn-eff pt))
                     (atfn (and (pairp at) (equal (car at) "fn")))
                     (aef0 (if atfn (xa-gtyp-fn-eff at) nil))
                     (aef (if (and (pairp aef0) (xa-gtyp-evars-has-euv-p (nth 2 aef0))) nil aef0))
-                    (emap1 (if (and (not (null pef)) (xa-gtyp-evars-any-in-p (nth 2 pef) fneff))
-                             (xa-gtyp-bind-eff-evars (nth 2 pef) aef fneff emap)
-                             emap))
-                    (emap2 (if atfn emap1 (xa-gtyp-bind-eff-unknown (cons (nth 2 pt) (nth 1 pt)) fneff emap1)))
-                    (s1 (if atfn
-                          (xa-gtyp-push-type-pairs (nth 1 pt) (nth 1 at) (cons (cons (nth 2 pt) (nth 2 at)) rem))
-                          rem)))
-               (xa-gtyp-bind-eff-work s1 fneff subst emap2)))
+                    (hasp (and (not (null pef)) (xa-gtyp-evars-any-in-p (nth 2 pef) fneff)))
+                    (emap1 (if (and (null invp) hasp) (xa-gtyp-bind-eff-evars (nth 2 pef) aef fneff emap) emap))
+                    (imap1 (if (and (not (null invp)) hasp)
+                             (if (not (null aef))
+                               (xa-gtyp-bind-eff-evars-k (nth 2 pef) aef fneff imap t)
+                               (xa-gtyp-bind-eff-inv-unk (nth 2 pef) fneff imap))
+                             imap)))
+               (if atfn
+                 (xa-gtyp-bind-eff-work
+                   (xa-gtyp-push-eff-pairs (nth 1 pt) (nth 1 at) invp (cons (list (nth 2 pt) (nth 2 at) invp) rem))
+                   fneff subst emap1 imap1)
+                 (let ((res (xa-gtyp-bind-eff-unknown-pair (cons (nth 2 pt) (nth 1 pt)) invp fneff emap1 imap1)))
+                   (xa-gtyp-bind-eff-work rem fneff subst (car res) (cdr res))))))
             ((equal tg "?")
              (cond
                ((and (pairp at) (equal (car at) "?"))
-                (xa-gtyp-bind-eff-work (cons (cons (nth 1 pt) (nth 1 at)) rem) fneff subst emap))
+                (xa-gtyp-bind-eff-work (cons (list (nth 1 pt) (nth 1 at) invp) rem) fneff subst emap imap))
                ((equal at "nil")
-                (xa-gtyp-bind-eff-work rem fneff subst emap))
+                (xa-gtyp-bind-eff-work rem fneff subst emap imap))
                (t
-                (xa-gtyp-bind-eff-work (cons (cons (nth 1 pt) at) rem) fneff subst emap))))
+                (xa-gtyp-bind-eff-work (cons (list (nth 1 pt) at invp) rem) fneff subst emap imap))))
             ((and (or (equal tg "g") (equal tg "m"))
                   (pairp at) (or (equal (car at) "g") (equal (car at) "m"))
                   (equal (nth 1 pt) (nth 1 at)))
-             (xa-gtyp-bind-eff-work (xa-gtyp-push-type-pairs (nth 2 pt) (nth 2 at) rem) fneff subst emap))
+             (let ((ninv (or invp (eq (xa-gtyp-inv-mode (nth 1 pt)) 'strict))))
+               (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs (nth 2 pt) (nth 2 at) ninv rem) fneff subst emap imap)))
             ((and (equal tg "g") (equal (nth 1 pt) "pair") (equal (xa-list-len (nth 2 pt)) 2)
                   (pairp at) (or (equal (car at) "g") (equal (car at) "h")) (equal (nth 1 at) "list")
                   (pairp (nth 2 at)))
              (xa-gtyp-bind-eff-work
-               (cons (cons (nth 0 (nth 2 pt)) (car (nth 2 at))) (cons (cons (nth 1 (nth 2 pt)) at) rem))
-               fneff subst emap))
+               (cons (list (nth 0 (nth 2 pt)) (car (nth 2 at)) invp) (cons (list (nth 1 (nth 2 pt)) at invp) rem))
+               fneff subst emap imap))
             ((and (equal tg "g") (equal (nth 1 pt) "list") (equal (xa-list-len (nth 2 pt)) 1)
                   (pairp at) (equal (car at) "g") (equal (nth 1 at) "pair") (equal (xa-list-len (nth 2 at)) 2))
              (xa-gtyp-bind-eff-work
-               (cons (cons (car (nth 2 pt)) (nth 0 (nth 2 at))) (cons (cons pt (nth 1 (nth 2 at))) rem))
-               fneff subst emap))
+               (cons (list (car (nth 2 pt)) (nth 0 (nth 2 at)) invp) (cons (list pt (nth 1 (nth 2 at)) invp) rem))
+               fneff subst emap imap))
             ((and (equal tg "g") (equal (nth 1 pt) "tuple") (pairp (nth 2 pt))
                   (pairp (xa-gtyp-eff-vec-elems at)))
              (let ((es (xa-gtyp-eff-vec-elems at)))
                (xa-gtyp-bind-eff-work
                  (if (equal (xa-list-len es) (xa-list-len (nth 2 pt)))
-                   (xa-gtyp-push-type-pairs (nth 2 pt) es rem)
-                   (xa-gtyp-push-all-to-one (nth 2 pt) (car es) rem))
-                 fneff subst emap)))
+                   (xa-gtyp-push-eff-pairs (nth 2 pt) es invp rem)
+                   (xa-gtyp-push-eff-all-to-one (nth 2 pt) (car es) invp rem))
+                 fneff subst emap imap)))
             ((and (equal tg "g") (xa-gtyp-eff-seq-tag-p (nth 1 pt)) (equal (xa-list-len (nth 2 pt)) 1)
                   (pairp (xa-gtyp-eff-vec-elems at)))
              (xa-gtyp-bind-eff-work
-               (xa-gtyp-push-one-to-all (car (nth 2 pt)) (xa-gtyp-eff-vec-elems at) rem)
-               fneff subst emap))
+               (xa-gtyp-push-eff-one-to-all (car (nth 2 pt)) (xa-gtyp-eff-vec-elems at) invp rem)
+               fneff subst emap imap))
             ((equal tg "or")
              (let* ((ats (if (and (pairp at) (equal (car at) "or")) (nth 1 at) (list at)))
-                    (sel (xa-gtyp-push-eff-or-ors (nth 1 pt) ats nil)))
+                    (sel (xa-gtyp-push-eff-or-ors (nth 1 pt) ats invp nil)))
                (xa-gtyp-bind-eff-work
-                 (xa-rev-prepend (if (null sel) (xa-gtyp-push-all-to-one (nth 1 pt) at nil) sel) rem)
-                 fneff subst emap)))
+                 (xa-rev-prepend (if (null sel) (xa-gtyp-push-eff-all-to-one (nth 1 pt) at invp nil) sel) rem)
+                 fneff subst emap imap)))
             ((and (equal tg "values") (pairp at) (equal (car at) "values"))
-             (xa-gtyp-bind-eff-work (xa-gtyp-push-type-pairs (nth 1 pt) (nth 1 at) rem) fneff subst emap))
+             (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs (nth 1 pt) (nth 1 at) invp rem) fneff subst emap imap))
             ((equal tg "vn")
              (let ((es (xa-gtyp-eff-vec-elems at)))
                (xa-gtyp-bind-eff-work
-                 (if (null es) rem (xa-gtyp-push-one-to-all (nth 2 pt) es rem))
-                 fneff subst emap)))
+                 (if (null es) rem (xa-gtyp-push-eff-one-to-all (nth 2 pt) es invp rem))
+                 fneff subst emap imap)))
             ;; A `nil` effect argument is the unconstrained effect an unbound variable leaves (`(make-Phantom 7)`,
             ;; `(NoBox 5)`): no callback carries it, so it binds nothing. An effect still holding a call-site
             ;; placeholder, or anything else, is unknown.
             ((equal tg "eff")
-             (xa-gtyp-bind-eff-work rem fneff subst
+             (xa-gtyp-bind-eff-work rem fneff subst emap
                (cond
-                 ((or (null at) (null (xa-gtyp-evars-any-in-p (nth 2 pt) fneff))) emap)
+                 ((or (null at) (null (xa-gtyp-evars-any-in-p (nth 2 pt) fneff))) imap)
                  ((and (pairp at) (equal (car at) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 at))))
-                  (xa-gtyp-bind-eff-evars-k (nth 2 pt) at fneff emap t))
-                 (t (xa-gtyp-bind-eff-mark (nth 2 pt) fneff emap 'ndyn)))))
+                  (xa-gtyp-bind-eff-evars-k (nth 2 pt) at fneff imap t))
+                 (t (xa-gtyp-bind-eff-inv-unk (nth 2 pt) fneff imap)))))
             ;; Any other pairing says nothing about the effect variables `pt` carries, so they bind to an unknown
             ;; effect instead of staying unbound (which would charge nothing).
-            (t (xa-gtyp-bind-eff-work rem fneff subst (xa-gtyp-bind-eff-unknown (list pt) fneff emap)))))))))
+            (t
+             (let ((res (xa-gtyp-bind-eff-unknown-pair (list pt) invp fneff emap imap)))
+               (xa-gtyp-bind-eff-work rem fneff subst (car res) (cdr res))))))))))
 
 ;; Instantiates rigid effect parameters `fneff` inside instantiated callee parameter types `iptypes` at a call site.
 (def xa-gtyp-inst-eff-ptypes (pts fneff acc)
@@ -25210,6 +25709,8 @@
                  (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))))
             ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
              (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))
+            ((xa-eff-list-targ-p t0)
+             (xa-gtyp-rawt-has-evar-p (xa-rev-prepend t0 rem) efdecl))
             (t (xa-gtyp-rawt-has-evar-p (xa-rev-prepend as rem) efdecl))))
         (let ((ev (xa-eff-token-name t0)))
           (if (and (stringp ev) (xa-str-in-list-p ev efdecl))
@@ -25250,7 +25751,7 @@
          (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
         ((and (pairp vt) (equal (car vt) "u"))
          (xa-gtyp-lam-eff-ty-fold (cons (cons rawp (nth 1 vt)) (cons (cons rawp (nth 2 vt)) rem)) efdecl subst mask evs))
-        ((not (null (xa-eff-token-name rawp)))
+        ((or (not (null (xa-eff-token-name rawp))) (xa-eff-list-targ-p rawp))
          (if (and (pairp vt) (equal (car vt) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 vt))))
            (xa-gtyp-lam-eff-ty-fold rem efdecl subst (fxor mask (nth 1 vt)) (xa-fncap-union-caps (nth 2 vt) evs))
            nil))
@@ -25883,7 +26384,7 @@
                   (dyn1 (xa-gtyp-chk-arg-pairs callee (car la) fps1 state (cdr la)))
                   (_sl (xa-gtyp-chk-strict-lam-args args_orig fps1 state dyn1))
                   (dyn2 (xa-gtyp-refine-lambda-args callee args_orig arg_vals fps1 env state dyn1))
-                  (emap (if has-ev (xa-gtyp-bind-eff-work (xa-gtyp-push-type-pairs fps arg_vals nil) evs (car dyn2) nil) nil))
+                  (emap (if has-ev (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs fps arg_vals nil nil) evs (car dyn2) nil nil) nil))
                   (feff2 (if (null emap) feff (xa-gtyp-eff-subst-one feff evs emap 'subst nil)))
                   (_efok (xa-gtyp-chk-call-eff-allowed callee feff2 state))
                   (fret2 (if (null emap) fret (xa-gtyp-rw-eff-eval fret evs emap 'substt nil))))
@@ -26818,7 +27319,7 @@
                                 (dyn2 (xa-gtyp-eff-tp-note-ref hn (xa-gtyp-tmap-names tmap1) tmap1 state dyn2b))
                                 (emap (if (null fneff) nil
                                         (xa-gtyp-bind-ret-only hn rawps fneff st0
-                                          (xa-gtyp-bind-eff-work (xa-gtyp-push-type-pairs iptypes0 arg_vals nil) fneff (car dyn2) nil))))
+                                          (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs iptypes0 arg_vals nil nil) fneff (car dyn2) nil nil))))
                                 (_effok (if (null fneff)
                                           t
                                           (xa-gtyp-chk-call-eff-allowed hn
@@ -26970,7 +27471,7 @@
   (cond
     ((stringp tp)
      (or (xa-typ-is-struct-p tp)
-       (xa-str-in tp "i64" "f64" "str" "sym" "slice" "pid" "vec" "pvec" "map" "pair" "fn" "future"
+       (xa-str-in tp "i64" "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
          "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))
     ((null (pairp tp)) nil)
     ((equal (car tp) "fn") t)
@@ -27311,7 +27812,9 @@
             (let ((hn (str hd)))
               (cond
                 ((equal hn "__xa_vec_lit")
-                 (let ((qr (xa-gtyp-quote-eval expr nil dyn)))
+                 (let ((qr (if (xa-typ-nullary-adt-literal args (vec-ref state 0) (vec-ref state 3))
+                             (xa-gtyp-eval-vec "vec" args (list "i64") state dyn)
+                             (xa-gtyp-quote-eval expr nil dyn))))
                    (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
                 ((equal hn "__xa_uniq") (xa-gtyp-eval-uniq args env kstk state dyn))
                 ((equal hn "__xa_while") (xa-gtyp-eval-discard-args args env kstk state dyn))
@@ -38368,14 +38871,14 @@
              ((xa-fncap-rawt-scalar-p hs) (xa-fncap-rawt-calls-eff-p rem))
              (t nil))))))))
 
-;; Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors).
+;; Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 (def xa-fncap-rawt-scalar-p (s)
-  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
+  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "strbuf" "pid")
     (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))
 
 ;; Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
-;; `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
-;; cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+;; `(r (Router !e))` or `(r (Router (!e !io)))`). A function type's own effect slot is skipped: the typed-effect
+;; argument checks already cover a callback passed there, while nothing outside the type checker sees a nominal arg.
 (def xa-fncap-rawt-nom-evars (stk acc)
   (if (null stk)
     acc
@@ -38390,6 +38893,8 @@
          (let ((ps (xa-nth-safe 1 x))
                (r1 (cons (xa-nth-safe 2 x) rem)))
            (xa-fncap-rawt-nom-evars (if (xa-proper-list-p ps) (xa-rev-prepend ps r1) r1) acc)))
+        ((xa-eff-list-targ-p x)
+         (xa-fncap-rawt-nom-evars (xa-rev-prepend x rem) acc))
         (t (xa-fncap-rawt-nom-evars (xa-rev-prepend (cdr x) rem) acc))))))
 
 ;; True when module function `fn` declares an effect variable that one of its parameters takes as a nominal
@@ -40895,11 +41400,11 @@
     ((and (equal argc 1) (equal hn "strbuf-new")) "strbuf")
     ((xa-str-in hn "vec" "__xa_par_vec") "vec")
     ((and (xa-str-in hn "make-map" "map") (equal argc 0)) "map")
-    ((or (and (equal argc 2) (equal hn "i64-vec-make"))
+    ((or (and (equal argc 2) (xa-str-in hn "i64-vec-make" "ffi-read-i64-vec"))
          (and (equal argc 1) (equal hn "i64-vec-from-list")))
      "i64-vec")
     ((or (and (equal argc 1) (equal hn "f64-vec-from-list"))
-         (and (equal argc 2) (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale")))
+         (and (equal argc 2) (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "ffi-read-f64-vec")))
      "f64-vec")
     ((or (and (equal argc 1) (equal hn "f32-vec-from-list"))
          (and (equal argc 2) (xa-str-in hn "f32-vec-make" "f32-vec-add" "f32-vec-scale")))
@@ -40908,7 +41413,7 @@
          (and (equal argc 2) (xa-str-in hn "i32-vec-make" "i32-vec-add")))
      "i32-vec")
     ((or (and (equal argc 1) (equal hn "u8-vec-from-list"))
-         (and (equal argc 2) (equal hn "u8-vec-make")))
+         (and (equal argc 2) (xa-str-in hn "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes")))
      "u8-vec")
     (t nil)))
 

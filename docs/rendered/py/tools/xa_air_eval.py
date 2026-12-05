@@ -5487,6 +5487,20 @@ def xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState):
             return (None, text)
         else:
             return (True, [xaire_wrap_arena(text, astk)])
+    elif al_eq(op, sym("find-in")):
+        ok_byte, n = xaire_deref_mem(nth(3, args), dgen, mem)
+        if (ok_byte is None):
+            return (None, n)
+        elif (not al_truthy(xaire_fixnum_p(n))):
+            return (None, [sym("trap"), "bounds", "Index out of bounds"])
+        else:
+            ok, v = xaire_deref_mem(head(args), dgen, mem)
+            if (ok is None):
+                return (None, v)
+            elif (not stringp(v)):
+                return (None, [sym("trap"), "type", "Expected string"])
+            else:
+                return xaire_byte_indexed(op, nth(3, spec), v, tail(args), dgen, astk, mem)
     else:
         ok, v = xaire_deref_mem(head(args), dgen, mem)
         if (ok is None):
@@ -6379,11 +6393,6 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (None, [sym("trap"), "type", "rt_i64_to_val expects i64"])
         else:
             return (None, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
-    elif al_equal(rname, "rt_w1d_in_nursery"):
-        if al_num_eq(xaire_list_len(vals), 1):
-            return (True, [xaire_mk_i64(0)])
-        else:
-            return (None, [sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"])
     elif al_truthy(string_eq_at(rname, 0, "rt_b_fx")):
         op = xaire_rt_fx_name(rname)
         if (op is None):

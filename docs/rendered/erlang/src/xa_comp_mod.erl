@@ -21484,6 +21484,7 @@ xa_obj_rt_extra_roots(LibP, HasFfiP, BcloFlbls) ->
                 "rt_ffi_cleanup_unwind",
                 "rt_ffi_cleanup_pop_one",
                 "rt_ffi_set_last_err",
+                "rt_ffi_clear_last_err",
                 "rt_ffi_set_last_err_val"
             ];
         false -> nil

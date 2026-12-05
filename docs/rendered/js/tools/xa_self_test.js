@@ -3172,15 +3172,23 @@ function xatPhase0T9cSelfcheck() {
   const badBodyForms = xaStdParseLisp(("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" + "(impl (xa-t9c-ord i64)\n" + "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n" + "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"));
   const badTrForms = xaStdParseLisp(("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n" + "(impl (xa-t9c-num i64)\n" + "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"));
   const badDeclForms = xaStdParseLisp(("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n" + "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"));
+  const modSrc = ("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n" + "(struct xa-t9cm/pt (x i64))\n" + "(impl (xa-t9cm/ord xa-t9cm/pt)\n" + "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n" + "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n" + "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n" + "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n");
+  const modForms = xaStdParseLisp(modSrc);
+  const modTnames = xatCollectTypeNamesLoop(modForms, null);
+  const modTdecls = xatMapPutList(new Map(), modTnames);
   const [okAr, okNames] = xatCollectAritiesLoop(okForms, new Map(), null, okTdecls);
   const [badAr, _bn] = xatCollectAritiesLoop(badBodyForms, new Map(), null, new Map());
   const [badDeclAr, _dn] = xatCollectAritiesLoop(badDeclForms, new Map(), null, new Map());
+  const [modAr, modNames] = xatCollectAritiesLoop(modForms, new Map(), null, modTdecls);
   const okIss = xatStaticAudit(okForms, okAr);
   const okTr = xatAuditTailRec(okForms);
   const okNs = xatAppendList(xatCheckNsLoop(okNames, null), xatCheckTypeNsLoop(okTnames, null));
   const badIss = xatStaticAudit(badBodyForms, badAr);
   const badTr = xatAuditTailRec(badTrForms);
   const badDeclIss = xatStaticAudit(badDeclForms, badDeclAr);
+  const modIss = xatStaticAudit(modForms, modAr);
+  const modTr = xatAuditTailRec(modForms);
+  const modNs = xatAppendList(xatCheckNsLoop(modNames, null), xatCheckTypeNsLoop(modTnames, null));
   if ((!(okIss === null))) {
     return ("t9c positive static issues: " + stringJoin(okIss, ", "));
   } else if ((!(okTr === null))) {
@@ -3195,6 +3203,20 @@ function xatPhase0T9cSelfcheck() {
     return "t9c miscounted the arity of a trait-constrained generic def";
   } else if ((member("xa-t9c-cmp", okNames) === null)) {
     return "t9c dropped a trait method from the namespace audit";
+  } else if ((!(modIss === null))) {
+    return ("t9c module-scoped static issues: " + stringJoin(modIss, ", "));
+  } else if ((!(modTr === null))) {
+    return ("t9c module-scoped false non-tail: " + head(modTr));
+  } else if ((!(modNs === null))) {
+    return ("t9c module-scoped false ns: " + head(modNs));
+  } else if ((member("xa-t9cm/ord", modTnames) === null)) {
+    return "t9c dropped the type name of a trait declared inside a module";
+  } else if ((!(al_map_get_or(modAr, "xa-t9cm/cmp", -1n) === 2n))) {
+    return "t9c miscounted the declared arity of a module trait method";
+  } else if ((!(al_map_get_or(modAr, "xa-t9cm/max", -1n) === 2n))) {
+    return "t9c miscounted the arity of a module constrained generic def";
+  } else if ((member("xa-t9cm/cmp", modNames) === null)) {
+    return "t9c dropped a module trait method from the namespace audit";
   } else if ((member("xa-t9c-cmp:unbound:qq", badIss) === null)) {
     return "t9c missed an unbound variable in an impl method body";
   } else if ((member("xa-t9c-call:arity:xa-t9c-cmp", badIss) === null)) {
