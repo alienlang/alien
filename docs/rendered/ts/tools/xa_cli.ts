@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 560 fns, 0 structs | 209 effectful]
+// [Alien pure view (ts) | 561 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1828,7 +1828,7 @@ export function xacPrintHelp(): bigint {
   print("  --format-program          Format returned Lisp forms as program");
   print("  --bench <N>               Run benchmark loop N iterations");
   print("  --gc-stats                Print GC statistics");
-  print("  --gc-size <bytes>         Override semispace GC heap size in bytes");
+  print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)");
   print("  --help, -h                Show this help message");
   return 0n;
 }
@@ -1877,6 +1877,25 @@ export function xacTakeUint(flag: string, rest: XacStrList, opts: XacOpts, key: 
       return cons(null, ("invalid non-negative integer for " + flag + ": " + raw));
     } else {
       return xacParseArgsLoop(tail(rest), mapPut(opts, key, raw));
+    }
+  }
+}
+
+/**
+ * Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+ * of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+ * --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+ */
+export function xacTakeGcSize(flag: string, rest: XacStrList, opts: XacOpts): XacResult<unknown> {
+  if ((rest === null)) {
+    return cons(null, ("missing integer value for " + flag));
+  } else {
+    const raw = head(rest);
+    const val = xacParseUint(raw);
+    if (((val === null) || (val < 1n) || (val > 4294967296n))) {
+      return cons(null, ("invalid " + flag + " (expected a byte count from 1 to 4294967296): " + raw));
+    } else {
+      return xacParseArgsLoop(tail(rest), mapPut(opts, "gc-size", raw));
     }
   }
 }
@@ -2549,7 +2568,7 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
     } else if (al_equal(a, "--gc-stats")) {
       return xacParseArgsLoop(rest, mapPut(opts, "gc-stats", true));
     } else if (al_equal(a, "--gc-size")) {
-      return xacTakeUint(a, rest, opts, "gc-size");
+      return xacTakeGcSize(a, rest, opts);
     } else if (al_equal(a, "--opt")) {
       return xacParseArgsLoop(rest, mapPut(opts, "opt", true));
     } else if (al_equal(a, "--opt-laws")) {
@@ -4735,7 +4754,8 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
   );
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
   const r2 = xacPushOptKv(r1, "--lib-prefix", opts.get("lib-prefix"));
-  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2);
+  const r2a = xacPushOptKv(r2, "--gc-size", opts.get("gc-size"));
+  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2a);
   const r4 = xacPushOptKv(r3, "--file", opts.get("file"));
   return reverse(r4);
 }
@@ -11463,7 +11483,7 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
       (!(opts.get("sdk-version") === null))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")
+      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
     );
   } else if ((al_truthy(xacAppleTargetP(opts)) &&
     (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck"))))) {

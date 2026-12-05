@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 560 fns, 0 structs | 209 effectful]
+# [Alien pure view (python) | 561 fns, 0 structs | 209 effectful]
 # effects: sys-exec=64, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1521,7 +1521,7 @@ def xac_print_help() -> int:
     print("  --format-program          Format returned Lisp forms as program")
     print("  --bench <N>               Run benchmark loop N iterations")
     print("  --gc-stats                Print GC statistics")
-    print("  --gc-size <bytes>         Override semispace GC heap size in bytes")
+    print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
     print("  --help, -h                Show this help message")
     return 0
 
@@ -1563,6 +1563,20 @@ def xac_take_uint(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacRe
             return cons(None, ("invalid non-negative integer for " + flag + ": " + raw))
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
+
+# Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+# of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+# --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing integer value for " + flag))
+    else:
+        raw = head(rest)
+        val = xac_parse_uint(raw)
+        if ((val is None) or (val < 1) or (val > 4294967296)):
+            return cons(None, ("invalid " + flag + " (expected a byte count from 1 to 4294967296): " + raw))
+        else:
+            return xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
 
 # Validate and store a --runtime value ("stock" or "acr") into opts.
 def xac_set_runtime(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
@@ -2164,7 +2178,7 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
         elif al_equal(a, "--gc-stats"):
             return xac_parse_args_loop(rest, map_put(opts, "gc-stats", True))
         elif al_equal(a, "--gc-size"):
-            return xac_take_uint(a, rest, opts, "gc-size")
+            return xac_take_gc_size(a, rest, opts)
         elif al_equal(a, "--opt"):
             return xac_parse_args_loop(rest, map_put(opts, "opt", True))
         elif al_equal(a, "--opt-laws"):
@@ -4286,7 +4300,8 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
     )
     r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
     r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
-    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2)
+    r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
+    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2a)
     r4 = xac_push_opt_kv(r3, "--file", opts.get("file"))
     return reverse(r4)
 
@@ -10371,7 +10386,7 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             (not (opts.get("sdk-version") is None)))):
         return cons(
             "compile",
-            ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")
+            ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
         )
     elif (al_truthy(xac_apple_target_p(opts)) and
         (al_truthy(opts.get("strict-types")) or al_truthy(opts.get("no-typecheck")))):

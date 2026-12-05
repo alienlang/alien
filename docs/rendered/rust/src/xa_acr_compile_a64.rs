@@ -1107,9 +1107,10 @@ fn xa_acr_a64_obj_compile_user(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod:
 
 /// Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 /// reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
-/// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+/// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+/// nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
-pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val) -> Val {
+pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
     let td1 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
     let _tchk = if td1.is_none() {
         panic!("{}", concat("acr-compile-a64-obj: unknown target: ", td.to_string()))
@@ -1225,7 +1226,7 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None);
             let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map);
             let sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs);
-            let main_ir0 = (if al_truthy(lib_p1) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), td1) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), 4194304) }) });
+            let main_ir0 = (if al_truthy(lib_p1) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });
             let entry_ir = (if al_truthy(lib_p1) { xa_be_a64_emit_lib_lifecycle_wrappers(pfx) } else { (if al_truthy(sa_p) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
             let code_all = xa_obj_flatten_irs_rev(
                 vec![
@@ -1285,7 +1286,8 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
     }
 }
 
-/// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+/// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+/// --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // !caps: (!io !fs !try !jit)
 pub fn xa_acr_compile_a64_obj_cli() -> Val {
     let av = xa_obj_cli_after_dd(sys_argv());
@@ -1308,7 +1310,8 @@ pub fn xa_acr_compile_a64_obj_cli() -> Val {
         panic!("{}", "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     };
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    let bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx);
+    let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt));
+    let bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx, nursery_bytes);
     xa_obj_write_file(out_obj, bytes);
     out_obj
 }

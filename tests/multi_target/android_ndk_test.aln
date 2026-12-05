@@ -13,7 +13,10 @@
 ;;; qemu-aarch64), proving several OS threads ran pool tasks and that alien_lib_shutdown joins every Bionic pool
 ;;; worker (shutdown 0, back to 1 thread, repeated runs). An x86-64 build host also dlopens the x86-64 Android par
 ;;; object linked into a host .so for 3 init/par/shutdown/dlclose cycles. ALIEN_ANDROID_ARTIFACTS=<dir> copies the PIE
-;;; executables and shared libraries there for a live device or emulator run. Every optional tool is preflighted;
+;;; executables and shared libraries there for a live device or emulator run. The mt2 audit 45871a80 section pins
+;;; the AArch64 (arch-id) open flags / stat layout on aarch64-linux-android and aarch64-linux --lib objects, the
+;;; Android newfstatat-only stat path (no seccomp-killed statx), a zero-leak alien_lib_shutdown under strace, and
+;;; --gc-size reaching the pool / actor nurseries of an x86-64 Linux object. Every optional tool is preflighted;
 ;;; a missing one prints [SKIP] and never counts as a pass.
 
 (import exp.sh :as sh)
@@ -505,6 +508,320 @@
         (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
           comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)))))
 
+;; mt2 audit 45871a80 (C1/H2): --lib source reaching sys-readdir (O_DIRECTORY|O_CLOEXEC), append-file (O_NOFOLLOW)
+;; and sys-stat (statx / newfstatat).
+(def and-c1-src () -> str
+  (cat
+    "(def c1-count ((p str)) -> i64 !fs-ro\n"
+    "  (if (null (sys-stat p)) 0 (fx+ 1 (len (sys-readdir p)))))\n"
+    "(def c1-append ((p str) (txt str)) -> i64 !fs\n"
+    "  (if (null (append-file p txt)) 0 1))\n"
+    "(export-c \"c1_count\" c1-count ((p c-str)) -> i64)\n"
+    "(export-c \"c1_append\" c1-append ((p c-str) (txt c-str)) -> i64)\n"))
+
+;; H3/F2 leak library: the parallel exports plus a compound par-let that ships a 2000-element list to a pool worker and
+;; a 2000-element result list back (transfer images through the rt_xf_blk_head block cache and the message slab).
+(def and-leak-src () -> str
+  (cat
+    (and-par-src)
+    "(def and-mk ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i n) acc (and-mk (fx+ i 1) n (cons i acc))))\n"
+    "(def and-sum ((xs (list i64)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (and-sum (cdr xs) (fx+ acc (car xs)))))\n"
+    "(def and-xfer ((n i64)) -> i64\n"
+    "  (let ((xs (and-mk 0 n nil)))\n"
+    "    (par-let ((a (and-mk 0 n nil)) (b (and-sum xs 0)))\n"
+    "      (fx+ (fx+ (len a) b) (and-sum a 0)))))\n"
+    "(export-c \"and_xfer\" and-xfer ((n i64)) -> i64)\n"))
+
+;; C99 host for the H3 leak check: write(2) markers bracket init, the parallel exports (on Bionic pool workers), the
+;; 2000-element list transfer, detach and shutdown so the strace log isolates the library's own mappings.
+(def and-leak-host-c () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <unistd.h>\n#include \"and_leak.h\"\n"
+    "int main(void) {\n  (void)!write(1, \"AND_LEAK_BEGIN\\n\", 15);\n"
+    "  if (alien_lib_init() != 0) return 2;\n"
+    "  int64_t a = and_par(10), b = and_fold(5), c = and_fut(7), x = and_xfer(2000);\n"
+    "  int d = alien_lib_thread_detach();\n  int s = alien_lib_shutdown();\n"
+    "  (void)!write(1, \"AND_LEAK_END\\n\", 13);\n"
+    "  printf(\"AND_LEAK:%lld:%lld:%lld:%lld:%d:%d\\n\", (long long)a, (long long)b, (long long)c, (long long)x, d, s);\n"
+    "  return (a == 95 && b == 45 && c == 70 && x == 4000000 && d == 0 && s == 0) ? 0 : 1;\n}\n"))
+
+;; H4: x86-64 Linux program with par-let pool workers and an OS-thread actor, built with --gc-size 65536.
+(def and-gc-par-src () -> str
+  (cat
+    "(def gp-sq ((n i64)) -> i64 (fx* n n))\n"
+    "(def gp-act ((parent any)) !actors (send parent (fx+ (recv) 1)))\n"
+    "(def xa-cli-main () (!io !actors)\n"
+    "  (let* ((a (par-let ((x (gp-sq 7)) (y (gp-sq 8))) (fx+ x y)))\n"
+    "         (p (spawn gp-act (list (self))))\n"
+    "         (_s (send p 41))\n"
+    "         (r (recv)))\n"
+    "    (print (cat \"GC_PAR:\" (str a) \":\" (str r)))\n"
+    "    0))\n"))
+
+;; Label of an llvm-objdump symbol header line `<addr> <label>:`, or "" for any other line.
+(def and-header-label ((l str)) -> str
+  (let ((lt (string-find l " <" 0)))
+    (if (and (fx> lt 0) (s/ends-with l ">:") (not (and-has-p l "\t")))
+      (sub l (fx+ lt 2) (fx- (len l) 2))
+      "")))
+
+;; Split llvm-objdump output lines into (label . body) chunks, one per symbol header.
+(def and-chunks ((ls (list str)) (cur str) (body (list str)) (acc (list any))) -> (list any)
+  (if (null ls)
+    (reverse (cons (cons cur (string-join (reverse body) "\n")) acc))
+    (let ((lab (and-header-label (car ls))))
+      (if (equal lab "")
+        (and-chunks (cdr ls) cur (cons (car ls) body) acc)
+        (and-chunks (cdr ls) lab nil (cons (cons cur (string-join (reverse body) "\n")) acc))))))
+
+;; Body of the chunk labelled name, or "" when absent.
+(def and-chunk-named ((chunks (list any)) (name str)) -> str
+  (cond
+    ((null chunks) "")
+    ((equal (car (car chunks)) name) (cdr (car chunks)))
+    (t (and-chunk-named (cdr chunks) name))))
+
+;; True when some line loads a 32-bit word at +16 (ldr/ldur wN, [xM, #0x10]): the AArch64 struct stat st_mode.
+(def and-w-load16-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (or (and-has-p (car ls) "\tldur\tw") (and-has-p (car ls) "\tldr\tw"))
+          (s/ends-with (s/trim-right (car ls)) ", #0x10]"))
+     t)
+    (t (and-w-load16-p (cdr ls)))))
+
+;; C1 on one AArch64 --lib ELF disassembly: sys-readdir opens with ARM64 O_DIRECTORY|O_CLOEXEC (0x84000, not the
+;; x86-64 0x90000 that means O_DIRECT there), append-file uses ARM64 O_NOFOLLOW (0x8441 | 0x80000, not 0xa0441), and
+;; newfstatat (79) reads st_mode at +16.
+(def and-c1-ok-p ((dis str)) -> bool
+  (let* ((ch (and-chunks (s/split-lines dis) "" nil nil))
+         (rd (and-chunk-named ch "rt_b_sys_readdir"))
+         (ap (and-chunk-named ch "rt_b_append_file"))
+         (fs (and-chunk-named ch "rt_w1s_fstatat_out")))
+    (and (and-has-p rd "#0x4000 ") (and-has-p rd "#0x8, lsl #16") (not (and-has-p rd "#0x90000"))
+         (and-has-p ap "#0x8441") (not (and-has-p ap "#0xa, lsl #16"))
+         (and-has-p fs "\tmov\tx8, #0x4f") (and-w-load16-p (s/split-lines fs)))))
+
+;; Decimal prefix of text at i.
+(def and-dec ((text str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len text))
+    acc
+    (let ((c (char-code-at text i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (and-dec text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc))))
+
+;; Lowercase hexadecimal prefix of text at i (no 0x).
+(def and-hex ((text str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len text))
+    acc
+    (let* ((c (char-code-at text i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                (t -1))))
+      (if (fx< d 0) acc (and-hex text (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Remove [u, v) from every live (start . end) mapping, keeping the parts outside it.
+(def and-unmap ((live (list any)) (u i64) (v i64) (acc (list any))) -> (list any)
+  (if (null live)
+    acc
+    (let* ((a (car (car live)))
+           (b (cdr (car live)))
+           (hi (if (fx< b u) b u))
+           (acc1 (if (fx< a hi) (cons (cons a hi) acc) acc))
+           (lo (if (fx> a v) a v))
+           (acc2 (if (fx< lo b) (cons (cons lo b) acc1) acc1)))
+      (and-unmap (cdr live) u v acc2))))
+
+;; Page-rounded length.
+(def and-page ((n i64)) -> i64
+  (fx* (fx/ (fx+ n 4095) 4096) 4096))
+
+;; Apply one strace line: a successful anonymous read/write mmap(NULL, len, ...) = 0xADDR adds a live mapping (libc's
+;; own PROT_NONE reservations, i.e. MAP_STACK thread stacks and malloc arenas of the pool threads, are not the
+;; library's), a successful munmap(0xADDR, len) = 0 removes that range (strace pads short calls before " = ").
+(def and-st-step ((l str) (live (list any))) -> (list any)
+  (let ((ui (string-find l "munmap(0x" 0))
+        (mi (string-find l "mmap(NULL, " 0)))
+    (cond
+      ((fx>= ui 0)
+       (let* ((addr (and-hex l (fx+ ui 9) 0))
+              (ci (string-find l ", " ui))
+              (n (and-dec l (fx+ ci 2) 0)))
+         (if (s/ends-with (s/trim-right l) " = 0") (and-unmap live addr (fx+ addr (and-page n)) nil) live)))
+      ((and (fx>= mi 0) (and-has-p l "PROT_READ|PROT_WRITE") (not (and-has-p l "MAP_STACK")))
+       (let ((n (and-dec l (fx+ mi 11) 0))
+             (ri (string-find l " = 0x" mi)))
+         (if (fx< ri 0)
+           live
+           (let ((addr (and-hex l (fx+ ri 5) 0)))
+             (cons (cons addr (fx+ addr (and-page n))) live)))))
+      (t live))))
+
+;; Rejoin strace -f lines split by a thread switch: "<pid> call(... <unfinished ...>" and the later
+;; "<pid> <... call resumed>rest" become one "call(...rest" line at the resume point; other lines lose their pid.
+(def and-st-join ((ls (list str)) (pend (map str str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (s/trim-right (car ls)))
+           (sp (string-find l " " 0))
+           (pid (if (fx> sp 0) (sub l 0 sp) ""))
+           (body (if (fx> sp 0) (sub l (fx+ sp 1) (len l)) l)))
+      (cond
+        ((s/ends-with body " <unfinished ...>")
+         (and-st-join (cdr ls) (put pend pid (sub body 0 (fx- (len body) 17))) acc))
+        ((s/starts-with body "<... ")
+         (let* ((ri (string-find body "resumed>" 0))
+                (head (if (has pend pid) (get pend pid) ""))
+                (tail (if (fx>= ri 0) (sub body (fx+ ri 8) (len body)) "")))
+           (and-st-join (cdr ls) (del pend pid) (cons (cat head tail) acc))))
+        (t (and-st-join (cdr ls) pend (cons body acc)))))))
+
+;; Fold strace lines into the live mapping list.
+(def and-st-live ((ls (list str)) (live (list any))) -> (list any)
+  (if (null ls) live (and-st-live (cdr ls) (and-st-step (car ls) live))))
+
+;; Bytes still mapped.
+(def and-live-bytes ((live (list any)) (acc i64)) -> i64
+  (if (null live) acc (and-live-bytes (cdr live) (fx+ acc (fx- (cdr (car live)) (car (car live)))))))
+
+;; (t . lines) strictly between the first line containing begin and the next line containing end, or nil.
+(def and-between ((ls (list str)) (begin str) (end str) (on bool) (acc (list str))) -> any
+  (cond
+    ((null ls) nil)
+    ((and (not on) (and-has-p (car ls) begin)) (and-between (cdr ls) begin end t nil))
+    ((and on (and-has-p (car ls) end)) (cons t (reverse acc)))
+    (on (and-between (cdr ls) begin end t (cons (car ls) acc)))
+    (t (and-between (cdr ls) begin end nil acc))))
+
+;; Count the lines containing needle.
+(def and-count-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (cond
+    ((null ls) acc)
+    ((and-has-p (car ls) needle) (and-count-lines (cdr ls) needle (fx+ acc 1)))
+    (t (and-count-lines (cdr ls) needle acc))))
+
+;; F1: every message slab node is whole pages even on 16 KiB-page kernels: on AArch64 rt_w2p_msg_alloc carves 16 KiB
+;; nodes (shift 14, never a 4 KiB node constant) and rt_lib_free_msg_slabs / rt_lib_free_orphans_raw unmap 16 KiB.
+(def and-a64-slab-ok-p ((dis str)) -> bool
+  (let* ((ch (and-chunks (s/split-lines dis) "" nil nil))
+         (ma (and-chunk-named ch "rt_w2p_msg_alloc"))
+         (mf (and-chunk-named ch "rt_w2p_msg_free"))
+         (fs (and-chunk-named ch "rt_lib_free_msg_slabs"))
+         (fo (and-chunk-named ch "rt_lib_free_orphans_raw")))
+    (and (and-has-p ma "// =16384") (not (and-has-p ma "// =4096"))
+         (and-has-p mf "// =16384") (and-has-p fs "// =16384") (not (and-has-p fs "// =4096"))
+         (and-has-p fo "// =16384"))))
+
+;; mt2 audit 45871a80 checks (C1 H2 H3 H4 M3, re-review F1 F2) on Android / AArch64 Linux --lib objects and an x86-64
+;; Linux object.
+(def and-audit ((tmp str) (st (list i64)) (comp str) (od str) (cc str) (host-x64 bool) (par-x64 str) (par-hdr str)
+                (b-px bool)) -> (list i64) (!io !fs !exec)
+  (let* ((strace (and-tool (list "strace")))
+         (c1-aln (cat tmp "/and_c1.aln"))
+         (c1-and (cat tmp "/and_c1_android.o"))
+         (c1-lnx (cat tmp "/and_c1_linux.o"))
+         (c1-x64 (cat tmp "/and_c1_x64.o"))
+         (_w1 (write-file c1-aln (and-c1-src)))
+         (b-and (and-build comp "aarch64-linux-android" c1-aln c1-and ""))
+         (b-lnx (and-build comp "aarch64-linux" c1-aln c1-lnx ""))
+         (b-x64 (and-build comp "x86-64-linux-android" c1-aln c1-x64 ""))
+         (s0 (and-check st "audit: aarch64-linux-android / aarch64-linux / x86-64-linux-android --lib audit objects build"
+               (and b-and b-lnx b-x64)))
+         (s1 (if (not (and-file-p od))
+               (and-skip s0 "audit C1/H2 AArch64 open-flag, stat-layout and statx disassembly checks" "llvm-objdump")
+               (let* ((d-and (nth 1 (and-run (list od "-d" "--no-show-raw-insn" c1-and))))
+                      (d-lnx (nth 1 (and-run (list od "-d" "--no-show-raw-insn" c1-lnx))))
+                      (d-x64 (nth 1 (and-run (list od "-d" "--no-show-raw-insn" c1-x64))))
+                      (sa-and (and-chunk-named (and-chunks (s/split-lines d-and) "" nil nil) "rt_w1s_stat_at"))
+                      (sa-x64 (and-chunk-named (and-chunks (s/split-lines d-x64) "" nil nil) "rt_w1s_stat_at"))
+                      (a (and-check s0 "audit C1: aarch64-linux-android readdir O_DIRECTORY|O_CLOEXEC 0x84000, O_NOFOLLOW 0x8000, st_mode@16"
+                           (and b-and (and-c1-ok-p d-and))))
+                      (b (and-check a "audit C1: aarch64-linux --lib readdir O_DIRECTORY|O_CLOEXEC 0x84000, O_NOFOLLOW 0x8000, st_mode@16"
+                           (and b-lnx (and-c1-ok-p d-lnx)))))
+                 (and-check b "audit H2: Android stat goes straight to newfstatat (no statx: 291 on arm64, 332 on x86-64)"
+                   (and b-and b-x64 (and-has-p sa-and "<rt_w1s_fstatat_out>") (and-has-p sa-x64 "<rt_w1s_fstatat_out>")
+                        (not (and-has-p d-and "#0x123")) (not (and-has-p sa-x64 "$0x14c")))))))
+         ;; F1: 16 KiB message slab nodes on aarch64-linux-android (16 KiB-page Android 15+ kernels), 4 KiB on x86-64.
+         (sl-and (cat tmp "/and_slab_a64.o"))
+         (sl-x64 (cat tmp "/and_slab_x64.o"))
+         (sl-aln (cat tmp "/and_slab.aln"))
+         (_ws (write-file sl-aln (and-par-src)))
+         (b-sla (and-build comp "aarch64-linux-android" sl-aln sl-and ""))
+         (b-slx (and-build comp "x86-64-linux-android" sl-aln sl-x64 ""))
+         (s1b (if (not (and-file-p od))
+                (and-skip s1 "audit F1 message slab node size disassembly checks" "llvm-objdump")
+                (let* ((d-sla (nth 1 (and-run (list od "-d" "--no-show-raw-insn" sl-and))))
+                       (d-slx (nth 1 (and-run (list od "-d" "--no-show-raw-insn" sl-x64))))
+                       (fx (and-chunk-named (and-chunks (s/split-lines d-slx) "" nil nil) "rt_lib_free_msg_slabs")))
+                  (and-check s1 "audit F1: aarch64-linux-android slab nodes are 16 KiB (alloc, free, slab/orphan unmap), x86-64 4 KiB"
+                    (and b-sla b-slx (and-a64-slab-ok-p d-sla) (and-has-p fx "$0x1000"))))))
+         (has-cc (and-file-p cc))
+         (has-st (and-file-p strace))
+         ;; H3 (+ F2): alien_lib_shutdown unmaps everything an Android --lib init, parallel calls and a 2000-element
+         ;; par-let list transfer mapped (pool scratch, message slab and transfer block caches included).
+         (leak-aln (cat tmp "/and_leak.aln"))
+         (leak-obj (cat tmp "/and_leak.o"))
+         (leak-hdr (cat tmp "/and_leak.h"))
+         (leak-c (cat tmp "/and_leak_host.c"))
+         (leak-bin (cat tmp "/and_leak_host"))
+         (leak-log (cat tmp "/and_leak.strace"))
+         (_w2 (write-file leak-c (and-leak-host-c)))
+         (_w2b (write-file leak-aln (and-leak-src)))
+         (b-lk (and-build comp "x86-64-linux-android" leak-aln leak-obj leak-hdr))
+         (s2 (cond
+               ((not host-x64) (and-skip s1b "audit H3 x86-64-linux-android --lib shutdown leak check" "x86_64 host"))
+               ((not has-cc) (and-skip s1b "audit H3 x86-64-linux-android --lib shutdown leak check" "cc"))
+               ((not has-st) (and-skip s1b "audit H3 x86-64-linux-android --lib shutdown leak check" "strace"))
+               (t (let* ((rl (if b-lk
+                               (and-run (list cc "-std=c99" "-O2" "-pthread" "-I" tmp leak-c leak-obj "-o" leak-bin))
+                               (list 1 "" "not built")))
+                         (rr (if (fx= (nth 0 rl) 0)
+                               (sh/exec-timeout 60 nil (list strace "-f" "-o" leak-log "-e" "trace=mmap,munmap,mremap,write"
+                                                             leak-bin) "")
+                               (vec 1 "" (nth 2 rl))))
+                         (log (if (and-file-p leak-log) (read-file leak-log) ""))
+                         (mid (and-between (and-st-join (s/split-lines log) (map) nil) "AND_LEAK_BEGIN" "AND_LEAK_END" nil
+                                nil))
+                         (lines (if (null mid) nil (cdr mid)))
+                         (live (and-st-live lines nil))
+                         (maps (and-count-lines lines "mmap(NULL, " 0)))
+                    (and-check s1b (cat "audit H3/F2: x86-64-linux-android --lib init + pool par calls + 2000-element par-let "
+                                        "list transfer + shutdown leaves 0 mapped bytes (strace)")
+                      (and b-lk (fx= (at rr 0) 0) (and-has-p (at rr 1) "AND_LEAK:95:45:70:4000000:0:0") (not (null mid))
+                           (fx> maps 0) (fx= (and-live-bytes live 0) 0) (fx= (and-count-lines lines "mremap(" 0) 0)))))))
+         ;; H4: --gc-size reaches the pool worker and actor nurseries through rt_semi_size.
+         (gc-aln (cat tmp "/gc_par.aln"))
+         (gc-obj (cat tmp "/gc_par.o"))
+         (gc-bin (cat tmp "/gc_par"))
+         (gc-log (cat tmp "/gc_par.strace"))
+         (_w3 (write-file gc-aln (and-gc-par-src)))
+         (s3 (cond
+               ((not host-x64) (and-skip s2 "audit H4 --gc-size 65536 pool/actor nursery strace check" "x86_64 host"))
+               ((not has-cc) (and-skip s2 "audit H4 --gc-size 65536 pool/actor nursery strace check" "cc"))
+               ((not has-st) (and-skip s2 "audit H4 --gc-size 65536 pool/actor nursery strace check" "strace"))
+               (t (let* ((rb (and-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--file"
+                                        gc-aln "--out-obj" gc-obj "--gc-size" "65536")))
+                         (rl (if (fx= (nth 0 rb) 0)
+                               (and-run (list cc "-O2" "-pthread" gc-obj "-o" gc-bin))
+                               (list 1 "" "not built")))
+                         (rr (if (fx= (nth 0 rl) 0)
+                               (sh/exec-timeout 60 nil (list strace "-f" "-o" gc-log "-e" "trace=mmap" gc-bin) "")
+                               (vec 1 "" (nth 2 rl))))
+                         (gl (s/split-lines (if (and-file-p gc-log) (read-file gc-log) ""))))
+                    (and-check s2 "audit H4: x86-64-linux .o --gc-size 65536 maps 64 KiB pool/actor nurseries, no 16 MiB default (strace)"
+                      (and (fx= (at rr 0) 0) (and-has-p (at rr 1) "GC_PAR:113:42")
+                           (fx>= (and-count-lines gl "mmap(NULL, 65536," 0) 3)
+                           (fx= (and-count-lines gl "mmap(NULL, 16777216," 0) 0)))))))
+         ;; M3: one --gc-size rule for every build mode: 0 is rejected before any compile.
+         (r-run (and-run (list "build/alien" "--gc-size" "0" "--file" gc-aln)))
+         (r-obj (and-run (list "build/alien" "--gc-size" "0" "--file" gc-aln "--out-obj" (cat tmp "/gc0.o")))))
+    (and-check s3 "audit M3: build/alien rejects --gc-size 0 for --file runs and --out-obj builds alike"
+      (and (not (fx= (nth 0 r-run) 0)) (not (fx= (nth 0 r-obj) 0))
+           (and-has-p (nth 2 r-run) "invalid --gc-size") (and-has-p (nth 2 r-obj) "invalid --gc-size")
+           (not (and-file-p (cat tmp "/gc0.o")))))))
+
 ;; Run every Android check in tmp and return the process exit code.
 (def and-suite ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((comp "build/alien-compiler")
@@ -609,12 +926,13 @@
                   ((not host-x64) (and-skip st10 dl-name "x86_64 host"))
                   ((not has-cc) (and-skip st10 dl-name "cc"))
                   (t (and-check st10 dl-name (and dl-ok (fx= (at dr 0) 0) (and-has-p (at dr 1) "DLHOST:PASS"))))))
-         (st11 (and-ndk-suite st10b comp tmp uname-m)))
-    (print (cat "=== android_ndk_test: PASS=" (str (nth 0 st11)) " FAIL=" (str (nth 1 st11))
-                " SKIP=" (str (nth 2 st11)) " ==="))
+         (st11 (and-ndk-suite st10b comp tmp uname-m))
+         (sta (and-audit tmp st11 comp od cc host-x64 par-x64 par-hdr b-px)))
+    (print (cat "=== android_ndk_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
+                " SKIP=" (str (nth 2 sta)) " ==="))
     (cond
-      ((not (fx= (nth 1 st11) 0)) 1)
-      ((and (fx> (nth 2 st11) 0) (and-no-skip-p))
+      ((not (fx= (nth 1 sta) 0)) 1)
+      ((and (fx> (nth 2 sta) 0) (and-no-skip-p))
        (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
       (t 0))))
 

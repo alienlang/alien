@@ -15,6 +15,7 @@
     ((equal name "cloexec") 64)
     ((equal name "nofollow") 128)
     ((equal name "directory") 256)
+    ((equal name "excl") 512)
     (t -1)))
 
 ;; Build a list of n zero bytes tail-recursively for static zero-initialized AIR data buffers.
@@ -129,7 +130,8 @@
             (if (!= (and pal_flags 32) 0)  (set! out (or out 4)))        ;; O_NONBLOCK = 0x4
             (if (!= (and pal_flags 64) 0)  (set! out (or out 16777216))) ;; O_CLOEXEC = 0x1000000
             (if (!= (and pal_flags 128) 0) (set! out (or out 256)))      ;; O_NOFOLLOW = 0x100
-            (if (!= (and pal_flags 256) 0) (set! out (or out 1048576)))) ;; O_DIRECTORY = 0x100000
+            (if (!= (and pal_flags 256) 0) (set! out (or out 1048576)))  ;; O_DIRECTORY = 0x100000
+            (if (!= (and pal_flags 512) 0) (set! out (or out 2048))))    ;; O_EXCL = 0x800
           (aarch64
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -137,7 +139,8 @@
             (if (!= (and pal_flags 32) 0)  (set! out (or out 2048)))     ;; O_NONBLOCK = 0x800
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 32768)))    ;; O_NOFOLLOW = 0x8000 (arm64 uapi)
-            (if (!= (and pal_flags 256) 0) (set! out (or out 16384))))   ;; O_DIRECTORY = 0x4000 (arm64 uapi)
+            (if (!= (and pal_flags 256) 0) (set! out (or out 16384)))    ;; O_DIRECTORY = 0x4000 (arm64 uapi)
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128))))     ;; O_EXCL = 0x80
           (portable
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
@@ -145,7 +148,8 @@
             (if (!= (and pal_flags 32) 0)  (set! out (or out 2048)))     ;; O_NONBLOCK = 0x800
             (if (!= (and pal_flags 64) 0)  (set! out (or out 524288)))   ;; O_CLOEXEC = 0x80000
             (if (!= (and pal_flags 128) 0) (set! out (or out 131072)))   ;; O_NOFOLLOW = 0x20000
-            (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))))  ;; O_DIRECTORY = 0x10000
+            (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))    ;; O_DIRECTORY = 0x10000
+            (if (!= (and pal_flags 512) 0) (set! out (or out 128)))))    ;; O_EXCL = 0x80
         (ret out)))
 
     ;; Map a positive OS-native errno code to its canonical positive PAL_E* code (Linux identity, Darwin remapped).
@@ -411,8 +415,9 @@
         (portable
           (ret (sys write fd buf n)))))
 
-    ;; Stat NUL-terminated path into 32B PalStat {u32 mode @0, i64 size @8, i64 mtime_sec @16, i64 mtime_nsec @24}.
-    ;; On Apple arm64, unpacks 144B struct stat: st_mode u16 @4, st_mtimespec @48/56, st_size @96.
+    ;; Stat NUL-terminated path into 48B PalStat {u32 mode @0, i64 size @8, i64 mtime_sec @16, i64 mtime_nsec @24,
+    ;; i64 ino @32, i64 dev @40 = (major << 32) | minor}. On Apple arm64, unpacks the 144B struct stat: st_dev i32 @0
+    ;; (major = bits 24..31, minor = bits 0..23), st_mode u16 @4, st_ino u64 @8, st_mtimespec @48/56, st_size @96.
     (routine "rt_pal_stat" ((path i64) (nofollow i64) (out_i i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -422,13 +427,16 @@
                            (sext i64 (trunc i32 (call-ext-raw "lstat" 0 path sb_i)))
                            (sext i64 (trunc i32 (call-ext-raw "stat" 0 path sb_i))))))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (let ((sbp ptr (i64->ptr sb_i))
-                  (out ptr (i64->ptr out_i)))
+            (let* ((sbp ptr (i64->ptr sb_i))
+                   (out ptr (i64->ptr out_i))
+                   (sdev i64 (zext i64 (load i32 sbp 0))))
               (store i32 out 0 (zext i32 (load i16 sbp 4)))
               (store i32 out 4 (trunc i32 0))
               (store i64 out 8 (load i64 sbp 96))
               (store i64 out 16 (load i64 sbp 48))
               (store i64 out 24 (load i64 sbp 56))
+              (store i64 out 32 (load i64 sbp 8))
+              (store i64 out 40 (or (shl (and (shr sdev 24) 255) 32) (and sdev 16777215)))
               (ret 0))))
         (portable
           (let* ((tmp ptr (alloca 48))
@@ -440,9 +448,11 @@
               (store i64 out 8 (load i64 tmp 8))
               (store i64 out 16 (load i64 tmp 16))
               (store i64 out 24 0)
+              (store i64 out 32 (load i64 tmp 24))
+              (store i64 out 40 (load i64 tmp 32))
               (ret 0))))))
 
-    ;; Stat open fd into 32B PalStat {u32 mode @0, i64 size @8, i64 mtime_sec @16, i64 mtime_nsec @24}.
+    ;; Stat open fd into the 48B PalStat of rt_pal_stat (mode, size, mtime, ino, dev).
     (routine "rt_pal_fstat" ((fd i64) (out_i i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -450,13 +460,16 @@
           (let* ((sb_i i64 (ptr->i64 (alloca 160)))
                  (rc i64 (sext i64 (trunc i32 (call-ext-raw "fstat" 0 fd sb_i)))))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (let ((sbp ptr (i64->ptr sb_i))
-                  (out ptr (i64->ptr out_i)))
+            (let* ((sbp ptr (i64->ptr sb_i))
+                   (out ptr (i64->ptr out_i))
+                   (sdev i64 (zext i64 (load i32 sbp 0))))
               (store i32 out 0 (zext i32 (load i16 sbp 4)))
               (store i32 out 4 (trunc i32 0))
               (store i64 out 8 (load i64 sbp 96))
               (store i64 out 16 (load i64 sbp 48))
               (store i64 out 24 (load i64 sbp 56))
+              (store i64 out 32 (load i64 sbp 8))
+              (store i64 out 40 (or (shl (and (shr sdev 24) 255) 32) (and sdev 16777215)))
               (ret 0))))
         (portable
           (let* ((tmp ptr (alloca 48))
@@ -468,6 +481,8 @@
               (store i64 out 8 (load i64 tmp 8))
               (store i64 out 16 (load i64 tmp 16))
               (store i64 out 24 0)
+              (store i64 out 32 (load i64 tmp 24))
+              (store i64 out 40 (load i64 tmp 32))
               (ret 0))))))
 
     ;; Create a directory with mode; returns 0 or -PAL_E*.
@@ -639,7 +654,7 @@
         (darwin
           (let ((sz_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr sz_i) 0 (trunc i32 buflen))
-            (let ((rc i64 (call-ext-raw "_NSGetExecutablePath" 0 buf sz_i)))
+            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "_NSGetExecutablePath" 0 buf sz_i)))))
               (if (!= rc 0) (ret -34)) ;; -PAL_ERANGE
               (let ((n i64 0))
                 (while (and (< n buflen) (!= (zext i64 (load i8 (i64->ptr (+ buf n)) 0)) 0))
@@ -730,7 +745,7 @@
       (attrs noguard)
       (impl
         (darwin
-          (let ((rc i64 (call-ext-raw "posix_spawn" 0 pid_out path file_actions attrp argv envp)))
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "posix_spawn" 0 pid_out path file_actions attrp argv envp)))))
             (if (!= rc 0) (ret (- 0 (call "rt_pal_map_os_errno" rc))))
             (ret 0)))
         (ios
@@ -749,14 +764,14 @@
                  (fa_i i64 (ptr->i64 (alloca 8)))
                  (sigset_i i64 (ptr->i64 (alloca 8)))
                  (pid_i i64 (ptr->i64 (alloca 8)))
-                 (rc1 i64 (call-ext-raw "posix_spawnattr_init" 0 attr_i)))
+                 (rc1 i64 (sext i64 (trunc i32 (call-ext-raw "posix_spawnattr_init" 0 attr_i)))))
             (if (!= rc1 0) (ret (- 0 (call "rt_pal_map_os_errno" rc1))))
             ;; POSIX_SPAWN_SETSIGDEF (0x0004) | POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000) = 0x4004 (16388)
             (call-ext-raw-void "posix_spawnattr_setflags" 0 attr_i 16388)
             ;; Reset SIGPIPE (13) and SIGXFSZ (25) to SIG_DFL: (1<<12)|(1<<24) = 16781312
             (store i32 (i64->ptr sigset_i) 0 (trunc i32 16781312))
             (call-ext-raw-void "posix_spawnattr_setsigdefault" 0 attr_i sigset_i)
-            (let ((rc2 i64 (call-ext-raw "posix_spawn_file_actions_init" 0 fa_i)))
+            (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "posix_spawn_file_actions_init" 0 fa_i)))))
               (if (!= rc2 0)
                 (progn
                   (call-ext-raw-void "posix_spawnattr_destroy" 0 attr_i)
@@ -774,8 +789,9 @@
                 (call-ext-raw-void "posix_spawn_file_actions_addinherit_np" 0 fa_i 2))
               (store i32 (i64->ptr pid_i) 0 (trunc i32 0))
               ;; No recorded envp (the Darwin entry does not save one): pass the live process environment.
-              (let ((rc3 i64 (call-ext-raw "posix_spawn" 0 pid_i path fa_i attr_i argv
-                               (if (!= envp 0) envp (load i64 (i64->ptr (call-ext-raw "_NSGetEnviron" 0)) 0)))))
+              (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "posix_spawn" 0 pid_i path fa_i attr_i argv
+                                                    (if (!= envp 0) envp
+                                                      (load i64 (i64->ptr (call-ext-raw "_NSGetEnviron" 0)) 0)))))))
                 (call-ext-raw-void "posix_spawn_file_actions_destroy" 0 fa_i)
                 (call-ext-raw-void "posix_spawnattr_destroy" 0 attr_i)
                 (if (!= rc3 0)
@@ -836,7 +852,7 @@
       (impl
         (apple
           ;; Class 2 direct pthread_create error code (never read ___error()).
-          (let ((rc i64 (call-ext-raw "pthread_create" 0 out_tid 0 fn_ptr arg)))
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid 0 fn_ptr arg)))))
             (if (!= rc 0) (ret (- 0 (call "rt_pal_map_os_errno" rc))))
             (ret 0)))
         (portable
@@ -852,7 +868,7 @@
     ;; never the creator's Alien TC), which the child's call.ext restores around C calls. counted != 0 adds the thread
     ;; to rt_lib_thr_live (actor and node threads, which push themselves onto the dead-thread list) so
     ;; alien_lib_shutdown can wait for them. Returns the joinable handle (tid, or pthread_t on Linux --lib/.o), or
-    ;; -errno in [-4095, -1].
+    ;; -errno in [-4095, -1]. Apple runtime threads start through rt_pal_thread_spawn_tc_lib instead.
     (routine "rt_pal_spawn_thread" ((entry i64) (arg i64) (sbase i64) (ssz i64) (tc i64) (counted i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -868,16 +884,18 @@
             (store i64 dp 16 tc)
             (store i64 dp 24 (tc-load ffi-host-gs))
             (store i64 (i64->ptr hout_i) 0 0)
-            (let ((arc i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+            (let ((arc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_init" 0 attr_i)))))
               (if (!= arc 0) (ret (- 0 (call "rt_pal_map_os_errno" arc)))))
-            (let ((src i64 (call-ext-raw "pthread_attr_setstack" 0 attr_i (+ sbase 4096) (- ssz 4160))))
+            (let ((src i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstack" 0 attr_i (+ sbase 4096)
+                                                   (- ssz 4160))))))
               (if (!= src 0)
                 (progn
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (ret (- 0 (call "rt_pal_map_os_errno" src))))))
             (if (!= counted 0)
               (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
-            (let ((crc i64 (call-ext-raw "pthread_create" 0 hout_i attr_i (sym-addr "rt_thr_pthread_start") desc)))
+            (let ((crc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 hout_i attr_i
+                                                   (sym-addr "rt_thr_pthread_start") desc)))))
               (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
               (if (!= crc 0)
                 (progn
@@ -893,13 +911,19 @@
         (portable
           (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
 
-    ;; Return the calling runtime thread's joinable handle for the dead-thread reaper: pthread_self() on Linux --lib/.o
-    ;; (matching rt_pal_spawn_thread), the kernel tid everywhere else.
+    ;; Return the calling runtime thread's handle for the dead-thread reaper: pthread_self() on Linux --lib/.o (matching
+    ;; rt_pal_spawn_thread); on Apple, pthread_self() with bit 63 set while a library is initialized (its runtime threads
+    ;; are joinable, rt_pal_thread_spawn_tc_lib, and the reaper must pthread_join them), else 0 (a detached thread;
+    ;; ACR threads push their positive pthread_threadid_np instead); the kernel tid everywhere else.
     (routine "rt_pal_thread_handle" () -> (i64)
       (attrs noguard)
       (impl
         (static (ret (sys gettid)))
         (linux (ret (call-ext-raw "pthread_self" 0)))
+        (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
+            (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
+          (ret 0))
         (portable (ret (sys gettid)))))
 
     ;; Nonblocking reap of an exiting Linux --lib/.o runtime thread: 1 iff pthread_tryjoin_np joined it, so its stack and
@@ -909,12 +933,13 @@
       (impl
         (static (ret 0))
         (linux
-          (if (== (call-ext-raw "pthread_tryjoin_np" 0 h 0) 0) (ret 1))
+          (if (== (sext i64 (trunc i32 (call-ext-raw "pthread_tryjoin_np" 0 h 0))) 0) (ret 1))
           (ret 0))
         (portable (ret 0))))
 
-    ;; Blocking join of a Linux --lib/.o runtime thread or an Android joinable pool worker (Bionic pthread_t) that
-    ;; already left Alien code (no-op elsewhere; host-ABI safe).
+    ;; Blocking join of a runtime thread that already left Alien code (no-op elsewhere; host-ABI safe): a Linux --lib/.o
+    ;; pthread_t, an Android joinable pool worker (Bionic pthread_t), or an Apple rt_pal_thread_handle value (only a
+    ;; handle with bit 63 set is a joinable pthread_t; 0 and positive ACR thread ids are detached threads).
     (routine "rt_pal_thread_join" ((h i64)) -> ()
       (attrs noguard no-tc)
       (impl
@@ -925,10 +950,14 @@
         (android
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
+        (apple
+          (if (< h 0) (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0))
+          (ret))
         (portable (ret))))
 
-    ;; Unpack 32-byte pthread start packet {entry_fn, arg, tc, flags} into out_buf[0..24], free packet,
-    ;; set [tc+504] stack limit, and bind --lib TLS key when library mode is active.
+    ;; Unpack 32-byte pthread start packet {entry_fn, arg, tc, flags} into out_buf[0..24], free packet, set [tc+504]
+    ;; stack limit, mark the TC runtime-owned (TC+70072 = 1, so alien_lib_thread_detach() never frees a live runtime
+    ;; thread's TC) and bind the --lib TLS key when library mode is active.
     (routine "rt_pal_pthread_trampoline_prep" ((pkt i64) (out_buf i64)) -> ()
       (attrs noguard no-tc)
       (impl
@@ -945,6 +974,7 @@
             (store i64 op 24 0)
             (let ((slim i64 (call "rt_pal_stack_limit_raw")))
               (store i64 (i64->ptr (+ tc 504)) 0 slim))
+            (store i64 (i64->ptr (+ tc 70072)) 0 1)
             (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
               (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
                 (call-ext-raw-void "pthread_setspecific" 0 key tc)
@@ -964,6 +994,7 @@
             (store i64 op 24 0)
             (let ((slim i64 (call "rt_pal_stack_limit_raw")))
               (store i64 (i64->ptr (+ tc 504)) 0 slim))
+            (store i64 (i64->ptr (+ tc 70072)) 0 1)
             (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
               (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
                 (call-ext-raw-void "pthread_setspecific" 0 key tc)
@@ -1002,11 +1033,14 @@
           (ret 0))
         (portable (ret 0))))
 
-    ;; GC-safe worker thread spawn on Apple and Android: detached thread (Android pool workers stay joinable, *out_tid
-    ;; = pthread_t) with an 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags}, launching the
-    ;; machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
-    ;; so pthread owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
-    (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
+    ;; GC-safe runtime thread start on Apple and Android with an 8 MiB pthread stack and a malloc'd 32-byte start packet
+    ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
+    ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
+    ;; the thread; otherwise it stays joinable and must be reaped with pthread_join, and counted != 0 adds it to
+    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android ignores both: its pool workers
+    ;; stay joinable and every other thread is detached. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
+    (routine "rt_pal_thread_spawn_tc_opts" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64) (joinable i64)
+                                            (counted i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
@@ -1023,25 +1057,29 @@
               (store i64 pp 16 tc)
               (store i64 pp 24 0))
             (let* ((attr_i i64 (ptr->i64 (alloca 64)))
-                   (rc1 i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+                   (rc1 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_init" 0 attr_i)))))
               (if (!= rc1 0)
                 (progn
                   (call-ext-raw-void "free" 0 pkt)
                   (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
-              ;; Detached (PTHREAD_CREATE_DETACHED = 2) with an 8 MiB stack: nobody joins these threads, so
-              ;; libSystem reclaims the stack and thread record as soon as the start routine returns.
-              (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 2)
-              (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
+              ;; PTHREAD_CREATE_DETACHED = 2 unless the caller will pthread_join the thread.
+              (if (== joinable 0)
+                (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 2))
+              (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))))
                 (if (!= rc2 0)
                   (progn
                     (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                     (call-ext-raw-void "free" 0 pkt)
                     (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
-                (let ((rc3 i64 (call-ext-raw "pthread_create" 0 out_tid attr_i
-                                 (sym-addr "rt_pal_pthread_trampoline") pkt)))
+                (if (!= counted 0)
+                  (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
+                (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid attr_i
+                                                       (sym-addr "rt_pal_pthread_trampoline") pkt)))))
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (if (!= rc3 0)
                     (progn
+                      (if (!= counted 0)
+                        (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                       (call-ext-raw-void "free" 0 pkt)
                       (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
                   (ret 0))))))
@@ -1061,7 +1099,7 @@
               (store i64 pp 16 tc)
               (store i64 pp 24 0))
             (let* ((attr_i i64 (ptr->i64 (alloca 64)))
-                   (rc1 i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+                   (rc1 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_init" 0 attr_i)))))
               (if (!= rc1 0)
                 (progn
                   (call-ext-raw-void "free" 0 pkt)
@@ -1072,14 +1110,14 @@
               ;; no worker is still in library code once it returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
               (if (!= entry_fn (sym-addr "rt_pool_worker_entry"))
                 (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1))
-              (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
+              (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))))
                 (if (!= rc2 0)
                   (progn
                     (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                     (call-ext-raw-void "free" 0 pkt)
                     (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
-                (let ((rc3 i64 (call-ext-raw "pthread_create" 0 out_tid attr_i
-                                 (sym-addr "rt_pal_pthread_trampoline") pkt)))
+                (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid attr_i
+                                                       (sym-addr "rt_pal_pthread_trampoline") pkt)))))
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (if (!= rc3 0)
                     (progn
@@ -1089,13 +1127,34 @@
         (portable
           (ret -38))))
 
+    ;; Detached, uncounted Apple runtime thread start (ACR workers, reactors and node threads) and the Android Bionic
+    ;; thread start: see rt_pal_thread_spawn_tc_opts. Returns 0 or -PAL_E*.
+    (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_pal_thread_spawn_tc_opts" entry_fn arg tc out_tid 0 0))
+
+    ;; Stock-runtime thread start on Apple (pool workers, actors, node accept and reader threads). While a library is
+    ;; initialized (rt_lib_init_state != 0) the thread stays joinable and counted != 0 adds it to rt_lib_thr_live,
+    ;; so alien_lib_shutdown / rt_lib_init_rollback can stop, wait for and pthread_join it before its TC or the
+    ;; futex buckets it parks on are freed; outside a library it is the detached rt_pal_thread_spawn_tc start.
+    ;; Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
+    (routine "rt_pal_thread_spawn_tc_lib" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64) (counted i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
+            (tailcall "rt_pal_thread_spawn_tc_opts" entry_fn arg tc out_tid 1 counted))
+          (tailcall "rt_pal_thread_spawn_tc_opts" entry_fn arg tc out_tid 0 0))
+        (portable
+          (ret -38))))
+
     ;; Return the current OS thread ID (pthread_threadid_np on Apple, gettid on Linux).
     (routine "rt_pal_tid" () -> (i64)
       (attrs noguard)
       (impl
         (apple
           (let* ((tid_i i64 (ptr->i64 (alloca 8)))
-                 (_rc i64 (call-ext-raw "pthread_threadid_np" 0 0 tid_i)))
+                 (_rc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_threadid_np" 0 0 tid_i)))))
             (ret (load i64 (i64->ptr tid_i) 0))))
         (portable
           (ret (sys gettid)))))
@@ -1136,9 +1195,9 @@
                  (addr_i i64 (ptr->i64 (alloca 8)))
                  (sz_i i64 (ptr->i64 (alloca 8)))
                  (self i64 (call-ext-raw "pthread_self" 0))
-                 (rc1 i64 (call-ext-raw "pthread_getattr_np" 0 self attr_i)))
+                 (rc1 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_getattr_np" 0 self attr_i)))))
             (if (== rc1 0)
-              (let ((rc2 i64 (call-ext-raw "pthread_attr_getstack" 0 attr_i addr_i sz_i)))
+              (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_getstack" 0 attr_i addr_i sz_i)))))
                 (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                 (if (== rc2 0)
                   (let ((base i64 (load i64 (i64->ptr addr_i) 0))
@@ -1165,7 +1224,7 @@
                 (i i64 0))
             (while (< i 64)
               (let* ((b i64 (+ base (shl i 7)))
-                     (rc1 i64 (call-ext-raw "pthread_mutex_init" 0 b 0)))
+                     (rc1 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_init" 0 b 0)))))
                 (if (!= rc1 0)
                   (progn
                     (let ((j i64 (- i 1)))
@@ -1176,7 +1235,7 @@
                           (store i64 (i64->ptr (+ bj 112)) 0 0))
                         (set! j (- j 1))))
                     (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
-                (let ((rc2 i64 (call-ext-raw "pthread_cond_init" 0 (+ b 64) 0)))
+                (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_cond_init" 0 (+ b 64) 0)))))
                   (if (!= rc2 0)
                     (progn
                       (call-ext-raw-void "pthread_mutex_destroy" 0 b)
@@ -1218,7 +1277,7 @@
         (apple
           (let* ((idx i64 (and (shr addr 3) 63))
                  (b i64 (+ (sym-addr "rt_pal_futex_table") (shl idx 7)))
-                 (rc_lk i64 (call-ext-raw "pthread_mutex_lock" 0 b)))
+                 (rc_lk i64 (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_lock" 0 b)))))
             (if (!= rc_lk 0)
               (ret (- 0 (call "rt_pal_map_os_errno" rc_lk))))
             (let ((cur i64 (sext i64 (load-acq i32 (i64->ptr addr) 0)))
@@ -1233,12 +1292,12 @@
                 (ret -22))) ;; -PAL_EINVAL
             (let ((rc_w i64 0))
               (if (== timeout_ns -1)
-                (set! rc_w (call-ext-raw "pthread_cond_wait" 0 (+ b 64) b))
+                (set! rc_w (sext i64 (trunc i32 (call-ext-raw "pthread_cond_wait" 0 (+ b 64) b))))
                 (let* ((ts_i i64 (ptr->i64 (alloca 16)))
                        (ts ptr (i64->ptr ts_i)))
                   (store i64 ts 0 (sdiv timeout_ns 1000000000))
                   (store i64 ts 8 (srem timeout_ns 1000000000))
-                  (set! rc_w (call-ext-raw "pthread_cond_timedwait_relative_np" 0 (+ b 64) b ts_i))))
+                  (set! rc_w (sext i64 (trunc i32 (call-ext-raw "pthread_cond_timedwait_relative_np" 0 (+ b 64) b ts_i))))))
               (call-ext-raw-void "pthread_mutex_unlock" 0 b)
               (if (== rc_w 0) (ret 0))
               (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
@@ -1259,10 +1318,10 @@
         (apple
           (let* ((idx i64 (and (shr addr 3) 63))
                  (b i64 (+ (sym-addr "rt_pal_futex_table") (shl idx 7)))
-                 (rc_lk i64 (call-ext-raw "pthread_mutex_lock" 0 b)))
+                 (rc_lk i64 (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_lock" 0 b)))))
             (if (!= rc_lk 0)
               (ret (- 0 (call "rt_pal_map_os_errno" rc_lk))))
-            (let ((rc_w i64 (call-ext-raw "pthread_cond_broadcast" 0 (+ b 64))))
+            (let ((rc_w i64 (sext i64 (trunc i32 (call-ext-raw "pthread_cond_broadcast" 0 (+ b 64))))))
               (call-ext-raw-void "pthread_mutex_unlock" 0 b)
               (if (== rc_w 0) (ret 0))
               (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
@@ -1311,6 +1370,17 @@
       (if (and (== (zext i64 (load i8 (i64->ptr sa) 1)) 1) (> slen 106)) (ret 106))
       (ret slen))
 
+    ;; Rewrite, in place, a sockaddr the Darwin kernel returned (1-byte sa_len, 1-byte sa_family) into the Linux layout
+    ;; (2-byte family; AF_INET6 30 -> 10) when it filled at least that 2-byte header (*addrlen_ptr >= 2).
+    (routine "rt_pal_sockaddr_from_darwin" ((addr i64) (addrlen_ptr i64)) -> ()
+      (attrs noguard no-tc)
+      (if (== addr 0) (ret))
+      (if (and (!= addrlen_ptr 0) (< (zext i64 (load i32 (i64->ptr addrlen_ptr) 0)) 2)) (ret))
+      (let ((fam i64 (zext i64 (load i8 (i64->ptr addr) 1))))
+        (if (== fam 30) (set! fam 10))
+        (store i16 (i64->ptr addr) 0 (trunc i16 fam)))
+      (ret))
+
     ;; Create a socket; on Apple maps AF_INET6 (10->30), strips Linux SOCK_NONBLOCK/SOCK_CLOEXEC, applies fcntl, and sets SO_NOSIGPIPE=0x1022.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
@@ -1357,16 +1427,19 @@
         (portable
           (ret (sys listen fd backlog)))))
 
-    ;; Accept a connection on fd; applies FD_CLOEXEC (and O_NONBLOCK if flags&2048) on Apple.
+    ;; Accept a connection on fd; applies FD_CLOEXEC, sets or clears O_NONBLOCK per flags&2048 (Linux accept4: never
+    ;; inherited from the listener) and rewrites the returned peer address into the Linux sockaddr layout on Apple.
     (routine "rt_pal_accept" ((fd i64) (addr i64) (addrlen_ptr i64) (flags i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
           (let ((cfd i64 (sext i64 (trunc i32 (call-ext-raw "accept" 0 fd addr addrlen_ptr)))))
             (if (< cfd 0) (tailcall "rt_pal_neg_errno"))
+            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
             (call-void "rt_pal_fcntl_cloexec" cfd)
-            (if (!= (and flags 2048) 0)
-              (call-void "rt_pal_fcntl_nonblock" cfd 1))
+            ;; accept4 semantics: O_NONBLOCK exactly as SOCK_NONBLOCK (0x800) asks; Darwin accept inherits the listener's
+            ;; O_NONBLOCK, which a nonblocking listener (the stock node accept loop) must not pass to its connections.
+            (call-void "rt_pal_fcntl_nonblock" cfd (if (!= (and flags 2048) 0) 1 0))
             (ret cfd)))
         (portable
           (ret (sys accept4 fd addr addrlen_ptr flags)))))
@@ -1385,7 +1458,8 @@
         (portable
           (ret (sys connect fd addr addrlen)))))
 
-    ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000) and maps MSG_DONTWAIT (0x40->0x80) on Apple.
+    ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000), maps MSG_DONTWAIT (0x40->0x80) and passes the
+    ;; translated destination with its Darwin length (rt_pal_sockaddr_len_darwin, like bind/connect) on Apple.
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -1424,10 +1498,7 @@
                  (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
                  (rc i64 (call-ext-raw "recvfrom" 0 fd buf n dfl addr addrlen_ptr)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (if (!= addr 0)
-              (let ((fam i64 (zext i64 (load i8 (i64->ptr addr) 1))))
-                (if (== fam 30) (set! fam 10))
-                (store i16 (i64->ptr addr) 0 (trunc i16 fam))))
+            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
             (ret rc)))
         (portable
           (ret (sys recvfrom fd buf n flags addr addrlen_ptr)))))
@@ -1490,7 +1561,8 @@
         (portable
           (ret (sys getsockopt fd level optname optval optlen_ptr)))))
 
-    ;; Query local bound socket name; returns 0 or -PAL_E*.
+    ;; Query the local bound socket name into the Linux sockaddr layout (Darwin sa_len/sa_family rewritten on Apple);
+    ;; returns 0 or -PAL_E*. The C int result is sign-extended so -1 reads as negative.
     (routine "rt_pal_getsockname" ((fd i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -1499,10 +1571,11 @@
         (apple
           (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
             (ret 0)))
         (portable
-          (let ((rc i64 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))
-            (if (< rc 0) (ret -22))
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret 0)))))
 
     ;; Shut down part or all of a full-duplex socket connection; returns 0 or -PAL_E*.
@@ -1551,22 +1624,28 @@
         (portable
           (ret (sys mmap addr sz prot flags fd off)))))
 
-    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic open(2). Apple runtime code is AArch64
-    ;; and every caller picks its open flags with (arch-id), so the arm64 uapi encodings apply: O_NOFOLLOW = 0x8000
-    ;; and O_DIRECTORY = 0x4000 (0x20000 / 0x10000 are arm64 O_LARGEFILE / O_DIRECT, not NOFOLLOW / DIRECTORY).
+    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic openat(2), honoring dirfd (AT_FDCWD
+    ;; -100 -> Darwin -2). Apple runtime code is AArch64 and every caller picks its open flags with (arch-id), so the
+    ;; arm64 uapi encodings apply: O_NOFOLLOW = 0x8000 and O_DIRECTORY = 0x4000 (0x20000 / 0x10000 are arm64
+    ;; O_LARGEFILE / O_DIRECT, not NOFOLLOW / DIRECTORY); O_EXCL 0x80 becomes Darwin O_EXCL 0x800.
     (routine "rt_pal_sys_openat" ((dirfd i64) (path i64) (lfl i64) (mode i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
           (let ((pfl i64 (and lfl 3)))
             (if (!= (and lfl 64) 0)     (set! pfl (or pfl 4)))
+            (if (!= (and lfl 128) 0)    (set! pfl (or pfl 512)))  ;; O_EXCL
             (if (!= (and lfl 512) 0)    (set! pfl (or pfl 8)))
             (if (!= (and lfl 1024) 0)   (set! pfl (or pfl 16)))
             (if (!= (and lfl 2048) 0)   (set! pfl (or pfl 32)))
             (if (!= (and lfl 524288) 0) (set! pfl (or pfl 64)))
             (if (!= (and lfl 32768) 0)  (set! pfl (or pfl 128)))  ;; O_NOFOLLOW (arm64)
             (if (!= (and lfl 16384) 0)  (set! pfl (or pfl 256)))  ;; O_DIRECTORY (arm64)
-            (tailcall "rt_pal_open" path pfl mode)))
+            (let* ((dfd i64 (if (== dirfd -100) -2 dirfd))
+                   (os_fl i64 (call "rt_pal_map_open_flags" pfl))
+                   (fd i64 (sext i64 (trunc i32 (call-ext-raw "openat" 3 dfd path os_fl mode)))))
+              (if (< fd 0) (tailcall "rt_pal_neg_errno"))
+              (ret fd))))
         (portable
           (ret (sys openat dirfd path lfl mode)))))
 
@@ -1598,17 +1677,30 @@
         (portable
           (ret (sys nanosleep req rem)))))
 
-    ;; Bridge Linux futex(addr, op, val, ts_ptr, u2, v3) to rt_pal_futex_wait / rt_pal_futex_wake.
+    ;; Bridge Linux futex(addr, op, val, ts_ptr, u2, v3) to rt_pal_futex_wait / rt_pal_futex_wake. FUTEX_WAIT (0) takes a
+    ;; relative timeout; FUTEX_WAIT_BITSET (9, ACR timed sleeps) an absolute CLOCK_MONOTONIC deadline (CLOCK_REALTIME
+    ;; with FUTEX_CLOCK_REALTIME 256), waited as the remaining time (0 once it passed, so the wait times out instead
+    ;; of failing); FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10) wake. The Apple buckets broadcast every wake, so a bitset
+    ;; never makes a waiter miss its wakeup. A malformed timespec is -EINVAL; other ops are -ENOSYS.
     (routine "rt_pal_sys_futex" ((addr i64) (op i64) (val i64) (ts_i i64) (u2 i64) (v3 i64)) -> (i64)
       (attrs noguard)
       (let ((cmd i64 (and op 127)))
-        (if (== cmd 0)
+        (if (or (== cmd 0) (== cmd 9))
           (if (== ts_i 0)
             (tailcall "rt_pal_futex_wait" addr val -1)
             (let* ((tp ptr (i64->ptr ts_i))
-                   (ns i64 (+ (* (load i64 tp 0) 1000000000) (load i64 tp 8))))
-              (tailcall "rt_pal_futex_wait" addr val ns))))
-        (if (== cmd 1)
+                   (sec i64 (load i64 tp 0))
+                   (nsec i64 (load i64 tp 8)))
+              (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22))
+              (let ((ns i64 (+ (* sec 1000000000) nsec)))
+                (if (== cmd 9)
+                  (let* ((now_ts i64 (ptr->i64 (alloca 16)))
+                         (crc i64 (call "rt_pal_sys_clock_gettime" (if (!= (and op 256) 0) 0 1) now_ts)))
+                    (if (< crc 0) (ret crc))
+                    (let ((now i64 (+ (* (load i64 (i64->ptr now_ts) 0) 1000000000) (load i64 (i64->ptr now_ts) 8))))
+                      (set! ns (if (> ns now) (- ns now) 0)))))
+                (tailcall "rt_pal_futex_wait" addr val ns)))))
+        (if (or (== cmd 1) (== cmd 10))
           (tailcall "rt_pal_futex_wake" addr val))
         (ret -38)))
 
@@ -1654,20 +1746,52 @@
                (ms i64 (+ (* (load i64 tp 0) 1000) (sdiv (load i64 tp 8) 1000000))))
           (tailcall "rt_pal_poll" fds nfds ms))))
 
-    ;; Bridge Linux pipe2(fds, flags) to rt_pal_pipe.
+    ;; Bridge Linux pipe2(fds, flags) to Apple pipe(2), then apply the requested O_CLOEXEC (0x80000, F_SETFD FD_CLOEXEC)
+    ;; and O_NONBLOCK (0x800, F_SETFL) to both ends; when an fcntl fails both fds are closed and -PAL_E* returned.
     (routine "rt_pal_sys_pipe2" ((fds i64) (flags i64)) -> (i64)
       (attrs noguard)
-      (tailcall "rt_pal_pipe" fds))
+      (impl
+        (apple
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "pipe" 0 fds)))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (let ((rfd i64 (sext i64 (load i32 (i64->ptr fds) 0)))
+                  (wfd i64 (sext i64 (load i32 (i64->ptr fds) 4)))
+                  (err i64 0))
+              (if (!= (and flags 524288) 0)
+                (progn
+                  (set! err (call "rt_pal_fcntl_cloexec" rfd))
+                  (if (== err 0) (set! err (call "rt_pal_fcntl_cloexec" wfd)))))
+              (if (and (== err 0) (!= (and flags 2048) 0))
+                (progn
+                  (set! err (call "rt_pal_fcntl_nonblock" rfd 1))
+                  (if (== err 0) (set! err (call "rt_pal_fcntl_nonblock" wfd 1)))))
+              (if (!= err 0)
+                (progn
+                  (call-void "rt_pal_close" rfd)
+                  (call-void "rt_pal_close" wfd)
+                  (ret err)))
+              (ret 0))))
+        (portable
+          (ret (sys pipe2 fds flags)))))
 
     ;; Bridge Linux mkdirat(dirfd, path, mode) to rt_pal_mkdir.
     (routine "rt_pal_sys_mkdirat" ((dirfd i64) (path i64) (mode i64)) -> (i64)
       (attrs noguard)
       (tailcall "rt_pal_mkdir" path mode))
 
-    ;; Bridge Linux unlinkat(dirfd, path, flags) to rt_pal_unlink.
+    ;; Bridge Linux unlinkat(dirfd, path, flags) to Apple unlinkat(2), honoring dirfd (AT_FDCWD -100 -> -2) and
+    ;; translating AT_REMOVEDIR (Linux 0x200 -> Darwin 0x80).
     (routine "rt_pal_sys_unlinkat" ((dirfd i64) (path i64) (flags i64)) -> (i64)
       (attrs noguard)
-      (tailcall "rt_pal_unlink" path))
+      (impl
+        (apple
+          (let* ((dfd i64 (if (== dirfd -100) -2 dirfd))
+                 (dfl i64 (if (!= (and flags 512) 0) 128 0))
+                 (rc i64 (sext i64 (trunc i32 (call-ext-raw "unlinkat" 0 dfd path dfl)))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (ret 0)))
+        (portable
+          (ret (sys unlinkat dirfd path flags)))))
 
     ;; Bridge Linux renameat(d1, src, d2, dst) to rt_pal_rename.
     (routine "rt_pal_sys_renameat" ((d1 i64) (src i64) (d2 i64) (dst i64)) -> (i64)
@@ -2900,17 +3024,20 @@
           (ret))))
 
     ;; Unmap every message still deferred on rt_lib_orphan_msgs without a TC (alien_lib_shutdown teardown; shared
-    ;; payloads they still reference die with the library).
+    ;; payloads they still reference die with the library). Only page-granular nodes are unmapped: slab nodes and
+    ;; larger frames (>= 4 KiB on x86-64, >= 16 KiB on AArch64, see rt_w2p_msg_alloc); a 256-byte small-message node
+    ;; lives inside a shared 16 KiB small-message chunk, which a node-sized munmap would tear out from under its siblings.
     (routine "rt_lib_free_orphans_raw" () -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
         (portable
-          (let ((cur i64 (xchg i64 (i64->ptr (sym-addr "rt_lib_orphan_msgs")) 0 0)))
+          (let ((cur i64 (xchg i64 (i64->ptr (sym-addr "rt_lib_orphan_msgs")) 0 0))
+                (nsz i64 (if (== (arch-id) 1) 16384 4096)))
             (while (!= cur 0)
               (let ((nxt i64 (load i64 (i64->ptr cur) 0))
                     (ab i64 (load i64 (i64->ptr cur) 8)))
-                (if (> ab 0) (call-void "rt_pal_munmap_raw" cur ab))
+                (if (>= ab nsz) (call-void "rt_pal_munmap_raw" cur ab))
                 (set! cur nxt))))
           (ret))))
 
@@ -3035,12 +3162,14 @@
             (store i64 (i64->ptr (+ tc 504)) 0 slim))
           (ret tc))))
 
-    ;; Initialize the main TC with the entrypoint's nursery size, then install static roots and CLI args.
+    ;; Initialize the main TC with the entrypoint's nursery size (--gc-size; also published as rt_semi_size, which sizes
+    ;; the nurseries of pool workers, actors and node threads), then install static roots and CLI args.
     (routine "rt_init_main_tc" ((argc i64) (argv i64) (nursery_bytes i64)) -> ()
       (attrs noguard)
       (let ((nur i64 (call "rt_pal_mmap_anon_raw" nursery_bytes)))
         (if (or (<= nur 0) (u> nur -4096))
           (call-void "rt_pal_exit" 1))
+        (store-rel i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes)
         (let ((end i64 (+ nur nursery_bytes)))
           (tc-store nursery-start nur)
           (tc-store nursery-end end)
@@ -3144,7 +3273,8 @@
                   (ret (call "rt_lib_init_rollback" itc)))))
             (call-void "rt_lib_tc_free" itc))
           ;; Step 3: Create pthread_key BEFORE publishing ready state (Class 2 error code).
-          (let ((krc i64 (call-ext-raw "pthread_key_create" 0 (sym-addr "rt_lib_tc_key") (sym-addr "rt_lib_tc_destroy"))))
+          (let ((krc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_key_create" 0 (sym-addr "rt_lib_tc_key")
+                                               (sym-addr "rt_lib_tc_destroy"))))))
             (if (!= krc 0)
               (progn
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
@@ -3239,7 +3369,7 @@
                   (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
                   (call-void "rt_lib_lock_release")
                   (ret 0)))
-              (let ((src i64 (call-ext-raw "pthread_setspecific" 0 key tc)))
+              (let ((src i64 (sext i64 (trunc i32 (call-ext-raw "pthread_setspecific" 0 key tc)))))
                 (if (!= src 0)
                   (progn
                     ;; Must NOT decrement rt_lib_tc_count on pthread_setspecific failure.
@@ -3270,7 +3400,7 @@
             ;; Refuse detach while reentrantly inside an active export-c frame (ffi-depth != 0) or on a runtime thread.
             (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
               (progn (call-void "rt_lib_lock_release") (ret -1)))
-            (let ((rc i64 (call-ext-raw "pthread_setspecific" 0 key 0)))
+            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_setspecific" 0 key 0)))))
               (if (!= rc 0)
                 (progn (call-void "rt_lib_lock_release") (ret -1))))
             ;; Release lock WITHOUT decrementing rt_lib_tc_count yet so shutdown cannot race rt_lib_tc_free.
@@ -3320,8 +3450,8 @@
           (ret))
         (portable (ret))))
 
-    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux --lib/.o):
-    ;; blocked receivers, spawn, and node readers unwind through their normal exit paths.
+    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux and Apple
+    ;; --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
     (routine "rt_lib_stop_check" () -> ()
       (attrs noguard)
       (impl
@@ -3330,19 +3460,24 @@
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
+        (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
+          (ret))
         (portable (ret))))
 
-    ;; Wake every registered actor mailbox (bump the act+32 futex word like a producer, then FUTEX_WAKE) so receivers
-    ;; parked in recv observe rt_lib_stopping. No-TC: spins on rt_actor_lock directly.
+    ;; Wake every registered actor mailbox (bump the act+32 futex word like a producer, then FUTEX_WAKE, or a broadcast
+    ;; on its Apple futex bucket) so receivers parked in recv observe rt_lib_stopping. No-TC: spins on rt_actor_lock
+    ;; directly.
     (routine "rt_lib_wake_actors" () -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
         (linux
-          (let ((alp ptr (i64->ptr (sym-addr "rt_actor_lock")))
+          (let ((alp i64 (sym-addr "rt_actor_lock"))
                 (bkts i64 (sym-addr "rt_actor_buckets"))
                 (b i64 0))
-            (while (!= (xchg i64 alp 0 1) 0)
+            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
               (spin-hint))
             (while (< b 1024)
               (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
@@ -3351,13 +3486,28 @@
                   (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
                   (set! cur (load-acq i64 (i64->ptr cur) 8))))
               (set! b (+ b 1)))
-            (store-rel i64 alp 0 0))
+            (store-rel i64 (i64->ptr alp) 0 0))
+          (ret))
+        (apple
+          (let ((alp i64 (sym-addr "rt_actor_lock"))
+                (bkts i64 (sym-addr "rt_actor_buckets"))
+                (b i64 0))
+            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
+              (spin-hint))
+            (while (< b 1024)
+              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
+                (while (!= cur 0)
+                  (xadd i64 (i64->ptr cur) 32 2)
+                  (call-void "rt_pal_futex_wake" (+ cur 32) 2147483647)
+                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
+              (set! b (+ b 1)))
+            (store-rel i64 (i64->ptr alp) 0 0))
           (ret))
         (portable (ret))))
 
     ;; Evict every node connection still in its authentication handshake (rt_hs_slots, the rt_w2p_hs_reg protocol: mark
     ;; the slot evicting, shut the socket down, mark it evicted) so a stalled peer cannot hold its reader thread inside a
-    ;; 5 s receive window while alien_lib_shutdown waits. No-TC, raw syscalls only.
+    ;; 5 s receive window while alien_lib_shutdown waits. No-TC, raw syscalls (libSystem shutdown on Apple) only.
     (routine "rt_lib_evict_handshakes" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -3367,20 +3517,37 @@
                 (e_bit i64 (shl 1 40))
                 (i i64 0))
             (while (< i 32)
-              (let* ((sp ptr (i64->ptr (+ slots (shl i 3))))
-                     (cur i64 (load-acq i64 sp 0)))
+              (let* ((sp i64 (+ slots (shl i 3)))
+                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
                 (if (and (!= cur 0) (u< cur e_bit))
-                  (let-mv ((old i64) (ok b1)) (cas i64 sp 0 cur (or cur e_bit))
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
                     (if ok
                       (progn
                         (sys-void shutdown (- cur 1) 2)
-                        (store-rel i64 sp 0 (or cur (shl 1 41))))))))
+                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
+              (set! i (+ i 1))))
+          (ret))
+        (apple
+          (let ((slots i64 (sym-addr "rt_hs_slots"))
+                (e_bit i64 (shl 1 40))
+                (i i64 0))
+            (while (< i 32)
+              (let* ((sp i64 (+ slots (shl i 3)))
+                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
+                (if (and (!= cur 0) (u< cur e_bit))
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
+                    (if ok
+                      (progn
+                        (sys-void shutdown (- cur 1) 2)
+                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
               (set! i (+ i 1))))
           (ret))
         (portable (ret))))
 
     ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
-    ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node.
+    ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
+    ;; Apple node without a joinable handle (a detached ACR thread) is freed only once its pthread trampoline
+    ;; published the [tc+192] exit flag, its last access to the TC.
     (routine "rt_lib_reap_all" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -3404,11 +3571,72 @@
                   (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
                   (set! cur nxt)))))
           (ret))
+        (apple
+          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
+                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
+            (while (!= (xchg i64 lk 0 1) 0)
+              (spin-hint))
+            (let ((cur i64 (load i64 hd 0)))
+              (store i64 hd 0 0)
+              (store-rel i64 lk 0 0)
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
+                      (sb i64 (load i64 (i64->ptr cur) 0))
+                      (ssz i64 (load i64 (i64->ptr cur) 8))
+                      (tc i64 (load i64 (i64->ptr cur) 16))
+                      (h i64 (load i64 (i64->ptr cur) 24)))
+                  (call-void "rt_pal_thread_join" h)
+                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
+                  (if (and (>= h 0) (!= tc 0))
+                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
+                      (call-void "rt_pal_sched_yield_raw")))
+                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
+                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
+                  (set! cur nxt)))))
+          (ret))
         (portable (ret))))
 
+    ;; Unmap the message slab cache (rt_msg_slab_head: free message nodes carved from 64 KiB batch maps by
+    ;; rt_w2p_msg_alloc, 4 KiB on x86-64 and 16 KiB on AArch64, so each node is whole pages even on 16 KiB-page
+    ;; kernels) once rt_lib_stop_pool joined every pool worker, so no runtime thread can pop or push it (hence no
+    ;; rt_msg_slab_lock); a node still holding a live message is not on the list and stays mapped. No-TC.
+    (routine "rt_lib_free_msg_slabs" () -> ()
+      (attrs noguard no-tc)
+      (let ((hd i64 (sym-addr "rt_msg_slab_head"))
+            (nsz i64 (if (== (arch-id) 1) 16384 4096))
+            (cur i64 0))
+        (set! cur (load i64 (i64->ptr hd) 0))
+        (store i64 (i64->ptr hd) 0 0)
+        (store i64 (i64->ptr (sym-addr "rt_msg_slab_cnt")) 0 0)
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+            (call-void "rt_pal_munmap_raw" cur nsz)
+            (set! cur nxt)))
+        (ret)))
+
+    ;; Unmap the 5-class transfer block cache (rt_xf_blk_head / rt_xf_blk_cnt: 64 KiB << 2 * cls blocks, cls 0..4,
+    ;; linked through their first word by rt_w2p_xf_blk_release; every class is a 16 KiB multiple) at --lib shutdown,
+    ;; after rt_lib_stop_pool joined the pool workers, so no runtime thread can pop or push it. No-TC.
+    (routine "rt_lib_free_xf_blks" () -> ()
+      (attrs noguard no-tc)
+      (let ((cls i64 0))
+        (while (< cls 5)
+          (let* ((hd i64 (+ (sym-addr "rt_xf_blk_head") (shl cls 3)))
+                 (bytes i64 (shl 65536 (shl cls 1)))
+                 (cur i64 (load i64 (i64->ptr hd) 0)))
+            (store i64 (i64->ptr hd) 0 0)
+            (store i64 (i64->ptr (+ (sym-addr "rt_xf_blk_cnt") (shl cls 3))) 0 0)
+            (while (!= cur 0)
+              (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                (call-void "rt_pal_munmap_raw" cur bytes)
+                (set! cur nxt))))
+          (set! cls (+ cls 1)))
+        (ret)))
+
     ;; Stop, join and unmap the persistent work-steal pool: raise rt_pool_stop, wake parked workers, join each
-    ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, and reset the
-    ;; pool so nothing of it survives alien_lib_shutdown (Linux --lib/.o and Android; no-TC).
+    ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, the message slab
+    ;; cache and the transfer block cache, and reset the pool so nothing of it survives alien_lib_shutdown (Linux and
+    ;; Apple --lib/.o and Android; no-TC).
     (routine "rt_lib_stop_pool" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -3423,16 +3651,16 @@
               (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
               (if (> nw 8) (set! nw 8))
               (while (< i nw)
-                (let* ((ep ptr (i64->ptr (+ tab (shl i 4))))
-                       (h i64 (load i64 ep 0))
-                       (tc i64 (load i64 ep 8)))
+                (let* ((ep i64 (+ tab (shl i 4)))
+                       (h i64 (load i64 (i64->ptr ep) 0))
+                       (tc i64 (load i64 (i64->ptr ep) 8)))
                   (if (!= h 0)
                     (progn
                       (call-void "rt_pal_thread_join" h)
                       (call-void "rt_lib_tc_free" tc)
                       (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
-                  (store i64 ep 0 0)
-                  (store i64 ep 8 0))
+                  (store i64 (i64->ptr ep) 0 0)
+                  (store i64 (i64->ptr ep) 8 0))
                 (set! i (+ i 1)))
               (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
               (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
@@ -3440,6 +3668,38 @@
           (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
             (call-void "rt_lib_free_scratch" sc)
             (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
+          (call-void "rt_lib_free_msg_slabs")
+          (call-void "rt_lib_free_xf_blks")
+          (ret))
+        (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
+            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                  (tab i64 (sym-addr "rt_lib_pool_thr"))
+                  (i i64 0))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
+              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
+              (call-void "rt_pal_futex_wake" (sym-addr "rt_pool_wake_seq") 2147483647)
+              (if (> nw 8) (set! nw 8))
+              (while (< i nw)
+                (let* ((ep i64 (+ tab (shl i 4)))
+                       (h i64 (load i64 (i64->ptr ep) 0))
+                       (tc i64 (load i64 (i64->ptr ep) 8)))
+                  (if (!= h 0)
+                    (progn
+                      (call-void "rt_pal_thread_join" h)
+                      (call-void "rt_lib_tc_free" tc)
+                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
+                  (store i64 (i64->ptr ep) 0 0)
+                  (store i64 (i64->ptr ep) 8 0))
+                (set! i (+ i 1)))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
+          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
+            (call-void "rt_lib_free_scratch" sc)
+            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
+          (call-void "rt_lib_free_msg_slabs")
+          (call-void "rt_lib_free_xf_blks")
           (ret))
         ;; Android: the same stop on the joinable Bionic pool workers rt_pool_ensure_init recorded.
         (android
@@ -3452,16 +3712,16 @@
               (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
               (if (> nw 8) (set! nw 8))
               (while (< i nw)
-                (let* ((ep ptr (i64->ptr (+ tab (shl i 4))))
-                       (h i64 (load i64 ep 0))
-                       (tc i64 (load i64 ep 8)))
+                (let* ((ep i64 (+ tab (shl i 4)))
+                       (h i64 (load i64 (i64->ptr ep) 0))
+                       (tc i64 (load i64 (i64->ptr ep) 8)))
                   (if (!= h 0)
                     (progn
                       (call-void "rt_pal_thread_join" h)
                       (call-void "rt_lib_tc_free" tc)
                       (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
-                  (store i64 ep 0 0)
-                  (store i64 ep 8 0))
+                  (store i64 (i64->ptr ep) 0 0)
+                  (store i64 (i64->ptr ep) 8 0))
                 (set! i (+ i 1)))
               (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
               (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
@@ -3469,14 +3729,16 @@
           (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
             (call-void "rt_lib_free_scratch" sc)
             (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
+          (call-void "rt_lib_free_msg_slabs")
+          (call-void "rt_lib_free_xf_blks")
           (ret))
         (portable (ret))))
 
-    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux --lib/.o and Android;
-    ;; host thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they unwind through their
-    ;; normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close the listener, then
-    ;; stop the pool. Returns 0, or -1 (stopping cleared, library still usable) when a runtime thread does not exit in
-    ;; time.
+    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux and Apple --lib/.o
+    ;; and Android; host thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they
+    ;; unwind through their normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close
+    ;; the listener, then stop the pool. Returns 0, or -1 (stopping cleared, library still usable) when a runtime thread
+    ;; does not exit in time.
     (routine "rt_lib_stop_threads" () -> (i64)
       (attrs noguard no-tc)
       (impl
@@ -3488,9 +3750,9 @@
             (if (>= lfd 0) (sys-void shutdown lfd 2)))
           (call-void "rt_lib_evict_handshakes")
           (let ((waited i64 0)
-                (ts ptr (alloca 16)))
-            (store i64 ts 0 0)
-            (store i64 ts 8 1000000)
+                (ts i64 (ptr->i64 (alloca 16))))
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 1000000)
             (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
               (if (>= waited 5000)
                 (progn
@@ -3500,7 +3762,37 @@
                 (progn
                   (call-void "rt_lib_wake_actors")
                   (call-void "rt_lib_evict_handshakes")))
-              (sys-void nanosleep (ptr->i64 ts) 0)
+              (sys-void nanosleep ts 0)
+              (set! waited (+ waited 1))))
+          (call-void "rt_lib_reap_all")
+          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd2 0)
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                (sys-void close lfd2))))
+          (call-void "rt_lib_stop_pool")
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+          (ret 0))
+        (apple
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
+          (call-void "rt_lib_wake_actors")
+          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd 0) (sys-void shutdown lfd 2)))
+          (call-void "rt_lib_evict_handshakes")
+          (let ((waited i64 0)
+                (ts i64 (ptr->i64 (alloca 16))))
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 1000000)
+            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
+              (if (>= waited 5000)
+                (progn
+                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+                  (ret -1)))
+              (if (== (and waited 63) 0)
+                (progn
+                  (call-void "rt_lib_wake_actors")
+                  (call-void "rt_lib_evict_handshakes")))
+              (sys-void nanosleep ts 0)
               (set! waited (+ waited 1))))
           (call-void "rt_lib_reap_all")
           (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
