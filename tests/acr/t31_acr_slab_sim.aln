@@ -96,8 +96,10 @@
   (if (fx>= i (len v)) acc (u8-sparse-sum v (fx+ i 4096) (fx+ acc (at v i)))))
 
 ;; Allocate one u8 vector larger than the 16 KiB (or 64 KiB) nursery, which takes the large-request slow path into
-;; old-gen, then report its size and checksum. mode 'exit returns normally; mode 'hold waits to be killed.
+;; old-gen, then report its size and checksum. Starts after 'go so the parent's monitor is installed before any
+;; exit; mode 'exit returns normally, mode 'hold waits to be killed.
 (def- grow-child ((parent pid) (mode sym)) !actors
+  (recv)
   (let* ((v (u8-vec-make 300000 3))
          (s (u8-sparse-sum v 0 0)))
     (send parent (list 'grown (len v) s))
@@ -127,11 +129,13 @@
 ;; Make one oversized allocation and tear the actor down by normal exit and by kill.
 (def- test-grow-exit-kill ((me pid)) !actors
   (let* ((a (spawn grow-child (list me 'exit)))
-         (_ma (monitor a)))
+         (_ma (monitor a))
+         (_ga (send a 'go)))
     (expect-grown a)
     (assert-ok "grown actor exits normally" (eq (await-down a) 'normal)))
   (let* ((b (spawn grow-child (list me 'hold)))
-         (_mb (monitor b)))
+         (_mb (monitor b))
+         (_gb (send b 'go)))
     (expect-grown b)
     (sup/exit-actor b 'kill)
     (assert-ok "grown actor killed" (eq (await-down b) 'error)))

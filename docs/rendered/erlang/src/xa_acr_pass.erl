@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 9 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 12 effectful]
 -module(alien_mod).
 -export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -2936,10 +2936,10 @@ xa_acr_st_no_stock_actor_bclos(Refs) ->
         end
     end.
 
-%% Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-%% poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+%% Check feature gating, hook rewrites and forbidden runtime references in audit order.
+% local
 % !caps: (!jit !io !try)
-xa_acr_selftest_pass() ->
+xa_acr_st_audit_cases() ->
     xa_acr_st_expect_audit_err("mmap-file", [[def, f, nil, ['!fs-ro'], ['mmap-file', "/tmp/x"]]]),
     xa_acr_st_expect_audit_err(
         "xa-jit-call",
@@ -3207,19 +3207,22 @@ xa_acr_selftest_pass() ->
         FFns = xa_air_mod_funcs(al_nth(0, FR)),
         xa_acr_st_assert_hook_cap(FFns, "rt_acr_tcp_sendfile", 3, al_cons(0, 0))
     end,
-    begin
-        SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),
-        RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_mmap_file"], true) end),
-        BadLmod = xa_air_mk_mod(
-            "m",
-            [["d0", "sym", "rt_b_mmap_file"]],
-            xa_air_mod_funcs(al_nth(4, SOk)),
-            xa_air_mod_attrs(al_nth(4, SOk))
-        ),
-        RData = al_try(fun() -> xa_acr_audit_and_rewrite_mod(BadLmod, al_nth(2, SOk), nil, true) end),
-        xa_acr_st_assert((al_at(RBclo, 0) =:= err), "bclo-refs0 rt_clo_mmap_file not rejected"),
-        xa_acr_st_assert((al_at(RData, 0) =:= err), "lmod-data rt_b_mmap_file not rejected")
-    end,
+    SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),
+    RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_mmap_file"], true) end),
+    BadLmod = xa_air_mk_mod(
+        "m",
+        [["d0", "sym", "rt_b_mmap_file"]],
+        xa_air_mod_funcs(al_nth(4, SOk)),
+        xa_air_mod_attrs(al_nth(4, SOk))
+    ),
+    RData = al_try(fun() -> xa_acr_audit_and_rewrite_mod(BadLmod, al_nth(2, SOk), nil, true) end),
+    xa_acr_st_assert((al_at(RBclo, 0) =:= err), "bclo-refs0 rt_clo_mmap_file not rejected"),
+    xa_acr_st_assert((al_at(RData, 0) =:= err), "lmod-data rt_b_mmap_file not rejected").
+
+%% Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_rewrite_program() ->
     Forms = [
         [
             def,
@@ -3416,6 +3419,12 @@ xa_acr_selftest_pass() ->
     ),
     xa_acr_st_assert((al_car(CvO2) > 0), "-O2 compile-and-verify returned 0 funcs"),
     xa_acr_st_assert((al_car(DtCv) > 0), "-O2 dead-trampoline program returned 0 funcs"),
+    al_cons(Cv, Stats).
+
+%% Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+% local
+% !caps: !try
+xa_acr_st_cfg_cases() ->
     begin
         PtrFn = xa_air_opt_rebuild_fn(
             xa_air_mk_fn("ptr_hdr_bad", [["p", "ptr", nil]], ["val"], 0, 0, nil, nil, nil, nil, nil),
@@ -3585,58 +3594,65 @@ xa_acr_selftest_pass() ->
         ),
         xa_acr_st_assert((al_car(ImmR) =:= true), "numeric immediate wrongly treated as a label reference")
     end,
-    begin
-        JtIr = [
-            [0, "xfn_jt"],
-            [9, "rt_acr_poll"],
-            [10, 0, 0],
-            [5, "e", "xjta_b_1"],
-            [0, ".Ldisp"],
-            [15, 11, "xjtbl_7"],
-            [44, 11, 11, 0],
-            [60, 11],
-            [0, "xjta_b_2"],
-            [21],
-            [4, 0, 1],
-            [21],
-            [0, "xjta_b_1"],
-            [7, ".Ldisp"]
-        ],
-        JtOkIr = [
-            [0, "xfn_jt_ok"],
-            [9, "rt_acr_poll"],
-            [15, 11, "xjtbl_8"],
-            [44, 11, 11, 0],
-            [60, 11],
-            [0, "xjta_b_3"],
-            [21],
-            [4, 0, 1],
-            [21],
-            [0, "xjta_b_4"],
-            [4, 0, 2],
-            [21]
-        ],
-        JtOk = xa_acr_verify_post_ra_cfg_opts("jt_ok", JtOkIr, xa_sb_put("xjtbl_8", ["xjta_b_3", "xjta_b_4"], #{})),
-        xa_acr_st_expect_cfg_err_jt(
-            "jtbl-exact-target-poll-free-cycle",
-            "jt_cycle",
-            JtIr,
-            xa_sb_put("xjtbl_7", ["xjta_b_2", "xjta_b_1"], #{})
-        ),
-        xa_acr_st_expect_cfg_err_jt(
-            "jtbl-nonlocal-target",
-            "jt_ext",
-            JtOkIr,
-            xa_sb_put("xjtbl_8", ["xjta_b_3", "xfn_other"], #{})
-        ),
-        xa_acr_st_expect_cfg_err_jt(
-            "jtbl-missing-table",
-            "jt_missing",
-            JtOkIr,
-            xa_sb_put("xjtbl_9", ["xjta_b_3"], #{})
-        ),
-        xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch")
-    end,
+    JtIr = [
+        [0, "xfn_jt"],
+        [9, "rt_acr_poll"],
+        [10, 0, 0],
+        [5, "e", "xjta_b_1"],
+        [0, ".Ldisp"],
+        [15, 11, "xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "xjta_b_2"],
+        [21],
+        [4, 0, 1],
+        [21],
+        [0, "xjta_b_1"],
+        [7, ".Ldisp"]
+    ],
+    JtOkIr = [
+        [0, "xfn_jt_ok"],
+        [9, "rt_acr_poll"],
+        [15, 11, "xjtbl_8"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "xjta_b_3"],
+        [21],
+        [4, 0, 1],
+        [21],
+        [0, "xjta_b_4"],
+        [4, 0, 2],
+        [21]
+    ],
+    JtOk = xa_acr_verify_post_ra_cfg_opts("jt_ok", JtOkIr, xa_sb_put("xjtbl_8", ["xjta_b_3", "xjta_b_4"], #{})),
+    xa_acr_st_expect_cfg_err_jt(
+        "jtbl-exact-target-poll-free-cycle",
+        "jt_cycle",
+        JtIr,
+        xa_sb_put("xjtbl_7", ["xjta_b_2", "xjta_b_1"], #{})
+    ),
+    xa_acr_st_expect_cfg_err_jt(
+        "jtbl-nonlocal-target",
+        "jt_ext",
+        JtOkIr,
+        xa_sb_put("xjtbl_8", ["xjta_b_3", "xfn_other"], #{})
+    ),
+    xa_acr_st_expect_cfg_err_jt(
+        "jtbl-missing-table",
+        "jt_missing",
+        JtOkIr,
+        xa_sb_put("xjtbl_9", ["xjta_b_3"], #{})
+    ),
+    xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch").
+
+%% Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+% !caps: (!jit !io !try)
+xa_acr_selftest_pass() ->
+    xa_acr_st_audit_cases(),
+    R = xa_acr_st_rewrite_program(),
+    Cv = al_car(R),
+    Stats = al_cdr(R),
+    xa_acr_st_cfg_cases(),
     xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).
 

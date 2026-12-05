@@ -1,0 +1,1548 @@
+// [Alien pure view (rust) | 89 fns, 4 structs | 10 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+pub mod acr_tls_msg {
+    // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
+
+    use acr_net::*;
+
+    use acr_tls_crypto::*;
+
+    use acr_tls_asn1::*;
+
+    /// Format a decimal length or HTTP status on the wire.
+    pub fn number_to_string(n: i64) -> String {
+        n.to_string()
+    }
+
+    /// Record tuple preserves the exact transmitted header for AEAD additional data.
+    pub type TLSRecord = (i64, String, String);
+
+    /// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+    /// 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
+    pub struct TLSMeta {
+        pub update_owed: bool,
+        pub cipher: i64,
+        pub alpn: String,
+        pub peer_cert: String,
+    }
+
+    pub fn make_tlsmeta(update_owed: bool, cipher: i64, alpn: String, peer_cert: String) -> TLSMeta {
+        TLSMeta { update_owed, cipher, alpn, peer_cert }
+    }
+
+    /// Client handshake profile: SNI, optional Ed25519 pin, CA bundle and whether it is enforced, offered
+    /// suites in preference order, offered ALPN protocols, and the optional mTLS chain and signing key.
+    pub struct TLSClientCfg {
+        pub sni: String,
+        pub pin: String,
+        pub ca_pem: String,
+        pub require_ca: bool,
+        pub ciphers: Vec<i64>,
+        pub alpn: Vec<String>,
+        pub cert_chain: Vec<String>,
+        pub key: String,
+        pub key_kind: Symbol,
+    }
+
+    pub fn make_tlsclientcfg(sni: String, pin: String, ca_pem: String, require_ca: bool, ciphers: Vec<i64>, alpn: Vec<String>, cert_chain: Vec<String>, key: String, key_kind: Symbol) -> TLSClientCfg {
+        TLSClientCfg { sni, pin, ca_pem, require_ca, ciphers, alpn, cert_chain, key, key_kind }
+    }
+
+    /// Parsed ClientHello: X25519 share ("" asks for a retry), legacy session ID, supported offered suites in
+    /// client order, offered ALPN protocols, and the raw signature_algorithms extension.
+    pub type TLSHello = (String, String, Vec<i64>, Vec<String>, String);
+
+    /// One reassembled handshake message, unconsumed data, and the next record sequence number.
+    pub type TLSHandshake = (String, String, Word64);
+
+    /// Post-handshake reassembly result: complete messages, held fragments, bytes held, full length or -1.
+    pub type TLSPostHs = (Vec<String>, Vec<String>, i64, i64);
+
+    /// Build one record header, shared by framing and AEAD.
+    pub fn tls_header(ct: i64, n: i64) -> String {
+        concat(bytes_byte(ct), bytes_byte(3), bytes_byte(3), bytes_u16_be(n))
+    }
+
+    /// Write a bounded nonempty TLSPlaintext record.
+    // !caps: !io
+    pub fn tls_write_record(fd: i64, ct: i64, body: String) -> Option<i64> {
+        if ((body.len() == 0) || (body.len() > 16384)) {
+            None
+        } else {
+            acr_tcp_write(fd, concat(tls_header(ct, body.len()), body), 10000)
+        }
+    }
+
+    /// Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
+    pub fn tls_seq_ok(seq: Word64) -> bool {
+        (!((word64_hi(seq) == 4294967295) && (word64_lo(seq) == 4294967295)))
+    }
+
+    /// Advance one record after checking the sequence is not exhausted.
+    pub fn tls_seq_next(seq: Word64) -> Word64 {
+        word64_add(seq, make_word64(0, 1))
+    }
+
+    /// The first record at each encryption level uses the all-zero sequence number.
+    pub fn tls_seq_zero() -> Word64 {
+        make_word64(0, 0)
+    }
+
+    /// XOR the 96-bit IV with four zero bytes followed by the network-order sequence number.
+    pub fn tls_nonce(iv: String, seq: Word64) -> String {
+        bytes_xor(iv, concat(bytes_u32(0), word64_be(seq)))
+    }
+
+    /// Convert a caller timeout into an absolute sys-time-ns deadline (-1 waits forever, capped at one day).
+    // !caps: !io
+    pub fn tls_deadline(timeout_ms: i64) -> i64 {
+        if (timeout_ms < 0) {
+            -1
+        } else {
+            al_wrap((sys_time_ns() + al_wrap(((if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) * 1000000))))
+        }
+    }
+
+    /// Milliseconds left before deadline for one socket wait: -1 forever, 0 once expired (a non-blocking
+    /// attempt that only consumes bytes already received), otherwise at least 1.
+    // !caps: !io
+    pub fn tls_ms_left(deadline: i64) -> i64 {
+        if (deadline < 0) {
+            -1
+        } else {
+            let left = al_wrap((deadline - sys_time_ns()));
+            if (left <= 0) {
+                0
+            } else {
+                al_wrap((al_wrap(al_div(left, 1000000)) + 1))
+            }
+        }
+    }
+
+    /// Collect exact bytes without repeatedly copying partial reads. Every wait shares one deadline, so a
+    /// peer that trickles bytes cannot keep the read alive past it.
+    // local
+    // !caps: !io
+    fn tcp_read_exact_loop(fd: i64, remaining: i64, deadline: i64, acc: Vec<String>) -> Option<String> {
+        if (remaining <= 0) {
+            bytes_concat(reverse(acc))
+        } else {
+            let chunk = acr_tcp_read(fd, remaining, tls_ms_left(deadline));
+            if (chunk.is_none() || (chunk == "")) {
+                None
+            } else {
+                tcp_read_exact_loop(fd, al_wrap((remaining - chunk.len())), deadline, cons(chunk, acc))
+            }
+        }
+    }
+
+    /// Check the framing bounds before allocating or reading an untrusted record body.
+    pub fn tls_record_header_ok(hdr: String) -> bool {
+        if (!(hdr.len() == 5)) {
+            None
+        } else {
+            let ct = al_at(hdr, 0);
+            let n = u16_be_at(hdr, 3);
+            if (ct == 20) {
+                (n == 1)
+            } else if (ct == 21) {
+                (n == 2)
+            } else if (ct == 22) {
+                ((n > 0) && (n <= 16384))
+            } else if (ct == 23) {
+                ((u16_be_at(hdr, 1) == 771) && ((n >= 17) && (n <= 16640)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Read exactly one bounded record before deadline, retaining the original five header bytes.
+    // !caps: !io
+    pub fn tls_read_record(fd: i64, deadline: i64) -> Option<TLSRecord> {
+        let hdr = tcp_read_exact_loop(fd, 5, deadline, None);
+        if (hdr.is_none() || (!al_truthy(&(tls_record_header_ok(hdr))))) {
+            None
+        } else {
+            let body = tcp_read_exact_loop(fd, u16_be_at(hdr, 3), deadline, None);
+            if body.is_none() {
+                None
+            } else {
+                vec![al_at(hdr, 0), hdr, body]
+            }
+        }
+    }
+
+    /// Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
+    pub fn tls_strip_inner(inner: String, i: i64) -> Option<(i64, String)> {
+        if (i < 0) {
+            None
+        } else {
+            let ct = al_at(inner, i);
+            if (ct == 0) {
+                tls_strip_inner(inner, al_wrap((i - 1)))
+            } else if ((i > 16384) || ((!(ct == 23)) && (i == 0))) {
+                None
+            } else if ((ct == 21) || (ct == 22) || (ct == 23)) {
+                cons(ct, (&inner[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only.
+    pub fn tls_dummy_ccs(rec: TLSRecord) -> bool {
+        ((al_at(rec, 0) == 20) && (al_at(al_at(rec, 2), 0) == 1))
+    }
+
+    /// Match a handshake type against an expectation; 1311 admits CertificateRequest (13) or Certificate (11).
+    pub fn tls_hs_type_ok(got: i64, want: i64) -> bool {
+        ((got == want) || ((want == 1311) && ((got == 13) || (got == 11))))
+    }
+
+    /// Bound an outgoing record to at most 16 KiB of source bytes.
+    pub fn tls_chunk_end(data: String, off: i64) -> i64 {
+        let end = al_wrap((off + 16384));
+        if (end < data.len()) {
+            end
+        } else {
+            data.len()
+        }
+    }
+
+    /// Close an unsuccessful handshake exactly once and return failure to its owner.
+    // !caps: !io
+    pub fn tls_abort<R>(fd: i64) -> Option<R> {
+        acr_tcp_close(fd);
+        None
+    }
+
+    /// Encode u16 identifiers in order.
+    // local
+    fn tls_u16_list(ids: Vec<i64>, acc: Vec<String>) -> String {
+        if ids.is_none() {
+            bytes_concat(reverse(acc))
+        } else {
+            tls_u16_list(tail(ids), cons(bytes_u16_be(head(ids)), acc))
+        }
+    }
+
+    /// A comma-separated ALPN option is "" (no ALPN) or names of 1..255 bytes with no empty entries.
+    pub fn tls_alpn_csv_ok(s: String, off: i64) -> bool {
+        if (s.len() == 0) {
+            true
+        } else {
+            {
+                let comma = bytes_find_byte(s, off, 44);
+                let stop = (if (comma < 0) { s.len() } else { comma });
+                let n = al_wrap((stop - off));
+                if (n > 0) {
+                    if (n <= 255) {
+                        (if (comma < 0) { true } else { tls_alpn_csv_ok(s, al_wrap((comma + 1))) })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Split a validated comma-separated ALPN option into protocol names in order.
+    pub fn tls_alpn_csv(s: String, off: i64, acc: Vec<String>) -> Vec<String> {
+        if (s.len() == 0) {
+            None
+        } else {
+            let comma = bytes_find_byte(s, off, 44);
+            if (comma < 0) {
+                reverse(cons((&s[off..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+            } else {
+                tls_alpn_csv(s, al_wrap((comma + 1)), cons((&s[off..comma] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+            }
+        }
+    }
+
+    /// RFC 7301 ProtocolNameList body: each name as a u8 length and its bytes.
+    pub fn tls_alpn_wire(names: Vec<String>, acc: Vec<String>) -> String {
+        if names.is_none() {
+            bytes_concat(reverse(acc))
+        } else {
+            tls_alpn_wire(tail(names), cons(concat(bytes_byte(head(names).len()), head(names)), acc))
+        }
+    }
+
+    /// The application_layer_protocol_negotiation extension (type 16) for names, or "" when names is empty.
+    // local
+    fn tls_alpn_ext(names: Vec<String>) -> String {
+        if names.is_none() {
+            ""
+        } else {
+            let body = tls_alpn_wire(names, None);
+            concat(bytes_u16_be(16), bytes_u16_be(al_wrap((2 + body.len()))), bytes_u16_be(body.len()), body)
+        }
+    }
+
+    /// Decode ProtocolNameList entries in s[off..end); nil when a name is empty or overruns the vector.
+    // local
+    fn tls_alpn_names(s: String, off: i64, end: i64, acc: Vec<String>) -> Option<Vec<String>> {
+        if (off == end) {
+            reverse(acc)
+        } else {
+            let n = al_at(s, off);
+            let next = al_wrap((al_wrap((off + 1)) + n));
+            if ((n == 0) || (next > end)) {
+                None
+            } else {
+                tls_alpn_names(s, next, end, cons(
+                    (&s[al_wrap((off + 1))..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    acc
+                ))
+            }
+        }
+    }
+
+    /// Decode an ALPN extension body: a u16-length vector covering the body with at least one name, else nil.
+    pub fn tls_alpn_parse(body: String) -> Option<Vec<String>> {
+        let n = body.len();
+        if ((n < 3) || (!(u16_be_at(body, 0) == al_wrap((n - 2))))) {
+            None
+        } else {
+            tls_alpn_names(body, 2, n, None)
+        }
+    }
+
+    /// Exact string membership.
+    // local
+    fn str_member(x: String, xs: Vec<String>) -> bool {
+        if (!xs.is_none()) {
+            (if (x == head(xs)) { true } else { str_member(x, tail(xs)) })
+        } else {
+            None
+        }
+    }
+
+    /// RFC 7301 server selection: the first server protocol the client also offered, else "".
+    pub fn tls_alpn_select(server: Vec<String>, client: Vec<String>) -> String {
+        if server.is_none() {
+            ""
+        } else if al_truthy(&(str_member(head(server), client))) {
+            head(server)
+        } else {
+            tls_alpn_select(tail(server), client)
+        }
+    }
+
+    /// Build ClientHello offering ciphers in preference order and ALPN names, omitting RFC 6066 SNI for
+    /// empty or IP-literal hosts.
+    pub fn tls_build_client_hello(random: String, pub_key: String, sni_host: String, cipher_ids: Vec<i64>, alpn: Vec<String>) -> String {
+        let ciphers = concat(bytes_u16_be(al_wrap((2 * cipher_ids.len()))), tls_u16_list(cipher_ids, None));
+        let comp = concat(bytes_byte(1), bytes_byte(0));
+        let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(3), bytes_byte(2), bytes_byte(3), bytes_byte(4));
+        let ext_grp = concat(bytes_u16_be(10), bytes_u16_be(4), bytes_u16_be(2), bytes_u16_be(29));
+        let ext_sig = concat(bytes_u16_be(13), bytes_u16_be(8), bytes_u16_be(6), bytes_byte(8), bytes_byte(7), bytes_byte(4), bytes_byte(3), bytes_byte(8), bytes_byte(4));
+        let ke = concat(bytes_u16_be(29), bytes_u16_be(32), pub_key);
+        let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(al_wrap((2 + ke.len()))), bytes_u16_be(ke.len()), ke);
+        let ext_sni = if ((sni_host.len() == 0) || al_truthy(&(hostname_ip_literal(sni_host)))) {
+            ""
+        } else {
+            {
+                let sni_e = concat(bytes_byte(0), bytes_u16_be(sni_host.len()), sni_host);
+                concat(bytes_u16_be(0), bytes_u16_be(al_wrap((2 + sni_e.len()))), bytes_u16_be(sni_e.len()), sni_e)
+            }
+        };
+        let exts = concat(ext_sni, ext_ver, ext_grp, ext_sig, ext_ks, tls_alpn_ext(alpn));
+        let ch_body = concat(bytes_byte(3), bytes_byte(3), random, bytes_byte(0), ciphers, comp, bytes_u16_be(exts.len()), exts);
+        concat(bytes_byte(1), bytes_u24_be(ch_body.len()), ch_body)
+    }
+
+    /// Build ServerHello selecting cipher.
+    pub fn tls_build_server_hello(random: String, pub_key: String, session_id: String, cipher: i64) -> String {
+        let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_byte(3), bytes_byte(4));
+        let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(36), bytes_u16_be(29), bytes_u16_be(32), pub_key);
+        let exts = concat(ext_ver, ext_ks);
+        let sh_body = concat(bytes_byte(3), bytes_byte(3), random, bytes_byte(session_id.len()), session_id, bytes_u16_be(cipher), bytes_byte(0), bytes_u16_be(exts.len()), exts);
+        concat(bytes_byte(2), bytes_u24_be(sh_body.len()), sh_body)
+    }
+
+    /// Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
+    // local
+    fn tls_extensions(s: String, off: i64, end: i64, out: HashMap<i64, String>) -> Option<HashMap<i64, String>> {
+        if (off == end) {
+            out
+        } else if (al_wrap((off + 4)) > end) {
+            None
+        } else {
+            let tag = u16_be_at(s, off);
+            let start = al_wrap((off + 4));
+            let next = al_wrap((start + u16_be_at(s, al_wrap((off + 2)))));
+            if ((next > end) || out.contains_key(tag)) {
+                None
+            } else {
+                tls_extensions(s, next, end, map_put(out, tag, (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+            }
+        }
+    }
+
+    /// Read the extension vector only when it consumes the remainder of the enclosing message.
+    pub fn tls_ext_at(s: String, off: i64) -> Option<HashMap<i64, String>> {
+        let start = al_wrap((off + 2));
+        if ((start > s.len()) || (!(u16_be_at(s, off) == al_wrap((s.len() - start))))) {
+            None
+        } else {
+            tls_extensions(s, start, s.len(), HashMap::new())
+        }
+    }
+
+    /// Scan aligned big-endian identifiers in a vector that has already been bounds checked.
+    // local
+    fn tls_u16_member(s: String, off: i64, end: i64, code: i64) -> bool {
+        if (off < end) {
+            if (u16_be_at(s, off) == code) {
+                true
+            } else {
+                tls_u16_member(s, al_wrap((off + 2)), end, code)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Validate a one- or two-byte length prefixed vector of identifiers and check membership.
+    pub fn tls_id_offered(wire: String, prefix: i64, id: i64) -> bool {
+        let n = wire.len();
+        if (n >= al_wrap((prefix + 2))) {
+            if ((al_wrap((n - prefix)) & 1) == 0) {
+                if ((if (prefix == 1) { al_at(wire, 0) } else { u16_be_at(wire, 0) }) == al_wrap((n - prefix))) {
+                    tls_u16_member(wire, prefix, n, id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Select a correctly sized X25519 share only after validating the entire key_share vector.
+    /// A well-formed vector without an X25519 entry yields "", which the server answers with HelloRetryRequest.
+    // local
+    fn tls_ch_share(s: String, off: i64, pub_: String, seen: HashMap<i64, bool>) -> Option<String> {
+        let end = s.len();
+        let start = al_wrap((off + 4));
+        if (off == end) {
+            pub_
+        } else if (start > end) {
+            None
+        } else {
+            let group = u16_be_at(s, off);
+            let n = u16_be_at(s, al_wrap((off + 2)));
+            let next = al_wrap((start + n));
+            if ((next > end) || (n == 0) || seen.contains_key(group) || ((group == 29) && (!(n == 32)))) {
+                None
+            } else {
+                tls_ch_share(s, next, if (group == 29) {
+                    (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                } else {
+                    pub_
+                }, map_put(seen, group, true))
+            }
+        }
+    }
+
+    /// Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
+    // local
+    fn tls_supported_suites(s: String, off: i64, end: i64, acc: Vec<i64>) -> Vec<i64> {
+        if (off >= end) {
+            reverse(acc)
+        } else {
+            let id = u16_be_at(s, off);
+            tls_supported_suites(s, al_wrap((off + 2)), end, if (((id == 4865) || (id == 4867)) && (!(al_truthy(&(i64_member(id, acc)))))) {
+                cons(id, acc)
+            } else {
+                acc
+            })
+        }
+    }
+
+    /// Fixnum membership.
+    pub fn i64_member(x: i64, xs: Vec<i64>) -> bool {
+        if (!xs.is_none()) {
+            (if (x == head(xs)) { true } else { i64_member(x, tail(xs)) })
+        } else {
+            None
+        }
+    }
+
+    /// Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
+    /// The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
+    /// A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
+    /// vector, rejects the hello; the caller checks the offered schemes against its key.
+    pub fn tls_parse_client_hello(ch: String) -> Option<TLSHello> {
+        if ((ch.len() < 45) || (!(u16_be_at(ch, 4) == 771))) {
+            None
+        } else {
+            let sid_len = al_at(ch, 38);
+            let off = al_wrap((39 + sid_len));
+            let cs_start = al_wrap((off + 2));
+            if ((sid_len > 32) || (cs_start > ch.len())) {
+                None
+            } else {
+                let cs_len = u16_be_at(ch, off);
+                let cm = al_wrap((cs_start + cs_len));
+                let suites = (if (cm > ch.len()) { None } else { tls_supported_suites(ch, cs_start, cm, None) });
+                if ((cs_len < 2) ||
+                    ((cs_len & 1) == 1) ||
+                    (al_wrap((cm + 4)) > ch.len()) ||
+                    suites.is_none() ||
+                    (!(u16_be_at(ch, cm) == 256))) {
+                    None
+                } else {
+                    let ext = tls_ext_at(ch, al_wrap((cm + 2)));
+                    if (ext.is_none() ||
+                        (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 43, ""), 1, 772))))) ||
+                        (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 10, ""), 2, 29))))) ||
+                        (!(al_truthy(&(tls_sigalgs_ok(al_map_get_or(ext, 13, ""))))))) {
+                        None
+                    } else {
+                        let shares = al_map_get_or(ext, 51, "");
+                        let pub_ = if ((shares.len() >= 2) && (u16_be_at(shares, 0) == al_wrap((shares.len() - 2)))) {
+                            tls_ch_share(shares, 2, "", HashMap::new())
+                        } else {
+                            None
+                        };
+                        let alpn = (if ext.contains_key(16) { tls_alpn_parse(ext.get(16)) } else { None });
+                        if (pub_.is_none() || (ext.contains_key(16) && alpn.is_none())) {
+                            None
+                        } else {
+                            vec![
+                                pub_,
+                                (&ch[39..off] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                suites,
+                                alpn,
+                                ext.get(13)
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A signature_algorithms body: a u16-length vector of at least one u16 scheme covering the body.
+    // local
+    fn tls_sigalgs_ok(body: String) -> bool {
+        let n = body.len();
+        ((n >= 4) && (((n & 1) == 0) && (u16_be_at(body, 0) == al_wrap((n - 2)))))
+    }
+
+    /// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
+    pub fn tls_key_scheme(kind: Symbol) -> i64 {
+        if al_eq(kind, sym("p256")) {
+            1027
+        } else {
+            2055
+        }
+    }
+
+    /// RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
+    pub fn tls_hrr_random() -> String {
+        bytes_concat(
+            vec![
+                bytes_byte(207),
+                bytes_byte(33),
+                bytes_byte(173),
+                bytes_byte(116),
+                bytes_byte(229),
+                bytes_byte(154),
+                bytes_byte(97),
+                bytes_byte(17),
+                bytes_byte(190),
+                bytes_byte(29),
+                bytes_byte(140),
+                bytes_byte(2),
+                bytes_byte(30),
+                bytes_byte(101),
+                bytes_byte(184),
+                bytes_byte(145),
+                bytes_byte(194),
+                bytes_byte(162),
+                bytes_byte(17),
+                bytes_byte(22),
+                bytes_byte(122),
+                bytes_byte(187),
+                bytes_byte(140),
+                bytes_byte(94),
+                bytes_byte(7),
+                bytes_byte(158),
+                bytes_byte(9),
+                bytes_byte(226),
+                bytes_byte(200),
+                bytes_byte(168),
+                bytes_byte(51),
+                bytes_byte(156)
+            ]
+        )
+    }
+
+    /// Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
+    /// Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
+    /// The suite is the one the ServerHello will repeat.
+    pub fn tls_build_hrr(session_id: String, cipher: i64) -> String {
+        let exts = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_u16_be(772), bytes_u16_be(51), bytes_u16_be(2), bytes_u16_be(29));
+        let body = concat(bytes_u16_be(771), tls_hrr_random(), bytes_byte(session_id.len()), session_id, bytes_u16_be(cipher), bytes_byte(0), bytes_u16_be(exts.len()), exts);
+        concat(bytes_byte(2), bytes_u24_be(body.len()), body)
+    }
+
+    /// Reject ServerHello randoms carrying the HelloRetryRequest magic or TLS 1.2/1.1 downgrade sentinels.
+    // local
+    fn tls_sh_random_ok(sh: String) -> bool {
+        let rand = (&sh[6..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let tail8 = (&sh[30..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        (
+            (!(rand == tls_hrr_random())) &&
+            (
+                (!(tail8 == concat("DOWNGRD", bytes_byte(1)))) &&
+                (!(tail8 == concat("DOWNGRD", bytes_byte(0))))
+            )
+        )
+    }
+
+    /// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+    /// an empty legacy session ID. Returns (cons suite server-share).
+    pub fn tls_parse_server_hello(sh: String, offered: Vec<i64>) -> Option<(i64, String)> {
+        if ((sh.len() < 44) ||
+            (!(u16_be_at(sh, 4) == 771)) ||
+            (!(al_at(sh, 38) == 0)) ||
+            (!(al_truthy(&(i64_member(u16_be_at(sh, 39), offered))))) ||
+            (!(al_at(sh, 41) == 0)) ||
+            (!al_truthy(&(tls_sh_random_ok(sh))))) {
+            None
+        } else {
+            let ext = tls_ext_at(sh, 42);
+            if (ext.is_none() || (!(ext.len() == 2)) || (!(al_map_get_or(ext, 43, "") == bytes_u16_be(772)))) {
+                None
+            } else {
+                let share = al_map_get_or(ext, 51, "");
+                if ((share.len() == 36) && (u16_be_at(share, 0) == 29) && (u16_be_at(share, 2) == 32)) {
+                    cons(
+                        u16_be_at(sh, 39),
+                        (&share[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Pack four big-endian 32-bit words, for fixed test vectors.
+    pub fn be_words(a: i64, b: i64, c: i64, d: i64) -> String {
+        concat(bytes_u32_be(a), bytes_u32_be(b), bytes_u32_be(c), bytes_u32_be(d))
+    }
+
+    /// Client-side negotiation guards: EncryptedExtensions may only select one offered ALPN protocol, the
+    /// ServerHello suite must be one this client offered, and CertificateRequest/empty Certificate framing.
+    pub fn tls_negotiation_self_check() -> bool {
+        let h2 = tls_alpn_ext(vec!["h2"]);
+        let h2_body = (&h2[4..h2.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let two = tls_alpn_ext(vec!["h2", "http/1.1"]);
+        let two_body = (&two[4..two.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let sh = tls_build_server_hello(zero_bytes(32), zero_bytes(32), "", 4865);
+        let cr = tls_build_cert_request();
+        if (tls_ee_alpn(HashMap::new(), None) == "") {
+            if (tls_ee_alpn(HashMap::new(), vec!["h2"]) == "") {
+                if (tls_ee_alpn(HashMap::from([(16, h2_body)]), vec!["http/1.1", "h2"]) == "h2") {
+                    if (tls_ee_alpn(HashMap::from([(16, h2_body)]), vec!["http/1.1"])).is_none() {
+                        if (tls_ee_alpn(HashMap::from([(16, h2_body)]), None)).is_none() {
+                            if (tls_ee_alpn(HashMap::from([(16, two_body)]), vec!["h2", "http/1.1"])).is_none() {
+                                if (tls_ee_alpn(HashMap::from([(5, "")]), None)).is_none() {
+                                    if (!(tls_parse_server_hello(sh, vec![4867, 4865])).is_none()) {
+                                        if (tls_parse_server_hello(sh, vec![4867])).is_none() {
+                                            if (tls_parse_cert_request(cr) == (&cr[11..cr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
+                                                if (tls_parse_cert_request(concat((&cr[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(1), (&cr[5..cr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))).is_none() {
+                                                    if (tls_parse_cert_request(concat(bytes_byte(13), bytes_u24_be(3), bytes_byte(0), bytes_u16_be(0)))).is_none() {
+                                                        if al_truthy(&(tls_empty_cert_msg(tls_build_cert(None)))) {
+                                                            (!al_truthy(&(tls_empty_cert_msg(tls_build_cert(vec!["x"])))))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Frame one Certificate message around a fixed leaf DER and the given CertificateEntry extension vector.
+    // local
+    fn tls_cert_msg_fixture(der: String, ext: String) -> String {
+        let entry = concat(bytes_u24_be(der.len()), der, bytes_u16_be(ext.len()), ext);
+        let body = concat(bytes_byte(0), bytes_u24_be(entry.len()), entry);
+        concat(bytes_byte(11), bytes_u24_be(body.len()), body)
+    }
+
+    /// A Certificate entry may not carry extensions this client never requested; an empty vector is accepted.
+    pub fn tls_cert_msg_self_check() -> bool {
+        let der = concat(bytes_byte(48), bytes_byte(1), bytes_byte(0));
+        (
+            (tls_extract_leaf_cert(tls_cert_msg_fixture(der, "")) == der) &&
+            (
+                (tls_extract_leaf_cert(tls_cert_msg_fixture(der, concat(bytes_u16_be(18), bytes_u16_be(0))))).is_none() &&
+                (tls_extract_cert_chain(tls_cert_msg_fixture(der, concat(bytes_u16_be(5), bytes_u16_be(0))))).is_none()
+            )
+        )
+    }
+
+    /// Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
+    pub fn tls_build_ee(alpn: String) -> String {
+        let exts = (if (alpn == "") { "" } else { tls_alpn_ext(vec![alpn]) });
+        let body = concat(bytes_u16_be(exts.len()), exts);
+        concat(bytes_byte(8), bytes_u24_be(body.len()), body)
+    }
+
+    /// CertificateEntry list for a leaf-first DER chain, each with an empty extension vector.
+    // local
+    fn tls_cert_entries(ders: Vec<String>, acc: Vec<String>) -> String {
+        if ders.is_none() {
+            bytes_concat(reverse(acc))
+        } else {
+            tls_cert_entries(tail(ders), cons(concat(bytes_u24_be(head(ders).len()), head(ders), bytes_u16_be(0)), acc))
+        }
+    }
+
+    /// Build a Certificate message with an empty request context; an empty chain is the mTLS "no certificate".
+    pub fn tls_build_cert(ders: Vec<String>) -> String {
+        let entries = tls_cert_entries(ders, None);
+        let clist = concat(bytes_byte(0), bytes_u24_be(entries.len()), entries);
+        concat(bytes_byte(11), bytes_u24_be(clist.len()), clist)
+    }
+
+    /// CertificateRequest with an empty context and the schemes this server verifies: ed25519,
+    /// ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+    pub fn tls_build_cert_request() -> String {
+        let algs = concat(bytes_u16_be(6), bytes_u16_be(2055), bytes_u16_be(1027), bytes_u16_be(2052));
+        let exts = concat(bytes_u16_be(13), bytes_u16_be(algs.len()), algs);
+        let body = concat(bytes_byte(0), bytes_u16_be(exts.len()), exts);
+        concat(bytes_byte(13), bytes_u24_be(body.len()), body)
+    }
+
+    /// Build Finished message.
+    pub fn tls_build_finished(base_key: String, th: String) -> String {
+        let verify = tls13_finished_verify(base_key, th);
+        concat(bytes_byte(20), bytes_u24_be(verify.len()), verify)
+    }
+
+    /// Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
+    pub fn tls_client_cfg(sni: String, pin: String, ca_pem: String, require_ca: bool) -> TLSClientCfg {
+        make_tlsclientcfg(sni, pin, ca_pem, require_ca, vec![4867, 4865], None, None, "", sym("none"))
+    }
+
+    /// Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
+    pub fn tls_opt_ms(opts: HashMap<Symbol, String>, key: Symbol, default: i64) -> i64 {
+        let s = al_map_get_or(opts, key, "");
+        if (s.len() == 0) {
+            default
+        } else if ((s.len() > 9) || (!(al_truthy(&(http_digits_ok(s, 0)))))) {
+            -2
+        } else {
+            decimal_at(s, 0, 0)
+        }
+    }
+
+    /// Read a PEM option that is inline text (contains "-----BEGIN ") or else a file path; "" stays "".
+    // local
+    // !caps: !fs-ro
+    fn tls_load_pem_argument(pem_or_path: String) -> String {
+        if (pem_or_path.len() == 0) {
+            ""
+        } else if (string_find(pem_or_path, "-----BEGIN ", 0) >= 0) {
+            pem_or_path
+        } else {
+            read_file(pem_or_path)
+        }
+    }
+
+    /// Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
+    pub fn tls_client_suites(s: String) -> Option<Vec<i64>> {
+        if (s == "") {
+            vec![4867, 4865]
+        } else if (s == "aes128gcm") {
+            vec![4865]
+        } else if (s == "chacha20") {
+            vec![4867]
+        } else {
+            None
+        }
+    }
+
+    /// Server suite option: 0 follows the client's order, else the only permitted suite; -1 if unknown.
+    pub fn tls_server_suite(s: String) -> i64 {
+        if (s == "") {
+            0
+        } else if (s == "aes128gcm") {
+            4865
+        } else if (s == "chacha20") {
+            4867
+        } else {
+            -1
+        }
+    }
+
+    /// Client mTLS identity from options as (cons (cons kind key) chain): 'client-cert-pem / 'client-key-pem
+    /// (PEM text or paths), or raw 'client-cert-der / 'client-key / 'client-key-kind. Kind 'none means no
+    /// identity is configured; nil means it is incomplete, unparsable or holds an out-of-range key.
+    // !caps: !fs-ro
+    pub fn tls_client_identity(opts: HashMap<Symbol, String>) -> Option<((Symbol, String), Vec<String>)> {
+        let cert_pem = tls_load_pem_argument(al_map_get_or(opts, sym("client-cert-pem"), ""));
+        let key_pem = tls_load_pem_argument(al_map_get_or(opts, sym("client-key-pem"), ""));
+        let cert_der = al_map_get_or(opts, sym("client-cert-der"), "");
+        let raw_key = al_map_get_or(opts, sym("client-key"), "");
+        let kind_s = al_map_get_or(opts, sym("client-key-kind"), "");
+        let chain = if (cert_pem == "") {
+            (if (cert_der == "") { None } else { vec![cert_der] })
+        } else {
+            pem_parse_certs(cert_pem)
+        };
+        let key = (if (!(key_pem == "")) { pem_parse_ec_key(key_pem) } else { (if (raw_key == "") { None } else { (if (kind_s == "p256") { cons(sym("p256"), raw_key) } else { (if ((kind_s == "") || (kind_s == "ed25519")) { cons(sym("ed25519"), raw_key) } else { None }) }) }) });
+        if (chain.is_none() && (key_pem == "") && (raw_key == "")) {
+            cons(cons(sym("none"), ""), None)
+        } else if (chain.is_none() || key.is_none() || (!(tail(key).len() == 32))) {
+            None
+        } else if (al_eq(head(key), sym("p256")) && (!al_truthy(&(p256_scalar_ok(tail(key)))))) {
+            None
+        } else {
+            cons(key, chain)
+        }
+    }
+
+    /// Bind the signature to the RFC 8446 server or client CertificateVerify context and handshake hash.
+    pub fn tls_cv_context(th_hash: String, client: bool) -> String {
+        concat("                                                                ", if al_truthy(&(client)) {
+            "TLS 1.3, client CertificateVerify"
+        } else {
+            "TLS 1.3, server CertificateVerify"
+        }, bytes_byte(0), th_hash)
+    }
+
+    /// Validate EncryptedExtensions for this ClientHello: only the empty SNI acknowledgement, a well-formed
+    /// supported_groups hint and, when ALPN was offered, exactly one offered protocol. Returns the selected
+    /// protocol ("" when none) or nil to reject.
+    pub fn tls_ee_alpn(ext: HashMap<i64, String>, offered: Vec<String>) -> Option<String> {
+        let sni = ext.contains_key(0);
+        let groups = ext.contains_key(10);
+        let alpn = ext.contains_key(16);
+        if ((ext.len() == al_wrap((al_wrap(((if al_truthy(&(sni)) { 1 } else { 0 }) + (if al_truthy(&(groups)) { 1 } else { 0 }))) + (if al_truthy(&(alpn)) { 1 } else { 0 })))) &&
+            ((!al_truthy(&(sni))) || (ext.get(0) == "")) &&
+            ((!al_truthy(&(groups))) ||
+                al_truthy(&({
+                    let ids = ext.get(10);
+                    let n = ids.len();
+                    ((n >= 4) && (((n & 1) == 0) && (u16_be_at(ids, 0) == al_wrap((n - 2)))))
+                })))) {
+            if (!al_truthy(&(alpn))) {
+                ""
+            } else {
+                let names = tls_alpn_parse(ext.get(16));
+                if ((!names.is_none()) && tail(names).is_none() && al_truthy(&(str_member(head(names), offered)))) {
+                    head(names)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Parse an in-handshake CertificateRequest: empty context and a well-formed extension vector holding
+    /// signature_algorithms. Returns that extension body, or nil to reject.
+    pub fn tls_parse_cert_request(msg: String) -> Option<String> {
+        if ((msg.len() < 7) || (!(al_at(msg, 4) == 0))) {
+            None
+        } else {
+            let ext = tls_ext_at(msg, 5);
+            if ((!ext.is_none()) && ext.contains_key(13) && al_truthy(&(tls_sigalgs_ok(ext.get(13))))) {
+                ext.get(13)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+    pub fn tls_finished_ok(msg: String, key: String, th: String) -> bool {
+        if (msg.len() == 36) {
+            bytes_ct_eq(
+                (&msg[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                tls13_finished_verify(key, th)
+            )
+        } else {
+            None
+        }
+    }
+
+    /// A boolean option is set unless absent, "0", "false" or "no".
+    pub fn tls_opt_flag(opts: HashMap<Symbol, String>, key: Symbol) -> bool {
+        let s = al_map_get_or(opts, key, "");
+        (!((s == "") || (s == "0") || (s == "false") || (s == "no")))
+    }
+
+    /// True for the mTLS "no certificate" Certificate: empty context and empty certificate_list.
+    pub fn tls_empty_cert_msg(msg: String) -> bool {
+        ((msg.len() == 8) && ((al_at(msg, 4) == 0) && (u24_be_at(msg, 5) == 0)))
+    }
+
+    /// Most certificates (leaf plus intermediates) an unauthenticated mTLS client may present; this bounds
+    /// path-building work done before any client signature is checked.
+    pub fn tls_max_client_chain() -> i64 {
+        5
+    }
+
+    /// Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+    /// chain of colliding CA candidates cannot drive path building at all.
+    pub fn tls_max_peer_chain() -> i64 {
+        16
+    }
+
+    /// Validate one NewSessionTicket's vectors. This profile intentionally discards tickets.
+    pub fn tls_ticket_ok(msg: String) -> bool {
+        let n = msg.len();
+        if (n >= 17) {
+            {
+                let ticket = al_wrap((13 + al_at(msg, 12)));
+                if (al_wrap((ticket + 2)) <= n) {
+                    {
+                        let size = u16_be_at(msg, ticket);
+                        ((size > 0) && (!(tls_ext_at(msg, al_wrap((al_wrap((ticket + 2)) + size)))).is_none()))
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Split one post-handshake record into complete messages, holding at most one partial message as
+    /// fragments joined once, so reassembly stays linear. Only NewSessionTicket (clients) and 5-byte
+    /// KeyUpdate types are accepted, checked as soon as the 4-byte header is known.
+    pub fn tls_ph_split(body: String, off: i64, pend: Vec<String>, have: i64, want: i64, msgs: Vec<String>, client: bool) -> Option<TLSPostHs> {
+        let n = body.len();
+        if (off == n) {
+            vec![reverse(msgs), pend, have, want]
+        } else if (want < 0) {
+            let take = if (al_wrap((n - off)) < al_wrap((4 - have))) {
+                al_wrap((n - off))
+            } else {
+                al_wrap((4 - have))
+            };
+            let hdr = concat(bytes_concat(reverse(pend)), (&body[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            if (hdr.len() < 4) {
+                vec![reverse(msgs), vec![hdr], hdr.len(), -1]
+            } else {
+                let typ = al_at(hdr, 0);
+                let total = al_wrap((4 + u24_be_at(hdr, 1)));
+                if (((typ == 4) && al_truthy(&(client)) && (total <= 131850)) || ((typ == 24) && (total == 5))) {
+                    tls_ph_split(body, al_wrap((off + take)), vec![hdr], 4, total, msgs, client)
+                } else {
+                    None
+                }
+            }
+        } else {
+            let take = if (al_wrap((n - off)) < al_wrap((want - have))) {
+                al_wrap((n - off))
+            } else {
+                al_wrap((want - have))
+            };
+            let pend_2 = cons(
+                (&body[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                pend
+            );
+            let have_2 = al_wrap((have + take));
+            if (have_2 < want) {
+                vec![reverse(msgs), pend_2, have_2, want]
+            } else {
+                tls_ph_split(body, al_wrap((off + take)), None, 0, -1, cons(bytes_concat(reverse(pend_2)), msgs), client)
+            }
+        }
+    }
+
+    /// Bytes allowed before the blank line ending an HTTP header block (the lib/acr_http.aln default).
+    // local
+    fn https_max_header() -> i64 {
+        65536
+    }
+
+    /// Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum HttpsWorkerMsg {
+        HttpsWorkerUnused,
+    }
+
+    /// Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+    pub type TlsHttpsReaperMsg = AlienVal<(Symbol, Vec<AlienVal<(Symbol, i64, Pid<HttpsWorkerMsg>)>>)>;
+
+    /// Accept until acr-https-stop closes the listener. A zero-byte read reports whether the listener handle is
+    /// still open, so transient accept failures (EMFILE, a full handle table) back off and retry instead of
+    /// silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
+    // !caps: (!io !actors)
+    pub fn acr_https_accept_loop(lfd: i64, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
+        let fd = acr_tcp_accept(lfd, -1);
+        if (!fd.is_none()) {
+            send(reaper, cons(sym("accept"), cons(fd, None)));
+            acr_https_accept_loop(lfd, reaper)
+        } else if (acr_tcp_read(lfd, 0, 0)).is_none() {
+            send(reaper, sym("stop"));
+            true
+        } else {
+            {
+                let __xar_msg = recv_timeout(20); // recv-match
+                match __xar_msg {
+                    None => {
+                        None;
+                    }
+                    Some(__xar_m) => {
+                                        }
+                }
+            }
+            acr_https_accept_loop(lfd, reaper)
+        }
+    }
+
+    /// Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until
+    /// seen) and message length (-1 unknown, -2 without Content-Length, else header end plus Content-Length).
+    pub struct HttpAcc {
+        pub chunks: Vec<String>,
+        pub total: i64,
+        pub tail: String,
+        pub body_start: i64,
+        pub want: i64,
+    }
+
+    pub fn make_httpacc(chunks: Vec<String>, total: i64, tail: String, body_start: i64, want: i64) -> HttpAcc {
+        HttpAcc { chunks, total, tail, body_start, want }
+    }
+
+    /// An empty reader.
+    pub fn http_acc_new() -> HttpAcc {
+        make_httpacc(None, 0, "", -1, -1)
+    }
+
+    /// Offset just past the first CRLFCRLF that ends in data appended at stream offset base, or -1.
+    /// Only the three bytes before data need rescanning, so every byte is searched a bounded number of times.
+    // local
+    fn http_acc_find_end(tail_2: String, data: String, base: i64) -> i64 {
+        let j = string_find(
+            concat(tail_2, (&data[0..(if (data.len() < 3) { data.len() } else { 3 })] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            "\r\n\r\n",
+            0
+        );
+        if (j >= 0) {
+            al_wrap((al_wrap((base - tail_2.len())) + al_wrap((j + 4))))
+        } else {
+            let k = string_find(data, "\r\n\r\n", 0);
+            if (k < 0) {
+                -1
+            } else {
+                al_wrap((base + al_wrap((k + 4))))
+            }
+        }
+    }
+
+    /// The last three stream bytes after appending data.
+    // local
+    fn http_acc_tail(tail_2: String, data: String) -> String {
+        if (data.len() >= 3) {
+            (&data[al_wrap((data.len() - 3))..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            let j = concat(tail_2, data);
+            (&j[(if (j.len() > 3) { al_wrap((j.len() - 3)) } else { 0 })..j.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+
+    /// Join the received chunks once.
+    pub fn http_acc_bytes(a: HttpAcc) -> String {
+        bytes_concat(reverse(httpacc_chunks(a)))
+    }
+
+    /// Append one decrypted chunk in linear time, parsing Content-Length once when the header block ends.
+    /// An empty chunk (a zero-length RFC 8446 Application Data record) leaves the reader unchanged. nil
+    /// rejects an oversized header block or message, or a malformed/duplicate Content-Length or any
+    /// Transfer-Encoding.
+    pub fn http_acc_push(a: HttpAcc, data: String, max_len: i64) -> Option<HttpAcc> {
+        if (data.len() == 0) {
+            a
+        } else {
+            let base = httpacc_total(a);
+            let total = al_wrap((base + data.len()));
+            let chunks = cons(data, httpacc_chunks(a));
+            if (total > max_len) {
+                None
+            } else if (httpacc_body_start(a) >= 0) {
+                make_httpacc(chunks, total, "", httpacc_body_start(a), httpacc_want(a))
+            } else {
+                let bs = http_acc_find_end(httpacc_tail(a), data, base);
+                if (bs < 0) {
+                    if (total > https_max_header()) {
+                        None
+                    } else {
+                        make_httpacc(chunks, total, http_acc_tail(httpacc_tail(a), data), -1, -1)
+                    }
+                } else if (bs > https_max_header()) {
+                    None
+                } else {
+                    let buf = bytes_concat(reverse(chunks));
+                    let cl = parse_http_content_length(buf, 0, bs, -2);
+                    if (cl == -1) {
+                        None
+                    } else if (cl == -2) {
+                        make_httpacc(vec![buf], total, "", bs, -2)
+                    } else if (al_wrap((bs + cl)) > max_len) {
+                        None
+                    } else {
+                        make_httpacc(vec![buf], total, "", bs, al_wrap((bs + cl)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+    // !caps: !e
+    pub fn call_http_handler<R>(handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, data: String) -> HashMap<Symbol, R> {
+        let nl = string_find(data, "\r\n", 0);
+        let line = if (nl < 0) {
+            ""
+        } else {
+            (&data[0..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        let sp1 = bytes_find_byte(line, 0, 32);
+        let sp2 = (if (sp1 < 0) { -1 } else { bytes_find_byte(line, al_wrap((sp1 + 1)), 32) });
+        let method = if (sp1 < 0) {
+            ""
+        } else {
+            (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        let fpath = if (sp2 < 0) {
+            ""
+        } else {
+            (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        let qpos = bytes_find_byte(fpath, 0, 63);
+        let path = if (qpos < 0) {
+            fpath
+        } else {
+            (&fpath[0..qpos] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        let query = if (qpos < 0) {
+            ""
+        } else {
+            (&fpath[al_wrap((qpos + 1))..fpath.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        let start = find_http_body_start(data, 0);
+        let body = if (start < 0) {
+            ""
+        } else {
+            (&data[start..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        handler(HashMap::from([
+            (sym(":method"), method),
+            (sym(":path"), path),
+            (sym(":query"), query),
+            (sym(":body"), body)
+        ]))
+    }
+
+    /// Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
+    // local
+    fn http_value_ok(s: String, i: i64) -> bool {
+        if (i >= s.len()) {
+            true
+        } else {
+            {
+                let c = al_at(s, i);
+                if ((c == 9) || ((c >= 32) && (!(c == 127)))) {
+                    http_value_ok(s, al_wrap((i + 1)))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// True when s[i..) is all ASCII digits.
+    // local
+    fn http_digits_ok(s: String, i: i64) -> bool {
+        if (i >= s.len()) {
+            true
+        } else {
+            if (al_at(s, i) >= 48) {
+                (if (al_at(s, i) <= 57) { http_digits_ok(s, al_wrap((i + 1))) } else { None })
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Standard reason phrases for common codes; other valid codes get a neutral phrase.
+    // local
+    fn http_reason(code: i64) -> String {
+        if (code == 200) {
+            "OK"
+        } else if (code == 201) {
+            "Created"
+        } else if (code == 204) {
+            "No Content"
+        } else if (code == 301) {
+            "Moved Permanently"
+        } else if (code == 302) {
+            "Found"
+        } else if (code == 304) {
+            "Not Modified"
+        } else if (code == 400) {
+            "Bad Request"
+        } else if (code == 401) {
+            "Unauthorized"
+        } else if (code == 403) {
+            "Forbidden"
+        } else if (code == 404) {
+            "Not Found"
+        } else if (code == 405) {
+            "Method Not Allowed"
+        } else if (code == 413) {
+            "Content Too Large"
+        } else if (code == 500) {
+            "Internal Server Error"
+        } else if (code == 503) {
+            "Service Unavailable"
+        } else {
+            "Status"
+        }
+    }
+
+    /// Serialize a validated status line, Content-Type, exact Content-Length and body.
+    // local
+    fn http_resp_wire(code: i64, ct: String, body: String) -> String {
+        concat("HTTP/1.1 ", number_to_string(code), " ", http_reason(code), "\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", number_to_string(body.len()), "\r\n", "Connection: close\r\n\r\n", body)
+    }
+
+    /// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
+    /// that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
+    /// request data can never split the response or inject headers.
+    pub fn build_http_resp<V>(resp: HashMap<Symbol, V>) -> String {
+        let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
+        let body = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
+        let ct = if resp.contains_key(sym(":content-type")) {
+            resp.get(sym(":content-type"))
+        } else {
+            "text/plain"
+        };
+        let code = (if (numberp(status) && (status >= 100) && (status <= 999)) { (status as i64) } else { (if (stringp(status) &&
+            (status.len() == 3) &&
+            al_truthy(&(http_digits_ok(status, 0))) &&
+            (!(al_at(status, 0) == 48))) { (status as i64) } else { -1 }) });
+        if ((code > 0) &&
+            stringp(body) &&
+            stringp(ct) &&
+            (ct.len() > 0) &&
+            al_truthy(&(http_value_ok(ct, 0)))) {
+            http_resp_wire(code, ct, body)
+        } else {
+            http_resp_wire(500, "text/plain", "Internal Server Error")
+        }
+    }
+
+    /// Find the offset after the HTTP header terminator, or -1 when incomplete.
+    pub fn find_http_body_start(resp: String, i: i64) -> i64 {
+        let end = string_find(resp, "\r\n\r\n", i);
+        if (end < 0) {
+            -1
+        } else {
+            al_wrap((end + 4))
+        }
+    }
+
+    /// Accept only trailing spaces/tabs after the decimal header value.
+    // local
+    fn http_ows_only(s: String, i: i64, end: i64) -> bool {
+        if (i == end) {
+            true
+        } else {
+            {
+                let c = al_at(s, i);
+                (if ((c == 32) || (c == 9)) { http_ows_only(s, al_wrap((i + 1)), end) } else { None })
+            }
+        }
+    }
+
+    /// Parse a bounded decimal Content-Length with optional whitespace on either side.
+    // local
+    fn parse_cl_digits(s: String, i: i64, end: i64, acc: i64, seen: bool) -> i64 {
+        if (i >= end) {
+            if al_truthy(&(seen)) {
+                acc
+            } else {
+                -1
+            }
+        } else {
+            let c = al_at(s, i);
+            if ((c >= 48) && (c <= 57)) {
+                if (acc > 419430) {
+                    -1
+                } else {
+                    let v = al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48))));
+                    if (v > 4194304) {
+                        -1
+                    } else {
+                        parse_cl_digits(s, al_wrap((i + 1)), end, v, true)
+                    }
+                }
+            } else if ((c == 32) || (c == 9)) {
+                if al_truthy(&(seen)) {
+                    if al_truthy(&(http_ows_only(s, al_wrap((i + 1)), end))) {
+                        acc
+                    } else {
+                        -1
+                    }
+                } else {
+                    parse_cl_digits(s, al_wrap((i + 1)), end, acc, None)
+                }
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// Case-insensitive prefix check for "content-length:" at s[i..end).
+    // local
+    fn is_cl_header_at(s: String, i: i64, end: i64, pat: String, j: i64) -> bool {
+        if (j >= pat.len()) {
+            true
+        } else if (al_wrap((i + j)) >= end) {
+            None
+        } else {
+            let c = al_at(s, al_wrap((i + j)));
+            let lc = (if ((c >= 65) && (c <= 90)) { al_wrap((c + 32)) } else { c });
+            if (lc == al_at(pat, j)) {
+                is_cl_header_at(s, i, end, pat, al_wrap((j + 1)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Scan ALL HTTP headers for Content-Length / Transfer-Encoding conflicts.
+    /// Returns -2 if absent, -1 if malformed/duplicate Content-Length/Transfer-Encoding present, >=0 exact value.
+    pub fn parse_http_content_length(hdrs: String, i: i64, end: i64, found: i64) -> i64 {
+        if (i >= end) {
+            found
+        } else {
+            let nl0 = bytes_find_byte(hdrs, i, 10);
+            let next_i = (if ((nl0 < 0) || (nl0 >= end)) { end } else { al_wrap((nl0 + 1)) });
+            if al_truthy(&(is_cl_header_at(hdrs, i, end, "transfer-encoding:", 0))) {
+                -1
+            } else if al_truthy(&(is_cl_header_at(hdrs, i, end, "content-length:", 0))) {
+                if (!(found == -2)) {
+                    -1
+                } else {
+                    let v = if ((nl0 < al_wrap((i + 16))) || (!(al_at(hdrs, al_wrap((nl0 - 1))) == 13))) {
+                        -1
+                    } else {
+                        parse_cl_digits(hdrs, al_wrap((i + 15)), al_wrap((nl0 - 1)), 0, None)
+                    };
+                    if (v < 0) {
+                        -1
+                    } else {
+                        parse_http_content_length(hdrs, next_i, end, v)
+                    }
+                }
+            } else {
+                parse_http_content_length(hdrs, next_i, end, found)
+            }
+        }
+    }
+
+    /// Return t if every byte of s[i..n) is printable non-whitespace ASCII (safe for HTTP request line/Host).
+    // local
+    fn https_wire_atom_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else if al_truthy(&({
+            let b = al_at(s, i);
+            ((b <= 32) || (b == 127))
+        })) {
+            None
+        } else {
+            https_wire_atom_loop(s, al_wrap((i + 1)), n)
+        }
+    }
+
+    /// Validate that s is non-empty and free of spaces, CR, LF, NUL, and control bytes.
+    pub fn https_wire_atom_p(s: String) -> bool {
+        (if (s.len() > 0) { https_wire_atom_loop(s, 0, s.len()) } else { None })
+    }
+
+    /// A header terminator split across byte-sized chunks is found once, Content-Length completes the request,
+    /// empty chunks change nothing, oversized or smuggling-shaped headers fail, and CR/LF never reaches a
+    /// request or response line.
+    pub fn https_self_check() -> bool {
+        let a1 = http_acc_push(http_acc_new(), "GET / HTTP/1.1\r\nContent-Length: 3\r", 4194304);
+        let a2 = (if a1.is_none() { None } else { http_acc_push(a1, "\n\r", 4194304) });
+        let a3 = (if a2.is_none() { None } else { http_acc_push(a2, "\nab", 4194304) });
+        let a4 = (if a3.is_none() { None } else { http_acc_push(a3, "c", 4194304) });
+        let a5 = (if a4.is_none() { None } else { http_acc_push(a4, "", 4194304) });
+        let bad_ct = build_http_resp(HashMap::from([
+            (sym(":status"), "200"),
+            (sym(":content-type"), "text/html\r\nSet-Cookie: a=b"),
+            (sym(":body"), "x")
+        ]));
+        let ok = build_http_resp(HashMap::from([(sym(":status"), "404"), (sym(":body"), "none")]));
+        if (!a2.is_none()) {
+            if (httpacc_body_start(a2) < 0) {
+                if (!a3.is_none()) {
+                    if (httpacc_body_start(a3) == 37) {
+                        if (httpacc_want(a3) == 40) {
+                            if (httpacc_total(a3) == 39) {
+                                if (!a4.is_none()) {
+                                    if ((&http_acc_bytes(a4)[0..40] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc") {
+                                        if (!a5.is_none()) {
+                                            if (httpacc_total(a5) == 40) {
+                                                if (httpacc_chunks(a5).len() == httpacc_chunks(a4).len()) {
+                                                    if (http_acc_push(http_acc_new(), zero_bytes(65537), 4194304)).is_none() {
+                                                        if (http_acc_push(http_acc_new(), "POST / HTTP/1.1\r\nContent-Length: 2305843009213693957\r\n\r\n", 4194304)).is_none() {
+                                                            if (http_acc_push(http_acc_new(), "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 4194304)).is_none() {
+                                                                if (string_find(bad_ct, "HTTP/1.1 500 ", 0) == 0) {
+                                                                    if (string_find(bad_ct, "Set-Cookie", 0) < 0) {
+                                                                        if (string_find(ok, "HTTP/1.1 404 Not Found\r\n", 0) == 0) {
+                                                                            if (string_find(
+                                                                                    build_http_resp(HashMap::from([(sym(":status"), "2x0"), (sym(":body"), "")])),
+                                                                                    "HTTP/1.1 500 ",
+                                                                                    0
+                                                                                ) == 0) {
+                                                                                if al_truthy(&(https_wire_atom_p("/ok?x=1"))) {
+                                                                                    (
+                                                                                        (!(al_truthy(&(https_wire_atom_p("/a\r\nX: y"))))) &&
+                                                                                        (!(al_truthy(&(https_wire_atom_p("GE T")))))
+                                                                                    )
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
+    pub fn https_host_header(sni: String) -> String {
+        if ((bytes_find_byte(sni, 0, 58) >= 0) &&
+            (!((sni.len() >= 2) && (al_at(sni, 0) == 91) && (al_at(sni, al_wrap((sni.len() - 1))) == 93)))) {
+            concat("[", sni, "]")
+        } else {
+            sni
+        }
+    }
+
+}
+

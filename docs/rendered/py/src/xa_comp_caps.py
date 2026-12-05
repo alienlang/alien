@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 314 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 315 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5827,4 +5827,21 @@ def xa_rstl_lower_cmod(cmod):
             return cmod
         else:
             return xa_cmod_set_typtbl(cmod, [ft, xa_sb_put(" ?rest_none", True, st0)])
+
+# Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+# and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+# members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+# as code rather than rejected as declaration binders.
+def xa_chk_trait_args(args, rem):
+    if (pairp(args) is None):
+        return rem
+    else:
+        it = head(args)
+        if (pairp(it) and
+            symbolp(head(it)) and
+            al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(it)))))):
+            return xa_chk_trait_args(tail(args), cons(cons(it, True), rem))
+        else:
+            _dok = xa_chk_decl_loop([it])
+            return xa_chk_trait_args(tail(args), rem)
 

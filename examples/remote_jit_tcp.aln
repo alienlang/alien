@@ -33,8 +33,9 @@
 (type PayloadMap (map sym any))
 
 ;; Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-;; The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
-;; integers, and sandbox results that no closed union over the typed scalars could describe.
+;; The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+;; no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+;; integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
 (data JitMsg
   (JitReq (reply-pid JitPid) (reply-port Port) (code (list any)) (fn-name str) (payload PayloadMap))
   (JitResp (tag sym) (worker JitPid) (ans any))
@@ -93,12 +94,14 @@
   (ast-bounded-loop (list (vec form 0)) max-nodes max-depth))
 
 ;; Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
-;; so malformed requests are dropped before reaching the JIT sandbox.
+;; so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+;; a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+;; here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
 (def- valid-req-fields-p (reply-pid reply-port code fn-name) -> bool
   (and (pidp reply-pid)
-       (numberp reply-port)
-       (>= reply-port 1024)
-       (<= reply-port 65535)
+       (fixnump reply-port)
+       (fx>= reply-port 1024)
+       (fx<= reply-port 65535)
        (pairp code)
        (ast-bounded-p code 4096 64)
        (stringp fn-name)

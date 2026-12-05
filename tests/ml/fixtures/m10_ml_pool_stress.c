@@ -1,7 +1,7 @@
 /* tests/ml/fixtures/m10_ml_pool_stress.c -- Unit, race, wakeup, idle-CPU, and shutdown stress harness for RtPool.
  *
  * Build and run from the repo root (tests/ml/m10_ml_pool_stress_test.aln drives native, ASan+UBSan, and TSan):
- *   clang.par -std=c11 -O1 -g -fsanitize=thread -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
+ *   clang -std=c11 -O1 -g -fsanitize=thread -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
  *     -Iext/ml tests/ml/fixtures/m10_ml_pool_stress.c -o /tmp/pool_tsan -pthread -ldl -lm
  *   TSAN_OPTIONS=halt_on_error=1 /tmp/pool_tsan
  */

@@ -142,7 +142,8 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     AmCodeSlot *old = &app->code[app->code_active];
     uint32_t ns_idx = 1U - app->code_active;
     AmCodeSlot *ns = &app->code[ns_idx];
-    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL) return AM_ERR_INVALID;
+    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL ||
+        (opt_vp == NULL && opt_vp_len != 0U)) return AM_ERR_INVALID;
     if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     AmEvHdr vh;
