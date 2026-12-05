@@ -1,0 +1,2772 @@
+;;; lib/exp/graphql.aln -- Zero-dependency pure GraphQL (October 2021) lexer, query and SDL parser, canonical
+;;; printer, static validator, and DoS-hardened depth and cost analyzer
+;;; Usage:
+;;;   (import exp.graphql :as gql)
+;;;   (gql/gql-parse "{ user(id: 4) { name } }")  ; (res/Ok GqlDoc) | (res/Err "graphql: ...")
+;;;   (gql/gql-print doc)                        ; (res/Ok "{\n  user(id: 4) {\n    name\n  }\n}")
+;;;   (gql/gql-validate doc)                     ; nil when valid, else ("graphql: [RuleName] ..." ...)
+;;;   (gql/gql-analyze doc)                      ; (res/Ok GqlAnalysis): expanded depth, fields, aliases, cost
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure, importing only `result`. The lexer and parser follow the October 2021 grammar for executable and
+;;; type system documents, the printer reproduces the graphql-js 16 reference printer byte for byte (keeping `query`
+;;; where a bare `{` would not reparse), and every resource limit (bytes, tokens, bracket nesting, AST nodes, aliases,
+;;; directives per location, cost) is enforced while parsing or analyzing, so hostile input fails fast with
+;;; (res/Err "graphql: ...") instead of raising.
+
+(module exp.graphql
+  (import result :as res)
+  (export GqlDoc gqldoc-p GqlOpts gqlopts-p GqlAnalysis gqlanalysis-p
+          gql-default-opts gql-opts
+          gqlopts-with-max-bytes gqlopts-with-max-tokens gqlopts-with-max-depth gqlopts-with-max-nodes
+          gqlopts-with-max-aliases gqlopts-with-max-directives gqlopts-with-max-complexity
+          gqlopts-max-bytes gqlopts-max-tokens gqlopts-max-depth gqlopts-max-nodes
+          gqlopts-max-aliases gqlopts-max-directives gqlopts-max-complexity
+          gql-parse gql-parse-opts gql-print gql-print-opts gql-print-compact
+          gql-validate gql-validate-opts gql-analyze
+          gqlanalysis-depth gqlanalysis-fields gqlanalysis-aliases gqlanalysis-directives gqlanalysis-complexity
+          gql-operations gql-fragment-names gql-equal? gql-definition-count)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Options and limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in f64 and in JavaScript).
+  (def- sat-cap () -> i64
+    9007199254740991)
+
+  ;; Resource limits; only gql-default-opts, gql-opts and the clamping gqlopts-with-* setters build one.
+  (struct GqlOpts (cap-bytes i64) (cap-tokens i64) (cap-depth i64) (cap-nodes i64) (cap-aliases i64)
+    (cap-dirs i64) (cap-cost i64))
+
+  ;; Defaults: 64 MiB, 200,000 tokens, nesting 128, 200,000 nodes, 1,000 aliases, 200 directives, cost 10,000.
+  (def gql-default-opts () -> GqlOpts
+    (make-gqlopts 67108864 200000 128 200000 1000 200 10000))
+
+  ;; Clamps any value to 0..ceiling without raising: exact integers (BigInts too) saturate, others give 0. Every
+  ;; ceiling is at most 2^53 - 1, so comparing in f64 cannot change the result.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (f64 n)))
+        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
+      0))
+
+  ;; Builds options from seven limits, each clamped to its hard ceiling (64 MiB, 2^24 tokens, nesting 512, 2^25
+  ;; nodes, 2^24 aliases, 65,536 directives, cost 2^53 - 1); never raises.
+  (def (gql-opts a b c d e f g) ((max-bytes a) (max-tokens b) (max-depth c) (max-nodes d) (max-aliases e)
+                                 (max-directives f) (max-complexity g)) -> GqlOpts
+    (make-gqlopts (clamp-limit max-bytes 67108864) (clamp-limit max-tokens 16777216) (clamp-limit max-depth 512)
+      (clamp-limit max-nodes 33554432) (clamp-limit max-aliases 16777216) (clamp-limit max-directives 65536)
+      (clamp-limit max-complexity (sat-cap))))
+
+  ;; Copy of o with the input and output byte cap clamped to 0..64 MiB.
+  (def (gqlopts-with-max-bytes a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-bytes o (clamp-limit n 67108864)))
+
+  ;; Copy of o with the token cap clamped to 0..2^24.
+  (def (gqlopts-with-max-tokens a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-tokens o (clamp-limit n 16777216)))
+
+  ;; Copy of o with the bracket nesting and expanded field depth cap clamped to 0..512.
+  (def (gqlopts-with-max-depth a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-depth o (clamp-limit n 512)))
+
+  ;; Copy of o with the AST node and expanded field cap clamped to 0..2^25.
+  (def (gqlopts-with-max-nodes a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-nodes o (clamp-limit n 33554432)))
+
+  ;; Copy of o with the alias cap (parsed and expanded) clamped to 0..2^24.
+  (def (gqlopts-with-max-aliases a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-aliases o (clamp-limit n 16777216)))
+
+  ;; Copy of o with the directives-per-location cap clamped to 0..65,536.
+  (def (gqlopts-with-max-directives a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-dirs o (clamp-limit n 65536)))
+
+  ;; Copy of o with the static complexity cap clamped to 0..2^53 - 1.
+  (def (gqlopts-with-max-complexity a) ((o GqlOpts) (n a)) -> GqlOpts
+    (gqlopts-with-cap-cost o (clamp-limit n (sat-cap))))
+
+  ;; Byte cap of o for parser input and printer output.
+  (def gqlopts-max-bytes ((o GqlOpts)) -> i64
+    (gqlopts-cap-bytes o))
+
+  ;; Token cap of o (comments and other Ignored text are not tokens).
+  (def gqlopts-max-tokens ((o GqlOpts)) -> i64
+    (gqlopts-cap-tokens o))
+
+  ;; Nesting cap of o: bracket depth while parsing, expanded field depth while validating.
+  (def gqlopts-max-depth ((o GqlOpts)) -> i64
+    (gqlopts-cap-depth o))
+
+  ;; Node cap of o: AST nodes while parsing, expanded fields while validating.
+  (def gqlopts-max-nodes ((o GqlOpts)) -> i64
+    (gqlopts-cap-nodes o))
+
+  ;; Alias cap of o, applied to parsed and to fragment-expanded aliases.
+  (def gqlopts-max-aliases ((o GqlOpts)) -> i64
+    (gqlopts-cap-aliases o))
+
+  ;; Cap on directives at a single location of o.
+  (def gqlopts-max-directives ((o GqlOpts)) -> i64
+    (gqlopts-cap-dirs o))
+
+  ;; Static complexity cap of o.
+  (def gqlopts-max-complexity ((o GqlOpts)) -> i64
+    (gqlopts-cap-cost o))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AST (constructors stay private, so every document comes from the parser)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A named argument or input-object field.
+  (struct GArg (name str) (value GVal))
+
+  ;; Input values; Int and Float keep their exact source spelling, strings their decoded value.
+  (data GVal
+    (VVar (name str)) (VInt (raw str)) (VFloat (raw str)) (VStr (val str) (block bool))
+    (VBool (val bool)) (VNull) (VEnum (name str)) (VList (items (list GVal))) (VObj (fields (list GArg))))
+
+  ;; A directive application.
+  (struct GDir (name str) (args (list GArg)))
+
+  ;; Type references.
+  (data GType (TNamed (name str)) (TList (of GType)) (TNonNull (of GType)))
+
+  ;; Selections; an empty alias or type condition is absent and an empty sub-selection means a leaf field.
+  (data GSel
+    (SField (alias str) (name str) (args (list GArg)) (dirs (list GDir)) (sel (list GSel)))
+    (SSpread (name str) (dirs (list GDir)))
+    (SInline (on str) (dirs (list GDir)) (sel (list GSel))))
+
+  ;; An operation variable definition.
+  (struct GVarDef (name str) (type GType) (default (res/Option GVal)) (dirs (list GDir)))
+
+  ;; Optional description of a type system element.
+  (data GDesc (NoDesc) (Desc (val str) (block bool)))
+
+  ;; An argument or input field definition.
+  (struct GInputVal (desc GDesc) (name str) (type GType) (default (res/Option GVal)) (dirs (list GDir)))
+
+  ;; A field definition of an object or interface type.
+  (struct GFieldDef (desc GDesc) (name str) (args (list GInputVal)) (type GType) (dirs (list GDir)))
+
+  ;; An enum value definition.
+  (struct GEnumVal (desc GDesc) (name str) (dirs (list GDir)))
+
+  ;; A root operation type (0 query, 1 mutation, 2 subscription).
+  (struct GOpType (op i64) (type str))
+
+  ;; Definitions. Operation kinds are 0 query, 1 mutation, 2 subscription; ext marks an `extend` form.
+  (data GDef
+    (DOp (kind i64) (name str) (vars (list GVarDef)) (dirs (list GDir)) (sel (list GSel)))
+    (DFrag (name str) (on str) (dirs (list GDir)) (sel (list GSel)))
+    (DSchema (ext bool) (desc GDesc) (dirs (list GDir)) (ops (list GOpType)))
+    (DScalar (ext bool) (desc GDesc) (name str) (dirs (list GDir)))
+    (DObject (ext bool) (iface bool) (desc GDesc) (name str) (ifaces (list str)) (dirs (list GDir))
+      (fields (list GFieldDef)))
+    (DUnion (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (types (list str)))
+    (DEnum (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (vals (list GEnumVal)))
+    (DInput (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (fields (list GInputVal)))
+    (DDirective (desc GDesc) (name str) (args (list GInputVal)) (repeatable bool) (locs (list str))))
+
+  ;; A parsed document.
+  (struct GqlDoc (defs (list GDef)))
+
+  ;; Number of top-level definitions in doc.
+  (def gql-definition-count ((doc GqlDoc)) -> i64
+    (len (gqldoc-defs doc)))
+
+  ;; Keyword spelling of an operation kind.
+  (def- op-word ((k i64)) -> str
+    (cond ((fx= k 0) "query") ((fx= k 1) "mutation") (t "subscription")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diagnostics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
+  (def- clip ((s str)) -> str
+    (if (fx<= (len s) 64) s (cat (sub s 0 (clip-at s 64)) "...")))
+
+  ;; Backs a cut offset off UTF-8 continuation bytes.
+  (def- clip-at ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (clip-at s (fx- i 1)) i))
+
+  ;; Uppercase hexadecimal digit of a nibble.
+  (def- hex-digit ((d i64)) -> i64
+    (if (fx< d 10) (fx+ d 48) (fx+ d 55)))
+
+  ;; Four uppercase hex digits of v (0..FFFF).
+  (def- hex4-str ((v i64)) -> str
+    (cat (bytes-byte (hex-digit (fxand (fxshr v 12) 15))) (bytes-byte (hex-digit (fxand (fxshr v 8) 15)))
+      (bytes-byte (hex-digit (fxand (fxshr v 4) 15))) (bytes-byte (hex-digit (fxand v 15)))))
+
+  ;; 1-based line and column (in Unicode scalar values) of byte offset pos; CR, LF and CRLF each end a line.
+  (def- line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
+    (if (fx>= i pos)
+      (values line col)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (line-col s (fx+ i 1) pos (fx+ line 1) 1))
+          ((fx= b 13)
+           (line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
+          ((fx= (fxand b 192) 128) (line-col s (fx+ i 1) pos line col))
+          (t (line-col s (fx+ i 1) pos line (fx+ col 1)))))))
+
+  ;; Read-only parser state: source, length, and the token, depth, node, alias and directive limits.
+  (struct Px (s str) (n i64) (tokens i64) (depth i64) (nodes i64) (aliases i64) (dirs i64))
+
+  ;; Aborts the enclosing catch-return with a positioned syntax error.
+  (def- (fail a) ((c Px) (pos i64) (msg str)) -> a
+    (bind (line col) (line-col (px-s c) 0 pos 1 1)
+      (return-val (res/Err (cat "graphql: Syntax Error: " msg " (line " (str line) ", column " (str col) ")")))))
+
+  ;; Aborts the enclosing catch-return with a positioned resource-limit error.
+  (def- (fail-limit a) ((c Px) (pos i64) (what str) (cap i64)) -> a
+    (bind (line col) (line-col (px-s c) 0 pos 1 1)
+      (return-val (res/Err (cat "graphql: document exceeds " what " (" (str cap) ") (line " (str line) ", column "
+                             (str col) ")")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lexer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte at i, or -1 at or past n.
+  (def- peek-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx>= i 0) (fx< i n)) (byte s i) -1))
+
+  ;; NameStart: '_' or an ASCII letter.
+  (def- name-start? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; ASCII decimal digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; NameContinue: NameStart or a digit.
+  (def- name-char? ((b i64)) -> bool
+    (or (name-start? b) (digit? b)))
+
+  ;; End offset of the name continuation starting at i.
+  (def- name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (name-char? (byte s i))) (name-end s (fx+ i 1) n) i))
+
+  ;; True when byte i exists and lies in lo..hi.
+  (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; Length of the well-formed UTF-8 scalar at i (lead byte b >= 0x80), or 0 when malformed, overlong, a
+  ;; surrogate, or above U+10FFFF.
+  (def- utf8-size ((s str) (i i64) (n i64) (b i64)) -> i64
+    (let ((c1 (fx+ i 1)) (c2 (fx+ i 2)) (c3 (fx+ i 3)))
+      (cond
+        ((and (fx>= b 194) (fx<= b 223)) (if (cont? s c1 n 128 191) 2 0))
+        ((fx= b 224) (if (and (cont? s c1 n 160 191) (cont? s c2 n 128 191)) 3 0))
+        ((fx= b 237) (if (and (cont? s c1 n 128 159) (cont? s c2 n 128 191)) 3 0))
+        ((and (fx>= b 225) (fx<= b 239)) (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191)) 3 0))
+        ((fx= b 240) (if (and (cont? s c1 n 144 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        ((and (fx>= b 241) (fx<= b 243))
+         (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        ((fx= b 244) (if (and (cont? s c1 n 128 143) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        (t 0))))
+
+  ;; Offset of the line break or EOF that ends a comment body; malformed UTF-8 fails.
+  (def- skip-comment ((c Px) (s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 10) (fx= b 13)) i)
+          ((fx< b 128) (skip-comment c s (fx+ i 1) n))
+          (t (let ((k (utf8-size s i n b)))
+               (if (fx= k 0) (fail c i "Invalid UTF-8 in comment") (skip-comment c s (fx+ i k) n))))))))
+
+  ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) and returns the next token offset.
+  (def- skip-ignored ((c Px) (s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 10) (fx= b 44) (fx= b 9) (fx= b 13)) (skip-ignored c s (fx+ i 1) n))
+          ((fx= b 35) (skip-ignored c s (skip-comment c s (fx+ i 1) n) n))
+          ((and (fx= b 239) (cont? s (fx+ i 1) n 187 187) (cont? s (fx+ i 2) n 191 191)) (skip-ignored c s (fx+ i 3) n))
+          (t i)))))
+
+  ;; Byte offset of the current token in packed parser position st (low 27 bits; the rest counts tokens).
+  (def- st-pos ((st i64)) -> i64
+    (fxand st 134217727))
+
+  ;; Byte at the current token, or -1 at EOF.
+  (def- peek ((c Px) (st i64)) -> i64
+    (peek-at (px-s c) (st-pos st) (px-n c)))
+
+  ;; Consumes the token ending at end: skips Ignored text after it and counts it against max-tokens.
+  (def- adv ((c Px) (st i64) (end i64)) -> i64
+    (let ((tok (fx+ (fxshr st 27) 1)))
+      (if (fx> tok (px-tokens c))
+        (fail-limit c (st-pos st) "max-tokens" (px-tokens c))
+        (fxor (skip-ignored c (px-s c) end (px-n c)) (fxshl tok 27)))))
+
+  ;; Adds k AST nodes to packed counters cnt (low 30 bits nodes, high bits aliases), enforcing max-nodes.
+  (def- nodes+ ((c Px) (st i64) (cnt i64) (k i64)) -> i64
+    (let ((total (fx+ cnt k)))
+      (if (fx> (fxand total 1073741823) (px-nodes c)) (fail-limit c (st-pos st) "max-nodes" (px-nodes c)) total)))
+
+  ;; Counts one alias, enforcing max-aliases.
+  (def- alias+ ((c Px) (st i64) (cnt i64)) -> i64
+    (let ((total (fx+ cnt 1073741824)))
+      (if (fx> (fxshr total 30) (px-aliases c)) (fail-limit c (st-pos st) "max-aliases" (px-aliases c)) total)))
+
+  ;; Describes the token at pos for diagnostics; a name is scanned and copied for at most 65 bytes, then clipped.
+  (def- tok-desc ((c Px) (pos i64)) -> str
+    (let* ((s (px-s c)) (n (px-n c)) (b (peek-at s pos n)))
+      (cond
+        ((fx< b 0) "<EOF>")
+        ((name-start? b) (cat "Name \"" (clip (sub s pos (name-end s pos (imin n (fx+ pos 65))))) "\""))
+        ((or (digit? b) (fx= b 45)) "Number")
+        ((fx= b 34) "String")
+        ((string-eq-at s pos "...") "\"...\"")
+        ((and (fx> b 32) (fx< b 127)) (cat "\"" (bytes-byte b) "\""))
+        ((fx< b 128) (cat "character U+" (hex4-str b)))
+        (t "non-ASCII character"))))
+
+  ;; Fails with "Expected what, found <token>".
+  (def- (expected a) ((c Px) (st i64) (what str)) -> a
+    (fail c (st-pos st) (cat "Expected " what ", found " (tok-desc c (st-pos st)))))
+
+  ;; Consumes the single-byte punctuator b.
+  (def- expect ((c Px) (st i64) (b i64) (what str)) -> i64
+    (if (fx= (peek c st) b) (adv c st (fx+ (st-pos st) 1)) (expected c st what)))
+
+  ;; Consumes opening bracket b, failing when the new nesting level exceeds max-depth.
+  (def- open ((c Px) (st i64) (b i64) (what str) (d i64)) -> i64
+    (if (fx>= d (px-depth c)) (fail-limit c (st-pos st) "max-depth" (px-depth c)) (expect c st b what)))
+
+  ;; True when the token at st is exactly the Name kw.
+  (def- kw? ((c Px) (st i64) (kw str)) -> bool
+    (let ((s (px-s c)) (pos (st-pos st)))
+      (and (fx<= (fx+ pos (len kw)) (px-n c)) (string-eq-at s pos kw)
+        (not (name-char? (peek-at s (fx+ pos (len kw)) (px-n c)))))))
+
+  ;; Consumes the keyword kw.
+  (def- expect-kw ((c Px) (st i64) (kw str)) -> i64
+    (if (kw? c st kw) (adv c st (fx+ (st-pos st) (len kw))) (expected c st (cat "\"" kw "\""))))
+
+  ;; Value of a hex digit byte, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((digit? b) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Value of four hex digits at i, or -1 when any is missing or not hex.
+  (def- hex4 ((s str) (i i64) (n i64)) -> i64
+    (let ((a (hex-val (peek-at s i n))) (b (hex-val (peek-at s (fx+ i 1) n)))
+          (c (hex-val (peek-at s (fx+ i 2) n))) (d (hex-val (peek-at s (fx+ i 3) n))))
+      (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d))))))
+
+  ;; Unicode scalar value: 0..D7FF or E000..10FFFF.
+  (def- scalar? ((v i64)) -> bool
+    (and (fx>= v 0) (or (fx<= v 55295) (and (fx>= v 57344) (fx<= v 1114111)))))
+
+  ;; Appends scalar cp as UTF-8.
+  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048)
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 192 (fxshr cp 6)))))
+         (strbuf-push-byte! o (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 224 (fxshr cp 12))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! p (fxor 128 (fxand cp 63)))))
+      (t
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 240 (fxshr cp 18))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 12) 63))))
+              ((q !strbuf) (strbuf-push-byte! p (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! q (fxor 128 (fxand cp 63)))))))
+
+  ;; Decodes the braced escape \u{...} whose digits start at k: any number of hex digits naming a scalar value.
+  (def- escape-braced ((c Px) (s str) (n i64) (j i64) (k i64) (v i64) (digits i64)) -> (values i64 i64)
+    (let* ((b (peek-at s k n)) (h (hex-val b)))
+      (cond
+        ((fx>= h 0) (escape-braced c s n j (fx+ k 1) (if (fx> v 1114111) v (fxor (fxshl v 4) h)) (fx+ digits 1)))
+        ((and (fx= b 125) (fx> digits 0) (scalar? v)) (values v (fx- (fx+ k 1) j)))
+        (t (fail c j "Invalid Unicode escape sequence")))))
+
+  ;; Decodes the escape at backslash j as (values scalar size), joining a fixed-width surrogate pair.
+  (def- escape-at ((c Px) (s str) (n i64) (j i64)) -> (values i64 i64)
+    (let ((e (peek-at s (fx+ j 1) n)))
+      (cond
+        ((or (fx= e 34) (fx= e 92) (fx= e 47)) (values e 2))
+        ((fx= e 98) (values 8 2))
+        ((fx= e 102) (values 12 2))
+        ((fx= e 110) (values 10 2))
+        ((fx= e 114) (values 13 2))
+        ((fx= e 116) (values 9 2))
+        ((fx= e 117)
+         (if (fx= (peek-at s (fx+ j 2) n) 123)
+           (escape-braced c s n j (fx+ j 3) 0 0)
+           (let ((h (hex4 s (fx+ j 2) n)))
+             (cond
+               ((scalar? h) (values h 6))
+               ((and (fx>= h 55296) (fx<= h 56319) (string-eq-at s (fx+ j 6) "\\u")
+                  (let ((lo (hex4 s (fx+ j 8) n))) (and (fx>= lo 56320) (fx<= lo 57343))))
+                (values (fx+ 65536 (fxor (fxshl (fx- h 55296) 10) (fx- (hex4 s (fx+ j 8) n) 56320))) 12))
+               (t (fail c j "Invalid Unicode escape sequence"))))))
+        (t (fail c j "Invalid character escape sequence")))))
+
+  ;; Offset of the first quote or backslash at or after i; fails on a line break, EOF or malformed UTF-8.
+  (def- plain-str-end ((c Px) (s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      (fail c i "Unterminated string")
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 92)) i)
+          ((or (fx= b 10) (fx= b 13)) (fail c i "Unterminated string"))
+          ((fx< b 128) (plain-str-end c s (fx+ i 1) n))
+          (t (let ((k (utf8-size s i n b)))
+               (if (fx= k 0) (fail c i "Invalid UTF-8 within String") (plain-str-end c s (fx+ i k) n))))))))
+
+  ;; Copies plain runs and decoded escapes of a string body into out until the closing quote.
+  (def- str-escaped ((c Px) (s str) (n i64) (i i64) (j i64) (out !strbuf)) -> (values str i64)
+    (let* (((o1 !strbuf) (strbuf-push-slice! out s i j)))
+      (if (fx= (byte s j) 34)
+        (values (strbuf-to-str o1) (fx+ j 1))
+        (bind (cp k) (escape-at c s n j)
+          (let* (((o2 !strbuf) (push-utf8 o1 cp)) (next (fx+ j k)))
+            (str-escaped c s n next (plain-str-end c s next n) o2))))))
+
+  ;; Scans a single-line string body from i: (values decoded-value offset-after-closing-quote).
+  (def- scan-string ((c Px) (i i64)) -> (values str i64)
+    (let* ((s (px-s c)) (n (px-n c)) (j (plain-str-end c s i n)))
+      (if (fx= (byte s j) 34)
+        (values (sub s i j) (fx+ j 1))
+        (str-escaped c s n i j (strbuf-new (fx+ (fx- j i) 16))))))
+
+  ;; Pass 1 over a block string body: (values end cmin first last escaped multiline), where end is the closing
+  ;; quotes' offset, cmin the common indent of non-blank lines after the first, first/last the non-blank line
+  ;; indices (-1 when all lines are blank). Line state: ind leading whitespace, content a non-blank line.
+  (def- block-scan ((c Px) (s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
+                    (last i64) (esc bool) (multi bool)) -> (values i64 i64 i64 i64 bool bool)
+    (if (fx>= k n)
+      (fail c k "Unterminated string")
+      (let ((b (byte s k)))
+        (cond
+          ((and (fx= b 34) (string-eq-at s k "\"\"\""))
+           (values k (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
+             (if content li last) esc multi))
+          ((and (fx= b 92) (string-eq-at s (fx+ k 1) "\"\"\""))
+           (block-scan c s n (fx+ k 4) li ind t cmin first last t multi))
+          ((or (fx= b 10) (fx= b 13))
+           (block-scan c s n (if (and (fx= b 13) (fx= (peek-at s (fx+ k 1) n) 10)) (fx+ k 2) (fx+ k 1)) (fx+ li 1) 0 nil
+             (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
+             (if content li last) esc t))
+          ((or (fx= b 32) (fx= b 9)) (block-scan c s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
+          ((fx< b 128) (block-scan c s n (fx+ k 1) li ind t cmin first last esc multi))
+          (t (let ((sz (utf8-size s k n b)))
+               (if (fx= sz 0)
+                 (fail c k "Invalid UTF-8 within String")
+                 (block-scan c s n (fx+ k sz) li ind t cmin first last esc multi))))))))
+
+  ;; Offset of the next line break at or after k, or end.
+  (def- line-end ((s str) (k i64) (end i64)) -> i64
+    (if (or (fx>= k end) (let ((b (byte s k))) (or (fx= b 10) (fx= b 13)))) k (line-end s (fx+ k 1) end)))
+
+  ;; Skips at most m spaces or tabs from k before le.
+  (def- skip-ws-upto ((s str) (k i64) (le i64) (m i64)) -> i64
+    (if (and (fx> m 0) (fx< k le) (let ((b (byte s k))) (or (fx= b 32) (fx= b 9))))
+      (skip-ws-upto s (fx+ k 1) le (fx- m 1))
+      k))
+
+  ;; Offset of the next \""" at or after k, or -1; a miss is remembered by the caller so the tail is scanned once.
+  (def- next-esc ((s str) (k i64)) -> i64
+    (string-find s "\\\"\"\"" k))
+
+  ;; Copies raw block-string text [k, le) to out, turning each \""" into """; ne is the next escape offset at or
+  ;; after k, or -1 when none remain.
+  (def- push-unescaped ((s str) (k i64) (le i64) (ne i64) (out !strbuf)) -> !strbuf
+    (if (or (fx< ne 0) (fx>= ne le))
+      (strbuf-push-slice! out s k le)
+      (let* (((o1 !strbuf) (strbuf-push-slice! out s k ne)) ((o2 !strbuf) (strbuf-push-str! o1 "\"\"\"")))
+        (push-unescaped s (fx+ ne 4) le (next-esc s (fx+ ne 4)) o2))))
+
+  ;; Next escape cursor after the line ending at le: unchanged while it lies beyond le, else searched once more.
+  (def- esc-after ((s str) (le i64) (ne i64)) -> i64
+    (cond ((fx< ne 0) ne) ((fx>= ne le) ne) (t (esc-after s le (next-esc s (fx+ ne 4))))))
+
+  ;; Pass 2: emits lines first..last of the raw body [k, end), removing cmin indentation from all but line 0; ne is
+  ;; the next \""" offset (-1 when none), so the escape search covers each byte at most once.
+  (def- block-emit ((s str) (k i64) (end i64) (li i64) (first i64) (last i64) (cmin i64) (ne i64) (out !strbuf)) -> !strbuf
+    (if (fx> li last)
+      out
+      (let* ((le (line-end s k end))
+             (next (cond ((fx>= le end) end)
+                     ((and (fx= (byte s le) 13) (fx< (fx+ le 1) end) (fx= (byte s (fx+ le 1)) 10)) (fx+ le 2))
+                     (t (fx+ le 1)))))
+        (if (fx< li first)
+          (block-emit s next end (fx+ li 1) first last cmin (esc-after s le ne) out)
+          (let* ((start (if (fx= li 0) k (skip-ws-upto s k le cmin)))
+                 ((o1 !strbuf) (if (fx> li first) (strbuf-push-byte! out 10) out))
+                 ((o2 !strbuf) (push-unescaped s start le ne o1)))
+            (block-emit s next end (fx+ li 1) first last cmin (esc-after s le ne) o2))))))
+
+  ;; Scans a block string body from i (after the opening quotes) per BlockStringValue (spec 2.9.4):
+  ;; (values value offset-after-closing-quotes).
+  (def- scan-block ((c Px) (i i64)) -> (values str i64)
+    (let ((s (px-s c)) (n (px-n c)))
+      (bind (end cmin first last esc multi)
+            (if (fx< (string-find s "\"\"\"" i) 0) (fail c n "Unterminated string") (block-scan c s n i 0 0 nil (sat-cap) -1 -1 nil nil))
+        (values
+          (cond
+            ((fx< first 0) "")
+            ((and (not esc) (not multi)) (sub s i end))
+            (t (strbuf-to-str (block-emit s i end 0 first last cmin (if esc (next-esc s i) -1) (strbuf-new (fx+ (fx- end i) 1))))))
+          (fx+ end 3)))))
+
+  ;; End of a digit run starting at i.
+  (def- digit-run ((s str) (n i64) (i i64)) -> i64
+    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) i))
+
+  ;; End of a non-empty digit run at i; fails when i is not a digit.
+  (def- digits-end ((c Px) (s str) (n i64) (i i64)) -> i64
+    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) (fail c i "Invalid number, expected digit")))
+
+  ;; True when decimal text txt rounds to a finite binary64.
+  (def- finite-float? ((txt str)) -> bool
+    (let ((v (f64 txt)) (inf (f64 "inf")))
+      (and (f64< v inf) (f64> v (f64- 0.0 inf)))))
+
+  ;; Scans an IntValue or FloatValue at i as (values end float?): rejects leading zeros, missing digits, a trailing
+  ;; NameStart or '.', and floats that round to infinity.
+  (def- scan-number ((c Px) (i i64)) -> (values i64 bool)
+    (let* ((s (px-s c)) (n (px-n c))
+           (j0 (if (fx= (byte s i) 45) (fx+ i 1) i))
+           (j1 (if (fx= (peek-at s j0 n) 48)
+                 (if (digit? (peek-at s (fx+ j0 1) n)) (fail c (fx+ j0 1) "Invalid number, unexpected digit after 0") (fx+ j0 1))
+                 (digits-end c s n j0)))
+           (frac (fx= (peek-at s j1 n) 46))
+           (j2 (if frac (digits-end c s n (fx+ j1 1)) j1))
+           (b2 (peek-at s j2 n))
+           (expo (or (fx= b2 101) (fx= b2 69)))
+           (k (fx+ j2 1))
+           (j3 (if expo (digits-end c s n (if (or (fx= (peek-at s k n) 43) (fx= (peek-at s k n) 45)) (fx+ k 1) k)) j2))
+           (b3 (peek-at s j3 n)))
+      (cond
+        ((or (fx= b3 46) (name-start? b3)) (fail c j3 "Invalid number, expected digit"))
+        ((and (or frac expo) (not (finite-float? (sub s i j3)))) (fail c i "Float value is not finite"))
+        (t (values j3 (or frac expo))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parser: every rule returns (values node st cnt) and fails through catch-return
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses a Name token, counting one Name node.
+  (def- p-name ((c Px) (st i64) (cnt i64)) -> (values str i64 i64)
+    (let* ((s (px-s c)) (n (px-n c)) (pos (st-pos st)))
+      (if (name-start? (peek-at s pos n))
+        (let ((e (name-end s pos n)))
+          (values (sub s pos e) (adv c st e) (nodes+ c st cnt 1)))
+        (expected c st "Name"))))
+
+  ;; Parses a string or block string token as a StringValue.
+  (def- p-string ((c Px) (st i64) (cnt i64)) -> (values GVal i64 i64)
+    (let ((pos (st-pos st)))
+      (if (string-eq-at (px-s c) pos "\"\"\"")
+        (bind (val e) (scan-block c (fx+ pos 3)) (values (VStr val t) (adv c st e) (nodes+ c st cnt 1)))
+        (bind (val e) (scan-string c (fx+ pos 1)) (values (VStr val nil) (adv c st e) (nodes+ c st cnt 1))))))
+
+  ;; Parses ListValue items up to ']'.
+  (def- p-list-items ((c Px) (st i64) (cnt i64) (d i64) (const bool) (acc (list GVal))) -> (values GVal i64 i64)
+    (if (fx= (peek c st) 93)
+      (values (VList (reverse acc)) (adv c st (fx+ (st-pos st) 1)) cnt)
+      (bind (v st1 cnt1) (p-value c st cnt d const)
+        (p-list-items c st1 cnt1 d const (cons v acc)))))
+
+  ;; Parses ObjectValue fields up to '}'.
+  (def- p-obj-fields ((c Px) (st i64) (cnt i64) (d i64) (const bool) (acc (list GArg))) -> (values GVal i64 i64)
+    (if (fx= (peek c st) 125)
+      (values (VObj (reverse acc)) (adv c st (fx+ (st-pos st) 1)) cnt)
+      (bind (name st1 cnt1) (p-name c st (nodes+ c st cnt 1))
+        (bind (v st2 cnt2) (p-value c (expect c st1 58 "\":\"") cnt1 d const)
+          (p-obj-fields c st2 cnt2 d const (cons (make-garg name v) acc))))))
+
+  ;; Parses a Value (Value[Const] when const) at nesting level d.
+  (def- p-value ((c Px) (st i64) (cnt i64) (d i64) (const bool)) -> (values GVal i64 i64)
+    (let* ((s (px-s c)) (n (px-n c)) (pos (st-pos st)) (b (peek-at s pos n)))
+      (cond
+        ((fx= b 91) (p-list-items c (open c st 91 "\"[\"" d) (nodes+ c st cnt 1) (fx+ d 1) const nil))
+        ((fx= b 123) (p-obj-fields c (open c st 123 "\"{\"" d) (nodes+ c st cnt 1) (fx+ d 1) const nil))
+        ((fx= b 36)
+         (if const
+           (fail c pos "Unexpected variable in constant value")
+           (bind (name st1 cnt1) (p-name c (adv c st (fx+ pos 1)) (nodes+ c st cnt 1))
+             (values (VVar name) st1 cnt1))))
+        ((name-start? b)
+         (let* ((e (name-end s pos n)) (k (fx- e pos)) (st1 (adv c st e)) (cnt1 (nodes+ c st cnt 1)))
+           (cond
+             ((and (fx= k 4) (string-eq-at s pos "true")) (values (VBool t) st1 cnt1))
+             ((and (fx= k 5) (string-eq-at s pos "false")) (values (VBool nil) st1 cnt1))
+             ((and (fx= k 4) (string-eq-at s pos "null")) (values (VNull) st1 cnt1))
+             (t (values (VEnum (sub s pos e)) st1 cnt1)))))
+        ((or (digit? b) (fx= b 45))
+         (bind (e fl) (scan-number c pos)
+           (values (if fl (VFloat (sub s pos e)) (VInt (sub s pos e))) (adv c st e) (nodes+ c st cnt 1))))
+        ((fx= b 34) (p-string c st cnt))
+        (t (fail c pos (cat "Unexpected " (tok-desc c pos)))))))
+
+  ;; Parses the items of a non-empty (name: value ...) argument list after '('.
+  (def- p-arg-items ((c Px) (st i64) (cnt i64) (d i64) (const bool) (acc (list GArg))) -> (values (list GArg) i64 i64)
+    (bind (name st1 cnt1) (p-name c st (nodes+ c st cnt 1))
+      (bind (v st2 cnt2) (p-value c (expect c st1 58 "\":\"") cnt1 d const)
+        (let ((acc2 (cons (make-garg name v) acc)))
+          (if (fx= (peek c st2) 41)
+            (values (reverse acc2) (adv c st2 (fx+ (st-pos st2) 1)) cnt2)
+            (p-arg-items c st2 cnt2 d const acc2))))))
+
+  ;; Parses optional Arguments.
+  (def- p-args ((c Px) (st i64) (cnt i64) (d i64) (const bool)) -> (values (list GArg) i64 i64)
+    (if (fx= (peek c st) 40) (p-arg-items c (open c st 40 "\"(\"" d) cnt (fx+ d 1) const nil) (values nil st cnt)))
+
+  ;; Parses zero or more directives; k counts the directives already seen at this location.
+  (def- p-dirs ((c Px) (st i64) (cnt i64) (d i64) (const bool) (k i64) (acc (list GDir))) -> (values (list GDir) i64 i64)
+    (cond
+      ((not (fx= (peek c st) 64)) (values (reverse acc) st cnt))
+      ((fx>= k (px-dirs c)) (fail-limit c (st-pos st) "max-directives" (px-dirs c)))
+      (t (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 1)) (nodes+ c st cnt 1))
+           (bind (args st2 cnt2) (p-args c st1 cnt1 d const)
+             (p-dirs c st2 cnt2 d const (fx+ k 1) (cons (make-gdir name args) acc)))))))
+
+  ;; Parses a Type reference.
+  (def- p-type ((c Px) (st i64) (cnt i64) (d i64)) -> (values GType i64 i64)
+    (bind (ty st1 cnt1)
+          (if (fx= (peek c st) 91)
+            (bind (inner sa ca) (p-type c (open c st 91 "\"[\"" d) (nodes+ c st cnt 1) (fx+ d 1))
+              (values (TList inner) (expect c sa 93 "\"]\"") ca))
+            (bind (name sa ca) (p-name c st (nodes+ c st cnt 1)) (values (TNamed name) sa ca)))
+      (if (fx= (peek c st1) 33)
+        (values (TNonNull ty) (adv c st1 (fx+ (st-pos st1) 1)) (nodes+ c st1 cnt1 1))
+        (values ty st1 cnt1))))
+
+  ;; Parses a non-empty selection set; the '{' is the current token.
+  (def- p-selset ((c Px) (st i64) (cnt i64) (d i64)) -> (values (list GSel) i64 i64)
+    (p-sels c (open c st 123 "\"{\"" d) (nodes+ c st cnt 1) (fx+ d 1) nil))
+
+  ;; Parses selections up to '}'.
+  (def- p-sels ((c Px) (st i64) (cnt i64) (d i64) (acc (list GSel))) -> (values (list GSel) i64 i64)
+    (bind (sel st1 cnt1) (p-selection c st cnt d)
+      (let ((acc2 (cons sel acc)))
+        (if (fx= (peek c st1) 125)
+          (values (reverse acc2) (adv c st1 (fx+ (st-pos st1) 1)) cnt1)
+          (p-sels c st1 cnt1 d acc2)))))
+
+  ;; Parses the directives and selection set of an inline fragment.
+  (def- p-inline ((c Px) (st i64) (cnt i64) (d i64) (tc str)) -> (values GSel i64 i64)
+    (bind (dirs st1 cnt1) (p-dirs c st cnt d nil 0 nil)
+      (bind (sel st2 cnt2) (p-selset c st1 cnt1 d)
+        (values (SInline tc dirs sel) st2 cnt2))))
+
+  ;; Parses a field, fragment spread, or inline fragment.
+  (def- p-selection ((c Px) (st i64) (cnt i64) (d i64)) -> (values GSel i64 i64)
+    (let ((pos (st-pos st)))
+      (if (string-eq-at (px-s c) pos "...")
+        (let ((st1 (adv c st (fx+ pos 3))))
+          (cond
+            ((kw? c st1 "on")
+             (bind (tc st2 cnt2) (p-name c (adv c st1 (fx+ (st-pos st1) 2)) (nodes+ c st cnt 2))
+               (p-inline c st2 cnt2 d tc)))
+            ((name-start? (peek c st1))
+             (bind (name st2 cnt2) (p-name c st1 (nodes+ c st cnt 1))
+               (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 d nil 0 nil)
+                 (values (SSpread name dirs) st3 cnt3))))
+            (t (p-inline c st1 (nodes+ c st cnt 1) d ""))))
+        (bind (n1 st1 cnt1) (p-name c st (nodes+ c st cnt 1))
+          (if (fx= (peek c st1) 58)
+            (bind (n2 st2 cnt2) (p-name c (adv c st1 (fx+ (st-pos st1) 1)) (alias+ c st1 cnt1))
+              (p-field-rest c st2 cnt2 d n1 n2))
+            (p-field-rest c st1 cnt1 d "" n1))))))
+
+  ;; Parses a field's arguments, directives, and optional selection set.
+  (def- p-field-rest ((c Px) (st i64) (cnt i64) (d i64) (alias str) (name str)) -> (values GSel i64 i64)
+    (bind (args st1 cnt1) (p-args c st cnt d nil)
+      (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 d nil 0 nil)
+        (if (fx= (peek c st2) 123)
+          (bind (sel st3 cnt3) (p-selset c st2 cnt2 d) (values (SField alias name args dirs sel) st3 cnt3))
+          (values (SField alias name args dirs nil) st2 cnt2)))))
+
+  ;; Parses an optional `= Value[Const]` default.
+  (def- p-default ((c Px) (st i64) (cnt i64) (d i64)) -> (values (res/Option GVal) i64 i64)
+    (if (fx= (peek c st) 61)
+      (bind (v st1 cnt1) (p-value c (adv c st (fx+ (st-pos st) 1)) cnt d t) (values (res/Some v) st1 cnt1))
+      (values (res/None) st cnt)))
+
+  ;; Parses variable definitions up to ')'.
+  (def- p-var-items ((c Px) (st i64) (cnt i64) (d i64) (acc (list GVarDef))) -> (values (list GVarDef) i64 i64)
+    (bind (name st1 cnt1) (p-name c (expect c st 36 "\"$\"") (nodes+ c st cnt 2))
+      (bind (ty st2 cnt2) (p-type c (expect c st1 58 "\":\"") cnt1 d)
+        (bind (dv st3 cnt3) (p-default c st2 cnt2 d)
+          (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 d t 0 nil)
+            (let ((acc2 (cons (make-gvardef name ty dv dirs) acc)))
+              (if (fx= (peek c st4) 41)
+                (values (reverse acc2) (adv c st4 (fx+ (st-pos st4) 1)) cnt4)
+                (p-var-items c st4 cnt4 d acc2))))))))
+
+  ;; Operation kind of the keyword at st, or -1.
+  (def- op-kind ((c Px) (st i64)) -> i64
+    (cond ((kw? c st "query") 0) ((kw? c st "mutation") 1) ((kw? c st "subscription") 2) (t -1)))
+
+  ;; Parses an OperationDefinition, including the `{ ... }` shorthand.
+  (def- p-operation ((c Px) (st i64) (cnt i64)) -> (values GDef i64 i64)
+    (if (fx= (peek c st) 123)
+      (bind (sel st1 cnt1) (p-selset c st (nodes+ c st cnt 1) 0) (values (DOp 0 "" nil nil sel) st1 cnt1))
+      (let ((k (op-kind c st)))
+        (if (fx< k 0)
+          (expected c st "operation type")
+          (let ((st1 (adv c st (fx+ (st-pos st) (len (op-word k))))) (cnt0 (nodes+ c st cnt 1)))
+            (bind (name st2 cnt2) (if (name-start? (peek c st1)) (p-name c st1 cnt0) (values "" st1 cnt0))
+              (bind (vars st3 cnt3) (if (fx= (peek c st2) 40) (p-var-items c (open c st2 40 "\"(\"" 0) cnt2 1 nil)
+                                      (values nil st2 cnt2))
+                (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 0 nil 0 nil)
+                  (bind (sel st5 cnt5) (p-selset c st4 cnt4 0)
+                    (values (DOp k name vars dirs sel) st5 cnt5))))))))))
+
+  ;; Parses a FragmentDefinition; the fragment name cannot be `on`.
+  (def- p-fragment ((c Px) (st i64) (cnt i64)) -> (values GDef i64 i64)
+    (let ((st1 (expect-kw c st "fragment")))
+      (if (kw? c st1 "on")
+        (fail c (st-pos st1) "Unexpected Name \"on\"")
+        (bind (name st2 cnt2) (p-name c st1 (nodes+ c st cnt 1))
+          (bind (tc st3 cnt3) (p-name c (expect-kw c st2 "on") (nodes+ c st2 cnt2 1))
+            (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 0 nil 0 nil)
+              (bind (sel st5 cnt5) (p-selset c st4 cnt4 0)
+                (values (DFrag name tc dirs sel) st5 cnt5))))))))
+
+  ;; Parses an optional description string.
+  (def- p-desc ((c Px) (st i64) (cnt i64)) -> (values GDesc i64 i64)
+    (if (fx= (peek c st) 34)
+      (bind (v st1 cnt1) (p-string c st cnt)
+        (match v ((VStr val block) (values (Desc val block) st1 cnt1)) (_ (values (NoDesc) st1 cnt1))))
+      (values (NoDesc) st cnt)))
+
+  ;; Parses NamedType (delim NamedType)* (implements lists, union members).
+  (def- p-delimited ((c Px) (st i64) (cnt i64) (delim i64) (acc (list str))) -> (values (list str) i64 i64)
+    (bind (name st1 cnt1) (p-name c st (nodes+ c st cnt 1))
+      (if (fx= (peek c st1) delim)
+        (p-delimited c (adv c st1 (fx+ (st-pos st1) 1)) cnt1 delim (cons name acc))
+        (values (reverse (cons name acc)) st1 cnt1))))
+
+  ;; Skips an optional leading delimiter byte.
+  (def- opt-byte ((c Px) (st i64) (b i64)) -> i64
+    (if (fx= (peek c st) b) (adv c st (fx+ (st-pos st) 1)) st))
+
+  ;; Parses root operation type definitions up to '}'.
+  (def- p-optypes ((c Px) (st i64) (cnt i64) (acc (list GOpType))) -> (values (list GOpType) i64 i64)
+    (let ((k (op-kind c st)))
+      (if (fx< k 0)
+        (expected c st "operation type")
+        (bind (ty st1 cnt1) (p-name c (expect c (adv c st (fx+ (st-pos st) (len (op-word k)))) 58 "\":\"") (nodes+ c st cnt 2))
+          (let ((acc2 (cons (make-goptype k ty) acc)))
+            (if (fx= (peek c st1) 125)
+              (values (reverse acc2) (adv c st1 (fx+ (st-pos st1) 1)) cnt1)
+              (p-optypes c st1 cnt1 acc2)))))))
+
+  ;; Parses input value definitions (arguments or input fields) up to close.
+  (def- p-input-vals ((c Px) (st i64) (cnt i64) (d i64) (close i64) (acc (list GInputVal)))
+                      -> (values (list GInputVal) i64 i64)
+    (bind (desc st1 cnt1) (p-desc c st (nodes+ c st cnt 1))
+      (bind (name st2 cnt2) (p-name c st1 cnt1)
+        (bind (ty st3 cnt3) (p-type c (expect c st2 58 "\":\"") cnt2 d)
+          (bind (dv st4 cnt4) (p-default c st3 cnt3 d)
+            (bind (dirs st5 cnt5) (p-dirs c st4 cnt4 d t 0 nil)
+              (let ((acc2 (cons (make-ginputval desc name ty dv dirs) acc)))
+                (if (fx= (peek c st5) close)
+                  (values (reverse acc2) (adv c st5 (fx+ (st-pos st5) 1)) cnt5)
+                  (p-input-vals c st5 cnt5 d close acc2)))))))))
+
+  ;; Parses an optional bracketed list of input value definitions.
+  (def- p-input-block ((c Px) (st i64) (cnt i64) (d i64) (b i64) (close i64)) -> (values (list GInputVal) i64 i64)
+    (if (fx= (peek c st) b)
+      (p-input-vals c (open c st b (if (fx= b 40) "\"(\"" "\"{\"") d) cnt (fx+ d 1) close nil)
+      (values nil st cnt)))
+
+  ;; Parses field definitions up to '}'.
+  (def- p-field-defs ((c Px) (st i64) (cnt i64) (acc (list GFieldDef))) -> (values (list GFieldDef) i64 i64)
+    (bind (desc st1 cnt1) (p-desc c st (nodes+ c st cnt 1))
+      (bind (name st2 cnt2) (p-name c st1 cnt1)
+        (bind (args st3 cnt3) (p-input-block c st2 cnt2 1 40 41)
+          (bind (ty st4 cnt4) (p-type c (expect c st3 58 "\":\"") cnt3 1)
+            (bind (dirs st5 cnt5) (p-dirs c st4 cnt4 1 t 0 nil)
+              (let ((acc2 (cons (make-gfielddef desc name args ty dirs) acc)))
+                (if (fx= (peek c st5) 125)
+                  (values (reverse acc2) (adv c st5 (fx+ (st-pos st5) 1)) cnt5)
+                  (p-field-defs c st5 cnt5 acc2)))))))))
+
+  ;; Parses enum value definitions up to '}'; true, false and null are reserved.
+  (def- p-enum-vals ((c Px) (st i64) (cnt i64) (acc (list GEnumVal))) -> (values (list GEnumVal) i64 i64)
+    (bind (desc st1 cnt1) (p-desc c st (nodes+ c st cnt 1))
+      (if (or (kw? c st1 "true") (kw? c st1 "false") (kw? c st1 "null"))
+        (fail c (st-pos st1) (cat (tok-desc c (st-pos st1)) " is reserved and cannot be used for an enum value"))
+        (bind (name st2 cnt2) (p-name c st1 cnt1)
+          (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 1 t 0 nil)
+            (let ((acc2 (cons (make-genumval desc name dirs) acc)))
+              (if (fx= (peek c st3) 125)
+                (values (reverse acc2) (adv c st3 (fx+ (st-pos st3) 1)) cnt3)
+                (p-enum-vals c st3 cnt3 acc2))))))))
+
+  ;; True for the 19 October 2021 directive locations.
+  (def- location? ((w str)) -> bool
+    (str-member? w (list "QUERY" "MUTATION" "SUBSCRIPTION" "FIELD" "FRAGMENT_DEFINITION" "FRAGMENT_SPREAD"
+                     "INLINE_FRAGMENT" "VARIABLE_DEFINITION" "SCHEMA" "SCALAR" "OBJECT" "FIELD_DEFINITION"
+                     "ARGUMENT_DEFINITION" "INTERFACE" "UNION" "ENUM" "ENUM_VALUE" "INPUT_OBJECT"
+                     "INPUT_FIELD_DEFINITION")))
+
+  ;; True when w equals some element of xs.
+  (def- str-member? ((w str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal w (car xs)) t) (t (str-member? w (cdr xs)))))
+
+  ;; Parses DirectiveLocation (| DirectiveLocation)*.
+  (def- p-locations ((c Px) (st i64) (cnt i64) (acc (list str))) -> (values (list str) i64 i64)
+    (bind (name st1 cnt1) (p-name c st cnt)
+      (cond
+        ((not (location? name)) (fail c (st-pos st) (cat "Unexpected Name \"" (clip name) "\"")))
+        ((fx= (peek c st1) 124) (p-locations c (adv c st1 (fx+ (st-pos st1) 1)) cnt1 (cons name acc)))
+        (t (values (reverse (cons name acc)) st1 cnt1)))))
+
+  ;; Fails at st when an extension adds nothing.
+  (def- ext-check ((c Px) (st i64) (empty bool)) -> i64
+    (if empty (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st)))) st))
+
+  ;; Parses a type system definition or extension whose keyword is the current token.
+  (def- p-type-system ((c Px) (st i64) (cnt i64) (desc GDesc) (ext bool)) -> (values GDef i64 i64)
+    (cond
+      ((kw? c st "schema")
+       (bind (dirs st1 cnt1) (p-dirs c (adv c st (fx+ (st-pos st) 6)) (nodes+ c st cnt 1) 0 t 0 nil)
+         (bind (ops st2 cnt2) (cond ((fx= (peek c st1) 123) (p-optypes c (open c st1 123 "\"{\"" 0) cnt1 nil))
+                                ((not ext) (expected c st1 "\"{\""))
+                                (t (values nil st1 cnt1)))
+           (values (DSchema ext desc dirs ops) (ext-check c st2 (and ext (null dirs) (null ops))) cnt2))))
+      ((kw? c st "scalar")
+       (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 6)) (nodes+ c st cnt 1))
+         (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
+           (values (DScalar ext desc name dirs) (ext-check c st2 (and ext (null dirs))) cnt2))))
+      ((or (kw? c st "type") (kw? c st "interface"))
+       (let ((iface (kw? c st "interface")))
+         (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) (if iface 9 4))) (nodes+ c st cnt 1))
+           (bind (ifs st2 cnt2) (if (kw? c st1 "implements")
+                                  (p-delimited c (opt-byte c (adv c st1 (fx+ (st-pos st1) 10)) 38) cnt1 38 nil)
+                                  (values nil st1 cnt1))
+             (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 0 t 0 nil)
+               (bind (fields st4 cnt4) (if (fx= (peek c st3) 123) (p-field-defs c (open c st3 123 "\"{\"" 0) cnt3 nil)
+                                         (values nil st3 cnt3))
+                 (values (DObject ext iface desc name ifs dirs fields)
+                   (ext-check c st4 (and ext (null ifs) (null dirs) (null fields))) cnt4)))))))
+      ((kw? c st "union")
+       (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 5)) (nodes+ c st cnt 1))
+         (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
+           (bind (types st3 cnt3) (if (fx= (peek c st2) 61)
+                                    (p-delimited c (opt-byte c (adv c st2 (fx+ (st-pos st2) 1)) 124) cnt2 124 nil)
+                                    (values nil st2 cnt2))
+             (values (DUnion ext desc name dirs types) (ext-check c st3 (and ext (null dirs) (null types))) cnt3)))))
+      ((kw? c st "enum")
+       (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 4)) (nodes+ c st cnt 1))
+         (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
+           (bind (vals st3 cnt3) (if (fx= (peek c st2) 123) (p-enum-vals c (open c st2 123 "\"{\"" 0) cnt2 nil)
+                                   (values nil st2 cnt2))
+             (values (DEnum ext desc name dirs vals) (ext-check c st3 (and ext (null dirs) (null vals))) cnt3)))))
+      ((kw? c st "input")
+       (bind (name st1 cnt1) (p-name c (adv c st (fx+ (st-pos st) 5)) (nodes+ c st cnt 1))
+         (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
+           (bind (fields st3 cnt3) (p-input-block c st2 cnt2 0 123 125)
+             (values (DInput ext desc name dirs fields) (ext-check c st3 (and ext (null dirs) (null fields))) cnt3)))))
+      ((and (not ext) (kw? c st "directive"))
+       (bind (name st1 cnt1) (p-name c (expect c (adv c st (fx+ (st-pos st) 9)) 64 "\"@\"") (nodes+ c st cnt 1))
+         (bind (args st2 cnt2) (p-input-block c st1 cnt1 0 40 41)
+           (let* ((rep (kw? c st2 "repeatable"))
+                  (st3 (opt-byte c (expect-kw c (if rep (adv c st2 (fx+ (st-pos st2) 10)) st2) "on") 124)))
+             (bind (locs st4 cnt4) (p-locations c st3 cnt2 nil)
+               (values (DDirective desc name args rep locs) st4 cnt4))))))
+      (t (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st)))))))
+
+  ;; True when the token at st starts a type system definition keyword.
+  (def- type-system-kw? ((c Px) (st i64)) -> bool
+    (or (kw? c st "schema") (kw? c st "scalar") (kw? c st "type") (kw? c st "interface") (kw? c st "union")
+      (kw? c st "enum") (kw? c st "input") (kw? c st "directive")))
+
+  ;; Parses one Definition, dispatching like the reference parser (descriptions only on type system definitions).
+  (def- p-definition ((c Px) (st i64) (cnt i64)) -> (values GDef i64 i64)
+    (let ((b (peek c st)))
+      (cond
+        ((fx= b 123) (p-operation c st cnt))
+        ((fx= b 34)
+         (bind (desc st1 cnt1) (p-desc c st cnt)
+           (cond
+             ((type-system-kw? c st1) (p-type-system c st1 cnt1 desc nil))
+             ((name-start? (peek c st1))
+              (fail c (st-pos st) "Unexpected description, descriptions are supported only on type definitions"))
+             (t (fail c (st-pos st1) (cat "Unexpected " (tok-desc c (st-pos st1))))))))
+        ((type-system-kw? c st) (p-type-system c st cnt (NoDesc) nil))
+        ((fx>= (op-kind c st) 0) (p-operation c st cnt))
+        ((kw? c st "fragment") (p-fragment c st cnt))
+        ((kw? c st "extend")
+         (let ((st1 (adv c st (fx+ (st-pos st) 6))))
+           (if (and (type-system-kw? c st1) (not (kw? c st1 "directive")))
+             (p-type-system c st1 cnt (NoDesc) t)
+             (fail c (st-pos st1) (cat "Unexpected " (tok-desc c (st-pos st1)))))))
+        (t (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st))))))))
+
+  ;; Parses definitions until EOF.
+  (def- p-defs ((c Px) (st i64) (cnt i64) (acc (list GDef))) -> (values (list GDef) i64 i64)
+    (if (fx>= (st-pos st) (px-n c))
+      (values (reverse acc) st cnt)
+      (bind (def st1 cnt1) (p-definition c st cnt)
+        (p-defs c st1 cnt1 (cons def acc)))))
+
+  ;; Parses a whole document under o, after the O(1) byte-cap check.
+  (def- parse-src ((s str) (o GqlOpts)) -> (res/Result GqlDoc str)
+    (let ((n (len s)))
+      (if (fx> n (gqlopts-cap-bytes o))
+        (res/Err (cat "graphql: input exceeds max-bytes (" (str (gqlopts-cap-bytes o)) ")"))
+        (catch-return
+          (let* ((c (make-px s n (gqlopts-cap-tokens o) (gqlopts-cap-depth o) (gqlopts-cap-nodes o)
+                      (gqlopts-cap-aliases o) (gqlopts-cap-dirs o)))
+                 (p0 (skip-ignored c s 0 n)))
+            (if (fx>= p0 n)
+              (fail c p0 "Unexpected <EOF>")
+              (bind (defs st cnt) (p-defs c p0 (nodes+ c p0 0 1) nil)
+                (res/Ok (make-gqldoc defs)))))))))
+
+  ;; Parses src under o; a non-string returns an error rather than raising.
+  (def (gql-parse-opts a) ((src a) (o GqlOpts)) -> (res/Result GqlDoc str)
+    (if (stringp src) (parse-src (str src) o) (res/Err "graphql: input must be a string")))
+
+  ;; Parses src under the default limits.
+  (def (gql-parse a) ((src a)) -> (res/Result GqlDoc str)
+    (gql-parse-opts src (gql-default-opts)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical printer (graphql-js 16 `print`), with an exact size pass before any allocation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sixty-four spaces, the indentation chunk.
+  (def- spaces64 () -> str
+    "                                                                ")
+
+  ;; Appends k spaces.
+  (def- push-spaces ((out !strbuf) (k i64)) -> !strbuf
+    (cond
+      ((fx<= k 0) out)
+      ((fx>= k 64) (let* (((o !strbuf) (strbuf-push-str! out (spaces64)))) (push-spaces o (fx- k 64))))
+      (t (strbuf-push-slice! out (spaces64) 0 k))))
+
+  ;; Appends a line break indented to level lvl (2 spaces per level).
+  (def- nl ((out !strbuf) (lvl i64)) -> !strbuf
+    (let* (((o !strbuf) (strbuf-push-byte! out 10))) (push-spaces o (fx* 2 lvl))))
+
+  ;; Facts about a block-string value: (values line-breaks triple-quotes lines-after-first-blank-or-indented
+  ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does.
+  (def- bs-scan ((v str) (i i64) (n i64) (nls i64) (tqs i64) (lead-ok bool) (tq-end bool) (u16 i64))
+                 -> (values i64 i64 bool bool i64)
+    (if (fx>= i n)
+      (values nls tqs lead-ok tq-end u16)
+      (let ((b (byte v i)))
+        (cond
+          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
+           (bs-scan v (fx+ i 3) n nls (fx+ tqs 1) lead-ok (fx= (fx+ i 3) n) (fx+ u16 3)))
+          ((fx= b 10)
+           (let ((nb (peek-at v (fx+ i 1) n)))
+             (bs-scan v (fx+ i 1) n (fx+ nls 1) tqs (and lead-ok (or (fx< nb 0) (fx= nb 10) (fx= nb 32) (fx= nb 9)))
+               nil (fx+ u16 1))))
+          (t (bs-scan v (fx+ i 1) n nls tqs lead-ok nil
+               (cond ((fx< b 128) (fx+ u16 1)) ((fx< b 192) u16) ((fx< b 240) (fx+ u16 1)) (t (fx+ u16 2)))))))))
+
+  ;; printBlockString layout of v as (values lead trail line-breaks triple-quotes utf16-length): lead and trail
+  ;; add a line break after the opening and before the closing quotes; minimize drops the optional ones.
+  (def- bs-plan ((v str) (minimize bool)) -> (values bool bool i64 i64 i64)
+    (let ((n (len v)))
+      (bind (nls tqs lead-ok tq-end u16) (bs-scan v 0 n 0 0 t nil 0)
+        (let* ((single (fx= nls 0))
+               (force-lead (and (not single) lead-ok))
+               (last (if (fx> n 0) (byte v (fx- n 1)) -1))
+               (force-trail (or (and (fx= last 34) (not tq-end)) (fx= last 92)))
+               (multi (and (not minimize) (or (not single) (fx> u16 70) force-trail force-lead tq-end)))
+               (skip-lead (and single (fx> n 0) (or (fx= (byte v 0) 32) (fx= (byte v 0) 9))))
+               (lead (or (and multi (not skip-lead)) force-lead)))
+          (values lead (or multi force-trail) nls tqs u16)))))
+
+  ;; One if b holds, else zero.
+  (def- b01 ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Printed bytes of a block string at level lvl.
+  (def- m-block-str ((v str) (minimize bool) (lvl i64)) -> i64
+    (bind (lead trail nls tqs u16) (bs-plan v minimize)
+      (fx+ (fx+ 6 (fx+ (len v) tqs)) (fx+ (fx* (fx+ (b01 lead) (b01 trail)) (fx+ 1 (fx* 2 lvl)))
+                                       (fx* nls (fx* 2 lvl))))))
+
+  ;; Appends the body of printBlockString(v), escaping """ and indenting each line break to lvl.
+  (def- e-bs-body ((v str) (i i64) (run i64) (n i64) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-slice! out v run n)
+      (let ((b (byte v i)))
+        (cond
+          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 "\\\"\"\"")))
+             (e-bs-body v (fx+ i 3) (fx+ i 3) n lvl o2)))
+          ((fx= b 10)
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (nl o1 lvl)))
+             (e-bs-body v (fx+ i 1) (fx+ i 1) n lvl o2)))
+          (t (e-bs-body v (fx+ i 1) run n lvl out))))))
+
+  ;; Appends printBlockString(v) at level lvl.
+  (def- e-block-str ((v str) (minimize bool) (lvl i64) (out !strbuf)) -> !strbuf
+    (bind (lead trail nls tqs u16) (bs-plan v minimize)
+      (let* (((o1 !strbuf) (strbuf-push-str! out "\"\"\""))
+             ((o2 !strbuf) (if lead (nl o1 lvl) o1))
+             ((o3 !strbuf) (e-bs-body v 0 0 (len v) lvl o2))
+             ((o4 !strbuf) (if trail (nl o3 lvl) o3)))
+        (strbuf-push-str! o4 "\"\"\""))))
+
+  ;; True when byte i starts a C1 control (U+0080..U+009F).
+  (def- c1-at? ((v str) (i i64) (n i64)) -> bool
+    (and (fx= (byte v i) 194) (cont? v (fx+ i 1) n 128 159)))
+
+  ;; Byte and UTF-16 lengths of printString(v) without its quotes.
+  (def- ps-size ((v str) (i i64) (n i64) (bytes i64) (u16 i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values bytes u16)
+      (let ((b (byte v i)))
+        (cond
+          ((fx< b 32)
+           (let ((k (if (or (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)) 2 6)))
+             (ps-size v (fx+ i 1) n (fx+ bytes k) (fx+ u16 k))))
+          ((or (fx= b 34) (fx= b 92)) (ps-size v (fx+ i 1) n (fx+ bytes 2) (fx+ u16 2)))
+          ((fx= b 127) (ps-size v (fx+ i 1) n (fx+ bytes 6) (fx+ u16 6)))
+          ((fx< b 128) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
+          ((c1-at? v i n) (ps-size v (fx+ i 2) n (fx+ bytes 6) (fx+ u16 6)))
+          ((fx< b 192) (ps-size v (fx+ i 1) n (fx+ bytes 1) u16))
+          ((fx< b 240) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
+          (t (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 2)))))))
+
+  ;; Escape sequence printString uses for an ASCII byte that needs one.
+  (def- esc-ascii ((b i64)) -> str
+    (cond
+      ((fx= b 8) "\\b") ((fx= b 9) "\\t") ((fx= b 10) "\\n") ((fx= b 12) "\\f") ((fx= b 13) "\\r")
+      ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") (t (cat "\\u" (hex4-str b)))))
+
+  ;; Appends the body of printString(v), copying unescaped runs in bulk.
+  (def- e-pstr ((v str) (i i64) (run i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-slice! out v run n)
+      (let ((b (byte v i)))
+        (cond
+          ((or (fx< b 32) (fx= b 34) (fx= b 92) (fx= b 127))
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 (esc-ascii b))))
+             (e-pstr v (fx+ i 1) (fx+ i 1) n o2)))
+          ((c1-at? v i n)
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i))
+                  ((o2 !strbuf) (strbuf-push-str! o1 (cat "\\u" (hex4-str (byte v (fx+ i 1)))))))
+             (e-pstr v (fx+ i 2) (fx+ i 2) n o2)))
+          (t (e-pstr v (fx+ i 1) run n out))))))
+
+  ;; Appends a quoted printString(v).
+  (def- e-str ((v str) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-byte! out 34)) ((o2 !strbuf) (e-pstr v 0 0 (len v) o1)))
+      (strbuf-push-byte! o2 34)))
+
+  ;; True when the printed value contains a line break (only block strings can).
+  (def- val-nl? ((v GVal)) -> bool
+    (match v
+      ((VStr val block) (and block (bind (lead trail nls tqs u16) (bs-plan val nil) (or lead trail (fx> nls 0)))))
+      ((VList items) (vals-nl? items))
+      ((VObj fields) (args-nl? fields))
+      (_ nil)))
+
+  ;; True when any value of vs prints a line break.
+  (def- vals-nl? ((vs (list GVal))) -> bool
+    (and (not (null vs)) (or (val-nl? (car vs)) (vals-nl? (cdr vs)))))
+
+  ;; True when any argument value prints a line break.
+  (def- args-nl? ((as (list GArg))) -> bool
+    (and (not (null as)) (or (val-nl? (garg-value (car as))) (args-nl? (cdr as)))))
+
+  ;; True when any directive argument prints a line break.
+  (def- dirs-nl? ((ds (list GDir))) -> bool
+    (and (not (null ds)) (or (args-nl? (gdir-args (car ds))) (dirs-nl? (cdr ds)))))
+
+  ;; UTF-16 length of a value printed at level 0 (the unit of the reference printer's 80-column rule).
+  (def- u16-val ((v GVal)) -> i64
+    (match v
+      ((VVar name) (fx+ 1 (len name)))
+      ((VInt raw) (len raw))
+      ((VFloat raw) (len raw))
+      ((VStr val block)
+       (if block
+         (bind (lead trail nls tqs u16) (bs-plan val nil) (fx+ (fx+ 6 u16) (fx+ tqs (fx+ (b01 lead) (b01 trail)))))
+         (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 u))))
+      ((VBool b) (if b 4 5))
+      ((VNull) 4)
+      ((VEnum name) (len name))
+      ((VList items) (fx+ 2 (u16-vals items 0 0)))
+      ((VObj fields) (fx+ 2 (u16-args fields 0 0)))))
+
+  ;; Sum of u16-val over vs plus ", " separators.
+  (def- u16-vals ((vs (list GVal)) (k i64) (acc i64)) -> i64
+    (if (null vs) acc (u16-vals (cdr vs) (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (u16-val (car vs)))))))
+
+  ;; UTF-16 length of `name: value` items joined by ", ".
+  (def- u16-args ((as (list GArg)) (k i64) (acc i64)) -> i64
+    (if (null as)
+      acc
+      (u16-args (cdr as) (fx+ k 1)
+        (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ (fx+ 2 (len (garg-name (car as)))) (u16-val (garg-value (car as)))))))))
+
+  ;; True when a field's single-line `alias: name(args)` exceeds 80 UTF-16 units.
+  (def- field-wrap? ((alias str) (name str) (args (list GArg))) -> bool
+    (and (not (null args))
+      (fx> (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (len alias) 2) 0) (len name)) (fx+ 2 (u16-args args 0 0))) 80)))
+
+  ;; Printed bytes of value v at level lvl.
+  (def- m-val ((v GVal) (lvl i64)) -> i64
+    (match v
+      ((VVar name) (fx+ 1 (len name)))
+      ((VInt raw) (len raw))
+      ((VFloat raw) (len raw))
+      ((VStr val block) (if block (m-block-str val nil lvl) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b))))
+      ((VBool b) (if b 4 5))
+      ((VNull) 4)
+      ((VEnum name) (len name))
+      ((VList items) (fx+ 2 (m-vals items lvl 0 0)))
+      ((VObj fields) (fx+ 2 (m-args fields lvl 0 0)))))
+
+  ;; Printed bytes of vs joined by ", ".
+  (def- m-vals ((vs (list GVal)) (lvl i64) (k i64) (acc i64)) -> i64
+    (if (null vs) acc (m-vals (cdr vs) lvl (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-val (car vs) lvl))))))
+
+  ;; Printed bytes of `name: value` items joined by sep-bytes separators.
+  (def- m-args ((as (list GArg)) (lvl i64) (k i64) (acc i64)) -> i64
+    (if (null as)
+      acc
+      (m-args (cdr as) lvl (fx+ k 1)
+        (fx+ acc (fx+ (if (fx> k 0) 2 0) (fx+ (fx+ 2 (len (garg-name (car as)))) (m-val (garg-value (car as)) lvl)))))))
+
+  ;; Printed bytes of `name: value` items each on its own line at level lvl.
+  (def- m-args-lines ((as (list GArg)) (lvl i64) (acc i64)) -> i64
+    (if (null as)
+      acc
+      (m-args-lines (cdr as) lvl
+        (fx+ acc (fx+ (fx+ 1 (fx* 2 lvl)) (fx+ (fx+ 2 (len (garg-name (car as)))) (m-val (garg-value (car as)) lvl)))))))
+
+  ;; Printed bytes of directives joined by spaces.
+  (def- m-dirs ((ds (list GDir)) (lvl i64) (k i64) (acc i64)) -> i64
+    (if (null ds)
+      acc
+      (let* ((d (car ds)) (args (gdir-args d)))
+        (m-dirs (cdr ds) lvl (fx+ k 1)
+          (fx+ acc (fx+ (fx+ (if (fx> k 0) 1 0) (fx+ 1 (len (gdir-name d))))
+                     (if (null args) 0 (fx+ 2 (m-args args lvl 0 0)))))))))
+
+  ;; Printed bytes of " @d ..." when ds is non-empty.
+  (def- m-dirs-sp ((ds (list GDir)) (lvl i64)) -> i64
+    (if (null ds) 0 (fx+ 1 (m-dirs ds lvl 0 0))))
+
+  ;; Printed bytes of a type reference.
+  (def- m-type ((ty GType)) -> i64
+    (match ty ((TNamed name) (len name)) ((TList of) (fx+ 2 (m-type of))) ((TNonNull of) (fx+ 1 (m-type of)))))
+
+  ;; Printed bytes of a field's argument list (single-line or wrapped).
+  (def- m-field-args ((alias str) (name str) (args (list GArg)) (lvl i64)) -> i64
+    (cond
+      ((null args) 0)
+      ((field-wrap? alias name args) (fx+ (fx+ 2 (fx+ 1 (fx* 2 lvl))) (m-args-lines args (fx+ lvl 1) 0)))
+      (t (fx+ 2 (m-args args lvl 0 0)))))
+
+  ;; Printed bytes of one selection at level lvl.
+  (def- m-sel ((sel GSel) (lvl i64)) -> i64
+    (match sel
+      ((SField alias name args dirs sub)
+       (fx+ (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (len alias) 2) 0) (len name)) (m-field-args alias name args lvl))
+         (fx+ (m-dirs-sp dirs lvl) (if (null sub) 0 (fx+ 1 (m-selset sub lvl))))))
+      ((SSpread name dirs) (fx+ (fx+ 3 (len name)) (m-dirs-sp dirs lvl)))
+      ((SInline on dirs sub)
+       (fx+ (fx+ 3 (if (fx> (len on) 0) (fx+ 4 (len on)) 0)) (fx+ (m-dirs-sp dirs lvl) (fx+ 1 (m-selset sub lvl)))))))
+
+  ;; Printed bytes of the selections of a block, each on its own line at level lvl.
+  (def- m-sels ((sels (list GSel)) (lvl i64) (acc i64)) -> i64
+    (if (null sels) acc (m-sels (cdr sels) lvl (fx+ acc (fx+ (fx+ 1 (fx* 2 lvl)) (m-sel (car sels) lvl))))))
+
+  ;; Printed bytes of a `{ ... }` selection block opened at level lvl.
+  (def- m-selset ((sels (list GSel)) (lvl i64)) -> i64
+    (fx+ (fx+ 3 (fx* 2 lvl)) (m-sels sels (fx+ lvl 1) 0)))
+
+  ;; Printed bytes of a variable definition.
+  (def- m-vardef ((v GVarDef)) -> i64
+    (fx+ (fx+ (fx+ 3 (len (gvardef-name v))) (m-type (gvardef-type v)))
+      (fx+ (match (gvardef-default v) ((res/Some dv) (fx+ 3 (m-val dv 0))) ((res/None) 0)) (m-dirs-sp (gvardef-dirs v) 0))))
+
+  ;; Printed bytes of variable definitions joined by ", ".
+  (def- m-vardefs ((vs (list GVarDef)) (k i64) (acc i64)) -> i64
+    (if (null vs) acc (m-vardefs (cdr vs) (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-vardef (car vs)))))))
+
+  ;; Printed bytes of a description and the line break after it at level lvl.
+  (def- m-desc ((d GDesc) (lvl i64)) -> i64
+    (match d
+      ((NoDesc) 0)
+      ((Desc val block)
+       (fx+ (fx+ 1 (fx* 2 lvl)) (if block (m-block-str val nil lvl) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b)))))))
+
+  ;; Printed bytes of an argument or input field definition at level lvl.
+  (def- m-input ((a GInputVal) (lvl i64)) -> i64
+    (fx+ (fx+ (m-desc (ginputval-desc a) lvl) (fx+ (fx+ 2 (len (ginputval-name a))) (m-type (ginputval-type a))))
+      (fx+ (match (ginputval-default a) ((res/Some dv) (fx+ 3 (m-val dv lvl))) ((res/None) 0))
+        (m-dirs-sp (ginputval-dirs a) lvl))))
+
+  ;; True when a printed input value definition contains a line break.
+  (def- input-nl? ((a GInputVal)) -> bool
+    (or (match (ginputval-desc a) ((NoDesc) nil) (_ t))
+      (match (ginputval-default a) ((res/Some dv) (val-nl? dv)) ((res/None) nil))
+      (dirs-nl? (ginputval-dirs a))))
+
+  ;; True when any input value definition prints a line break (hasMultilineItems).
+  (def- inputs-nl? ((as (list GInputVal))) -> bool
+    (and (not (null as)) (or (input-nl? (car as)) (inputs-nl? (cdr as)))))
+
+  ;; Printed bytes of input definitions joined by ", ".
+  (def- m-inputs ((as (list GInputVal)) (lvl i64) (k i64) (acc i64)) -> i64
+    (if (null as) acc (m-inputs (cdr as) lvl (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-input (car as) lvl))))))
+
+  ;; Printed bytes of input definitions each on its own line at level lvl.
+  (def- m-inputs-lines ((as (list GInputVal)) (lvl i64) (acc i64)) -> i64
+    (if (null as) acc (m-inputs-lines (cdr as) lvl (fx+ acc (fx+ (fx+ 1 (fx* 2 lvl)) (m-input (car as) lvl))))))
+
+  ;; Printed bytes of a field or directive definition's argument list.
+  (def- m-arg-defs ((as (list GInputVal)) (lvl i64)) -> i64
+    (cond
+      ((null as) 0)
+      ((inputs-nl? as) (fx+ (fx+ 2 (fx+ 1 (fx* 2 lvl))) (m-inputs-lines as (fx+ lvl 1) 0)))
+      (t (fx+ 2 (m-inputs as lvl 0 0)))))
+
+  ;; Printed bytes of a `{ ... }` block of n items whose own bytes at level lvl+1 sum to inner.
+  (def- m-block-of ((inner i64) (n i64) (lvl i64)) -> i64
+    (if (fx= n 0) 0 (fx+ (fx+ 3 (fx* 2 lvl)) (fx+ inner (fx* n (fx+ 1 (fx* 2 (fx+ lvl 1))))))))
+
+  ;; Sum of field definition bytes at level lvl.
+  (def- m-fielddefs ((fs (list GFieldDef)) (lvl i64) (acc i64)) -> i64
+    (if (null fs)
+      acc
+      (let ((f (car fs)))
+        (m-fielddefs (cdr fs) lvl
+          (fx+ acc (fx+ (fx+ (m-desc (gfielddef-desc f) lvl) (len (gfielddef-name f)))
+                     (fx+ (m-arg-defs (gfielddef-args f) lvl)
+                       (fx+ (fx+ 2 (m-type (gfielddef-type f))) (m-dirs-sp (gfielddef-dirs f) lvl)))))))))
+
+  ;; Sum of input definition bytes at level lvl (block items).
+  (def- m-inputs-sum ((as (list GInputVal)) (lvl i64) (acc i64)) -> i64
+    (if (null as) acc (m-inputs-sum (cdr as) lvl (fx+ acc (m-input (car as) lvl)))))
+
+  ;; Sum of enum value definition bytes at level lvl.
+  (def- m-enumvals ((es (list GEnumVal)) (lvl i64) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (let ((e (car es)))
+        (m-enumvals (cdr es) lvl
+          (fx+ acc (fx+ (fx+ (m-desc (genumval-desc e) lvl) (len (genumval-name e))) (m-dirs-sp (genumval-dirs e) lvl)))))))
+
+  ;; Sum of root operation type bytes.
+  (def- m-optypes ((os (list GOpType)) (acc i64)) -> i64
+    (if (null os)
+      acc
+      (m-optypes (cdr os) (fx+ acc (fx+ (fx+ 2 (len (op-word (goptype-op (car os))))) (len (goptype-type (car os))))))))
+
+  ;; Bytes of names joined by a separator of sep bytes.
+  (def- m-names ((xs (list str)) (sep i64) (k i64) (acc i64)) -> i64
+    (if (null xs) acc (m-names (cdr xs) sep (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) sep 0) (len (car xs)))))))
+
+  ;; Printed bytes of a top-level definition; after-open forces the explicit `query` keyword (see def-open?).
+  (def- m-def ((d GDef) (after-open bool)) -> i64
+    (match d
+      ((DOp kind name vars dirs sel)
+       (if (and (fx= kind 0) (fx= (len name) 0) (null vars) (null dirs) (not after-open))
+         (m-selset sel 0)
+         (fx+ (fx+ (len (op-word kind))
+                (if (and (fx= (len name) 0) (null vars)) 0
+                  (fx+ (fx+ 1 (len name)) (if (null vars) 0 (fx+ 2 (m-vardefs vars 0 0))))))
+           (fx+ (m-dirs-sp dirs 0) (fx+ 1 (m-selset sel 0))))))
+      ((DFrag name on dirs sel)
+       (fx+ (fx+ (fx+ 14 (len name)) (len on)) (fx+ (if (null dirs) 0 (fx+ 1 (m-dirs dirs 0 0 0))) (m-selset sel 0))))
+      ((DSchema ext desc dirs ops)
+       (fx+ (fx+ (m-desc desc 0) (if ext 13 6))
+         (fx+ (m-dirs-sp dirs 0) (if (null ops) 0 (fx+ 1 (m-block-of (m-optypes ops 0) (len ops) 0))))))
+      ((DScalar ext desc name dirs) (fx+ (fx+ (m-desc desc 0) (if ext 14 7)) (fx+ (len name) (m-dirs-sp dirs 0))))
+      ((DObject ext iface desc name ifs dirs fields)
+        (fx+
+          (fx+
+            (fx+ (m-desc desc 0)
+              (cond
+                (iface (if ext 17 10))
+                (ext 12)
+                (t 5)))
+            (len name))
+          (fx+ (if (null ifs) 0 (fx+ 12 (m-names ifs 3 0 0)))
+            (fx+ (m-dirs-sp dirs 0) (if (null fields) 0 (fx+ 1 (m-block-of (m-fielddefs fields 1 0) (len fields) 0)))))))
+      ((DUnion ext desc name dirs types)
+       (fx+ (fx+ (fx+ (m-desc desc 0) (if ext 13 6)) (len name))
+         (fx+ (m-dirs-sp dirs 0) (if (null types) 0 (fx+ 3 (m-names types 3 0 0))))))
+      ((DEnum ext desc name dirs vals)
+       (fx+ (fx+ (fx+ (m-desc desc 0) (if ext 12 5)) (len name))
+         (fx+ (m-dirs-sp dirs 0) (if (null vals) 0 (fx+ 1 (m-block-of (m-enumvals vals 1 0) (len vals) 0))))))
+      ((DInput ext desc name dirs fields)
+       (fx+ (fx+ (fx+ (m-desc desc 0) (if ext 13 6)) (len name))
+         (fx+ (m-dirs-sp dirs 0) (if (null fields) 0 (fx+ 1 (m-block-of (m-inputs-sum fields 1 0) (len fields) 0))))))
+      ((DDirective desc name args rep locs)
+       (fx+ (fx+ (fx+ (m-desc desc 0) 11) (fx+ (len name) (m-arg-defs args 0)))
+         (fx+ (if rep 11 0) (fx+ 4 (m-names locs 3 0 0)))))))
+
+  ;; True when a definition ends without its optional `{ ... }` body, so a following `{` would be read as that body.
+  (def- def-open? ((d GDef)) -> bool
+    (match d
+      ((DSchema _ _ _ ops) (null ops))
+      ((DObject _ _ _ _ _ _ fields) (null fields))
+      ((DEnum _ _ _ _ vals) (null vals))
+      ((DInput _ _ _ _ fields) (null fields))
+      (_ nil)))
+
+  ;; Printed bytes of definitions joined by blank lines; prev-open marks a predecessor that could absorb a `{`.
+  (def- m-defs ((ds (list GDef)) (k i64) (prev-open bool) (acc i64)) -> i64
+    (if (null ds)
+      acc
+      (m-defs (cdr ds) (fx+ k 1) (def-open? (car ds)) (fx+ acc (fx+ (if (fx> k 0) 2 0) (m-def (car ds) prev-open))))))
+
+  ;; Appends value v at level lvl.
+  (def- e-val ((v GVal) (lvl i64) (out !strbuf)) -> !strbuf
+    (match v
+      ((VVar name) (let* (((o !strbuf) (strbuf-push-byte! out 36))) (strbuf-push-str! o name)))
+      ((VInt raw) (strbuf-push-str! out raw))
+      ((VFloat raw) (strbuf-push-str! out raw))
+      ((VStr val block) (if block (e-block-str val nil lvl out) (e-str val out)))
+      ((VBool b) (strbuf-push-str! out (if b "true" "false")))
+      ((VNull) (strbuf-push-str! out "null"))
+      ((VEnum name) (strbuf-push-str! out name))
+      ((VList items)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (e-vals items lvl 0 o1)))
+         (strbuf-push-byte! o2 93)))
+      ((VObj fields)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (e-args fields lvl 0 o1)))
+         (strbuf-push-byte! o2 125)))))
+
+  ;; Appends vs joined by ", ".
+  (def- e-vals ((vs (list GVal)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
+    (if (null vs)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out)) ((o2 !strbuf) (e-val (car vs) lvl o1)))
+        (e-vals (cdr vs) lvl (fx+ k 1) o2))))
+
+  ;; Appends one `name: value` item.
+  (def- e-arg ((a GArg) (lvl i64) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-str! out (garg-name a))) ((o2 !strbuf) (strbuf-push-str! o1 ": ")))
+      (e-val (garg-value a) lvl o2)))
+
+  ;; Appends `name: value` items joined by ", ".
+  (def- e-args ((as (list GArg)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out)) ((o2 !strbuf) (e-arg (car as) lvl o1)))
+        (e-args (cdr as) lvl (fx+ k 1) o2))))
+
+  ;; Appends `name: value` items each on its own line at level lvl.
+  (def- e-args-lines ((as (list GArg)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-arg (car as) lvl o1)))
+        (e-args-lines (cdr as) lvl o2))))
+
+  ;; Appends directives joined by spaces.
+  (def- e-dirs ((ds (list GDir)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
+    (if (null ds)
+      out
+      (let* ((d (car ds))
+             ((o1 !strbuf) (if (fx> k 0) (strbuf-push-byte! out 32) out))
+             ((o2 !strbuf) (strbuf-push-byte! o1 64))
+             ((o3 !strbuf) (strbuf-push-str! o2 (gdir-name d)))
+             ((o4 !strbuf) (if (null (gdir-args d)) o3
+                             (let* (((p1 !strbuf) (strbuf-push-byte! o3 40)) ((p2 !strbuf) (e-args (gdir-args d) lvl 0 p1)))
+                               (strbuf-push-byte! p2 41)))))
+        (e-dirs (cdr ds) lvl (fx+ k 1) o4))))
+
+  ;; Appends " @d ..." when ds is non-empty.
+  (def- e-dirs-sp ((ds (list GDir)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null ds) out (let* (((o !strbuf) (strbuf-push-byte! out 32))) (e-dirs ds lvl 0 o))))
+
+  ;; Appends a type reference.
+  (def- e-type ((ty GType) (out !strbuf)) -> !strbuf
+    (match ty
+      ((TNamed name) (strbuf-push-str! out name))
+      ((TList of) (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (e-type of o1))) (strbuf-push-byte! o2 93)))
+      ((TNonNull of) (let* (((o1 !strbuf) (e-type of out))) (strbuf-push-byte! o1 33)))))
+
+  ;; Appends a field's argument list, wrapped one per line past 80 UTF-16 units.
+  (def- e-field-args ((alias str) (name str) (args (list GArg)) (lvl i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((null args) out)
+      ((field-wrap? alias name args)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (e-args-lines args (fx+ lvl 1) o1))
+              ((o3 !strbuf) (nl o2 lvl)))
+         (strbuf-push-byte! o3 41)))
+      (t (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (e-args args lvl 0 o1)))
+           (strbuf-push-byte! o2 41)))))
+
+  ;; Appends one selection at level lvl.
+  (def- e-sel ((sel GSel) (lvl i64) (out !strbuf)) -> !strbuf
+    (match sel
+      ((SField alias name args dirs sub)
+       (let* (((o1 !strbuf) (if (fx> (len alias) 0) (let* (((p !strbuf) (strbuf-push-str! out alias))) (strbuf-push-str! p ": ")) out))
+              ((o2 !strbuf) (strbuf-push-str! o1 name))
+              ((o3 !strbuf) (e-field-args alias name args lvl o2))
+              ((o4 !strbuf) (e-dirs-sp dirs lvl o3)))
+         (if (null sub) o4 (let* (((o5 !strbuf) (strbuf-push-byte! o4 32))) (e-selset sub lvl o5)))))
+      ((SSpread name dirs)
+       (let* (((o1 !strbuf) (strbuf-push-str! out "...")) ((o2 !strbuf) (strbuf-push-str! o1 name)))
+         (e-dirs-sp dirs lvl o2)))
+      ((SInline on dirs sub)
+       (let* (((o1 !strbuf) (strbuf-push-str! out "..."))
+              ((o2 !strbuf) (if (fx> (len on) 0) (let* (((p !strbuf) (strbuf-push-str! o1 " on "))) (strbuf-push-str! p on)) o1))
+              ((o3 !strbuf) (e-dirs-sp dirs lvl o2))
+              ((o4 !strbuf) (strbuf-push-byte! o3 32)))
+         (e-selset sub lvl o4)))))
+
+  ;; Appends selections each on its own line at level lvl.
+  (def- e-sels ((sels (list GSel)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null sels)
+      out
+      (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-sel (car sels) lvl o1)))
+        (e-sels (cdr sels) lvl o2))))
+
+  ;; Appends a `{ ... }` selection block opened at level lvl.
+  (def- e-selset ((sels (list GSel)) (lvl i64) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (e-sels sels (fx+ lvl 1) o1)) ((o3 !strbuf) (nl o2 lvl)))
+      (strbuf-push-byte! o3 125)))
+
+  ;; Appends one variable definition.
+  (def- e-vardef ((v GVarDef) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-byte! out 36)) ((o2 !strbuf) (strbuf-push-str! o1 (gvardef-name v)))
+           ((o3 !strbuf) (strbuf-push-str! o2 ": ")) ((o4 !strbuf) (e-type (gvardef-type v) o3))
+           ((o5 !strbuf) (match (gvardef-default v)
+                           ((res/Some dv) (let* (((p !strbuf) (strbuf-push-str! o4 " = "))) (e-val dv 0 p)))
+                           ((res/None) o4))))
+      (e-dirs-sp (gvardef-dirs v) 0 o5)))
+
+  ;; Appends variable definitions joined by ", ".
+  (def- e-vardefs ((vs (list GVarDef)) (k i64) (out !strbuf)) -> !strbuf
+    (if (null vs)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out)) ((o2 !strbuf) (e-vardef (car vs) o1)))
+        (e-vardefs (cdr vs) (fx+ k 1) o2))))
+
+  ;; Appends a description and the line break after it at level lvl.
+  (def- e-desc ((d GDesc) (lvl i64) (out !strbuf)) -> !strbuf
+    (match d
+      ((NoDesc) out)
+      ((Desc val block) (let* (((o !strbuf) (if block (e-block-str val nil lvl out) (e-str val out)))) (nl o lvl)))))
+
+  ;; Appends an argument or input field definition at level lvl.
+  (def- e-input ((a GInputVal) (lvl i64) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (e-desc (ginputval-desc a) lvl out)) ((o2 !strbuf) (strbuf-push-str! o1 (ginputval-name a)))
+           ((o3 !strbuf) (strbuf-push-str! o2 ": ")) ((o4 !strbuf) (e-type (ginputval-type a) o3))
+           ((o5 !strbuf) (match (ginputval-default a)
+                           ((res/Some dv) (let* (((p !strbuf) (strbuf-push-str! o4 " = "))) (e-val dv lvl p)))
+                           ((res/None) o4))))
+      (e-dirs-sp (ginputval-dirs a) lvl o5)))
+
+  ;; Appends input definitions joined by ", ".
+  (def- e-inputs ((as (list GInputVal)) (lvl i64) (k i64) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out ", ") out)) ((o2 !strbuf) (e-input (car as) lvl o1)))
+        (e-inputs (cdr as) lvl (fx+ k 1) o2))))
+
+  ;; Appends input definitions each on its own line at level lvl.
+  (def- e-inputs-lines ((as (list GInputVal)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-input (car as) lvl o1)))
+        (e-inputs-lines (cdr as) lvl o2))))
+
+  ;; Appends a field or directive definition's argument list.
+  (def- e-arg-defs ((as (list GInputVal)) (lvl i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((null as) out)
+      ((inputs-nl? as)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (e-inputs-lines as (fx+ lvl 1) o1))
+              ((o3 !strbuf) (nl o2 lvl)))
+         (strbuf-push-byte! o3 41)))
+      (t (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (e-inputs as lvl 0 o1)))
+           (strbuf-push-byte! o2 41)))))
+
+  ;; Appends field definitions each on its own line at level lvl.
+  (def- e-fielddefs ((fs (list GFieldDef)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null fs)
+      out
+      (let* ((f (car fs))
+             ((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-desc (gfielddef-desc f) lvl o1))
+             ((o3 !strbuf) (strbuf-push-str! o2 (gfielddef-name f))) ((o4 !strbuf) (e-arg-defs (gfielddef-args f) lvl o3))
+             ((o5 !strbuf) (strbuf-push-str! o4 ": ")) ((o6 !strbuf) (e-type (gfielddef-type f) o5))
+             ((o7 !strbuf) (e-dirs-sp (gfielddef-dirs f) lvl o6)))
+        (e-fielddefs (cdr fs) lvl o7))))
+
+  ;; Appends enum value definitions each on its own line at level lvl.
+  (def- e-enumvals ((es (list GEnumVal)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null es)
+      out
+      (let* ((e (car es))
+             ((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-desc (genumval-desc e) lvl o1))
+             ((o3 !strbuf) (strbuf-push-str! o2 (genumval-name e))) ((o4 !strbuf) (e-dirs-sp (genumval-dirs e) lvl o3)))
+        (e-enumvals (cdr es) lvl o4))))
+
+  ;; Appends root operation types each on its own line at level lvl.
+  (def- e-optypes ((os (list GOpType)) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (null os)
+      out
+      (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (strbuf-push-str! o1 (op-word (goptype-op (car os)))))
+             ((o3 !strbuf) (strbuf-push-str! o2 ": ")) ((o4 !strbuf) (strbuf-push-str! o3 (goptype-type (car os)))))
+        (e-optypes (cdr os) lvl o4))))
+
+  ;; Appends names joined by sep.
+  (def- e-names ((xs (list str)) (sep str) (k i64) (out !strbuf)) -> !strbuf
+    (if (null xs)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out sep) out)) ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
+        (e-names (cdr xs) sep (fx+ k 1) o2))))
+
+  ;; Opens a top-level `{ ... }` block after a definition head.
+  (def- e-block-open ((out !strbuf)) -> !strbuf
+    (strbuf-push-str! out " {"))
+
+  ;; Closes a block opened at level 0.
+  (def- e-block-close ((out !strbuf)) -> !strbuf
+    (strbuf-push-str! out "\n}"))
+
+  ;; Appends the keyword of a type system definition, its description, name and directives.
+  (def- e-head ((desc GDesc) (kw str) (name str) (dirs (list GDir)) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (e-desc desc 0 out)) ((o2 !strbuf) (strbuf-push-str! o1 kw)) ((o3 !strbuf) (strbuf-push-str! o2 name)))
+      (e-dirs-sp dirs 0 o3)))
+
+  ;; Appends one top-level definition. An anonymous query right after a body-less type definition keeps its `query`
+  ;; keyword (graphql-js prints `{` there, which would reparse as that type's body).
+  (def- e-def ((d GDef) (after-open bool) (out !strbuf)) -> !strbuf
+    (match d
+      ((DOp kind name vars dirs sel)
+       (if (and (fx= kind 0) (fx= (len name) 0) (null vars) (null dirs) (not after-open))
+         (e-selset sel 0 out)
+         (let* (((o1 !strbuf) (strbuf-push-str! out (op-word kind)))
+                ((o2 !strbuf) (if (and (fx= (len name) 0) (null vars)) o1
+                                (let* (((p1 !strbuf) (strbuf-push-byte! o1 32)) ((p2 !strbuf) (strbuf-push-str! p1 name)))
+                                  (if (null vars) p2
+                                    (let* (((q1 !strbuf) (strbuf-push-byte! p2 40)) ((q2 !strbuf) (e-vardefs vars 0 q1)))
+                                      (strbuf-push-byte! q2 41))))))
+                ((o3 !strbuf) (e-dirs-sp dirs 0 o2))
+                ((o4 !strbuf) (strbuf-push-byte! o3 32)))
+           (e-selset sel 0 o4))))
+      ((DFrag name on dirs sel)
+       (let* (((o1 !strbuf) (strbuf-push-str! out "fragment ")) ((o2 !strbuf) (strbuf-push-str! o1 name))
+              ((o3 !strbuf) (strbuf-push-str! o2 " on ")) ((o4 !strbuf) (strbuf-push-str! o3 on))
+              ((o5 !strbuf) (strbuf-push-byte! o4 32))
+              ((o6 !strbuf) (if (null dirs) o5 (let* (((p !strbuf) (e-dirs dirs 0 0 o5))) (strbuf-push-byte! p 32)))))
+         (e-selset sel 0 o6)))
+      ((DSchema ext desc dirs ops)
+       (let* (((o1 !strbuf) (e-head desc (if ext "extend schema" "schema") "" dirs out)))
+         (if (null ops) o1
+           (let* (((o2 !strbuf) (e-block-open o1)) ((o3 !strbuf) (e-optypes ops 1 o2))) (e-block-close o3)))))
+      ((DScalar ext desc name dirs) (e-head desc (if ext "extend scalar " "scalar ") name dirs out))
+      ((DObject ext iface desc name ifs dirs fields)
+       (let* (((o1 !strbuf) (e-desc desc 0 out))
+              ((o2 !strbuf) (strbuf-push-str! o1 (if iface (if ext "extend interface " "interface ") (if ext "extend type " "type "))))
+              ((o3 !strbuf) (strbuf-push-str! o2 name))
+              ((o4 !strbuf) (if (null ifs) o3 (let* (((p !strbuf) (strbuf-push-str! o3 " implements "))) (e-names ifs " & " 0 p))))
+              ((o5 !strbuf) (e-dirs-sp dirs 0 o4)))
+         (if (null fields) o5
+           (let* (((o6 !strbuf) (e-block-open o5)) ((o7 !strbuf) (e-fielddefs fields 1 o6))) (e-block-close o7)))))
+      ((DUnion ext desc name dirs types)
+       (let* (((o1 !strbuf) (e-head desc (if ext "extend union " "union ") name dirs out)))
+         (if (null types) o1 (let* (((o2 !strbuf) (strbuf-push-str! o1 " = "))) (e-names types " | " 0 o2)))))
+      ((DEnum ext desc name dirs vals)
+       (let* (((o1 !strbuf) (e-head desc (if ext "extend enum " "enum ") name dirs out)))
+         (if (null vals) o1
+           (let* (((o2 !strbuf) (e-block-open o1)) ((o3 !strbuf) (e-enumvals vals 1 o2))) (e-block-close o3)))))
+      ((DInput ext desc name dirs fields)
+       (let* (((o1 !strbuf) (e-head desc (if ext "extend input " "input ") name dirs out)))
+         (if (null fields) o1
+           (let* (((o2 !strbuf) (e-block-open o1)) ((o3 !strbuf) (e-inputs-lines fields 1 o2))) (e-block-close o3)))))
+      ((DDirective desc name args rep locs)
+       (let* (((o1 !strbuf) (e-desc desc 0 out)) ((o2 !strbuf) (strbuf-push-str! o1 "directive @"))
+              ((o3 !strbuf) (strbuf-push-str! o2 name)) ((o4 !strbuf) (e-arg-defs args 0 o3))
+              ((o5 !strbuf) (if rep (strbuf-push-str! o4 " repeatable") o4))
+              ((o6 !strbuf) (strbuf-push-str! o5 " on ")))
+         (e-names locs " | " 0 o6)))))
+
+  ;; Appends definitions joined by blank lines; prev-open marks a predecessor that could absorb a `{`.
+  (def- e-defs ((ds (list GDef)) (k i64) (prev-open bool) (out !strbuf)) -> !strbuf
+    (if (null ds)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out "\n\n") out)) ((o2 !strbuf) (e-def (car ds) prev-open o1)))
+        (e-defs (cdr ds) (fx+ k 1) (def-open? (car ds)) o2))))
+
+  ;; Prints doc canonically when its exact size fits the max-bytes cap of o; the size pass runs first, so an
+  ;; oversized result is refused before any buffer is allocated.
+  (def gql-print-opts ((doc GqlDoc) (o GqlOpts)) -> (res/Result str str)
+    (let* ((defs (gqldoc-defs doc)) (size (m-defs defs 0 nil 0)) (cap (gqlopts-cap-bytes o)))
+      (if (fx> size cap)
+        (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
+        (let ((out (strbuf-to-str (e-defs defs 0 nil (strbuf-new (if (fx> size 0) size 1))))))
+          (if (fx= (len out) size) (res/Ok out) (res/Err "graphql: internal printer size mismatch"))))))
+
+  ;; Prints doc canonically (graphql-js 16 layout, reparsing to an equal document) under the 64 MiB output cap.
+  (def gql-print ((doc GqlDoc)) -> (res/Result str str)
+    (gql-print-opts doc (gql-default-opts)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact printer (stripIgnoredCharacters of the canonical print), with an exact size pass
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends a space when the previous token was a word (Name, number or string).
+  (def- c-space ((out !strbuf) (pw bool)) -> !strbuf
+    (if pw (strbuf-push-byte! out 32) out))
+
+  ;; Appends a word token, space-separated from a preceding word.
+  (def- c-word ((out !strbuf) (pw bool) (w str)) -> !strbuf
+    (let* (((o !strbuf) (c-space out pw))) (strbuf-push-str! o w)))
+
+  ;; Last directive of a non-empty list.
+  (def- last-dir ((ds (list GDir))) -> GDir
+    (if (null (cdr ds)) (car ds) (last-dir (cdr ds))))
+
+  ;; True when a printed value ends with a word token.
+  (def- val-word? ((v GVal)) -> bool
+    (match v ((VList _) nil) ((VObj _) nil) (_ t)))
+
+  ;; True when a printed type ends with a word token.
+  (def- type-word? ((ty GType)) -> bool
+    (match ty ((TNamed _) t) (_ nil)))
+
+  ;; True when directives ds end with a word; dflt when ds is empty.
+  (def- dirs-word? ((ds (list GDir)) (dflt bool)) -> bool
+    (if (null ds) dflt (null (gdir-args (last-dir ds)))))
+
+  ;; True when a selection ends with a word.
+  (def- sel-word? ((sel GSel)) -> bool
+    (match sel
+      ((SField _ _ args dirs sub) (and (null sub) (dirs-word? dirs (null args))))
+      ((SSpread _ dirs) (dirs-word? dirs t))
+      ((SInline _ _ _) nil)))
+
+  ;; True when an input value definition ends with a word.
+  (def- input-word? ((a GInputVal)) -> bool
+    (dirs-word? (ginputval-dirs a)
+      (match (ginputval-default a) ((res/Some dv) (val-word? dv)) ((res/None) (type-word? (ginputval-type a))))))
+
+  ;; True when a definition ends with a word.
+  (def- def-word? ((d GDef)) -> bool
+    (match d
+      ((DOp _ _ _ _ _) nil)
+      ((DFrag _ _ _ _) nil)
+      ((DSchema _ _ dirs ops) (and (null ops) (dirs-word? dirs t)))
+      ((DScalar _ _ _ dirs) (dirs-word? dirs t))
+      ((DObject _ _ _ _ _ dirs fields) (and (null fields) (dirs-word? dirs t)))
+      ((DUnion _ _ _ dirs types) (or (not (null types)) (dirs-word? dirs t)))
+      ((DEnum _ _ _ dirs vals) (and (null vals) (dirs-word? dirs t)))
+      ((DInput _ _ _ dirs fields) (and (null fields) (dirs-word? dirs t)))
+      ((DDirective _ _ _ _ _) t)))
+
+  ;; Appends a compact value.
+  (def- c-val ((v GVal) (pw bool) (out !strbuf)) -> !strbuf
+    (match v
+      ((VVar name) (let* (((o !strbuf) (strbuf-push-byte! out 36))) (strbuf-push-str! o name)))
+      ((VInt raw) (c-word out pw raw))
+      ((VFloat raw) (c-word out pw raw))
+      ((VStr val block) (let* (((o !strbuf) (c-space out pw))) (if block (e-block-str val t 0 o) (e-str val o))))
+      ((VBool b) (c-word out pw (if b "true" "false")))
+      ((VNull) (c-word out pw "null"))
+      ((VEnum name) (c-word out pw name))
+      ((VList items)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (c-vals items nil o1))) (strbuf-push-byte! o2 93)))
+      ((VObj fields)
+       (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (c-args fields nil o1))) (strbuf-push-byte! o2 125)))))
+
+  ;; Appends compact list items.
+  (def- c-vals ((vs (list GVal)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null vs) out (let* (((o !strbuf) (c-val (car vs) pw out))) (c-vals (cdr vs) (val-word? (car vs)) o))))
+
+  ;; Appends compact `name:value` items.
+  (def- c-args ((as (list GArg)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* ((a (car as)) ((o1 !strbuf) (c-word out pw (garg-name a))) ((o2 !strbuf) (strbuf-push-byte! o1 58))
+             ((o3 !strbuf) (c-val (garg-value a) nil o2)))
+        (c-args (cdr as) (val-word? (garg-value a)) o3))))
+
+  ;; Appends a compact parenthesized argument list when non-empty.
+  (def- c-paren-args ((as (list GArg)) (out !strbuf)) -> !strbuf
+    (if (null as) out
+      (let* (((o1 !strbuf) (strbuf-push-byte! out 40)) ((o2 !strbuf) (c-args as nil o1))) (strbuf-push-byte! o2 41))))
+
+  ;; Appends compact directives.
+  (def- c-dirs ((ds (list GDir)) (out !strbuf)) -> !strbuf
+    (if (null ds)
+      out
+      (let* (((o1 !strbuf) (strbuf-push-byte! out 64)) ((o2 !strbuf) (strbuf-push-str! o1 (gdir-name (car ds))))
+             ((o3 !strbuf) (c-paren-args (gdir-args (car ds)) o2)))
+        (c-dirs (cdr ds) o3))))
+
+  ;; Appends a compact type.
+  (def- c-type ((ty GType) (pw bool) (out !strbuf)) -> !strbuf
+    (match ty
+      ((TNamed name) (c-word out pw name))
+      ((TList of) (let* (((o1 !strbuf) (strbuf-push-byte! out 91)) ((o2 !strbuf) (c-type of nil o1))) (strbuf-push-byte! o2 93)))
+      ((TNonNull of) (let* (((o1 !strbuf) (c-type of pw out))) (strbuf-push-byte! o1 33)))))
+
+  ;; Appends one compact selection.
+  (def- c-sel ((sel GSel) (pw bool) (out !strbuf)) -> !strbuf
+    (match sel
+      ((SField alias name args dirs sub)
+       (let* (((o1 !strbuf) (if (fx> (len alias) 0)
+                              (let* (((p1 !strbuf) (c-word out pw alias)) ((p2 !strbuf) (strbuf-push-byte! p1 58)))
+                                (strbuf-push-str! p2 name))
+                              (c-word out pw name)))
+              ((o2 !strbuf) (c-paren-args args o1))
+              ((o3 !strbuf) (c-dirs dirs o2)))
+         (if (null sub) o3 (c-selset sub o3))))
+      ((SSpread name dirs)
+       (let* (((o1 !strbuf) (c-space out pw)) ((o2 !strbuf) (strbuf-push-str! o1 "...")) ((o3 !strbuf) (strbuf-push-str! o2 name)))
+         (c-dirs dirs o3)))
+      ((SInline on dirs sub)
+       (let* (((o1 !strbuf) (c-space out pw)) ((o2 !strbuf) (strbuf-push-str! o1 "..."))
+              ((o3 !strbuf) (if (fx> (len on) 0) (let* (((p !strbuf) (strbuf-push-str! o2 "on "))) (strbuf-push-str! p on)) o2))
+              ((o4 !strbuf) (c-dirs dirs o3)))
+         (c-selset sub o4)))))
+
+  ;; Appends compact selections.
+  (def- c-sels ((sels (list GSel)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null sels) out (let* (((o !strbuf) (c-sel (car sels) pw out))) (c-sels (cdr sels) (sel-word? (car sels)) o))))
+
+  ;; Appends a compact selection set.
+  (def- c-selset ((sels (list GSel)) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-byte! out 123)) ((o2 !strbuf) (c-sels sels nil o1))) (strbuf-push-byte! o2 125)))
+
+  ;; Appends a compact description (a word) when present.
+  (def- c-desc ((d GDesc) (pw bool) (out !strbuf)) -> !strbuf
+    (match d
+      ((NoDesc) out)
+      ((Desc val block) (let* (((o !strbuf) (c-space out pw))) (if block (e-block-str val t 0 o) (e-str val o))))))
+
+  ;; True when d is present.
+  (def- has-desc? ((d GDesc)) -> bool
+    (match d ((NoDesc) nil) (_ t)))
+
+  ;; Appends compact input value definitions.
+  (def- c-inputs ((as (list GInputVal)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null as)
+      out
+      (let* ((a (car as))
+             ((o1 !strbuf) (c-desc (ginputval-desc a) pw out))
+             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (ginputval-desc a))) (ginputval-name a)))
+             ((o3 !strbuf) (strbuf-push-byte! o2 58))
+             ((o4 !strbuf) (c-type (ginputval-type a) nil o3))
+             ((o5 !strbuf) (match (ginputval-default a)
+                             ((res/Some dv) (let* (((p !strbuf) (strbuf-push-byte! o4 61))) (c-val dv nil p)))
+                             ((res/None) o4)))
+             ((o6 !strbuf) (c-dirs (ginputval-dirs a) o5)))
+        (c-inputs (cdr as) (input-word? a) o6))))
+
+  ;; Appends a compact bracketed input definition list when non-empty.
+  (def- c-input-block ((as (list GInputVal)) (open i64) (close i64) (out !strbuf)) -> !strbuf
+    (if (null as) out
+      (let* (((o1 !strbuf) (strbuf-push-byte! out open)) ((o2 !strbuf) (c-inputs as nil o1))) (strbuf-push-byte! o2 close))))
+
+  ;; Appends compact field definitions.
+  (def- c-fielddefs ((fs (list GFieldDef)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null fs)
+      out
+      (let* ((f (car fs))
+             ((o1 !strbuf) (c-desc (gfielddef-desc f) pw out))
+             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (gfielddef-desc f))) (gfielddef-name f)))
+             ((o3 !strbuf) (c-input-block (gfielddef-args f) 40 41 o2))
+             ((o4 !strbuf) (strbuf-push-byte! o3 58))
+             ((o5 !strbuf) (c-type (gfielddef-type f) nil o4))
+             ((o6 !strbuf) (c-dirs (gfielddef-dirs f) o5)))
+        (c-fielddefs (cdr fs) (dirs-word? (gfielddef-dirs f) (type-word? (gfielddef-type f))) o6))))
+
+  ;; Appends compact enum value definitions.
+  (def- c-enumvals ((es (list GEnumVal)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null es)
+      out
+      (let* ((e (car es))
+             ((o1 !strbuf) (c-desc (genumval-desc e) pw out))
+             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (genumval-desc e))) (genumval-name e)))
+             ((o3 !strbuf) (c-dirs (genumval-dirs e) o2)))
+        (c-enumvals (cdr es) (dirs-word? (genumval-dirs e) t) o3))))
+
+  ;; Appends compact root operation types.
+  (def- c-optypes ((os (list GOpType)) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null os)
+      out
+      (let* (((o1 !strbuf) (c-word out pw (op-word (goptype-op (car os))))) ((o2 !strbuf) (strbuf-push-byte! o1 58))
+             ((o3 !strbuf) (strbuf-push-str! o2 (goptype-type (car os)))))
+        (c-optypes (cdr os) t o3))))
+
+  ;; Appends names joined by a punctuator byte.
+  (def- c-names ((xs (list str)) (sep i64) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null xs)
+      out
+      (let* (((o !strbuf) (c-word out pw (car xs))))
+        (if (null (cdr xs)) o (let* (((p !strbuf) (strbuf-push-byte! o sep))) (c-names (cdr xs) sep nil p))))))
+
+  ;; Appends the description, keyword words and name of a type system definition head.
+  (def- c-head ((desc GDesc) (ext bool) (kw str) (name str) (pw bool) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (c-desc desc pw out))
+           (pw1 (or pw (has-desc? desc)))
+           ((o2 !strbuf) (if ext (c-word o1 pw1 "extend") o1))
+           ((o3 !strbuf) (c-word o2 (or pw1 ext) kw)))
+      (if (fx> (len name) 0) (c-word o3 t name) o3)))
+
+  ;; Appends one compact definition (after-open keeps the `query` keyword, as in e-def).
+  (def- c-def ((d GDef) (pw bool) (after-open bool) (out !strbuf)) -> !strbuf
+    (match d
+      ((DOp kind name vars dirs sel)
+       (if (and (fx= kind 0) (fx= (len name) 0) (null vars) (null dirs) (not after-open))
+         (c-selset sel out)
+         (let* (((o1 !strbuf) (c-word out pw (op-word kind)))
+                ((o2 !strbuf) (if (fx> (len name) 0) (c-word o1 t name) o1))
+                ((o3 !strbuf) (if (null vars) o2
+                                (let* (((p1 !strbuf) (strbuf-push-byte! o2 40)) ((p2 !strbuf) (c-vardefs vars p1)))
+                                  (strbuf-push-byte! p2 41))))
+                ((o4 !strbuf) (c-dirs dirs o3)))
+           (c-selset sel o4))))
+      ((DFrag name on dirs sel)
+       (let* (((o1 !strbuf) (c-word out pw "fragment")) ((o2 !strbuf) (c-word o1 t name)) ((o3 !strbuf) (c-word o2 t "on"))
+              ((o4 !strbuf) (c-word o3 t on)) ((o5 !strbuf) (c-dirs dirs o4)))
+         (c-selset sel o5)))
+      ((DSchema ext desc dirs ops)
+       (let* (((o1 !strbuf) (c-head desc ext "schema" "" pw out)) ((o2 !strbuf) (c-dirs dirs o1)))
+         (if (null ops) o2
+           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-optypes ops nil o3))) (strbuf-push-byte! o4 125)))))
+      ((DScalar ext desc name dirs) (let* (((o1 !strbuf) (c-head desc ext "scalar" name pw out))) (c-dirs dirs o1)))
+      ((DObject ext iface desc name ifs dirs fields)
+       (let* (((o1 !strbuf) (c-head desc ext (if iface "interface" "type") name pw out))
+              ((o2 !strbuf) (if (null ifs) o1 (let* (((p !strbuf) (c-word o1 t "implements"))) (c-names ifs 38 t p))))
+              ((o3 !strbuf) (c-dirs dirs o2)))
+         (if (null fields) o3
+           (let* (((o4 !strbuf) (strbuf-push-byte! o3 123)) ((o5 !strbuf) (c-fielddefs fields nil o4))) (strbuf-push-byte! o5 125)))))
+      ((DUnion ext desc name dirs types)
+       (let* (((o1 !strbuf) (c-head desc ext "union" name pw out)) ((o2 !strbuf) (c-dirs dirs o1)))
+         (if (null types) o2 (let* (((o3 !strbuf) (strbuf-push-byte! o2 61))) (c-names types 124 nil o3)))))
+      ((DEnum ext desc name dirs vals)
+       (let* (((o1 !strbuf) (c-head desc ext "enum" name pw out)) ((o2 !strbuf) (c-dirs dirs o1)))
+         (if (null vals) o2
+           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-enumvals vals nil o3))) (strbuf-push-byte! o4 125)))))
+      ((DInput ext desc name dirs fields)
+       (let* (((o1 !strbuf) (c-head desc ext "input" name pw out)) ((o2 !strbuf) (c-dirs dirs o1)))
+         (c-input-block fields 123 125 o2)))
+      ((DDirective desc name args rep locs)
+       (let* (((o1 !strbuf) (c-head desc nil "directive" "" pw out)) ((o2 !strbuf) (strbuf-push-byte! o1 64))
+              ((o3 !strbuf) (strbuf-push-str! o2 name)) ((o4 !strbuf) (c-input-block args 40 41 o3))
+              (pw4 (null args))
+              ((o5 !strbuf) (if rep (c-word o4 pw4 "repeatable") o4))
+              ((o6 !strbuf) (c-word o5 (or pw4 rep) "on")))
+         (c-names locs 124 t o6)))))
+
+  ;; Appends compact variable definitions.
+  (def- c-vardefs ((vs (list GVarDef)) (out !strbuf)) -> !strbuf
+    (if (null vs)
+      out
+      (let* ((v (car vs))
+             ((o1 !strbuf) (strbuf-push-byte! out 36)) ((o2 !strbuf) (strbuf-push-str! o1 (gvardef-name v)))
+             ((o3 !strbuf) (strbuf-push-byte! o2 58)) ((o4 !strbuf) (c-type (gvardef-type v) nil o3))
+             ((o5 !strbuf) (match (gvardef-default v)
+                             ((res/Some dv) (let* (((p !strbuf) (strbuf-push-byte! o4 61))) (c-val dv nil p)))
+                             ((res/None) o4)))
+             ((o6 !strbuf) (c-dirs (gvardef-dirs v) o5)))
+        (c-vardefs (cdr vs) o6))))
+
+  ;; Appends compact definitions; prev-open marks a predecessor that could absorb a `{`.
+  (def- c-defs ((ds (list GDef)) (pw bool) (prev-open bool) (out !strbuf)) -> !strbuf
+    (if (null ds)
+      out
+      (let* (((o !strbuf) (c-def (car ds) pw prev-open out))) (c-defs (cdr ds) (def-word? (car ds)) (def-open? (car ds)) o))))
+
+  ;; Compact bytes of a word token after a word (pw adds one space).
+  (def- k-word ((pw bool) (w str)) -> i64
+    (fx+ (b01 pw) (len w)))
+
+  ;; Compact bytes of a string value or description.
+  (def- k-str ((val str) (block bool)) -> i64
+    (if block (m-block-str val t 0) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b))))
+
+  ;; Compact bytes of a value.
+  (def- k-val ((v GVal) (pw bool)) -> i64
+    (match v
+      ((VVar name) (fx+ 1 (len name)))
+      ((VInt raw) (k-word pw raw))
+      ((VFloat raw) (k-word pw raw))
+      ((VStr val block) (fx+ (b01 pw) (k-str val block)))
+      ((VBool b) (fx+ (b01 pw) (if b 4 5)))
+      ((VNull) (fx+ (b01 pw) 4))
+      ((VEnum name) (k-word pw name))
+      ((VList items) (fx+ 2 (k-vals items nil 0)))
+      ((VObj fields) (fx+ 2 (k-args fields nil 0)))))
+
+  ;; Compact bytes of list items.
+  (def- k-vals ((vs (list GVal)) (pw bool) (acc i64)) -> i64
+    (if (null vs) acc (k-vals (cdr vs) (val-word? (car vs)) (fx+ acc (k-val (car vs) pw)))))
+
+  ;; Compact bytes of `name:value` items.
+  (def- k-args ((as (list GArg)) (pw bool) (acc i64)) -> i64
+    (if (null as)
+      acc
+      (let ((a (car as)))
+        (k-args (cdr as) (val-word? (garg-value a)) (fx+ acc (fx+ (fx+ 1 (k-word pw (garg-name a))) (k-val (garg-value a) nil)))))))
+
+  ;; Compact bytes of an optional parenthesized argument list.
+  (def- k-paren-args ((as (list GArg))) -> i64
+    (if (null as) 0 (fx+ 2 (k-args as nil 0))))
+
+  ;; Compact bytes of directives.
+  (def- k-dirs ((ds (list GDir)) (acc i64)) -> i64
+    (if (null ds) acc (k-dirs (cdr ds) (fx+ acc (fx+ (fx+ 1 (len (gdir-name (car ds)))) (k-paren-args (gdir-args (car ds))))))))
+
+  ;; Compact bytes of a type.
+  (def- k-type ((ty GType) (pw bool)) -> i64
+    (match ty ((TNamed name) (k-word pw name)) ((TList of) (fx+ 2 (k-type of nil))) ((TNonNull of) (fx+ 1 (k-type of pw)))))
+
+  ;; Compact bytes of a selection.
+  (def- k-sel ((sel GSel) (pw bool)) -> i64
+    (match sel
+      ((SField alias name args dirs sub)
+       (fx+ (fx+ (if (fx> (len alias) 0) (fx+ (fx+ 1 (k-word pw alias)) (len name)) (k-word pw name)) (k-paren-args args))
+         (fx+ (k-dirs dirs 0) (if (null sub) 0 (k-selset sub)))))
+      ((SSpread name dirs) (fx+ (fx+ (b01 pw) (fx+ 3 (len name))) (k-dirs dirs 0)))
+      ((SInline on dirs sub)
+       (fx+ (fx+ (fx+ (b01 pw) 3) (if (fx> (len on) 0) (fx+ 3 (len on)) 0)) (fx+ (k-dirs dirs 0) (k-selset sub))))))
+
+  ;; Compact bytes of selections.
+  (def- k-sels ((sels (list GSel)) (pw bool) (acc i64)) -> i64
+    (if (null sels) acc (k-sels (cdr sels) (sel-word? (car sels)) (fx+ acc (k-sel (car sels) pw)))))
+
+  ;; Compact bytes of a selection set.
+  (def- k-selset ((sels (list GSel))) -> i64
+    (fx+ 2 (k-sels sels nil 0)))
+
+  ;; Compact bytes of an optional description.
+  (def- k-desc ((d GDesc) (pw bool)) -> i64
+    (match d ((NoDesc) 0) ((Desc val block) (fx+ (b01 pw) (k-str val block)))))
+
+  ;; Compact bytes of input value definitions.
+  (def- k-inputs ((as (list GInputVal)) (pw bool) (acc i64)) -> i64
+    (if (null as)
+      acc
+      (let* ((a (car as)) (d (ginputval-desc a)))
+        (k-inputs (cdr as) (input-word? a)
+          (fx+ acc (fx+ (fx+ (k-desc d pw) (k-word (or pw (has-desc? d)) (ginputval-name a)))
+                     (fx+ (fx+ 1 (k-type (ginputval-type a) nil))
+                       (fx+ (match (ginputval-default a) ((res/Some dv) (fx+ 1 (k-val dv nil))) ((res/None) 0))
+                         (k-dirs (ginputval-dirs a) 0)))))))))
+
+  ;; Compact bytes of an optional bracketed input definition list.
+  (def- k-input-block ((as (list GInputVal))) -> i64
+    (if (null as) 0 (fx+ 2 (k-inputs as nil 0))))
+
+  ;; Compact bytes of field definitions.
+  (def- k-fielddefs ((fs (list GFieldDef)) (pw bool) (acc i64)) -> i64
+    (if (null fs)
+      acc
+      (let* ((f (car fs)) (d (gfielddef-desc f)))
+        (k-fielddefs (cdr fs) (dirs-word? (gfielddef-dirs f) (type-word? (gfielddef-type f)))
+          (fx+ acc (fx+ (fx+ (k-desc d pw) (k-word (or pw (has-desc? d)) (gfielddef-name f)))
+                     (fx+ (k-input-block (gfielddef-args f))
+                       (fx+ (fx+ 1 (k-type (gfielddef-type f) nil)) (k-dirs (gfielddef-dirs f) 0)))))))))
+
+  ;; Compact bytes of enum value definitions.
+  (def- k-enumvals ((es (list GEnumVal)) (pw bool) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (let* ((e (car es)) (d (genumval-desc e)))
+        (k-enumvals (cdr es) (dirs-word? (genumval-dirs e) t)
+          (fx+ acc (fx+ (fx+ (k-desc d pw) (k-word (or pw (has-desc? d)) (genumval-name e))) (k-dirs (genumval-dirs e) 0)))))))
+
+  ;; Compact bytes of root operation types.
+  (def- k-optypes ((os (list GOpType)) (pw bool) (acc i64)) -> i64
+    (if (null os)
+      acc
+      (k-optypes (cdr os) t
+        (fx+ acc (fx+ (fx+ 1 (k-word pw (op-word (goptype-op (car os))))) (len (goptype-type (car os))))))))
+
+  ;; Compact bytes of names joined by one-byte punctuators.
+  (def- k-names ((xs (list str)) (pw bool) (acc i64)) -> i64
+    (if (null xs) acc (k-names (cdr xs) nil (fx+ acc (fx+ (k-word pw (car xs)) (if (null (cdr xs)) 0 1))))))
+
+  ;; Compact bytes of a type system definition head.
+  (def- k-head ((desc GDesc) (ext bool) (kw str) (name str) (pw bool)) -> i64
+    (let ((pw1 (or pw (has-desc? desc))))
+      (fx+ (fx+ (k-desc desc pw) (if ext (k-word pw1 "extend") 0))
+        (fx+ (k-word (or pw1 ext) kw) (if (fx> (len name) 0) (k-word t name) 0)))))
+
+  ;; Compact bytes of variable definitions.
+  (def- k-vardefs ((vs (list GVarDef)) (acc i64)) -> i64
+    (if (null vs)
+      acc
+      (let ((v (car vs)))
+        (k-vardefs (cdr vs)
+          (fx+ acc (fx+ (fx+ (fx+ 2 (len (gvardef-name v))) (k-type (gvardef-type v) nil))
+                     (fx+ (match (gvardef-default v) ((res/Some dv) (fx+ 1 (k-val dv nil))) ((res/None) 0))
+                       (k-dirs (gvardef-dirs v) 0))))))))
+
+  ;; Compact bytes of a definition (after-open keeps the `query` keyword).
+  (def- k-def ((d GDef) (pw bool) (after-open bool)) -> i64
+    (match d
+      ((DOp kind name vars dirs sel)
+       (if (and (fx= kind 0) (fx= (len name) 0) (null vars) (null dirs) (not after-open))
+         (k-selset sel)
+         (fx+ (fx+ (k-word pw (op-word kind)) (if (fx> (len name) 0) (k-word t name) 0))
+           (fx+ (if (null vars) 0 (fx+ 2 (k-vardefs vars 0))) (fx+ (k-dirs dirs 0) (k-selset sel))))))
+      ((DFrag name on dirs sel)
+       (fx+ (fx+ (fx+ (k-word pw "fragment") (k-word t name)) (fx+ 3 (k-word t on))) (fx+ (k-dirs dirs 0) (k-selset sel))))
+      ((DSchema ext desc dirs ops)
+       (fx+ (fx+ (k-head desc ext "schema" "" pw) (k-dirs dirs 0)) (if (null ops) 0 (fx+ 2 (k-optypes ops nil 0)))))
+      ((DScalar ext desc name dirs) (fx+ (k-head desc ext "scalar" name pw) (k-dirs dirs 0)))
+      ((DObject ext iface desc name ifs dirs fields)
+       (fx+ (fx+ (k-head desc ext (if iface "interface" "type") name pw) (if (null ifs) 0 (fx+ 11 (k-names ifs t 0))))
+         (fx+ (k-dirs dirs 0) (if (null fields) 0 (fx+ 2 (k-fielddefs fields nil 0))))))
+      ((DUnion ext desc name dirs types)
+       (fx+ (fx+ (k-head desc ext "union" name pw) (k-dirs dirs 0)) (if (null types) 0 (fx+ 1 (k-names types nil 0)))))
+      ((DEnum ext desc name dirs vals)
+       (fx+ (fx+ (k-head desc ext "enum" name pw) (k-dirs dirs 0)) (if (null vals) 0 (fx+ 2 (k-enumvals vals nil 0)))))
+      ((DInput ext desc name dirs fields)
+       (fx+ (fx+ (k-head desc ext "input" name pw) (k-dirs dirs 0)) (k-input-block fields)))
+      ((DDirective desc name args rep locs)
+       (let ((pw4 (null args)))
+         (fx+ (fx+ (fx+ (k-head desc nil "directive" "" pw) (fx+ 1 (len name))) (k-input-block args))
+           (fx+ (fx+ (if rep (k-word pw4 "repeatable") 0) (k-word (or pw4 rep) "on")) (k-names locs t 0)))))))
+
+  ;; Compact bytes of definitions; prev-open marks a predecessor that could absorb a `{`.
+  (def- k-defs ((ds (list GDef)) (pw bool) (prev-open bool) (acc i64)) -> i64
+    (if (null ds) acc (k-defs (cdr ds) (def-word? (car ds)) (def-open? (car ds)) (fx+ acc (k-def (car ds) pw prev-open)))))
+
+  ;; Prints doc with every optional Ignored character removed (equal to graphql-js stripIgnoredCharacters of the
+  ;; canonical print) under the 64 MiB cap, checking the exact size first.
+  (def gql-print-compact ((doc GqlDoc)) -> (res/Result str str)
+    (let* ((defs (gqldoc-defs doc)) (size (k-defs defs nil nil 0)) (cap (gqlopts-cap-bytes (gql-default-opts))))
+      (if (fx> size cap)
+        (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
+        (let ((out (strbuf-to-str (c-defs defs nil nil (strbuf-new (if (fx> size 0) size 1))))))
+          (if (fx= (len out) size) (res/Ok out) (res/Err "graphql: internal printer size mismatch"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Inspection and structural equality
+  ;; ---------------------------------------------------------------------------
+
+  ;; Operations of doc in source order as (kind . name) pairs; kind is "query", "mutation" or "subscription" and an
+  ;; anonymous operation has the name "".
+  (def gql-operations ((doc GqlDoc)) -> (list (pair str str))
+    (ops-of (gqldoc-defs doc) nil))
+
+  ;; Collects (kind . name) pairs of operation definitions.
+  (def- ops-of ((ds (list GDef)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ds)
+      (reverse acc)
+      (ops-of (cdr ds) (match (car ds) ((DOp kind name _ _ _) (cons (cons (op-word kind) name) acc)) (_ acc)))))
+
+  ;; Fragment definition names of doc in source order.
+  (def gql-fragment-names ((doc GqlDoc)) -> (list str)
+    (frag-names-of (gqldoc-defs doc) nil))
+
+  ;; Collects fragment definition names.
+  (def- frag-names-of ((ds (list GDef)) (acc (list str))) -> (list str)
+    (if (null ds) (reverse acc) (frag-names-of (cdr ds) (match (car ds) ((DFrag name _ _ _) (cons name acc)) (_ acc)))))
+
+  ;; Equality of two values; recursion follows value nesting only (bounded by max-depth), never sibling lists.
+  (def- eq-val ((a GVal) (b GVal)) -> bool
+    (match a
+      ((VVar x) (match b ((VVar y) (equal x y)) (_ nil)))
+      ((VInt x) (match b ((VInt y) (equal x y)) (_ nil)))
+      ((VFloat x) (match b ((VFloat y) (equal x y)) (_ nil)))
+      ((VStr x bx) (match b ((VStr y by) (and (eq bx by) (equal x y))) (_ nil)))
+      ((VBool x) (match b ((VBool y) (eq x y)) (_ nil)))
+      ((VNull) (match b ((VNull) t) (_ nil)))
+      ((VEnum x) (match b ((VEnum y) (equal x y)) (_ nil)))
+      ((VList xs) (match b ((VList ys) (eq-vals xs ys)) (_ nil)))
+      ((VObj xs) (match b ((VObj ys) (eq-args xs ys)) (_ nil)))))
+
+  ;; Pairwise equality of value lists.
+  (def- eq-vals ((a (list GVal)) (b (list GVal))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-val (car a) (car b)) (eq-vals (cdr a) (cdr b))) (t nil)))
+
+  ;; Pairwise equality of named items.
+  (def- eq-args ((a (list GArg)) (b (list GArg))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((and (equal (garg-name (car a)) (garg-name (car b))) (eq-val (garg-value (car a)) (garg-value (car b))))
+       (eq-args (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of directive lists.
+  (def- eq-dirs ((a (list GDir)) (b (list GDir))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((and (equal (gdir-name (car a)) (gdir-name (car b))) (eq-args (gdir-args (car a)) (gdir-args (car b))))
+       (eq-dirs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Equality of type references.
+  (def- eq-type ((a GType) (b GType)) -> bool
+    (match a
+      ((TNamed x) (match b ((TNamed y) (equal x y)) (_ nil)))
+      ((TList x) (match b ((TList y) (eq-type x y)) (_ nil)))
+      ((TNonNull x) (match b ((TNonNull y) (eq-type x y)) (_ nil)))))
+
+  ;; Equality of optional default values.
+  (def- eq-default ((a (res/Option GVal)) (b (res/Option GVal))) -> bool
+    (match a ((res/Some x) (match b ((res/Some y) (eq-val x y)) (_ nil))) ((res/None) (match b ((res/None) t) (_ nil)))))
+
+  ;; Equality of one selection.
+  (def- eq-sel ((a GSel) (b GSel)) -> bool
+    (match a
+      ((SField al n as ds ss)
+       (match b
+         ((SField bl m bs es ts) (and (equal al bl) (equal n m) (eq-args as bs) (eq-dirs ds es) (eq-sels ss ts)))
+         (_ nil)))
+      ((SSpread n ds) (match b ((SSpread m es) (and (equal n m) (eq-dirs ds es))) (_ nil)))
+      ((SInline on ds ss) (match b ((SInline om es ts) (and (equal on om) (eq-dirs ds es) (eq-sels ss ts))) (_ nil)))))
+
+  ;; Pairwise equality of selections.
+  (def- eq-sels ((a (list GSel)) (b (list GSel))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-sel (car a) (car b)) (eq-sels (cdr a) (cdr b))) (t nil)))
+
+  ;; Pairwise equality of variable definitions.
+  (def- eq-vardefs ((a (list GVarDef)) (b (list GVarDef))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (gvardef-name x) (gvardef-name y)) (eq-type (gvardef-type x) (gvardef-type y))
+           (eq-default (gvardef-default x) (gvardef-default y)) (eq-dirs (gvardef-dirs x) (gvardef-dirs y))))
+       (eq-vardefs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of input value definitions.
+  (def- eq-inputs ((a (list GInputVal)) (b (list GInputVal))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (ginputval-desc x) (ginputval-desc y)) (equal (ginputval-name x) (ginputval-name y))
+           (eq-type (ginputval-type x) (ginputval-type y)) (eq-default (ginputval-default x) (ginputval-default y))
+           (eq-dirs (ginputval-dirs x) (ginputval-dirs y))))
+       (eq-inputs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of field definitions.
+  (def- eq-fielddefs ((a (list GFieldDef)) (b (list GFieldDef))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (gfielddef-desc x) (gfielddef-desc y)) (equal (gfielddef-name x) (gfielddef-name y))
+           (eq-inputs (gfielddef-args x) (gfielddef-args y)) (eq-type (gfielddef-type x) (gfielddef-type y))
+           (eq-dirs (gfielddef-dirs x) (gfielddef-dirs y))))
+       (eq-fielddefs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of enum value definitions.
+  (def- eq-enumvals ((a (list GEnumVal)) (b (list GEnumVal))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (genumval-desc x) (genumval-desc y)) (equal (genumval-name x) (genumval-name y))
+           (eq-dirs (genumval-dirs x) (genumval-dirs y))))
+       (eq-enumvals (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Equality of one definition; flat parts (names, descriptions, name lists) use equal.
+  (def- eq-def ((a GDef) (b GDef)) -> bool
+    (match a
+      ((DOp k n vs ds ss)
+       (match b ((DOp k2 n2 vs2 ds2 ss2) (and (fx= k k2) (equal n n2) (eq-vardefs vs vs2) (eq-dirs ds ds2) (eq-sels ss ss2))) (_ nil)))
+      ((DFrag n on ds ss)
+       (match b ((DFrag n2 on2 ds2 ss2) (and (equal n n2) (equal on on2) (eq-dirs ds ds2) (eq-sels ss ss2))) (_ nil)))
+      ((DSchema x d ds os)
+       (match b ((DSchema x2 d2 ds2 os2) (and (eq x x2) (equal d d2) (eq-dirs ds ds2) (equal os os2))) (_ nil)))
+      ((DScalar x d n ds)
+       (match b ((DScalar x2 d2 n2 ds2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2))) (_ nil)))
+      ((DObject x i d n is ds fs)
+       (match b
+         ((DObject x2 i2 d2 n2 is2 ds2 fs2)
+          (and (eq x x2) (eq i i2) (equal d d2) (equal n n2) (equal is is2) (eq-dirs ds ds2) (eq-fielddefs fs fs2)))
+         (_ nil)))
+      ((DUnion x d n ds ts)
+       (match b ((DUnion x2 d2 n2 ds2 ts2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (equal ts ts2))) (_ nil)))
+      ((DEnum x d n ds vs)
+       (match b ((DEnum x2 d2 n2 ds2 vs2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (eq-enumvals vs vs2))) (_ nil)))
+      ((DInput x d n ds fs)
+       (match b ((DInput x2 d2 n2 ds2 fs2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (eq-inputs fs fs2))) (_ nil)))
+      ((DDirective d n as r ls)
+       (match b ((DDirective d2 n2 as2 r2 ls2) (and (equal d d2) (equal n n2) (eq-inputs as as2) (eq r r2) (equal ls ls2))) (_ nil)))))
+
+  ;; Pairwise equality of definitions.
+  (def- eq-defs ((a (list GDef)) (b (list GDef))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-def (car a) (car b)) (eq-defs (cdr a) (cdr b))) (t nil)))
+
+  ;; Structural equality of two documents (names, values and flags; layout-free), safe at the maximum nesting.
+  (def gql-equal? ((a GqlDoc) (b GqlDoc)) -> bool
+    (eq-defs (gqldoc-defs a) (gqldoc-defs b)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Static validation: the October 2021 section 5 rules that need no schema, with graphql-js 16 error counts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a validation error tagged with its rule name.
+  (def- verr ((rule str) (msg str)) -> str
+    (cat "graphql: [" rule "] " msg))
+
+  ;; Quotes a clipped name.
+  (def- qn ((name str)) -> str
+    (cat "\"" (clip name) "\""))
+
+  ;; Fragment definitions by name; the last definition of a name wins, as in graphql-js getFragment.
+  (def- last-frags ((ds (list GDef)) (m (!map str GDef))) -> (map str GDef)
+    (if (null ds) m (last-frags (cdr ds) (match (car ds) ((DFrag name _ _ _) (put m name (car ds))) (_ m)))))
+
+  ;; Scans one selection set: spread names onto acc, nested selection sets onto pushed (last one on top).
+  (def- spreads-scan ((sels (list GSel)) (acc (list str)) (pushed (list (list GSel))))
+                      -> (values (list str) (list (list GSel)))
+    (if (null sels)
+      (values acc pushed)
+      (match (car sels)
+        ((SSpread name _) (spreads-scan (cdr sels) (cons name acc) pushed))
+        ((SField _ _ _ _ sub) (spreads-scan (cdr sels) acc (if (null sub) pushed (cons sub pushed))))
+        ((SInline _ _ sub) (spreads-scan (cdr sels) acc (cons sub pushed))))))
+
+  ;; Drains the stack of pending selection sets.
+  (def- spreads-loop ((stack (list (list GSel))) (acc (list str))) -> (list str)
+    (if (null stack)
+      (reverse acc)
+      (bind (acc2 pushed) (spreads-scan (car stack) acc nil)
+        (spreads-loop (append pushed (cdr stack)) acc2))))
+
+  ;; Fragment spread names of a selection set in graphql-js getFragmentSpreads order.
+  (def- spreads-of ((sels (list GSel))) -> (list str)
+    (spreads-loop (list sels) nil))
+
+  ;; Spread names of every operation.
+  (def- op-spreads ((ds (list GDef)) (acc (list str))) -> (list str)
+    (if (null ds) acc (op-spreads (cdr ds) (match (car ds) ((DOp _ _ _ _ sel) (append (spreads-of sel) acc)) (_ acc)))))
+
+  ;; Variable names used in a value.
+  (def- u-val ((v GVal) (acc (list str))) -> (list str)
+    (match v ((VVar name) (cons name acc)) ((VList items) (u-vals items acc)) ((VObj fields) (u-args fields acc)) (_ acc)))
+
+  ;; Variable names used in values.
+  (def- u-vals ((vs (list GVal)) (acc (list str))) -> (list str)
+    (if (null vs) acc (u-vals (cdr vs) (u-val (car vs) acc))))
+
+  ;; Variable names used in argument values.
+  (def- u-args ((as (list GArg)) (acc (list str))) -> (list str)
+    (if (null as) acc (u-args (cdr as) (u-val (garg-value (car as)) acc))))
+
+  ;; Variable names used in directive arguments.
+  (def- u-dirs ((ds (list GDir)) (acc (list str))) -> (list str)
+    (if (null ds) acc (u-dirs (cdr ds) (u-args (gdir-args (car ds)) acc))))
+
+  ;; Variable names used anywhere in selections.
+  (def- u-sels ((sels (list GSel)) (acc (list str))) -> (list str)
+    (if (null sels)
+      acc
+      (u-sels (cdr sels)
+        (match (car sels)
+          ((SField _ _ args dirs sub) (u-sels sub (u-dirs dirs (u-args args acc))))
+          ((SSpread _ dirs) (u-dirs dirs acc))
+          ((SInline _ dirs sub) (u-sels sub (u-dirs dirs acc)))))))
+
+  ;; Per fragment name, (variable usages . spread names) of its last definition; computed once per validation.
+  (type FragInfo (map str (pair (list str) (list str))))
+
+  ;; Builds the FragInfo of ds in place.
+  (def- frag-info ((ds (list GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
+    (if (null ds)
+      m
+      (frag-info (cdr ds)
+        (match (car ds) ((DFrag name _ dirs sel) (put m name (cons (u-sels sel (u-dirs dirs nil)) (spreads-of sel)))) (_ m)))))
+
+  ;; UniqueOperationNames: every repeat of an operation name is an error.
+  (def- r-op-names ((ds (list GDef)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (match (car ds)
+        ((DOp _ name _ _ _)
+         (cond
+           ((fx= (len name) 0) (r-op-names (cdr ds) seen acc))
+           ((has seen name)
+            (r-op-names (cdr ds) seen (cons (verr "UniqueOperationNames" (cat "There can be only one operation named " (qn name) ".")) acc)))
+           (t (r-op-names (cdr ds) (put seen name t) acc))))
+        (_ (r-op-names (cdr ds) seen acc)))))
+
+  ;; Number of operation definitions.
+  (def- op-count ((ds (list GDef)) (k i64)) -> i64
+    (if (null ds) k (op-count (cdr ds) (match (car ds) ((DOp _ _ _ _ _) (fx+ k 1)) (_ k)))))
+
+  ;; LoneAnonymousOperation: with several operations, every anonymous one is an error.
+  (def- r-lone-anon ((ds (list GDef)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-lone-anon (cdr ds)
+        (match (car ds)
+          ((DOp _ name _ _ _)
+           (if (fx= (len name) 0) (cons (verr "LoneAnonymousOperation" "This anonymous operation must be the only defined operation.") acc) acc))
+          (_ acc)))))
+
+  ;; UniqueFragmentNames: every repeat of a fragment name is an error.
+  (def- r-frag-names ((ds (list GDef)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (match (car ds)
+        ((DFrag name _ _ _)
+         (if (has seen name)
+           (r-frag-names (cdr ds) seen (cons (verr "UniqueFragmentNames" (cat "There can be only one fragment named " (qn name) ".")) acc))
+           (r-frag-names (cdr ds) (put seen name t) acc)))
+        (_ (r-frag-names (cdr ds) seen acc)))))
+
+  ;; KnownFragmentNames over one selection set: every spread of an undefined fragment is an error.
+  (def- r-known-sels ((sels (list GSel)) (info FragInfo) (acc (list str))) -> (list str)
+    (if (null sels)
+      acc
+      (r-known-sels (cdr sels) info
+        (match (car sels)
+          ((SField _ _ _ _ sub) (r-known-sels sub info acc))
+          ((SSpread name _) (if (has info name) acc (cons (verr "KnownFragmentNames" (cat "Unknown fragment " (qn name) ".")) acc)))
+          ((SInline _ _ sub) (r-known-sels sub info acc))))))
+
+  ;; KnownFragmentNames over every operation and fragment.
+  (def- r-known ((ds (list GDef)) (info FragInfo) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-known (cdr ds) info
+        (match (car ds) ((DOp _ _ _ _ sel) (r-known-sels sel info acc)) ((DFrag _ _ _ sel) (r-known-sels sel info acc)) (_ acc)))))
+
+  ;; Fragment names reachable from the stack of spread names (each name expanded once, last definition wins).
+  (def- reach-all ((stack (list str)) (info FragInfo) (seen (!map str bool))) -> (map str bool)
+    (cond
+      ((null stack) seen)
+      ((has seen (car stack)) (reach-all (cdr stack) info seen))
+      (t (reach-all (match (res/map-get-opt info (car stack)) ((res/Some fi) (append (cdr fi) (cdr stack))) ((res/None) (cdr stack)))
+           info (put seen (car stack) t)))))
+
+  ;; NoUnusedFragments: every fragment definition not reachable from an operation is an error.
+  (def- r-unused-frags ((ds (list GDef)) (used (map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-unused-frags (cdr ds) used
+        (match (car ds)
+          ((DFrag name _ _ _) (if (has used name) acc (cons (verr "NoUnusedFragments" (cat "Fragment " (qn name) " is never used.")) acc)))
+          (_ acc)))))
+
+  ;; Iterative graphql-js NoFragmentCycles DFS over frames (fragment . remaining spreads). When the stack is empty a
+  ;; new search starts at the next fragment definition of ds whose name is unvisited; state maps a name to 1 while it
+  ;; is on the DFS stack and 2 once finished, and every spread of a fragment in state 1 is one error.
+  (def- r-cycles ((stack (list (pair str (list str)))) (ds (list GDef)) (info FragInfo) (state (!map str i64))
+                  (acc (list str))) -> (list str)
+    (if (null stack)
+      (if (null ds)
+        acc
+        (match (car ds)
+          ((DFrag name _ _ sel)
+           (if (fx> (get-or state name 0) 0)
+             (r-cycles nil (cdr ds) info state acc)
+             (let ((sp (spreads-of sel)))
+               (if (null sp)
+                 (r-cycles nil (cdr ds) info (put state name 2) acc)
+                 (r-cycles (list (cons name sp)) (cdr ds) info (put state name 1) acc)))))
+          (_ (r-cycles nil (cdr ds) info state acc))))
+      (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
+        (if (null rem)
+          (r-cycles (cdr stack) ds info (put state f 2) acc)
+          (let* ((s (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (k (get-or state s 0)))
+            (cond
+              ((fx= k 1)
+               (r-cycles stack2 ds info state (cons (verr "NoFragmentCycles" (cat "Cannot spread fragment " (qn s) " within itself.")) acc)))
+              ((fx= k 2) (r-cycles stack2 ds info state acc))
+              (t (match (res/map-get-opt info s)
+                   ((res/Some fi)
+                    (let ((sp (cdr fi)))
+                      (if (null sp)
+                        (r-cycles stack2 ds info (put state s 2) acc)
+                        (r-cycles (cons (cons s sp) stack2) ds info (put state s 1) acc))))
+                   ((res/None) (r-cycles stack2 ds info state acc))))))))))
+
+  ;; Occurrence counts of names.
+  (def- count-names ((xs (list str)) (m (!map str i64))) -> (!map str i64)
+    (if (null xs) m (let ((k (get-or m (car xs) 0))) (count-names (cdr xs) (put m (car xs) (fx+ k 1))))))
+
+  ;; Reports each name counted more than once, once, in order of first occurrence.
+  (def- dup-report ((xs (list str)) (m (!map str i64)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((x (car xs)))
+        (if (fx> (get-or m x 0) 1)
+          (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
+          (dup-report (cdr xs) m rule pre acc)))))
+
+  ;; One error per name occurring more than once in xs (graphql-js groupBy semantics).
+  (def- dup-names ((xs (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) acc (dup-report xs (count-names xs (make-map)) rule pre acc)))
+
+  ;; Names of variable definitions in order.
+  (def- var-names ((vs (list GVarDef)) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc) (var-names (cdr vs) (cons (gvardef-name (car vs)) acc))))
+
+  ;; Names of arguments in order.
+  (def- arg-names ((as (list GArg)) (acc (list str))) -> (list str)
+    (if (null as) (reverse acc) (arg-names (cdr as) (cons (garg-name (car as)) acc))))
+
+  ;; UniqueVariableNames: one error per variable name defined twice in an operation.
+  (def- r-var-names ((ds (list GDef)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-var-names (cdr ds)
+        (match (car ds)
+          ((DOp _ _ vars _ _) (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))
+          (_ acc)))))
+
+  ;; Set of names.
+  (def- name-set ((xs (list str)) (m (!map str bool))) -> (map str bool)
+    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
+
+  ;; Variable usages of every fragment reachable from the spread stack, each name expanded once per operation;
+  ;; budget is charged one step per fragment, usage and spread and goes negative when exhausted.
+  (def- op-closure ((stack (list str)) (info FragInfo) (seen (!map str bool)) (uses (list str)) (budget i64))
+                    -> (values (list str) i64)
+    (cond
+      ((or (null stack) (fx< budget 0)) (values uses budget))
+      ((has seen (car stack)) (op-closure (cdr stack) info seen uses budget))
+      (t (match (res/map-get-opt info (car stack))
+           ((res/None) (op-closure (cdr stack) info (put seen (car stack) t) uses budget))
+           ((res/Some fi)
+            (let ((fu (car fi)) (sp (cdr fi)))
+              (op-closure (append sp (cdr stack)) info (put seen (car stack) t) (append fu uses)
+                (fx- budget (fx+ 1 (fx+ (len fu) (len sp)))))))))))
+
+  ;; NoUndefinedVariables: one error per usage (in the operation and its fragments) of an undefined variable.
+  (def- undef-errs ((uses (list str)) (defined (map str bool)) (op str) (acc (list str))) -> (list str)
+    (if (null uses)
+      acc
+      (undef-errs (cdr uses) defined op
+        (if (has defined (car uses))
+          acc
+          (cons (verr "NoUndefinedVariables"
+                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
+            acc)))))
+
+  ;; NoUnusedVariables: one error per variable definition never used by the operation or its fragments.
+  (def- unused-errs ((vars (list GVarDef)) (used (map str bool)) (op str) (acc (list str))) -> (list str)
+    (if (null vars)
+      acc
+      (let ((name (gvardef-name (car vars))))
+        (unused-errs (cdr vars) used op
+          (if (has used name)
+            acc
+            (cons (verr "NoUnusedVariables"
+                    (cat "Variable \"$" (clip name) "\" is never used" (if (fx= (len op) 0) "." (cat " in operation " (qn op) "."))))
+              acc))))))
+
+  ;; Runs both variable rules per operation under the work budget, as (values undefined unused budget-left).
+  (def- r-vars ((ds (list GDef)) (info FragInfo) (budget i64) (undef (list str)) (unused (list str)))
+                -> (values (list str) (list str) i64)
+    (if (or (null ds) (fx< budget 0))
+      (values undef unused budget)
+      (match (car ds)
+        ((DOp _ name vars dirs sel)
+         (let ((own (u-sels sel (u-dirs dirs nil))))
+           (bind (uses b1) (op-closure (spreads-of sel) info (make-map) own (fx- budget (fx+ (len vars) (fx+ 1 (len own)))))
+             (r-vars (cdr ds) info b1 (undef-errs uses (name-set (var-names vars nil) (make-map)) name undef)
+               (unused-errs vars (name-set uses (make-map)) name unused)))))
+        (_ (r-vars (cdr ds) info budget undef unused)))))
+
+  ;; Accumulated errors of the argument, input-field and directive uniqueness rules, with the shared directive
+  ;; seen-sets of the schema and of each type name.
+  (struct Walk (argerrs (list str)) (objerrs (list str)) (direrrs (list str)) (groups (map str (map str bool))))
+
+  ;; UniqueInputFieldNames for one object value: every repeated field name is an error.
+  (def- obj-dups ((fs (list GArg)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let ((name (garg-name (car fs))))
+        (if (has seen name)
+          (obj-dups (cdr fs) seen (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn name) ".")) acc))
+          (obj-dups (cdr fs) (put seen name t) acc)))))
+
+  ;; Walks a value for object values.
+  (def- w-val ((v GVal) (w Walk)) -> Walk
+    (match v
+      ((VList items) (w-vals items w))
+      ((VObj fields)
+       (w-fields fields (if (or (null fields) (null (cdr fields))) w (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w))))))
+      (_ w)))
+
+  ;; Walks values.
+  (def- w-vals ((vs (list GVal)) (w Walk)) -> Walk
+    (if (null vs) w (w-vals (cdr vs) (w-val (car vs) w))))
+
+  ;; Walks the values of named items.
+  (def- w-fields ((as (list GArg)) (w Walk)) -> Walk
+    (if (null as) w (w-fields (cdr as) (w-val (garg-value (car as)) w))))
+
+  ;; UniqueArgumentNames for a field's or directive's arguments, then their values.
+  (def- w-args ((as (list GArg)) (w Walk)) -> Walk
+    (w-fields as (if (or (null as) (null (cdr as))) w
+                   (walk-with-argerrs w (dup-names (arg-names as nil) "UniqueArgumentNames" "There can be only one argument named \"" (walk-argerrs w))))))
+
+  ;; Repeated non-repeatable known directives of one location against seen.
+  (def- dir-dups ((ds (list GDir)) (uniq (map str bool)) (seen (map str bool)) (errs (list str))) -> (values (map str bool) (list str))
+    (if (null ds)
+      (values seen errs)
+      (let ((name (gdir-name (car ds))))
+        (cond
+          ((not (get-or uniq name nil)) (dir-dups (cdr ds) uniq seen errs))
+          ((has seen name)
+           (dir-dups (cdr ds) uniq seen
+             (cons (verr "UniqueDirectivesPerLocation" (cat "The directive \"@" (clip name) "\" can only be used once at this location.")) errs)))
+          (t (dir-dups (cdr ds) uniq (put seen name t) errs))))))
+
+  ;; Walks directive arguments.
+  (def- w-dir-args ((ds (list GDir)) (w Walk)) -> Walk
+    (if (null ds) w (w-dir-args (cdr ds) (w-args (gdir-args (car ds)) w))))
+
+  ;; UniqueDirectivesPerLocation for one directive list: key "" is a fresh location, other keys share a seen-set.
+  (def- w-dirs ((ds (list GDir)) (key str) (uniq (map str bool)) (w Walk)) -> Walk
+    (if (null ds)
+      w
+      (let* ((groups (walk-groups w)) (fresh (fx= (len key) 0)))
+        (bind (seen errs) (dir-dups ds uniq (if fresh (make-map) (get-or groups key (make-map))) (walk-direrrs w))
+          (w-dir-args ds (make-walk (walk-argerrs w) (walk-objerrs w) errs (if fresh groups (put groups key seen))))))))
+
+  ;; Walks selections.
+  (def- w-sels ((sels (list GSel)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null sels)
+      w
+      (w-sels (cdr sels) u
+        (match (car sels)
+          ((SField _ _ args dirs sub) (w-sels sub u (w-dirs dirs "" u (w-args args w))))
+          ((SSpread _ dirs) (w-dirs dirs "" u w))
+          ((SInline _ dirs sub) (w-sels sub u (w-dirs dirs "" u w)))))))
+
+  ;; Walks an optional default value.
+  (def- w-default ((d (res/Option GVal)) (w Walk)) -> Walk
+    (match d ((res/Some v) (w-val v w)) ((res/None) w)))
+
+  ;; Walks variable definitions.
+  (def- w-vardefs ((vs (list GVarDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null vs) w (w-vardefs (cdr vs) u (w-dirs (gvardef-dirs (car vs)) "" u (w-default (gvardef-default (car vs)) w)))))
+
+  ;; Walks input value definitions.
+  (def- w-inputs ((as (list GInputVal)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null as) w (w-inputs (cdr as) u (w-dirs (ginputval-dirs (car as)) "" u (w-default (ginputval-default (car as)) w)))))
+
+  ;; Walks field definitions.
+  (def- w-fielddefs ((fs (list GFieldDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null fs) w (w-fielddefs (cdr fs) u (w-inputs (gfielddef-args (car fs)) u (w-dirs (gfielddef-dirs (car fs)) "" u w)))))
+
+  ;; Walks enum value definitions.
+  (def- w-enumvals ((es (list GEnumVal)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null es) w (w-enumvals (cdr es) u (w-dirs (genumval-dirs (car es)) "" u w))))
+
+  ;; Walks every definition; schema definitions share one directive seen-set and types one per type name.
+  (def- w-defs ((ds (list GDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null ds)
+      w
+      (w-defs (cdr ds) u
+        (match (car ds)
+          ((DOp _ _ vars dirs sel) (w-sels sel u (w-dirs dirs "" u (w-vardefs vars u w))))
+          ((DFrag _ _ dirs sel) (w-sels sel u (w-dirs dirs "" u w)))
+          ((DSchema _ _ dirs _) (w-dirs dirs "!schema" u w))
+          ((DScalar _ _ name dirs) (w-dirs dirs name u w))
+          ((DObject _ _ _ name _ dirs fields) (w-fielddefs fields u (w-dirs dirs name u w)))
+          ((DUnion _ _ name dirs _) (w-dirs dirs name u w))
+          ((DEnum _ _ name dirs vals) (w-enumvals vals u (w-dirs dirs name u w)))
+          ((DInput _ _ name dirs fields) (w-inputs fields u (w-dirs dirs name u w)))
+          ((DDirective _ _ args _ _) (w-inputs args u w))))))
+
+  ;; Non-repeatable directives: the four specified ones, overridden by definitions in the document.
+  (def- uniq-map ((ds (list GDef)) (m (!map str bool))) -> (map str bool)
+    (if (null ds) m (uniq-map (cdr ds) (match (car ds) ((DDirective _ name _ rep _) (put m name (not rep))) (_ m)))))
+
+  ;; Runs all twelve rules with a work budget for the variable rules; errors come in rule order.
+  (def- validate-core ((doc GqlDoc) (budget i64)) -> (list str)
+    (let* ((ds (gqldoc-defs doc))
+           (info (frag-info ds (make-map)))
+           (a1 (r-op-names ds (make-map) nil))
+           (a2 (if (fx> (op-count ds 0) 1) (r-lone-anon ds a1) a1))
+           (a3 (r-frag-names ds (make-map) a2))
+           (a4 (r-known ds info a3))
+           (a5 (r-unused-frags ds (reach-all (op-spreads ds nil) info (make-map)) a4))
+           (a6 (r-cycles nil ds info (make-map) a5))
+           (a7 (r-var-names ds a6))
+           (w (w-defs ds (uniq-map ds (put (put (put (put (make-map) "include" t) "skip" t) "deprecated" t) "specifiedBy" t))
+                (make-walk nil nil nil (make-map)))))
+      (bind (undef unused left) (r-vars ds info budget nil nil)
+        (let ((a9 (if (fx< left 0)
+                    (cons (verr "ValidationBudget" (cat "Variable analysis exceeded the work budget (" (str budget) " steps).")) a7)
+                    (append unused (append undef a7)))))
+          (reverse (append (walk-direrrs w) (append (walk-objerrs w) (append (walk-argerrs w) a9))))))))
+
+  ;; Work budget of the variable rules: ten steps per allowed AST node.
+  (def- budget-of ((o GqlOpts)) -> i64
+    (fx+ 1000 (fx* 10 (gqlopts-cap-nodes o))))
+
+  ;; Validates doc with the schema-free spec rules; nil when valid, else "graphql: [Rule] message" strings.
+  (def gql-validate ((doc GqlDoc)) -> (list str)
+    (validate-core doc (budget-of (gql-default-opts))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Security analysis: expanded depth, fields, aliases, directives and complexity in O(V + E)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saturating addition on 0..2^53-1.
+  (def- s+ ((a i64) (b i64)) -> i64
+    (if (fx> a (fx- (sat-cap) b)) (sat-cap) (fx+ a b)))
+
+  ;; Saturating multiplication on 0..2^53-1.
+  (def- s* ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 0) (fx= b 0)) 0) ((fx> a (fx/ (sat-cap) b)) (sat-cap)) (t (fx* a b))))
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Expanded metrics: depth (deepest field chain), fields, aliases, directive applications and complexity.
+  (struct GqlAnalysis (depth i64) (fields i64) (aliases i64) (directives i64) (complexity i64))
+
+  ;; Metrics of an empty selection set.
+  (def- zero-metrics () -> GqlAnalysis
+    (make-gqlanalysis 0 0 0 0 0))
+
+  ;; Adds k directive applications.
+  (def- add-dirs ((m GqlAnalysis) (k i64)) -> GqlAnalysis
+    (if (fx= k 0) m (gqlanalysis-with-directives m (s+ k (gqlanalysis-directives m)))))
+
+  ;; Sibling combination: depth by maximum, every count by saturating sum.
+  (def- m-join ((a GqlAnalysis) (b GqlAnalysis)) -> GqlAnalysis
+    (make-gqlanalysis (imax (gqlanalysis-depth a) (gqlanalysis-depth b)) (s+ (gqlanalysis-fields a) (gqlanalysis-fields b))
+      (s+ (gqlanalysis-aliases a) (gqlanalysis-aliases b)) (s+ (gqlanalysis-directives a) (gqlanalysis-directives b))
+      (s+ (gqlanalysis-complexity a) (gqlanalysis-complexity b))))
+
+  ;; Per-metric maximum over operations.
+  (def- m-max ((a GqlAnalysis) (b GqlAnalysis)) -> GqlAnalysis
+    (make-gqlanalysis (imax (gqlanalysis-depth a) (gqlanalysis-depth b)) (imax (gqlanalysis-fields a) (gqlanalysis-fields b))
+      (imax (gqlanalysis-aliases a) (gqlanalysis-aliases b)) (imax (gqlanalysis-directives a) (gqlanalysis-directives b))
+      (imax (gqlanalysis-complexity a) (gqlanalysis-complexity b))))
+
+  ;; Decimal digits of raw from i, saturating at 2^53-1.
+  (def- int-sat ((raw str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len raw))
+      acc
+      (let ((d (fx- (byte raw i) 48)))
+        (int-sat raw (fx+ i 1) (if (fx> acc (fx/ (fx- (sat-cap) d) 10)) (sat-cap) (fx+ (fx* acc 10) d))))))
+
+  ;; List multiplier of a field: the largest positive Int literal given as `first` or `last`, else 1.
+  (def- mult ((as (list GArg)) (m i64)) -> i64
+    (if (null as)
+      m
+      (let ((a (car as)))
+        (mult (cdr as)
+          (if (or (equal (garg-name a) "first") (equal (garg-name a) "last"))
+            (match (garg-value a) ((VInt raw) (if (fx= (byte raw 0) 45) m (imax m (int-sat raw 0 0)))) (_ m))
+            m)))))
+
+  ;; Metrics of one selection; spreads read the memoized metrics of their fragment.
+  (def- a-sel ((sel GSel) (memo (map str GqlAnalysis))) -> GqlAnalysis
+    (match sel
+      ((SField alias _ args dirs sub)
+       (let ((m (a-sels sub memo (zero-metrics))))
+         (make-gqlanalysis (s+ 1 (gqlanalysis-depth m)) (s+ 1 (gqlanalysis-fields m))
+           (s+ (if (fx> (len alias) 0) 1 0) (gqlanalysis-aliases m)) (s+ (len dirs) (gqlanalysis-directives m))
+           (s+ 1 (s* (mult args 1) (gqlanalysis-complexity m))))))
+      ((SSpread name dirs) (add-dirs (get-or memo name (zero-metrics)) (len dirs)))
+      ((SInline _ dirs sub) (add-dirs (a-sels sub memo (zero-metrics)) (len dirs)))))
+
+  ;; Metrics of a selection set.
+  (def- a-sels ((sels (list GSel)) (memo (map str GqlAnalysis)) (acc GqlAnalysis)) -> GqlAnalysis
+    (if (null sels) acc (a-sels (cdr sels) memo (m-join acc (a-sel (car sels) memo)))))
+
+  ;; Iterative DFS from the root frame over spreads, returning reachable fragments in reverse post-order; state 1
+  ;; marks the DFS stack and 2 finished names. An unknown fragment or a cycle is an error.
+  (def- a-topo ((stack (list (pair str (list str)))) (last (map str GDef)) (state (!map str i64)) (order (list str)))
+                -> (res/Result (list str) str)
+    (if (null stack)
+      (res/Ok order)
+      (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
+        (if (null rem)
+          (a-topo (cdr stack) last (put state f 2) (if (fx= (len f) 0) order (cons f order)))
+          (let* ((c (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (sc (get-or state c 0)))
+            (cond
+              ((fx= sc 2) (a-topo stack2 last state order))
+              ((fx= sc 1) (res/Err (cat "graphql: fragment cycle through " (qn c))))
+              (t (match (res/map-get-opt last c)
+                   ((res/Some (DFrag _ _ _ sel)) (a-topo (cons (cons c (spreads-of sel)) stack2) last (put state c 1) order))
+                   (_ (res/Err (cat "graphql: unknown fragment " (qn c))))))))))))
+
+  ;; Memoizes fragment metrics children first, so every fragment is measured once (O(V + E) overall).
+  (def- a-memo ((names (list str)) (last (map str GDef)) (memo (map str GqlAnalysis))) -> (map str GqlAnalysis)
+    (if (null names)
+      memo
+      (a-memo (cdr names) last
+        (match (res/map-get-opt last (car names))
+          ((res/Some (DFrag _ _ dirs sel)) (put memo (car names) (add-dirs (a-sels sel memo (zero-metrics)) (len dirs))))
+          (_ memo)))))
+
+  ;; Maximum metrics over operations.
+  (def- a-ops ((ds (list GDef)) (memo (map str GqlAnalysis)) (acc GqlAnalysis)) -> GqlAnalysis
+    (if (null ds)
+      acc
+      (a-ops (cdr ds) memo
+        (match (car ds) ((DOp _ _ _ dirs sel) (m-max acc (add-dirs (a-sels sel memo (zero-metrics)) (len dirs)))) (_ acc)))))
+
+  ;; Expanded per-operation metrics (maximum over operations) with fragments followed through a memoized DAG
+  ;; walk, so exponential fragment fan-out costs O(V + E); fragment cycles and unknown fragments are errors.
+  (def gql-analyze ((doc GqlDoc)) -> (res/Result GqlAnalysis str)
+    (let* ((ds (gqldoc-defs doc)) (last (last-frags ds (make-map))))
+      (match (a-topo (list (cons "" (op-spreads ds nil))) last (make-map) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok order) (res/Ok (a-ops ds (a-memo (reverse order) last (make-map)) (zero-metrics)))))))
+
+  ;; Security limit errors of the analysis against o (none when analysis itself fails; the rules report that).
+  (def- limit-errs ((doc GqlDoc) (o GqlOpts)) -> (list str)
+    (match (gql-analyze doc)
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (let* ((e4 (if (fx> (gqlanalysis-complexity a) (gqlopts-cap-cost o))
+                    (list (verr "MaxComplexity" (cat "Query complexity " (str (gqlanalysis-complexity a)) " exceeds max-complexity "
+                                                  (str (gqlopts-cap-cost o)) ".")))
+                    nil))
+              (e3 (if (fx> (gqlanalysis-aliases a) (gqlopts-cap-aliases o))
+                    (cons (verr "MaxAliases" (cat "Query has " (str (gqlanalysis-aliases a)) " expanded aliases, more than max-aliases "
+                                               (str (gqlopts-cap-aliases o)) "."))
+                      e4)
+                    e4))
+              (e2 (if (fx> (gqlanalysis-fields a) (gqlopts-cap-nodes o))
+                    (cons (verr "MaxFields" (cat "Query has " (str (gqlanalysis-fields a)) " expanded fields, more than max-nodes "
+                                              (str (gqlopts-cap-nodes o)) "."))
+                      e3)
+                    e3)))
+         (if (fx> (gqlanalysis-depth a) (gqlopts-cap-depth o))
+           (cons (verr "MaxDepth" (cat "Query depth " (str (gqlanalysis-depth a)) " exceeds max-depth " (str (gqlopts-cap-depth o)) "."))
+             e2)
+           e2)))))
+
+  ;; Validates doc with the spec rules (work budget from max-nodes) plus the security limits of o: expanded depth,
+  ;; fields (max-nodes), aliases and complexity.
+  (def gql-validate-opts ((doc GqlDoc) (o GqlOpts)) -> (list str)
+    (append (validate-core doc (budget-of o)) (limit-errs doc o))))
