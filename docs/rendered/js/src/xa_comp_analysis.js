@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2460 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2461 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4605,6 +4605,8 @@ function xaCcMutFinishCall(hn, pvals, env, mut, kstk, state) {
       if ((tidx >= 0n)) {
         const tp = nth(tidx, pvals);
         return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state);
+      } else if ((al_equal(bhn, "send") && al_equal(xaListLen(pvals), 2n))) {
+        return xaCcMutCont(null, xaCcMutMark(nth(1n, pvals), mut), kstk, state);
       } else {
         return xaCcMutCont(null, mut, kstk, state);
       }
@@ -8189,7 +8191,9 @@ function xaMacRecvStashExpr(qsym, sksym) {
 
 /**
  * Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
- * order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+ * order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+ * installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+ * its content), so a scan of N messages whose guards all run builds the view once instead of N times.
  */
 function xaMacRecvGuardWrap(rguard, rsyms, gid) {
   const mgsym = nth(0n, rsyms);
@@ -8198,6 +8202,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
   const stlsym = nth(5n, rsyms);
   const q0oksym = nth(7n, rsyms);
   const mesym = nth(9n, rsyms);
+  const vwsym = nth(10n, rsyms);
   const g0 = xaMacGensym(gid);
   const accsym = head(g0);
   const g1 = xaMacGensym(tail(g0));
@@ -8232,6 +8237,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
     sym("let"),
     [[sfsym, savedsym], [cursym, postsym], [nsksym, null]],
     [sym("__xa_setq"), q0oksym, null],
+    [sym("__xa_setq"), vwsym, null],
     [
       sym("__xa_while"),
       [
@@ -8264,7 +8270,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
     [sym("if"), mesym, null, [sym("__xa_setq"), mesym, [sym("__xa_b_cons"), mgsym, null]]],
     [
       sym("let"),
-      [[savedsym, buildSaved]],
+      [[savedsym, [sym("progn"), [sym("if"), vwsym, null, [sym("__xa_setq"), vwsym, buildSaved]], vwsym]]],
       [sym("__xa_recv_stash_put"), savedsym],
       [
         sym("let"),
@@ -8431,6 +8437,59 @@ function xaMacRecvClausesLoop(rcls, rsyms, anyG, allowAdt, stbl, gid, acc, aidx,
 }
 
 /**
+ * Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+ * moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+ * view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+ */
+function xaMacRecvDrainExprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym) {
+  return [
+    [sym("__xa_setq"), vwsym, null],
+    [
+      sym("let"),
+      [[dasym, null], [dcsym, 0n], [dmsym, true]],
+      [
+        sym("__xa_while"),
+        dmsym,
+        [
+          sym("if"),
+          [sym("__xa_b_fx<"), dcsym, [sym("__xa_b_fx+"), dtsym, 64n]],
+          [
+            sym("let"),
+            [[dgsym, [sym("__xa_recv_mbox_raw"), 0n]]],
+            [
+              sym("if"),
+              [sym("__xa_b_null"), dgsym],
+              [sym("__xa_setq"), dmsym, null],
+              [
+                sym("progn"),
+                [
+                  sym("__xa_setq"),
+                  dasym,
+                  [sym("__xa_b_cons"), [sym("__xa_b_cons"), [sym("__xa_b_cdr"), dgsym], null], dasym]
+                ],
+                [sym("__xa_setq"), dcsym, [sym("__xa_b_fx+"), dcsym, 1n]]
+              ]
+            ]
+          ],
+          [sym("__xa_setq"), dmsym, null]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("__xa_b_null"), dasym],
+        null,
+        [
+          sym("progn"),
+          [sym("__xa_setq"), qsym, [sym("__xa_b_reverse"), dasym]],
+          [sym("__xa_setq"), q0oksym, null],
+          [sym("__xa_setq"), dtsym, [sym("__xa_b_fx+"), dtsym, dcsym]]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
  * Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
  * position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
  */
@@ -8467,10 +8526,22 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
   const stlsym = head(g11);
   const g12 = xaMacGensym(tail(g11));
   const mesym = head(g12);
-  const rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym];
-  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g12), null, 1n, null, null);
+  const g13 = (al_truthy(anyG) ? xaMacGensym(tail(g12)) : g12);
+  const vwsym = (al_truthy(anyG) ? head(g13) : null);
+  const rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym];
+  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g13), null, 1n, null, null);
   const matchExpr = head(cr);
-  const gidF = nth(1n, cr);
+  const gd0 = (al_truthy(anyG) ? xaMacGensym(nth(1n, cr)) : null);
+  const dtsym = (al_truthy(anyG) ? head(gd0) : null);
+  const gd1 = (al_truthy(anyG) ? xaMacGensym(tail(gd0)) : null);
+  const dasym = (al_truthy(anyG) ? head(gd1) : null);
+  const gd2 = (al_truthy(anyG) ? xaMacGensym(tail(gd1)) : null);
+  const dcsym = (al_truthy(anyG) ? head(gd2) : null);
+  const gd3 = (al_truthy(anyG) ? xaMacGensym(tail(gd2)) : null);
+  const dmsym = (al_truthy(anyG) ? head(gd3) : null);
+  const gd4 = (al_truthy(anyG) ? xaMacGensym(tail(gd3)) : null);
+  const dgsym = (al_truthy(anyG) ? head(gd4) : null);
+  const gidF = (al_truthy(anyG) ? tail(gd4) : nth(1n, cr));
   const dispatchInfo = nth(2n, cr);
   const captureBnds = nth(3n, cr);
   const ams = (al_truthy(hasafter) ? head(aspec) : null);
@@ -8511,14 +8582,21 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
         sym("if"),
         [sym("__xa_b_null"), gotsym],
         toAct,
-        [
-          sym("progn"),
-          [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
-          [sym("__xa_setq"), mesym, null],
-          [sym("__xa_setq"), fromqsym, null],
-          [sym("__xa_setq"), stlsym, null],
-          [sym("__xa_setq"), hvsym, true]
-        ]
+        xaAppendFast(
+          [
+            sym("progn"),
+            [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
+            [sym("__xa_setq"), mesym, null],
+            [sym("__xa_setq"), fromqsym, null],
+            [sym("__xa_setq"), stlsym, null],
+            [sym("__xa_setq"), hvsym, true]
+          ],
+          (
+            al_truthy(anyG)
+              ? xaMacRecvDrainExprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym)
+              : null
+          )
+        )
       ]
     ]
   ];
@@ -8559,7 +8637,7 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
           [mesym, null],
           [stlsym, null]
         ],
-        captureBnds
+        xaAppendFast((al_truthy(anyG) ? [[vwsym, q0sym], [dtsym, 0n]] : null), captureBnds)
       ),
       wloop,
       dispatch

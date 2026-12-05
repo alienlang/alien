@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 899 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4568,7 +4568,8 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
     const cap = nth(1n, data);
     const inTail = nth(2n, data);
     const wantMv = nth(3n, data);
-    const attrs = ((cap === null) ? null : [["cap", cap]]);
+    const xattrs = xaAirLNthOrNil(data, 4n);
+    const attrs = ((cap === null) ? xattrs : cons(["cap", cap], xattrs));
     const st1 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
     const mvRtP = (al_equal(rtName, "rt_b_apply") || al_equal(rtName, "rt_b_funcall"));
     const rcnt = xaAirLStRetcnt(st1);
@@ -7427,10 +7428,34 @@ export function xaAirLEvalCallPlanned(hd: unknown, hn: unknown, argc: unknown, a
         (argc === 3n) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
         return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [xaAirLFbipUpdLbl(hn, args, env, st), null, inTail, wantMv], kstk, st);
+      } else if ((al_eq(tag, sym("prim-call-rt")) &&
+        al_equal(nth(0n, data), "rt_b_send") &&
+        (argc === 2n) &&
+        (!(xaAirLSendMoveKind(nth(1n, args), env, st) === null)))) {
+        return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [
+          "rt_b_send",
+          nth(1n, data),
+          inTail,
+          wantMv,
+          [["send-move", xaAirLSendMoveKind(nth(1n, args), env, st)]]
+        ], kstk, st);
       } else {
         return xaAirLEvalArgs(args, env, tag, data, kstk, st);
       }
     }
+  }
+}
+
+/**
+ * Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+ * metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+ */
+export function xaAirLSendMoveKind(e: unknown, env: unknown, st: unknown): unknown {
+  const ub = xaAirLUniqExprBase(e, env, st);
+  if ((al_equal(ub, "i64-vec") || al_equal(ub, "f64-vec"))) {
+    return ub;
+  } else {
+    return null;
   }
 }
 
@@ -9013,26 +9038,32 @@ export function xaAirLRegDstsVt(dsts: unknown, op: unknown, facts: unknown, blkI
   }
 }
 
-/** Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list. */
+/**
+ * Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+ * 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
+ */
 export function xaAirLRegInstsVt(insts: unknown, i: unknown, n: unknown, blkId: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
   if ((i >= n)) {
     return [valtbl, valordRev, vid];
   } else {
-    const fields = tail(al_vec_ref(insts, i));
-    const dsts = head(fields);
+    const ins = al_vec_ref(insts, i);
+    const ia = (pairp(ins) ? tail(ins) : null);
+    const dsts = (pairp(ia) ? head(ia) : null);
     if ((dsts === null)) {
       return xaAirLRegInstsVt(insts, al_wrap((i + 1n)), n, blkId, valtbl, valordRev, vid);
     } else {
-      const tail_2 = tail(fields);
-      const op = head(tail_2);
-      const facts = head(tail(tail(tail_2)));
+      const ib = (pairp(ia) ? tail(ia) : null);
+      const op = (pairp(ib) ? head(ib) : null);
+      const ic = (pairp(ib) ? tail(ib) : null);
+      const id = (pairp(ic) ? tail(ic) : null);
+      const facts = (pairp(id) ? head(id) : null);
       if ((tail(dsts) === null)) {
         const d = head(dsts);
         const dname = head(d);
         return xaAirLRegInstsVt(insts, al_wrap((i + 1n)), n, blkId, mapPut(valtbl, dname, [vid, head(tail(d)), facts, blkId, i, op]), cons(dname, valordRev), al_wrap((vid + 1n)));
       } else {
         const st = xaAirLRegDstsVt(dsts, op, facts, blkId, i, valtbl, valordRev, vid);
-        return xaAirLRegInstsVt(insts, al_wrap((i + 1n)), n, blkId, head(st), head(tail(st)), nth(2n, st));
+        return xaAirLRegInstsVt(insts, al_wrap((i + 1n)), n, blkId, nth(0n, st), nth(1n, st), nth(2n, st));
       }
     }
   }
@@ -9047,11 +9078,15 @@ export function xaAirLBuildBlksLoop(rawBlks: unknown, blkId: unknown, loophdr: u
     return [reverse(blkAcc), valtbl, reverse(valordRev), blkidx];
   } else {
     const rb = head(rawBlks);
-    const bname = nth(0n, rb);
-    const bparams = nth(1n, rb);
-    const instsVec = xaAirListToVec(nth(2n, rb));
-    const term = nth(3n, rb);
-    const battrs0 = head(tail(tail(tail(tail(rb)))));
+    const r1 = (pairp(rb) ? tail(rb) : null);
+    const r2 = (pairp(r1) ? tail(r1) : null);
+    const r3 = (pairp(r2) ? tail(r2) : null);
+    const r4 = (pairp(r3) ? tail(r3) : null);
+    const bname = (pairp(rb) ? head(rb) : null);
+    const bparams = (pairp(r1) ? head(r1) : null);
+    const instsVec = xaAirListToVec((pairp(r2) ? head(r2) : null));
+    const term = (pairp(r3) ? head(r3) : null);
+    const battrs0 = head(r4);
     const battrs = ((al_truthy(loophdr) && al_equal(bname, selfTgt)) ? cons("loop-header", battrs0) : battrs0);
     const blk = xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs);
     const nblkidx = mapPut(blkidx, bname, blkId);
