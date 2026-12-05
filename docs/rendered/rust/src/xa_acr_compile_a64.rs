@@ -1599,20 +1599,38 @@ pub fn xa_acr_selftest_a64() -> Val {
                         xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
                     })
                 );
-                let bad_and = xa_try(
+                let ok_and = xa_try(
                     (|| {
                         xa_acr_a64_check_obj_target("aarch64-linux-android")
                     })
                 );
-                let bad_and2 = xa_try(
+                let ok_and2 = xa_try(
                     (|| {
                         xa_acr_a64_check_obj_target("arm64-android")
                     })
                 );
-                if (vecp(bad_and) && al_eq(al_at(bad_and, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
-                } else if (vecp(bad_and2) && al_eq(al_at(bad_and2, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
+                let bad_x64 = xa_try(
+                    (|| {
+                        xa_acr_a64_check_obj_target("x86-64-linux")
+                    })
+                );
+                let bad_wasm = xa_try(
+                    (|| {
+                        xa_acr_a64_check_obj_target("wasm32-wasi")
+                    })
+                );
+                if (!(vecp(ok_and) &&
+                    al_eq(al_at(ok_and, 0), sym("ok")) &&
+                    al_truthy(xa_tgt_android_p(al_at(ok_and, 1))))) {
+                    panic!("{}", "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
+                } else if (!(vecp(ok_and2) &&
+                    al_eq(al_at(ok_and2, 0), sym("ok")) &&
+                    al_truthy(xa_tgt_android_p(al_at(ok_and2, 1))))) {
+                    panic!("{}", "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
+                } else if (vecp(bad_x64) && al_eq(al_at(bad_x64, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
+                } else if (vecp(bad_wasm) && al_eq(al_at(bad_wasm, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
                 } else if (!(fb == expected_fb)) {
                     panic!("{}", concat("acr-a64-selftest: frame bytes ", concat(fb.to_string(), concat(" != ", expected_fb.to_string()))));
                 } else if (!(mf == expected_fb)) {
