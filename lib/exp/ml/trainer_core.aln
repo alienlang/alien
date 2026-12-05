@@ -147,6 +147,10 @@
   (def- exact-int-p ((v any)) -> bool
     (and (numberp v) (not (f64p v))))
 
+  ;; Returns t iff v is an exact integer within the non-negative 61-bit fixnum range [0, 2^60 - 1].
+  (def- fixnum-nonneg-p ((v any)) -> bool
+    (and (exact-int-p v) (>= v 0) (<= v 1152921504606846975)))
+
   ;; Converts an exact integer or finite f64 value to f64, or returns nil.
   (def- as-finite-f64 ((v any)) -> (? f64)
     (cond
@@ -475,8 +479,8 @@
                   (ms-raw (get obj "step_ms"))
                   (sps-raw (get obj "samples_per_sec")))
               (cond
-                ((not (exact-int-p step))
-                 (cons 'err "train-metric-from-json: step must be an exact integer"))
+                ((not (fixnum-nonneg-p step))
+                 (cons 'err "train-metric-from-json: step must be a non-negative 61-bit integer"))
                 ((not (sjson/json-bool-p sk-raw))
                  (cons 'err "train-metric-from-json: skipped must be a JSON boolean"))
                 (t
@@ -575,16 +579,16 @@
                   (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0))
                   (esb (if (has obj "early_stop_bad_epochs") (get obj "early_stop_bad_epochs") 0)))
               (cond
-                ((or (not (exact-int-p fv)) (not (fx= fv 1)))
+                ((not (and (exact-int-p fv) (= fv 1)))
                  (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version"))
-                ((or (not (exact-int-p step)) (fx< step 0)
-                     (not (exact-int-p epoch)) (fx< epoch 0)
-                     (not (exact-int-p sidx)) (fx< sidx 0)
-                     (not (exact-int-p rc)) (fx< rc 0)
-                     (not (exact-int-p ost)) (fx< ost 0)
-                     (not (exact-int-p sgs)) (fx< sgs 0)
-                     (not (exact-int-p esb)) (fx< esb 0))
-                 (cons 'err "ckpt-manifest-from-json: integer progress fields must be non-negative integers"))
+                ((or (not (fixnum-nonneg-p step))
+                     (not (fixnum-nonneg-p epoch))
+                     (not (fixnum-nonneg-p sidx))
+                     (not (fixnum-nonneg-p rc))
+                     (not (fixnum-nonneg-p ost))
+                     (not (fixnum-nonneg-p sgs))
+                     (not (fixnum-nonneg-p esb)))
+                 (cons 'err "ckpt-manifest-from-json: integer progress fields must be 61-bit non-negative integers"))
                 ((not (mapp sha-raw))
                  (cons 'err "ckpt-manifest-from-json: sha256_map must be a JSON object"))
                 (t
@@ -592,9 +596,9 @@
                        (ls (as-finite-f64 ls-raw))
                        (bel (if (sjson/json-null-p bel-raw) (num/f64-inf) (as-finite-f64 bel-raw))))
                    (cond
-                     ((or (null lr) (null ls) (null bel))
+                     ((or (null lr) (not (finite-nonneg-p lr)) (null ls) (null bel))
                       (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest"))
-                     ((not (f64> ls 0.0))
+                     ((not (finite-pos-p ls))
                       (cons 'err "ckpt-manifest-from-json: loss_scale must be positive"))
                      (t
                       (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))

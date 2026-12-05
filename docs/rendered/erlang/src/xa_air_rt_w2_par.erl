@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 31 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lock_codec_routines/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_cls_miss/3, xa_air_rt_w2p_sym_lookup_short/5, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_pool_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_routines/0]).
+-export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lock_codec_routines/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_cls_miss/3, xa_air_rt_w2p_sym_lookup_short/5, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_pool_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_pool_grow_routines/0, xa_air_rt_w2p_routines/0]).
 
 %% Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 xa_air_rt_w2p_rev_prepend(Rxs, Acc) ->
@@ -6143,8 +6143,8 @@ xa_air_rt_w2p_intern_str_short_routine() ->
     ].
 
 %% rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks, then
-%% epoch-guarded 1..7B cache probe (TC+73728, 256x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
-%% That path probes the 8..16B cache (TC+77824, 128x32B); both pages are touched only on cache use.
+%% epoch-guarded 1..7B cache probe (TC+81920, 1024x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
+%% That path probes the 8..16B cache (TC+98304, 512x32B); both 16 KiB tables are touched only on cache use.
 xa_air_rt_w2p_srsym_routine() ->
     [
         routine,
@@ -6184,7 +6184,7 @@ xa_air_rt_w2p_srsym_routine() ->
                                     [raw, i64, [load, i64, ['i64->ptr', buf], 0]],
                                     [mask, i64, [loadx, i64, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_mask8"]]], n, 8, 0]],
                                     [key, i64, ['or', ['and', raw, mask], [shl, n, 56]]],
-                                    [off, i64, ['and', [shr, ['*', key, -7046029254386353131], 52], 4080]],
+                                    [off, i64, ['and', [shr, ['*', key, -7046029254386353131], 50], 16368]],
                                     [tc, i64, ['tc-load', base]],
                                     [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]]
                                 ],
@@ -6193,7 +6193,7 @@ xa_air_rt_w2p_srsym_routine() ->
                                     ['==', [load, i64, ['i64->ptr', ['+', tc, 73712]], 0], ep],
                                     [
                                         'let',
-                                        [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 73728], off]]]],
+                                        [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 81920], off]]]],
                                         ['if', ['==', [load, i64, ent, 0], key], [ret, [load, val, ent, 8]]]
                                     ]
                                 ],
@@ -6654,13 +6654,13 @@ xa_air_rt_w2p_sym_routines() ->
                             ['!=', cur_ep, ep],
                             [
                                 progn,
-                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 73728]], [trunc, i8, 0], 4096]],
+                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 81920]], [trunc, i8, 0], 16384]],
                                 [store, i64, ['i64->ptr', ['+', tc, 73712]], 0, ep]
                             ]
                         ],
                         [
                             'let',
-                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 73728], off]]]],
+                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 81920], off]]]],
                             [store, i64, ent, 0, key],
                             [store, val, ent, 8, res]
                         ]
@@ -6699,13 +6699,13 @@ xa_air_rt_w2p_sym_routines() ->
                             ['!=', cur_ep, ep],
                             [
                                 progn,
-                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 73728]], [trunc, i8, 0], 4096]],
+                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 81920]], [trunc, i8, 0], 16384]],
                                 [store, i64, ['i64->ptr', ['+', tc, 73712]], 0, ep]
                             ]
                         ],
                         [
                             'let',
-                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 73728], off]]]],
+                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 81920], off]]]],
                             [store, i64, ent, 0, key],
                             [store, val, ent, 8, res]
                         ]
@@ -6744,13 +6744,13 @@ xa_air_rt_w2p_sym_routines() ->
                             ['!=', cur_ep, ep],
                             [
                                 progn,
-                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 77824]], [trunc, i8, 0], 4096]],
+                                ['if', ['!=', cur_ep, 0], [memset, ['i64->ptr', ['+', tc, 98304]], [trunc, i8, 0], 16384]],
                                 [store, i64, ['i64->ptr', ['+', tc, 73720]], 0, ep]
                             ]
                         ],
                         [
                             'let',
-                            [[ent, i64, ['+', ['+', tc, 77824], off]]],
+                            [[ent, i64, ['+', ['+', tc, 98304], off]]],
                             [store, i64, ['i64->ptr', ent], 0, q0],
                             [store, i64, ['i64->ptr', ent], 8, q1],
                             [store, i64, ['i64->ptr', ent], 16, n],
@@ -6778,7 +6778,7 @@ xa_air_rt_w2p_sym_routines() ->
                     [
                         off,
                         i64,
-                        ['and', [shr, ['*', ['xor', ['xor', q0, [shl, q1, 5]], n], -7046029254386353131], 52], 4064]
+                        ['and', [shr, ['*', ['xor', ['xor', q0, [shl, q1, 5]], n], -7046029254386353131], 50], 16352]
                     ],
                     [tc, i64, ['tc-load', base]],
                     [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]]
@@ -6788,7 +6788,7 @@ xa_air_rt_w2p_sym_routines() ->
                     ['==', [load, i64, ['i64->ptr', ['+', tc, 73720]], 0], ep],
                     [
                         'let',
-                        [[ent, i64, ['+', ['+', tc, 77824], off]]],
+                        [[ent, i64, ['+', ['+', tc, 98304], off]]],
                         [
                             'if',
                             [
@@ -6849,7 +6849,7 @@ xa_air_rt_w2p_sym_routines() ->
                     'let*',
                     [
                         [key, i64, ['or', raw, [shl, n, 56]]],
-                        [off, i64, ['and', [shr, ['*', key, -7046029254386353131], 52], 4080]],
+                        [off, i64, ['and', [shr, ['*', key, -7046029254386353131], 50], 16368]],
                         [tc, i64, ['tc-load', base]],
                         [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]]
                     ],
@@ -6858,7 +6858,7 @@ xa_air_rt_w2p_sym_routines() ->
                         ['==', [load, i64, ['i64->ptr', ['+', tc, 73712]], 0], ep],
                         [
                             'let',
-                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 73728], off]]]],
+                            [[ent, ptr, ['i64->ptr', ['+', ['+', tc, 81920], off]]]],
                             ['if', ['==', [load, i64, ent, 0], key], [ret, [load, val, ent, 8]]]
                         ]
                     ],
@@ -8020,7 +8020,7 @@ xa_air_rt_w2p_pool_routines() ->
                 'let',
                 [[ncpu, i64, [call, "rt_w2p_count_allowed_cpus"]]],
                 ['if', ['<=', ncpu, 0], ['set!', ncpu, [call, "rt_w2p_count_online_cpus"]]],
-                [ret, ['if', ['<=', ncpu, 1], 1, ['if', ['>=', ncpu, 8], 7, ['-', ncpu, 1]]]]
+                [ret, [call, "rt_w2p_pool_cap_of", ncpu]]
             ]
         ],
         [
@@ -9049,7 +9049,7 @@ xa_air_rt_w2p_pool_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[l0_gen_seen, i64, 0]],
+                [[l0_gen_seen, i64, 0], [trim_gen, i64, ['if', ['!=', ['tc-load', 'old-start'], 0], 0, -1]]],
                 [
                     while,
                     ['==', 1, 1],
@@ -9262,6 +9262,7 @@ xa_air_rt_w2p_pool_routines() ->
                                     ['spin-hint'],
                                     ['set!', sp, ['+', sp, 1]]
                                 ],
+                                ['if', ['==', got_w, 0], ['set!', trim_gen, [call, "rt_w2p_pool_park_trim", trim_gen, l0_gen_seen]]],
                                 [
                                     'if',
                                     ['==', got_w, 0],
@@ -9321,7 +9322,11 @@ xa_air_rt_w2p_pool_routines() ->
             nil,
             [attrs, noguard, noreturn],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, spawned],
-            ['if', ['>', spawned, 0], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 1]],
+            [
+                'if',
+                ['>', spawned, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, ['or', 1, [shl, spawned, 8]]]
+            ],
             ['call-void', "rt_spin_unlock", plk],
             [tailcall, "rt_fatal_str", [data, "rt_d_w2p_msg_clone_err"]]
         ],
@@ -9348,7 +9353,8 @@ xa_air_rt_w2p_pool_routines() ->
                     [
                         'let*',
                         [
-                            [nw, i64, [call, "rt_w2p_pool_worker_count"]],
+                            [cap, i64, [call, "rt_w2p_pool_worker_count"]],
+                            [nw, i64, ['if', ['>', cap, 7], 7, cap]],
                             [nid, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]],
                             [descs, i64, ['ptr->i64', [alloca, 280]]],
                             [i, i64, 0]
@@ -9575,7 +9581,13 @@ xa_air_rt_w2p_pool_routines() ->
                             ],
                             ['set!', i, ['+', i, 1]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 1],
+                        [
+                            'store-rel',
+                            i64,
+                            ['i64->ptr', ['sym-addr', "rt_pool_inited"]],
+                            0,
+                            ['or', 1, [shl, ['if', ['==', mfl0, 16418], cap, nw], 8]]
+                        ],
                         ['call-void', "rt_spin_unlock", plk]
                     ]
                 ]
@@ -9605,6 +9617,7 @@ xa_air_rt_w2p_pool_routines() ->
                     0,
                     0
                 ],
+                ['call-void', "rt_w2p_pool_grow", ['-', jn, 1]],
                 [
                     while,
                     ['==', 1, 1],
@@ -9947,7 +9960,7 @@ xa_air_rt_w2p_pool_routines() ->
                                 [
                                     'let*',
                                     [
-                                        [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0]],
+                                        [nw, i64, [call, "rt_w2p_pool_chunk_workers"]],
                                         [nchunks, i64, [shl, ['+', nw, 1], 1]],
                                         [job, i64, [call, "rt_w2p_pool_prep_job", 3, nchunks, l0lk]],
                                         [in_a, i64, [load, i64, ['i64->ptr', job], 32]],
@@ -9970,7 +9983,7 @@ xa_air_rt_w2p_pool_routines() ->
                                     ['call-void', "rt_w2p_pool_run_l0", job],
                                     [
                                         'let',
-                                        [[out_a, i64, [load, i64, ['i64->ptr', job], 40]], [local_out, i64, ['ptr->i64', [alloca, 128]]]],
+                                        [[out_a, i64, [load, i64, ['i64->ptr', job], 40]], [local_out, i64, ['ptr->i64', [alloca, 256]]]],
                                         [memcpy, ['i64->ptr', local_out], ['i64->ptr', out_a], [shl, nchunks, 3]],
                                         ['call-void', "rt_w2p_tc_lock_clr", 4],
                                         ['call-void', "rt_spin_unlock", l0lk],
@@ -12642,6 +12655,7 @@ xa_air_rt_w2p_actor_routines() ->
                             [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]],
                             [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                         ],
+                        ['if', ['!=', ['and', ['val->i64', hd], 7], 1], [tailcall, "rt_w2p_err_type_val"]],
                         ['tc-store', 'root-stash', tl],
                         [ret, [load, val, ['i64->ptr', ['-', ['val->i64', hd], 1]], 8]]
                     ]
@@ -12671,24 +12685,19 @@ xa_air_rt_w2p_actor_routines() ->
                         'if',
                         ['==', ['and', ['val->i64', st], 7], 1],
                         [
-                            'let',
+                            'let*',
                             [
-                                [
-                                    hd,
-                                    val,
-                                    [
-                                        load,
-                                        val,
-                                        ['i64->ptr', ['-', ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]], 1]],
-                                        8
-                                    ]
-                                ],
+                                [env, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]],
                                 [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                             ],
+                            ['if', ['!=', ['and', ['val->i64', env], 7], 1], [tailcall, "rt_w2p_err_type_val"]],
                             ['tc-store', 'root-stash', tl],
                             [
-                                'let',
-                                [[ok_s, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w2p_sym_ok"]]]],
+                                'let*',
+                                [
+                                    [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', env], 1]], 8]],
+                                    [ok_s, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w2p_sym_ok"]]]
+                                ],
                                 [ret, [call, "rt_b_cons", ok_s, hd]]
                             ]
                         ]
@@ -12755,21 +12764,8 @@ xa_air_rt_w2p_actor_routines() ->
                 'if',
                 ['!=', ['val->i64', lst], 7],
                 [
-                    'let',
-                    [[cur, i64, ['val->i64', lst]], [cnt, i64, 0]],
-                    [
-                        while,
-                        ['!=', cur, 7],
-                        ['if', ['!=', ['and', cur, 7], 1], [tailcall, "rt_w2p_err_type_val"]],
-                        [
-                            'if',
-                            ['!=', ['and', [load, i64, ['i64->ptr', ['-', cur, 1]], 8], 7], 1],
-                            [tailcall, "rt_w2p_err_type_val"]
-                        ],
-                        ['set!', cnt, ['+', cnt, 1]],
-                        ['if', ['u>', cnt, 33554432], [tailcall, "rt_w2p_err_type_val"]],
-                        ['set!', cur, [load, i64, ['i64->ptr', ['-', cur, 1]], 16]]
-                    ],
+                    progn,
+                    ['if', ['!=', ['and', ['val->i64', lst], 7], 1], [tailcall, "rt_w2p_err_type_val"]],
                     [
                         'let',
                         [[ad, i64, ['tc-load', 'arena-depth']]],
@@ -14749,6 +14745,230 @@ xa_air_rt_w2p_tcp_routines() ->
         ]
     ].
 
+%% Returns the pool sizing helpers: the worker cap, the pmap-vec chunking width, growth of a running pool toward a
+%% job's task count, and the park-time heap trim of idle workers.
+xa_air_rt_w2p_pool_grow_routines() ->
+    [
+        [
+            routine,
+            "rt_w2p_pool_cap_of",
+            [[ncpu, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[lim, i64, 7]],
+                [impl, [static, ['set!', lim, 15]], [portable, [progn]]],
+                [ret, ['if', ['<=', ncpu, 1], 1, ['if', ['>', ncpu, lim], lim, ['-', ncpu, 1]]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_pool_chunk_workers",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[cap, i64, [shr, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0], 8]]],
+                [ret, ['if', ['>', cap, 15], 15, ['if', ['<', cap, 1], 1, cap]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_pool_grow",
+            [[want, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [iv, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0]],
+                    [cap, i64, [shr, iv, 8]],
+                    [tgt, i64, ['if', ['<', want, cap], want, cap]]
+                ],
+                ['if', ['<=', tgt, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0]], [ret]],
+                [
+                    'let',
+                    [[plk, i64, ['sym-addr', "rt_pool_lock"]]],
+                    ['call-void', "rt_spin_lock", plk],
+                    [
+                        'let-mv',
+                        [[wsz0, i64], [mfl0, i64]],
+                        [call, "rt_w2p_pool_nursery_sz"],
+                        [
+                            'let',
+                            [
+                                [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0]],
+                                [nid, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]],
+                                [failed, i64, 0]
+                            ],
+                            [
+                                while,
+                                ['<', nw, tgt],
+                                [
+                                    'let',
+                                    [
+                                        [blk, i64, [sys, mmap, 0, 2228224, 3, 34, -1, 0]],
+                                        [ns, i64, 0],
+                                        [wsz, i64, wsz0],
+                                        [mfl, i64, mfl0]
+                                    ],
+                                    ['if', ['or', ['<=', blk, 0], ['u>', blk, -4096]], [progn, ['set!', failed, 1], [break]]],
+                                    [
+                                        'if',
+                                        ['<', [sys, mprotect, blk, 4096, 0], 0],
+                                        [progn, ['sys-void', munmap, blk, 2228224], ['set!', failed, 1], [break]]
+                                    ],
+                                    ['set!', ns, [sys, mmap, 0, wsz, 3, mfl, -1, 0]],
+                                    [
+                                        'if',
+                                        ['and', ['or', ['<=', ns, 0], ['u>', ns, -4096]], ['!=', mfl, 34]],
+                                        [progn, ['set!', wsz, 16777216], ['set!', mfl, 34], ['set!', ns, [sys, mmap, 0, wsz, 3, 34, -1, 0]]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['or', ['<=', ns, 0], ['u>', ns, -4096]],
+                                        [progn, ['sys-void', munmap, blk, 2228224], ['set!', failed, 1], [break]]
+                                    ],
+                                    ['if', ['==', mfl, 16418], ['call-void', "rt_w1s_thp_hint", ns, wsz, 0]],
+                                    [
+                                        'let',
+                                        [[os, i64, 0], [oe, i64, 0]],
+                                        [
+                                            'if',
+                                            ['==', mfl, 16418],
+                                            [
+                                                'let*',
+                                                [[osz, i64, [shl, wsz, 1]], [om, i64, [sys, mmap, 0, osz, 3, 16418, -1, 0]]],
+                                                [
+                                                    'if',
+                                                    ['and', ['>', om, 0], ['u<=', om, -4096]],
+                                                    [progn, ['set!', os, om], ['set!', oe, ['+', om, osz]]]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'let*',
+                                            [
+                                                [lid, i64, [call, "rt_w2p_alloc_local_id"]],
+                                                [tc, i64, ['+', blk, 2097152]],
+                                                [tp, ptr, ['i64->ptr', tc]]
+                                            ],
+                                            [store, i64, tp, 0, tc],
+                                            [store, i64, tp, 8, ['or', [shl, nid, 32], ['and', lid, 4294967295]]],
+                                            [store, i64, tp, 16, ns],
+                                            [store, i64, tp, 24, ['+', ns, wsz]],
+                                            [store, i64, tp, 32, wsz],
+                                            [store, i64, tp, 40, os],
+                                            [store, i64, tp, 48, oe],
+                                            [store, i64, tp, 56, os],
+                                            [store, i64, tp, 64, 0],
+                                            [store, i64, tp, 72, 0],
+                                            [store, i64, tp, 80, wsz],
+                                            [store, i64, tp, 120, 0],
+                                            [store, i64, tp, 136, 0],
+                                            [store, val, tp, 232, [nil]],
+                                            [store, val, tp, 240, [nil]],
+                                            [store, val, tp, 248, [nil]],
+                                            [store, val, tp, 256, [nil]],
+                                            [store, i64, tp, 272, 2],
+                                            [store, i64, tp, 504, ['+', blk, 131072]],
+                                            [store, val, tp, 65480, [nil]],
+                                            [store, i64, tp, 69648, 0],
+                                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, ['+', nw, 1]],
+                                            [
+                                                'let',
+                                                [
+                                                    [
+                                                        tid,
+                                                        i64,
+                                                        [call, "rt_pal_spawn_thread", ['sym-addr', "rt_pool_worker_entry"], 0, blk, 2097152, tc, 0]
+                                                    ]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['u>', tid, -4096],
+                                                    [
+                                                        progn,
+                                                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, nw],
+                                                        ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['sys-void', munmap, os, ['-', oe, os]]],
+                                                        ['sys-void', munmap, ns, wsz],
+                                                        ['sys-void', munmap, blk, 2228224],
+                                                        ['set!', failed, 1],
+                                                        [break]
+                                                    ]
+                                                ],
+                                                [
+                                                    impl,
+                                                    [static, [progn]],
+                                                    [
+                                                        linux,
+                                                        [
+                                                            'let',
+                                                            [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, nw, 4]]]]],
+                                                            [store, i64, ep, 0, tid],
+                                                            [store, i64, ep, 8, tc]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ['set!', nw, ['+', nw, 1]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', failed, 0],
+                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, ['or', 1, [shl, nw, 8]]]
+                            ],
+                            ['call-void', "rt_spin_unlock", plk]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_pool_park_trim",
+            [[trim_gen, i64], [gen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [impl, [static, [progn]], [portable, [ret, -1]]],
+            ['if', ['or', ['<', trim_gen, 0], ['==', trim_gen, gen]], [ret, trim_gen]],
+            ['if', ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0], [ret, -1]],
+            [
+                'let*',
+                [
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    [os, i64, ['tc-load', 'old-start']],
+                    [oe, i64, ['tc-load', 'old-end']],
+                    [ks, i64, ['and', ['+', ns, 3145727], -2097152]],
+                    [nlen, i64, ['and', ['-', ne, ks], -4096]],
+                    [olen, i64, ['and', ['-', oe, os], -4096]]
+                ],
+                ['if', ['==', ns, 0], [ret, -1]],
+                [
+                    'if',
+                    ['and', ['u>', ne, ks], ['>', nlen, 0]],
+                    ['if', ['!=', [sys, madvise, ks, nlen, 4], 0], [ret, -1]]
+                ],
+                [
+                    'if',
+                    ['and', ['!=', os, 0], ['u>', oe, os], ['>', olen, 0]],
+                    ['if', ['!=', [sys, madvise, os, olen, 4], 0], [ret, -1]]
+                ],
+                [ret, gen]
+            ]
+        ]
+    ].
+
 %% Public export concatenating all Wave 2 Parallel Alien-S v2 routine groups for AIR runtime assembly.
 xa_air_rt_w2p_routines() ->
     xa_air_rt_w2p_concat(
@@ -14757,7 +14977,8 @@ xa_air_rt_w2p_routines() ->
             xa_air_rt_w2p_sym_routines(),
             xa_air_rt_w2p_pool_routines(),
             xa_air_rt_w2p_actor_routines(),
-            xa_air_rt_w2p_tcp_routines()
+            xa_air_rt_w2p_tcp_routines(),
+            xa_air_rt_w2p_pool_grow_routines()
         ]
     ).
 

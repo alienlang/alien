@@ -2969,7 +2969,9 @@
             (if (>= tidx 0)
               (let ((tp (nth tidx pvals)))
                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (xa-cc-mut-cont nil mut kstk state))))))))
+              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
+                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
+                (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
@@ -5484,7 +5486,9 @@
     (list '__xa_recv_stash_put qsym)))
 
 ;; Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
-;; order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+;; order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+;; installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+;; its content), so a scan of N messages whose guards all run builds the view once instead of N times.
 (def xa-mac-recv-guard-wrap (rguard rsyms gid)
   (let* ((mgsym (nth 0 rsyms))
          (qsym (nth 1 rsyms))
@@ -5492,6 +5496,7 @@
          (stlsym (nth 5 rsyms))
          (q0oksym (nth 7 rsyms))
          (mesym (nth 9 rsyms))
+         (vwsym (nth 10 rsyms))
          (g0 (xa-mac-gensym gid))
          (accsym (car g0))
          (g1 (xa-mac-gensym (cdr g0)))
@@ -5525,6 +5530,7 @@
                (list cursym postsym)
                (list nsksym nil))
              (list '__xa_setq q0oksym nil)
+             (list '__xa_setq vwsym nil)
              (list '__xa_while
                (list 'and (list '__xa_b_pairp cursym)
                  (list '__xa_b_not (list '__xa_b_eq (list '__xa_b_car sfsym) mesym)))
@@ -5544,7 +5550,8 @@
          (wrapped
            (list 'progn
              (list 'if mesym nil (list '__xa_setq mesym (list '__xa_b_cons mgsym nil)))
-             (list 'let (list (list savedsym build-saved))
+             (list 'let
+               (list (list savedsym (list 'progn (list 'if vwsym nil (list '__xa_setq vwsym build-saved)) vwsym)))
                (list '__xa_recv_stash_put savedsym)
                (list 'let (list (list gvsym rguard))
                  (list 'let (list (list postsym (list '__xa_recv_stash_take)))
@@ -5670,6 +5677,29 @@
            (new-capbnds (xa-mac-recv-acc-capbnds caps capbnds)))
       (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc) (+ aidx 1) (cons dentry dacc) new-capbnds))))
 
+;; Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+;; moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+;; view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+(def xa-mac-recv-drain-exprs (qsym q0oksym vwsym dtsym dasym dcsym dmsym dgsym)
+  (list
+    (list '__xa_setq vwsym nil)
+    (list 'let (list (list dasym nil) (list dcsym 0) (list dmsym t))
+      (list '__xa_while dmsym
+        (list 'if (list '__xa_b_fx< dcsym (list '__xa_b_fx+ dtsym 64))
+          (list 'let (list (list dgsym (list '__xa_recv_mbox_raw 0)))
+            (list 'if (list '__xa_b_null dgsym)
+              (list '__xa_setq dmsym nil)
+              (list 'progn
+                (list '__xa_setq dasym (list '__xa_b_cons (list '__xa_b_cons (list '__xa_b_cdr dgsym) nil) dasym))
+                (list '__xa_setq dcsym (list '__xa_b_fx+ dcsym 1)))))
+          (list '__xa_setq dmsym nil)))
+      (list 'if (list '__xa_b_null dasym)
+        nil
+        (list 'progn
+          (list '__xa_setq qsym (list '__xa_b_reverse dasym))
+          (list '__xa_setq q0oksym nil)
+          (list '__xa_setq dtsym (list '__xa_b_fx+ dtsym dcsym)))))))
+
 ;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
 ;; position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 (def xa-mac-expand-recv-match (rws stbl gid)
@@ -5705,10 +5735,24 @@
          (stlsym (car g11))
          (g12 (xa-mac-gensym (cdr g11)))
          (mesym (car g12))
-         (rsyms (list mgsym qsym sksym rssym dnsym stlsym q0sym q0oksym fromqsym mesym))
-         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil 1 nil nil))
+         ;; Guarded forms also keep a cached guard view (vwsym) and drain counter (dtsym); unguarded forms allocate
+         ;; no extra symbols, so their expansion is unchanged.
+         (g13 (if any-g (xa-mac-gensym (cdr g12)) g12))
+         (vwsym (if any-g (car g13) nil))
+         (rsyms (list mgsym qsym sksym rssym dnsym stlsym q0sym q0oksym fromqsym mesym vwsym))
+         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g13) nil 1 nil nil))
          (match-expr (car cr))
-         (gid-f (nth 1 cr))
+         (gd0 (if any-g (xa-mac-gensym (nth 1 cr)) nil))
+         (dtsym (if any-g (car gd0) nil))
+         (gd1 (if any-g (xa-mac-gensym (cdr gd0)) nil))
+         (dasym (if any-g (car gd1) nil))
+         (gd2 (if any-g (xa-mac-gensym (cdr gd1)) nil))
+         (dcsym (if any-g (car gd2) nil))
+         (gd3 (if any-g (xa-mac-gensym (cdr gd2)) nil))
+         (dmsym (if any-g (car gd3) nil))
+         (gd4 (if any-g (xa-mac-gensym (cdr gd3)) nil))
+         (dgsym (if any-g (car gd4) nil))
+         (gid-f (if any-g (cdr gd4) (nth 1 cr)))
          (dispatch-info (nth 2 cr))
          (capture-bnds (nth 3 cr))
          (ams (if hasafter (car aspec) nil))
@@ -5734,12 +5778,14 @@
              (list 'let (list (list gotsym (list '__xa_recv_mbox_raw dlsym)))
                (list 'if (list '__xa_b_null gotsym)
                  to-act
-                 (list 'progn
-                   (list '__xa_setq mgsym (list '__xa_b_cdr gotsym))
-                   (list '__xa_setq mesym nil)
-                   (list '__xa_setq fromqsym nil)
-                   (list '__xa_setq stlsym nil)
-                   (list '__xa_setq hvsym t))))))
+                 (xa-append-fast
+                   (list 'progn
+                     (list '__xa_setq mgsym (list '__xa_b_cdr gotsym))
+                     (list '__xa_setq mesym nil)
+                     (list '__xa_setq fromqsym nil)
+                     (list '__xa_setq stlsym nil)
+                     (list '__xa_setq hvsym t))
+                   (if any-g (xa-mac-recv-drain-exprs qsym q0oksym vwsym dtsym dasym dcsym dmsym dgsym) nil))))))
          (skip-act (list 'progn
                      (list 'if fromqsym nil (list '__xa_setq q0oksym nil))
                      (list '__xa_setq sksym
@@ -5771,7 +5817,7 @@
                        (list mgsym nil)
                        (list mesym nil)
                        (list stlsym nil))
-                     capture-bnds)
+                     (xa-append-fast (if any-g (list (list vwsym q0sym) (list dtsym 0)) nil) capture-bnds))
                    wloop
                    dispatch)))
          (_chk (xa-mac-sbx-chk form stbl)))

@@ -785,14 +785,6 @@ def xa_builtin_info_b(name):
         return [2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"]
     elif al_equal(name, "bytes-find-byte"):
         return [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
-    elif al_equal(name, "bytes-find-byte-in"):
-        return [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
-    elif al_equal(name, "bytes-find-json-special"):
-        return [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"]
-    elif al_equal(name, "bytes-skip-json-ws"):
-        return [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
-    elif al_equal(name, "bytes-span-eq"):
-        return [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
     elif al_equal(name, "bytes-i64-at"):
         return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     else:
@@ -973,28 +965,6 @@ def xa_builtin_info_ffi(name):
         return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     elif al_equal(name, "ffi-write-f64"):
         return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
-    elif al_equal(name, "ffi-alloc-buf"):
-        return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
-    elif al_equal(name, "ffi-free-buf"):
-        return [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
-    elif al_equal(name, "ffi-read-u8"):
-        return [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
-    elif al_equal(name, "ffi-write-u8"):
-        return [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
-    elif al_equal(name, "ffi-memcpy"):
-        return [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
-    elif al_equal(name, "ffi-memset"):
-        return [3, "rt_ffi_memset", "rt_clo_ffi_memset"]
-    elif al_equal(name, "ffi-read-f64-vec"):
-        return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
-    elif al_equal(name, "ffi-read-f64-vec-into!"):
-        return [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
-    elif al_equal(name, "ffi-write-f64-vec"):
-        return [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
-    elif al_equal(name, "ffi-read-i64-vec"):
-        return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
-    elif al_equal(name, "ffi-write-i64-vec"):
-        return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
     else:
         return None
 
@@ -1137,25 +1107,7 @@ def xa_builtin_info_r(name):
 
 # Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 def xa_builtin_info_st(name):
-    if al_equal(name, "strbuf-new"):
-        return [1, "rt_b_strbuf_new", "rt_clo_strbuf_new"]
-    elif al_equal(name, "strbufp"):
-        return [1, "rt_b_strbufp", "rt_clo_strbufp"]
-    elif al_equal(name, "strbuf-len"):
-        return [1, "rt_b_strbuf_len", "rt_clo_strbuf_len"]
-    elif al_equal(name, "strbuf-push-byte!"):
-        return [2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"]
-    elif al_equal(name, "strbuf-push-str!"):
-        return [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
-    elif al_equal(name, "strbuf-push-slice!"):
-        return [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
-    elif al_equal(name, "strbuf-push-i64!"):
-        return [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
-    elif al_equal(name, "strbuf-to-str"):
-        return [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"]
-    elif al_equal(name, "strbuf-clear!"):
-        return [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"]
-    elif al_equal(name, "str"):
+    if al_equal(name, "str"):
         return [1, "rt_b_str", "rt_clo_str"]
     elif al_equal(name, "stringp"):
         return [1, "rt_b_stringp", "rt_clo_stringp"]
@@ -1210,16 +1162,6 @@ def xa_builtin_info_sy(name):
         return [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     elif al_equal(name, "sys-exec"):
         return [2, "rt_b_sys_exec", "rt_clo_sys_exec"]
-    elif al_equal(name, "sys-fd-read-ptr"):
-        return [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"]
-    elif al_equal(name, "sys-fd-read-exact-ptr"):
-        return [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"]
-    elif al_equal(name, "sys-fd-write-ptr"):
-        return [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"]
-    elif al_equal(name, "sys-fd-read-bytes"):
-        return [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"]
-    elif al_equal(name, "sys-fd-write-bytes"):
-        return [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"]
     else:
         return None
 
@@ -1565,17 +1507,14 @@ def xa_arity_check(name, rng, argc):
 # Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 def xa_type_fbip_base_p(s):
     return (
-        al_equal(s, "strbuf") or
+        al_equal(s, "vec") or
         (
-            al_equal(s, "vec") or
+            al_equal(s, "map") or
             (
-                al_equal(s, "map") or
+                al_equal(s, "i64-vec") or
                 (
-                    al_equal(s, "i64-vec") or
-                    (
-                        al_equal(s, "f64-vec") or
-                        (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
-                    )
+                    al_equal(s, "f64-vec") or
+                    (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
                 )
             )
         )
@@ -1796,7 +1735,7 @@ def xa_builtin_type_ctor_p(s):
 
 # Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 def xa_builtin_type_name_p(s):
-    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
+    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
 
 # Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
 def xa_split_mod_prefix_loop(s: str, i: int, last: int) -> XaCompAnaStrPair:
@@ -2675,8 +2614,6 @@ def xa_norm_sym_type(s):
         return "sym"
     elif al_equal(s, "slice"):
         return "slice"
-    elif al_equal(s, "strbuf"):
-        return "strbuf"
     elif (al_equal(s, "f64-vec") or
         al_equal(s, "i64-vec") or
         al_equal(s, "f32-vec") or
@@ -2975,22 +2912,17 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf")):
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")):
             return 1
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")):
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")):
             return 1
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
-            return 1
-        else:
-            return 0
-    elif al_equal(argc, 4):
-        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")):
             return 1
         else:
             return 0
@@ -2999,10 +2931,8 @@ def xa_typ_builtin_ret_fix(hname, argc):
 
 # Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 def xa_typ_builtin_ret_bool(hname, argc):
-    if (al_equal(argc, 3) and al_equal(hname, "bytes-span-eq")):
-        return "bool"
-    elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
+    if al_equal(argc, 1):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
             return "bool"
         else:
             return 0
@@ -3019,7 +2949,7 @@ def xa_typ_builtin_ret_str(hname, argc):
     if al_truthy(xa_str_in(hname, "string-append", "cat")):
         return "str"
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str")):
+        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file")):
             return "str"
         else:
             return 0
@@ -3049,9 +2979,6 @@ def xa_typ_builtin_ret(hname, argc):
             sr = xa_typ_builtin_ret_str(hname, argc)
             if (not al_equal(sr, 0)):
                 return sr
-            elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) or
-                al_truthy(xa_strbuf_update_p(hname, argc))):
-                return "strbuf"
             elif ((al_equal(argc, 1) and
                     al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) or
                 (al_equal(argc, 2) and
@@ -3060,9 +2987,7 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) or
-                (al_equal(argc, 2) and al_equal(hname, "ffi-read-f64-vec")) or
-                (al_equal(argc, 3) and
-                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))):
+                (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set")))):
                 return "f64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "f32-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -3071,7 +2996,6 @@ def xa_typ_builtin_ret(hname, argc):
                 return "f32-vec"
             elif ((al_equal(argc, 2) and al_equal(hname, "i64-vec-make")) or
                 (al_equal(argc, 1) and al_equal(hname, "i64-vec-from-list")) or
-                (al_equal(argc, 2) and al_equal(hname, "ffi-read-i64-vec")) or
                 (al_equal(argc, 3) and al_equal(hname, "i64-vec-set"))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
@@ -3079,8 +3003,7 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 3) and al_equal(hname, "i32-vec-set"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
-                (al_equal(argc, 2) and
-                    al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) or
+                (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) or
                 (al_equal(argc, 3) and al_equal(hname, "u8-vec-set"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
@@ -3879,6 +3802,8 @@ def xa_cc_mut_finish_call(hn, pvals, env, mut, kstk, state):
             if (tidx >= 0):
                 tp = nth(tidx, pvals)
                 return xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut), kstk, state)
+            elif (al_equal(bhn, "send") and al_equal(xa_list_len(pvals), 2)):
+                return xa_cc_mut_cont(None, xa_cc_mut_mark(nth(1, pvals), mut), kstk, state)
             else:
                 return xa_cc_mut_cont(None, mut, kstk, state)
 
@@ -6965,7 +6890,9 @@ def xa_mac_recv_stash_expr(qsym, sksym):
     ]
 
 # Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
-# order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+# order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+# installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+# its content), so a scan of N messages whose guards all run builds the view once instead of N times.
 def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
     mgsym = nth(0, rsyms)
     qsym = nth(1, rsyms)
@@ -6973,6 +6900,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
     stlsym = nth(5, rsyms)
     q0oksym = nth(7, rsyms)
     mesym = nth(9, rsyms)
+    vwsym = nth(10, rsyms)
     g0 = xa_mac_gensym(gid)
     accsym = head(g0)
     g1 = xa_mac_gensym(tail(g0))
@@ -7007,6 +6935,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
         sym("let"),
         [[sfsym, savedsym], [cursym, postsym], [nsksym, None]],
         [sym("__xa_setq"), q0oksym, None],
+        [sym("__xa_setq"), vwsym, None],
         [
             sym("__xa_while"),
             [
@@ -7039,7 +6968,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
         [sym("if"), mesym, None, [sym("__xa_setq"), mesym, [sym("__xa_b_cons"), mgsym, None]]],
         [
             sym("let"),
-            [[savedsym, build_saved]],
+            [[savedsym, [sym("progn"), [sym("if"), vwsym, None, [sym("__xa_setq"), vwsym, build_saved]], vwsym]]],
             [sym("__xa_recv_stash_put"), savedsym],
             [
                 sym("let"),
@@ -7180,6 +7109,56 @@ def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc, aidx
         new_capbnds = xa_mac_recv_acc_capbnds(caps, capbnds)
         return xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc), (aidx + 1), cons(dentry, dacc), new_capbnds)
 
+# Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+# moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+# view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+def xa_mac_recv_drain_exprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym):
+    return [
+        [sym("__xa_setq"), vwsym, None],
+        [
+            sym("let"),
+            [[dasym, None], [dcsym, 0], [dmsym, True]],
+            [
+                sym("__xa_while"),
+                dmsym,
+                [
+                    sym("if"),
+                    [sym("__xa_b_fx<"), dcsym, [sym("__xa_b_fx+"), dtsym, 64]],
+                    [
+                        sym("let"),
+                        [[dgsym, [sym("__xa_recv_mbox_raw"), 0]]],
+                        [
+                            sym("if"),
+                            [sym("__xa_b_null"), dgsym],
+                            [sym("__xa_setq"), dmsym, None],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("__xa_setq"),
+                                    dasym,
+                                    [sym("__xa_b_cons"), [sym("__xa_b_cons"), [sym("__xa_b_cdr"), dgsym], None], dasym]
+                                ],
+                                [sym("__xa_setq"), dcsym, [sym("__xa_b_fx+"), dcsym, 1]]
+                            ]
+                        ]
+                    ],
+                    [sym("__xa_setq"), dmsym, None]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("__xa_b_null"), dasym],
+                None,
+                [
+                    sym("progn"),
+                    [sym("__xa_setq"), qsym, [sym("__xa_b_reverse"), dasym]],
+                    [sym("__xa_setq"), q0oksym, None],
+                    [sym("__xa_setq"), dtsym, [sym("__xa_b_fx+"), dtsym, dcsym]]
+                ]
+            ]
+        ]
+    ]
+
 # Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
 # position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 def xa_mac_expand_recv_match(rws, stbl, gid):
@@ -7219,10 +7198,22 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
     stlsym = head(g11)
     g12 = xa_mac_gensym(tail(g11))
     mesym = head(g12)
-    rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym]
-    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None, 1, None, None)
+    g13 = (xa_mac_gensym(tail(g12)) if al_truthy(any_g) else g12)
+    vwsym = (head(g13) if al_truthy(any_g) else None)
+    rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym]
+    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g13), None, 1, None, None)
     match_expr = head(cr)
-    gid_f = nth(1, cr)
+    gd0 = (xa_mac_gensym(nth(1, cr)) if al_truthy(any_g) else None)
+    dtsym = (head(gd0) if al_truthy(any_g) else None)
+    gd1 = (xa_mac_gensym(tail(gd0)) if al_truthy(any_g) else None)
+    dasym = (head(gd1) if al_truthy(any_g) else None)
+    gd2 = (xa_mac_gensym(tail(gd1)) if al_truthy(any_g) else None)
+    dcsym = (head(gd2) if al_truthy(any_g) else None)
+    gd3 = (xa_mac_gensym(tail(gd2)) if al_truthy(any_g) else None)
+    dmsym = (head(gd3) if al_truthy(any_g) else None)
+    gd4 = (xa_mac_gensym(tail(gd3)) if al_truthy(any_g) else None)
+    dgsym = (head(gd4) if al_truthy(any_g) else None)
+    gid_f = (tail(gd4) if al_truthy(any_g) else nth(1, cr))
     dispatch_info = nth(2, cr)
     capture_bnds = nth(3, cr)
     ams = (head(aspec) if al_truthy(hasafter) else None)
@@ -7263,14 +7254,21 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                 sym("if"),
                 [sym("__xa_b_null"), gotsym],
                 to_act,
-                [
-                    sym("progn"),
-                    [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
-                    [sym("__xa_setq"), mesym, None],
-                    [sym("__xa_setq"), fromqsym, None],
-                    [sym("__xa_setq"), stlsym, None],
-                    [sym("__xa_setq"), hvsym, True]
-                ]
+                xa_append_fast(
+                    [
+                        sym("progn"),
+                        [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
+                        [sym("__xa_setq"), mesym, None],
+                        [sym("__xa_setq"), fromqsym, None],
+                        [sym("__xa_setq"), stlsym, None],
+                        [sym("__xa_setq"), hvsym, True]
+                    ],
+                    (
+                        xa_mac_recv_drain_exprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym)
+                        if al_truthy(any_g)
+                        else None
+                    )
+                )
             ]
         ]
     ]
@@ -7316,7 +7314,7 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                     [mesym, None],
                     [stlsym, None]
                 ],
-                capture_bnds
+                xa_append_fast(([[vwsym, q0sym], [dtsym, 0]] if al_truthy(any_g) else None), capture_bnds)
             ),
             wloop,
             dispatch
@@ -19784,18 +19782,7 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-i64") or
                 al_equal(nm, "ffi-write-i64") or
                 al_equal(nm, "ffi-read-f64") or
-                al_equal(nm, "ffi-write-f64") or
-                al_equal(nm, "ffi-alloc-buf") or
-                al_equal(nm, "ffi-free-buf") or
-                al_equal(nm, "ffi-read-u8") or
-                al_equal(nm, "ffi-write-u8") or
-                al_equal(nm, "ffi-memcpy") or
-                al_equal(nm, "ffi-memset") or
-                al_equal(nm, "ffi-read-f64-vec") or
-                al_equal(nm, "ffi-read-f64-vec-into!") or
-                al_equal(nm, "ffi-write-f64-vec") or
-                al_equal(nm, "ffi-read-i64-vec") or
-                al_equal(nm, "ffi-write-i64-vec")):
+                al_equal(nm, "ffi-write-f64")):
                 return "ffi"
             else:
                 return None
@@ -19835,15 +19822,8 @@ def xa_op_required_cap(hname0):
             else:
                 return None
         elif al_equal(__xar_case_k, 115):
-            if (al_equal(nm, "sys-argv") or
-                al_equal(nm, "sys-time-ns") or
-                al_equal(nm, "sys-fd-read-bytes") or
-                al_equal(nm, "sys-fd-write-bytes")):
+            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns")):
                 return "io"
-            elif (al_equal(nm, "sys-fd-read-ptr") or
-                al_equal(nm, "sys-fd-read-exact-ptr") or
-                al_equal(nm, "sys-fd-write-ptr")):
-                return "io+ffi"
             elif (al_equal(nm, "sys-stat") or
                 al_equal(nm, "sys-readdir") or
                 al_equal(nm, "sys-lstat") or
@@ -19914,12 +19894,6 @@ def xa_cap_allowed_p(reqcap: str, allowed_list: XaCompAnaStrList) -> bool:
         return al_or(xa_str_in_list_p("fs", allowed_list), lambda: xa_str_in_list_p("fs-rw", allowed_list))
     elif al_equal(reqcap, "fs-rw"):
         return xa_str_in_list_p("fs", allowed_list)
-    elif al_equal(reqcap, "io+ffi"):
-        return (
-            xa_str_in_list_p("ffi", allowed_list)
-            if al_truthy(xa_str_in_list_p("io", allowed_list))
-            else None
-        )
     else:
         return (
             (
@@ -20178,10 +20152,15 @@ def xa_cap_check_funs(names, funs, allowed, exts):
 def xa_caps_from_deny_mask(deny_mask):
     return xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 
-# Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
-# `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
+# Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+# not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+# (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
 def xa_caps_eff_deny_mask(mod):
-    return xa_tgt_caps_deny(xa_cmod_target_desc(mod))
+    deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod))
+    if al_truthy(xa_cmod_out_obj_p(mod)):
+        return deny_mask
+    else:
+        return (deny_mask | 512)
 
 # Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
 # body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
@@ -21884,17 +21863,6 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
     else:
         return None
 
-# Recognize the arity of each strbuf append for typing and ownership transfer.
-def xa_strbuf_update_p(hn, argc):
-    return al_or(
-        (
-            xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
-            if al_equal(argc, 2)
-            else None
-        ),
-        lambda: (al_equal(argc, 4) and al_equal(hn, "strbuf-push-slice!"))
-    )
-
 # Filters builtin signatures by initial byte before checking arity and argument position.
 def xa_typ_builtin_arg_type(hn, argc, idx):
     if al_num_eq(al_len(hn), 0):
@@ -21962,32 +21930,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             else:
                 return ty
         elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116):
-            if (al_equal(argc, 1) and al_equal(hn, "strbuf-new")):
-                return 1
-            elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!"))):
-                return "strbuf"
-            elif al_truthy(xa_strbuf_update_p(hn, argc)):
-                if al_equal(idx, 0):
-                    return "strbuf"
-                elif al_equal(hn, "strbuf-push-i64!"):
-                    return 0
-                elif (al_equal(idx, 1) and al_truthy(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!"))):
-                    return "str"
-                else:
-                    return 1
-            elif ((al_equal(argc, 4) and al_equal(hn, "bytes-find-byte-in")) or
-                (al_equal(argc, 3) and
-                    al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))):
-                if al_equal(idx, 0):
-                    return "str"
-                else:
-                    return 1
-            elif (al_equal(argc, 3) and al_equal(hn, "bytes-span-eq")):
-                if al_equal(idx, 1):
-                    return 1
-                else:
-                    return "str"
-            elif (al_truthy(xa_str_in(hn, "string-append", "cat")) or
+            if (al_truthy(xa_str_in(hn, "string-append", "cat")) or
                 (al_equal(argc, 2) and al_equal(hn, "hmac-sha256")) or
                 (al_equal(argc, 1) and
                     al_truthy(xa_str_in(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")))):
@@ -25200,8 +25143,6 @@ def xa_gtyp_pred_kind_must_p(bn, k):
         return al_equal(k, "sym")
     elif al_equal(bn, "slicep"):
         return al_equal(k, "slice")
-    elif al_equal(bn, "strbufp"):
-        return al_equal(k, "strbuf")
     elif al_equal(bn, "pidp"):
         return al_equal(k, "pid")
     elif al_equal(bn, "pairp"):
@@ -25402,17 +25343,13 @@ def xa_gtyp_vn_pred_match_p(bn, inner):
 # (`len`, `f64-vec-len`, `vec-len`, ...) only reads its argument, so a truthy result says nothing about
 # the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 def xa_gtyp_narrow_pred_bn_p(bn):
-    return (
-        True
-        if al_equal(bn, "strbufp")
-        else al_or(
-            xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+    return al_or(
+        xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+        lambda: al_or(
+            xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
             lambda: al_or(
-                xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
-                lambda: al_or(
-                    xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-                    lambda: xa_str_in(bn, "vecp", "__xa_plain_vec_p")
-                )
+                xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+                lambda: xa_str_in(bn, "vecp", "__xa_plain_vec_p")
             )
         )
     )
@@ -25439,7 +25376,6 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
                 (al_equal(bn, "numberp") and al_equal(inner, "i64")) or
                 (al_equal(bn, "symbolp") and al_equal(inner, "sym")) or
                 (al_equal(bn, "slicep") and al_equal(inner, "slice")) or
-                (al_equal(bn, "strbufp") and al_equal(inner, "strbuf")) or
                 (al_equal(bn, "pidp") and
                     (al_equal(inner, "pid") or
                         (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "pid")))) or
@@ -25505,11 +25441,6 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
     elif al_equal(bn, "slicep"):
         if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "slice")):
             return cons(True, "slice")
-        else:
-            return cons(True, "__err__")
-    elif al_equal(bn, "strbufp"):
-        if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "strbuf")):
-            return cons(True, "strbuf")
         else:
             return cons(True, "__err__")
     elif al_equal(bn, "pidp"):
@@ -32120,8 +32051,6 @@ def xa_inline_type_guard_base(vsym, pt, st0):
         return [sym("__xa_b_mapp"), vsym]
     elif al_equal(pt, "slice"):
         return [sym("__xa_b_slicep"), vsym]
-    elif al_equal(pt, "strbuf"):
-        return [sym("__xa_b_strbufp"), vsym]
     elif al_equal(pt, "pid"):
         return [sym("__xa_b_pidp"), vsym]
     elif al_equal(pt, "future"):
@@ -43515,7 +43444,7 @@ def xa_o2_function_single_ret_p(callee, funs, globs, retcnts):
 # Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 # `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 def xa_cap_one_mask(c):
-    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
+    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
 
 # Folds a list of capability names into a combined capability bitmask.
 def xa_caps_to_mask_loop(caps, acc):
@@ -46844,7 +46773,7 @@ def xa_uq_join_vals(v1, v2):
 
 # Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 def xa_uq_ro_1arg_p(hn):
-    return xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
+    return xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
 
 # Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
 # without consuming ownership.
@@ -46854,9 +46783,7 @@ def xa_uq_ro_2arg_p(hn):
 # Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
 # to their `!T` base type.
 def xa_uq_fresh_prod_type(hn, argc):
-    if (al_equal(argc, 1) and al_equal(hn, "strbuf-new")):
-        return "strbuf"
-    elif al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")):
+    if al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")):
         return "vec"
     elif (al_truthy(xa_str_in(hn, "make-map", "map")) and al_equal(argc, 0)):
         return "map"
@@ -46891,9 +46818,7 @@ def xa_uq_fresh_ro_p(hn, argc):
 def xa_uq_upd_result_base(hn, vbase):
     if al_equal(hn, "i64-vec-set"):
         return "i64-vec"
-    elif (al_equal(hn, "f64-vec-set") or
-        al_equal(hn, "f64-vec-axpy") or
-        al_equal(hn, "ffi-read-f64-vec-into!")):
+    elif (al_equal(hn, "f64-vec-set") or al_equal(hn, "f64-vec-axpy")):
         return "f64-vec"
     elif al_equal(hn, "f32-vec-set"):
         return "f32-vec"
@@ -46911,10 +46836,7 @@ def xa_uq_upd_result_base(hn, vbase):
 # Returns the argument index of the consumed container target for an in-place updater (`2` for
 # `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 def xa_uq_upd_target_idx(hn, argc):
-    if (al_truthy(xa_strbuf_update_p(hn, argc)) or
-        (al_equal(argc, 1) and al_equal(hn, "strbuf-clear!"))):
-        return 0
-    elif (al_equal(argc, 3) and al_equal(hn, "f64-vec-axpy")):
+    if (al_equal(argc, 3) and al_equal(hn, "f64-vec-axpy")):
         return 2
     elif ((al_equal(argc, 3) and
             (al_equal(hn, "put") or
@@ -46924,8 +46846,7 @@ def xa_uq_upd_target_idx(hn, argc):
                 al_equal(hn, "f32-vec-set") or
                 al_equal(hn, "i32-vec-set") or
                 al_equal(hn, "u8-vec-set") or
-                al_equal(hn, "map-put") or
-                al_equal(hn, "ffi-read-f64-vec-into!"))) or
+                al_equal(hn, "map-put"))) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):
         return 0
     else:
