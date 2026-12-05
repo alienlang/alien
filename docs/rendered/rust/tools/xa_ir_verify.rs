@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 394 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 400 fns, 0 structs | 51 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7827,9 +7827,11 @@ pub fn xav_vk_fx_mask_loop(vk: i64, mask: i64, r: i64) -> i64 {
 }
 
 /// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-/// frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+/// frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
+/// pointers (`aux >> 32`, field 8) of state `st`.
 pub fn xav_fx_vk_mask(mask: i64, st: Vec<Val>) -> i64 {
-    xav_fx_vk_mask_loop((mask & ((12336 ^ 65535) & ((nth(3, st) & 65535) ^ 65535))), nth(10, st), 0)
+    let deny = (12336 | ((nth(3, st) & 65535) | ((nth(8, st) >> 32) & 65535)));
+    xav_fx_vk_mask_loop((mask & (deny ^ 65535)), nth(10, st), 0)
 }
 
 /// Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
@@ -9588,7 +9590,9 @@ pub fn xav_air_negative_tests() -> Val {
         xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, true, vec![0, "xfn_aneg145"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 5], vec![28, 0, 0], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2, true, vec![0, "xfn_aneg146"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 7], vec![5, "ne", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2, true, vec![0, "xfn_aneg147"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 64], vec![5, "e", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, true, vec![0, "xfn_aneg148"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 7], vec![4, 0, 7], vec![28, 7, 7], vec![5, "ne", 9], vec![148, 1, 0, 7, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, true, vec![0, "xfn_aneg148"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 7], vec![4, 0, 7], vec![28, 7, 7], vec![5, "ne", 9], vec![148, 1, 0, 7, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2, true, vec![0, "xfn_aneg149"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -24], vec![14, 1, 0, -1], vec![13, 1, 7], vec![5, "ne", 9], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![2, 1, 5, -24], vec![2, 2, 1, 8], vec![3, 5, -24, 2], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2, true, vec![0, "xfn_aneg150"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -24], vec![14, 1, 0, -1], vec![13, 1, 7], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 1, 11], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
     ]
 }
 
@@ -10105,6 +10109,14 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
         cons(
             "air-mir-neg-zero-guard-copy-clobbered",
             "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-untag-ptr",
+            "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-untag-imul-launder",
+            "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 }
@@ -10161,6 +10173,12 @@ pub fn xav_air_funcall_mv_path() -> String {
     "tests/regress/sol1_r5_funcall_mv.aln"
 }
 
+/// Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
+/// results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
+pub fn xav_air_mulfx_path() -> String {
+    "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
+}
+
 /// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![
@@ -10174,7 +10192,7 @@ pub fn xav_air_self_test_targets() -> XaiStrPairList {
 
 /// Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 pub fn xav_st_crash_res(kind: Val, msg: String) -> Val {
-    if (al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd"))) {
+    if (al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")) || al_eq(kind, sym("sh"))) {
         vec![None, 0, 0, None, msg]
     } else if al_eq(kind, sym("enc")) {
         vec![None, msg, None]
@@ -10216,8 +10234,8 @@ fn xav_st_shape_errors(rt_tbls: Vec<Val>) -> Option<String> {
     }
 }
 
-/// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-/// the positive MIR fixtures and module-shape checks) using shared runtime tables.
+/// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
+/// injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
 // !caps: (!fs !exec !try)
 pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
     let kind = al_at(job, 0);
@@ -10243,6 +10261,10 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
     } else if al_eq(kind, sym("gcd")) {
         let cases = xav_gcd_unit_cases();
         let (ok, ncnt, logs, err) = xav_run_gcd_units_rt_loop(cases, comp, 0, verbose, None);
+        vec![ok, ncnt, xav_list_len(cases), logs, err]
+    } else if al_eq(kind, sym("sh")) {
+        let cases = xav_sh_unit_cases();
+        let (ok, ncnt, logs, err) = xav_run_sh_units_rt_loop(cases, comp, rt_tbls, 0, verbose, None);
         vec![ok, ncnt, xav_list_len(cases), logs, err]
     } else if al_eq(kind, sym("enc")) {
         let (ok, msg, skip_msg) = xav_run_check_encoder_quiet(comp, td);
@@ -10493,20 +10515,27 @@ pub fn xav_collect_air_o2_loop(targets: XaiStrPairList, rmap: Val, tot_af: i64, 
     }
 }
 
-/// Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
-/// AIR part HEAD, the gcd unit count and the encoder part REST.
+/// Final self-test summary: fail when the xa-gcd-run unit job `rg` or the stub-hoist pass unit job `rs` failed
+/// (printing their logs), else join the AIR part HEAD, both unit counts and the encoder part REST.
 // !caps: !io
-pub fn xav_st_gcd_summary(rg: Val, head_2: String, rest: String) -> Val {
+pub fn xav_st_gcd_summary(rg: Val, rs: Val, head_2: String, rest: String) -> Val {
     if rg.is_none() {
         (None, "xa-gcd-run unit checks: missing worker result")
+    } else if rs.is_none() {
+        (None, "stub-hoist unit checks: missing worker result")
     } else {
         if pairp(al_at(rg, 3)) {
             xav_print_lines(al_at(rg, 3));
         }
+        if pairp(al_at(rs, 3)) {
+            xav_print_lines(al_at(rs, 3));
+        }
         if (al_at(rg, 0)).is_none() {
             (None, (al_at(rg, 4)).to_string())
+        } else if (al_at(rs, 0)).is_none() {
+            (None, (al_at(rs, 4)).to_string())
         } else {
-            (true, concat(head_2, " gcd_units=", (al_at(rg, 1)).to_string(), "/", (al_at(rg, 2)).to_string(), " ", rest))
+            (true, concat(head_2, " gcd_units=", (al_at(rg, 1)).to_string(), "/", (al_at(rg, 2)).to_string(), " sh_units=", (al_at(rs, 1)).to_string(), "/", (al_at(rs, 2)).to_string(), " ", rest))
         }
     }
 }
@@ -10552,7 +10581,7 @@ pub fn xav_collect_air_reg_tailfall(rmap: Val, af: i64, mf: i64, mi: i64, verbos
     }
 }
 
-/// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+/// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
 // !caps: !io
 pub fn xav_collect_air_regs(rmap: Val, af: i64, mf: i64, mi: i64, verbose: Val) -> Val {
     let (ok1, af1, mf1, mi1, err1) = xav_collect_air_reg(rmap, "reg_n22", af, mf, mi, verbose);
@@ -10563,7 +10592,12 @@ pub fn xav_collect_air_regs(rmap: Val, af: i64, mf: i64, mi: i64, verbose: Val) 
         if ok2.is_none() {
             (None, af2, mf2, mi2, err2)
         } else {
-            xav_collect_air_reg_tailfall(rmap, af2, mf2, mi2, verbose)
+            let (ok3, af3, mf3, mi3, err3) = xav_collect_air_reg(rmap, "reg_mulfx", af2, mf2, mi2, verbose);
+            if ok3.is_none() {
+                (None, af3, mf3, mi3, err3)
+            } else {
+                xav_collect_air_reg_tailfall(rmap, af3, mf3, mi3, verbose)
+            }
         }
     }
 }
@@ -10644,8 +10678,340 @@ pub fn xav_run_gcd_units_rt_loop(cases: Val, comp: String, cnt: i64, verbose: Va
     }
 }
 
-/// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
-/// fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+/// Counted two-slot frame prologue shared by the stub-hoist pass units: `push-i 2` and two nil-initialized GC slots.
+pub fn xav_sh_pro2() -> Vec<Val> {
+    vec![
+        vec![0, "xfn_p"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 2],
+        vec![20, 7],
+        vec![20, 7],
+        vec![12, 4, 16]
+    ]
+}
+
+/// Stub-hoist pass units `(name gc-count mir hoisted-p)` over verifier-clean functions. The six fixnum-guard hazards
+/// (a GC-root or raw-area store above `test r, 7`, an `or`/`and`/reload guard split, a copy across an implied
+/// `test f, f` guard) must stay unrewritten, and two `sete`-function copies whose implied proof an in-block write
+/// kills (a `cmov` of the flag, a reload of the copied register) must still hoist.
+pub fn xav_sh_unit_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "sh-fx-groot",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 0, 7],
+                vec![4, 11, 3],
+                vec![37, 0, 11],
+                vec![13, 0, 7],
+                vec![5, "e", ".Ls"],
+                vec![142, 5, -24, 7],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lt"],
+                vec![0, ".Ls"],
+                vec![3, 5, -24, 0],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![9, "rt_b_cons"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            None
+        ],
+        vec![
+            "sh-fx-or",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 6, 7],
+                vec![4, 11, 3],
+                vec![37, 6, 11],
+                vec![1, 0, 7],
+                vec![25, 0, 6],
+                vec![13, 0, 7],
+                vec![5, "e", ".Ls"],
+                vec![4, 8, 7],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![4, 8, 16],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            None
+        ],
+        vec![
+            "sh-fx-and",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 6, 7],
+                vec![4, 11, 3],
+                vec![37, 6, 11],
+                vec![1, 0, 6],
+                vec![31, 0, 7],
+                vec![28, 0, 0],
+                vec![5, "ne", ".Ls"],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![4, 8, 16],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lend"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            None
+        ],
+        vec![
+            "sh-fx-rld",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![3, 5, -24, 7],
+                vec![2, 1, 5, -24],
+                vec![13, 1, 7],
+                vec![5, "e", ".Ls"],
+                vec![4, 8, 7],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![4, 8, 16],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![2, 0, 5, -24],
+                vec![4, 11, 3],
+                vec![37, 0, 11],
+                vec![3, 5, -16, 0],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            None
+        ],
+        vec![
+            "sh-fx-impl2",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 6, 7],
+                vec![4, 11, 3],
+                vec![37, 6, 11],
+                vec![1, 1, 6],
+                vec![31, 1, 7],
+                vec![140, "e", 2],
+                vec![141, 2],
+                vec![7, ".L2"],
+                vec![0, ".L2"],
+                vec![28, 2, 2],
+                vec![5, "ne", ".Ls"],
+                vec![4, 8, 7],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![1, 8, 6],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![3, 5, -24, 8],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            None
+        ],
+        vec![
+            "sh-fx-rawslot",
+            4,
+            vec![
+                vec![0, "xfn_p"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 4],
+                vec![20, 7],
+                vec![20, 7],
+                vec![20, 7],
+                vec![20, 7],
+                vec![12, 4, 16],
+                vec![0, ".L1"],
+                vec![1, 0, 7],
+                vec![4, 11, 3],
+                vec![37, 0, 11],
+                vec![13, 0, 7],
+                vec![5, "e", ".Ls"],
+                vec![3, 5, -56, 6],
+                vec![9, "rt_b_cons"],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![3, 5, -56, 0],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![4, 2, 8],
+                vec![2, 1, 5, -56],
+                vec![3, 5, -40, 1],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ],
+            None
+        ],
+        vec![
+            "sh-sete-cmov",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 6, 7],
+                vec![4, 11, 3],
+                vec![37, 6, 11],
+                vec![1, 1, 6],
+                vec![31, 1, 7],
+                vec![140, "e", 2],
+                vec![141, 2],
+                vec![7, ".L2"],
+                vec![0, ".L2"],
+                vec![76, "ne", 2, 7],
+                vec![28, 2, 2],
+                vec![5, "ne", ".Ls"],
+                vec![4, 8, 7],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![1, 8, 7],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![3, 5, -24, 8],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            true
+        ],
+        vec![
+            "sh-sete-reload",
+            2,
+            xav_append_fast(xav_sh_pro2(), vec![
+                vec![0, ".L1"],
+                vec![1, 6, 7],
+                vec![4, 11, 3],
+                vec![37, 6, 11],
+                vec![1, 1, 6],
+                vec![31, 1, 7],
+                vec![140, "e", 2],
+                vec![141, 2],
+                vec![7, ".L2"],
+                vec![0, ".L2"],
+                vec![2, 6, 5, -16],
+                vec![28, 2, 2],
+                vec![5, "ne", ".Ls"],
+                vec![4, 8, 7],
+                vec![7, ".Lend"],
+                vec![0, ".Ls"],
+                vec![1, 8, 6],
+                vec![7, ".Lt"],
+                vec![0, ".Lt"],
+                vec![3, 5, -24, 8],
+                vec![9, "rt_b_cons"],
+                vec![0, ".Lend"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            true
+        ]
+    ]
+}
+
+/// One MIR function wrapped as the xa-air-mir-dump form the verifier checks (frame metadata `gc-count`, 80, guarded).
+pub fn xav_sh_dump(mir: Vec<Val>, ngc: i64) -> Vec<Val> {
+    vec![sym("xa-air-mir-dump"), "sh", None, None, vec![vec!["xfn_p", ngc, 80, true, mir, None]]]
+}
+
+/// Check one stub-hoist pass unit end to end: the fixture verifies, the live compiler's `xa-be-x64-stub-hoist` output
+/// still verifies, and the pass rewrote the fixture exactly when expected. Returns nil or an error message.
+// !caps: (!exec !try)
+pub fn xav_sh_unit_err(c: Val, comp: String, rt_tbls: Vec<Val>) -> Option<String> {
+    let name = nth(0, c);
+    let ngc = nth(1, c);
+    let mir = nth(2, c);
+    let (ok0, msg0, _a0, _f0, _i0) = xav_verify_air_form_rt(xav_sh_dump(mir, ngc), rt_tbls);
+    if ok0.is_none() {
+        concat(name, ": fixture is not verifier-clean (", msg0, ")")
+    } else {
+        let (okc, out) = xav_run_cmd(vec![
+    comp,
+    "--call",
+    "xa-be-x64-stub-hoist",
+    "--args",
+    concat("(", mir.to_string(), " nil nil -1000000000)")
+], name);
+        if okc.is_none() {
+            concat(name, ": ", out)
+        } else {
+            let pr = xa_try(
+                (|| {
+                    parse_lisp(out)
+                })
+            );
+            if (!(vecp(pr) && al_eq(al_at(pr, 0), sym("ok")) && pairp(al_at(pr, 1)) && pairp(head(al_at(pr, 1))))) {
+                concat(name, ": unreadable stub-hoist output ", xav_trunc(out, 120))
+            } else {
+                let res = head(al_at(pr, 1));
+                let hoisted = (!(res == mir));
+                let (ok1, msg1, _a1, _f1, _i1) = xav_verify_air_form_rt(xav_sh_dump(res, ngc), rt_tbls);
+                if ok1.is_none() {
+                    concat(name, ": stub-hoist output fails verification: ", msg1)
+                } else if (!(al_eq(hoisted, nth(3, c)))) {
+                    concat(name, ": stub-hoist ", (if al_truthy(hoisted) { "rewrote" } else { "refused" }), " the fixture (expected ", (if al_truthy(nth(3, c)) { "a hoist" } else { "no rewrite" }), ")")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Run every stub-hoist pass unit against the compiler, collecting log lines instead of printing (worker-safe):
+/// (values ok-p passed logs err), failing on the first mismatch.
+// !caps: (!exec !try)
+pub fn xav_run_sh_units_rt_loop(cases: Val, comp: String, rt_tbls: Vec<Val>, cnt: i64, verbose: Val, logs_rev: Val) -> Val {
+    if cases.is_none() {
+        (true, cnt, reverse(logs_rev), None)
+    } else {
+        let e = xav_sh_unit_err(head(cases), comp, rt_tbls);
+        if (!e.is_none()) {
+            (None, cnt, reverse(logs_rev), concat("stub-hoist unit ", e))
+        } else {
+            xav_run_sh_units_rt_loop(tail(cases), comp, rt_tbls, al_wrap((cnt + 1)), verbose, if al_truthy(verbose) {
+                cons(concat("  [OK] ", nth(0, head(cases)), " -> output verifies"), logs_rev)
+            } else {
+                logs_rev
+            })
+        }
+    }
+}
+
+/// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+/// AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
+/// cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
     let rt_tbls = xav_make_rt_tables();
@@ -10707,10 +11073,14 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air-o2"), "air:reg_r3:o2", r3_lp, "reg_r3_air_o2"],
         vec![sym("air"), "air:reg_tailfall:air", tf_lp, "reg_tailfall_air", None],
         vec![sym("air"), "air:reg_tailfall:m4b", tf_lp, "reg_tailfall_m4b", true],
+        vec![sym("air"), "air:reg_mulfx:air", xav_air_mulfx_path(), "reg_mulfx_air", None],
+        vec![sym("air"), "air:reg_mulfx:m4b", xav_air_mulfx_path(), "reg_mulfx_m4b", true],
+        vec![sym("air-o2"), "air:reg_mulfx:o2", xav_air_mulfx_path(), "reg_mulfx_air_o2"],
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         vec![sym("gcd"), "gcd"],
+        vec![sym("sh"), "sh"],
         vec![sym("neg-air"), "neg:air"]
     ];
     let rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs);
@@ -10742,7 +11112,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                         if (al_at(renc, 0)).is_none() {
                             (None, concat("encoder cross-check failed: ", al_at(renc, 1)))
                         } else {
-                            xav_st_gcd_summary(rmap.get("gcd"), concat("targets=5x2+4xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
+                            xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+4xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
                         }
                     }
                 }
@@ -10752,9 +11122,10 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
 }
 
 /// The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-/// the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+/// the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
+/// and stub-hoist pass units.
 pub fn xav_self_test_usage() -> String {
-    concat("  --self-test         Run AIR/MIR (", xav_list_len(xav_air_self_test_targets()).to_string(), "x2+", xav_list_len(xav_air_o2_self_test_targets()).to_string(), "xO2 + 8 regress + ", xav_list_len(xav_air_negative_tests()).to_string(), " neg), ", xav_list_len(xav_gcd_unit_cases()).to_string(), " gcd units & encoder cross-check")
+    concat("  --self-test         Run AIR/MIR (", xav_list_len(xav_air_self_test_targets()).to_string(), "x2+", xav_list_len(xav_air_o2_self_test_targets()).to_string(), "xO2 + 11 regress + ", xav_list_len(xav_air_negative_tests()).to_string(), " neg), ", xav_list_len(xav_gcd_unit_cases()).to_string(), " gcd + ", xav_list_len(xav_sh_unit_cases()).to_string(), " stub-hoist units & encoder cross-check")
 }
 
 /// Print CLI usage and option descriptions for alien-ir-verify.

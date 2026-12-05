@@ -15436,27 +15436,26 @@
            (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl (put seen i t) b1)))
         (51 (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
         ((5 6)
-          (let ((tgt (nth 2 ins)))
-            (cond
-              ((xa-be-x64-peep-local-lbl-p tgt)
-               (let ((ti (get lbl-pos tgt)))
-                 (if (null ti)
-                   nil
-                   (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) (cons ti wl) seen b1))))
-              ((xa-be-x64-sh-exit-ok-p kind dst (if (equal tgt "rt_sb_stack_err") 13360 65535))
-               (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
-              (t nil))))
+         (let* ((tgt (nth 2 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti))
+              (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             ((and (or (eq kind 'slot) (eq kind 'groot)) (not (equal tgt "rt_sb_stack_err"))) nil)
+             ((xa-be-x64-sh-exit-ok-p kind dst (if (equal tgt "rt_sb_stack_err") 13360 65535))
+              (xa-be-x64-sh-dead-walk iv n lbl-pos kind dst call-arity-m (fx+ i 1) wl seen b1))
+             (t nil))))
         ((7 8)
-          (let ((tgt (nth 1 ins)))
-            (cond
-              ((xa-be-x64-peep-local-lbl-p tgt)
-               (let ((ti (get lbl-pos tgt)))
-                 (if (null ti)
-                   nil
-                   (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m (cons ti wl) seen b1))))
-              ((xa-be-x64-sh-exit-ok-p kind dst (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
-               (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1))
-              (t nil))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti))
+              (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             ((xa-be-x64-sh-exit-ok-p kind dst (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
+              (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1))
+             (t nil))))
         (21
          (if (or (eq kind 'groot) (xa-be-x64-sh-exit-ok-p kind dst 61759))
            (xa-be-x64-sh-dead-p iv n lbl-pos kind dst call-arity-m wl seen b1)
@@ -15603,6 +15602,97 @@
       (xa-be-x64-sh-lbl-pos iv (fx+ i 1) n
         (if (and (fx= (car ins) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (put m (nth 1 ins) i) m)))))
 
+;; Map every label defined in `iv` from index `i` onward (both local labels and non-local intra-function labels such as
+;; switch `xjta_*` / `xjtd_*` blocks) so CFG walks never mistake an internal target for an external exit.
+(def- xa-be-x64-sh-body-lbl-pos (iv i n (m !map)) -> map
+  (if (fx>= i n)
+    m
+    (let ((ins (vec-ref iv i)))
+      (xa-be-x64-sh-body-lbl-pos iv (fx+ i 1) n (if (fx= (car ins) 0) (put m (nth 1 ins) i) m)))))
+
+;; True when `iv` from index `i` contains `(140 "e" _)` (`sete`), the idiom that can seed fixnum-flag implications.
+(def xa-be-x64-sh-has-sete-p (iv i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (vec-ref iv i))) (and (fx= (car ins) 140) (equal (nth 1 ins) "e"))) t)
+    (t (xa-be-x64-sh-has-sete-p iv (fx+ i 1) n))))
+
+;; True when any move in `moves` stores a register into a frame slot (`mov [rbp + off], r`): alien-ir-verify carries
+;; fixnum provenance ('fx) through every aligned rbp slot, counted GC root or raw area alike, and a reload restores
+;; it, so such a store must stay below the fixnum-proving `test r, 7`.
+(def xa-be-x64-sh-moves-reg-store-p (moves)
+  (cond
+    ((null moves) nil)
+    ((let ((ins (car moves))) (and (fx= (car ins) 3) (fx= (nth 1 ins) 5))) t)
+    (t (xa-be-x64-sh-moves-reg-store-p (cdr moves)))))
+
+;; True when any move in `moves` copies or stores a register (`mov-rr` / `mov-mr`): only those can read the witness
+;; register an implied `test f, f` guard proves, since a slot load or an immediate never reads a register.
+(def xa-be-x64-sh-moves-read-reg-p (moves)
+  (cond
+    ((null moves) nil)
+    ((let ((op (car (car moves)))) (or (fx= op 1) (fx= op 3))) t)
+    (t (xa-be-x64-sh-moves-read-reg-p (cdr moves)))))
+
+;; True when the straight-line code from index `i` back toward the block start definitely writes register `r` (a
+;; plain move, load, lea, cmov or ALU write) or calls out before reaching any `(141 f)` that could complete a `sete`
+;; idiom for flag `f`: alien-ir-verify kills an implication `(f . w)` on every write of `f` or `w` and on every call,
+;; so with `r` = `f`, or `r` = a would-be witness `w`, no implied proof through it reaches the following `test f, f`.
+;; A label, a transfer or `(141 f)` ends the scan with nil (an implication may reach the test).
+(def xa-be-x64-sh-reg-killed-p (iv i r f)
+  (if (fx< i 0)
+    nil
+    (let* ((ins (vec-ref iv i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) nil)
+        ((fx= op 141) (if (fx= (nth 1 ins) f) nil (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f)))
+        ((or (fx= op 9) (fx= op 59)) t)
+        ((and (fx= op 76) (fx= (nth 2 ins) r)) t)
+        ((and (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 14) (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24)
+                  (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35)
+                  (fx= op 36) (fx= op 37))
+              (fx= (nth 1 ins) r))
+         t)
+        (t (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f))))))
+
+;; True when every register a `mov-rr` / `mov-mr` in `moves` reads is killed before the flag test at `fi`
+;; (xa-be-x64-sh-reg-killed-p), so none of them can be the witness of an implied proof on flag `f`.
+(def xa-be-x64-sh-srcs-killed-p (moves iv fi f)
+  (cond
+    ((null moves) t)
+    ((let* ((ins (car moves))
+            (op (car ins)))
+       (and (or (fx= op 1) (fx= op 3))
+            (not (xa-be-x64-sh-reg-killed-p iv (fx- fi 1) (if (fx= op 1) (nth 2 ins) (nth 3 ins)) f))))
+     nil)
+    (t (xa-be-x64-sh-srcs-killed-p (cdr moves) iv fi f))))
+
+;; True when inserting `moves` before flag setter `iv[fi]` would split a multi-instruction fixnum guard (`or + test 7`,
+;; `mov-rm + test 7`, `and 7 + test/cmp 0`), move a register store above a fixnum-proving `test r, 7`, or move a
+;; register copy/store above the `test f, f; jne` of a function holding the `sete` idiom when an implied fixnum proof
+;; may reach it through a register the move reads: only the `ne` edge carries one (alien-ir-verify
+;; xav-impl-guard-edge; `je` is never a hot arm of `test f, f`), and none survives an in-block write of `f` or of the
+;; witness (xa-be-x64-sh-reg-killed-p).
+(def xa-be-x64-sh-guard-hazard-p (iv fi moves has-sete-p)
+  (let* ((fs (vec-ref iv fi))
+         (op (car fs))
+         (prev (if (fx> fi 0) (vec-ref iv (fx- fi 1)) nil))
+         (pop (if (null prev) -1 (car prev))))
+    (cond
+      ((and (fx= op 13) (equal (nth 2 fs) 7))
+       (or (and (fx= pop 25) (fx= (nth 1 prev) (nth 1 fs)))
+           (and (fx= pop 2) (fx= (nth 1 prev) (nth 1 fs)) (fx= (nth 2 prev) 5))
+           (xa-be-x64-sh-moves-reg-store-p moves)))
+      ((or (and (fx= op 28) (fx= (nth 1 fs) (nth 2 fs)))
+           (and (fx= op 10) (equal (nth 2 fs) 0)))
+       (or (and (fx= pop 31) (fx= (nth 1 prev) (nth 1 fs)) (equal (nth 2 prev) 7))
+           (and has-sete-p (fx= op 28) (equal (nth 1 (vec-ref iv (fx+ fi 1))) "ne")
+                (xa-be-x64-sh-moves-read-reg-p moves)
+                (not (xa-be-x64-sh-reg-killed-p iv (fx- fi 1) (nth 1 fs) (nth 1 fs)))
+                (not (xa-be-x64-sh-srcs-killed-p moves iv fi (nth 1 fs))))))
+      (t nil))))
+
 ;; Index of the first local label after the entry label (the end of the straight-line entry prefix), or `n`.
 (def xa-be-x64-sh-first-lbl (iv i n)
   (cond
@@ -15611,9 +15701,9 @@
     (t (xa-be-x64-sh-first-lbl iv (fx+ i 1) n))))
 
 ;; Collect rewrites `(list flag-idx jcc-idx moves lt)` for every `cmp/test; (5 cc Ls)` past the entry prefix whose
-;; stub moves leave the flag setter's inputs intact and are dead on the fall-through path. A candidate touching a
-;; location an earlier accepted candidate touches is skipped, so the rewrites stay independent.
-(def xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo touched acc)
+;; stub moves leave the flag setter's inputs intact, preserve fixnum-guard R1 patterns, and are dead on fall-through.
+;; A candidate touching a location an earlier accepted candidate touches is skipped, so rewrites stay independent.
+(def xa-be-x64-sh-collect (iv i n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)
   (if (fx>= i n)
     (reverse acc)
     (let ((ins (vec-ref iv i)))
@@ -15628,12 +15718,14 @@
                    (not (null (get lbl-pos (cdr sb))))
                    (fx= (fxand fm (xa-be-x64-sh-moves-wmask (car sb) 0)) 0)
                    (xa-be-x64-sh-moves-safe-p (car sb) safe-min)
+                   (not (xa-be-x64-sh-guard-hazard-p iv (fx- i 1) (car sb) has-sete-p))
                    (not (xa-be-x64-sh-any-key-p ks touched))
                    (xa-be-x64-sh-moves-dead-p (car sb) iv n lbl-pos (fx+ i 1) call-arity-m gc-lo))
-            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo (xa-be-x64-sh-put-keys ks touched)
+            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p
+              (xa-be-x64-sh-put-keys ks touched)
               (cons (list (fx- i 1) i (car sb) (cdr sb)) acc))
-            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo touched acc)))
-        (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo touched acc)))))
+            (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)))
+        (xa-be-x64-sh-collect iv (fx+ i 1) n lbl-pos call-arity-m safe-min gc-lo has-sete-p touched acc)))))
 
 ;; Rebuild the IR inserting each candidate's moves before its flag setter (`ins-m`) and retargeting its branch (`tgt-m`).
 (def xa-be-x64-sh-apply (iv i n ins-m tgt-m acc)
@@ -15684,12 +15776,13 @@
     ir
     (let* ((iv (xa-air-list-to-vec ir))
            (n (vec-len iv))
-           (lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map)))
+           (body0 (xa-be-x64-gs-skip-lbls iv 0 n))
+           (lbl-pos (xa-be-x64-sh-body-lbl-pos iv body0 n (map)))
            (start (xa-be-x64-sh-first-lbl iv 1 n))
            (cands (if (fx>= start n)
                     nil
                     (xa-be-x64-sh-collect iv (fx+ start 1) n lbl-pos call-arity-m safe-min (xa-be-x64-sh-gc-lo iv n)
-                      (map) nil))))
+                      (xa-be-x64-sh-has-sete-p iv body0 n) (map) nil))))
       (if (null cands)
         ir
         (let ((ms (xa-be-x64-sh-maps cands (map) (map))))
@@ -15878,13 +15971,14 @@
         (t (xa-be-x64-steady-prescan (cdr xs) ins stubs jccs flags))))))
 
 ;; True when `ins` lets the frame address escape: an rbp-based `lea` (base or SIB index), a register copy of rbp other
-;; than the teardown `mov rsp, rbp`, or rbp stored to memory.
+;; than the teardown `mov rsp, rbp`, or rbp stored to memory or thread context.
 (def xa-be-x64-sh-rbp-escape-p (ins)
   (case (car ins)
     (14 (fx= (nth 2 ins) 5))
     (148 (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
-    (3 (fx= (nth 3 ins) 5))
+    ((3 39 41 43 45 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
+    ((17 56 71 79) (fx= (nth 2 ins) 5))
     (else nil)))
 
 ;; Run the steady-state peephole passes a prescan mask selected: stub hoisting (with join-reload forwarding), then
@@ -15927,14 +16021,15 @@
       ((9 59 18 20) t)
       (12 (fx= (nth 1 ins) 4))
       (11 (and (fx= (nth 1 ins) 4) (not (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0)))))
+      ((72 73) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
       ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93
-        120 132 135 137 138 139 141 143 148 163)
+        120 132 135 137 138 139 141 143 148 163 177)
        (fx= (nth 1 ins) 4))
       (else nil))))
 
 ;; Worklist walk over instruction indices reachable from the entry without crossing a frame push `(18 5)`: true when
-;; none of them grows the stack and every transfer is understood (local labels, external error/tail exits, returns).
+;; none of them grows the stack and every transfer is understood (body labels, external error/tail exits, returns).
 (def- xa-be-x64-gs-reach-ok-p (iv n lbl-pos wl (seen !map) budget)
   (cond
     ((null wl) t)
@@ -15956,17 +16051,19 @@
         ((xa-be-x64-gs-push-rbp-p ins) (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))
         ((xa-be-x64-gs-grow-p ins) nil)
         ((or (fx= op 5) (fx= op 6))
-         (let ((tgt (nth 2 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) (cons ti wl) seen b1)))
-             (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) wl seen b1))))
+         (let* ((tgt (nth 2 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-reach-walk iv n lbl-pos (fx+ i 1) wl seen b1)))))
         ((or (fx= op 7) (fx= op 8))
-         (let ((tgt (nth 1 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-reach-ok-p iv n lbl-pos (cons ti wl) seen b1)))
-             (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-reach-ok-p iv n lbl-pos (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1)))))
         ((or (fx= op 21) (and (fx= op 75) (xa-be-x64-sh-pause-exit-p iv i)))
          (xa-be-x64-gs-reach-ok-p iv n lbl-pos wl seen b1))
         ((fx= op 60) nil)
@@ -16006,11 +16103,12 @@
         ((fx= op 51) (xa-be-x64-gs-flags-walk iv n lbl-pos (fx+ i 1) wl seen b1))
         ((or (fx= op 5) (fx= op 6) (fx= op 60)) nil)
         ((or (fx= op 7) (fx= op 8))
-         (let ((tgt (nth 1 ins)))
-           (if (xa-be-x64-peep-local-lbl-p tgt)
-             (let ((ti (get lbl-pos tgt)))
-               (if (null ti) nil (xa-be-x64-gs-flags-dead-p iv n lbl-pos (cons ti wl) seen b1)))
-             (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1))))
+         (let* ((tgt (nth 1 ins))
+                (ti (get lbl-pos tgt)))
+           (cond
+             ((not (null ti)) (xa-be-x64-gs-flags-dead-p iv n lbl-pos (cons ti wl) seen b1))
+             ((xa-be-x64-peep-local-lbl-p tgt) nil)
+             (t (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1)))))
         ((or (fx= op 21) (and (fx= op 75) (xa-be-x64-sh-pause-exit-p iv i)))
          (xa-be-x64-gs-flags-dead-p iv n lbl-pos wl seen b1))
         (t
@@ -16145,7 +16243,7 @@
         (let ((ps (xa-be-x64-gs-pushes iv (fx+ g0 3) n nil)))
           (if (or (not (pairp ps)) (fx> (xa-list-len ps) 64))
             ir
-            (let ((lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map))))
+            (let ((lbl-pos (xa-be-x64-sh-body-lbl-pos iv (fx+ g0 3) n (map))))
               (if (and (xa-be-x64-gs-reach-ok-p iv n lbl-pos (list (fx+ g0 3)) (map) 4096)
                        (xa-be-x64-gs-clobber-ok-p ps iv n lbl-pos))
                 (xa-be-x64-gs-rebuild iv 0 n g0 nil)
@@ -17935,7 +18033,124 @@
                       (eq (xa-be-x64-sh-slot-touch '(9 "rt_alloc") -16 t) 'use)
                       (null (xa-be-x64-sh-slot-touch '(9 "rt_alloc") -40 nil))))
          (grow-ok (and (xa-be-x64-gs-grow-p '(11 4 -8)) (xa-be-x64-gs-grow-p '(24 4 0)) (xa-be-x64-gs-grow-p '(14 4 4 -64))
+                       (xa-be-x64-gs-grow-p '(72 5 -16 4)) (xa-be-x64-gs-grow-p '(73 5 -16 4)) (xa-be-x64-gs-grow-p '(177 4))
+                       (xa-be-x64-sh-rbp-escape-p '(71 70056 5))
                        (not (xa-be-x64-gs-grow-p '(11 4 8)))))
+         ;; Non-local intra-function switch labels (`xjtd_*`) must be walked as internal CFG edges, never treated as
+         ;; external exits that kill raw slots / r11 / RFLAGS or hide stack growth before a frame push.
+         (nl-slot-in (list '(0 "xfn_nl_slot") '(18 5) '(1 5 4) '(20 0) '(12 4 48) '(3 5 -40 7)
+                           '(0 ".L1") '(10 6 0) '(5 "ne" ".Ls") '(10 2 10) '(5 "ae" "xjtd_0")
+                           '(3 5 -40 1) '(15 11 "xjtbl_0") '(44 11 11 2) '(60 11)
+                           '(0 ".Ls") '(3 5 -40 8) '(7 ".Lt")
+                           '(0 "xjtd_0") '(2 0 5 -40) '(1 4 5) '(19 5) '(21)
+                           '(0 ".Lt") '(2 0 5 -40) '(1 4 5) '(19 5) '(21)))
+         (nl-slot-ok (equal (xa-be-x64-stub-hoist nl-slot-in nil nil -1000000000) nl-slot-in))
+         (nl-r11-in (list '(0 "xfn_nl_r11") '(18 5) '(1 5 4) '(20 0) '(12 4 16)
+                          '(0 ".L1") '(10 6 0) '(5 "ne" ".Ls") '(7 "xjtd_0")
+                          '(0 ".Ls") '(4 11 999) '(7 ".Lt")
+                          '(0 "xjtd_0") '(1 0 11) '(1 4 5) '(19 5) '(21)
+                          '(0 ".Lt") '(1 0 11) '(1 4 5) '(19 5) '(21)))
+         (nl-r11-ok (equal (xa-be-x64-stub-hoist nl-r11-in nil nil -1000000000) nl-r11-in))
+         (nl-gs-call-in (list '(0 "xfn_nl_gsc") '(70 11 504) '(22 4 11) '(5 "be" "rt_sb_stack_err")
+                              '(10 2 10) '(5 "ae" "xjtd_0")
+                              '(18 5) '(1 5 4) '(20 0) '(12 4 16) '(9 "rt_b_cons") '(1 4 5) '(19 5) '(21)
+                              '(0 "xjtd_0") '(9 "rt_b_cons") '(21)))
+         (nl-gs-call-ok (equal (xa-be-x64-guard-sink nl-gs-call-in cmod0) nl-gs-call-in))
+         (nl-gs-fl-in (list '(0 "xfn_nl_gsf") '(70 11 504) '(22 4 11) '(5 "be" "rt_sb_stack_err")
+                            '(10 7 0) '(5 "e" ".Lret") '(10 6 5)
+                            '(18 5) '(1 5 4) '(20 0) '(7 "xjtd_0")
+                            '(0 "xjtd_0") '(76 "g" 0 7) '(1 4 5) '(19 5) '(21)
+                            '(0 ".Lret") '(4 0 0) '(21)))
+         (nl-gs-fl-ok (equal (xa-be-x64-guard-sink nl-gs-fl-in cmod0) nl-gs-fl-in))
+         ;; Fixnum-guard R1 preservation: never hoist a register store (counted GC-root or raw-area slot) above
+         ;; `test r, 7`, never split `or/mov-rm + test 7` or `and 7 + test/cmp 0`, and never hoist a register copy
+         ;; across the `ne` edge of a `sete`-backed `test f, f`.
+         (fx-groot-in (xa-append-fast gc-pro
+                        (list '(0 ".L1") '(1 0 7) '(4 11 3) '(37 0 11) '(13 0 7) '(5 "e" ".Ls")
+                              '(142 5 -24 7) '(9 "rt_b_cons") '(7 ".Lt")
+                              '(0 ".Ls") '(3 5 -24 0) '(7 ".Lt")
+                              '(0 ".Lt") '(9 "rt_b_cons") '(1 4 5) '(19 5) '(21))))
+         (fx-or-in (xa-append-fast gc-pro
+                     (list '(0 ".L1") '(1 0 7) '(25 0 6) '(13 0 7) '(5 "e" ".Ls")
+                           '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                           '(0 ".Ls") '(4 8 16) '(7 ".Lt")
+                           '(0 ".Lt") '(3 5 -24 6) '(9 "rt_b_cons")
+                           '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-and-in (xa-append-fast gc-pro
+                      (list '(0 ".L1") '(1 0 7) '(31 0 7) '(28 0 0) '(5 "ne" ".Ls")
+                            '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                            '(0 ".Ls") '(4 8 16) '(7 ".Lend")
+                            '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-rld-in (xa-append-fast gc-pro
+                      (list '(0 ".L1") '(3 5 -56 7) '(2 1 5 -56) '(13 1 7) '(5 "e" ".Ls")
+                            '(4 8 7) '(9 "rt_b_cons") '(7 ".Lend")
+                            '(0 ".Ls") '(4 8 16) '(7 ".Lt")
+                            '(0 ".Lt") '(2 0 5 -56) '(9 "rt_b_cons")
+                            '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-impl-in (xa-append-fast gc-pro
+                       (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                             '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                             '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                             '(0 ".Lt") '(9 "rt_b_cons")
+                             '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; The implication reaching the `test f, f` through block-entry facts (the shape alien-ir-verify proves).
+         (fx-impl2-in (xa-append-fast gc-pro
+                        (list '(0 ".L1") '(1 6 7) '(4 11 3) '(37 6 11) '(1 1 6) '(31 1 7) '(140 "e" 2) '(141 2)
+                              '(7 ".L2") '(0 ".L2") '(28 2 2) '(5 "ne" ".Ls") '(4 8 7) '(7 ".Lend")
+                              '(0 ".Ls") '(1 8 6) '(7 ".Lt")
+                              '(0 ".Lt") '(3 5 -24 8) '(9 "rt_b_cons")
+                              '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; A register store into a raw-area slot ([rbp-56], count 4) is reloaded into a GC root on the taken path:
+         ;; alien-ir-verify tracks fixnum provenance through every aligned slot, so it must stay below `test r, 7`.
+         (fx-rawslot-in (list '(0 "xfn_p") '(18 5) '(1 5 4) '(20 4) '(20 7) '(20 7) '(20 7) '(20 7) '(12 4 16)
+                              '(0 ".L1") '(1 0 7) '(4 11 3) '(37 0 11) '(13 0 7) '(5 "e" ".Ls")
+                              '(3 5 -56 6) '(9 "rt_b_cons") '(7 ".Lend")
+                              '(0 ".Ls") '(3 5 -56 0) '(7 ".Lt")
+                              '(0 ".Lt") '(4 2 8) '(2 1 5 -56) '(3 5 -40 1) '(9 "rt_b_cons")
+                              '(0 ".Lend") '(1 4 5) '(19 5) '(21)))
+         (fx-guard-ok (and (equal (xa-be-x64-stub-hoist fx-groot-in nil nil -1000000000) fx-groot-in)
+                           (equal (xa-be-x64-stub-hoist fx-or-in nil nil -1000000000) fx-or-in)
+                           (equal (xa-be-x64-stub-hoist fx-and-in nil nil -1000000000) fx-and-in)
+                           (equal (xa-be-x64-stub-hoist fx-rld-in nil nil -1000000000) fx-rld-in)
+                           (equal (xa-be-x64-stub-hoist fx-impl-in nil nil -1000000000) fx-impl-in)
+                           (equal (xa-be-x64-stub-hoist fx-impl2-in nil nil -1000000000) fx-impl2-in)
+                           (equal (xa-be-x64-stub-hoist fx-rawslot-in nil nil -1000000000) fx-rawslot-in)))
+         ;; The `sete` refusal covers only the `ne` edge of `test f, f` and register copies/stores: a signed-ordering
+         ;; edge, or a slot load on the `ne` edge, carries no implied proof to lose and still hoists.
+         (fx-sete-g-in (xa-append-fast gc-pro
+                         (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                               '(28 2 2) '(5 "g" ".Ls") '(4 3 7) '(7 ".Lend")
+                               '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                               '(0 ".Lt") '(9 "rt_b_cons")
+                               '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-ld-in (xa-append-fast gc-pro
+                          (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2)
+                                '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                '(0 ".Ls") '(2 3 5 -24) '(7 ".Lt")
+                                '(0 ".Lt") '(9 "rt_b_cons")
+                                '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         ;; An in-block `cmov` redefinition of the flag, or an in-block reload of the register the stub copies (the
+         ;; rt_ryu_shorten_slow shape), kills any implied proof the hoisted copy could lose.
+         (fx-sete-cmov-in (xa-append-fast gc-pro
+                            (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2) '(7 ".L2")
+                                  '(0 ".L2") '(76 "ne" 2 6) '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                  '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                                  '(0 ".Lt") '(9 "rt_b_cons")
+                                  '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-wk-in (xa-append-fast gc-pro
+                          (list '(0 ".L1") '(1 0 7) '(1 1 0) '(31 1 7) '(140 "e" 2) '(141 2) '(7 ".L2")
+                                '(0 ".L2") '(2 0 5 -24) '(28 2 2) '(5 "ne" ".Ls") '(4 3 7) '(7 ".Lend")
+                                '(0 ".Ls") '(1 3 0) '(7 ".Lt")
+                                '(0 ".Lt") '(9 "rt_b_cons")
+                                '(0 ".Lend") '(1 4 5) '(19 5) '(21))))
+         (fx-sete-ok (and (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-g-in nil nil -1000000000)
+                            '(5 "g" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-ld-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-cmov-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))
+                          (xa-be-x64-ir-has-exact-op-p (xa-be-x64-stub-hoist fx-sete-wk-in nil nil -1000000000)
+                            '(5 "ne" ".Lt"))))
          ;; Once the callee-saved remapper strips a frame (`fr` still framed), a jcc to a bare external tail block must
          ;; still be split so no cross-function jcc can be threaded.
          (xt-in (list '(0 "xfn_xt") '(28 7 7) '(5 "e" ".Ltail") '(4 0 7) '(21) '(0 ".Ltail") '(7 "rt_b_map_get")))
@@ -17953,6 +18168,12 @@
       ((not raw-ok) 'stub-hoist-raw-slot)
       ((not sib-ok) 'slot-touch-sib-rbp)
       ((not grow-ok) 'guard-sink-rsp-write)
+      ((not nl-slot-ok) 'stub-hoist-nonlocal-slot)
+      ((not nl-r11-ok) 'stub-hoist-nonlocal-r11)
+      ((not nl-gs-call-ok) 'guard-sink-nonlocal-call)
+      ((not nl-gs-fl-ok) 'guard-sink-nonlocal-flags)
+      ((not fx-guard-ok) 'stub-hoist-fx-guard-r1)
+      ((not fx-sete-ok) 'stub-hoist-sete-narrow)
       ((not xt-ok) 'fix-ext-jcc-stripped-frame)
       (t t))))
 

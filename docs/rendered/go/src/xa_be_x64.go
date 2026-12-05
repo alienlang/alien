@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 897 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 904 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -26160,24 +26160,25 @@ func xaBeX64ShDeadWalk(iv any, n any, lblPos any, kind any, dst any, callArityM 
 			return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, alWrap((i + 1)), wl, seen, b1)
 		case 5, 6:
 			tgt := nth(2, ins)
-			if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
-				ti := alGet(lblPos, tgt)
-				if (ti == nil) {
-					return nil
-				} else {
-					return xaBeX64ShDeadWalk(
-						iv,
-						n,
-						lblPos,
-						kind,
-						dst,
-						callArityM,
-						alWrap((i + 1)),
-						alCons(ti, wl),
-						seen,
-						b1,
-					)
-				}
+			ti := alGet(lblPos, tgt)
+			if (!(ti == nil)) {
+				return xaBeX64ShDeadWalk(
+					iv,
+					n,
+					lblPos,
+					kind,
+					dst,
+					callArityM,
+					alWrap((i + 1)),
+					alCons(ti, wl),
+					seen,
+					b1,
+				)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return nil
+			} else if ((alEq(kind, alSym("slot")) || alEq(kind, alSym("groot"))) &&
+				(!(alEqual(tgt, "rt_sb_stack_err")))) {
+				return nil
 			} else if alTruthy(xaBeX64ShExitOkP(
 				kind,
 				dst,
@@ -26189,13 +26190,11 @@ func xaBeX64ShDeadWalk(iv any, n any, lblPos any, kind any, dst any, callArityM 
 			}
 		case 7, 8:
 			tgt := nth(1, ins)
-			if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
-				ti := alGet(lblPos, tgt)
-				if (ti == nil) {
-					return nil
-				} else {
-					return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, alCons(ti, wl), seen, b1)
-				}
+			ti := alGet(lblPos, tgt)
+			if (!(ti == nil)) {
+				return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, alCons(ti, wl), seen, b1)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return nil
 			} else if alTruthy(xaBeX64ShExitOkP(kind, dst, (49160 | xaBeX64LvCallUseMask(tgt, callArityM)))) {
 				return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, wl, seen, b1)
 			} else {
@@ -26436,6 +26435,196 @@ func xaBeX64ShLblPos(iv any, i any, n any, m map[any]any) map[any]any {
 	}
 }
 
+// Map every label defined in `iv` from index `i` onward (both local labels and non-local intra-function labels such as
+// switch `xjta_*` / `xjtd_*` blocks) so CFG walks never mistake an internal target for an external exit.
+// local
+// !unique: m: !map
+func xaBeX64ShBodyLblPos(iv any, i any, n any, m map[any]any) map[any]any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := alVecRef(iv, i)
+		return xaBeX64ShBodyLblPos(
+			iv,
+			alWrap((i + 1)),
+			n,
+			func() any { if (alHead(ins) == 0) { return alPut(m, nth(1, ins), i) }; return m }(),
+		)
+	}
+}
+
+// True when `iv` from index `i` contains `(140 "e" _)` (`sete`), the idiom that can seed fixnum-flag implications.
+func xaBeX64ShHasSeteP(iv any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alVecRef(iv, i)
+		return ((alHead(ins) == 140) && alEqual(nth(1, ins), "e"))
+	}()) {
+		return true
+	} else {
+		return xaBeX64ShHasSeteP(iv, alWrap((i + 1)), n)
+	}
+}
+
+// True when any move in `moves` stores a register into a frame slot (`mov [rbp + off], r`): alien-ir-verify carries
+// fixnum provenance ('fx) through every aligned rbp slot, counted GC root or raw area alike, and a reload restores
+// it, so such a store must stay below the fixnum-proving `test r, 7`.
+func xaBeX64ShMovesRegStoreP(moves any) any {
+	if (moves == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alHead(moves)
+		return ((alHead(ins) == 3) && (nth(1, ins) == 5))
+	}()) {
+		return true
+	} else {
+		return xaBeX64ShMovesRegStoreP(alTail(moves))
+	}
+}
+
+// True when any move in `moves` copies or stores a register (`mov-rr` / `mov-mr`): only those can read the witness
+// register an implied `test f, f` guard proves, since a slot load or an immediate never reads a register.
+func xaBeX64ShMovesReadRegP(moves any) any {
+	if (moves == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alHead(alHead(moves))
+		return ((op == 1) || (op == 3))
+	}()) {
+		return true
+	} else {
+		return xaBeX64ShMovesReadRegP(alTail(moves))
+	}
+}
+
+// True when the straight-line code from index `i` back toward the block start definitely writes register `r` (a
+// plain move, load, lea, cmov or ALU write) or calls out before reaching any `(141 f)` that could complete a `sete`
+// idiom for flag `f`: alien-ir-verify kills an implication `(f . w)` on every write of `f` or `w` and on every call,
+// so with `r` = `f`, or `r` = a would-be witness `w`, no implied proof through it reaches the following `test f, f`.
+// A label, a transfer or `(141 f)` ends the scan with nil (an implication may reach the test).
+func xaBeX64ShRegKilledP(iv any, i any, r any, f any) any {
+	if (i < 0) {
+		return nil
+	} else {
+		ins := alVecRef(iv, i)
+		op := alHead(ins)
+		if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 21) || (op == 60)) {
+			return nil
+		} else if (op == 141) {
+			if (nth(1, ins) == f) {
+				return nil
+			} else {
+				return xaBeX64ShRegKilledP(iv, alWrap((i - 1)), r, f)
+			}
+		} else if ((op == 9) || (op == 59)) {
+			return true
+		} else if ((op == 76) && (nth(2, ins) == r)) {
+			return true
+		} else if (((op == 1) ||
+				(op == 2) ||
+				(op == 4) ||
+				(op == 14) ||
+				(op == 11) ||
+				(op == 12) ||
+				(op == 23) ||
+				(op == 24) ||
+				(op == 25) ||
+				(op == 26) ||
+				(op == 27) ||
+				(op == 31) ||
+				(op == 32) ||
+				(op == 33) ||
+				(op == 34) ||
+				(op == 35) ||
+				(op == 36) ||
+				(op == 37)) &&
+			(nth(1, ins) == r)) {
+			return true
+		} else {
+			return xaBeX64ShRegKilledP(iv, alWrap((i - 1)), r, f)
+		}
+	}
+}
+
+// True when every register a `mov-rr` / `mov-mr` in `moves` reads is killed before the flag test at `fi`
+// (xa-be-x64-sh-reg-killed-p), so none of them can be the witness of an implied proof on flag `f`.
+func xaBeX64ShSrcsKilledP(moves any, iv any, fi any, f any) any {
+	if (moves == nil) {
+		return true
+	} else if alTruthy(func() any {
+		ins := alHead(moves)
+		op := alHead(ins)
+		return (((op == 1) || (op == 3)) &&
+			(!(alTruthy(xaBeX64ShRegKilledP(
+				iv,
+				alWrap((fi - 1)),
+				func() any { if (op == 1) { return nth(2, ins) }; return nth(3, ins) }(),
+				f,
+			)))))
+	}()) {
+		return nil
+	} else {
+		return xaBeX64ShSrcsKilledP(alTail(moves), iv, fi, f)
+	}
+}
+
+// True when inserting `moves` before flag setter `iv[fi]` would split a multi-instruction fixnum guard (`or + test 7`,
+// `mov-rm + test 7`, `and 7 + test/cmp 0`), move a register store above a fixnum-proving `test r, 7`, or move a
+// register copy/store above the `test f, f; jne` of a function holding the `sete` idiom when an implied fixnum proof
+// may reach it through a register the move reads: only the `ne` edge carries one (alien-ir-verify
+// xav-impl-guard-edge; `je` is never a hot arm of `test f, f`), and none survives an in-block write of `f` or of the
+// witness (xa-be-x64-sh-reg-killed-p).
+func xaBeX64ShGuardHazardP(iv any, fi any, moves any, hasSeteP any) any {
+	fs := alVecRef(iv, fi)
+	op := alHead(fs)
+	prev := func() any { if (fi > 0) { return alVecRef(iv, alWrap((fi - 1))) }; return nil }()
+	pop := func() any { if (prev == nil) { return -1 }; return alHead(prev) }()
+	if ((op == 13) && alEqual(nth(2, fs), 7)) {
+		return alOr(
+			((pop == 25) && (nth(1, prev) == nth(1, fs))),
+			func() any {
+				return alOr(
+					((pop == 2) && (nth(1, prev) == nth(1, fs)) && (nth(2, prev) == 5)),
+					func() any {
+						return xaBeX64ShMovesRegStoreP(moves)
+					},
+				)
+			},
+		)
+	} else if (((op == 28) && (nth(1, fs) == nth(2, fs))) || ((op == 10) && alEqual(nth(2, fs), 0))) {
+		return alOr(
+			((pop == 31) && (nth(1, prev) == nth(1, fs)) && alEqual(nth(2, prev), 7)),
+			func() any {
+				return alAnd(
+					hasSeteP,
+					func() any {
+						return alAnd(
+							(op == 28),
+							func() any {
+								return alAnd(
+									alEqual(nth(1, alVecRef(iv, alWrap((fi + 1)))), "ne"),
+									func() any {
+										return alAnd(
+											xaBeX64ShMovesReadRegP(moves),
+											func() any {
+												return ((!(alTruthy(xaBeX64ShRegKilledP(iv, alWrap((fi - 1)), nth(1, fs), nth(1, fs))))) &&
+													(!(alTruthy(xaBeX64ShSrcsKilledP(moves, iv, fi, nth(1, fs))))))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
 // Index of the first local label after the entry label (the end of the straight-line entry prefix), or `n`.
 func xaBeX64ShFirstLbl(iv any, i any, n any) any {
 	if (i >= n) {
@@ -26448,9 +26637,9 @@ func xaBeX64ShFirstLbl(iv any, i any, n any) any {
 }
 
 // Collect rewrites `(list flag-idx jcc-idx moves lt)` for every `cmp/test; (5 cc Ls)` past the entry prefix whose
-// stub moves leave the flag setter's inputs intact and are dead on the fall-through path. A candidate touching a
-// location an earlier accepted candidate touches is skipped, so the rewrites stay independent.
-func xaBeX64ShCollect(iv any, i any, n any, lblPos any, callArityM any, safeMin any, gcLo any, touched any, acc any) any {
+// stub moves leave the flag setter's inputs intact, preserve fixnum-guard R1 patterns, and are dead on fall-through.
+// A candidate touching a location an earlier accepted candidate touches is skipped, so rewrites stay independent.
+func xaBeX64ShCollect(iv any, i any, n any, lblPos any, callArityM any, safeMin any, gcLo any, hasSeteP any, touched any, acc any) any {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -26466,6 +26655,7 @@ func xaBeX64ShCollect(iv any, i any, n any, lblPos any, callArityM any, safeMin 
 				(!(alGet(lblPos, alTail(sb)) == nil)) &&
 				((fm & xaBeX64ShMovesWmask(alHead(sb), 0)) == 0) &&
 				alTruthy(xaBeX64ShMovesSafeP(alHead(sb), safeMin)) &&
+				(!(alTruthy(xaBeX64ShGuardHazardP(iv, alWrap((i - 1)), alHead(sb), hasSeteP)))) &&
 				(!(alTruthy(xaBeX64ShAnyKeyP(ks, touched)))) &&
 				alTruthy(xaBeX64ShMovesDeadP(alHead(sb), iv, n, lblPos, alWrap((i + 1)), callArityM, gcLo))) {
 				return xaBeX64ShCollect(
@@ -26476,14 +26666,37 @@ func xaBeX64ShCollect(iv any, i any, n any, lblPos any, callArityM any, safeMin 
 					callArityM,
 					safeMin,
 					gcLo,
+					hasSeteP,
 					xaBeX64ShPutKeys(ks, touched),
 					alCons([]any{alWrap((i - 1)), i, alHead(sb), alTail(sb)}, acc),
 				)
 			} else {
-				return xaBeX64ShCollect(iv, alWrap((i + 1)), n, lblPos, callArityM, safeMin, gcLo, touched, acc)
+				return xaBeX64ShCollect(
+					iv,
+					alWrap((i + 1)),
+					n,
+					lblPos,
+					callArityM,
+					safeMin,
+					gcLo,
+					hasSeteP,
+					touched,
+					acc,
+				)
 			}
 		} else {
-			return xaBeX64ShCollect(iv, alWrap((i + 1)), n, lblPos, callArityM, safeMin, gcLo, touched, acc)
+			return xaBeX64ShCollect(
+				iv,
+				alWrap((i + 1)),
+				n,
+				lblPos,
+				callArityM,
+				safeMin,
+				gcLo,
+				hasSeteP,
+				touched,
+				acc,
+			)
 		}
 	}
 }
@@ -26574,7 +26787,8 @@ func xaBeX64StubHoistRun(ir any, callArityM any, safeMin any) any {
 	} else {
 		iv := xaAirListToVec(ir)
 		n := alLen(iv)
-		lblPos := xaBeX64ShLblPos(iv, 0, n, map[any]any{})
+		body0 := xaBeX64GsSkipLbls(iv, 0, n)
+		lblPos := xaBeX64ShBodyLblPos(iv, body0, n, map[any]any{})
 		start := xaBeX64ShFirstLbl(iv, 1, n)
 		cands := func() any {
 			if (start >= n) {
@@ -26588,6 +26802,7 @@ func xaBeX64StubHoistRun(ir any, callArityM any, safeMin any) any {
 					callArityM,
 					safeMin,
 					xaBeX64ShGcLo(iv, n),
+					xaBeX64ShHasSeteP(iv, body0, n),
 					map[any]any{},
 					nil,
 				)
@@ -26894,7 +27109,7 @@ func xaBeX64SteadyPrescan(xs any, prev any, stubs any, jccs any, flags any) any 
 }
 
 // True when `ins` lets the frame address escape: an rbp-based `lea` (base or SIB index), a register copy of rbp other
-// than the teardown `mov rsp, rbp`, or rbp stored to memory.
+// than the teardown `mov rsp, rbp`, or rbp stored to memory or thread context.
 func xaBeX64ShRbpEscapeP(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -26904,8 +27119,10 @@ func xaBeX64ShRbpEscapeP(ins any) any {
 		return ((nth(2, ins) == 5) || (nth(3, ins) == 5))
 	case 1:
 		return ((nth(2, ins) == 5) && (!(nth(1, ins) == 4)))
-	case 3:
+	case 3, 39, 41, 43, 45, 72, 73, 74, 76, 136, 144, 145:
 		return (nth(3, ins) == 5)
+	case 17, 56, 71, 79:
+		return (nth(2, ins) == 5)
 	default:
 		return nil
 	}
@@ -26960,9 +27177,11 @@ func xaBeX64GsGrowP(ins any) any {
 		return (nth(1, ins) == 4)
 	case 11:
 		return ((nth(1, ins) == 4) && (!(numberp(nth(2, ins)) && (nth(2, ins) >= 0))))
+	case 72, 73:
+		return (nth(3, ins) == 4)
 	case 76, 140, 145:
 		return (nth(2, ins) == 4)
-	case 1, 2, 4, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163:
+	case 1, 2, 4, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == 4)
 	default:
 		return nil
@@ -26970,7 +27189,7 @@ func xaBeX64GsGrowP(ins any) any {
 }
 
 // Worklist walk over instruction indices reachable from the entry without crossing a frame push `(18 5)`: true when
-// none of them grows the stack and every transfer is understood (local labels, external error/tail exits, returns).
+// none of them grows the stack and every transfer is understood (body labels, external error/tail exits, returns).
 // local
 // !unique: seen: !map
 func xaBeX64GsReachOkP(iv any, n any, lblPos any, wl any, seen map[any]any, budget any) any {
@@ -27013,25 +27232,21 @@ func xaBeX64GsReachWalk(iv any, n any, lblPos any, i any, wl any, seen map[any]a
 			return nil
 		} else if ((op == 5) || (op == 6)) {
 			tgt := nth(2, ins)
-			if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
-				ti := alGet(lblPos, tgt)
-				if (ti == nil) {
-					return nil
-				} else {
-					return xaBeX64GsReachWalk(iv, n, lblPos, alWrap((i + 1)), alCons(ti, wl), seen, b1)
-				}
+			ti := alGet(lblPos, tgt)
+			if (!(ti == nil)) {
+				return xaBeX64GsReachWalk(iv, n, lblPos, alWrap((i + 1)), alCons(ti, wl), seen, b1)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return nil
 			} else {
 				return xaBeX64GsReachWalk(iv, n, lblPos, alWrap((i + 1)), wl, seen, b1)
 			}
 		} else if ((op == 7) || (op == 8)) {
 			tgt := nth(1, ins)
-			if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
-				ti := alGet(lblPos, tgt)
-				if (ti == nil) {
-					return nil
-				} else {
-					return xaBeX64GsReachOkP(iv, n, lblPos, alCons(ti, wl), seen, b1)
-				}
+			ti := alGet(lblPos, tgt)
+			if (!(ti == nil)) {
+				return xaBeX64GsReachOkP(iv, n, lblPos, alCons(ti, wl), seen, b1)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return nil
 			} else {
 				return xaBeX64GsReachOkP(iv, n, lblPos, wl, seen, b1)
 			}
@@ -27105,13 +27320,11 @@ func xaBeX64GsFlagsWalk(iv any, n any, lblPos any, i any, wl any, seen map[any]a
 			return nil
 		} else if ((op == 7) || (op == 8)) {
 			tgt := nth(1, ins)
-			if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
-				ti := alGet(lblPos, tgt)
-				if (ti == nil) {
-					return nil
-				} else {
-					return xaBeX64GsFlagsDeadP(iv, n, lblPos, alCons(ti, wl), seen, b1)
-				}
+			ti := alGet(lblPos, tgt)
+			if (!(ti == nil)) {
+				return xaBeX64GsFlagsDeadP(iv, n, lblPos, alCons(ti, wl), seen, b1)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return nil
 			} else {
 				return xaBeX64GsFlagsDeadP(iv, n, lblPos, wl, seen, b1)
 			}
@@ -27390,7 +27603,7 @@ func xaBeX64GuardSinkCfg(ir any) any {
 			if ((!pairp(ps)) || (xaListLen(ps) > 64)) {
 				return ir
 			} else {
-				lblPos := xaBeX64ShLblPos(iv, 0, n, map[any]any{})
+				lblPos := xaBeX64ShBodyLblPos(iv, alWrap((g0 + 3)), n, map[any]any{})
 				if (alTruthy(xaBeX64GsReachOkP(iv, n, lblPos, []any{alWrap((g0 + 3))}, map[any]any{}, 4096)) &&
 					alTruthy(xaBeX64GsClobberOkP(ps, iv, n, lblPos))) {
 					return xaBeX64GsRebuild(iv, 0, n, g0, nil)
@@ -30397,7 +30610,426 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 					return alAnd(
 						xaBeX64GsGrowP([]any{14, 4, 4, -64}),
 						func() any {
-							return (!(alTruthy(xaBeX64GsGrowP([]any{11, 4, 8}))))
+							return alAnd(
+								xaBeX64GsGrowP([]any{72, 5, -16, 4}),
+								func() any {
+									return alAnd(
+										xaBeX64GsGrowP([]any{73, 5, -16, 4}),
+										func() any {
+											return alAnd(
+												xaBeX64GsGrowP([]any{177, 4}),
+												func() any {
+													return alAnd(
+														xaBeX64ShRbpEscapeP([]any{71, 70056, 5}),
+														func() any {
+															return (!(alTruthy(xaBeX64GsGrowP([]any{11, 4, 8}))))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	nlSlotIn := []any{
+		[]any{0, "xfn_nl_slot"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 48},
+		[]any{3, 5, -40, 7},
+		[]any{0, ".L1"},
+		[]any{10, 6, 0},
+		[]any{5, "ne", ".Ls"},
+		[]any{10, 2, 10},
+		[]any{5, "ae", "xjtd_0"},
+		[]any{3, 5, -40, 1},
+		[]any{15, 11, "xjtbl_0"},
+		[]any{44, 11, 11, 2},
+		[]any{60, 11},
+		[]any{0, ".Ls"},
+		[]any{3, 5, -40, 8},
+		[]any{7, ".Lt"},
+		[]any{0, "xjtd_0"},
+		[]any{2, 0, 5, -40},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+		[]any{0, ".Lt"},
+		[]any{2, 0, 5, -40},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nlSlotOk := alEqual(xaBeX64StubHoist(nlSlotIn, nil, nil, -1000000000), nlSlotIn)
+	nlR11In := []any{
+		[]any{0, "xfn_nl_r11"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 16},
+		[]any{0, ".L1"},
+		[]any{10, 6, 0},
+		[]any{5, "ne", ".Ls"},
+		[]any{7, "xjtd_0"},
+		[]any{0, ".Ls"},
+		[]any{4, 11, 999},
+		[]any{7, ".Lt"},
+		[]any{0, "xjtd_0"},
+		[]any{1, 0, 11},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+		[]any{0, ".Lt"},
+		[]any{1, 0, 11},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nlR11Ok := alEqual(xaBeX64StubHoist(nlR11In, nil, nil, -1000000000), nlR11In)
+	nlGsCallIn := []any{
+		[]any{0, "xfn_nl_gsc"},
+		[]any{70, 11, 504},
+		[]any{22, 4, 11},
+		[]any{5, "be", "rt_sb_stack_err"},
+		[]any{10, 2, 10},
+		[]any{5, "ae", "xjtd_0"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 16},
+		[]any{9, "rt_b_cons"},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+		[]any{0, "xjtd_0"},
+		[]any{9, "rt_b_cons"},
+		[]any{21},
+	}
+	nlGsCallOk := alEqual(xaBeX64GuardSink(nlGsCallIn, cmod0), nlGsCallIn)
+	nlGsFlIn := []any{
+		[]any{0, "xfn_nl_gsf"},
+		[]any{70, 11, 504},
+		[]any{22, 4, 11},
+		[]any{5, "be", "rt_sb_stack_err"},
+		[]any{10, 7, 0},
+		[]any{5, "e", ".Lret"},
+		[]any{10, 6, 5},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{7, "xjtd_0"},
+		[]any{0, "xjtd_0"},
+		[]any{76, "g", 0, 7},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+		[]any{0, ".Lret"},
+		[]any{4, 0, 0},
+		[]any{21},
+	}
+	nlGsFlOk := alEqual(xaBeX64GuardSink(nlGsFlIn, cmod0), nlGsFlIn)
+	fxGrootIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{13, 0, 7},
+			[]any{5, "e", ".Ls"},
+			[]any{142, 5, -24, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Lt"},
+			[]any{0, ".Ls"},
+			[]any{3, 5, -24, 0},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxOrIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{25, 0, 6},
+			[]any{13, 0, 7},
+			[]any{5, "e", ".Ls"},
+			[]any{4, 8, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{4, 8, 16},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{3, 5, -24, 6},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxAndIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{31, 0, 7},
+			[]any{28, 0, 0},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 8, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{4, 8, 16},
+			[]any{7, ".Lend"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxRldIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{3, 5, -56, 7},
+			[]any{2, 1, 5, -56},
+			[]any{13, 1, 7},
+			[]any{5, "e", ".Ls"},
+			[]any{4, 8, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{4, 8, 16},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{2, 0, 5, -56},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxImplIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 3, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{1, 3, 0},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxImpl2In := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 6, 7},
+			[]any{4, 11, 3},
+			[]any{37, 6, 11},
+			[]any{1, 1, 6},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{7, ".L2"},
+			[]any{0, ".L2"},
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 8, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{1, 8, 6},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{3, 5, -24, 8},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxRawslotIn := []any{
+		[]any{0, "xfn_p"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 4},
+		[]any{20, 7},
+		[]any{20, 7},
+		[]any{20, 7},
+		[]any{20, 7},
+		[]any{12, 4, 16},
+		[]any{0, ".L1"},
+		[]any{1, 0, 7},
+		[]any{4, 11, 3},
+		[]any{37, 0, 11},
+		[]any{13, 0, 7},
+		[]any{5, "e", ".Ls"},
+		[]any{3, 5, -56, 6},
+		[]any{9, "rt_b_cons"},
+		[]any{7, ".Lend"},
+		[]any{0, ".Ls"},
+		[]any{3, 5, -56, 0},
+		[]any{7, ".Lt"},
+		[]any{0, ".Lt"},
+		[]any{4, 2, 8},
+		[]any{2, 1, 5, -56},
+		[]any{3, 5, -40, 1},
+		[]any{9, "rt_b_cons"},
+		[]any{0, ".Lend"},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	fxGuardOk := (alEqual(xaBeX64StubHoist(fxGrootIn, nil, nil, -1000000000), fxGrootIn) &&
+		alEqual(xaBeX64StubHoist(fxOrIn, nil, nil, -1000000000), fxOrIn) &&
+		alEqual(xaBeX64StubHoist(fxAndIn, nil, nil, -1000000000), fxAndIn) &&
+		alEqual(xaBeX64StubHoist(fxRldIn, nil, nil, -1000000000), fxRldIn) &&
+		alEqual(xaBeX64StubHoist(fxImplIn, nil, nil, -1000000000), fxImplIn) &&
+		alEqual(xaBeX64StubHoist(fxImpl2In, nil, nil, -1000000000), fxImpl2In) &&
+		alEqual(xaBeX64StubHoist(fxRawslotIn, nil, nil, -1000000000), fxRawslotIn))
+	fxSeteGIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{28, 2, 2},
+			[]any{5, "g", ".Ls"},
+			[]any{4, 3, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{1, 3, 0},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxSeteLdIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 3, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{2, 3, 5, -24},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxSeteCmovIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{7, ".L2"},
+			[]any{0, ".L2"},
+			[]any{76, "ne", 2, 6},
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 3, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{1, 3, 0},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxSeteWkIn := xaAppendFast(
+		gcPro,
+		[]any{
+			[]any{0, ".L1"},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{7, ".L2"},
+			[]any{0, ".L2"},
+			[]any{2, 0, 5, -24},
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Ls"},
+			[]any{4, 3, 7},
+			[]any{7, ".Lend"},
+			[]any{0, ".Ls"},
+			[]any{1, 3, 0},
+			[]any{7, ".Lt"},
+			[]any{0, ".Lt"},
+			[]any{9, "rt_b_cons"},
+			[]any{0, ".Lend"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	fxSeteOk := alAnd(
+		xaBeX64IrHasExactOpP(xaBeX64StubHoist(fxSeteGIn, nil, nil, -1000000000), []any{5, "g", ".Lt"}),
+		func() any {
+			return alAnd(
+				xaBeX64IrHasExactOpP(xaBeX64StubHoist(fxSeteLdIn, nil, nil, -1000000000), []any{5, "ne", ".Lt"}),
+				func() any {
+					return alAnd(
+						xaBeX64IrHasExactOpP(
+							xaBeX64StubHoist(fxSeteCmovIn, nil, nil, -1000000000),
+							[]any{5, "ne", ".Lt"},
+						),
+						func() any {
+							return xaBeX64IrHasExactOpP(xaBeX64StubHoist(fxSeteWkIn, nil, nil, -1000000000), []any{5, "ne", ".Lt"})
 						},
 					)
 				},
@@ -30463,6 +31095,18 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 		return alSym("slot-touch-sib-rbp")
 	} else if (!alTruthy(growOk)) {
 		return alSym("guard-sink-rsp-write")
+	} else if (!alTruthy(nlSlotOk)) {
+		return alSym("stub-hoist-nonlocal-slot")
+	} else if (!alTruthy(nlR11Ok)) {
+		return alSym("stub-hoist-nonlocal-r11")
+	} else if (!alTruthy(nlGsCallOk)) {
+		return alSym("guard-sink-nonlocal-call")
+	} else if (!alTruthy(nlGsFlOk)) {
+		return alSym("guard-sink-nonlocal-flags")
+	} else if (!alTruthy(fxGuardOk)) {
+		return alSym("stub-hoist-fx-guard-r1")
+	} else if (!alTruthy(fxSeteOk)) {
+		return alSym("stub-hoist-sete-narrow")
 	} else if (!alTruthy(xtOk)) {
 		return alSym("fix-ext-jcc-stripped-frame")
 	} else {
