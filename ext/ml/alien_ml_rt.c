@@ -593,6 +593,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     /* CR1-W2 begin */
     rt_tbe_scratch_free(st);
     /* CR1-W2 end */
+    rt_hstu_scratch_free(st);
     /* CR1-W4 begin */
     rt_ann_release_all();
     /* CR1-W4 end */
