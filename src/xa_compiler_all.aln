@@ -28309,7 +28309,7 @@
         ((equal hn "quote")
          (xa-air-l-cw-run ks (cons (if (fx= argc 1) (xa-air-l-cw-datum-kind (car args)) 'none) vs) ctx))
         ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-         (xa-air-l-cw-run ks (cons (list 'S 'tup argc) vs) ctx))
+         (xa-air-l-cw-run ks (cons (xa-air-l-cw-vec-lit-kind args argc) vs) ctx))
         ((and (fx= c0 95) (equal hn "__xa_uniq"))
          (if (fx>= argc 2)
            (xa-air-l-cw-ev (nth 1 args) env ks vs ctx)
@@ -88546,6 +88546,10 @@ KE U2 ^ !KE0 xA8w
          (let ((n (nth 1 opnd)))
            (if (xa-air-l-fixnum-fits n) (cons 'fix n) nil)))
         ((eq tag 'var) (get cval-m (nth 1 opnd)))
+        ((eq tag 'imm-data)
+         (let* ((literals (get cval-m 'literal-vecs))
+                (v (if (null literals) nil (get literals (str (nth 1 opnd))))))
+           (if (null v) nil (cons 'vec v))))
         (t nil)))))
 
 ;; Evaluates h.eq statically for identical SSA vars or resolved constants (folding t with sym t, case-insensitive).
@@ -88604,7 +88608,25 @@ KE U2 ^ !KE0 xA8w
       (cons t r)
       nil)))
 
-;; Intra-block AIR-H constant-folding loop for h.null?, h.eq/h.ne, fixnum/generic arithmetic, and comparisons.
+;; Evaluates safe scalar projections of a boxed static vector, preserving errors on other operands.
+(def xa-air-opt-h-cfold-vec-read (op args cval-m)
+  (let ((a (xa-air-opt-h-resolve-cval (car args) cval-m)))
+    (if (not (eq (car a) 'vec))
+      nil
+      (let* ((v (cdr a))
+             (n (vec-len v)))
+        (if (equal op "h.vec.len")
+          (cons 'fix n)
+          (let* ((idx (xa-air-opt-h-resolve-cval (nth 1 args) cval-m))
+                 (i (cdr idx)))
+            (if (and (eq (car idx) 'fix) (fx>= i 0) (fx< i n))
+              (let ((e (vec-ref v i)))
+                (if (and (numberp e) (not (f64p e)) (xa-air-l-fixnum-fits e))
+                  (cons 'fix e)
+                  nil))
+              nil)))))))
+
+;; Intra-block AIR-H constant folding for immutable vector reads, predicates, and scalar arithmetic.
 (def xa-air-opt-h-cfold-insts (insts i n cval-m cb1-m acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) cval-m cb1-m chg)
@@ -88630,6 +88652,28 @@ KE U2 ^ !KE0 xA8w
            (xa-air-opt-h-cfold-insts insts (fx+ i 1) n
              (if (null cv) cval-m (put cval-m d0 cv))
              cb1-m (cons ins acc) chg)))
+
+        ((and (equal opstr "h.refine") (stringp d0) (pairp args))
+         (let ((cv (xa-air-opt-h-resolve-cval (car args) cval-m)))
+           (xa-air-opt-h-cfold-insts insts (fx+ i 1) n
+             (if (eq (car cv) 'vec) (put cval-m d0 cv) cval-m) cb1-m (cons ins acc) chg)))
+
+        ((and (stringp d0) (pairp args)
+              (or (equal opstr "h.vec.len") (equal opstr "h.vec.ref")))
+         (let ((cv (xa-air-opt-h-cfold-vec-read opstr args cval-m)))
+           (if (null cv)
+             (xa-air-opt-h-cfold-insts insts (fx+ i 1) n cval-m cb1-m (cons ins acc) chg)
+             (let ((ni (xa-air-mk-inst dsts "h.const" (list (list 'imm-i (cdr cv))) (list "fix") src nil)))
+               (xa-air-opt-h-cfold-insts insts (fx+ i 1) n
+                 (put cval-m d0 cv) cb1-m (cons ni acc) t)))))
+
+        ((and (equal opstr "h.is") (stringp d0) (pairp args)
+              (eq (xa-air-v-op-tag (car args)) 'imm-kind)
+              (equal (xa-air-v-op-arg1 (car args)) "vec")
+              (eq (car (xa-air-opt-h-resolve-cval (nth 1 args) cval-m)) 'vec))
+         (let ((ni (xa-air-opt-h-b1-fold-inst dsts src attrs t)))
+           (xa-air-opt-h-cfold-insts insts (fx+ i 1) n cval-m
+             (put cb1-m d0 'true) (cons ni acc) t)))
 
         ((and (equal opstr "h.null?") (stringp d0) (pairp args))
          (let ((ca (xa-air-opt-h-resolve-cval (nth 0 args) cval-m)))
@@ -88716,7 +88760,7 @@ KE U2 ^ !KE0 xA8w
       (xa-air-opt-h-cfold-rpo-loop (cdr rpo) blocks ncval ncb1 nblks-m))))
 
 ;; Executes AIR-H constant folding and branch simplification on a block vector and merges modified blocks.
-(def xa-air-opt-h-cfold-with-rpo (blocks blkidx rpo-opt)
+(def xa-air-opt-h-cfold-with-rpo (blocks blkidx rpo-opt literals)
   (let ((nb (vec-len blocks)))
     (if (fx<= nb 0)
       (cons blocks nil)
@@ -88724,14 +88768,15 @@ KE U2 ^ !KE0 xA8w
                     ((fx= nb 1) (list 0))
                     ((not (null rpo-opt)) rpo-opt)
                     (t (car (xa-air-opt-blks-rpo blocks blkidx)))))
-             (blks-m (xa-air-opt-h-cfold-rpo-loop rpo blocks (map) (map) (map))))
+             (cvals (if (null literals) (map) (put (map) 'literal-vecs literals)))
+             (blks-m (xa-air-opt-h-cfold-rpo-loop rpo blocks cvals (map) (map))))
         (if (fx= (map-len blks-m) 0)
           (cons blocks nil)
           (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t))))))
 
 ;; Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 (def xa-air-opt-h-cfold-core (blocks blkidx)
-  (xa-air-opt-h-cfold-with-rpo blocks blkidx nil))
+  (xa-air-opt-h-cfold-with-rpo blocks blkidx nil nil))
 
 ;; Standalone AIR-H constant-folding and branch-simplification pass on a function.
 (def xa-air-opt-h-cfold (fn)
@@ -88908,14 +88953,14 @@ KE U2 ^ !KE0 xA8w
         nil
         (xa-air-opt-h-inline-params-ok-p (cdr params) valtbl)))))
 
-;; Ensures every imm-data operand in a candidate callee references only immutable data (string, symbol, bigint).
+;; Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
 (def xa-air-opt-h-inline-data-ok-p (args data-kinds)
   (if (null args)
     t
     (let ((a (car args)))
       (if (eq (xa-air-v-op-tag a) 'imm-data)
         (let ((dk (get data-kinds (str (xa-air-v-op-arg1 a)))))
-          (if (or (equal dk "string") (equal dk "symbol") (equal dk "bigint"))
+          (if (or (equal dk "string") (equal dk "symbol") (equal dk "bigint") (equal dk "vec"))
             (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)
             nil))
         (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)))))
@@ -88933,7 +88978,7 @@ KE U2 ^ !KE0 xA8w
           ((xa-air-v-any-call-op-p opstr) nil)
           ((or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit")
                (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")
-               (equal opstr "h.clo.new") (equal opstr "h.refine")
+               (equal opstr "h.clo.new")
                (equal opstr "h.case")
                (equal opstr "l.alloca") (equal opstr "l.clo.self")
                (equal opstr "l.sys") (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
@@ -89034,32 +89079,39 @@ KE U2 ^ !KE0 xA8w
     (and (not (xa-air-opt-h-inline-entry-has-pred-p blocks 0 nb blkidx))
          (xa-air-opt-h-inline-acyclic-all-p 0 nb (map) blocks blkidx))))
 
-;; Validates all blocks of a multi-block inline candidate against the 35-inst cap, handler exclusion, and op/term rules.
-(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts)
+;; Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
+;; safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
+;; into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts)
   (if (fx>= b nb)
-    (fx<= tot-insts 35)
+    (fx>= ret-count 1)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
            (ntot (fx+ tot-insts ni))
-           (term (xa-air-blk-term blk)))
-      (if (and (fx<= ntot 35)
+           (term (xa-air-blk-term blk))
+           (nret (if (equal (str (xa-air-term-op term)) "ret") (fx+ ret-count 1) ret-count)))
+      (if (and (fx<= (fx+ ntot nb) max-insts)
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
                (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds)
                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t)
                (xa-air-opt-h-inline-term-refs-valid-p (xa-air-term-args term) blkidx))
-        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot)
+        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts)
         nil))))
 
-;; Classifies whether a function is inlineable at AIR-H: single-block leaf (<=20 insts) or acyclic 2-6 block DAG (<=35 insts, <=1 ret).
+;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
+;; `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
+;; callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
   (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
     nil
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
            (valtbl (xa-air-fn-valtbl fn))
-           (nrets (xa-list-len (xa-air-fn-rets fn))))
+           (nrets (xa-list-len (xa-air-fn-rets fn)))
+           (pure-p (equal (xa-air-fn-caps fn) 0))
+           (max-insts (if pure-p 190 35)))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0))
@@ -89071,21 +89123,29 @@ KE U2 ^ !KE0 xA8w
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds))))
-        ((and (fx>= nb 2) (fx<= nb 6) (fx<= nrets 1))
+        ((and (fx>= nb 2) (fx<= nrets 1)
+              (or (and pure-p (fx<= nb 32)) (fx<= nb 6)))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0)
+                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts)
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
         (t nil)))))
 
-;; Indexes module static-data declarations by name to their kind string for inline-safety checks.
+;; Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
 (def xa-air-opt-h-inline-build-data-kinds (data-list acc)
   (if (null data-list)
     acc
-    (let ((d (car data-list)))
+    (let* ((d (car data-list))
+           (name (str (nth 0 d)))
+           (kind (str (nth 1 d)))
+           (payload (nth 2 d))
+           (next (put acc name kind)))
       (xa-air-opt-h-inline-build-data-kinds (cdr data-list)
-        (put acc (str (nth 0 d)) (str (nth 1 d)))))))
+        (if (and (equal kind "vec") (vecp payload))
+          (let ((old (get acc 'literal-vecs)))
+            (put next 'literal-vecs (put (if (null old) (map) old) name payload)))
+          next)))))
 
 ;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
 (def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
@@ -89195,13 +89255,22 @@ KE U2 ^ !KE0 xA8w
         (cons (list ndname dty) acc)))))
 
 ;; Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
+;; `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
+;; keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
+;; is then dead-coded or folded by cfold.
 (def xa-air-opt-h-inline-clone-insts (cinsts i n call-src used-names cur-vt cnt inl-subst acc)
   (if (fx>= i n)
     (list used-names cur-vt cnt inl-subst acc)
     (let* ((cins (vec-ref cinsts i))
            (op (xa-air-inst-op cins))
            (cfacts (xa-air-inst-facts cins))
-           (nargs (xa-air-opt-h-inline-subst-ops (xa-air-inst-args cins) inl-subst nil))
+           (oargs (xa-air-inst-args cins))
+           (sargs (xa-air-opt-h-inline-subst-ops oargs inl-subst nil))
+           (nargs (if (and (equal (if (stringp op) op (str op)) "h.refine")
+                           (pairp sargs) (pairp oargs)
+                           (not (eq (xa-air-v-op-tag (car sargs)) 'var)))
+                    (cons (car oargs) (cdr sargs))
+                    sargs))
            (dr (xa-air-opt-h-inline-rename-dsts (xa-air-inst-dsts cins) cfacts op used-names cur-vt cnt inl-subst nil))
            (ndsts (nth 0 dr))
            (u1 (nth 1 dr))
@@ -89466,7 +89535,7 @@ KE U2 ^ !KE0 xA8w
                                    (let ((d0 (car dsts)))
                                      (list (list (xa-air-v-dst-name d0) (xa-air-v-dst-type d0) (xa-air-inst-facts ins))))
                                    nil))
-                    (net-added (fx- (fx+ tot-cni (fx+ bp-emit cnb)) 1)))
+                    (net-added (fx+ tot-cni (fx+ bp-emit cnb))))
                (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
                  post-bid post-bn post-params nil orig-nb
                  u2 vt2 cnt2 ub2 bc2 next-bid2
@@ -89569,12 +89638,94 @@ KE U2 ^ !KE0 xA8w
     (xa-air-opt-h-inline-fns-loop (cdr fns) cand-map
       (cons (xa-air-opt-h-inline-fn (car fns) cand-map) acc))))
 
-;; Inline bounded calls among functions sharing the same data namespace, including a fused worker slice.
+;; True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
+;; into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+(def xa-air-opt-h-tc-devirt-ok-p (callee)
+  (and (not (null callee))
+       (not (xa-air-opt-h-inline-fn-forbidden-attr-p callee))
+       (equal (xa-air-fn-caps callee) 0)
+       (fx= (vec-len (xa-air-fn-blocks callee)) 1)
+       (fx= (xa-list-len (xa-air-fn-rets callee)) 1)))
+
+;; Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
+;; trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
+;; Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
+(def xa-air-opt-h-tc-devirt-blk (blk caller-name caller-rets cand-map used-names cnt)
+  (let ((term (xa-air-blk-term blk)))
+    (if (null term)
+      (list blk used-names cnt)
+      (let* ((opstr (str (xa-air-term-op term)))
+             (is-tc (or (equal opstr "tailcall") (equal opstr "tailcall.u")))
+             (targs (if is-tc (xa-air-term-args term) nil))
+             (first (if (pairp targs) (car targs) nil))
+             (cnm (if (and is-tc (not (null first)) (eq (xa-air-v-op-tag first) 'imm-sym))
+                    (str (xa-air-v-op-arg1 first)) nil))
+             (callee (if (or (null cnm) (equal cnm caller-name)) nil (get cand-map cnm)))
+             (ok (and (not (null callee))
+                      (xa-air-opt-h-tc-devirt-ok-p callee)
+                      (equal (xa-list-len caller-rets) 1)
+                      (equal (car caller-rets) (car (xa-air-fn-rets callee))))))
+        (if (not ok)
+          (list blk used-names cnt)
+          (let* ((dty (car caller-rets))
+                 (tsrc (xa-air-term-src term))
+                 (fr (xa-air-opt-fresh-var "tcd_" cnt used-names))
+                 (dname (car fr))
+                 (ncnt (cdr fr))
+                 (nused (put used-names dname t))
+                 (dst (list dname dty nil))
+                 (call-ins (xa-air-mk-inst (list dst) "call" targs nil tsrc nil))
+                 (old-insts (xa-air-blk-insts blk))
+                 (ni (vec-len old-insts))
+                 (new-insts (xa-air-list-to-vec
+                              (reverse (cons call-ins
+                                (xa-air-opt-vec-to-rev-list old-insts 0 ni nil)))))
+                 (new-term (xa-air-mk-term "ret" (list (list 'var dname)) tsrc nil))
+                 (new-blk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                            (xa-air-blk-params blk) new-insts new-term (xa-air-blk-attrs blk))))
+            (list new-blk nused ncnt)))))))
+
+;; Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
+(def xa-air-opt-h-tc-devirt-fn-loop (blocks i n caller-name caller-rets cand-map used-names cnt acc chg)
+  (if (fx>= i n)
+    (list (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blocks i))
+           (dr (xa-air-opt-h-tc-devirt-blk blk caller-name caller-rets cand-map used-names cnt))
+           (nb (nth 0 dr))
+           (nused (nth 1 dr))
+           (ncnt (nth 2 dr)))
+      (xa-air-opt-h-tc-devirt-fn-loop blocks (fx+ i 1) n caller-name caller-rets cand-map
+        nused ncnt (cons nb acc) (or chg (not (eq nb blk)))))))
+
+;; Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
+(def xa-air-opt-h-tc-devirt-fn (fn cand-map)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks))
+         (used (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
+         (dr (xa-air-opt-h-tc-devirt-fn-loop blocks 0 nb (xa-air-fn-name fn) (xa-air-fn-rets fn) cand-map used 0 nil nil)))
+    (if (null (nth 1 dr))
+      fn
+      (xa-air-opt-rebuild-fn fn (nth 0 dr)))))
+
+;; Devirt every function in the module list before the main inliner runs.
+(def xa-air-opt-h-tc-devirt-fns-loop (fns cand-map acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-air-opt-h-tc-devirt-fns-loop (cdr fns) cand-map
+      (cons (xa-air-opt-h-tc-devirt-fn (car fns) cand-map) acc))))
+
+;; Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
+;; tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
+;; nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
+;; devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
   (let ((cand-map (xa-air-opt-h-inline-build-cands funcs data-kinds (map))))
     (if (fx= (map-len cand-map) 0)
       funcs
-      (xa-air-opt-h-inline-fns-loop funcs cand-map nil))))
+      (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs cand-map nil))
+             (cand-map2 (if (eq devirt-fns funcs) cand-map
+                          (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map)))))
+        (xa-air-opt-h-inline-fns-loop devirt-fns cand-map2 nil)))))
 
 ;; Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 (def xa-air-opt-h-known-clo-origin (opnd caller)
@@ -89776,7 +89927,7 @@ KE U2 ^ !KE0 xA8w
 ;; Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
 ;; GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
 ;; refolding over any CFG whose joins lost predecessors until no further branch folds).
-(def xa-air-opt-h-fn (fn)
+(def xa-air-opt-h-fn-with-literals (fn literals)
   (let* ((blocks0 (xa-air-fn-blocks fn))
          (blkidx0 (xa-air-fn-blkidx fn))
          (valtbl0 (xa-air-fn-valtbl fn))
@@ -89795,14 +89946,14 @@ KE U2 ^ !KE0 xA8w
                     (xa-air-opt-h-pre-blkidx pre-blks nbh (vec-len pre-blks) blkidx0)
                     blkidx0))
          (gv-rr (if pre-chg nil (nth 3 gv)))
-         (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr))))
+         (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr)) literals))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
          (has-hcase (and (not has-hnd) (fx> (vec-len (nth 0 pr)) 1)
                          (not (eq (nth 3 pr) (if (null gv-rr) nil (car gv-rr))))
                          (xa-air-opt-rpo-has-hcase-p (nth 3 pr) (nth 0 pr))))
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
-               (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil)
+               (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil literals)
                nil)))
     (cond
       ((and (pairp rf) (nth 1 rf)) (xa-air-opt-rebuild-fn-bi fn (nth 0 rf) (nth 2 rf)))
@@ -89810,30 +89961,34 @@ KE U2 ^ !KE0 xA8w
        (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)))
       (t fn))))
 
+;; Optimizes an isolated function without information about the enclosing module's data declarations.
+(def xa-air-opt-h-fn (fn)
+  (xa-air-opt-h-fn-with-literals fn nil))
+
 ;; Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 ;; gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
 ;; and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 ;; kind the AIR verifier rejects). Returns (blocks . changed).
 (def xa-air-opt-h-refold (blocks blkidx)
-  (let ((r (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil)))
+  (let ((r (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil nil)))
     (cons (nth 0 r) (nth 1 r))))
 
 ;; One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
 ;; follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 ;; Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
 ;; Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
-(def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg)
+(def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg literals)
   (let* ((fr (xa-air-opt-h-facts-with-rpo blocks blkidx))
          (rr (nth 2 fr)))
     (if (null (nth 1 fr))
       (list blocks chg blkidx)
       (let* ((fb (nth 0 fr))
-             (cr (xa-air-opt-h-cfold-with-rpo fb blkidx (if (null rr) nil (car rr))))
+             (cr (xa-air-opt-h-cfold-with-rpo fb blkidx (if (null rr) nil (car rr)) literals))
              (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx (if (cdr cr) nil rr)))
              (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
         (if (and (fx> fuel 0)
                  (or (nth 2 pr) (and (cdr cr) (xa-air-opt-h-term-folded-p fb (car cr) 0 (vec-len fb)))))
-          (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t)
+          (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t literals)
           (list (car dr) t (nth 1 pr)))))))
 
 ;; Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
@@ -89845,20 +90000,28 @@ KE U2 ^ !KE0 xA8w
     (t (xa-air-opt-h-term-folded-p old new (fx+ b 1) nb))))
 
 ;; Applies the per-function AIR-H optimization pipeline across a module's function list.
-(def xa-air-opt-h-fns-loop (fns acc)
+(def xa-air-opt-h-fns-loop (fns literals acc)
   (if (null fns)
     (reverse acc)
-    (xa-air-opt-h-fns-loop (cdr fns) (cons (xa-air-opt-h-fn (car fns)) acc))))
+    (xa-air-opt-h-fns-loop (cdr fns) literals (cons (xa-air-opt-h-fn-with-literals (car fns) literals) acc))))
 
-;; Runs the AIR-H module optimization pipeline (optional inlining, per-function passes, and effect fixpoint).
+;; Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
+;; round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
+;; through a 1-block pure ADT constructor) can further propagate, and an effect fixpoint.
 (def xa-air-opt-h-mod-opts (hmod no-inline-p)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
-    (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
-           (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) nil))
-           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
-           (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
-      (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns (xa-air-mod-attrs hmod1))))))
+    (let* ((kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
+           (literals (get kinds 'literal-vecs))
+           (hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
+           (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) literals nil))
+           (hmod2 (if no-inline-p hmod1
+                    (xa-air-opt-h-inline-mod
+                      (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1)))))
+           (fns2 (if no-inline-p fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod2) literals nil)))
+           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))
+           (fns (xa-air-l-fix-effects-opts fns2 priv-p)))
+      (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod2) (xa-air-mod-data hmod2) fns (xa-air-mod-attrs hmod2))))))
 
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
 (def xa-air-opt-h-mod (hmod)
@@ -164835,7 +164998,10 @@ KE U2 ^ !KE0 xA8w
            (mkparams (xa-mac-struct-mk-params fspecs nil))
            (vsym (sym vname))
            (vpredsym (sym (cat vname "-p")))
-           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkbody (if (fx= m 0)
+                     (list '__xa_vec_lit tagk)
+                     (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym mkbody))
            (vpredfn (list 'defun vpredsym (list 'x) '-> 'bool
                       (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)
                         (list 'if (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ m 1))
@@ -179493,6 +179659,19 @@ KE U2 ^ !KE0 xA8w
                 nil))))))
     nil))
 
+;; Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+(def xa-typ-nullary-adt-literal (args fn stypes)
+  (if (and (pairp args) (null (cdr args)) (numberp (car args)) (not (f64p (car args))))
+    (let* ((tag (car args))
+           (spec (xa-typ-vec-adt-spec "vec" args stypes)))
+      (if (null spec)
+        nil
+        (let* ((ty (car spec))
+               (rec (xa-sb-get-val (cat "data:" (sub ty 7 (len ty))) stypes))
+               (variant (nth (- tag (car rec)) (nth 1 rec))))
+          (if (equal fn (str (car variant))) ty nil))))
+    nil))
+
 ;; Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
 (def xa-typ-vec-chk-step (st fb es fts env kstk state)
   (if (null es)
@@ -179745,7 +179924,8 @@ KE U2 ^ !KE0 xA8w
            (cond
              ((equal hn "quote")
               (xa-typ-cont (xa-typ-quote-type (car args)) kstk state))
-             ((equal hn "__xa_vec_lit") (xa-typ-cont "vec" kstk state))
+             ((equal hn "__xa_vec_lit")
+              (xa-typ-cont (or (xa-typ-nullary-adt-literal args (nth 0 state) (nth 2 state)) "vec") kstk state))
              ((or (equal hn "progn") (equal hn "with-arena"))
               (if (null args)
                 (xa-typ-cont 0 kstk state)
@@ -188865,7 +189045,9 @@ KE U2 ^ !KE0 xA8w
             (let ((hn (str hd)))
               (cond
                 ((equal hn "__xa_vec_lit")
-                 (let ((qr (xa-gtyp-quote-eval expr nil dyn)))
+                 (let ((qr (if (xa-typ-nullary-adt-literal args (vec-ref state 0) (vec-ref state 3))
+                             (xa-gtyp-eval-vec "vec" args (list "i64") state dyn)
+                             (xa-gtyp-quote-eval expr nil dyn))))
                    (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
                 ((equal hn "__xa_uniq") (xa-gtyp-eval-uniq args env kstk state dyn))
                 ((equal hn "__xa_while") (xa-gtyp-eval-discard-args args env kstk state dyn))

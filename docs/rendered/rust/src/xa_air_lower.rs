@@ -12272,7 +12272,7 @@ pub fn xa_air_l_cw_ev_form(e: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: V
         } else if (hn == "quote") {
             xa_air_l_cw_run(ks, cons((if (argc == 1) { xa_air_l_cw_datum_kind(head(args)) } else { sym("none") }), vs), ctx)
         } else if ((c0 == 95) && (hn == "__xa_vec_lit")) {
-            xa_air_l_cw_run(ks, cons(vec![sym("s"), sym("tup"), argc], vs), ctx)
+            xa_air_l_cw_run(ks, cons(xa_air_l_cw_vec_lit_kind(args, argc), vs), ctx)
         } else if ((c0 == 95) && (hn == "__xa_uniq")) {
             if (argc >= 2) {
                 xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)

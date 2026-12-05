@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2700 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -6280,13 +6280,8 @@ func xaMacDataExpandVars(vars any, tsym any, tpsyms any, base any, idx any, tpse
 		mkparams := xaMacStructMkParams(fspecs, nil)
 		vsym := alSym(vname)
 		vpredsym := alSym(alCat(vname, "-p"))
-		mkfn := xaMacGenDefun(
-			vsym,
-			tpsyms,
-			mkparams,
-			tsym,
-			alCons(xaMacBiSym("vec", stbl), alCons(tagk, fnames)),
-		)
+		mkbody := func() any { if (m == 0) { return []any{alSym("__xa_vec_lit"), tagk} }; return alCons(xaMacBiSym("vec", stbl), alCons(tagk, fnames)) }()
+		mkfn := xaMacGenDefun(vsym, tpsyms, mkparams, tsym, mkbody)
 		vpredfn := []any{
 			alSym("defun"),
 			vpredsym,
@@ -28945,6 +28940,28 @@ func xaTypVecAdtSpec(hn any, args any, stypes any) any {
 	}
 }
 
+// Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+func xaTypNullaryAdtLiteral(args any, fn any, stypes any) any {
+	if (pairp(args) && (alTail(args) == nil) && numberp(alHead(args)) && (!f64p(alHead(args)))) {
+		tag := alHead(args)
+		spec := xaTypVecAdtSpec("vec", args, stypes)
+		if (spec == nil) {
+			return nil
+		} else {
+			ty := alHead(spec)
+			rec := xaSbGetVal(alCat("data:", alSub(ty, 7, alLen(ty))), stypes)
+			variant := nth((tag - alHead(rec)), nth(1, rec))
+			if alEqual(fn, alStr(alHead(variant))) {
+				return ty
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
 // Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
 func xaTypVecChkStep(st any, fb any, es any, fts any, env any, kstk any, state any) any {
 	if (es == nil) {
@@ -29297,7 +29314,11 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 			if alEqual(hn, "quote") {
 				return xaTypCont(xaTypQuoteType(alHead(args)), kstk, state)
 			} else if alEqual(hn, "__xa_vec_lit") {
-				return xaTypCont("vec", kstk, state)
+				return xaTypCont(
+					alOr(xaTypNullaryAdtLiteral(args, nth(0, state), nth(2, state)), func() any { return "vec" }),
+					kstk,
+					state,
+				)
 			} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
 				if (args == nil) {
 					return xaTypCont(0, kstk, state)
@@ -43430,7 +43451,7 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 			default:
 				hn := alStr(hd)
 				if alEqual(hn, "__xa_vec_lit") {
-					qr := xaGtypQuoteEval(expr, nil, dyn)
+					qr := func() any { if alTruthy(xaTypNullaryAdtLiteral(args, alVecRef(state, 0), alVecRef(state, 3))) { return xaGtypEvalVec("vec", args, []any{"i64"}, state, dyn) }; return xaGtypQuoteEval(expr, nil, dyn) }()
 					return xaGtypCont(alHead(qr), env, kstk, state, alTail(qr))
 				} else if alEqual(hn, "__xa_uniq") {
 					return xaGtypEvalUniq(args, env, kstk, state, dyn)

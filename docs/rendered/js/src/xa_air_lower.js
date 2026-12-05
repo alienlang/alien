@@ -12306,7 +12306,7 @@ function xaAirLCwEvForm(e, argc, env, ks, vs, ctx) {
     } else if (al_equal(hn, "quote")) {
       return xaAirLCwRun(ks, cons(((argc === 1n) ? xaAirLCwDatumKind(head(args)) : sym("none")), vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
-      return xaAirLCwRun(ks, cons([sym("s"), sym("tup"), argc], vs), ctx);
+      return xaAirLCwRun(ks, cons(xaAirLCwVecLitKind(args, argc), vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
       if ((argc >= 2n)) {
         return xaAirLCwEv(nth(1n, args), env, ks, vs, ctx);

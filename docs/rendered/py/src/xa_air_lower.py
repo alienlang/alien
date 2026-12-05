@@ -10859,7 +10859,7 @@ def xa_air_l_cw_ev_form(e, argc, env, ks, vs, ctx):
         elif al_equal(hn, "quote"):
             return xa_air_l_cw_run(ks, cons((xa_air_l_cw_datum_kind(head(args)) if al_num_eq(argc, 1) else sym("none")), vs), ctx)
         elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_vec_lit")):
-            return xa_air_l_cw_run(ks, cons([sym("s"), sym("tup"), argc], vs), ctx)
+            return xa_air_l_cw_run(ks, cons(xa_air_l_cw_vec_lit_kind(args, argc), vs), ctx)
         elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_uniq")):
             if (argc >= 2):
                 return xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)
