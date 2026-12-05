@@ -1058,29 +1058,43 @@ xa_air_rt_w2s_jit_helpers() ->
                 'let',
                 [[cur, ptr, ['i64->ptr', tbl]], [name_p, ptr, ['i64->ptr', name_cstr]]],
                 ['if', ['==', tbl, 0], [ret, ['i64->val', 0]]],
+                ['if', ['==', [load, i64, cur, 0], 0], [ret, ['i64->val', 0]]],
                 [
-                    while,
-                    ['==', 1, 1],
+                    'let',
+                    [[first, i64, [zext, i64, [load, i8, name_p, 0]]]],
                     [
-                        'let',
-                        [[nm, i64, [load, i64, cur, 0]]],
-                        ['if', ['==', nm, 0], [ret, ['i64->val', 0]]],
+                        while,
+                        ['==', 1, 1],
                         [
                             'let',
-                            [[nm_p, ptr, ['i64->ptr', nm]], [i, i64, 0]],
+                            [[nm, i64, [load, i64, cur, 0]]],
+                            ['if', ['==', nm, 0], [ret, ['i64->val', 0]]],
                             [
-                                while,
-                                ['==', 1, 1],
+                                'let',
+                                [[nm_p, ptr, ['i64->ptr', nm]]],
                                 [
-                                    'let',
-                                    [[ch, i64, [zext, i64, [load, i8, nm_p, i]]]],
-                                    ['if', ['!=', ch, [zext, i64, [load, i8, name_p, i]]], [break]],
-                                    ['if', ['==', ch, 0], [ret, ['i64->val', ['+', [load, i64, cur, 8], 4]]]],
-                                    ['set!', i, ['+', i, 1]]
+                                    'if',
+                                    ['==', first, [zext, i64, [load, i8, nm_p, 0]]],
+                                    [
+                                        'let',
+                                        [[i, i64, 1]],
+                                        ['if', ['==', first, 0], [ret, ['i64->val', ['+', [load, i64, cur, 8], 4]]]],
+                                        [
+                                            while,
+                                            ['==', 1, 1],
+                                            [
+                                                'let',
+                                                [[ch, i64, [zext, i64, [load, i8, nm_p, i]]]],
+                                                ['if', ['!=', ch, [zext, i64, [load, i8, name_p, i]]], [break]],
+                                                ['if', ['==', ch, 0], [ret, ['i64->val', ['+', [load, i64, cur, 8], 4]]]],
+                                                ['set!', i, ['+', i, 1]]
+                                            ]
+                                        ]
+                                    ]
                                 ]
-                            ]
-                        ],
-                        ['set!', cur, ['i64->ptr', ['+', ['ptr->i64', cur], 24]]]
+                            ],
+                            ['set!', cur, ['i64->ptr', ['+', ['ptr->i64', cur], 24]]]
+                        ]
                     ]
                 ],
                 [ret, ['i64->val', 0]]
