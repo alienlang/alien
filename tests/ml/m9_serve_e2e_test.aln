@@ -271,6 +271,13 @@
     (assert-err "head_dim whose product wraps to hidden_size" (mdl/infer-parse-hf-config (cat base4 ",\"head_dim\":576460752303423490}")))
     (assert-err "zero rope_theta" (mdl/infer-parse-hf-config (cat base ",\"rope_theta\":0.0}")))
     (assert-err "negative rope_theta" (mdl/infer-parse-hf-config (cat base ",\"rope_theta\":-1.0}")))
+    (assert-err "unsupported Llama-3 scaling must not be ignored"
+      (mdl/infer-parse-hf-config (cat base ",\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0}}")))
+    (assert-err "malformed rope_scaling must not be ignored"
+      (mdl/infer-parse-hf-config (cat base ",\"rope_scaling\":3}")))
+    (assert-ok "null means unscaled RoPE" (mdl/infer-parse-hf-config (cat base ",\"rope_scaling\":null}")))
+    (assert-ok "explicit default RoPE is unscaled"
+      (mdl/infer-parse-hf-config (cat base ",\"rope_scaling\":{\"rope_type\":\"default\"}}")))
     (assert-eq "consistent explicit head_dim parses" 4
       (mdl/infermodelconfig-head-dim (cdr (assert-ok "explicit head_dim" (mdl/infer-parse-hf-config (cat base ",\"head_dim\":4}"))))))
     (print "  [OK] Gate 1b: Llama head_dim / rope_theta config validation (zero, odd, inconsistent, wrapping)")
@@ -923,6 +930,95 @@
     (print "  [OK] Gate 4b: Mid-stream weight hot-swap (revision-grouped batches, exact v1/v2 outputs, drain)")
     t))
 
+;; A tied model ignores an explicit output head, but an untied model must actually supply one.
+(def- test-live-tied-output! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((tied (mdl/make-infermodelconfig 'llama 0 1 1 2 2 2 3 8 1e-5 10000.0 0 nil t))
+         (untied (mdl/make-infermodelconfig 'llama 0 1 1 2 2 2 3 8 1e-5 10000.0 0 nil nil))
+         (params (map "model.embed_tokens.weight" (ten/tensor-from-f32-list (list 3 2) (list 0.0 0.0 1.0 1.0 0.0 0.0))
+                     "model.norm.weight" (make-ones-tensor (list 2))))
+         (with-head (put params "lm_head.weight" (make-zeros-tensor (list 3 2)))))
+    (assert-eq "tied resident plan uses the embedding, not the explicit zero head" (list 1)
+      (fresh-greedy sess tied with-head (list 1) 1 8 4))
+    (assert-eq "tied resident plan accepts omitted output head" (list 1)
+      (fresh-greedy sess tied params (list 1) 1 8 4))
+    (assert-eq "untied resident plan uses the explicit zero head" (list 0)
+      (fresh-greedy sess untied with-head (list 1) 1 8 4))
+    (assert-eq "binding untied weights without an output head fails" 'err
+      (car (mdl/infer-bind-weights! sess untied params 'none t)))
+    (assert-handles! "after tied and untied bindings" sess "0")))
+
+;; Resident handles cannot be transferred into a revision that shares them with a live snapshot.
+(def- test-hotswap-resident-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-tiny-llama-cfg))
+         (params (make-tiny-llama-params 42))
+         (key "model.norm.weight")
+         (norm (get params key))
+         (handle (assert-ok "upload reusable norm" (rt/rt-upload-f32 sess (f32-vec-from-list (ten/tensor-to-list norm)))))
+         (resident (put params key (ten/tensor-from-rt-handle handle 'f32 (ten/tensor-shape norm))))
+         (e0 (assert-ok "init with borrowed norm" (eng/infer-engine-init-live! sess cfg resident 'none 8 4 nil)))
+         (e1 (assert-ok "two borrowers may share the norm" (eng/infer-publish-weights! e0 resident nil)))
+         (pending (assert-ok "pin the borrowed revision" (eng/infer-submit-request! e1 (list 1) "" (greedy-cfg) nil 3)))
+         (before (get (assert-ok "rt-info before rejected publish" (rt/rt-info sess)) "active_handles")))
+    (assert-eq "new owner cannot take a borrowed snapshot handle" 'err
+      (car (eng/infer-publish-weights! (car pending) resident t)))
+    (assert-handles! "rejected publish leaves handle count unchanged" sess before)
+    (assert-ok "borrowed engine teardown" (eng/infer-engine-teardown! (car pending)))
+    (let* ((e2 (assert-ok "init with owned norm" (eng/infer-engine-init-live! sess cfg resident 'none 8 4 t)))
+           (ra (assert-ok "pin owned norm through admission" (eng/infer-submit-request! e2 (list 1) "" (greedy-cfg) nil 3))))
+      (assert-eq "new borrower cannot use an engine-owned handle" 'err
+        (car (eng/infer-publish-weights! (car ra) resident nil)))
+      (assert-ok "owned engine teardown" (eng/infer-engine-teardown! (car ra))))
+    (assert-handles! "after resident alias regression" sess "0")))
+
+;; Probe admission with a handle allocated by the engine rather than supplied as a parameter.
+(def- try-engine-resource-publish! ((sess rt/RtSession) (resource sym) (owns bool)) -> (list any) (!io !fs !net !try)
+  (let* ((cfg (make-quant-cfg))
+         (params (make-quant-params))
+         (e (assert-ok "init resource alias fixture" (eng/infer-engine-init-live! sess cfg params 'q8_0 8 4 t)))
+         (ws (car (eng/inferengine-weight-snaps e)))
+         (qw (get (mdl/modelweights-q-weights (eng/weightsnapshot-weights ws))
+               "model.layers.0.self_attn.q_proj.weight"))
+         (h (cond ((eq resource 'rope) (mdl/fwdplan-cos-h (eng/weightsnapshot-plan ws)))
+                  ((eq resource 'kv) (car (eng/inferengine-k-pools e)))
+                  (t (qnt/quantweight-s-handle qw))))
+         ;; Extra resident entries are retained for teardown even when the forward doesn't read them.
+         (candidate (put params "test.resource" (ten/tensor-from-rt-handle h 'f32 (list 32))))
+         (before (get (assert-ok "rt-info before resource alias publish" (rt/rt-info sess)) "active_handles"))
+         (published (eng/infer-publish-weights! e candidate owns)))
+    (if (ok-p published) nil (assert-handles! "rejected resource alias leaves handles unchanged" sess before))
+    (let ((done (eng/infer-engine-teardown! (if (ok-p published) (cdr published) e))))
+      (assert-handles! "resource alias probe teardown" sess "0")
+      (list (car published) (if (ok-p done) 'ok (cdr done))))))
+
+;; Owned plans, pools and quantized buffers cannot be transferred to or borrowed by a new snapshot.
+(def- test-hotswap-engine-resource-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((rope (try-engine-resource-publish! sess 'rope t))
+        (pool (try-engine-resource-publish! sess 'kv t))
+        (scale (try-engine-resource-publish! sess 'scale t))
+        (borrow (try-engine-resource-publish! sess 'rope nil)))
+    (assert-eq "reject RoPE, KV pool and quant scale aliases and cleanly tear down"
+      '((err ok) (err ok) (err ok) (err ok)) (list rope pool scale borrow)))
+  t)
+
+;; An owned LoRA handle must not be borrowed by another tenant's independently drained adapter.
+(def- test-lora-resident-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-noeos-llama-cfg))
+         (params (make-parity-llama-params 42))
+         (lcfg (lora/make-loraconfig 2 3.0 (list "q_proj.weight" "v_proj.weight" "gate_proj.weight")))
+         (adapter (make-adapter 300))
+         (key "model.layers.0.self_attn.q_proj.weight.lora_A")
+         (a (get adapter key))
+         (h (assert-ok "upload reusable LoRA weight" (rt/rt-upload-f32 sess (f32-vec-from-list (ten/tensor-to-list a)))))
+         (resident (put adapter key (ten/tensor-from-rt-handle h 'f32 (ten/tensor-shape a))))
+         (e0 (assert-ok "init LoRA ownership test" (eng/infer-engine-init-live! sess cfg params 'none 8 4 t)))
+         (e1 (assert-ok "publish owned LoRA weight" (eng/infer-publish-lora! e0 "tenant_a" lcfg resident t)))
+         (before (get (assert-ok "rt-info before rejected LoRA publish" (rt/rt-info sess)) "active_handles")))
+    (assert-eq "another tenant cannot borrow an adapter-owned handle" 'err
+      (car (eng/infer-publish-lora! e1 "tenant_b" lcfg resident nil)))
+    (assert-handles! "rejected LoRA publish leaves handle count unchanged" sess before)
+    (assert-ok "LoRA ownership test teardown" (eng/infer-engine-teardown! e1))
+    (assert-handles! "after LoRA resident alias regression" sess "0")))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 5: Speculative decoding reference + preemption recompute + validation
 ;; ---------------------------------------------------------------------------
@@ -1368,6 +1464,10 @@
                               (test-lora-isolation! sess)
                               (test-concurrent-adapters! sess)
                               (test-weight-hotswap! sess)
+                              (test-hotswap-resident-alias! sess)
+                              (test-hotswap-engine-resource-alias! sess)
+                              (test-lora-resident-alias! sess)
+                              (test-live-tied-output! sess)
                               ;; Gate 5: Spec decode reference + preemption + validation
                               (test-spec-decode! sess)
                               (test-live-invariants! sess)

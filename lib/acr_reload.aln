@@ -627,16 +627,17 @@
   ;; only this instantiation pays for dynamic invocation.
   (type (VersionSpec s q r k x) (VersionSpecE s q r k x !dyn))
 
-  ;; Stable accessor name for the version symbol at any effect instantiation.
-  (def (versionspec-version s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> sym !e
+  ;; Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+  ;; callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
+  (def (versionspec-version s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> sym
     (versionspece-version spec))
 
-  ;; Stable accessor name for the release metadata at any effect instantiation.
-  (def (versionspec-metadata s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (map sym str) !e
+  ;; Stable, pure accessor name for the release metadata at any effect instantiation.
+  (def (versionspec-metadata s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (map sym str)
     (versionspece-metadata spec))
 
-  ;; Stable accessor name for the attached artifact record at any effect instantiation.
-  (def (versionspec-xao-info s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (? XaoInfo) !e
+  ;; Stable, pure accessor name for the attached artifact record at any effect instantiation.
+  (def (versionspec-xao-info s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (? XaoInfo)
     (versionspece-xao-info spec))
 
   ;; Convenience constructor for a VersionSpecE without an attached XAO artifact.

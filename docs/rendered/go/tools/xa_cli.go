@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 610 fns, 0 structs | 243 effectful]
-// effects: sys-exec=66, io=3
+// [Alien pure view (go) | 597 fns, 0 structs | 236 effectful]
+// effects: sys-exec=65, io=3
 package alien
 
 // Alien semantics helpers used below
@@ -1296,71 +1296,17 @@ func xacRealpathMissing(path any) any {
 	return xacRealpathCore(path, true)
 }
 
-// Directory of the running binary, read from /proc/self/exe without forking (Linux, never argv[0]/CWD); without
-// /proc (macOS) an absolute argv[0], or a relative one containing '/' (`build/alien`) canonicalized against the CWD.
-// !caps: (!fs-ro !try)
+// Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
+// !caps: !fs-ro
 func xacRealSelfDir(argv0 string) string {
 	out := sysReadlink("/proc/self/exe")
 	if ((!(out == nil)) && (alLen(out) > 1) && alTruthy(xacAbsPathP(out))) {
 		return xacDirname(out)
 	} else if alTruthy(xacAbsPathP(argv0)) {
 		return xacDirname(argv0)
-	} else if ((alLen(argv0) > 0) && (stringFind(argv0, "/", 0) >= 0)) {
-		rp := xacRealpath(argv0)
-		if (stringp(rp) && alTruthy(xacAbsPathP(rp))) {
-			return xacDirname(rp)
-		} else {
-			return ""
-		}
 	} else {
 		return ""
 	}
-}
-
-// Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
-// every macOS install ships is a regular file, so every Linux code path stays unchanged.
-// !caps: (!fs-ro !try)
-func xacHostIsMacosP() bool {
-	return alAnd(
-		(xacTryLstat("/proc/self") == nil),
-		func() any {
-			return xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist")
-		},
-	)
-}
-
-// Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
-// on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
-// !caps: (!fs-ro !try)
-func xacAppleOsSymlinkTarget(p string) any {
-	if ((alEqual(p, "/tmp") || alEqual(p, "/var")) && alTruthy(xacHostIsMacosP())) {
-		r := xaTry(
-			func() any {
-				return sysReadlink(p)
-			},
-		)
-		tg := func() any { if alEq(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return nil }()
-		phys := alCat("/private", p)
-		if (stringp(tg) &&
-			(alEqual(tg, alCat("private", p)) || alEqual(tg, phys)) &&
-			(!alTruthy(xacLstatSymlinkP("/private"))) &&
-			(!alTruthy(xacLstatSymlinkP(phys))) &&
-			alTruthy(xacDirP(phys))) {
-			return phys
-		} else {
-			return nil
-		}
-	} else {
-		return nil
-	}
-}
-
-// POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
-// runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %Y %Z %s %f %A), `cm_d` applies a directory mode
-// clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
-// mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
-func xacShPortableFns() string {
-	return "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod -- \"0$1\" \"$2\" 2>/dev/null || chmod -- \"$1\" \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod -- \"$_cm\" \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; "
 }
 
 // Join a candidate binary name onto dir only when dir is an absolute path.
@@ -1458,8 +1404,7 @@ func xacMktempDir(pfx string) XacResult[string] {
 		if ((!(st == nil)) && ((nth(2, st) & 4095) == 448)) {
 			return alCons(true, out)
 		} else {
-			ch0 := sysExec([]any{"chmod", "--", "00700", out}, "")
-			ch := func() any { if (nth(0, ch0) == 0) { return ch0 }; return sysExec([]any{"chmod", "--", "0700", out}, "") }()
+			ch := sysExec([]any{"chmod", "00700", "--", out}, "")
 			if (nth(0, ch) == 0) {
 				return alCons(true, out)
 			} else {
@@ -1899,7 +1844,7 @@ func xacPrintHelp() int64 {
 	print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
+	print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
 	print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
 	print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1907,8 +1852,7 @@ func xacPrintHelp() int64 {
 	print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
 	print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
 	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
-	print("                            default: temp file cleaned up after run)")
+	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
 	print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -2122,22 +2066,12 @@ func xacNonX64TargetP(opts XacOpts) bool {
 	return ((!(tgt == nil)) && (!(alEqual(tgt, "x86-64-linux"))))
 }
 
-// Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
-// link `darwin-tmp-link`).
+// Check whether any object-emission or host-linking output flag is active.
 func xacObjModeP(opts XacOpts) bool {
-	return alOr(
-		(!(alGet(opts, "out-obj") == nil)),
-		func() any {
-			return alOr(
-				alGet(opts, "darwin-tmp-link"),
-				func() any {
-					return ((!(alGet(opts, "link-exe") == nil)) ||
-						(!(alGet(opts, "link-shared") == nil)) ||
-						(!(alGet(opts, "link-staticlib") == nil)))
-				},
-			)
-		},
-	)
+	return ((!(alGet(opts, "out-obj") == nil)) ||
+		(!(alGet(opts, "link-exe") == nil)) ||
+		(!(alGet(opts, "link-shared") == nil)) ||
+		(!(alGet(opts, "link-staticlib") == nil)))
 }
 
 // Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
@@ -2893,7 +2827,7 @@ func xacDoAssemble(dir string, opts XacOpts, emitOk bool, t0 int64) int64 {
 		func() any {
 			prog := bytesConcat(parts)
 			outPath := xacPathJoin(dir, "xa_compiler_all.aln")
-			script := alCat("set -eu; PATH=/usr/bin:/bin; ", xacShPortableFns(), "t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); ", "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod -- 644 \"$t\"; ", "mv_t \"$t\" \"$2\"")
+			script := alCat("set -eu; PATH=/usr/bin:/bin; t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); ", "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; ", "mv -fT -- \"$t\" \"$2\"")
 			run := sysExec([]any{"/bin/sh", "-c", script, "_", dir, outPath}, prog)
 			if (!(alHead(run) == 0)) {
 				return xacErrOpts(opts, "assemble", "failed to publish assembled compiler source", 1, t0)
@@ -2940,9 +2874,9 @@ func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 	} else if (alTruthy(xdgNe) && (!(xacPathSymlinkHit(xdg) == nil))) {
 		return alCons(nil, alCat("Security error: refusing symlinked daemon runtime directory: ", xacPathSymlinkHit(xdg)))
 	} else {
-		shPfx := alCat(xacShPortableFns(), "chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ")
+		shPfx := alCat("chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ")
 		shDef := "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
-		shChk := func() any { if alTruthy(createP) { return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; cm_d 0700 \"$d\" || exit 1; [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") }; return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"") }()
+		shChk := func() any { if alTruthy(createP) { return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") }; return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"") }()
 		ex := func() any {
 			if (d == nil) {
 				return sysExec([]any{"/bin/sh", "-c", alCat(shDef, "; ", shChk)}, "")
@@ -2977,7 +2911,7 @@ func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 // Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 // !caps: !exec
 func xacCheckDaemonSock(ddir string, sock string) string {
-	shCmd := alCat("PATH=/usr/bin:/bin; ", xacShPortableFns(), "if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(st '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1")
+	shCmd := "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1"
 	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", ddir, sock}, "")
 	rc := nth(0, ex)
 	if (rc == 0) {
@@ -3079,7 +3013,7 @@ func xacDaemonClientEndpoint(opts XacOpts, compiler any) XacResult[any] {
 // Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 // !caps: !exec
 func xacReadTrustedPid(pidfile string) string {
-	shCmd := alCat("PATH=/usr/bin:/bin; ", xacShPortableFns(), "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"")
+	shCmd := "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\""
 	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", pidfile}, "")
 	rc := nth(0, ex)
 	raw := xacTrim(nth(1, ex))
@@ -3330,7 +3264,7 @@ func xacAcquireStartLock(lockdir string, tries int64) bool {
 	if (rc == 0) {
 		return true
 	} else if (tries <= 0) {
-		shStale := alCat("PATH=/usr/bin:/bin; ", xacShPortableFns(), "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(st '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null")
+		shStale := "PATH=/usr/bin:/bin; if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(stat -c '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null"
 		ex2 := sysExec([]any{"/bin/sh", "-c", shStale, "_", lockdir}, "")
 		return (nth(0, ex2) == 0)
 	} else {
@@ -3368,16 +3302,7 @@ func xacLaunchDaemon(ddir string, sock string, pidfile string, compiler string, 
 // The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
 // !caps: !exec
 func xacDaemonSocketId(sock string) any {
-	r := sysExec(
-		[]any{
-			"/bin/sh",
-			"-c",
-			alCat("PATH=/usr/bin:/bin; ", xacShPortableFns(), "st '%d:%i:%u:%f' -- \"$1\""),
-			"_",
-			sock,
-		},
-		"",
-	)
+	r := sysExec([]any{"/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock}, "")
 	if (alHead(r) == 0) {
 		return alHead(alTail(r))
 	} else {
@@ -3389,7 +3314,7 @@ func xacDaemonSocketId(sock string) any {
 // bound socket in the kernel table (including a daemon that has bound but not called listen).
 // !caps: !exec
 func xacReapStaleDaemonSock(sock string, socketId string) bool {
-	cmd := alCat("set -eu; PATH=/usr/bin:/bin; ", xacShPortableFns(), "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; ", "[ \"$(st '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; ", "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; ", "while IFS= read -r p; do case \"$p\" in ", "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; ", "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n", "[ \"$(st '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
+	cmd := alCat("set -eu; PATH=/usr/bin:/bin; ", "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; ", "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; ", "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; ", "while IFS= read -r p; do case \"$p\" in ", "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; ", "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n", "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
 	ex := sysExec([]any{"/bin/sh", "-c", cmd, "_", sock, xacTrim(socketId)}, "")
 	return (alHead(ex) == 0)
 }
@@ -3591,7 +3516,7 @@ func xacEnsureGitattributes(attrLine string) []any {
 		[]any{
 			"/bin/sh",
 			"-c",
-			alCat("PATH=/usr/bin:/bin; ", xacShPortableFns(), "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod -- 644 \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }"),
+			"PATH=/usr/bin:/bin; if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then chmod --reference=.gitattributes -- \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv -fT -- \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }",
 			"_",
 			attrLine,
 		},
@@ -3827,65 +3752,6 @@ func xacHostDarwinP() bool {
 	ex := sysExec([]any{"uname", "-s"}, "")
 	s := func() any { if (nth(0, ex) == 0) { return xacTrim(nth(1, ex)) }; return "" }()
 	return alEqual(s, "Darwin")
-}
-
-// Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
-// gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
-// !caps: (!fs-ro !exec !try)
-func xacHostMacosArm64P() bool {
-	return alAnd(
-		xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist"),
-		func() any {
-			return func() any {
-				ex := sysExec([]any{"uname", "-sm"}, "")
-				return ((nth(0, ex) == 0) && alEqual(xacTrim(nth(1, ex)), "Darwin arm64"))
-			}()
-		},
-	)
-}
-
-// True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
-// --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
-// local
-func xacSourceBuildP(opts XacOpts) bool {
-	return (((!(alGet(opts, "file") == nil)) || (!(alGet(opts, "manifest") == nil))) &&
-		(alGet(opts, "help") == nil) &&
-		(xacActiveNonCompileFlag(opts) == nil))
-}
-
-// Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
-// aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
-// without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
-// removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
-// !caps: (!fs-ro !exec !try)
-func xacHostDarwinOpts(opts XacOpts) XacOpts {
-	tgt := alGet(opts, "target")
-	if ((!alTruthy(xacSourceBuildP(opts))) ||
-		(!((tgt == nil) || alEqual(tgt, "aarch64-apple-darwin"))) ||
-		(!alTruthy(xacHostMacosArm64P()))) {
-		return opts
-	} else {
-		o1 := func() any { if (tgt == nil) { return alPut(opts, "target", "aarch64-apple-darwin") }; return opts }()
-		if alTruthy(alGet(o1, "lib")) {
-			return o1
-		} else if ((!(alGet(o1, "bin") == nil)) && (xacOutputModeCount(o1) == 1)) {
-			return alPut(alDel(o1, "bin"), "link-exe", alGet(o1, "bin"))
-		} else if (xacOutputModeCount(o1) == 0) {
-			return alPut(o1, "darwin-tmp-link", true)
-		} else {
-			return o1
-		}
-	}
-}
-
-// Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
-// !caps: (!fs-ro !exec !try)
-func xacHostDarwinResult(r XacResult[any]) XacResult[any] {
-	if alTruthy(alHead(r)) {
-		return alCons(true, xacHostDarwinOpts(alTail(r)))
-	} else {
-		return r
-	}
 }
 
 // Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
@@ -5322,40 +5188,12 @@ func xacPreflightLinkTool(opts XacOpts) XacResult[any] {
 			return alCons(true, ln)
 		}
 	} else {
-		cc := func() any { if alTruthy(xacAppleTargetP(opts)) { return xacFindAppleCc() }; return xacFindHostBin("cc") }()
+		cc := xacFindHostBin("cc")
 		if (cc == nil) {
 			return alCons(nil, alCat("--", mode, " requires host C compiler 'cc' (not found on PATH)"))
 		} else {
 			return alCons(true, cc)
 		}
-	}
-}
-
-// Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
-// `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
-// local
-// !caps: (!fs-ro !exec !try)
-func xacFindAppleCc() any {
-	ev := xacGetenv("CC")
-	hit := func() any {
-		if ((ev == nil) || (alLen(ev) == 0) || alTruthy(xacHasBadPathCtrlP(ev))) {
-			return nil
-		} else if alTruthy(xacAbsPathP(ev)) {
-			if alTruthy(xacJitSafeExecP(ev)) {
-				return ev
-			} else {
-				return nil
-			}
-		} else if (stringFind(ev, "/", 0) >= 0) {
-			return nil
-		} else {
-			return xacFindHostBin(ev)
-		}
-	}()
-	if (hit == nil) {
-		return xacFindHostBin("cc")
-	} else {
-		return hit
 	}
 }
 
@@ -5399,7 +5237,7 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 	} else if (!(alGet(opts, "link-shared") == nil)) {
 		head := func() any {
 			if alTruthy(apple) {
-				return append([]any{tool, "-dynamiclib"}, xacDarwinLinkArchArgs(opts), []any{objPath})
+				return []any{tool, "-dynamiclib", objPath}
 			} else if alTruthy(android) {
 				return []any{tool, "-shared", objPath}
 			} else {
@@ -5413,33 +5251,8 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 			func() any { if alTruthy(android) { return []any{"-llog", "-o", outPath} }; return []any{"-o", outPath} }(),
 		)
 	} else {
-		head := func() any {
-			if alTruthy(apple) {
-				return append([]any{tool}, xacDarwinLinkArchArgs(opts), []any{objPath})
-			} else if alTruthy(android) {
-				return []any{tool, objPath}
-			} else {
-				return []any{tool, objPath, "-pthread"}
-			}
-		}()
-		return append(
-			head,
-			dirArgs,
-			libArgs,
-			[]any{"-o", outPath},
-			func() any { if alTruthy(xacDarwinTargetP(opts)) { return []any{"-lpthread", "-lm"} }; return nil }(),
-		)
-	}
-}
-
-// clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
-// ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
-// local
-func xacDarwinLinkArchArgs(opts XacOpts) XacStrList {
-	if alTruthy(xacDarwinTargetP(opts)) {
-		return []any{"-arch", "arm64", alCat("-mmacosx-version-min=", alMapGetOr(opts, "minos", "14.0"))}
-	} else {
-		panic("non-exhaustive")
+		head := func() any { if (alTruthy(apple) || alTruthy(android)) { return []any{tool, objPath} }; return []any{tool, objPath, "-pthread"} }()
+		return append(head, dirArgs, libArgs, []any{"-o", outPath})
 	}
 }
 
@@ -5467,29 +5280,8 @@ func xacEchoCrossLinkCmd(opts XacOpts, argv XacStrList) any {
 }
 
 // Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
-// A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 // !caps: (!io !fs !exec !try)
 func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
-	if alTruthy(alGet(opts, "darwin-tmp-link")) {
-		return xacLetOkWith(
-			e(xacErrOpts(opts, "compile", e, 1, t0)),
-			dir(xacMktempDir("xa_cli_bin"))(),
-			func() any {
-				rc := xacDoCompileObjAt(alPut(opts, "link-exe", xacPathJoin(dir, "a.out")), compiler, t0)
-				xacRmTempDir(dir)
-				return rc
-			}(),
-		)
-	} else {
-		return xacDoCompileObjAt(opts, compiler, t0)
-	}
-}
-
-// `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
-// Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
-// local
-// !caps: (!io !fs !exec !try)
-func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "compile", e, 1, t0)),
 		linkTool(xacPreflightLinkTool(opts))(),
@@ -5504,27 +5296,8 @@ func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 					return alOr(linkExe, func() any { return alOr(linkShared, func() any { return linkStatic }) })
 				},
 			)
-			tmpLink := (!(alGet(opts, "darwin-tmp-link") == nil))
-			willRun := alAnd(
-				(!(linkExe == nil)),
-				func() any {
-					return alOr(
-						(!(alGet(opts, "run") == nil)),
-						func() any {
-							return alAnd(tmpLink, func() any { return (!(alGet(opts, "acr") == nil)) })
-						},
-					)
-				},
-			)
-			emitOk := func() any {
-				if alTruthy(alGet(opts, "json")) {
-					return (!alTruthy(willRun))
-				} else if alTruthy(tmpLink) {
-					return nil
-				} else {
-					return true
-				}
-			}()
+			willRun := ((!(linkExe == nil)) && (!(alGet(opts, "run") == nil)))
+			emitOk := func() any { if alTruthy(alGet(opts, "json")) { return (!alTruthy(willRun)) }; return true }()
 			return xacLetOkWith(
 				e(xacErrOpts(opts, "compile", e, 1, t0)),
 				tmpDir(xacBuildStagingDir(dest))(),
@@ -5595,7 +5368,7 @@ func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 								xacEmitBuildOk(opts, dest, bname, lerr, t0)
 							}
 							if alTruthy(willRun) {
-								return xacRunBuilt(opts, dest, tmpLink, bname, t0)
+								return xacRunBuilt(opts, dest, nil, bname, t0)
 							} else {
 								return 0
 							}
@@ -6131,9 +5904,8 @@ func xacEnsureBundleCached(xaoDir any, bundleSrc string) XacResult[string] {
 		if (!(shit == nil)) {
 			return alCons(nil, alCat("Security error: refusing symlinked --xao-cache path: ", shit))
 		} else {
-			script := alCat("set -eu; PATH=/usr/bin:/bin; umask 077; ", xacShPortableFns(), "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$2; case $directory in /*) ;; *) exit 1;; esac; chk_pfx \"$directory\"; me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(st %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(st %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(st %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(st %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256_ < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(st %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv_t \"$t\" \"$f\"; fi; printf %s \"$f\"")
-			phys := xacRealpathMissing(xaoDir)
-			ex := func() any { if stringp(phys) { return sysExec([]any{"/bin/sh", "-c", script, "_", xaoDir, phys}, bundleSrc) }; return []any{1, "", ""} }()
+			script := alCat("set -eu; PATH=/usr/bin:/bin; umask 077; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(stat -c %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
+			ex := sysExec([]any{"/bin/sh", "-c", script, "_", xaoDir}, bundleSrc)
 			if (alHead(ex) == 0) {
 				return alCons(true, alHead(alTail(ex)))
 			} else {
@@ -7565,7 +7337,7 @@ func xacMacroCreateDir(dir string, leaf bool) any {
 		[]any{
 			"/bin/sh",
 			"-c",
-			"PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod -- 00700 \"$1\" 2>/dev/null || chmod -- 0700 \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
+			"PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod 00700 -- \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
 			"_",
 			dir,
 			func() any { if alTruthy(leaf) { return "yes" }; return "no" }(),
@@ -7647,38 +7419,21 @@ func xacMacroDigest(src string) string {
 }
 
 // Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
-// GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
 // local
-// !caps: (!fs-ro !exec !try)
+// !caps: !exec
 func xacMacroCompilerSpan(path string, offset int64) any {
-	r := func() any {
-		if alTruthy(xacHostIsMacosP()) {
-			return sysExec(
-				[]any{
-					"/bin/sh",
-					"-c",
-					"PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
-					"_",
-					path,
-					alStr(alWrap((offset + 1))),
-				},
-				"",
-			)
-		} else {
-			return sysExec(
-				[]any{
-					"dd",
-					alCat("if=", path),
-					"bs=4096",
-					"iflag=skip_bytes,fullblock",
-					alCat("skip=", alStr(offset)),
-					"count=1",
-					"status=none",
-				},
-				"",
-			)
-		}
-	}()
+	r := sysExec(
+		[]any{
+			"dd",
+			alCat("if=", path),
+			"bs=4096",
+			"iflag=skip_bytes,fullblock",
+			alCat("skip=", alStr(offset)),
+			"count=1",
+			"status=none",
+		},
+		"",
+	)
 	if ((alHead(r) == 0) && (alLen(nth(1, r)) == 4096)) {
 		return nth(1, r)
 	} else {
@@ -8767,12 +8522,7 @@ func xacWalkAbsSymlinkStack(segs XacStrList, stk XacStrList) any {
 		} else {
 			nextP := func() any { if (stk == nil) { return alCat("/", seg) }; return alCat(alHead(stk), "/", seg) }()
 			if alTruthy(xacLstatSymlinkP(nextP)) {
-				os := func() any { if (stk == nil) { return xacAppleOsSymlinkTarget(nextP) }; return nil }()
-				if (os == nil) {
-					return nextP
-				} else {
-					return xacWalkAbsSymlinkStack(rem, []any{os, "/private"})
-				}
+				return nextP
 			} else {
 				return xacWalkAbsSymlinkStack(rem, alCons(nextP, stk))
 			}
@@ -10578,9 +10328,11 @@ func xacPruneDefName(f any) any {
 	}
 }
 
-// Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-// Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
+// Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+// requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+// type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+// refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+func xacPruneMaybeContractP(f any) bool {
 	after := alTail(alTail(alTail(f)))
 	resTp := xacHdrResultTparamP(alHead(alTail(f)))
 	return alOr(
@@ -10596,7 +10348,7 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 								return alAnd(
 									pairp(alTail(after)),
 									func() any {
-										return xacRetHasRefinementP(alHead(alTail(after)), tmap, resTp)
+										return xacRetHasRefinementP(alHead(alTail(after)), map[any]any{}, resTp)
 									},
 								)
 							},
@@ -10614,62 +10366,37 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 	)
 }
 
-// Check whether a def may carry any contract using no extra user type map.
-func xacPruneMaybeContractP(f any) bool {
-	return xacPruneMaybeContractWith(f, map[any]any{})
-}
-
-// Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-func xacPruneCandidateWith(f any, tmap XacStrIntMap) bool {
-	return ((!(xacPruneDefName(f) == nil)) && (!(alTruthy(xacPruneMaybeContractWith(f, tmap)))))
-}
-
 // Is a module-body form a prunable candidate (a contract-free def)?
 func xacPruneCandidateP(f any) bool {
-	return xacPruneCandidateWith(f, map[any]any{})
-}
-
-// Build the initial type map for a module body by binding the module's own declared types unqualified.
-func xacPruneModTmap(mname string, baseTmap XacStrIntMap, mtyps XacModTypeMap) XacStrIntMap {
-	mt := alGet(mtyps, mname)
-	if (mt == nil) {
-		return baseTmap
-	} else {
-		return xacBindImportedTkeys(mapKeys(mt), mname, nil, true, baseTmap)
-	}
+	return ((!(xacPruneDefName(f) == nil)) && (!alTruthy(xacPruneMaybeContractP(f))))
 }
 
 // Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 // (module ...) forms; roots are every other form (module export lists excluded).
-func xacPruneSplitLoop(forms []any, cands []any, roots []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+func xacPruneSplitLoop(forms []any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (forms == nil) {
 		return alCons(cands, roots)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-			mname := stringDowncase(alStr(alHead(alTail(f))))
-			modT := xacPruneModTmap(mname, baseTmap, mtyps)
-			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots, mname, modT, mtyps)
-			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub), baseTmap, mtyps)
+		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots)
+			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub))
 		} else {
-			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots), baseTmap, mtyps)
+			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots))
 		}
 	}
 }
 
-// Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-func xacPruneSplitBody(body any, cands []any, roots []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+// Classify the forms of one module body for xac-prune-split-loop.
+func xacPruneSplitBody(body any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (!pairp(body)) {
 		return alCons(cands, roots)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, nt, mtyps)
-	} else if alTruthy(xacPruneCandidateWith(alHead(body), tmap)) {
-		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots, mname, tmap, mtyps)
+	} else if alTruthy(xacPruneCandidateP(alHead(body))) {
+		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
-		return xacPruneSplitBody(alTail(body), cands, roots, mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, roots)
 	} else {
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots))
 	}
 }
 
@@ -10727,32 +10454,25 @@ func xacPruneExportSyms(xs any, dropped XacStrSet, acc []any) []any {
 }
 
 // Rewrite one module body, dropping pruned candidate defs and their export entries.
-func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (!pairp(body)) {
 		return reverse(acc)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, nt, mtyps)
-	} else if (alTruthy(xacPruneCandidateWith(alHead(body), tmap)) &&
-		(!(alHas(kept, xacPruneDefName(alHead(body)))))) {
-		return xacPruneBody(alTail(body), kept, dropped, acc, mname, tmap, mtyps)
+	} else if (alTruthy(xacPruneCandidateP(alHead(body))) && (!(alHas(kept, xacPruneDefName(alHead(body)))))) {
+		return xacPruneBody(alTail(body), kept, dropped, acc)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
 		return xacPruneBody(
 			alTail(body),
 			kept,
 			dropped,
 			alCons(alCons(alSym("export"), xacPruneExportSyms(alTail(alHead(body)), dropped, nil)), acc),
-			mname,
-			tmap,
-			mtyps,
 		)
 	} else {
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, tmap, mtyps)
+		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc))
 	}
 }
 
 // Rewrite top-level forms with every module body pruned.
-func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -10761,17 +10481,7 @@ func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any
 			alTail(forms),
 			kept,
 			dropped,
-			alCons(func() any {
-				if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-					mname := stringDowncase(alStr(alHead(alTail(f))))
-					modT := xacPruneModTmap(mname, baseTmap, mtyps)
-					return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil, mname, modT, mtyps)))
-				} else {
-					return f
-				}
-			}(), acc),
-			baseTmap,
-			mtyps,
+			alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil))) }; return f }(), acc),
 		)
 	}
 }
@@ -10789,10 +10499,7 @@ func xacPruneDropped(names []string, kept XacStrSet, acc XacStrSet) XacStrSet {
 
 // Prune a parsed program: returns (cons pruned-forms dropped-count).
 func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
-	st := xacCollectModTdeclsState(forms, nil, map[any]any{}, map[any]any{})
-	baseT := alHead(st)
-	mtyps := alTail(st)
-	sp := xacPruneSplitLoop(forms, nil, nil, baseT, mtyps)
+	sp := xacPruneSplitLoop(forms, nil, nil)
 	cands := alHead(sp)
 	names0 := xacPruneScanSyms(alTail(sp), map[any]any{})
 	kept := xacPruneFix(cands, map[any]any{}, names0)
@@ -10800,7 +10507,7 @@ func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
 	if (mapKeys(dropped) == nil) {
 		return alCons(forms, 0)
 	} else {
-		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil, baseT, mtyps), alLen(mapKeys(dropped)))
+		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil), alLen(mapKeys(dropped)))
 	}
 }
 
@@ -11712,9 +11419,10 @@ func xacVerifyOptCert(leanExe string, optDir string, selfDir string, expectedRw 
 // Fingerprint the verified source with SHA-256 and print the --verify success report in JSON or text format.
 // !caps: (!io !fs !exec)
 func xacEmitVerifyOk(opts XacOpts, path string, source string, contracts int64, theorems int64, optThms int64, leanLines int64, t0 int64) int64 {
-	hashLine := xacMacroDigest(readFile(source))
+	hashRun := sysExec([]any{"/usr/bin/sha256sum"}, readFile(source))
+	hashLine := alHead(alTail(hashRun))
 	ms := xacFormatMs((sysTimeNs() - t0))
-	if (alLen(hashLine) < 64) {
+	if ((!(alHead(hashRun) == 0)) || (alLen(hashLine) < 64)) {
 		return xacErrOpts(opts, "verify", "could not fingerprint checked source", 1, t0)
 	} else {
 		digest := alSub(hashLine, 0, 64)
@@ -12047,9 +11755,10 @@ func xacRunOptForVerifyNative(opts XacOpts, selfDir string, verifyBin string, sr
 // Fingerprint the verified source with SHA-256 and print the --verify-native success report in JSON or text format.
 // !caps: (!io !fs !exec)
 func xacEmitVerifyNativeOk(opts XacOpts, path string, source string, contracts int64, specs int64, laws int64, vcs int64, certs int64, optRw int64, optCerts int64, t0 int64) int64 {
-	hashLine := xacMacroDigest(readFile(source))
+	hashRun := sysExec([]any{"/usr/bin/sha256sum"}, readFile(source))
+	hashLine := alHead(alTail(hashRun))
 	ms := xacFormatMs((sysTimeNs() - t0))
-	if (alLen(hashLine) < 64) {
+	if ((!(alHead(hashRun) == 0)) || (alLen(hashLine) < 64)) {
 		return xacErrOpts(opts, "verify-native", "could not fingerprint checked source", 1, t0)
 	} else {
 		digest := alSub(hashLine, 0, 64)
@@ -13637,7 +13346,7 @@ func xaCliMain() int64 {
 	} else {
 		return xacLetOkWith(
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
-			(opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts0, "args")))),
+			(opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(alGet(opts0, "args")))),
 			func() any {
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
 				preErr := func() any {

@@ -1198,6 +1198,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
                 (void)rt_cublas_set_stream(st, st->cu.stream);
             }
         }
+        /* Synced above: detach its cuBLASLt buffers before the CUstream address can be recycled. */
+        rt_cublaslt_on_stream_free(st, ss->streams[sid]);
         CUresult dr = st->cu.cuStreamDestroy_v2(ss->streams[sid]);
         ss->streams[sid] = NULL;
         ss->stream_used[sid] = false;

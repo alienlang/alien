@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 180 fns, 9 structs | 96 effectful]
-// effects: spawn=7
+// [Alien pure view (go) | 184 fns, 9 structs | 100 effectful]
+// effects: spawn=10
 package acr_http
 
 // Alien semantics helpers used below
@@ -259,7 +259,8 @@ func (TlsStreamCancel) isTlsStreamCmd() {}
 // From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
 // AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
 // TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-// once, at stream start), left by whichever stream wait consumed that notice.
+// once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+// TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
 type TlsStreamAns interface {
 	isTlsStreamAns()
 }
@@ -290,6 +291,21 @@ type TlsStreamGone struct {
 }
 
 func (TlsStreamGone) isTlsStreamAns() {}
+
+type TlsStreamProxyWrite struct {
+	From AlPid[TlsStreamAns]
+	Ok bool
+}
+
+func (TlsStreamProxyWrite) isTlsStreamAns() {}
+
+type TlsStreamProxyFinish struct {
+	From AlPid[TlsStreamAns]
+	Ok bool
+	Conn *tls.Tlsconnection
+}
+
+func (TlsStreamProxyFinish) isTlsStreamAns() {}
 
 // Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 // module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -2559,6 +2575,158 @@ func tlsWriterReap(wpid AlPid[TlsStreamCmd]) bool {
 	}
 }
 
+// Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+// local
+// !caps: !actors
+func tlsProxyReap(proxy AlPid[TlsStreamAns]) bool {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, proxy) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+// local
+// !caps: !actors
+func tlsProxyAwaitExit(wpid AlPid[TlsStreamCmd]) bool {
+	__xar_msg := alRecvTimeout(2000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("exit")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, wpid) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+// so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+// nor the caller's mailbox accumulates state across chunks.
+// local
+// !caps: !actors
+func tlsStreamProxyWrite(wpid AlPid[TlsStreamCmd], caller AlPid[TlsStreamAns], waitMs int64) AlSym {
+	sup.trapExit(true)
+	sup.link(wpid)
+	var pself AlPid[TlsStreamAns] = self()
+	ok := func() any {
+		__xar_msg := alRecvTimeout(waitMs) // recv-match
+		if __xar_msg == nil {
+			send(wpid, TlsStreamCancel{})
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+				from := __xar_v.From
+				_ = from
+				wok := __xar_v.Ok
+				_ = wok
+				if alEqual(from, wpid) {
+					if alTruthy(wok) {
+						return true
+					} else {
+						send(wpid, TlsStreamCancel{})
+						return nil
+					}
+				}
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("exit")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, wpid) {
+					return nil
+				}
+			}
+			return nil
+		}
+	}()
+	sup.unlink(wpid)
+	send(caller, TlsStreamProxyWrite{From: pself, Ok: ok})
+	return alSym("done")
+}
+
+// One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+// waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+// local
+// !caps: !actors
+func tlsStreamProxyFinish(wpid AlPid[TlsStreamCmd], caller AlPid[TlsStreamAns], waitMs int64, cancelOnly bool) AlSym {
+	sup.trapExit(true)
+	sup.link(wpid)
+	var pself AlPid[TlsStreamAns] = self()
+	if alTruthy(cancelOnly) {
+		send(wpid, TlsStreamCancel{})
+		tlsProxyAwaitExit(wpid)
+		sup.unlink(wpid)
+		send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+		return alSym("done")
+	} else {
+		__xar_msg := alRecvTimeout(waitMs) // recv-match
+		if __xar_msg == nil {
+			send(wpid, TlsStreamCancel{})
+			tlsProxyAwaitExit(wpid)
+			sup.unlink(wpid)
+			send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+			return alSym("done")
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(TlsStreamFinishRes); ok {
+				from := __xar_v.From
+				_ = from
+				ok := __xar_v.Ok
+				_ = ok
+				finalConn := __xar_v.Conn
+				_ = finalConn
+				if alEqual(from, wpid) {
+					if (!(finalConn == nil)) {
+						send(wpid, TlsStreamFinishAck{})
+					}
+					tlsProxyAwaitExit(wpid)
+					sup.unlink(wpid)
+					send(caller, TlsStreamProxyFinish{From: pself, Ok: ok, Conn: finalConn})
+					return alSym("done")
+				}
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("exit")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, wpid) {
+					sup.unlink(wpid)
+					send(caller, TlsStreamProxyFinish{From: pself, Ok: nil, Conn: nil})
+					return alSym("done")
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
 // Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
 // Handler framing fields are replaced; an informational status never keeps the connection alive.
 // For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
@@ -2719,48 +2887,76 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 				var me AlPid[TlsStreamAns] = self()
 				wpid := alGet(st, alSym(":tls-writer"))
 				own := (alHas(st, alSym(":tls-starter")) && alEqual(me, alGet(st, alSym(":tls-starter"))))
-				_m := func() any { if alTruthy(own) { return nil }; return monitor(wpid) }()
 				waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
-				send(wpid, TlsStreamWrite{ReplyTo: me, Wire: frame})
-				__xar_msg := alRecvTimeout(waitMs) // recv-match
-				if __xar_msg == nil {
-					send(wpid, TlsStreamCancel{})
-					return nil
+				if alTruthy(own) {
+					send(wpid, TlsStreamWrite{ReplyTo: me, Wire: frame})
+					__xar_msg := alRecvTimeout(waitMs) // recv-match
+					if __xar_msg == nil {
+						send(wpid, TlsStreamCancel{})
+						return nil
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+							from := __xar_v.From
+							_ = from
+							wok := __xar_v.Ok
+							_ = wok
+							if alEqual(from, wpid) {
+								if alTruthy(wok) {
+									return true
+								} else {
+									send(wpid, TlsStreamCancel{})
+									return nil
+								}
+							}
+						}
+						if (alIsPair(__xar_m) &&
+							(alHead(__xar_m) == alSym("down")) &&
+							(alIsPair(alTail(__xar_m)) &&
+								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+							p := alHead(alTail(__xar_m))
+							_ = p
+							if alEqual(p, wpid) {
+								return tlsWriterGone(me, wpid)
+							}
+						}
+						if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
+							w := __xar_v.Writer
+							_ = w
+							if alEqual(w, wpid) {
+								return tlsWriterGone(me, wpid)
+							}
+						}
+						panic("non-exhaustive")
+					}
 				} else {
-					__xar_m := alAt(__xar_msg, 1)
-					if __xar_v, ok := __xar_m.(TlsStreamWriteRes); ok {
+					var proxy AlPid[TlsStreamAns] = spawn(
+						func() any {
+							return tlsStreamProxyWrite(wpid, me, waitMs)
+						},
+						nil,
+					)
+					_m := monitor(proxy)
+					send(wpid, TlsStreamWrite{ReplyTo: proxy, Wire: frame})
+					__xar_msg := alRecv() // recv-match
+					if __xar_v, ok := __xar_msg.(TlsStreamProxyWrite); ok {
 						from := __xar_v.From
 						_ = from
 						wok := __xar_v.Ok
 						_ = wok
-						if alEqual(from, wpid) {
-							if alTruthy(wok) {
-								return true
-							} else {
-								send(wpid, TlsStreamCancel{})
-								return nil
-							}
+						if alEqual(from, proxy) {
+							tlsProxyReap(proxy)
+							return wok
 						}
 					}
-					if (alIsPair(__xar_m) &&
-						(alHead(__xar_m) == alSym("down")) &&
-						(alIsPair(alTail(__xar_m)) &&
-							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-						p := alHead(alTail(__xar_m))
+					if (alIsPair(__xar_msg) &&
+						(alHead(__xar_msg) == alSym("down")) &&
+						(alIsPair(alTail(__xar_msg)) &&
+							(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+						p := alHead(alTail(__xar_msg))
 						_ = p
-						if alEqual(p, wpid) {
-							if alTruthy(own) {
-								return tlsWriterGone(me, wpid)
-							} else {
-								panic("non-exhaustive")
-							}
-						}
-					}
-					if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
-						w := __xar_v.Writer
-						_ = w
-						if (alTruthy(own) && alEqual(w, wpid)) {
-							return tlsWriterGone(me, wpid)
+						if alEqual(p, proxy) {
+							return nil
 						}
 					}
 					panic("non-exhaustive")
@@ -2783,9 +2979,8 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 		var me AlPid[TlsStreamAns] = self()
 		wpid := alGet(st, alSym(":tls-writer"))
 		own := (alHas(st, alSym(":tls-starter")) && alEqual(me, alGet(st, alSym(":tls-starter"))))
-		_m := func() any { if alTruthy(own) { return nil }; return monitor(wpid) }()
 		tmo := alGet(st, alSym(":timeout-ms"))
-		if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+		if (alTruthy(own) && (!(alTruthy(alGet(st, alSym(":ok")))))) {
 			send(wpid, TlsStreamCancel{})
 			tlsWriterReap(wpid)
 			return hrec(
@@ -2796,7 +2991,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 					alSym(":tls-conn"): nil,
 				},
 			)
-		} else {
+		} else if alTruthy(own) {
 			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
 			send(
 				wpid,
@@ -2834,7 +3029,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 								alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
 								alSym(":ok"): ok,
 								alSym(":tls-conn"): finalConn,
-								alSym(":tls-reaped"): own,
+								alSym(":tls-reaped"): true,
 							},
 						)
 					}
@@ -2859,7 +3054,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 				if __xar_v, ok := __xar_m.(TlsStreamGone); ok {
 					w := __xar_v.Writer
 					_ = w
-					if (alTruthy(own) && alEqual(w, wpid)) {
+					if alEqual(w, wpid) {
 						return hrec(
 							map[any]any{
 								alSym(":streamed"): true,
@@ -2872,6 +3067,104 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 				}
 				panic("non-exhaustive")
 			}
+		} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+			var proxy AlPid[TlsStreamAns] = spawn(
+				func() any {
+					return tlsStreamProxyFinish(wpid, me, 0, true)
+				},
+				nil,
+			)
+			_m := monitor(proxy)
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(TlsStreamProxyFinish); ok {
+				from := __xar_v.From
+				_ = from
+				_ok_2 := __xar_v.Ok
+				_ = _ok_2
+				_fc := __xar_v.Conn
+				_ = _fc
+				if alEqual(from, proxy) {
+					tlsProxyReap(proxy)
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, proxy) {
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			panic("non-exhaustive")
+		} else {
+			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
+			var proxy AlPid[TlsStreamAns] = spawn(
+				func() any {
+					return tlsStreamProxyFinish(wpid, me, waitMs, nil)
+				},
+				nil,
+			)
+			_m := monitor(proxy)
+			send(
+				wpid,
+				TlsStreamFinish{ReplyTo: proxy, Wire: func() any { if alTruthy(alGet(st, alSym(":no-body"))) { return "" }; return "0\r\n\r\n" }()},
+			)
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(TlsStreamProxyFinish); ok {
+				from := __xar_v.From
+				_ = from
+				ok := __xar_v.Ok
+				_ = ok
+				finalConn := __xar_v.Conn
+				_ = finalConn
+				if alEqual(from, proxy) {
+					tlsProxyReap(proxy)
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
+							alSym(":ok"): ok,
+							alSym(":tls-conn"): finalConn,
+							alSym(":tls-reaped"): nil,
+						},
+					)
+				}
+			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, proxy) {
+					return hrec(
+						map[any]any{
+							alSym(":streamed"): true,
+							alSym(":keep-alive"): nil,
+							alSym(":ok"): nil,
+							alSym(":tls-conn"): nil,
+						},
+					)
+				}
+			}
+			panic("non-exhaustive")
 		}
 	} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
 		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})

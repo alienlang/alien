@@ -286,14 +286,16 @@
       (cat "model." k)
       k))
 
-  ;; Rebuilds a loaded parameter map using canonical HuggingFace model.* keys.
+  ;; Rebuilds a loaded parameter map using canonical keys, rejecting ambiguous aliases.
   (def- normalize-hf-keys-loop ((ks (list str)) (raw (map str ten/Tensor))
-                                (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+                                (acc (map str ten/Tensor))) -> (pair sym any)
     (if (null ks)
-      acc
+      (cons 'ok acc)
       (let* ((k (car ks))
              (nk (normalize-hf-key k)))
-        (normalize-hf-keys-loop (cdr ks) raw (put acc nk (get raw k))))))
+        (if (has acc nk)
+          (cons 'err (cat "llama-load-hf-safetensors: ambiguous aliases for " nk))
+          (normalize-hf-keys-loop (cdr ks) raw (put acc nk (get raw k)))))))
 
   ;; Materializes any lazy tensors in params to pure Tensors before .safetensors export.
   (def- prepare-save-loop ((ks (list str)) (params (map str ten/Tensor))
@@ -403,23 +405,24 @@
       (if (eq (car loaded) 'err)
         loaded
         (let* ((raw-map (car (cdr loaded)))
-               (norm-map (normalize-hf-keys-loop (map-keys raw-map) raw-map (map)))
-               (v (llamaconfig-vocab-size cfg))
-               (d (llamaconfig-hidden-size cfg))
-               (nl (llamaconfig-n-layers cfg))
-               (base-specs (list (cons "model.embed_tokens.weight" (list v d))
-                                 (cons "model.norm.weight" (list d))))
-               (top-specs (if (or (not (llamaconfig-tie-word-embeddings cfg))
-                                  (has norm-map "lm_head.weight"))
-                            (append base-specs (list (cons "lm_head.weight" (list v d))))
-                            base-specs))
-               (top-res (load-specs-loop norm-map top-specs (map))))
-          (if (eq (car top-res) 'err)
-            top-res
-            (let ((top (if (llamaconfig-tie-word-embeddings cfg)
-                         (del (cdr top-res) "lm_head.weight")
-                         (cdr top-res))))
-              (load-llama-layers-loop cfg norm-map 0 nl top)))))))
+               (norm (normalize-hf-keys-loop (map-keys raw-map) raw-map (map))))
+          (if (eq (car norm) 'err) norm (load-canonical-llama-params cfg (cdr norm)))))))
+
+  ;; Validates the model's top-level tensors before collecting its layers from canonical keys.
+  (def- load-canonical-llama-params ((cfg LlamaConfig) (params (map str ten/Tensor))) -> (pair sym any)
+    (let* ((v (llamaconfig-vocab-size cfg))
+           (d (llamaconfig-hidden-size cfg))
+           (tied (llamaconfig-tie-word-embeddings cfg))
+           (base-specs (list (cons "model.embed_tokens.weight" (list v d))
+                             (cons "model.norm.weight" (list d))))
+           (top-specs (if (or (not tied) (has params "lm_head.weight"))
+                        (append base-specs (list (cons "lm_head.weight" (list v d))))
+                        base-specs))
+           (top-res (load-specs-loop params top-specs (map))))
+      (if (eq (car top-res) 'err)
+        top-res
+        (load-llama-layers-loop cfg params 0 (llamaconfig-n-layers cfg)
+          (if tied (del (cdr top-res) "lm_head.weight") (cdr top-res))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pre-allocated KV-cache helpers

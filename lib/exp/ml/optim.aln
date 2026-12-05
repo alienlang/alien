@@ -14,7 +14,7 @@
   (export SgdState make-sgdstate sgdstate-p sgdstate-step sgdstate-bufs
           AdamState make-adamstate adamstate-p adamstate-step adamstate-m adamstate-v
           sgd-init sgd-step
-          adamw-init adamw-step
+          adamw-init adamw-step adamw-step-error
           cosine-warmup-lr
           global-grad-norm clip-grad-norm-with-total clip-grad-norm)
 
@@ -390,6 +390,7 @@
     (let* ((step (sgdstate-step state)))
       (cond
         ((fx< step 0) (error "sgd-step: step must be non-negative"))
+        ((fx= step 1152921504606846975) (error "sgd-step: step cannot be incremented"))
         ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0)))
          (error "sgd-step: lr must be finite and non-negative"))
         ((not (num/f64-finite-p momentum))
@@ -633,32 +634,35 @@
        (error "tree-map2: non-tensor leaf mismatch"))
       (t (make-adamwalkres p m v cache))))
 
+  ;; Shares AdamW input checks with effectful trainers so they can reject bad steps before allocating or communicating.
+  (def adamw-step-error ((step i64) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (? str)
+    (cond
+      ((fx< step 0) "step must be non-negative")
+      ((fx= step 1152921504606846975) "step cannot be incremented")
+      ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0))) "lr must be finite and non-negative")
+      ((not (and (num/f64-ge beta1 0.0) (f64< beta1 1.0))) "beta1 must be in [0.0, 1.0)")
+      ((not (and (num/f64-ge beta2 0.0) (f64< beta2 1.0))) "beta2 must be in [0.0, 1.0)")
+      ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0))) "eps must be finite and positive")
+      ((not (num/f64-finite-p weight-decay)) "weight-decay must be finite")
+      ((not (num/f64-finite-p (f64* lr weight-decay))) "lr times weight-decay must be finite")
+      (t nil)))
+
   ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
   (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
-    (let* ((step (adamstate-step state)))
-      (cond
-        ((fx< step 0) (error "adamw-step: step must be non-negative"))
-        ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0)))
-         (error "adamw-step: lr must be finite and non-negative"))
-        ((or (f64< beta1 0.0) (not (f64< beta1 1.0)))
-         (error "adamw-step: beta1 must be in [0.0, 1.0)"))
-        ((or (f64< beta2 0.0) (not (f64< beta2 1.0)))
-         (error "adamw-step: beta2 must be in [0.0, 1.0)"))
-        ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
-         (error "adamw-step: eps must be finite and positive"))
-        ((not (num/f64-finite-p weight-decay))
-         (error "adamw-step: weight-decay must be finite"))
-        (t
-         (let* ((step1 (fx+ step 1))
-                (bc1 (f64- 1.0 (mp/pow beta1 (f64 step1))))
-                (bc2 (f64- 1.0 (mp/pow beta2 (f64 step1))))
-                (one-m-b1 (f64- 1.0 beta1))
-                (one-m-b2 (f64- 1.0 beta2))
-                (decay (f64- 1.0 (f64* lr weight-decay)))
-                (sc (make-adamscalars beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay))
-                (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
-           (cons (adamwalkres-p res)
-                 (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res))))))))
+    (let* ((step (adamstate-step state))
+           (why (adamw-step-error step lr beta1 beta2 eps weight-decay)))
+      (if (not (null why))
+        (error (cat "adamw-step: " why))
+        (let* ((step1 (fx+ step 1))
+               (bc1 (f64- 1.0 (mp/pow beta1 (f64 step1))))
+               (bc2 (f64- 1.0 (mp/pow beta2 (f64 step1))))
+               (one-m-b1 (f64- 1.0 beta1))
+               (one-m-b2 (f64- 1.0 beta2))
+               (decay (f64- 1.0 (f64* lr weight-decay)))
+               (sc (make-adamscalars beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay))
+               (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
+          (cons (adamwalkres-p res)
+                (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Learning rate schedule

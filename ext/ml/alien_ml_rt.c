@@ -1131,6 +1131,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     const char *verb = toks[0];
+    /* Fused inference batches use CPU_* frequently. Skip the generic verb chain. */
+    if (strncmp(verb, "CPU_", 4) == 0) {
+        int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+        if (fr != 0) return fr > 0;
+        goto unknown_verb;
+    }
     if (strcmp(verb, "ALLOC") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects 2 args"); return false; }
         RtDtype dt;
@@ -2014,10 +2020,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_op_ew_chain(st, rt_lookup_handle(st, hx), &spec, out_h, errcode, errbuf, errsz);
     }
     /* CR1-W3 end */
-    {
-        int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
-        if (fr != 0) return fr > 0;
-    }
+unknown_verb:
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;

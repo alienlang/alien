@@ -569,6 +569,48 @@ xa_acr_links_routines() ->
         ],
         [
             routine,
+            "rt_acr_pid_alive",
+            [[target_pid_val, val]],
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 32],
+            [
+                'let',
+                [[wp, i64, ['val->i64', target_pid_val]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', wp, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wp, 5]], 0], 248], 72]
+                    ],
+                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_msg_not_pid"]], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [raw_pid, i64, [load, i64, ['i64->ptr', ['-', wp, 5]], 8]],
+                        [dst_node, i64, [shr, raw_pid, 32]],
+                        [dst_local, i64, ['and', raw_pid, 4294967295]],
+                        [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
+                    ],
+                    ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, [true]]],
+                    [
+                        'let',
+                        [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
+                        ['if', ['==', target, 0], [ret, [nil]]],
+                        [
+                            'let',
+                            [[live, i64, ['load-acq', i64, ['i64->ptr', target], 88]]],
+                            ['call-void', "rt_acr_desc_release", target],
+                            [ret, ['if', ['!=', live, 0], [true], [nil]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_trap_exit",
             [[flag_val, val]],
             '->',
@@ -1791,6 +1833,7 @@ xa_acr_links_expected_sigs() ->
         ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], nil],
         ["rt_acr_link", ["val"], ["val"]],
         ["rt_acr_unlink", ["val"], ["val"]],
+        ["rt_acr_pid_alive", ["val"], ["val"]],
         ["rt_acr_trap_exit", ["val"], ["val"]],
         ["rt_acr_exit_signal", ["val", "val"], ["val"]],
         ["rt_acr_propagate_links", ["i64", "i64"], nil],

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 150 fns, 0 structs | 45 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 47 effectful]
 % effects: sys-exec=13, spawn=1
 -module(alien_mod).
 -export([xaf_is_ws/1, xaf_is_nl/1, xaf_scan_left_while/4, xaf_scan_right_while/4, xaf_trim_left/3, xaf_trim_right/3, xaf_trim/1, xaf_contains/2, xaf_trunc/2, xaf_path_join/2, xaf_file_exists_p/1, xaf_executable_p/1, xaf_ms_since/1, xaf_parse_uint_loop/4, xaf_parse_uint/1, xaf_nth_list_or/3, xaf_nth_list/2, xaf_list_len_loop/2, xaf_list_len/1, xaf_filter_fix_vars/3, xaf_rng_next/1, xaf_rng_range/2, xaf_rng_pick_or/3, xaf_rng_pick/2, xaf_int_boundary_pool/0, xaf_small_int_pool/0, xaf_int_cmp_op/1, xaf_fx_cmp_op/1, xaf_int_bin_op/1, xaf_fx_bin_op/1, xaf_fx_bit_op/1, xaf_shift_amt_pool/0, xaf_gen_int_leaf/3, xaf_gen_int_expr/5, xaf_gen_int_prog/1, xaf_gen_ftree/2, xaf_gen_adt_prog/1, xaf_gen_o2_stress_prog_ex/2, xaf_gen_o2_stress_prog/1, xaf_adv_oob_pool/0, xaf_adv_bad_pool/0, xaf_adv_pick_one/2, xaf_adv_gen_list/3, xaf_gen_adv_prog/1, xaf_big_f64_mul_pool/0, xaf_small_coef_pool/0, xaf_str_key_pool_a/0, xaf_str_key_pool_b/0, xaf_str_key_pool_c/0, xaf_int_key_pool_a/0, xaf_int_key_pool_b/0, xaf_gen_jit_stress_prog/1, xaf_gen_wave2_prog/1, xaf_curated_cases/0, xaf_resolve_lean/1, xaf_run_cmd/2, xaf_format_lean_int/1, xaf_find_nl/3, xaf_allowed_axiom_p/1, xaf_check_axioms_csv/3, xaf_verify_oracle_axioms_loop/4, xaf_verify_lean_oracle/5, xaf_verify_ir_case/3, xaf_verify_air_eval_case/5, xaf_make_t_tokens/2, xaf_make_t_list_str/1, xaf_last_elem/1, xaf_find_fuzz_main/1, xaf_adv_expected_output/1, xaf_verify_adv_case/5, xaf_verify_pure_case/5, xaf_run_case/5, xaf_run_curated_loop/6, xaf_gen_by_mode/2, xaf_run_fuzz_loop/8, xaf_jit_t2_sample_p/1, xaf_gen_jit_batch_by_mode/2, xaf_gen_jit_batch_loop/6, xaf_jit_batch_driver_src/0, xaf_parse_batch_out_loop/8, xaf_diff_res_maps/5, xaf_wire_u32/1, xaf_wire_i64/1, xaf_wire_str/1, xaf_wire_fix/1, xaf_wire_dec_u32/2, xaf_wire_sbw_req/1, xaf_wire_dec_sbw_reply/1, xaf_verify_jit_t2_gc64k_loop/4, xaf_take_chunk/3, xaf_build_eval_chunk_src/4, xaf_parse_eval_chunk_out/8, xaf_verify_jit_eval_batched/7, xaf_run_jit_batch/4, xaf_min2/2, xaf_worker_cfg/14, xaf_exec_pool_job/3, xaf_job_meta/1, xaf_pool_worker_loop/3, xaf_pool_worker/16, xaf_spawn_pool_workers/5, xaf_dispatch_init/4, xaf_fail_queued/3, xaf_pool_loop/5, xaf_build_curated_jobs/8, xaf_build_fuzz_jobs/10, xaf_check_pool_cases/3, xaf_run_serial/5, xaf_run_parallel/6, xaf_print_help/0, xaf_last_slash/2, xaf_self_dir/0, xaf_default_path/2, xaf_fill_default/4, xaf_fill_defaults/1, xaf_default_cfg/0, xaf_parse_args_loop/2, xaf_rstrip_nl_loop/2, xaf_rstrip_nl/1, xaf_mktemp_dir/0, xaf_cleanup_and_exit/4, xa_cli_main/0]).
@@ -60,6 +60,15 @@
 
 %% Pure predicate over an ASCII byte code for string scanning helpers.
 -type xafz_byte_pred() :: fun((integer()) -> boolean()).
+
+%% Thread the (seed vid) pair SV through one `xaf-gen-int-expr` call per name in NAMES (each at DEPTH over
+%% VARS with FIX), binding every generated subexpression in order, then bind OUT to the final pair for BODY.
+% @macro
+xafz_m_gen_chain(Sv, Depth, Vars, Fix, Names, Out, Body) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> (['let'] ++ [[[al_car(Out), al_car(Sv)], [al_car(al_cdr(Out)), al_car(al_cdr(Sv))]]] ++ Body);
+        false -> [bind, ['s#', 'v#', al_car(Names)], ['xaf-gen-int-expr', al_car(Sv), Depth, Vars, al_car(al_cdr(Sv)), Fix], (['xafz-m-gen-chain'] ++ [['s#', 'v#']] ++ [Depth] ++ [Vars] ++ [Fix] ++ [al_cdr(Names)] ++ [Out] ++ Body)]
+    end.
 
 %% Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 % -spec xaf_is_ws(integer()) -> boolean().
@@ -339,6 +348,15 @@ end};
         false -> xaf_rng_pick_or(S2, xaf_int_boundary_pool(), "0")
     end.
 
+%% Emit a binary `(op e1 e2)` node whose two operands are generated in order at depth-1, threading the PRNG
+%% seed and fresh-variable counter exactly like a hand-written pair of `xaf-gen-int-expr` binds.
+% local
+% -spec xaf_m_gen_bin_node(integer(), integer(), xafz_var_list(), integer(), boolean(), string()) -> {integer(), integer(), string()}.
+xaf_m_gen_bin_node(Seed, Depth, Vars, Vid, Fix, Op) ->
+    {values, S1, V1, E1} = xaf_gen_int_expr(Seed, al_wrap((Depth - 1)), Vars, Vid, Fix),
+    {values, S2, V2, E2} = xaf_gen_int_expr(S1, al_wrap((Depth - 1)), Vars, V1, Fix),
+    {values, S2, V2, ("(" ++ Op ++ " " ++ E1 ++ " " ++ E2 ++ ")")}.
+
 %% Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
 %% fx* binary/unary ops, and (if ...) of fix61 exprs (never let/let*/cond/case inside fx args).
 %% Recursively synthesize a random integer/fixnum S-expression with arithmetic, div/mod, bitwise, shifts, unary -, cond, case, let, and shadowing let*.
@@ -361,126 +379,133 @@ xaf_gen_int_expr(Seed, Depth, Vars, Vid, FixOnly) ->
                 {values, S3, Vid, Leaf_1};
                 false -> case ((Mode =:= 1) orelse (Mode =:= 2)) of
                     true -> {values, S3_1, OpIdx} = xaf_rng_range(S2_1, 3),
-                    Op = case al_truthy(FixOnly) of
-                        true -> xaf_fx_bin_op(OpIdx);
-                        false -> xaf_int_bin_op(OpIdx)
-                    end,
-                    {values, S4, V2, E1} = xaf_gen_int_expr(S3_1, al_wrap((Depth - 1)), Vars, Vid, FixOnly),
-                    {values, S5, V3, E2} = xaf_gen_int_expr(S4, al_wrap((Depth - 1)), Vars, V2, FixOnly),
-                    {values, S5, V3, ("(" ++ Op ++ " " ++ E1 ++ " " ++ E2 ++ ")")};
+                    xaf_m_gen_bin_node(
+                        S3_1,
+                        Depth,
+                        Vars,
+                        Vid,
+                        FixOnly,
+                        case al_truthy(FixOnly) of
+                            true -> xaf_fx_bin_op(OpIdx);
+                            false -> xaf_int_bin_op(OpIdx)
+                        end
+                    );
                     false -> case (Mode =:= 3) of
                         true -> {values, S3_2, OpIdx_1} = xaf_rng_range(S2_1, 5),
                         Cop = case al_truthy(FixOnly) of
                             true -> xaf_fx_cmp_op(OpIdx_1);
                             false -> xaf_int_cmp_op(OpIdx_1)
                         end,
-                        {values, S4_1, V2_1, C1} = xaf_gen_int_expr(S3_2, al_wrap((Depth - 1)), Vars, Vid, FixOnly),
-                        {values, S5_1, V3_1, C2} = xaf_gen_int_expr(S4_1, al_wrap((Depth - 1)), Vars, V2_1, FixOnly),
-                        {values, S6, V4, T1} = xaf_gen_int_expr(S5_1, al_wrap((Depth - 1)), Vars, V3_1, FixOnly),
-                        {values, S7, V5, T2} = xaf_gen_int_expr(S6, al_wrap((Depth - 1)), Vars, V4, FixOnly),
-                        {values, S7, V5, ("(if (" ++ Cop ++ " " ++ C1 ++ " " ++ C2 ++ ") " ++ T1 ++ " " ++ T2 ++ ")")};
+                        xafz_m_gen_chain(
+                            S3_2(Vid),
+                            al_wrap((Depth - 1)),
+                            Vars,
+                            FixOnly,
+                            c1(c2, t1, t2),
+                            s7(v5),
+                            [{values, s7, v5, ("(if (" ++ Cop ++ " " ++ c1 ++ " " ++ c2 ++ ") " ++ t1 ++ " " ++ t2 ++ ")")}]
+                        );
                         false -> case (Mode =:= 4) of
                             true -> {values, S3_3, OpIdx_2} = xaf_rng_range(S2_1, 3),
-                            Op_1 = xaf_fx_bin_op(OpIdx_2),
-                            {values, S4_2, V2_2, E1_1} = xaf_gen_int_expr(S3_3, al_wrap((Depth - 1)), Vars, Vid, true),
-                            {values, S5_2, V3_2, E2_1} = xaf_gen_int_expr(S4_2, al_wrap((Depth - 1)), Vars, V2_2, true),
-                            {values, S5_2, V3_2, ("(" ++ Op_1 ++ " " ++ E1_1 ++ " " ++ E2_1 ++ ")")};
+                            xaf_m_gen_bin_node(S3_3, Depth, Vars, Vid, true, xaf_fx_bin_op(OpIdx_2));
                             false -> case (Mode =:= 5) of
                                 true -> {values, S3_4, OpIdx_3} = xaf_rng_range(S2_1, 3),
-                                Op_2 = xaf_fx_bit_op(OpIdx_3),
-                                {values, S4_3, V2_3, E1_2} = xaf_gen_int_expr(S3_4, al_wrap((Depth - 1)), Vars, Vid, true),
-                                {values, S5_3, V3_3, E2_2} = xaf_gen_int_expr(S4_3, al_wrap((Depth - 1)), Vars, V2_3, true),
-                                {values, S5_3, V3_3, ("(" ++ Op_2 ++ " " ++ E1_2 ++ " " ++ E2_2 ++ ")")};
+                                xaf_m_gen_bin_node(S3_4, Depth, Vars, Vid, true, xaf_fx_bit_op(OpIdx_3));
                                 false -> case (Mode =:= 6) of
                                     true -> {values, S3_5, ShDir} = xaf_rng_range(S2_1, 2),
-                                    {values, S4_4, DynR} = xaf_rng_range(S3_5, 2),
-                                    Op_3 = case (ShDir =:= 0) of
+                                    {values, S4, DynR} = xaf_rng_range(S3_5, 2),
+                                    Op = case (ShDir =:= 0) of
                                         true -> "fxshl";
                                         false -> "fxshr"
                                     end,
-                                    {values, S5_4, V2_4, E1_3} = xaf_gen_int_expr(S4_4, al_wrap((Depth - 1)), Vars, Vid, true),
+                                    {values, S5, V2, E1} = xaf_gen_int_expr(S4, al_wrap((Depth - 1)), Vars, Vid, true),
                                     case (DynR =:= 0) of
                                         true ->
-                                            {values, S6_1, Amt} = xaf_rng_pick_or(S5_4, xaf_shift_amt_pool(), "0"),
-                                            {values, S6_1, V2_4, ("(" ++ Op_3 ++ " " ++ E1_3 ++ " " ++ Amt ++ ")")};
+                                            {values, S6, Amt} = xaf_rng_pick_or(S5, xaf_shift_amt_pool(), "0"),
+                                            {values, S6, V2, ("(" ++ Op ++ " " ++ E1 ++ " " ++ Amt ++ ")")};
                                         false ->
-                                            {values, S6_2, Leaf_2} = xaf_gen_int_leaf(S5_4, Vars, true),
-                                            {values, S6_2, V2_4, ("(" ++ Op_3 ++ " " ++ E1_3 ++ " (fxand " ++ Leaf_2 ++ " 63))")}
+                                            {values, S6_1, Leaf_2} = xaf_gen_int_leaf(S5, Vars, true),
+                                            {values, S6_1, V2, ("(" ++ Op ++ " " ++ E1 ++ " (fxand " ++ Leaf_2 ++ " 63))")}
                                     end;
                                     false -> case (Mode =:= 7) of
                                         true -> {values, S3_6, DmR} = xaf_rng_range(S2_1, 2),
-                                        Op_4 = case (DmR =:= 0) of
+                                        Op_1 = case (DmR =:= 0) of
                                             true -> "fx/";
                                             false -> "fxmod"
                                         end,
-                                        {values, S4_5, V2_5, E1_4} = xaf_gen_int_expr(S3_6, al_wrap((Depth - 1)), Vars, Vid, true),
-                                        {values, S5_5, Dleaf} = xaf_gen_int_leaf(S4_5, Vars, true),
-                                        {values, S5_5, V2_5, ("(" ++ Op_4 ++ " " ++ E1_4 ++ " (if (fx= " ++ Dleaf ++ " 0) 1 " ++ Dleaf ++ "))")};
+                                        {values, S4_1, V2_1, E1_1} = xaf_gen_int_expr(S3_6, al_wrap((Depth - 1)), Vars, Vid, true),
+                                        {values, S5_1, Dleaf} = xaf_gen_int_leaf(S4_1, Vars, true),
+                                        {values, S5_1, V2_1, ("(" ++ Op_1 ++ " " ++ E1_1 ++ " (if (fx= " ++ Dleaf ++ " 0) 1 " ++ Dleaf ++ "))")};
                                         false -> case (Mode =:= 8) of
-                                            true -> Op_5 = case al_truthy(FixOnly) of
+                                            true -> Op_2 = case al_truthy(FixOnly) of
                                                 true -> "fx-";
                                                 false -> "-"
                                             end,
-                                            {values, S3_7, V2_6, E1_5} = xaf_gen_int_expr(S2_1, al_wrap((Depth - 1)), Vars, Vid, FixOnly),
-                                            {values, S3_7, V2_6, ("(" ++ Op_5 ++ " " ++ E1_5 ++ ")")};
+                                            {values, S3_7, V2_2, E1_2} = xaf_gen_int_expr(S2_1, al_wrap((Depth - 1)), Vars, Vid, FixOnly),
+                                            {values, S3_7, V2_2, ("(" ++ Op_2 ++ " " ++ E1_2 ++ ")")};
                                             false -> case (Mode =:= 9) of
                                                 true -> Dn = ("v" ++ al_str(Vid)),
                                                 Vid1 = al_wrap((Vid + 1)),
                                                 {values, S3_8, DmR_1} = xaf_rng_range(S2_1, 2),
-                                                Op_6 = case (DmR_1 =:= 0) of
+                                                Op_3 = case (DmR_1 =:= 0) of
                                                     true -> "/";
                                                     false -> "mod"
                                                 end,
-                                                {values, S4_6, V2_7, E1_6} = xaf_gen_int_expr(S3_8, al_wrap((Depth - 1)), Vars, Vid1, nil),
-                                                {values, S5_6, V3_4, D1} = xaf_gen_int_expr(S4_6, al_wrap((Depth - 1)), Vars, V2_7, nil),
-                                                {values, S5_6, V3_4, ("(let ((" ++ Dn ++ " " ++ D1 ++ ")) (if (= " ++ Dn ++ " 0) " ++ E1_6 ++ " (" ++ Op_6 ++ " " ++ E1_6 ++ " " ++ Dn ++ ")))")};
+                                                {values, S4_2, V2_3, E1_3} = xaf_gen_int_expr(S3_8, al_wrap((Depth - 1)), Vars, Vid1, nil),
+                                                {values, S5_2, V3, D1} = xaf_gen_int_expr(S4_2, al_wrap((Depth - 1)), Vars, V2_3, nil),
+                                                {values, S5_2, V3, ("(let ((" ++ Dn ++ " " ++ D1 ++ ")) (if (= " ++ Dn ++ " 0) " ++ E1_3 ++ " (" ++ Op_3 ++ " " ++ E1_3 ++ " " ++ Dn ++ ")))")};
                                                 false -> case (Mode =:= 10) of
                                                     true -> Cd = case (Depth > 1) of
                                                         true -> al_wrap((Depth - 2));
                                                         false -> 0
                                                     end,
                                                     {values, S3_9, Op1} = xaf_rng_range(S2_1, 5),
-                                                    {values, S4_7, Op2} = xaf_rng_range(S3_9, 5),
-                                                    {values, S5_7, V2_8, C1_1} = xaf_gen_int_expr(S4_7, Cd, Vars, Vid, nil),
-                                                    {values, S6_3, V3_5, C2_1} = xaf_gen_int_expr(S5_7, Cd, Vars, V2_8, nil),
-                                                    {values, S7_1, V4_1, T1_1} = xaf_gen_int_expr(S6_3, Cd, Vars, V3_5, nil),
-                                                    {values, S8, V5_1, C3} = xaf_gen_int_expr(S7_1, Cd, Vars, V4_1, nil),
-                                                    {values, S9, V6, C4} = xaf_gen_int_expr(S8, Cd, Vars, V5_1, nil),
-                                                    {values, S10, V7, T2_1} = xaf_gen_int_expr(S9, Cd, Vars, V6, nil),
-                                                    {values, S11, V8, T3} = xaf_gen_int_expr(S10, Cd, Vars, V7, nil),
-                                                    {values, S11, V8, ("(cond ((" ++ xaf_int_cmp_op(Op1) ++ " " ++ C1_1 ++ " " ++ C2_1 ++ ") " ++ T1_1 ++ ") " ++ "((" ++ xaf_int_cmp_op(Op2) ++ " " ++ C3 ++ " " ++ C4 ++ ") " ++ T2_1 ++ ") " ++ "(t " ++ T3 ++ "))")};
+                                                    {values, S4_3, Op2} = xaf_rng_range(S3_9, 5),
+                                                    xafz_m_gen_chain(
+                                                        S4_3(Vid),
+                                                        Cd,
+                                                        Vars,
+                                                        nil,
+                                                        c1(c2, t1, c3, c4, t2, t3),
+                                                        s11(v8),
+                                                        [{values, s11, v8, ("(cond ((" ++ xaf_int_cmp_op(Op1) ++ " " ++ c1 ++ " " ++ c2 ++ ") " ++ t1 ++ ") " ++ "((" ++ xaf_int_cmp_op(Op2) ++ " " ++ c3 ++ " " ++ c4 ++ ") " ++ t2 ++ ") " ++ "(t " ++ t3 ++ "))")}]
+                                                    );
                                                     false -> case (Mode =:= 11) of
                                                         true -> Cd_1 = case (Depth > 1) of
                                                             true -> al_wrap((Depth - 2));
                                                             false -> 0
                                                         end,
-                                                        {values, S3_10, V2_9, Sc} = xaf_gen_int_expr(S2_1, Cd_1, Vars, Vid, true),
-                                                        {values, S4_8, V3_6, B0} = xaf_gen_int_expr(S3_10, Cd_1, Vars, V2_9, nil),
-                                                        {values, S5_8, V4_2, B1} = xaf_gen_int_expr(S4_8, Cd_1, Vars, V3_6, nil),
-                                                        {values, S6_4, V5_2, B2} = xaf_gen_int_expr(S5_8, Cd_1, Vars, V4_2, nil),
-                                                        {values, S7_2, V6_1, B3} = xaf_gen_int_expr(S6_4, Cd_1, Vars, V5_2, nil),
-                                                        {values, S7_2, V6_1, ("(case (fxand " ++ Sc ++ " 3) (0 " ++ B0 ++ ") (1 " ++ B1 ++ ") (2 " ++ B2 ++ ") (else " ++ B3 ++ "))")};
+                                                        {values, S3_10, V2_4, Sc} = xaf_gen_int_expr(S2_1, Cd_1, Vars, Vid, true),
+                                                        xafz_m_gen_chain(
+                                                            S3_10(V2_4),
+                                                            Cd_1,
+                                                            Vars,
+                                                            nil,
+                                                            b0(b1, b2, b3),
+                                                            s7(v6),
+                                                            [{values, s7, v6, ("(case (fxand " ++ Sc ++ " 3) (0 " ++ b0 ++ ") (1 " ++ b1 ++ ") (2 " ++ b2 ++ ") (else " ++ b3 ++ "))")}]
+                                                        );
                                                         false -> {values, S3_11, Kind} = xaf_rng_range(S2_1, 2),
                                                         case (Kind =:= 0) of
                                                             true ->
                                                                 N1 = ("v" ++ al_str(Vid)),
                                                                 N2 = ("v" ++ al_str(al_wrap((Vid + 1)))),
                                                                 Vid2 = al_wrap((Vid + 2)),
-                                                                {values, S4_9, F1r} = xaf_rng_range(S3_11, 2),
-                                                                {values, S5_9, F2r} = xaf_rng_range(S4_9, 2),
+                                                                {values, S4_4, F1r} = xaf_rng_range(S3_11, 2),
+                                                                {values, S5_3, F2r} = xaf_rng_range(S4_4, 2),
                                                                 F1 = (F1r =:= 0),
                                                                 F2 = (F2r =:= 0),
-                                                                {values, S6_5, V3_7, E1_7} = xaf_gen_int_expr(S5_9, al_wrap((Depth - 1)), Vars, Vid2, F1),
-                                                                {values, S7_3, V4_3, E2_3} = xaf_gen_int_expr(S6_5, al_wrap((Depth - 1)), Vars, V3_7, F2),
+                                                                {values, S6_2, V3_1, E1_4} = xaf_gen_int_expr(S5_3, al_wrap((Depth - 1)), Vars, Vid2, F1),
+                                                                {values, S7, V4, E2} = xaf_gen_int_expr(S6_2, al_wrap((Depth - 1)), Vars, V3_1, F2),
                                                                 Vars2 = [al_cons(N1, F1) | al_cons(al_cons(N2, F2), Vars)],
-                                                                {values, S8_1, V5_3, Bd} = xaf_gen_int_expr(S7_3, al_wrap((Depth - 1)), Vars2, V4_3, nil),
-                                                                {values, S8_1, V5_3, ("(let ((" ++ N1 ++ " " ++ E1_7 ++ ") (" ++ N2 ++ " " ++ E2_3 ++ ")) " ++ Bd ++ ")")};
+                                                                {values, S8, V5, Bd} = xaf_gen_int_expr(S7, al_wrap((Depth - 1)), Vars2, V4, nil),
+                                                                {values, S8, V5, ("(let ((" ++ N1 ++ " " ++ E1_4 ++ ") (" ++ N2 ++ " " ++ E2 ++ ")) " ++ Bd ++ ")")};
                                                             false ->
                                                                 N1_1 = ("v" ++ al_str(Vid)),
                                                                 Vid1_1 = al_wrap((Vid + 1)),
-                                                                {values, S4_10, ShR} = xaf_rng_range(S3_11, 3),
-                                                                {values, S5_10, F1r_1} = xaf_rng_range(S4_10, 2),
-                                                                {values, S6_6, F2r_1} = xaf_rng_range(S5_10, 2),
+                                                                {values, S4_5, ShR} = xaf_rng_range(S3_11, 3),
+                                                                {values, S5_4, F1r_1} = xaf_rng_range(S4_5, 2),
+                                                                {values, S6_3, F2r_1} = xaf_rng_range(S5_4, 2),
                                                                 F1_1 = (F1r_1 =:= 0),
                                                                 F2_1 = (F2r_1 =:= 0),
                                                                 Shad = ((ShR =:= 0) andalso (not (Vars =:= nil orelse Vars =:= []))),
@@ -492,12 +517,12 @@ xaf_gen_int_expr(Seed, Depth, Vars, Vid, FixOnly) ->
                                                                     true -> Vid1_1;
                                                                     false -> al_wrap((Vid1_1 + 1))
                                                                 end,
-                                                                {values, S7_4, V3_8, E1_8} = xaf_gen_int_expr(S6_6, al_wrap((Depth - 1)), Vars, Vid2_1, F1_1),
+                                                                {values, S7_1, V3_2, E1_5} = xaf_gen_int_expr(S6_3, al_wrap((Depth - 1)), Vars, Vid2_1, F1_1),
                                                                 Vars1 = al_cons(al_cons(N1_1, F1_1), Vars),
-                                                                {values, S8_2, V4_4, E2_4} = xaf_gen_int_expr(S7_4, al_wrap((Depth - 1)), Vars1, V3_8, F2_1),
+                                                                {values, S8_1, V4_1, E2_1} = xaf_gen_int_expr(S7_1, al_wrap((Depth - 1)), Vars1, V3_2, F2_1),
                                                                 Vars2_1 = al_cons(al_cons(N2_1, F2_1), Vars1),
-                                                                {values, S9_1, V5_4, Bd_1} = xaf_gen_int_expr(S8_2, al_wrap((Depth - 1)), Vars2_1, V4_4, nil),
-                                                                {values, S9_1, V5_4, ("(let* ((" ++ N1_1 ++ " " ++ E1_8 ++ ") (" ++ N2_1 ++ " " ++ E2_4 ++ ")) " ++ Bd_1 ++ ")")}
+                                                                {values, S9, V5_1, Bd_1} = xaf_gen_int_expr(S8_1, al_wrap((Depth - 1)), Vars2_1, V4_1, nil),
+                                                                {values, S9, V5_1, ("(let* ((" ++ N1_1 ++ " " ++ E1_5 ++ ") (" ++ N2_1 ++ " " ++ E2_1 ++ ")) " ++ Bd_1 ++ ")")}
                                                         end
                                                     end
                                                 end
@@ -1922,6 +1947,98 @@ xaf_adv_expected_output(Src) ->
             end
     end.
 
+%% Compile a case at -O1 (C-O1) and -O2 (C-O2), then run -O1, -O2 and -O2 under GC64K, returning
+%% (values err-or-nil o1-out o2-out gc64k-out) with trimmed outputs; the first failing step's diagnostic wins.
+% local
+% !caps: !exec
+% -spec xaf_m_build_run3(xafz_cfg(), string(), string(), string(), string(), string()) -> {string() | nil, string(), string(), string()}.
+xaf_m_build_run3(Cfg, Td, CaseId, Lp, CO1, CO2) ->
+    Comp = maps:get("compiler", Cfg, nil),
+    Bp1 = xaf_path_join(Td, (CaseId ++ "_o1")),
+    Bp2 = xaf_path_join(Td, (CaseId ++ "_o2")),
+    {values, OkC1, MC1} = xaf_run_cmd(
+        [Comp, "--call", CO1, "--aln-file-arg", Lp, "--out-elf", Bp1],
+        (CaseId ++ " compile -O1")
+    ),
+    case (OkC1 =:= nil orelse OkC1 =:= []) of
+        true -> {values, MC1, "", "", ""};
+        false ->
+            {values, OkC2, MC2} = xaf_run_cmd(
+                [Comp, "--call", CO2, "--aln-file-arg", Lp, "--out-elf", Bp2],
+                (CaseId ++ " compile -O2")
+            ),
+            case (OkC2 =:= nil orelse OkC2 =:= []) of
+                true -> {values, MC2, "", "", ""};
+                false ->
+                    {values, Ok1, Out1} = xaf_run_cmd([Bp1, "--call", "fuzz-main"], (CaseId ++ " run -O1")),
+                    case (Ok1 =:= nil orelse Ok1 =:= []) of
+                        true -> {values, Out1, "", "", ""};
+                        false ->
+                            {values, Ok2, Out2} = xaf_run_cmd([Bp2, "--call", "fuzz-main"], (CaseId ++ " run -O2")),
+                            case (Ok2 =:= nil orelse Ok2 =:= []) of
+                                true -> {values, Out2, "", "", ""};
+                                false ->
+                                    {values, Okg, Outg} = xaf_run_cmd([Bp2, "--gc-size", "65536", "--call", "fuzz-main"], (CaseId ++ " run GC64K")),
+                                    case (Okg =:= nil orelse Okg =:= []) of
+                                        true -> {values, Outg, "", "", ""};
+                                        false -> {values, nil, xaf_trim(Out1), xaf_trim(Out2), xaf_trim(Outg)}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
+%% first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
+% local
+% !caps: (!fs-ro !exec)
+% -spec xaf_m_opt_eval_check(xafz_cfg(), string(), string(), string(), string(), string(), string(), string()) -> string() | nil.
+xaf_m_opt_eval_check(Cfg, Td, CaseId, Lp, CO2, Want, OptPfx, EvalPfx) ->
+    Comp = maps:get("compiler", Cfg, nil),
+    EvalBin = maps:get("eval", Cfg, nil),
+    OptBin = maps:get("opt", Cfg, nil),
+    LpOpt = xaf_path_join(Td, (CaseId ++ "_opt.aln")),
+    BpOpt = xaf_path_join(Td, (CaseId ++ "_opt_o2")),
+    EOpt = case (not al_truthy(xaf_executable_p(OptBin))) of
+        true -> (CaseId ++ " alien-opt binary not executable: " ++ OptBin);
+        false ->
+            {values, Oko, Mo} = xaf_run_cmd([OptBin, "--file", Lp, "--out", LpOpt], (CaseId ++ " alien-opt")),
+            case (Oko =:= nil orelse Oko =:= []) of
+                true -> Mo;
+                false ->
+                    {values, Okco, Mco} = xaf_run_cmd(
+                        [Comp, "--call", CO2, "--aln-file-arg", LpOpt, "--out-elf", BpOpt],
+                        (CaseId ++ " compile opt-O2")
+                    ),
+                    case (Okco =:= nil orelse Okco =:= []) of
+                        true -> Mco;
+                        false ->
+                            {values, Okro, Outo} = xaf_run_cmd([BpOpt, "--call", "fuzz-main"], (CaseId ++ " run opt-O2")),
+                            case (Okro =:= nil orelse Okro =:= []) of
+                                true -> Outo;
+                                false -> case (xaf_trim(Outo) =:= Want) of
+                                    true -> nil;
+                                    false -> (CaseId ++ OptPfx ++ Want ++ " OPT=" ++ xaf_trim(Outo))
+                                end
+                            end
+                    end
+            end
+    end,
+    case (not (EOpt =:= nil orelse EOpt =:= [])) of
+        true -> EOpt;
+        false -> case (not al_truthy(xaf_executable_p(EvalBin))) of
+            true -> (CaseId ++ " alien-eval binary not executable: " ++ EvalBin);
+            false -> {values, Okev, Outev} = xaf_run_cmd([EvalBin, "--eval-file", Lp, "--call", "fuzz-main"], (CaseId ++ " alien-eval")),
+            case (Okev =:= nil orelse Okev =:= []) of
+                true -> Outev;
+                false -> case (xaf_trim(Outev) =:= Want) of
+                    true -> nil;
+                    false -> (CaseId ++ EvalPfx ++ Want ++ " EVAL=" ++ xaf_trim(Outev))
+                end
+            end
+        end
+    end.
+
 %% Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
 % !caps: (!fs !exec)
 % -spec xaf_verify_adv_case(xafz_cfg(), string(), string(), string(), string()) -> string() | nil.
@@ -1931,100 +2048,33 @@ xaf_verify_adv_case(Cfg, Td, CaseId, Lp, Src) ->
         true -> (CaseId ++ " " ++ al_cdr(ExpRes));
         false ->
             Exp = al_cdr(ExpRes),
-            Comp = maps:get("compiler", Cfg, nil),
-            EvalBin = maps:get("eval", Cfg, nil),
-            OptBin = maps:get("opt", Cfg, nil),
-            Bp1 = xaf_path_join(Td, (CaseId ++ "_o1")),
-            Bp2 = xaf_path_join(Td, (CaseId ++ "_o2")),
-            LpOpt = xaf_path_join(Td, (CaseId ++ "_opt.aln")),
-            BpOpt = xaf_path_join(Td, (CaseId ++ "_opt_o2")),
-            {values, OkC1, MC1} = xaf_run_cmd(
-                [Comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", Lp, "--out-elf", Bp1],
-                (CaseId ++ " compile -O1")
-            ),
-            case (OkC1 =:= nil orelse OkC1 =:= []) of
-                true -> MC1;
-                false ->
-                    {values, OkC2, MC2} = xaf_run_cmd(
-                        [Comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", Lp, "--out-elf", Bp2],
-                        (CaseId ++ " compile -O2")
-                    ),
-                    case (OkC2 =:= nil orelse OkC2 =:= []) of
-                        true -> MC2;
-                        false ->
-                            {values, Ok1, Out1} = xaf_run_cmd([Bp1, "--call", "fuzz-main"], (CaseId ++ " run -O1")),
-                            case (Ok1 =:= nil orelse Ok1 =:= []) of
-                                true -> Out1;
-                                false ->
-                                    {values, Ok2, Out2} = xaf_run_cmd([Bp2, "--call", "fuzz-main"], (CaseId ++ " run -O2")),
-                                    case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                        true -> Out2;
-                                        false ->
-                                            {values, Okg, Outg} = xaf_run_cmd([Bp2, "--gc-size", "65536", "--call", "fuzz-main"], (CaseId ++ " run GC64K")),
-                                            case (Okg =:= nil orelse Okg =:= []) of
-                                                true -> Outg;
-                                                false ->
-                                                    S1 = xaf_trim(Out1),
-                                                    S2 = xaf_trim(Out2),
-                                                    Sg = xaf_trim(Outg),
-                                                    case (not (S1 =:= Exp)) of
-                                                        true -> (CaseId ++ " adv -O1 oracle mismatch: expected=" ++ Exp ++ " got=" ++ S1);
-                                                        false -> case (not (S2 =:= Exp)) of
-                                                            true -> (CaseId ++ " adv -O2 oracle mismatch: expected=" ++ Exp ++ " got=" ++ S2);
-                                                            false -> case (not (Sg =:= Exp)) of
-                                                                true -> (CaseId ++ " adv GC64K oracle mismatch: expected=" ++ Exp ++ " got=" ++ Sg);
-                                                                false -> EOpt = case (not al_truthy(xaf_executable_p(OptBin))) of
-                                                                    true -> (CaseId ++ " alien-opt binary not executable: " ++ OptBin);
-                                                                    false ->
-                                                                        {values, Oko, Mo} = xaf_run_cmd([OptBin, "--file", Lp, "--out", LpOpt], (CaseId ++ " alien-opt")),
-                                                                        case (Oko =:= nil orelse Oko =:= []) of
-                                                                            true -> Mo;
-                                                                            false ->
-                                                                                {values, Okco, Mco} = xaf_run_cmd(
-                                                                                    [Comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", LpOpt, "--out-elf", BpOpt],
-                                                                                    (CaseId ++ " compile opt-O2")
-                                                                                ),
-                                                                                case (Okco =:= nil orelse Okco =:= []) of
-                                                                                    true -> Mco;
-                                                                                    false ->
-                                                                                        {values, Okro, Outo} = xaf_run_cmd([BpOpt, "--call", "fuzz-main"], (CaseId ++ " run opt-O2")),
-                                                                                        case (Okro =:= nil orelse Okro =:= []) of
-                                                                                            true -> Outo;
-                                                                                            false -> case (xaf_trim(Outo) =:= Exp) of
-                                                                                                true -> nil;
-                                                                                                false -> (CaseId ++ " adv OPT-O2 mismatch: expected=" ++ Exp ++ " OPT=" ++ xaf_trim(Outo))
-                                                                                            end
-                                                                                        end
-                                                                                end
-                                                                        end
-                                                                end,
-                                                                case (not (EOpt =:= nil orelse EOpt =:= [])) of
-                                                                    true -> EOpt;
-                                                                    false ->
-                                                                        EEv = case (not al_truthy(xaf_executable_p(EvalBin))) of
-                                                                            true -> (CaseId ++ " alien-eval binary not executable: " ++ EvalBin);
-                                                                            false ->
-                                                                                {values, Okev, Outev} = xaf_run_cmd([EvalBin, "--eval-file", Lp, "--call", "fuzz-main"], (CaseId ++ " alien-eval")),
-                                                                                case (Okev =:= nil orelse Okev =:= []) of
-                                                                                    true -> Outev;
-                                                                                    false -> case (xaf_trim(Outev) =:= Exp) of
-                                                                                        true -> nil;
-                                                                                        false -> (CaseId ++ " adv eval mismatch: expected=" ++ Exp ++ " EVAL=" ++ xaf_trim(Outev))
-                                                                                    end
-                                                                                end
-                                                                        end,
-                                                                        case (not (EEv =:= nil orelse EEv =:= [])) of
-                                                                            true -> EEv;
-                                                                            false -> xaf_verify_ir_case(Cfg, CaseId, Lp)
-                                                                        end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                            end
-                                    end
+            CO2 = "xa-compile-air-m4b-elf-o2",
+            {values, Err, S1, S2, Sg} = xaf_m_build_run3(Cfg, Td, CaseId, Lp, "xa-compile-air-m4b-elf-packed", CO2),
+            case (not (Err =:= nil orelse Err =:= [])) of
+                true -> Err;
+                false -> case (not (S1 =:= Exp)) of
+                    true -> (CaseId ++ " adv -O1 oracle mismatch: expected=" ++ Exp ++ " got=" ++ S1);
+                    false -> case (not (S2 =:= Exp)) of
+                        true -> (CaseId ++ " adv -O2 oracle mismatch: expected=" ++ Exp ++ " got=" ++ S2);
+                        false -> case (not (Sg =:= Exp)) of
+                            true -> (CaseId ++ " adv GC64K oracle mismatch: expected=" ++ Exp ++ " got=" ++ Sg);
+                            false -> EOe = xaf_m_opt_eval_check(
+                                Cfg,
+                                Td,
+                                CaseId,
+                                Lp,
+                                CO2,
+                                Exp,
+                                " adv OPT-O2 mismatch: expected=",
+                                " adv eval mismatch: expected="
+                            ),
+                            case (not (EOe =:= nil orelse EOe =:= [])) of
+                                true -> EOe;
+                                false -> xaf_verify_ir_case(Cfg, CaseId, Lp)
                             end
+                        end
                     end
+                end
             end
     end.
 
@@ -2034,9 +2084,6 @@ xaf_verify_adv_case(Cfg, Td, CaseId, Lp, Src) ->
 % !caps: (!fs !exec !try)
 % -spec xaf_verify_pure_case_ex(xafz_cfg(), string(), string(), integer(), string()) -> {string() | nil, string()}.
 xaf_verify_pure_case_ex(Cfg, Td, CaseId, Mode, Lp) ->
-    Comp = maps:get("compiler", Cfg, nil),
-    EvalBin = maps:get("eval", Cfg, nil),
-    OptBin = maps:get("opt", Cfg, nil),
     CO1 = case (Mode =:= 5) of
         true -> "xa-compile-air-m4b-elf-contracts";
         false -> "xa-compile-air-m4b-elf-packed"
@@ -2045,118 +2092,44 @@ xaf_verify_pure_case_ex(Cfg, Td, CaseId, Mode, Lp) ->
         true -> "xa-compile-air-m4b-elf-contracts-o2";
         false -> "xa-compile-air-m4b-elf-o2"
     end,
-    Bp1 = xaf_path_join(Td, (CaseId ++ "_o1")),
-    Bp2 = xaf_path_join(Td, (CaseId ++ "_o2")),
-    LpOpt = xaf_path_join(Td, (CaseId ++ "_opt.aln")),
-    BpOpt = xaf_path_join(Td, (CaseId ++ "_opt_o2")),
-    {values, OkC1, MC1} = xaf_run_cmd(
-        [Comp, "--call", CO1, "--aln-file-arg", Lp, "--out-elf", Bp1],
-        (CaseId ++ " compile -O1")
-    ),
-    case (OkC1 =:= nil orelse OkC1 =:= []) of
-        true -> {values, MC1, ""};
-        false ->
-            {values, OkC2, MC2} = xaf_run_cmd(
-                [Comp, "--call", CO2, "--aln-file-arg", Lp, "--out-elf", Bp2],
-                (CaseId ++ " compile -O2")
-            ),
-            case (OkC2 =:= nil orelse OkC2 =:= []) of
-                true -> {values, MC2, ""};
-                false ->
-                    {values, Ok1, Out1} = xaf_run_cmd([Bp1, "--call", "fuzz-main"], (CaseId ++ " run -O1")),
-                    case (Ok1 =:= nil orelse Ok1 =:= []) of
-                        true -> {values, Out1, ""};
-                        false ->
-                            {values, Ok2, Out2} = xaf_run_cmd([Bp2, "--call", "fuzz-main"], (CaseId ++ " run -O2")),
-                            case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                true -> {values, Out2, ""};
-                                false ->
-                                    {values, Okg, Outg} = xaf_run_cmd([Bp2, "--gc-size", "65536", "--call", "fuzz-main"], (CaseId ++ " run GC64K")),
-                                    case (Okg =:= nil orelse Okg =:= []) of
-                                        true -> {values, Outg, ""};
-                                        false ->
-                                            S1 = xaf_trim(Out1),
-                                            S2 = xaf_trim(Out2),
-                                            Sg = xaf_trim(Outg),
-                                            case (not (S1 =:= S2)) of
-                                                true -> {values, (CaseId ++ " -O1 vs -O2 mismatch: O1=" ++ S1 ++ " O2=" ++ S2), ""};
-                                                false -> case (not (S1 =:= Sg)) of
-                                                    true -> {values, (CaseId ++ " -O2 vs GC64K mismatch: O2=" ++ S2 ++ " GC=" ++ Sg), ""};
-                                                    false -> EOpt = case (not al_truthy(xaf_executable_p(OptBin))) of
-                                                        true -> (CaseId ++ " alien-opt binary not executable: " ++ OptBin);
-                                                        false ->
-                                                            {values, Oko, Mo} = xaf_run_cmd([OptBin, "--file", Lp, "--out", LpOpt], (CaseId ++ " alien-opt")),
-                                                            case (Oko =:= nil orelse Oko =:= []) of
-                                                                true -> Mo;
-                                                                false ->
-                                                                    {values, Okco, Mco} = xaf_run_cmd(
-                                                                        [Comp, "--call", CO2, "--aln-file-arg", LpOpt, "--out-elf", BpOpt],
-                                                                        (CaseId ++ " compile opt-O2")
-                                                                    ),
-                                                                    case (Okco =:= nil orelse Okco =:= []) of
-                                                                        true -> Mco;
-                                                                        false ->
-                                                                            {values, Okro, Outo} = xaf_run_cmd([BpOpt, "--call", "fuzz-main"], (CaseId ++ " run opt-O2")),
-                                                                            case (Okro =:= nil orelse Okro =:= []) of
-                                                                                true -> Outo;
-                                                                                false -> case (xaf_trim(Outo) =:= S1) of
-                                                                                    true -> nil;
-                                                                                    false -> (CaseId ++ " OPT-O2 mismatch: O1=" ++ S1 ++ " OPT=" ++ xaf_trim(Outo))
-                                                                                end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end,
-                                                    case (not (EOpt =:= nil orelse EOpt =:= [])) of
-                                                        true -> {values, EOpt, ""};
-                                                        false ->
-                                                            EEv = case (not al_truthy(xaf_executable_p(EvalBin))) of
-                                                                true -> (CaseId ++ " alien-eval binary not executable: " ++ EvalBin);
-                                                                false ->
-                                                                    {values, Okev, Outev} = xaf_run_cmd([EvalBin, "--eval-file", Lp, "--call", "fuzz-main"], (CaseId ++ " alien-eval")),
-                                                                    case (Okev =:= nil orelse Okev =:= []) of
-                                                                        true -> Outev;
-                                                                        false -> case (xaf_trim(Outev) =:= S1) of
-                                                                            true -> nil;
-                                                                            false -> (CaseId ++ " eval mismatch: O1=" ++ S1 ++ " EVAL=" ++ xaf_trim(Outev))
-                                                                        end
-                                                                    end
-                                                            end,
-                                                            case (not (EEv =:= nil orelse EEv =:= [])) of
-                                                                true -> {values, EEv, ""};
-                                                                false ->
-                                                                    EAir = case ((Mode =:= 0) orelse (Mode =:= 1)) of
-                                                                        true -> xaf_verify_air_eval_case(Cfg, Td, CaseId, Lp, S1);
-                                                                        false -> nil
-                                                                    end,
-                                                                    case (not (EAir =:= nil orelse EAir =:= [])) of
-                                                                        true -> {values, EAir, ""};
-                                                                        false ->
-                                                                            EIr = xaf_verify_ir_case(Cfg, CaseId, Lp),
-                                                                            case (not (EIr =:= nil orelse EIr =:= [])) of
-                                                                                true -> {values, EIr, ""};
-                                                                                false -> case (al_truthy(maps:get("lean-oracle", Cfg, nil)) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
-                                                                                    true -> case al_truthy(al_map_get_or(Cfg, "defer-lean", nil)) of
-                                                                                        true ->
-                                                                                            EEx = xaf_lean_extract_case(maps:get("lean", Cfg, nil), Td, CaseId, Lp),
-                                                                                            case (not (EEx =:= nil orelse EEx =:= [])) of
-                                                                                                true -> {values, EEx, ""};
-                                                                                                false -> {values, nil, S1}
-                                                                                            end;
-                                                                                        false -> {values, xaf_verify_lean_oracle(Cfg, Td, CaseId, Lp, S1), ""}
-                                                                                    end;
-                                                                                    false -> {values, nil, ""}
-                                                                                end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                                end
-                                            end
+    {values, Err, S1, S2, Sg} = xaf_m_build_run3(Cfg, Td, CaseId, Lp, CO1, CO2),
+    case (not (Err =:= nil orelse Err =:= [])) of
+        true -> {values, Err, ""};
+        false -> case (not (S1 =:= S2)) of
+            true -> {values, (CaseId ++ " -O1 vs -O2 mismatch: O1=" ++ S1 ++ " O2=" ++ S2), ""};
+            false -> case (not (S1 =:= Sg)) of
+                true -> {values, (CaseId ++ " -O2 vs GC64K mismatch: O2=" ++ S2 ++ " GC=" ++ Sg), ""};
+                false -> EOe = xaf_m_opt_eval_check(Cfg, Td, CaseId, Lp, CO2, S1, " OPT-O2 mismatch: O1=", " eval mismatch: O1="),
+                case (not (EOe =:= nil orelse EOe =:= [])) of
+                    true -> {values, EOe, ""};
+                    false ->
+                        EAir = case ((Mode =:= 0) orelse (Mode =:= 1)) of
+                            true -> xaf_verify_air_eval_case(Cfg, Td, CaseId, Lp, S1);
+                            false -> nil
+                        end,
+                        case (not (EAir =:= nil orelse EAir =:= [])) of
+                            true -> {values, EAir, ""};
+                            false ->
+                                EIr = xaf_verify_ir_case(Cfg, CaseId, Lp),
+                                case (not (EIr =:= nil orelse EIr =:= [])) of
+                                    true -> {values, EIr, ""};
+                                    false -> case (al_truthy(maps:get("lean-oracle", Cfg, nil)) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
+                                        true -> case al_truthy(al_map_get_or(Cfg, "defer-lean", nil)) of
+                                            true ->
+                                                EEx = xaf_lean_extract_case(maps:get("lean", Cfg, nil), Td, CaseId, Lp),
+                                                case (not (EEx =:= nil orelse EEx =:= [])) of
+                                                    true -> {values, EEx, ""};
+                                                    false -> {values, nil, S1}
+                                                end;
+                                            false -> {values, xaf_verify_lean_oracle(Cfg, Td, CaseId, Lp, S1), ""}
+                                        end;
+                                        false -> {values, nil, ""}
                                     end
-                            end
-                    end
+                                end
+                        end
+                end
             end
+        end
     end.
 
 %% Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
@@ -2185,6 +2158,23 @@ xaf_run_case(Cfg, Td, CaseId, Mode, Src) ->
     {values, Err, _Lo} = xaf_run_case_ex(Cfg, Td, CaseId, Mode, Src),
     Err.
 
+%% Advance the (lean ir air) oracle tallies for one case: AIR-eval (and Lean when wanted) cover only the
+%% integer/ADT generator modes 0 and 1, IR verification covers every case when enabled.
+% local
+% -spec xaf_m_bump_counts(any(), any(), integer(), integer(), integer(), integer()) -> {integer(), integer(), integer()}.
+xaf_m_bump_counts(WantLean, WantIr, Mode, LeanCnt, IrCnt, AirCnt) ->
+    Heavy = ((Mode =:= 0) orelse (Mode =:= 1)),
+    {values, case (al_truthy(WantLean) andalso al_truthy(Heavy)) of
+    true -> al_wrap((LeanCnt + 1));
+    false -> LeanCnt
+end, case al_truthy(WantIr) of
+    true -> al_wrap((IrCnt + 1));
+    false -> IrCnt
+end, case al_truthy(Heavy) of
+    true -> al_wrap((AirCnt + 1));
+    false -> AirCnt
+end}.
+
 %% Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
 % !caps: (!fs !exec !try)
 % -spec xaf_run_curated_loop(xafz_cfg(), string(), xafz_curated_list(), integer(), integer(), integer()) -> {string() | nil, integer(), integer(), integer()}.
@@ -2200,18 +2190,14 @@ xaf_run_curated_loop(Cfg, Td, Cases, LeanCnt, IrCnt, AirCnt) ->
             case (not (Err =:= nil orelse Err =:= [])) of
                 true -> {values, Err, LeanCnt, IrCnt, AirCnt};
                 false ->
-                    Nlean = case (al_truthy(al_map_get_or(Cfg, "lean-oracle", nil)) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
-                        true -> al_wrap((LeanCnt + 1));
-                        false -> LeanCnt
-                    end,
-                    Nir = case al_truthy(al_map_get_or(Cfg, "ir-verify", nil)) of
-                        true -> al_wrap((IrCnt + 1));
-                        false -> IrCnt
-                    end,
-                    Nair = case ((Mode =:= 0) orelse (Mode =:= 1)) of
-                        true -> al_wrap((AirCnt + 1));
-                        false -> AirCnt
-                    end,
+                    {values, Nlean, Nir, Nair} = xaf_m_bump_counts(
+                        al_map_get_or(Cfg, "lean-oracle", nil),
+                        al_map_get_or(Cfg, "ir-verify", nil),
+                        Mode,
+                        LeanCnt,
+                        IrCnt,
+                        AirCnt
+                    ),
                     xaf_run_curated_loop(Cfg, Td, al_cdr(Cases), Nlean, Nir, Nair)
             end
     end.
@@ -2242,18 +2228,14 @@ xaf_run_fuzz_loop(Cfg, Td, I, Total, Seed, LeanCnt, IrCnt, AirCnt) ->
             case (not (Err =:= nil orelse Err =:= [])) of
                 true -> {values, Err, LeanCnt, IrCnt, AirCnt, S2};
                 false ->
-                    Nlean = case (al_truthy(al_map_get_or(Cfg, "lean-oracle", nil)) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
-                        true -> al_wrap((LeanCnt + 1));
-                        false -> LeanCnt
-                    end,
-                    Nir = case al_truthy(al_map_get_or(Cfg, "ir-verify", nil)) of
-                        true -> al_wrap((IrCnt + 1));
-                        false -> IrCnt
-                    end,
-                    Nair = case ((Mode =:= 0) orelse (Mode =:= 1)) of
-                        true -> al_wrap((AirCnt + 1));
-                        false -> AirCnt
-                    end,
+                    {values, Nlean, Nir, Nair} = xaf_m_bump_counts(
+                        al_map_get_or(Cfg, "lean-oracle", nil),
+                        al_map_get_or(Cfg, "ir-verify", nil),
+                        Mode,
+                        LeanCnt,
+                        IrCnt,
+                        AirCnt
+                    ),
                     xaf_run_fuzz_loop(Cfg, Td, al_wrap((I + 1)), Total, S2, Nlean, Nir, Nair)
             end
     end.
@@ -2408,33 +2390,29 @@ xaf_diff_res_maps(M1, M2, I, N, Label) ->
             end
     end.
 
+%% Emit bytes 0..I of N in little-endian order, consing from the most significant byte down.
+% local
+% -spec xaf_m_wire_le(integer(), integer(), xafz_str_list()) -> string().
+xaf_m_wire_le(N, I, Acc) ->
+    case (I < 0) of
+        true -> bytes_concat(Acc);
+        false ->
+            xaf_m_wire_le(
+                N,
+                al_wrap((I - 1)),
+                al_cons(bytes_byte(((N bsr (al_wrap((I * 8)) band 63)) band 255)), Acc)
+            )
+    end.
+
 %% Encode a 32-bit unsigned little-endian integer into 4 wire bytes for --sandbox-worker IPC.
 % -spec xaf_wire_u32(integer()) -> string().
 xaf_wire_u32(N) ->
-    bytes_concat(
-        [
-            bytes_byte((N band 255)),
-            bytes_byte(((N bsr 8) band 255)),
-            bytes_byte(((N bsr 16) band 255)),
-            bytes_byte(((N bsr 24) band 255))
-        ]
-    ).
+    xaf_m_wire_le(N, 3, nil).
 
 %% Encode a signed 64-bit little-endian fixnum value into 8 wire bytes for --sandbox-worker IPC.
 % -spec xaf_wire_i64(integer()) -> string().
 xaf_wire_i64(N) ->
-    bytes_concat(
-        [
-            bytes_byte((N band 255)),
-            bytes_byte(((N bsr 8) band 255)),
-            bytes_byte(((N bsr 16) band 255)),
-            bytes_byte(((N bsr 24) band 255)),
-            bytes_byte(((N bsr 32) band 255)),
-            bytes_byte(((N bsr 40) band 255)),
-            bytes_byte(((N bsr 48) band 255)),
-            bytes_byte(((N bsr 56) band 255))
-        ]
-    ).
+    xaf_m_wire_le(N, 7, nil).
 
 %% Encode a string in rt_msg_encode wire format (tag 3 + u32 length + raw bytes).
 % -spec xaf_wire_str(string()) -> string().
@@ -3081,18 +3059,7 @@ xaf_build_curated_jobs(Cases, Idx, WantLean, WantIr, LeanCnt, IrCnt, AirCnt, Acc
             Cname = al_at(C, 1),
             Src = al_at(C, 2),
             Job = ['case', Idx, Cname, Mode, Src],
-            Nlean = case (al_truthy(WantLean) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
-                true -> al_wrap((LeanCnt + 1));
-                false -> LeanCnt
-            end,
-            Nir = case al_truthy(WantIr) of
-                true -> al_wrap((IrCnt + 1));
-                false -> IrCnt
-            end,
-            Nair = case ((Mode =:= 0) orelse (Mode =:= 1)) of
-                true -> al_wrap((AirCnt + 1));
-                false -> AirCnt
-            end,
+            {values, Nlean, Nir, Nair} = xaf_m_bump_counts(WantLean, WantIr, Mode, LeanCnt, IrCnt, AirCnt),
             xaf_build_curated_jobs(
                 al_cdr(Cases),
                 al_wrap((Idx + 1)),
@@ -3114,19 +3081,7 @@ xaf_build_fuzz_jobs(I, Total, Idx, Seed, WantLean, WantIr, LeanCnt, IrCnt, AirCn
             Mode = al_mod(I, 6),
             Cid = ("fuzz_" ++ al_str(I)),
             {values, S2, Src} = xaf_gen_by_mode(Seed, Mode),
-            Job = ['case', Idx, Cid, Mode, Src],
-            Nlean = case (al_truthy(WantLean) andalso ((Mode =:= 0) orelse (Mode =:= 1))) of
-                true -> al_wrap((LeanCnt + 1));
-                false -> LeanCnt
-            end,
-            Nir = case al_truthy(WantIr) of
-                true -> al_wrap((IrCnt + 1));
-                false -> IrCnt
-            end,
-            Nair = case ((Mode =:= 0) orelse (Mode =:= 1)) of
-                true -> al_wrap((AirCnt + 1));
-                false -> AirCnt
-            end,
+            {values, Nlean, Nir, Nair} = xaf_m_bump_counts(WantLean, WantIr, Mode, LeanCnt, IrCnt, AirCnt),
             xaf_build_fuzz_jobs(
                 al_wrap((I + 1)),
                 Total,
@@ -3137,7 +3092,7 @@ xaf_build_fuzz_jobs(I, Total, Idx, Seed, WantLean, WantIr, LeanCnt, IrCnt, AirCn
                 Nlean,
                 Nir,
                 Nair,
-                al_cons(Job, Acc)
+                al_cons(['case', Idx, Cid, Mode, Src], Acc)
             )
     end.
 
@@ -3509,6 +3464,47 @@ xaf_default_cfg() ->
     M_16 = al_put(M_15, "help", nil),
     M_16.
 
+%% Map a numeric flag to its (max-value . error-prefix) validation spec, or nil for any other argument;
+%% --jobs alone also rejects 0.
+% local
+% -spec xaf_m_uint_flag_spec(string()) -> any().
+xaf_m_uint_flag_spec(A) ->
+    case (A =:= "--seed") of
+        true -> al_cons(4294967295, "invalid integer for --seed (expected 0..4294967295): ");
+        false -> case (A =:= "--count") of
+            true -> al_cons(1000000, "invalid integer for --count (expected 0..1000000): ");
+            false -> case (A =:= "--jit-batch") of
+                true -> al_cons(1000000, "invalid integer for --jit-batch (expected 0..1000000): ");
+                false -> case (A =:= "--jobs") of
+                    true -> al_cons(16, "invalid value for --jobs (expected 1..16): ");
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True for the flags that take one tool-path value stored under the flag name without its `--`.
+% local
+% -spec xaf_m_path_flag_p(string()) -> boolean().
+xaf_m_path_flag_p(A) ->
+    (not al_null(member(A, ["--compiler", "--eval", "--air-eval", "--opt", "--ir-verifier", "--lean", "--lean-bin"]))).
+
+%% Consume the value of a validated numeric flag described by SPEC and continue parsing.
+% local
+% -spec xaf_m_take_uint(string(), xafz_str_list(), xafz_cfg(), any()) -> xafz_ok_any().
+xaf_m_take_uint(A, Rem, Cfg, Spec) ->
+    case (Rem =:= nil orelse Rem =:= []) of
+        true -> al_cons(nil, ("missing value for " ++ A));
+        false ->
+            V = xaf_parse_uint(al_car(Rem)),
+            case ((V =:= nil orelse V =:= []) orelse
+                ((A =:= "--jobs") andalso (V < 1)) orelse
+                (V > al_car(Spec))) of
+                true -> al_cons(nil, (al_cdr(Spec) ++ al_car(Rem)));
+                false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, al_sub(A, 2, al_len(A)), V))
+            end
+    end.
+
 %% Parse and validate alien-fuzz CLI flags into the configuration map.
 % -spec xaf_parse_args_loop(xafz_str_list(), xafz_cfg()) -> xafz_ok_any().
 xaf_parse_args_loop(Args, Cfg) ->
@@ -3517,101 +3513,25 @@ xaf_parse_args_loop(Args, Cfg) ->
         false ->
             A = al_car(Args),
             Rem = al_cdr(Args),
+            Uspec = xaf_m_uint_flag_spec(A),
             case ((A =:= "--help") orelse (A =:= "-h")) of
                 true -> xaf_parse_args_loop(Rem, al_put(Cfg, "help", true));
-                false -> case (A =:= "--seed") of
-                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                        true -> al_cons(nil, "missing value for --seed");
-                        false ->
-                            V = xaf_parse_uint(al_car(Rem)),
-                            case ((V =:= nil orelse V =:= []) orelse (V > 4294967295)) of
-                                true -> al_cons(nil, ("invalid integer for --seed (expected 0..4294967295): " ++ al_car(Rem)));
-                                false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "seed", V))
-                            end
-                    end;
-                    false -> case (A =:= "--count") of
+                false -> case (not (Uspec =:= nil orelse Uspec =:= [])) of
+                    true -> xaf_m_take_uint(A, Rem, Cfg, Uspec);
+                    false -> case al_truthy(xaf_m_path_flag_p(A)) of
                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                            true -> al_cons(nil, "missing value for --count");
-                            false ->
-                                V_1 = xaf_parse_uint(al_car(Rem)),
-                                case ((V_1 =:= nil orelse V_1 =:= []) orelse (V_1 > 1000000)) of
-                                    true -> al_cons(nil, ("invalid integer for --count (expected 0..1000000): " ++ al_car(Rem)));
-                                    false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "count", V_1))
-                                end
+                            true -> al_cons(nil, ("missing value for " ++ A));
+                            false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, al_sub(A, 2, al_len(A)), al_car(Rem)))
                         end;
-                        false -> case (A =:= "--jit-batch") of
-                            true -> case (Rem =:= nil orelse Rem =:= []) of
-                                true -> al_cons(nil, "missing value for --jit-batch");
-                                false ->
-                                    V_2 = xaf_parse_uint(al_car(Rem)),
-                                    case ((V_2 =:= nil orelse V_2 =:= []) orelse (V_2 > 1000000)) of
-                                        true -> al_cons(nil, ("invalid integer for --jit-batch (expected 0..1000000): " ++ al_car(Rem)));
-                                        false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jit-batch", V_2))
-                                    end
-                            end;
-                            false -> case (A =:= "--jobs") of
-                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                    true -> al_cons(nil, "missing value for --jobs");
-                                    false ->
-                                        V_3 = xaf_parse_uint(al_car(Rem)),
-                                        case ((V_3 =:= nil orelse V_3 =:= []) orelse (V_3 < 1) orelse (V_3 > 16)) of
-                                            true -> al_cons(nil, ("invalid value for --jobs (expected 1..16): " ++ al_car(Rem)));
-                                            false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jobs", V_3))
-                                        end
-                                end;
-                                false -> case (A =:= "--compiler") of
-                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                        true -> al_cons(nil, "missing value for --compiler");
-                                        false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
-                                    end;
-                                    false -> case (A =:= "--eval") of
-                                        true -> case (Rem =:= nil orelse Rem =:= []) of
-                                            true -> al_cons(nil, "missing value for --eval");
-                                            false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "eval", al_car(Rem)))
-                                        end;
-                                        false -> case (A =:= "--air-eval") of
-                                            true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> al_cons(nil, "missing value for --air-eval");
-                                                false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "air-eval", al_car(Rem)))
-                                            end;
-                                            false -> case (A =:= "--opt") of
-                                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                    true -> al_cons(nil, "missing value for --opt");
-                                                    false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "opt", al_car(Rem)))
-                                                end;
-                                                false -> case (A =:= "--ir-verifier") of
-                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                        true -> al_cons(nil, "missing value for --ir-verifier");
-                                                        false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ir-verifier", al_car(Rem)))
-                                                    end;
-                                                    false -> case (A =:= "--ir-verify") of
-                                                        true -> xaf_parse_args_loop(Rem, al_put(Cfg, "ir-verify-mode", on));
-                                                        false -> case (A =:= "--no-ir-verify") of
-                                                            true -> xaf_parse_args_loop(Rem, al_put(Cfg, "ir-verify-mode", off));
-                                                            false -> case (A =:= "--lean") of
-                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                    true -> al_cons(nil, "missing value for --lean");
-                                                                    false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "lean", al_car(Rem)))
-                                                                end;
-                                                                false -> case (A =:= "--lean-bin") of
-                                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                        true -> al_cons(nil, "missing value for --lean-bin");
-                                                                        false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "lean-bin", al_car(Rem)))
-                                                                    end;
-                                                                    false -> case (A =:= "--lean-oracle") of
-                                                                        true -> xaf_parse_args_loop(Rem, al_put(Cfg, "lean-oracle", true));
-                                                                        false -> case (A =:= "--self-test") of
-                                                                            true -> xaf_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
-                                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
+                        false -> case (A =:= "--ir-verify") of
+                            true -> xaf_parse_args_loop(Rem, al_put(Cfg, "ir-verify-mode", on));
+                            false -> case (A =:= "--no-ir-verify") of
+                                true -> xaf_parse_args_loop(Rem, al_put(Cfg, "ir-verify-mode", off));
+                                false -> case (A =:= "--lean-oracle") of
+                                    true -> xaf_parse_args_loop(Rem, al_put(Cfg, "lean-oracle", true));
+                                    false -> case (A =:= "--self-test") of
+                                        true -> xaf_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
+                                        false -> al_cons(nil, ("unknown argument: " ++ A))
                                     end
                                 end
                             end

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 22 structs | 82 effectful]
+// [Alien pure view (ts) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1015,19 +1015,22 @@ export namespace acr_reload {
    */
   export type VersionSpec<S, Q, R, K, X> = VersionSpecE<S, Q, R, K, X>;
 
-  /** Stable accessor name for the version symbol at any effect instantiation. */
+  /**
+   * Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+   * callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
+   */
   /** @caps !e */
   export function versionspecVersion<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): string {
     return versionspeceVersion(spec);
   }
 
-  /** Stable accessor name for the release metadata at any effect instantiation. */
+  /** Stable, pure accessor name for the release metadata at any effect instantiation. */
   /** @caps !e */
   export function versionspecMetadata<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): ReadonlyMap<string, string> {
     return versionspeceMetadata(spec);
   }
 
-  /** Stable accessor name for the attached artifact record at any effect instantiation. */
+  /** Stable, pure accessor name for the attached artifact record at any effect instantiation. */
   /** @caps !e */
   export function versionspecXaoInfo<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): XaoInfo | null {
     return versionspeceXaoInfo(spec);

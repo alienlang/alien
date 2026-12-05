@@ -168,6 +168,8 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_link", "actors", 1}
 		} else if alEqual(b, "__acr_rt_unlink") {
 			return []any{"rt_acr_unlink", "actors", 1}
+		} else if alEqual(b, "__acr_rt_pid_alive") {
+			return []any{"rt_acr_pid_alive", "actors", 1}
 		} else if alEqual(b, "__acr_rt_trap_exit") {
 			return []any{"rt_acr_trap_exit", "actors", 1}
 		} else if alEqual(b, "__acr_rt_exit_signal") {

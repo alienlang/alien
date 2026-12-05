@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1181 fns, 0 structs | 79 effectful]
+// [Alien pure view (ts) | 1187 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -487,7 +487,108 @@ export function xalHasF64P(stk: readonly unknown[]): boolean {
   }
 }
 
-/** Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 literal. */
+/** Tests whether a byte is a UTF-8 continuation byte (0x80..0xBF). */
+export function xalUtf8ContP(b: bigint): boolean {
+  return (al_bool((b >= 128n)) && al_bool((b <= 191n)));
+}
+
+/**
+ * Lean reads its source as UTF-8 and silently turns every invalid byte sequence into U+FFFD, so a literal is
+ * modelled faithfully only when bytes [i, n) are strict RFC 3629 UTF-8 (no overlongs, surrogates or > U+10FFFF).
+ */
+export function xalUtf8ValidP(s: string, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const b0 = al_at(s, i);
+    if ((b0 < 128n)) {
+      return xalUtf8ValidP(s, al_wrap((i + 1n)), n);
+    } else if (((b0 >= 194n) && (b0 <= 223n))) {
+      if (((al_wrap((i + 1n)) < n) && al_truthy(xalUtf8ContP(al_at(s, al_wrap((i + 1n))))))) {
+        return xalUtf8ValidP(s, al_wrap((i + 2n)), n);
+      } else {
+        return null;
+      }
+    } else if (((b0 >= 224n) && (b0 <= 239n))) {
+      if (((al_wrap((i + 2n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          if ((b0 === 224n)) {
+            return (al_bool((b1 >= 160n)) && al_bool((b1 <= 191n)));
+          } else if ((b0 === 237n)) {
+            return (al_bool((b1 >= 128n)) && al_bool((b1 <= 159n)));
+          } else {
+            return xalUtf8ContP(b1);
+          }
+        })()) &&
+        al_truthy(xalUtf8ContP(al_at(s, al_wrap((i + 2n))))))) {
+        return xalUtf8ValidP(s, al_wrap((i + 3n)), n);
+      } else {
+        return null;
+      }
+    } else if (((b0 >= 240n) && (b0 <= 244n))) {
+      if (((al_wrap((i + 3n)) < n) &&
+        al_truthy((() => {
+          const b1 = al_at(s, al_wrap((i + 1n)));
+          if ((b0 === 240n)) {
+            return (al_bool((b1 >= 144n)) && al_bool((b1 <= 191n)));
+          } else if ((b0 === 244n)) {
+            return (al_bool((b1 >= 128n)) && al_bool((b1 <= 143n)));
+          } else {
+            return xalUtf8ContP(b1);
+          }
+        })()) &&
+        al_truthy(xalUtf8ContP(al_at(s, al_wrap((i + 2n))))) &&
+        al_truthy(xalUtf8ContP(al_at(s, al_wrap((i + 3n))))))) {
+        return xalUtf8ValidP(s, al_wrap((i + 4n)), n);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Iteratively walks parsed S-expressions and vectors for any string or symbol name whose bytes are not valid UTF-8
+ * (a runtime byte string that no Lean `String` can represent); returns t when one is found.
+ */
+export function xalHasNonUtf8P(stk: readonly unknown[]): boolean {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if (stringp(x)) {
+      if (al_truthy(xalUtf8ValidP(x, 0n, al_len(x)))) {
+        return xalHasNonUtf8P(rest);
+      } else {
+        return true;
+      }
+    } else if (symbolp(x)) {
+      const nm = symbolToString(x);
+      if (al_truthy(xalUtf8ValidP(nm, 0n, al_len(nm)))) {
+        return xalHasNonUtf8P(rest);
+      } else {
+        return true;
+      }
+    } else if (pairp(x)) {
+      return xalHasNonUtf8P(cons(head(x), cons(tail(x), rest)));
+    } else if (vecp(x)) {
+      return xalHasNonUtf8P(xalRevAppend(reverse(xalVecToList(x)), rest));
+    } else {
+      return xalHasNonUtf8P(rest);
+    }
+  }
+}
+
+/** Fail-closed message for a string or symbol whose bytes Lean would read back as a different (U+FFFD) value. */
+export function xalNonUtf8Msg(): string {
+  return "string literal or symbol name is not valid UTF-8 (Lean would decode it as a different string; extraction fails closed)";
+}
+
+/** Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 or non-UTF-8 literal. */
 export function xalParseLisp(src: string): XalResPair {
   const forms = parseLisp(src);
   if (al_truthy(xalHasF64P([forms]))) {
@@ -495,6 +596,8 @@ export function xalParseLisp(src: string): XalResPair {
       null,
       "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
     );
+  } else if (al_truthy(xalHasNonUtf8P([forms]))) {
+    return cons(null, xalNonUtf8Msg());
   } else {
     return cons(true, forms);
   }
@@ -510,6 +613,8 @@ export function xalParseLispGuarded(src: string): XalResPair {
       null,
       "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
     );
+  } else if (al_truthy(xalHasNonUtf8P([al_at(r, 1n)]))) {
+    return cons(null, xalNonUtf8Msg());
   } else {
     return cons(true, al_at(r, 1n));
   }
@@ -2301,6 +2406,13 @@ export function xalCheckExprPureLoop(stk: unknown, ctx: unknown, allowed: unknow
         } else {
           return cons(null, ("purity violation in " + ctx + ": malformed cond clauses"));
         }
+      } else if ((al_eq(hd, sym("case")) &&
+        al_truthy(xalProperListP(expr)) &&
+        al_truthy(xalCaseBareVecKeyP(tail(expr))))) {
+        return cons(
+          null,
+          ("Lean verify error: bare vector case key in " + ctx + " (the compiler reads #(a ...) as the key list (__xa_vec_lit a ...), so it matches each element" + " and the symbol __xa_vec_lit, never the vector; write ((#(a ...)) ...) to match the vector)")
+        );
       } else if (al_eq(hd, sym("case"))) {
         if ((al_truthy(xalProperListP(expr)) &&
           (xalProperListLen(expr) >= 2n) &&
@@ -6919,12 +7031,19 @@ function xalEmitPreludeParts(): readonly [string, string][] {
           "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n",
           "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n",
           "  else aBool (aValEq a b)\n",
+          "-- An undecidable key comparison yields a marker over the scrutinee AND every remaining key: a 1-element list\n",
+          "-- keeps the single-key \"case-opaque\" form expected by `alien-fuzz`'s `aCaseHit_int`, while multi-key lists use\n",
+          "-- \"case-opaque-list\" over the remaining vector so neither later keys nor a 1-key vector can collide.\n",
           "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n",
           "  | [] => AVal.nil\n",
-          "  | k :: rest =>\n",
+          "  | [k] =>\n",
           "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n",
           "    else if aValEq sc k then aTrue\n",
-          "    else aCaseHit sc rest\n",
+          "    else AVal.nil\n",
+          "  | k :: k2 :: rest =>\n",
+          "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque-list\" (AVal.pair sc (AVal.vec (k :: k2 :: rest)))\n",
+          "    else if aValEq sc k then aTrue\n",
+          "    else aCaseHit sc (k2 :: rest)\n",
           "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n",
           "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n",
           "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n",
@@ -7463,6 +7582,8 @@ function xalEmitPreludeParts(): readonly [string, string][] {
           "@[simp] def aNth : AVal -> AVal -> AVal\n",
           "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n",
           "  | _, _ => AVal.nil\n",
+          "-- A key whose comparison with an element pairs a data-constructor tag with an integer (equal at runtime when the\n",
+          "-- integer is the tag's numeric id) makes the rest of the search kernel-opaque, exactly like `equal` and `case`.\n",
           "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n",
           "  | AVal.pair (AVal.pair k' v') rest =>\n",
           "    if aHasDataTagIntCmp k k' then aUnmodelled \"assoc-data-tag\" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))\n",
@@ -7929,6 +8050,25 @@ export function xalValidCaseClausesP(cls: unknown, seenDef: unknown): unknown {
       }
     }
   }
+}
+
+/** Scans `case` clauses for one keyed by a bare vector literal `#(a ...)`, stopping at the first non-clause. */
+export function xalCaseBareVecKeyLoop(cls: unknown): unknown {
+  if ((!pairp(cls))) {
+    return null;
+  } else if ((pairp(head(cls)) && vecp(head(head(cls))))) {
+    return true;
+  } else {
+    return xalCaseBareVecKeyLoop(tail(cls));
+  }
+}
+
+/**
+ * Detects a `case` form (given its arguments, scrutinee first) with a bare vector clause key: the compiler reads it as
+ * the key list `(__xa_vec_lit a ...)`, which the vector-alternative model would misstate, so extraction fails closed.
+ */
+export function xalCaseBareVecKeyP(args: unknown): unknown {
+  return (pairp(args) ? xalCaseBareVecKeyLoop(tail(args)) : null);
 }
 
 /**
@@ -25460,18 +25600,41 @@ export function xalStPurityReject(): unknown {
   ];
   const flOk = xalParseLisp("(def ok-fl () (list 'a.b 'e5 '1e '1. '.5 '1.2.3 '1/2 '0x1f 12 -7))");
   const flRej = xalStAllParseFailP(flBad);
+  const u8Bad = [
+    ("(def bad-u8 () (string-length \"" + bytesByte(255n) + "\"))"),
+    ("(def bad-u8 () (equal \"" + bytesByte(254n) + "\" \"" + bytesByte(255n) + "\"))"),
+    ("(def bad-u8 () '|a" + bytesByte(195n) + "|)"),
+    ("(def bad-u8 () \"" + bytesByte(237n) + bytesByte(160n) + bytesByte(128n) + "\")"),
+    ("(def bad-u8 () \"" + bytesByte(192n) + bytesByte(128n) + "\")"),
+    ("(def bad-u8 () \"" + bytesByte(244n) + bytesByte(144n) + bytesByte(128n) + bytesByte(128n) + "\")"),
+    ("(law bad-u8 () (string-length \"" + bytesByte(128n) + "\") 3)")
+  ];
+  const u8Rej = xalStAllParseFailP(u8Bad);
+  const u8Ok = xalParseLisp(("(def ok-u8 () (list \"" + bytesByte(195n) + bytesByte(169n) + "\" '|" + bytesByte(240n) + bytesByte(159n) + bytesByte(152n) + bytesByte(128n) + "|))"));
   const pass = (
     al_truthy(allBadRej)
       ? (
         (!(head(r3) === null))
-          ? ((!(t3 === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null)
+          ? (
+            (!(t3 === null))
+              ? (
+                al_truthy(flRej)
+                  ? (
+                    al_truthy(u8Rej)
+                      ? (al_bool((!(head(u8Ok) === null))) && al_bool((!(head(flOk) === null))))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
           : null
       )
       : null
   );
   return xalStReport("purity-refuses-defvar-setq", pass, (
     al_truthy(pass)
-      ? ("rejected " + al_str(al_len(badSrcs)) + " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols")
+      ? ("rejected " + al_str(al_len(badSrcs)) + " impure or unmodeled cases + float and " + al_str(al_len(u8Bad)) + " non-UTF-8 literals (fail closed); accepted quoted symbols and UTF-8 text")
       : "FAILED strict purity/validation check"
   ));
 }
@@ -28561,12 +28724,18 @@ export function xalStFinishR6(leanBin: unknown, tmpDir: unknown, prep: unknown, 
   }
 }
 
-/** Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes. */
+/**
+ * Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes, plus R18 decided
+ * `member`/`assoc`/`case` results over data values that the data-tag opacity must keep provable.
+ */
 export function xalStW8PosSrc(): unknown {
-  return ("(struct RPtW8 (x i64) (y i64))\n" + "(def raw-q-direct (p) (match p ('#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def raw-q-nested (p) (match (list p) ('(#(__struct_rptw8 1 2)) 'hit) (_ 'miss)))\n" + "(def raw-vl-match (p) (match p (#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def veclit-match (x) (match x (#(1 2) 'hit) (_ 'miss)))\n" + "(def struct-wrap-ok ((p (struct RPtW8))) -> i64 (rptw8-x p))\n" + "(def case-mnorm-ok (x) (case x ((match y (else 1)) 'hit) (else 'miss)))\n" + "(def case-mnorm-body (x z) (case x ((match y (else 1)) (match z (else 'body-hit))) (else 'miss)))\n" + "(data W8Opt (W8None) (W8Some (v i64)))\n" + "(data W8Alt (W8AltNone))\n" + "(data W8Col (W8Red) (W8Green) (W8Blue))\n" + "(def w8-exhaustive-wild ((x W8Opt)) -> i64\n" + "  (ensures (= result 1))\n" + "  (match x ((W8None) 1) ((W8Some v) 1) (_ 999)))\n" + "(def w8-col-wild ((c W8Col)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match c ((W8Red) 1) ((W8Green) 2) ((W8Blue) 3) (_ 999)))\n" + "(def w8-dup-ctor ((x W8Opt)) -> i64\n" + "  (ensures (or (= result 1) (= result 3)))\n" + "  (match x ((W8None) 1) ((W8None) 2) ((W8Some v) 3)))\n" + "(def w8-guarded-fall ((x W8Opt)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match x ((W8None) 1) ((W8Some v) :when (> v 0) 2) (_ 3)))\n" + "(def w8-param-fall (x y) (match x ((W8None) 1) (_ y)))\n" + "(def w8-guard-param-fall (x y) (match x ((W8Some v) :when (> v 0) v) (_ y)))\n" + "(law true-w8-raw-quote () (raw-q-direct (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-nested () (raw-q-nested (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-veclit () (raw-vl-match (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-veclit () (veclit-match (vec 1 2)) 'hit)\n" + "(law true-w8-struct-wrap () (struct-wrap-ok (make-rptw8 7 8)) 7)\n" + "(law true-w8-case-hit () (case-mnorm-ok '(else 1)) 'hit)\n" + "(law true-w8-case-miss () (case-mnorm-ok '(_ 1)) 'miss)\n" + "(law true-w8-case-body () (case-mnorm-body '(else 1) 42) 'body-hit)\n" + "(law true-w8-adt-eq-same () (equal (W8None) (W8None)) t)\n" + "(law true-w8-adt-eq-diff-arity () (equal (W8None) (W8Some 1)) nil)\n" + "(law true-w8-adt-eq-diff-tag () (equal (W8None) (W8AltNone)) nil)\n" + "(law true-w8-adt-eq-nonint () (equal (W8None) (vec 'not-an-int)) nil)\n" + "(law true-w8-adt-match-some () (match (W8Some 7) ((W8None) 0) ((W8Some v) v) (_ -1)) 7)\n" + "(law true-w8-adt-match-diff () (match (W8AltNone) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-adt-match-sym () (match (vec 'not-an-int) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-param-hit () (w8-param-fall (W8None) 9) 1)\n" + "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n" + "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n" + "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n" + "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n");
+  return ("(struct RPtW8 (x i64) (y i64))\n" + "(def raw-q-direct (p) (match p ('#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def raw-q-nested (p) (match (list p) ('(#(__struct_rptw8 1 2)) 'hit) (_ 'miss)))\n" + "(def raw-vl-match (p) (match p (#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def veclit-match (x) (match x (#(1 2) 'hit) (_ 'miss)))\n" + "(def struct-wrap-ok ((p (struct RPtW8))) -> i64 (rptw8-x p))\n" + "(def case-mnorm-ok (x) (case x ((match y (else 1)) 'hit) (else 'miss)))\n" + "(def case-mnorm-body (x z) (case x ((match y (else 1)) (match z (else 'body-hit))) (else 'miss)))\n" + "(data W8Opt (W8None) (W8Some (v i64)))\n" + "(data W8Alt (W8AltNone))\n" + "(data W8Col (W8Red) (W8Green) (W8Blue))\n" + "(def w8-exhaustive-wild ((x W8Opt)) -> i64\n" + "  (ensures (= result 1))\n" + "  (match x ((W8None) 1) ((W8Some v) 1) (_ 999)))\n" + "(def w8-col-wild ((c W8Col)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match c ((W8Red) 1) ((W8Green) 2) ((W8Blue) 3) (_ 999)))\n" + "(def w8-dup-ctor ((x W8Opt)) -> i64\n" + "  (ensures (or (= result 1) (= result 3)))\n" + "  (match x ((W8None) 1) ((W8None) 2) ((W8Some v) 3)))\n" + "(def w8-guarded-fall ((x W8Opt)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match x ((W8None) 1) ((W8Some v) :when (> v 0) 2) (_ 3)))\n" + "(def w8-param-fall (x y) (match x ((W8None) 1) (_ y)))\n" + "(def w8-guard-param-fall (x y) (match x ((W8Some v) :when (> v 0) v) (_ y)))\n" + "(law true-w8-raw-quote () (raw-q-direct (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-nested () (raw-q-nested (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-veclit () (raw-vl-match (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-veclit () (veclit-match (vec 1 2)) 'hit)\n" + "(law true-w8-struct-wrap () (struct-wrap-ok (make-rptw8 7 8)) 7)\n" + "(law true-w8-case-hit () (case-mnorm-ok '(else 1)) 'hit)\n" + "(law true-w8-case-miss () (case-mnorm-ok '(_ 1)) 'miss)\n" + "(law true-w8-case-body () (case-mnorm-body '(else 1) 42) 'body-hit)\n" + "(law true-w8-adt-eq-same () (equal (W8None) (W8None)) t)\n" + "(law true-w8-adt-eq-diff-arity () (equal (W8None) (W8Some 1)) nil)\n" + "(law true-w8-adt-eq-diff-tag () (equal (W8None) (W8AltNone)) nil)\n" + "(law true-w8-adt-eq-nonint () (equal (W8None) (vec 'not-an-int)) nil)\n" + "(law true-w8-adt-match-some () (match (W8Some 7) ((W8None) 0) ((W8Some v) v) (_ -1)) 7)\n" + "(law true-w8-adt-match-diff () (match (W8AltNone) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-adt-match-sym () (match (vec 'not-an-int) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-param-hit () (w8-param-fall (W8None) 9) 1)\n" + "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n" + "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n" + "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n" + "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n" + "(def r18-case-later (x) (case x ((#(1) 5) 'hit) (else 'miss)))\n" + "(def r18-case-data (x) (case x ((a b) 'sym) ((#(z)) 'vz) (else 'other)))\n" + "(law true-r18-member-data () (member (vec 'z) (list (W8None) (vec 'z))) (list (vec 'z)))\n" + "(law true-r18-assoc-data () (assoc 'b (list (cons 'a (W8None)) (cons 'b (W8Some 2)))) (cons 'b (W8Some 2)))\n" + "(law true-r18-member-int () (member 2 (list 1 2 3)) (list 2 3))\n" + "(law true-r18-case-later () (r18-case-later 5) 'hit)\n" + "(law true-r18-case-data () (r18-case-data (W8None)) 'other)\n");
 }
 
-/** Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions). */
+/**
+ * Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions) and R18
+ * bare vector `case` keys (a key list at runtime, never a vector alternative).
+ */
 export function xalStW8ExtractNegs(): unknown {
   return [
     "(def f ((x (struct i64))) -> i64 1)",
@@ -28582,13 +28751,17 @@ export function xalStW8ExtractNegs(): unknown {
     "(struct Pt (x i64)) (data D (make-pt (x i64)))",
     "(data D (pt-x (x i64))) (struct Pt (x i64))",
     "(data W8Opt (W8None) (W8Some (v i64))) (def e1 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((NotACtor q) 3)))",
-    "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"
+    "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))",
+    "(def r18-bare-vec-key (x) (case x (#(7 8) 'hit) (else 'miss)))",
+    "(law r18-bare-vec-key-law () (case 7 (#(7 8) 'hit) (else 'miss)) 'miss)"
   ];
 }
 
 /**
  * Wave-8 bogus laws that live Lean 4.36.0 must refute (rawStruct quote, `#(...)` pat, `case` mnorm, ADT tag forgery,
- * and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables).
+ * and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables), plus R18
+ * `case` forms differing only in keys after an opaque one, 1-key-vector vs multi-key collision, and `member`/`assoc`
+ * data-tag forgeries.
  */
 export function xalStW8KernelNegs(): unknown {
   return [
@@ -28618,7 +28791,13 @@ export function xalStW8KernelNegs(): unknown {
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MySome v) :when (> v 0) v) (_ y))) (law bogus-w8-6c (y1 y2) (f (vec 0 5) y1) (f (vec 0 5) y2))",
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ('#(5301224) 'hit) (_ y))) (law bogus-w8-6d (y1 y2) (f (MyNone) y1) (f (MyNone) y2))",
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))",
-    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))",
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (case x ((#(5301225) #(5301224)) 'hit) (else 'miss))) (def g (x) (case x ((#(5301225)) 'hit) (else 'miss))) (law bogus-r18-1a () (f (MyNone)) (g (MyNone)))",
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-1b () (case (MyNone) ((#(5301225) #(5301224)) 'hit) (else 'miss)) (case (MyNone) ((#(5301225)) 'hit) (else 'miss)))",
+    "(data MyOpt (MyNone) (MySome (v any))) (def f (x) (case x ((#(#(5301225 #(5301224)) #(5301224))) 'hit) (else 'miss))) (def g (x) (case x ((#(5301225 #(5301224)) #(5301224)) 'hit) (else 'miss))) (law bogus-r18-1c () (f (MySome (MyNone))) (g (MySome (MyNone))))",
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2a () (member (vec 5301224) (list (MyNone))) nil)",
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2b () (assoc (vec 5301224) (list (cons (MyNone) 1))) nil)",
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2c () (member (vec 5301225 3) (list 1 (MySome 3))) nil)"
   ];
 }
 
@@ -28654,7 +28833,19 @@ export function xalStPrepW8(leanBin: unknown, tmpDir: unknown, usePre: unknown):
                                   al_truthy(xalStrContainsP(leanCode, "theorem law_true_w8_case_hit"))
                                     ? (
                                       al_truthy(xalStrContainsP(leanCode, "theorem law_true_w8_param_fall"))
-                                        ? xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall")
+                                        ? (
+                                          al_truthy(xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall"))
+                                            ? (
+                                              al_truthy(xalStrContainsP(leanCode, "theorem law_true_r18_member_data"))
+                                                ? (
+                                                  al_truthy(xalStrContainsP(leanCode, "theorem law_true_r18_assoc_data"))
+                                                    ? xalStrContainsP(leanCode, "theorem law_true_r18_case_later")
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
                                         : null
                                     )
                                     : null

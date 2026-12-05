@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 22 structs | 82 effectful]
+// [Alien pure view (rust) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -962,19 +962,20 @@ pub mod acr_reload {
     /// only this instantiation pays for dynamic invocation.
     pub type VersionSpec<S, Q, R, K, X> = VersionSpecE<S, Q, R, K, X>;
 
-    /// Stable accessor name for the version symbol at any effect instantiation.
+    /// Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+    /// callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
     // !caps: !e
     pub fn versionspec_version<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> Symbol {
         versionspece_version(spec)
     }
 
-    /// Stable accessor name for the release metadata at any effect instantiation.
+    /// Stable, pure accessor name for the release metadata at any effect instantiation.
     // !caps: !e
     pub fn versionspec_metadata<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> HashMap<Symbol, String> {
         versionspece_metadata(spec)
     }
 
-    /// Stable accessor name for the attached artifact record at any effect instantiation.
+    /// Stable, pure accessor name for the attached artifact record at any effect instantiation.
     // !caps: !e
     pub fn versionspec_xao_info<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> Option<XaoInfo> {
         versionspece_xao_info(spec)
