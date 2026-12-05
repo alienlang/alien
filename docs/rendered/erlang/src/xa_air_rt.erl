@@ -10918,13 +10918,13 @@ xa_air_rt_core_vec_io_routines() ->
             '->',
             [val],
             [
-                'if',
-                ['and', ['==', ['tc-load', sandbox], 2], ['==', ['and', ['tc-load', 'caps-mask'], 1], 0]],
-                ['call-void', "rt_sb_cap_err"]
-            ],
-            [
                 'let',
                 [[av, i64, ['ptr->i64', argv]], [last, val, [nil]], [i, i64, 0]],
+                [
+                    'if',
+                    ['and', ['==', ['tc-load', sandbox], 2], ['==', ['and', ['tc-load', 'caps-mask'], 1], 0]],
+                    ['call-void', "rt_sb_cap_err"]
+                ],
                 [
                     while,
                     ['<', i, argc],

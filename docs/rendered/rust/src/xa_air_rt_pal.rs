@@ -9872,6 +9872,25 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![
                 sym("impl"),
                 vec![
+                    sym("x86-64-pc-windows-msvc"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("dres"),
+                                sym("f64"),
+                                vec![sym("call"), "rt_pal_f64_dot_avx", sym("pa"), sym("pb"), sym("m")]
+                            ],
+                            vec![
+                                sym("nres"),
+                                sym("f64"),
+                                vec![sym("call"), "rt_pal_f64_dot_avx", sym("pb"), sym("pb"), sym("m")]
+                            ]
+                        ],
+                        vec![sym("ret"), sym("dres"), sym("nres")]
+                    ]
+                ],
+                vec![
                     sym("x86-64"),
                     vec![
                         sym("let"),

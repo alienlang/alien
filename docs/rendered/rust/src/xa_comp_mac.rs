@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 866 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 874 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,8 +16,8 @@ pub type XaCompAnaStrPair = (String, String);
 /// Generic list of `(a . b)` pairs for compiler-analysis association tables.
 pub type XaCompAnaPairList<A, B> = Vec<(A, B)>;
 
-/// Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
-pub fn make_xa_cmod(xcmcode: Val, xcmcold: Val, xcmid: Val, xcmfuns: Val, xcmfunord: Val, xcmglobs: Val, xcmglobord: Val, xcmtops: Val, xcmlams: Val, xcmsyms: Val, xcmsymord: Val, xcmstrs: Val, xcmstrord: Val, xcmbigs: Val, xcmbigord: Val, xcmquos: Val, xcmdata: Val, xcminline: Val, xcmlocals: Val, xcmexports: Val, xcmfixparams: Val, xcmprof: Val, xcmobjpfx: Val, xcmpure: Val, xcmo2: Val) -> Val {
+/// Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
+pub fn make_xa_cmod(xcmcode: Val, xcmcold: Val, xcmid: Val, xcmfuns: Val, xcmfunord: Val, xcmglobs: Val, xcmglobord: Val, xcmtops: Val, xcmlams: Val, xcmsyms: Val, xcmsymord: Val, xcmstrs: Val, xcmstrord: Val, xcmbigs: Val, xcmbigord: Val, xcmquos: Val, xcmdata: Val, xcminline: Val, xcmlocals: Val, xcmexports: Val, xcmfixparams: Val, xcmprof: Val, xcmobjpfx: Val, xcmpure: Val, xcmo2: Val, xcmqlbls: Val) -> Val {
     cons(
         xcmcode,
         cons(
@@ -46,14 +46,15 @@ pub fn make_xa_cmod(xcmcode: Val, xcmcold: Val, xcmid: Val, xcmfuns: Val, xcmfun
                     xcmprof,
                     xcmobjpfx,
                     xcmpure,
-                    xcmo2
+                    xcmo2,
+                    xcmqlbls
                 ]
             )
         )
     )
 }
 
-/// Functionally replaces the 22-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+/// Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 pub fn xa_cmod_with_v(mod_: Val, nv: Val) -> Val {
     let r1 = tail(mod_);
     let r2 = tail(r1);
@@ -587,7 +588,7 @@ pub fn xa_upd_build_args(fields: Val, mvar: Val, kvmap: Val, acc: Val) -> Val {
     }
 }
 
-/// Canonical ordered keyword-to-accessor table for all 25 `xa-cmod` fields, driving `xa-cmod-upd`.
+/// Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
 pub fn xa_cmod_fields_alist() -> Val {
     vec![
         cons(":code", sym("xa-cmod-xcmcode")),
@@ -614,7 +615,8 @@ pub fn xa_cmod_fields_alist() -> Val {
         cons(":prof", sym("xa-cmod-xcmprof")),
         cons(":objpfx", sym("xa-cmod-xcmobjpfx")),
         cons(":pure", sym("xa-cmod-xcmpure")),
-        cons(":o2", sym("xa-cmod-xcmo2"))
+        cons(":o2", sym("xa-cmod-xcmo2")),
+        cons(":qlbls", sym("xa-cmod-xcmqlbls"))
     ]
 }
 
@@ -745,10 +747,10 @@ pub fn xa_str_case(v: Val, clauses: Val) -> Val {
 
 /// Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 pub fn xa_cmod_new() -> Val {
-    make_xa_cmod(None, None, 1, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, "", true, None)
+    make_xa_cmod(None, None, 1, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, "", true, None, None)
 }
 
-/// Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 22-slot metadata vector.
+/// Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 pub fn xa_cmod_next_id(mod_: Val) -> Val {
     let r1 = tail(mod_);
     let r2 = tail(r1);
@@ -18050,5 +18052,91 @@ pub fn xa_expand_macros_lim(forms: Val, nodelim: Val) -> Val {
 /// Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation.
 pub fn xa_expand_macros(forms: Val) -> Val {
     xa_expand_macros_lim(forms, 0)
+}
+
+/// Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
+pub fn xa_cmod_xcmqlbls(item: Val) -> Val {
+    al_at(tail(tail(tail(item))), 22)
+}
+
+/// Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).
+pub fn xa_cmod_qlbl_find(ents: Val, payload: Val) -> Val {
+    if ents.is_none() {
+        None
+    } else if al_eq(head(head(ents)), payload) {
+        tail(head(ents))
+    } else {
+        xa_cmod_qlbl_find(tail(ents), payload)
+    }
+}
+
+/// Quote id already registered for `vec` data label `lbl` with this payload, or nil; matching the payload object too
+/// keeps two data namespaces that reuse one label name inside a module apart.
+pub fn xa_cmod_quote_lbl_get(lbl: Val, payload: Val, mod_: Val) -> Val {
+    let tbl = xa_cmod_xcmqlbls(mod_);
+    if tbl.is_none() {
+        None
+    } else {
+        xa_cmod_qlbl_find(xa_sb_get_val(lbl.to_string(), tbl), payload)
+    }
+}
+
+/// Registers normalized datum `qval` of `vec` data label `lbl` once per module, returning `(quote-id . mod)`: inlined
+/// copies, the out-of-line copy and other functions' references to the label share one `xq_` object, so `eq` holds.
+pub fn xa_cmod_add_quote_lbl(lbl: Val, payload: Val, qval: Val, mod_: Val) -> Val {
+    let hit = xa_cmod_quote_lbl_get(lbl, payload, mod_);
+    if (!hit.is_none()) {
+        cons(hit, mod_)
+    } else {
+        let key = lbl.to_string();
+        let pr = xa_cmod_add_quote(qval, mod_);
+        let mod2 = tail(pr);
+        let v = tail(tail(tail(mod2)));
+        let tbl = al_at(v, 22);
+        cons(
+            head(pr),
+            xa_cmod_with_v(mod2, map_put(v, 22, xa_sb_put(key, cons(cons(payload, head(pr)), xa_sb_get_val(key, tbl)), tbl)))
+        )
+    }
+}
+
+/// Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
+/// already registered leave `mod` unchanged.
+pub fn xa_cmod_prereg_quote(lbl: Val, kind: Val, payload: Val, mod_: Val) -> Val {
+    if ((kind == "vec") && (xa_cmod_quote_lbl_get(lbl, payload, mod_)).is_none()) {
+        tail(xa_cmod_add_quote_lbl(lbl, payload, xa_be_x64_norm_qval(payload), mod_))
+    } else {
+        mod_
+    }
+}
+
+/// `xa-cmod-prereg-quote` for one AIR module data item `(label kind payload)`, run on the parent module before
+/// parallel codegen workers fork so every worker resolves the label to the parent's single quote.
+pub fn xa_cmod_prereg_quote_item(it: Val, mod_: Val) -> Val {
+    xa_cmod_prereg_quote(nth(0, it), (nth(1, it)).to_string(), nth(2, it), mod_)
+}
+
+/// Pre-registers the `vec` entries among labels `ks` of `data-map` (label -> `(kind payload)`) in list order.
+pub fn xa_cmod_prereg_quote_keys(ks: Val, data_map: Val, mod_: Val) -> Val {
+    if ks.is_none() {
+        mod_
+    } else {
+        let e = data_map.get(head(ks));
+        xa_cmod_prereg_quote_keys(tail(ks), data_map, if pairp(e) {
+            xa_cmod_prereg_quote(head(ks), (nth(0, e)).to_string(), nth(1, e), mod_)
+        } else {
+            mod_
+        })
+    }
+}
+
+/// Data-map form of `xa-cmod-prereg-quote-item` (canonical `map-keys` order) for parallel codegen paths whose caller
+/// holds no module data list.
+pub fn xa_cmod_prereg_quote_dm(data_map: Val, mod_: Val) -> Val {
+    if data_map.is_none() {
+        mod_
+    } else {
+        xa_cmod_prereg_quote_keys(map_keys(data_map), data_map, mod_)
+    }
 }
 

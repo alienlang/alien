@@ -5676,6 +5676,17 @@ xa_air_rt_pal_ffi_routines() ->
             [
                 impl,
                 [
+                    'x86-64-pc-windows-msvc',
+                    [
+                        'let',
+                        [
+                            [dres, f64, [call, "rt_pal_f64_dot_avx", pa, pb, m]],
+                            [nres, f64, [call, "rt_pal_f64_dot_avx", pb, pb, m]]
+                        ],
+                        [ret, dres, nres]
+                    ]
+                ],
+                [
                     'x86-64',
                     [
                         'let',

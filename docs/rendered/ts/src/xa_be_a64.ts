@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 1187 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -17729,8 +17729,8 @@ export function xaBeA64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
         const __th_2 = [nth(0n, st1), nth(1n, st1), __th_1];
         return xaBeA64Emit([sym("adr-lbl-add"), reg, lbl, 5n], __th_2);
       } else if ((al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map"))) {
-        const qv = xaBeA64NormQval(payload);
-        const pair = xaCmodAddQuote(qv, nth(2n, st));
+        const cm = nth(2n, st);
+        const pair = xaBeA64DataQuote(kind, a1, payload, cm);
         const lbl = xaObjSym("xq_", head(pair), tail(pair));
         const st1 = [nth(0n, st), nth(1n, st), tail(pair)];
         return xaBeA64Emit([sym("adr-ldr-x"), reg, lbl], st1);
@@ -35627,9 +35627,10 @@ export function xaBeA64ParMergeRes(resVec: unknown, idx: unknown, nchunks: unkno
   }
 }
 
-/** Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially. */
-export function xaBeA64CompileModPar(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown): unknown {
+/** Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially. */
+export function xaBeA64CompileModPar(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod0: unknown, fastRaP: unknown, checkP: unknown): unknown {
   const nfuncs = xaListLen(funcs);
+  const cmod = ((nfuncs < 32n) ? cmod0 : xaCmodPreregQuoteDm(dataMap, cmod0));
   if ((nfuncs < 32n)) {
     return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, null);
   } else {
@@ -40482,6 +40483,23 @@ export function xaBeA64EmitJit(codeForms: unknown, dataForms: unknown, extTbl: u
   const chunks = reverse(r3);
   const totbytes = (dataoff + datasz);
   return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks];
+}
+
+/**
+ * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+ * reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+ */
+export function xaBeA64DataQuote(kind: unknown, lbl: unknown, payload: unknown, cm: unknown): unknown {
+  if (al_equal(kind, "vec")) {
+    const hit = xaCmodQuoteLblGet(lbl, payload, cm);
+    if ((hit === null)) {
+      return xaCmodAddQuoteLbl(lbl, payload, xaBeA64NormQval(payload), cm);
+    } else {
+      return cons(hit, cm);
+    }
+  } else {
+    return xaCmodAddQuote(xaBeA64NormQval(payload), cm);
+  }
 }
 
 /** Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image. */
