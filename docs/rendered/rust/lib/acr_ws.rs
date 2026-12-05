@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 21 structs | 72 effectful]
+// [Alien pure view (rust) | 151 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -804,54 +804,80 @@ pub mod acr_ws {
         ((!nw.is_none()) && (nw == data.len()))
     }
 
-    /// Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
+    /// Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
     // local
-    fn xor_mask_tail(data: String, end: i64, stop: i64, mask4: String, acc: Vec<String>) -> Vec<String> {
+    fn xor_mask_tail(data: String, base: i64, end: i64, stop: i64, mask4: String, acc: Vec<String>) -> Vec<String> {
         if (end == stop) {
             acc
         } else {
             let i = al_wrap((end - 1));
-            xor_mask_tail(data, i, stop, mask4, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
+            xor_mask_tail(data, base, i, stop, mask4, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ al_at(mask4, (i & 3)))), acc))
         }
     }
 
-    /// XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+    /// XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+    /// without a reversal; returns the chunk list.
     // local
-    fn xor_mask_words(data: String, end: i64, mask_u32: i64, acc: Vec<String>) -> String {
+    fn xor_mask_words(data: String, base: i64, end: i64, mask_u32: i64, acc: Vec<String>) -> Vec<String> {
         if (end == 0) {
-            bytes_concat(acc)
+            acc
         } else {
             let i = al_wrap((end - 8));
-            let lo = bytes_u32((bytes_u32_at(data, i) ^ mask_u32));
-            let hi = bytes_u32((bytes_u32_at(data, al_wrap((i + 4))) ^ mask_u32));
-            xor_mask_words(data, i, mask_u32, cons(lo, cons(hi, acc)))
+            let lo = bytes_u32((bytes_u32_at(data, al_wrap((base + i))) ^ mask_u32));
+            let hi = bytes_u32((bytes_u32_at(data, al_wrap((base + al_wrap((i + 4))))) ^ mask_u32));
+            xor_mask_words(data, base, i, mask_u32, cons(lo, cons(hi, acc)))
+        }
+    }
+
+    /// RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+    /// list (masking is relative to the payload start, so base only selects where the payload lies).
+    // local
+    fn ws_xor_mask_chunks(data: String, base: i64, n: i64, mask4: String) -> Vec<String> {
+        let aligned = (n & -8);
+        if (n == 0) {
+            None
+        } else {
+            xor_mask_words(data, base, aligned, bytes_u32_at(mask4, 0), xor_mask_tail(data, base, n, aligned, mask4, None))
         }
     }
 
     /// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
     // local
     fn ws_xor_mask(data: String, mask4: String) -> String {
-        let n = data.len();
-        let aligned = (n & -8);
-        if (n == 0) {
+        if (data.len() == 0) {
             ""
         } else {
-            xor_mask_words(data, aligned, bytes_u32_at(mask4, 0), xor_mask_tail(data, n, aligned, mask4, None))
+            bytes_concat(ws_xor_mask_chunks(data, 0, data.len(), mask4))
         }
     }
 
-    /// Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+    /// Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
+    // local
+    fn ws_len_hdr(plen: i64, mbit: i64) -> String {
+        if (plen <= 125) {
+            bytes_byte((mbit | plen))
+        } else if (plen <= 65535) {
+            concat(bytes_byte((mbit | 126)), bytes_u16_be(plen))
+        } else {
+            concat(bytes_byte((mbit | 127)), bytes_u32_be((plen >> 32)), bytes_u32_be((plen & 4294967295)))
+        }
+    }
+
+    /// Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+    /// assembled in one concatenation of the header and the masked payload chunks.
     // local
     fn encode_ws_frame(opcode: i64, fin: bool, masked_p: bool, mask4: String, payload: String) -> String {
         let b0 = ((if al_truthy(fin) { 128 } else { 0 }) | (opcode & 15));
         let plen = payload.len();
-        let mbit = (if al_truthy(masked_p) { 128 } else { 0 });
-        let len_hdr = (if (plen <= 125) { bytes_byte((mbit | plen)) } else { (if (plen <= 65535) { concat(bytes_byte((mbit | 126)), bytes_u16_be(plen)) } else { concat(bytes_byte((mbit | 127)), bytes_u32_be((plen >> 32)), bytes_u32_be((plen & 4294967295))) }) });
-        let body = (if al_truthy(masked_p) { ws_xor_mask(payload, mask4) } else { payload });
         if al_truthy(masked_p) {
-            concat(bytes_byte(b0), len_hdr, mask4, body)
+            bytes_concat(
+                cons(
+                    bytes_byte(b0),
+                    cons(ws_len_hdr(plen, 128), cons(mask4, ws_xor_mask_chunks(payload, 0, plen, mask4)))
+                )
+            )
         } else {
-            concat(bytes_byte(b0), len_hdr, body)
+            concat(bytes_byte(b0), ws_len_hdr(plen, 0), payload)
         }
     }
 
@@ -989,20 +1015,14 @@ pub mod acr_ws {
         ((op == 0) || ((op == 1) || ((op == 2) || ((op == 8) || ((op == 9) || (op == 10))))))
     }
 
-    /// Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-    /// Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-    /// Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+    /// Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+    /// WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+    /// Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
     // local
     fn ws_valid_close_code_p(code: i64) -> bool {
         (
             ((code >= 1000) && (code <= 1003)) ||
-            (
-                ((code >= 1007) && (code <= 1011)) ||
-                (
-                    ((code >= 1012) && ((code <= 2999) && (!(code == 1015)))) ||
-                    ((code >= 3000) && (code <= 4999))
-                )
-            )
+            (((code >= 1007) && (code <= 1014)) || ((code >= 3000) && (code <= 4999)))
         )
     }
 
@@ -1038,12 +1058,110 @@ pub mod acr_ws {
         }
     }
 
+    /// Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+    /// 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+    /// byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+    // local
+    fn ws_fast_plen(buf: String, len7: i64, ext: i64, max_frame_bytes: i64) -> i64 {
+        if (ext == 0) {
+            if (len7 > max_frame_bytes) {
+                -1
+            } else {
+                len7
+            }
+        } else if (ext == 2) {
+            let plen = u16_be_at(buf, 2);
+            if ((plen < 126) || (plen > max_frame_bytes)) {
+                -1
+            } else {
+                plen
+            }
+        } else {
+            let hi = u32_be_at(buf, 2);
+            let lo = u32_be_at(buf, 6);
+            let max_hi = (max_frame_bytes >> 32);
+            let max_lo = (max_frame_bytes & 4294967295);
+            if ((!((hi & 2147483648) == 0)) ||
+                ((hi == 0) && (lo < 65536)) ||
+                (hi > max_hi) ||
+                ((hi == max_hi) && (lo > max_lo))) {
+                -1
+            } else {
+                (al_wrap((hi << 32)) | lo)
+            }
+        }
+    }
+
+    /// Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+    /// offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+    /// buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+    /// the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+    // local
+    fn read_frame_fast(buf: String, is_client: bool, max_frame_bytes: i64) -> Option<WsFrameRes> {
+        let blen = buf.len();
+        if (blen < 2) {
+            None
+        } else {
+            let b0 = al_at(buf, 0);
+            let b1 = al_at(buf, 1);
+            let fin = (!((b0 & 128) == 0));
+            let opcode = (b0 & 15);
+            let masked = (!((b1 & 128) == 0));
+            let len7 = (b1 & 127);
+            let is_ctrl = (opcode >= 8);
+            let ext = (if (len7 <= 125) { 0 } else { (if (len7 == 126) { 2 } else { 8 }) });
+            let hdr = al_wrap((2 + ext));
+            if ((!((b0 & 112) == 0)) ||
+                (!al_truthy(ws_valid_opcode_p(opcode))) ||
+                (al_truthy(is_ctrl) && (!al_truthy(fin))) ||
+                (al_truthy(is_ctrl) && (len7 > 125)) ||
+                (!(al_eq(masked, (!al_truthy(is_client))))) ||
+                (blen < hdr)) {
+                None
+            } else {
+                let plen = ws_fast_plen(buf, len7, ext, max_frame_bytes);
+                let start = (if al_truthy(masked) { al_wrap((hdr + 4)) } else { hdr });
+                if ((plen < 0) || (blen < start) || (plen > al_wrap((blen - start)))) {
+                    None
+                } else {
+                    let end = al_wrap((start + plen));
+                    acr_ws::WsFrameRes::WsFrameOk(
+                        fin,
+                        0,
+                        opcode,
+                        masked,
+                        (if (plen == 0) { "" } else { (if al_truthy(masked) { bytes_concat(ws_xor_mask_chunks(buf, start, plen, (&buf[hdr..start] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) } else { (&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }),
+                        if (end == blen) {
+                            ""
+                        } else {
+                            (&buf[end..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     /// Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
     /// Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
     /// minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+    /// A complete valid frame already buffered is decoded in place by read-frame-fast.
     // local
     // !caps: !io
     fn read_one_frame(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64) -> WsFrameRes {
+        let fast = read_frame_fast(buf, is_client, max_frame_bytes);
+        if (!fast.is_none()) {
+            fast
+        } else {
+            read_one_frame_slow(fd, buf, is_client, max_frame_bytes, timeout_ms)
+        }
+    }
+
+    /// Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+    /// reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+    // local
+    // !caps: !io
+    fn read_one_frame_slow(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64) -> WsFrameRes {
         match read_exact_buf(fd, buf, 2, timeout_ms) {
             acr_ws::WsExactRes::WsExactTimeout => {
                 acr_ws::WsFrameRes::WsFrameTimeout

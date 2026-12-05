@@ -115,11 +115,13 @@ option_to_result(O, E) ->
         _ -> nil
     end.
 
-%% Safe map lookup returning Some even when the stored value is nil, or None if absent.
+%% Safe map lookup returning Some even when the stored value is nil, or None if absent;
+%% uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
 % -spec map_get_opt(#{K => V}, K) -> option(V).
 map_get_opt(M, Key) ->
-    case maps:is_key(Key, M) of
-        true -> {some, maps:get(Key, M, nil)};
+    Val = maps:get(Key, M, nil),
+    case ((not (Val =:= nil orelse Val =:= [])) orelse maps:is_key(Key, M)) of
+        true -> {some, Val};
         false -> {none}
     end.
 

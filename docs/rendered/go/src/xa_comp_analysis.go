@@ -405,12 +405,13 @@ func xaCmodTraceFn(mod any) any {
 	}
 }
 
-// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-// (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+// tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 func xaTraceStdHelperP(fname string) bool {
 	n := alLen(fname)
 	return (((n >= 7) && alEqual(alSub(fname, 0, 7), "xa-std-")) ||
-		((n >= 14) && alEqual(alSub(fname, 0, 14), "xa-json-plain-")) ||
+		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-json-")) ||
+		((n >= 7) && alEqual(alSub(fname, 0, 7), "xa-u32-")) ||
 		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-kcmp-")) ||
 		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-pvec-")))
 }

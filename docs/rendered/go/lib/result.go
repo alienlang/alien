@@ -290,10 +290,12 @@ func optionToResult[A any, Err any](o Option[A], e Err) Result[A, Err] {
 	panic("non-exhaustive")
 }
 
-// Safe map lookup returning Some even when the stored value is nil, or None if absent.
+// Safe map lookup returning Some even when the stored value is nil, or None if absent;
+// uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
 func mapGetOpt[K any, V any](m map[K]V, key K) Option[V] {
-	if alHas(m, key) {
-		return Some[V]{Val: alGet(m, key)}
+	val := alGet(m, key)
+	if ((!(val == nil)) || alHas(m, key)) {
+		return Some[V]{Val: val}
 	} else {
 		return None[V]{}
 	}

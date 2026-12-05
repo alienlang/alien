@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 415 fns, 12 structs | 61 effectful]
+// [Alien pure view (go) | 428 fns, 12 structs | 61 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -151,7 +151,6 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -180,8 +179,6 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
-func alQuasiquote(x any) any { return x }
-func alUnquote(x any) any { return x }
 
 // module acr_tls
 
@@ -423,11 +420,48 @@ func encodeIpv6Groups(gs []int64, acc []string) string {
 	}
 }
 
-// Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+// Format a 16-bit value as four lowercase hex digits (one IPv6 group).
+// local
+func ipv6Hex16(v int64) string {
+	return alCat(ipv6NibbleChar((alShr(v, 12) & 15)), ipv6NibbleChar((alShr(v, 8) & 15)), ipv6NibbleChar((alShr(v, 4) & 15)), ipv6NibbleChar((v & 15)))
+}
+
+// Index of the last ":" in s at or before byte i, or -1.
+// local
+func ipv6LastColon(s string, i int64) int64 {
+	if (i < 0) {
+		return -1
+	} else if (alAt(s, i) == 58) {
+		return i
+	} else {
+		return ipv6LastColon(s, alWrap((i - 1)))
+	}
+}
+
+// Rewrite the RFC 4291 section 2.2 trailing dotted quad (x:x:x:x:x:x:d.d.d.d, e.g. ::ffff:127.0.0.1) as its two
+// 16-bit groups. Returns s unchanged when it has no dot, and "" (never a valid literal) when the text after the
+// last colon is not a canonical IPv4 literal.
+// local
+func ipv6ExpandDottedTail(s string) string {
+	if (bytesFindByte(s, 0, 46) < 0) {
+		return s
+	} else {
+		c := ipv6LastColon(s, alWrap((alLen(s) - 1)))
+		v4 := func() any { if (c < 0) { return nil }; return parseIpv4Bytes(alSub(s, alWrap((c + 1)), alLen(s))) }()
+		if (v4 == nil) {
+			return ""
+		} else {
+			return alCat(alSub(s, 0, alWrap((c + 1))), ipv6Hex16((alWrap(alShl(alAt(v4, 0), 8)) | alAt(v4, 1))), ":", ipv6Hex16((alWrap(alShl(alAt(v4, 2), 8)) | alAt(v4, 3))))
+		}
+	}
+}
+
+// Parse an RFC 4291 IPv6 literal (supporting :: compression, a trailing dotted-quad IPv4 part and optional
+// brackets) to 16 bytes, or nil.
 // local
 func parseIpv6Bytes(s0 string) *string {
 	n0 := alLen(s0)
-	s := func() any { if ((n0 >= 2) && (alAt(s0, 0) == 91) && (alAt(s0, alWrap((n0 - 1))) == 93)) { return alSub(s0, 1, alWrap((n0 - 1))) }; return s0 }()
+	s := ipv6ExpandDottedTail(func() any { if ((n0 >= 2) && (alAt(s0, 0) == 91) && (alAt(s0, alWrap((n0 - 1))) == 93)) { return alSub(s0, 1, alWrap((n0 - 1))) }; return s0 }())
 	n := alLen(s)
 	dpos := stringFind(s, "::", 0)
 	if (dpos < 0) {
@@ -466,32 +500,61 @@ func hostnameIpLiteral(s string) bool {
 		(!(parseIpv6Bytes(s) == nil)))
 }
 
-// Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
+// Drop one trailing root dot from an absolute DNS name; RFC 6125 compares names without it.
 // local
-func hostnameDnsPatternMatch(host string, pattern string) bool {
-	if ((alLen(host) == 0) ||
-		(alLen(pattern) == 0) ||
+func dnsStripRootDot(s string) string {
+	if ((alLen(s) > 0) && (alAt(s, alWrap((alLen(s) - 1))) == 46)) {
+		return alSub(s, 0, alWrap((alLen(s) - 1)))
+	} else {
+		return s
+	}
+}
+
+// Return t if DNS name s is empty or has an empty label (a leading or trailing dot, or two adjacent dots).
+// local
+func dnsEmptyLabelP(s string) bool {
+	return ((alLen(s) == 0) ||
+		(alAt(s, 0) == 46) ||
+		(alAt(s, alWrap((alLen(s) - 1))) == 46) ||
+		(stringFind(s, "..", 0) >= 0))
+}
+
+// Match one RFC 6125 DNS identity after dropping one trailing root dot from each side: an exact name, or a
+// single left-most "*" label standing for one non-empty host label over a suffix of at least two labels.
+// Empty labels, NULs, IP literals (as host or pattern), a "*" in the host and any other "*" never match.
+// local
+func hostnameDnsPatternMatch(host0 string, pattern0 string) bool {
+	host := dnsStripRootDot(host0)
+	pattern := dnsStripRootDot(pattern0)
+	if (alTruthy(dnsEmptyLabelP(host)) ||
+		alTruthy(dnsEmptyLabelP(pattern)) ||
 		(bytesFindByte(host, 0, 0) >= 0) ||
 		(bytesFindByte(pattern, 0, 0) >= 0) ||
+		(bytesFindByte(host, 0, 42) >= 0) ||
 		alTruthy(hostnameIpLiteral(host)) ||
 		alTruthy(hostnameIpLiteral(pattern))) {
 		return nil
 	} else if (!((alLen(pattern) > 2) && (alAt(pattern, 0) == 42) && (alAt(pattern, 1) == 46))) {
-		return dnsEqual(host, pattern)
+		return alAnd((bytesFindByte(pattern, 0, 42) < 0), func() any { return dnsEqual(host, pattern) })
 	} else {
 		suffix := alSub(pattern, 1, alLen(pattern))
 		dot2 := bytesFindByte(suffix, 1, 46)
 		split := bytesFindByte(host, 0, 46)
 		return alAnd(
-			(dot2 >= 0),
+			(bytesFindByte(suffix, 0, 42) < 0),
 			func() any {
 				return alAnd(
-					(split > 0),
+					(dot2 >= 0),
 					func() any {
 						return alAnd(
-							(alWrap((alLen(host) - split)) == alLen(suffix)),
+							(split > 0),
 							func() any {
-								return dnsEqual(alSub(host, split, alLen(host)), suffix)
+								return alAnd(
+									(alWrap((alLen(host) - split)) == alLen(suffix)),
+									func() any {
+										return dnsEqual(alSub(host, split, alLen(host)), suffix)
+									},
+								)
 							},
 						)
 					},
@@ -799,17 +862,22 @@ func u24BeAt(s string, i int64) int64 {
 	return (alWrap(alShl(alAt(s, i), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 8)) | alAt(s, alWrap((i + 2)))))
 }
 
-// Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
-// Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
-// macro
-func exactToBytes32(value any) any {
-	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("number#"), alUnquote(value)), alList(alSym("radix#"), alBigInt("18446744073709551616")), alList(alSym("hi#"), alList(alSym("/"), alSym("number#"), alSym("radix#"))), alList(alSym("hi2#"), alList(alSym("/"), alSym("hi#"), alSym("radix#")))), alList(alSym("cat"), alList(alSym("bytes-u64"), alList(alSym("mod"), alSym("number#"), alSym("radix#"))), alList(alSym("bytes-u64"), alList(alSym("mod"), alSym("hi#"), alSym("radix#"))), alList(alSym("bytes-u64"), alList(alSym("mod"), alSym("hi2#"), alSym("radix#"))), alList(alSym("bytes-u64"), alList(alSym("/"), alSym("hi2#"), alSym("radix#"))))))
+// Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
+// local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+// local
+func decimalToLe32(dec string) string {
+	number := alInt(dec)
+	radix := alBigInt("18446744073709551616")
+	hi := alDiv(number, radix)
+	hi2 := alDiv(hi, radix)
+	return alCat(bytesU64(alMod(number, radix)), bytesU64(alMod(hi, radix)), bytesU64(alMod(hi2, radix)), bytesU64(alDiv(hi2, radix)))
 }
 
-// Load four exact little-endian words, without introducing a fixnum guard on the result.
-// macro
-func bytes32ToExact(value any) any {
-	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("input#"), alUnquote(value)), alList(alSym("radix#"), alBigInt("18446744073709551616"))), alList(alSym("+"), alList(alSym("bytes-u64-at"), alSym("input#"), 0), alList(alSym("*"), alSym("radix#"), alList(alSym("+"), alList(alSym("bytes-u64-at"), alSym("input#"), 8), alList(alSym("*"), alSym("radix#"), alList(alSym("+"), alList(alSym("bytes-u64-at"), alSym("input#"), 16), alList(alSym("*"), alSym("radix#"), alList(alSym("bytes-u64-at"), alSym("input#"), 24)))))))))
+// Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value.
+// local
+func le32Decimal(input string) string {
+	radix := alBigInt("18446744073709551616")
+	return alStr((bytesU64At(input, 0) + (radix * (bytesU64At(input, 8) + (radix * (bytesU64At(input, 16) + (radix * bytesU64At(input, 24))))))))
 }
 
 // Mask a fixnum to the low 32 bits.
@@ -1173,32 +1241,136 @@ func x25519Base(k string) string {
 	return x25519Scalarmult(k, base9)
 }
 
-// Update one ChaCha20 quarter-round in a uniquely owned, packed state.
+// Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
+// the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
+// xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
 // local
-func qrState(s []int64 /* len=16 */, a int64, b int64, c int64, d int64) []int64 /* len=16 */ {
-	x := alVecRef(s, a)
-	y := alVecRef(s, b)
-	z := alVecRef(s, c)
-	w := alVecRef(s, d)
-	x_2 := u32Plus(x, y)
-	w_2 := u32Rotl((w ^ x_2), 16)
-	z_2 := u32Plus(z, w_2)
-	y_2 := u32Rotl((y ^ z_2), 12)
-	x_3 := u32Plus(x_2, y_2)
-	w_3 := u32Rotl((w_2 ^ x_3), 8)
-	z_3 := u32Plus(z_2, w_3)
-	y_3 := u32Rotl((y_2 ^ z_3), 7)
-	return i64VecSet(i64VecSet(i64VecSet(i64VecSet(s, a, x_3), b, y_3), c, z_3), d, w_3)
+func cc20Rounds(r int64, x0 int64, x1 int64, x2 int64, x3 int64, x4 int64, x5 int64, x6 int64, x7 int64, x8 int64, x9 int64, x10 int64, x11 int64, x12 int64, x13 int64, x14 int64, x15 int64) []int64 /* len=16 */ {
+	if (r == 10) {
+		return []any{x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15}
+	} else {
+		x0_2 := (alWrap((x0 + x4)) & 4294967295)
+		x12_2 := (x12 ^ x0_2)
+		x12_3 := ((alWrap(alShl(x12_2, 16)) | alShr(x12_2, 16)) & 4294967295)
+		x8_2 := (alWrap((x8 + x12_3)) & 4294967295)
+		x4_2 := (x4 ^ x8_2)
+		x4_3 := ((alWrap(alShl(x4_2, 12)) | alShr(x4_2, 20)) & 4294967295)
+		x0_3 := (alWrap((x0_2 + x4_3)) & 4294967295)
+		x12_4 := (x12_3 ^ x0_3)
+		x12_5 := ((alWrap(alShl(x12_4, 8)) | alShr(x12_4, 24)) & 4294967295)
+		x8_3 := (alWrap((x8_2 + x12_5)) & 4294967295)
+		x4_4 := (x4_3 ^ x8_3)
+		x4_5 := ((alWrap(alShl(x4_4, 7)) | alShr(x4_4, 25)) & 4294967295)
+		x1_2 := (alWrap((x1 + x5)) & 4294967295)
+		x13_2 := (x13 ^ x1_2)
+		x13_3 := ((alWrap(alShl(x13_2, 16)) | alShr(x13_2, 16)) & 4294967295)
+		x9_2 := (alWrap((x9 + x13_3)) & 4294967295)
+		x5_2 := (x5 ^ x9_2)
+		x5_3 := ((alWrap(alShl(x5_2, 12)) | alShr(x5_2, 20)) & 4294967295)
+		x1_3 := (alWrap((x1_2 + x5_3)) & 4294967295)
+		x13_4 := (x13_3 ^ x1_3)
+		x13_5 := ((alWrap(alShl(x13_4, 8)) | alShr(x13_4, 24)) & 4294967295)
+		x9_3 := (alWrap((x9_2 + x13_5)) & 4294967295)
+		x5_4 := (x5_3 ^ x9_3)
+		x5_5 := ((alWrap(alShl(x5_4, 7)) | alShr(x5_4, 25)) & 4294967295)
+		x2_2 := (alWrap((x2 + x6)) & 4294967295)
+		x14_2 := (x14 ^ x2_2)
+		x14_3 := ((alWrap(alShl(x14_2, 16)) | alShr(x14_2, 16)) & 4294967295)
+		x10_2 := (alWrap((x10 + x14_3)) & 4294967295)
+		x6_2 := (x6 ^ x10_2)
+		x6_3 := ((alWrap(alShl(x6_2, 12)) | alShr(x6_2, 20)) & 4294967295)
+		x2_3 := (alWrap((x2_2 + x6_3)) & 4294967295)
+		x14_4 := (x14_3 ^ x2_3)
+		x14_5 := ((alWrap(alShl(x14_4, 8)) | alShr(x14_4, 24)) & 4294967295)
+		x10_3 := (alWrap((x10_2 + x14_5)) & 4294967295)
+		x6_4 := (x6_3 ^ x10_3)
+		x6_5 := ((alWrap(alShl(x6_4, 7)) | alShr(x6_4, 25)) & 4294967295)
+		x3_2 := (alWrap((x3 + x7)) & 4294967295)
+		x15_2 := (x15 ^ x3_2)
+		x15_3 := ((alWrap(alShl(x15_2, 16)) | alShr(x15_2, 16)) & 4294967295)
+		x11_2 := (alWrap((x11 + x15_3)) & 4294967295)
+		x7_2 := (x7 ^ x11_2)
+		x7_3 := ((alWrap(alShl(x7_2, 12)) | alShr(x7_2, 20)) & 4294967295)
+		x3_3 := (alWrap((x3_2 + x7_3)) & 4294967295)
+		x15_4 := (x15_3 ^ x3_3)
+		x15_5 := ((alWrap(alShl(x15_4, 8)) | alShr(x15_4, 24)) & 4294967295)
+		x11_3 := (alWrap((x11_2 + x15_5)) & 4294967295)
+		x7_4 := (x7_3 ^ x11_3)
+		x7_5 := ((alWrap(alShl(x7_4, 7)) | alShr(x7_4, 25)) & 4294967295)
+		x0_4 := (alWrap((x0_3 + x5_5)) & 4294967295)
+		x15_6 := (x15_5 ^ x0_4)
+		x15_7 := ((alWrap(alShl(x15_6, 16)) | alShr(x15_6, 16)) & 4294967295)
+		x10_4 := (alWrap((x10_3 + x15_7)) & 4294967295)
+		x5_6 := (x5_5 ^ x10_4)
+		x5_7 := ((alWrap(alShl(x5_6, 12)) | alShr(x5_6, 20)) & 4294967295)
+		x0_5 := (alWrap((x0_4 + x5_7)) & 4294967295)
+		x15_8 := (x15_7 ^ x0_5)
+		x15_9 := ((alWrap(alShl(x15_8, 8)) | alShr(x15_8, 24)) & 4294967295)
+		x10_5 := (alWrap((x10_4 + x15_9)) & 4294967295)
+		x5_8 := (x5_7 ^ x10_5)
+		x5_9 := ((alWrap(alShl(x5_8, 7)) | alShr(x5_8, 25)) & 4294967295)
+		x1_4 := (alWrap((x1_3 + x6_5)) & 4294967295)
+		x12_6 := (x12_5 ^ x1_4)
+		x12_7 := ((alWrap(alShl(x12_6, 16)) | alShr(x12_6, 16)) & 4294967295)
+		x11_4 := (alWrap((x11_3 + x12_7)) & 4294967295)
+		x6_6 := (x6_5 ^ x11_4)
+		x6_7 := ((alWrap(alShl(x6_6, 12)) | alShr(x6_6, 20)) & 4294967295)
+		x1_5 := (alWrap((x1_4 + x6_7)) & 4294967295)
+		x12_8 := (x12_7 ^ x1_5)
+		x12_9 := ((alWrap(alShl(x12_8, 8)) | alShr(x12_8, 24)) & 4294967295)
+		x11_5 := (alWrap((x11_4 + x12_9)) & 4294967295)
+		x6_8 := (x6_7 ^ x11_5)
+		x6_9 := ((alWrap(alShl(x6_8, 7)) | alShr(x6_8, 25)) & 4294967295)
+		x2_4 := (alWrap((x2_3 + x7_5)) & 4294967295)
+		x13_6 := (x13_5 ^ x2_4)
+		x13_7 := ((alWrap(alShl(x13_6, 16)) | alShr(x13_6, 16)) & 4294967295)
+		x8_4 := (alWrap((x8_3 + x13_7)) & 4294967295)
+		x7_6 := (x7_5 ^ x8_4)
+		x7_7 := ((alWrap(alShl(x7_6, 12)) | alShr(x7_6, 20)) & 4294967295)
+		x2_5 := (alWrap((x2_4 + x7_7)) & 4294967295)
+		x13_8 := (x13_7 ^ x2_5)
+		x13_9 := ((alWrap(alShl(x13_8, 8)) | alShr(x13_8, 24)) & 4294967295)
+		x8_5 := (alWrap((x8_4 + x13_9)) & 4294967295)
+		x7_8 := (x7_7 ^ x8_5)
+		x7_9 := ((alWrap(alShl(x7_8, 7)) | alShr(x7_8, 25)) & 4294967295)
+		x3_4 := (alWrap((x3_3 + x4_5)) & 4294967295)
+		x14_6 := (x14_5 ^ x3_4)
+		x14_7 := ((alWrap(alShl(x14_6, 16)) | alShr(x14_6, 16)) & 4294967295)
+		x9_4 := (alWrap((x9_3 + x14_7)) & 4294967295)
+		x4_6 := (x4_5 ^ x9_4)
+		x4_7 := ((alWrap(alShl(x4_6, 12)) | alShr(x4_6, 20)) & 4294967295)
+		x3_5 := (alWrap((x3_4 + x4_7)) & 4294967295)
+		x14_8 := (x14_7 ^ x3_5)
+		x14_9 := ((alWrap(alShl(x14_8, 8)) | alShr(x14_8, 24)) & 4294967295)
+		x9_5 := (alWrap((x9_4 + x14_9)) & 4294967295)
+		x4_8 := (x4_7 ^ x9_5)
+		x4_9 := ((alWrap(alShl(x4_8, 7)) | alShr(x4_8, 25)) & 4294967295)
+		return cc20Rounds(
+			alWrap((r + 1)),
+			x0_5,
+			x1_5,
+			x2_5,
+			x3_5,
+			x4_9,
+			x5_9,
+			x6_9,
+			x7_9,
+			x8_5,
+			x9_5,
+			x10_5,
+			x11_5,
+			x12_9,
+			x13_9,
+			x14_9,
+			x15_9,
+		)
+	}
 }
 
-// Pack constants, key, counter and nonce into the RFC 8439 layout.
+// Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
 // local
-func chacha20InitState(key string, counter int64, nonce string) []int64 /* len=16 */ {
-	return alVecFromList([]any{
-		1634760805,
-		857760878,
-		2036477234,
-		1797285236,
+func cc20KeyWords(key string, nonce string) []int64 /* len=11 */ {
+	return []any{
 		bytesU32At(key, 0),
 		bytesU32At(key, 4),
 		bytesU32At(key, 8),
@@ -1207,55 +1379,89 @@ func chacha20InitState(key string, counter int64, nonce string) []int64 /* len=1
 		bytesU32At(key, 20),
 		bytesU32At(key, 24),
 		bytesU32At(key, 28),
-		counter,
 		bytesU32At(nonce, 0),
 		bytesU32At(nonce, 4),
 		bytesU32At(nonce, 8),
-	})
-}
-
-// Apply ten column/diagonal double rounds without allocating intermediate states.
-// local
-func chacha20Rounds(r int64, s []int64 /* len=16 */) []int64 /* len=16 */ {
-	if (r == 10) {
-		return s
-	} else {
-		var s_2 []int64 /* len=16 */ = qrState(s, 0, 4, 8, 12)
-		var s_3 []int64 /* len=16 */ = qrState(s_2, 1, 5, 9, 13)
-		var s_4 []int64 /* len=16 */ = qrState(s_3, 2, 6, 10, 14)
-		var s_5 []int64 /* len=16 */ = qrState(s_4, 3, 7, 11, 15)
-		var s_6 []int64 /* len=16 */ = qrState(s_5, 0, 5, 10, 15)
-		var s_7 []int64 /* len=16 */ = qrState(s_6, 1, 6, 11, 12)
-		var s_8 []int64 /* len=16 */ = qrState(s_7, 2, 7, 8, 13)
-		var s_9 []int64 /* len=16 */ = qrState(s_8, 3, 4, 9, 14)
-		return chacha20Rounds(alWrap((r + 1)), s_9)
 	}
 }
 
-// Add the initial state back into the mixed state and serialize little-endian.
+// Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
 // local
-func chacha20Serialize(init []int64 /* len=16 */, mixed []int64 /* len=16 */, i int64, acc []string) string {
-	if (i == 16) {
-		return bytesConcat(reverse(acc))
-	} else {
-		return chacha20Serialize(
-			init,
-			mixed,
-			alWrap((i + 1)),
-			alCons(bytesU32(u32Plus(alVecRef(init, i), alVecRef(mixed, i))), acc),
-		)
-	}
+func cc20Mix(kn []int64 /* len=11 */, ctr int64) []int64 /* len=16 */ {
+	return cc20Rounds(
+		0,
+		1634760805,
+		857760878,
+		2036477234,
+		1797285236,
+		alAt(kn, 0),
+		alAt(kn, 1),
+		alAt(kn, 2),
+		alAt(kn, 3),
+		alAt(kn, 4),
+		alAt(kn, 5),
+		alAt(kn, 6),
+		alAt(kn, 7),
+		ctr,
+		alAt(kn, 8),
+		alAt(kn, 9),
+		alAt(kn, 10),
+	)
+}
+
+// Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
+// local
+func cc20BlockBytes(m []int64 /* len=16 */, kn []int64 /* len=11 */, ctr int64) string {
+	return bytesConcat(
+		[]any{
+			bytesU32((alWrap((alAt(m, 0) + 1634760805)) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 1) + 857760878)) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 2) + 2036477234)) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 3) + 1797285236)) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 4) + alAt(kn, 0))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 5) + alAt(kn, 1))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 6) + alAt(kn, 2))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 7) + alAt(kn, 3))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 8) + alAt(kn, 4))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 9) + alAt(kn, 5))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 10) + alAt(kn, 6))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 11) + alAt(kn, 7))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 12) + ctr)) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 13) + alAt(kn, 8))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 14) + alAt(kn, 9))) & 4294967295)),
+			bytesU32((alWrap((alAt(m, 15) + alAt(kn, 10))) & 4294967295)),
+		},
+	)
+}
+
+// XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
+// the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
+// local
+func cc20XorFull(data string, off int64, m []int64 /* len=16 */, kn []int64 /* len=11 */, ctr int64, acc []string) []string {
+	__th_1 := acc
+	__th_2 := alCons(bytesU32((bytesU32At(data, off) ^ (alWrap((alAt(m, 0) + 1634760805)) & 4294967295))), __th_1)
+	__th_3 := alCons(bytesU32((bytesU32At(data, alWrap((off + 4))) ^ (alWrap((alAt(m, 1) + 857760878)) & 4294967295))), __th_2)
+	__th_4 := alCons(bytesU32((bytesU32At(data, alWrap((off + 8))) ^ (alWrap((alAt(m, 2) + 2036477234)) & 4294967295))), __th_3)
+	__th_5 := alCons(bytesU32((bytesU32At(data, alWrap((off + 12))) ^ (alWrap((alAt(m, 3) + 1797285236)) & 4294967295))), __th_4)
+	__th_6 := alCons(bytesU32((bytesU32At(data, alWrap((off + 16))) ^ (alWrap((alAt(m, 4) + alAt(kn, 0))) & 4294967295))), __th_5)
+	__th_7 := alCons(bytesU32((bytesU32At(data, alWrap((off + 20))) ^ (alWrap((alAt(m, 5) + alAt(kn, 1))) & 4294967295))), __th_6)
+	__th_8 := alCons(bytesU32((bytesU32At(data, alWrap((off + 24))) ^ (alWrap((alAt(m, 6) + alAt(kn, 2))) & 4294967295))), __th_7)
+	__th_9 := alCons(bytesU32((bytesU32At(data, alWrap((off + 28))) ^ (alWrap((alAt(m, 7) + alAt(kn, 3))) & 4294967295))), __th_8)
+	__th_10 := alCons(bytesU32((bytesU32At(data, alWrap((off + 32))) ^ (alWrap((alAt(m, 8) + alAt(kn, 4))) & 4294967295))), __th_9)
+	__th_11 := alCons(bytesU32((bytesU32At(data, alWrap((off + 36))) ^ (alWrap((alAt(m, 9) + alAt(kn, 5))) & 4294967295))), __th_10)
+	__th_12 := alCons(bytesU32((bytesU32At(data, alWrap((off + 40))) ^ (alWrap((alAt(m, 10) + alAt(kn, 6))) & 4294967295))), __th_11)
+	__th_13 := alCons(bytesU32((bytesU32At(data, alWrap((off + 44))) ^ (alWrap((alAt(m, 11) + alAt(kn, 7))) & 4294967295))), __th_12)
+	__th_14 := alCons(bytesU32((bytesU32At(data, alWrap((off + 48))) ^ (alWrap((alAt(m, 12) + ctr)) & 4294967295))), __th_13)
+	__th_15 := alCons(bytesU32((bytesU32At(data, alWrap((off + 52))) ^ (alWrap((alAt(m, 13) + alAt(kn, 8))) & 4294967295))), __th_14)
+	__th_16 := alCons(bytesU32((bytesU32At(data, alWrap((off + 56))) ^ (alWrap((alAt(m, 14) + alAt(kn, 9))) & 4294967295))), __th_15)
+	return alCons(bytesU32((bytesU32At(data, alWrap((off + 60))) ^ (alWrap((alAt(m, 15) + alAt(kn, 10))) & 4294967295))), __th_16)
 }
 
 // Produce a block after the caller has checked key, nonce and counter bounds.
 // local
 func chacha20BlockCore(key string, counter int64, nonce string) string {
-	return chacha20Serialize(
-		chacha20InitState(key, counter, nonce),
-		chacha20Rounds(0, chacha20InitState(key, counter, nonce)),
-		0,
-		nil,
-	)
+	kn := cc20KeyWords(key, nonce)
+	return cc20BlockBytes(cc20Mix(kn, counter), kn, counter)
 }
 
 // Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
@@ -1303,35 +1509,30 @@ func chacha20XorBlock(data string, block string, off int64, i int64, n int64, ac
 	}
 }
 
-// Encrypt/decrypt without slicing or copying each input block.
+// Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
+// and only a short final block is serialized first.
 // local
-func chacha20Stream(key string, ctr int64, nonce string, data string, off int64, acc []string) string {
+func chacha20Stream(kn []int64 /* len=11 */, ctr int64, data string, off int64, acc []string) string {
 	rem := alWrap((alLen(data) - off))
 	if (rem <= 0) {
 		return bytesConcat(reverse(acc))
-	} else {
+	} else if (rem >= 64) {
 		return chacha20Stream(
-			key,
+			kn,
 			alWrap((ctr + 1)),
-			nonce,
 			data,
 			alWrap((off + 64)),
-			chacha20XorBlock(
-				data,
-				chacha20BlockCore(key, ctr, nonce),
-				off,
-				0,
-				func() any { if (rem < 64) { return rem }; return 64 }(),
-				acc,
-			),
+			cc20XorFull(data, off, cc20Mix(kn, ctr), kn, ctr, acc),
 		)
+	} else {
+		return bytesConcat(reverse(chacha20XorBlock(data, cc20BlockBytes(cc20Mix(kn, ctr), kn, ctr), off, 0, rem, acc)))
 	}
 }
 
 // Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
 func chacha20Encrypt(key string, counter int64, nonce string, plaintext string) string {
 	if alTruthy(chacha20InputsOk(key, counter, nonce, alLen(plaintext))) {
-		return chacha20Stream(key, counter, nonce, plaintext, 0, nil)
+		return chacha20Stream(cc20KeyWords(key, nonce), counter, plaintext, 0, nil)
 	} else {
 		panic("Invalid ChaCha20 key, nonce or counter range")
 	}
@@ -2346,12 +2547,6 @@ func edD() Field {
 	})
 }
 
-// Ed25519 group order L.
-// macro
-func edL() any {
-	return alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989")
-}
-
 // Ed25519 base point y coordinate (4/5 mod p).
 // local
 func edBy() Field {
@@ -2593,7 +2788,7 @@ func edScalarmult(scalar string, tbl []int64 /* len=960 */, secret bool) []Field
 func edWindowSelfCheck() bool {
 	tbl := edTable(edB())
 	k := alCat(bytesU64(-1), bytesU64(81985529216486895), zeroBytes(15), bytesByte(15))
-	lb := exactToBytes32(edL())
+	lb := decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
 	return (alEqual(edEncodePoint(edScalarmult(k, tbl, true)), edEncodePoint(edScalarmult(k, tbl, nil))) &&
 		alEqual(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())))
 }
@@ -2682,7 +2877,7 @@ func ed25519Pubkey(seed string) string {
 // Reduce the 64-byte little-endian hash modulo the group order.
 // local
 func edHashToScalar(h string) string {
-	return exactToBytes32(alMod((bytes32ToExact(alSub(h, 0, 32)) + (alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936") * bytes32ToExact(alSub(h, 32, 64)))), edL()))
+	return decimalToLe32(alStr(alMod((alInt(le32Decimal(alSub(h, 0, 32))) + (alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936") * alInt(le32Decimal(alSub(h, 32, 64))))), alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989"))))
 }
 
 // Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
@@ -2701,7 +2896,7 @@ func ed25519Sign(seed string, msg string) string {
 		rEnc := edEncodePoint(edScalarmult(rSc, btbl, true))
 		kHash := sha512(alCat(rEnc, pub, msg))
 		k := edHashToScalar(kHash)
-		sv := exactToBytes32(alMod((bytes32ToExact(rSc) + (bytes32ToExact(k) * bytes32ToExact(a))), edL()))
+		sv := decimalToLe32(alStr(alMod((alInt(le32Decimal(rSc)) + (alInt(le32Decimal(k)) * alInt(le32Decimal(a)))), alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989"))))
 		return alCat(rEnc, sv)
 	}
 }
@@ -2734,7 +2929,7 @@ func ed25519Verify(pub string, msg string, sig string) bool {
 		return nil
 	} else {
 		sv := alSub(sig, 32, 64)
-		if (bytes32ToExact(sv) >= edL()) {
+		if (alInt(le32Decimal(sv)) >= alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989")) {
 			return nil
 		} else {
 			rBytes := alSub(sig, 0, 32)
@@ -2787,12 +2982,6 @@ func beToDecimalLoop(s string, i int64, v string) string {
 	}
 }
 
-// Decode an unsigned big-endian value inside its caller, preserving BigInt promotion.
-// macro
-func beToInt(value any) any {
-	return alQuasiquote(alList(alSym("int"), alList(alSym("be-to-decimal-loop"), alUnquote(value), 0, "0")))
-}
-
 // Emit fixed-width bytes while carrying the exact value as a decimal string.
 // local
 func intStringToBeLoop(v string, n int64, acc []string) string {
@@ -2808,12 +2997,6 @@ func intStringToBeLoop(v string, n int64, acc []string) string {
 	}
 }
 
-// Encode an unsigned local exact integer without imposing an i64 function guard.
-// macro
-func intToBe(value any, count any) any {
-	return alQuasiquote(alList(alSym("int-string-to-be-loop"), alList(alSym("str"), alUnquote(value)), alUnquote(count), nil))
-}
-
 // Count significant bits while carrying the exact value as decimal text.
 // local
 func intBitLength(v string, n int64) int64 {
@@ -2823,24 +3006,6 @@ func intBitLength(v string, n int64) int64 {
 	} else {
 		return intBitLength(alStr(alDiv(number, 2)), alWrap((n + 1)))
 	}
-}
-
-// NIST P-256 field prime.
-// macro
-func p256P() any {
-	return alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
-}
-
-// NIST P-256 subgroup order.
-// macro
-func p256N() any {
-	return alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-}
-
-// Reduce a local exact integer to its canonical P-256 field representative.
-// macro
-func p256Mod(value any) any {
-	return alQuasiquote(alList(alSym("mod"), alUnquote(value), alList(alSym("p256-p"))))
 }
 
 // Binary modular exponentiation with exact state serialized across recursive calls.
@@ -2862,13 +3027,8 @@ func modPowLoop(baseStr string, expStr string, mStr string, accStr string) strin
 	}
 }
 
-// Raise a value modulo m without applying an i64 guard to exact operands.
-// macro
-func modPow(base any, exp any, modulus any) any {
-	return alQuasiquote(alList(alSym("int"), alList(alSym("mod-pow-loop"), alList(alSym("str"), alList(alSym("mod"), alUnquote(base), alUnquote(modulus))), alList(alSym("str"), alUnquote(exp)), alList(alSym("str"), alUnquote(modulus)), "1")))
-}
-
-// Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields.
+// Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
+// it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 type P256Point struct {
 	X string
 	Y string
@@ -2877,24 +3037,6 @@ type P256Point struct {
 
 func makeP256point(x string, y string, z string) P256Point {
 	return P256Point{X: x, Y: y, Z: z}
-}
-
-// Read a serialized Jacobian x coordinate as a local exact integer.
-// macro
-func p256X(point any) any {
-	return alQuasiquote(alList(alSym("int"), alList(alSym("p256point-x"), alUnquote(point))))
-}
-
-// Read a serialized Jacobian y coordinate as a local exact integer.
-// macro
-func p256Y(point any) any {
-	return alQuasiquote(alList(alSym("int"), alList(alSym("p256point-y"), alUnquote(point))))
-}
-
-// Read a serialized Jacobian z coordinate as a local exact integer.
-// macro
-func p256Z(point any) any {
-	return alQuasiquote(alList(alSym("int"), alList(alSym("p256point-z"), alUnquote(point))))
 }
 
 // Return the P-256 identity point.
@@ -2906,20 +3048,21 @@ func p256Infinity() P256Point {
 // Double a Jacobian point using the a=-3 formulas from SEC 1.
 // local
 func p256Double(p P256Point) P256Point {
-	if ((p256Z(p) == 0) || (p256Y(p) == 0)) {
+	y := alInt(p256pointY(p))
+	z := alInt(p256pointZ(p))
+	if ((z == 0) || (y == 0)) {
 		return p256Infinity()
 	} else {
-		x := p256X(p)
-		y := p256Y(p)
-		z := p256Z(p)
-		yy := p256Mod((y * y))
-		yyyy := p256Mod((yy * yy))
-		zz := p256Mod((z * z))
-		s := p256Mod((4 * (x * yy)))
-		m := p256Mod((3 * (p256Mod((x - zz)) * p256Mod((x + zz)))))
-		nx := p256Mod(((m * m) - (2 * s)))
-		ny := p256Mod(((m * p256Mod((s - nx))) - (8 * yyyy)))
-		nz := p256Mod((2 * (y * z)))
+		pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
+		x := alInt(p256pointX(p))
+		yy := alMod((y * y), pp)
+		yyyy := alMod((yy * yy), pp)
+		zz := alMod((z * z), pp)
+		s := alMod((4 * (x * yy)), pp)
+		m := alMod((3 * (alMod((x - zz), pp) * alMod((x + zz), pp))), pp)
+		nx := alMod(((m * m) - (2 * s)), pp)
+		ny := alMod(((m * alMod((s - nx), pp)) - (8 * yyyy)), pp)
+		nz := alMod((2 * (y * z)), pp)
 		return makeP256point(alStr(nx), alStr(ny), alStr(nz))
 	}
 }
@@ -2927,17 +3070,20 @@ func p256Double(p P256Point) P256Point {
 // Add two Jacobian points, handling identity, equality and opposite points explicitly.
 // local
 func p256Add(p P256Point, q P256Point) P256Point {
-	if (p256Z(p) == 0) {
+	pz := alInt(p256pointZ(p))
+	qz := alInt(p256pointZ(q))
+	if (pz == 0) {
 		return q
-	} else if (p256Z(q) == 0) {
+	} else if (qz == 0) {
 		return p
 	} else {
-		z1z1 := p256Mod((p256Z(p) * p256Z(p)))
-		z2z2 := p256Mod((p256Z(q) * p256Z(q)))
-		u1 := p256Mod((p256X(p) * z2z2))
-		u2 := p256Mod((p256X(q) * z1z1))
-		s1 := p256Mod((p256Y(p) * (p256Z(q) * z2z2)))
-		s2 := p256Mod((p256Y(q) * (p256Z(p) * z1z1)))
+		pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
+		z1z1 := alMod((pz * pz), pp)
+		z2z2 := alMod((qz * qz), pp)
+		u1 := alMod((alInt(p256pointX(p)) * z2z2), pp)
+		u2 := alMod((alInt(p256pointX(q)) * z1z1), pp)
+		s1 := alMod((alInt(p256pointY(p)) * (qz * z2z2)), pp)
+		s2 := alMod((alInt(p256pointY(q)) * (pz * z1z1)), pp)
 		if (u1 == u2) {
 			if (s1 == s2) {
 				return p256Double(p)
@@ -2945,14 +3091,14 @@ func p256Add(p P256Point, q P256Point) P256Point {
 				return p256Infinity()
 			}
 		} else {
-			h := p256Mod((u2 - u1))
-			r := p256Mod((s2 - s1))
-			hh := p256Mod((h * h))
-			hhh := p256Mod((h * hh))
-			v := p256Mod((u1 * hh))
-			nx := p256Mod((((r * r) - hhh) - (2 * v)))
-			ny := p256Mod(((r * p256Mod((v - nx))) - (s1 * hhh)))
-			nz := p256Mod((h * (p256Z(p) * p256Z(q))))
+			h := alMod((u2 - u1), pp)
+			r := alMod((s2 - s1), pp)
+			hh := alMod((h * h), pp)
+			hhh := alMod((h * hh), pp)
+			v := alMod((u1 * hh), pp)
+			nx := alMod((((r * r) - hhh) - (2 * v)), pp)
+			ny := alMod(((r * alMod((v - nx), pp)) - (s1 * hhh)), pp)
+			nz := alMod((h * (pz * qz)), pp)
 			return makeP256point(alStr(nx), alStr(ny), alStr(nz))
 		}
 	}
@@ -2973,18 +3119,13 @@ func p256MulLoop(kStr string, p P256Point, acc P256Point) P256Point {
 	}
 }
 
-// Multiply a P-256 point by a local exact scalar.
-// macro
-func p256Mul(scalar any, point any) any {
-	return alQuasiquote(alList(alSym("p256-mul-loop"), alList(alSym("str"), alUnquote(scalar)), alUnquote(point), alList(alSym("p256-infinity"))))
-}
-
 // Convert a non-infinity Jacobian x coordinate to serialized affine form.
 // local
 func p256AffineX(p P256Point) string {
-	zi := modPow(p256Z(p), (p256P() - 2), p256P())
-	zi2 := p256Mod((zi * zi))
-	return alStr(p256Mod((p256X(p) * zi2)))
+	pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
+	zi := alInt(modPowLoop(alStr(alMod(alInt(p256pointZ(p)), pp)), alStr((pp - 2)), alStr(pp), "1"))
+	zi2 := alMod((zi * zi), pp)
+	return alStr(alMod((alInt(p256pointX(p)) * zi2), pp))
 }
 
 // Validate and decode an uncompressed SEC1 P-256 public point.
@@ -2993,11 +3134,12 @@ func p256DecodePublic(wire string) *P256Point {
 	if ((!(alLen(wire) == 65)) || (!(alAt(wire, 0) == 4))) {
 		return nil
 	} else {
-		x := beToInt(alSub(wire, 1, 33))
-		y := beToInt(alSub(wire, 33, 65))
-		if ((x >= p256P()) ||
-			(y >= p256P()) ||
-			(!(p256Mod((y * y)) == p256Mod(((((x * x) * x) - (3 * x)) + alBigInt("41058363725152142129326129780047268409114441015993725554835256314039467401291")))))) {
+		pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
+		x := alInt(beToDecimalLoop(alSub(wire, 1, 33), 0, "0"))
+		y := alInt(beToDecimalLoop(alSub(wire, 33, 65), 0, "0"))
+		if ((x >= pp) ||
+			(y >= pp) ||
+			(!(alMod((y * y), pp) == alMod(((((x * x) * x) - (3 * x)) + alBigInt("41058363725152142129326129780047268409114441015993725554835256314039467401291")), pp)))) {
 			return nil
 		} else {
 			return makeP256point(alStr(x), alStr(y), "1")
@@ -3021,7 +3163,7 @@ func derPositiveInteger(s string, off int64, end int64) *struct{ Head string; Ta
 			((n > 1) && (alAt(s, start) == 0) && ((alAt(s, alWrap((start + 1))) & 128) == 0))) {
 			return nil
 		} else {
-			return alCons(alStr(beToInt(alSub(s, start, next))), next)
+			return alCons(alStr(alInt(beToDecimalLoop(alSub(s, start, next), 0, "0"))), next)
 		}
 	}
 }
@@ -3049,37 +3191,32 @@ func ecdsaDerRs(sig string) *struct{ Head string; Tail string } {
 	}
 }
 
-// Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation.
+// Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
 func ecdsaP256Verify(publicKey string, msg string, signature string) bool {
 	q := p256DecodePublic(publicKey)
 	rs := ecdsaDerRs(signature)
 	if ((q == nil) || (rs == nil)) {
 		return nil
 	} else {
+		pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
 		r := alInt(alHead(rs))
 		s := alInt(alTail(rs))
-		if ((r <= 0) || (r >= p256N()) || (s <= 0) || (s >= p256N())) {
+		if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
 			return nil
 		} else {
-			w := modPow(s, (p256N() - 2), p256N())
-			z := beToInt(sha256(msg))
-			u1 := alMod((z * w), p256N())
-			u2 := alMod((r * w), p256N())
+			w := alInt(modPowLoop(alStr(alMod(s, pn)), alStr((pn - 2)), alStr(pn), "1"))
+			z := alInt(beToDecimalLoop(sha256(msg), 0, "0"))
+			u1 := alMod((z * w), pn)
+			u2 := alMod((r * w), pn)
 			g := makeP256point(
 				"48439561293906451759052585252797914202762949526041747995844080717082404635286",
 				"36134250956749795798585127919587881956611106672985015071877198253568414405109",
 				"1",
 			)
-			rpoint := p256Add(p256Mul(u1, g), p256Mul(u2, q))
-			return ((!(p256Z(rpoint) == 0)) && (alMod(alInt(p256AffineX(rpoint)), p256N()) == r))
+			rpoint := p256Add(p256MulLoop(alStr(u1), g, p256Infinity()), p256MulLoop(alStr(u2), q, p256Infinity()))
+			return ((!(alInt(p256pointZ(rpoint)) == 0)) && (alMod(alInt(p256AffineX(rpoint)), pn) == r))
 		}
 	}
-}
-
-// 2^256: ladder scalars are shifted into [2^256, 2^257) so every signature runs 257 ladder steps.
-// macro
-func p256Two256() any {
-	return alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936")
 }
 
 // The NIST P-256 base point G in Jacobian form.
@@ -3110,22 +3247,29 @@ func p256Ladder(kb string, i int64, r0 P256Point, r1 P256Point) P256Point {
 	}
 }
 
-// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) has bit 256 set and
-// is congruent to k, so the ladder length never depends on the leading zero bits of k.
+// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
+// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
 // local
 func p256MulBaseSecret(kb string) P256Point {
-	k1 := (beToInt(kb) + p256N())
-	k2 := func() any { if (k1 < p256Two256()) { return (k1 + p256N()) }; return k1 }()
-	return p256Ladder(intToBe(k2, 33), 255, p256Generator(), p256Double(p256Generator()))
+	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
+	k1 := (alInt(beToDecimalLoop(kb, 0, "0")) + pn)
+	k2 := func() any { if (k1 < alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936")) { return (k1 + pn) }; return k1 }()
+	return p256Ladder(
+		intStringToBeLoop(alStr(k2), 33, nil),
+		255,
+		p256Generator(),
+		p256Double(p256Generator()),
+	)
 }
 
-// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point.
+// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
 // local
 func p256EncodeAffine(p P256Point) string {
-	zi := modPow(p256Z(p), (p256P() - 2), p256P())
-	zi2 := p256Mod((zi * zi))
-	zi3 := p256Mod((zi2 * zi))
-	return alCat(bytesByte(4), intToBe(p256Mod((p256X(p) * zi2)), 32), intToBe(p256Mod((p256Y(p) * zi3)), 32))
+	pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
+	zi := alInt(modPowLoop(alStr(alMod(alInt(p256pointZ(p)), pp)), alStr((pp - 2)), alStr(pp), "1"))
+	zi2 := alMod((zi * zi), pp)
+	zi3 := alMod((zi2 * zi), pp)
+	return alCat(bytesByte(4), intStringToBeLoop(alStr(alMod((alInt(p256pointX(p)) * zi2), pp)), 32, nil), intStringToBeLoop(alStr(alMod((alInt(p256pointY(p)) * zi3), pp)), 32, nil))
 }
 
 // A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
@@ -3135,8 +3279,9 @@ func p256ScalarOk(d string) bool {
 		(alLen(d) == 32),
 		func() any {
 			return func() any {
-				v := beToInt(d)
-				return ((v > 0) && (v < p256N()))
+				v := alInt(beToDecimalLoop(d, 0, "0"))
+				return ((v > 0) &&
+					(v < alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")))
 			}()
 		},
 	)
@@ -3166,15 +3311,16 @@ func derUint32Bytes(v string, i int64) string {
 // One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
 // local
 func ecdsaP256SignWith(dBytes string, zBytes string, kb string) *string {
-	d := beToInt(dBytes)
-	z := beToInt(zBytes)
-	k := beToInt(kb)
-	r := alMod(alInt(p256AffineX(p256MulBaseSecret(kb))), p256N())
-	s := alMod((modPow(k, (p256N() - 2), p256N()) * (z + (r * d))), p256N())
+	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
+	d := alInt(beToDecimalLoop(dBytes, 0, "0"))
+	z := alInt(beToDecimalLoop(zBytes, 0, "0"))
+	k := alInt(beToDecimalLoop(kb, 0, "0"))
+	r := alMod(alInt(p256AffineX(p256MulBaseSecret(kb))), pn)
+	s := alMod((alInt(modPowLoop(alStr(alMod(k, pn)), alStr((pn - 2)), alStr(pn), "1")) * (z + (r * d))), pn)
 	if ((r == 0) || (s == 0)) {
 		return nil
 	} else {
-		return derSeq(alCat(derUint32Bytes(intToBe(r, 32), 0), derUint32Bytes(intToBe(s, 32), 0)))
+		return derSeq(alCat(derUint32Bytes(intStringToBeLoop(alStr(r), 32, nil), 0), derUint32Bytes(intStringToBeLoop(alStr(s), 32, nil), 0)))
 	}
 }
 
@@ -3202,7 +3348,11 @@ func ecdsaP256Sign(privateKey string, msg string) *string {
 	if (!alTruthy(p256ScalarOk(privateKey))) {
 		return nil
 	} else {
-		h1 := intToBe(alMod(beToInt(sha256(msg)), p256N()), 32)
+		h1 := intStringToBeLoop(
+			alStr(alMod(alInt(beToDecimalLoop(sha256(msg), 0, "0")), alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369"))),
+			32,
+			nil,
+		)
 		one := bytesU64(72340172838076673)
 		v0 := alCat(one, one, one, one)
 		k1 := hmacSha256(zeroBytes(32), alCat(v0, bytesByte(0), privateKey, h1))
@@ -3413,8 +3563,8 @@ func pssDbPrefixOk(db string, i int64, one int64) bool {
 // Recover a fixed-width RSA encoded message after checking signature range.
 // local
 func rsaRecover(modulus string, exponent int64, signature string) *string {
-	n := beToInt(modulus)
-	s := beToInt(signature)
+	n := alInt(beToDecimalLoop(modulus, 0, "0"))
+	s := alInt(beToDecimalLoop(signature, 0, "0"))
 	k := alLen(modulus)
 	if ((k < 256) ||
 		(k > 512) ||
@@ -3427,7 +3577,7 @@ func rsaRecover(modulus string, exponent int64, signature string) *string {
 		(!((alAt(modulus, 0) & 128) == 128))) {
 		return nil
 	} else {
-		return intToBe(modPow(s, exponent, n), k)
+		return intStringToBeLoop(modPowLoop(alStr(alMod(s, n)), alStr(exponent), alStr(n), "1"), k, nil)
 	}
 }
 
@@ -4380,7 +4530,8 @@ func tlsSharedSecret(priv string, peer string) *string {
 
 // Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
 // Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
-// post-handshake reassembly, the HTTP reader and validators, and CertificateEntry extensions.
+// post-handshake reassembly, the HTTP reader and validators, CertificateEntry extensions, strict
+// X.509 extension DER, identity matching and the certificate validity window.
 func acrTlsSelfCheck() bool {
 	last := makeWord64(4294967295, 4294967294)
 	spent := tlsSeqNext(last)
@@ -4458,7 +4609,12 @@ func acrTlsSelfCheck() bool {
 																																													return alAnd(
 																																														httpsSelfCheck(),
 																																														func() any {
-																																															return alAnd(tlsCertMsgSelfCheck(), func() any { return tlsAesAlpnSelfCheck() })
+																																															return alAnd(
+																																																tlsCertMsgSelfCheck(),
+																																																func() any {
+																																																	return alAnd(tlsAesAlpnSelfCheck(), func() any { return x509SelfCheck() })
+																																																},
+																																															)
 																																														},
 																																													)
 																																												},
@@ -4703,6 +4859,225 @@ func tlsCertMsgSelfCheck() bool {
 	return (alEqual(tlsExtractLeafCert(tlsCertMsgFixture(der, "")), der) &&
 		(tlsExtractLeafCert(tlsCertMsgFixture(der, alCat(bytesU16Be(18), bytesU16Be(0)))) == nil) &&
 		(tlsExtractCertChain(tlsCertMsgFixture(der, alCat(bytesU16Be(5), bytesU16Be(0)))) == nil))
+}
+
+// Decode a BasicConstraints extnValue given as a byte list, or nil when x509-parse-basic-constraints rejects it.
+// local
+func x509BcProbe(bytes []int64, acc []string) *X509Extensions {
+	if (bytes == nil) {
+		der := bytesConcat(reverse(acc))
+		return x509ParseBasicConstraints(der, 0, alLen(der), x509ExtensionDefaults())
+	} else {
+		return x509BcProbe(alTail(bytes), alCons(bytesByte(alHead(bytes)), acc))
+	}
+}
+
+// A CA certificate stub valid from nb through na, for validity-window checks.
+// local
+func x509WindowCert(nb int64, na int64) X509Certificate {
+	return makeX509certificate(
+		"",
+		"",
+		alSym("none"),
+		"",
+		"",
+		"",
+		nb,
+		na,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+		-1,
+		nil,
+		nil,
+		nil,
+		true,
+		makeX509publickey(alSym("none"), "", 0),
+		true,
+	)
+}
+
+// Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
+// certificate validity window under the trailing epoch clock.
+// local
+func x509SelfCheck() bool {
+	empty := x509BcProbe([]any{48, 0}, nil)
+	ca := x509BcProbe([]any{48, 3, 1, 1, 255}, nil)
+	ca0 := x509BcProbe([]any{48, 6, 1, 1, 255, 2, 1, 0}, nil)
+	v6 := parseIpv6Bytes("::ffff:127.0.0.1")
+	return alAnd(
+		(!(empty == nil)),
+		func() any {
+			return alAnd(
+				(!alTruthy(x509extensionsIsCa(empty))),
+				func() any {
+					return alAnd(
+						(x509extensionsPathLen(empty) == -1),
+						func() any {
+							return alAnd(
+								(!(ca == nil)),
+								func() any {
+									return alAnd(
+										x509extensionsIsCa(ca),
+										func() any {
+											return alAnd(
+												(x509extensionsPathLen(ca) == -1),
+												func() any {
+													return alAnd(
+														(!(ca0 == nil)),
+														func() any {
+															return alAnd(
+																x509extensionsIsCa(ca0),
+																func() any {
+																	return alAnd(
+																		(x509extensionsPathLen(ca0) == 0),
+																		func() any {
+																			return alAnd(
+																				(x509BcProbe([]any{48, 2, 255, 255}, nil) == nil),
+																				func() any {
+																					return alAnd(
+																						(x509BcProbe([]any{48, 3, 1, 1, 1}, nil) == nil),
+																						func() any {
+																							return alAnd(
+																								(x509BcProbe([]any{48, 4, 1, 2, 255, 255}, nil) == nil),
+																								func() any {
+																									return alAnd(
+																										(x509BcProbe([]any{48, 5, 1, 1, 255, 255, 255}, nil) == nil),
+																										func() any {
+																											return alAnd(
+																												(x509BcProbe([]any{48, 8, 1, 1, 255, 2, 1, 0, 5, 0}, nil) == nil),
+																												func() any {
+																													return alAnd(
+																														(x509BcProbe([]any{48, 3, 4, 1, 0}, nil) == nil),
+																														func() any {
+																															return alAnd(
+																																(!(alTruthy(hostnameDnsPatternMatch("bank.com.", "*.com.")))),
+																																func() any {
+																																	return alAnd(
+																																		(!(alTruthy(hostnameDnsPatternMatch("bank.com", "*.com")))),
+																																		func() any {
+																																			return alAnd(
+																																				(!(alTruthy(hostnameDnsPatternMatch("a..com", "*..com")))),
+																																				func() any {
+																																					return alAnd(
+																																						(!(alTruthy(hostnameDnsPatternMatch("a.b.com", "*.*.com")))),
+																																						func() any {
+																																							return alAnd(
+																																								(!(alTruthy(hostnameDnsPatternMatch("127.0.0.1.", "127.0.0.1.")))),
+																																								func() any {
+																																									return alAnd(
+																																										(!(alTruthy(hostnameDnsPatternMatch("www.example.com..", "www.example.com")))),
+																																										func() any {
+																																											return alAnd(
+																																												hostnameDnsPatternMatch("www.example.com.", "www.example.com"),
+																																												func() any {
+																																													return alAnd(
+																																														hostnameDnsPatternMatch("a.example.com", "*.example.com."),
+																																														func() any {
+																																															return alAnd(
+																																																(!(v6 == nil)),
+																																																func() any {
+																																																	return alAnd(
+																																																		alEqual(v6, parseIpv6Bytes("0:0:0:0:0:ffff:7f00:1")),
+																																																		func() any {
+																																																			return alAnd(
+																																																				(!(parseIpv6Bytes("[::1.2.3.4]") == nil)),
+																																																				func() any {
+																																																					return alAnd(
+																																																						alEqual(parseIpv6Bytes("[::1.2.3.4]"), parseIpv6Bytes("::102:304")),
+																																																						func() any {
+																																																							return alAnd(
+																																																								(parseIpv6Bytes("::ffff:127.0.0.256") == nil),
+																																																								func() any {
+																																																									return alAnd(
+																																																										(parseIpv6Bytes("1:2:3:4:5:6:7:1.2.3.4") == nil),
+																																																										func() any {
+																																																											return alAnd(
+																																																												(parseIpv6Bytes("::ffff:1.2.3.4:5") == nil),
+																																																												func() any {
+																																																													return alAnd(
+																																																														(parseIpv6Bytes("1.2.3.4") == nil),
+																																																														func() any {
+																																																															return alAnd(
+																																																																x509IssuerValid(x509WindowCert(1001, 2000), 1000),
+																																																																func() any {
+																																																																	return alAnd(
+																																																																		(!(alTruthy(x509IssuerValid(x509WindowCert(1002, 2000), 1000)))),
+																																																																		func() any {
+																																																																			return alAnd(
+																																																																				x509IssuerValid(x509WindowCert(0, 1000), 1000),
+																																																																				func() any {
+																																																																					return (!(alTruthy(x509IssuerValid(x509WindowCert(0, 999), 1000))))
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
@@ -5609,29 +5984,32 @@ func x509ApplyExtension(buf string, ext []int64, state X509Extensions) *X509Exte
 	}
 }
 
-// Decode BasicConstraints cA and optional pathLenConstraint.
+// Decode BasicConstraints strictly: the SEQUENCE holds an optional cA BOOLEAN (exactly one 0x00 or 0xFF octet)
+// and then an optional canonical pathLenConstraint INTEGER, nothing else; any other or trailing content is nil.
 // local
 func x509ParseBasicConstraints(buf string, start int64, end int64, state X509Extensions) *X509Extensions {
 	seq := derReadTlv(buf, start, end)
 	if ((seq == nil) || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == end))) {
 		return nil
 	} else {
-		first := func() any { if (nth(1, seq) == nth(2, seq)) { return nil }; return derReadTlv(buf, nth(1, seq), nth(2, seq)) }()
-		ca := ((!(first == nil)) &&
-			(nth(0, first) == 1) &&
-			(alWrap((nth(2, first) - nth(1, first))) == 1) &&
-			(!(alAt(buf, nth(1, first)) == 0)))
-		poff := func() any { if ((!(first == nil)) && (nth(0, first) == 1)) { return nth(3, first) }; return nth(1, seq) }()
-		pt := func() any { if (poff == nth(2, seq)) { return nil }; return derReadTlv(buf, poff, nth(2, seq)) }()
+		cend := nth(2, seq)
+		first := func() any { if (nth(1, seq) == cend) { return nil }; return derReadTlv(buf, nth(1, seq), cend) }()
+		boolP := ((!(first == nil)) && (nth(0, first) == 1))
+		bval := func() any { if (alTruthy(boolP) && (alWrap((nth(2, first) - nth(1, first))) == 1)) { return alAt(buf, nth(1, first)) }; return -1 }()
+		poff := func() any { if alTruthy(boolP) { return nth(3, first) }; return nth(1, seq) }()
+		pt := func() any { if (poff == cend) { return nil }; return derReadTlv(buf, poff, cend) }()
 		pv := func() any { if (pt == nil) { return -1 }; return derUnsignedValue(buf, pt) }()
-		if (((!(pt == nil)) && (pv == nil)) || ((!(pt == nil)) && (!(nth(3, pt) == nth(2, seq))))) {
+		if (((first == nil) && (!(nth(1, seq) == cend))) ||
+			(alTruthy(boolP) && (!(bval == 0)) && (!(bval == 255))) ||
+			((pt == nil) && (!(poff == cend))) ||
+			((!(pt == nil)) && ((pv == nil) || (!(nth(3, pt) == cend))))) {
 			return nil
 		} else {
 			return makeX509extensions(
 				x509extensionsSanDnsNames(state),
 				x509extensionsSanIpNames(state),
 				x509extensionsSanPresent(state),
-				ca,
+				(bval == 255),
 				func() any { if (pt == nil) { return -1 }; return alInt(pv) }(),
 				x509extensionsKeyUsagePresent(state),
 				x509extensionsKeyCertSign(state),
@@ -5902,24 +6280,34 @@ func x509VerifySignature(cert X509Certificate, issuer X509Certificate) bool {
 	}
 }
 
+// Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
+// true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+// local
+func x509ClockSlack() int64 {
+	return 1
+}
+
+// Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
+// certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+// local
+func x509TimeValid(cert X509Certificate, now int64) bool {
+	return ((alWrap((now + x509ClockSlack())) >= x509certificateNotBefore(cert)) &&
+		(now <= x509certificateNotAfter(cert)))
+}
+
 // Require current validity and CA/keyCertSign constraints for an issuing certificate.
 // local
 func x509IssuerValid(cert X509Certificate, now int64) bool {
 	return alAnd(
-		(now >= x509certificateNotBefore(cert)),
+		x509TimeValid(cert, now),
 		func() any {
 			return alAnd(
-				(now <= x509certificateNotAfter(cert)),
+				x509certificateIsCa(cert),
 				func() any {
-					return alAnd(
-						x509certificateIsCa(cert),
+					return alOr(
+						(!alTruthy(x509certificateKeyUsagePresent(cert))),
 						func() any {
-							return alOr(
-								(!alTruthy(x509certificateKeyUsagePresent(cert))),
-								func() any {
-									return x509certificateKeyCertSign(cert)
-								},
-							)
+							return x509certificateKeyCertSign(cert)
 						},
 					)
 				},
@@ -5962,23 +6350,6 @@ func x509IssuerEligible(cert X509Certificate, issuer X509Certificate, now int64,
 	)
 }
 
-// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
-// charging each signature check against budget.
-// local
-func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBelow int64, budget int64) X509PathRes {
-	if (roots == nil) {
-		return makeX509pathres(nil, budget)
-	} else if (budget <= 0) {
-		return makeX509pathres(nil, 0)
-	} else if (!(alTruthy(x509IssuerEligible(cert, alHead(roots), now, caBelow)))) {
-		return x509TryRoots(cert, alTail(roots), now, caBelow, budget)
-	} else if alTruthy(x509VerifySignature(cert, alHead(roots))) {
-		return makeX509pathres(true, alWrap((budget - 1)))
-	} else {
-		return x509TryRoots(cert, alTail(roots), now, caBelow, alWrap((budget - 1)))
-	}
-}
-
 // EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
 // local
 func x509EkuPermits(cert X509Certificate, clientAuth bool) bool {
@@ -5986,6 +6357,24 @@ func x509EkuPermits(cert X509Certificate, clientAuth bool) bool {
 		return x509certificateEkuClientAuth(cert)
 	} else {
 		return x509certificateEkuServerAuth(cert)
+	}
+}
+
+// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+// enforcing purpose EKU (serverAuth or clientAuth) and charging each signature check against budget.
+// local
+func x509TryRoots(cert X509Certificate, roots []X509Certificate, now int64, caBelow int64, clientAuth bool, budget int64) X509PathRes {
+	if (roots == nil) {
+		return makeX509pathres(nil, budget)
+	} else if (budget <= 0) {
+		return makeX509pathres(nil, 0)
+	} else if ((!(alTruthy(x509EkuPermits(alHead(roots), clientAuth)))) ||
+		(!(alTruthy(x509IssuerEligible(cert, alHead(roots), now, caBelow))))) {
+		return x509TryRoots(cert, alTail(roots), now, caBelow, clientAuth, budget)
+	} else if alTruthy(x509VerifySignature(cert, alHead(roots))) {
+		return makeX509pathres(true, alWrap((budget - 1)))
+	} else {
+		return x509TryRoots(cert, alTail(roots), now, caBelow, clientAuth, alWrap((budget - 1)))
 	}
 }
 
@@ -6077,7 +6466,7 @@ func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate,
 	if ((depth > 16) || (budget <= 0)) {
 		return makeX509pathres(nil, func() any { if (budget <= 0) { return 0 }; return budget }())
 	} else {
-		r := x509TryRoots(cert, roots, now, caBelow, budget)
+		r := x509TryRoots(cert, roots, now, caBelow, clientAuth, budget)
 		if alTruthy(x509pathresOk(r)) {
 			return r
 		} else {
@@ -6131,26 +6520,21 @@ func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostnam
 									return func() any {
 										leaf := alHead(chain)
 										return alAnd(
-											(now >= x509certificateNotBefore(leaf)),
+											x509TimeValid(leaf, now),
 											func() any {
 												return alAnd(
-													(now <= x509certificateNotAfter(leaf)),
+													x509LeafUsageOk(leaf, nil),
 													func() any {
 														return alAnd(
-															x509LeafUsageOk(leaf, nil),
+															x509EndpointMatch(
+																hostname,
+																x509certificateSanDnsNames(leaf),
+																x509certificateSanIpNames(leaf),
+																x509certificateCommonName(leaf),
+																x509certificateSanPresent(leaf),
+															),
 															func() any {
-																return alAnd(
-																	x509EndpointMatch(
-																		hostname,
-																		x509certificateSanDnsNames(leaf),
-																		x509certificateSanIpNames(leaf),
-																		x509certificateCommonName(leaf),
-																		x509certificateSanPresent(leaf),
-																	),
-																	func() any {
-																		return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil, x509MaxSigChecks()))
-																	},
-																)
+																return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil, x509MaxSigChecks()))
 															},
 														)
 													},
@@ -6187,17 +6571,12 @@ func x509ValidateClientChain(chain []X509Certificate, roots []X509Certificate, n
 									return func() any {
 										leaf := alHead(chain)
 										return alAnd(
-											(now >= x509certificateNotBefore(leaf)),
+											x509TimeValid(leaf, now),
 											func() any {
 												return alAnd(
-													(now <= x509certificateNotAfter(leaf)),
+													x509LeafUsageOk(leaf, true),
 													func() any {
-														return alAnd(
-															x509LeafUsageOk(leaf, true),
-															func() any {
-																return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true, x509MaxSigChecks()))
-															},
-														)
+														return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true, x509MaxSigChecks()))
 													},
 												)
 											},

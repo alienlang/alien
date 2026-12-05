@@ -330,14 +330,14 @@ pub mod acr_cluster {
             let tp = head(tail(tail(tail(__xar_m))));
             let upd = reg_bind_name(nm, tp, my_nid, state);
             broadcast_peers(peers, vec![sym("peer-reg"), nm, tp]);
-            reg_send(reply_to, vec![sym("reg-ok"), true]);
+            reg_send(reply_to, vec![sym("reg-ok"), nm, true]);
             reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-whereis")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let res = al_map_get_or(names, nm, None);
-            reg_send(reply_to, vec![sym("whereis-reply"), res]);
+            reg_send(reply_to, vec![sym("whereis-reply"), nm, res]);
             reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-unregister")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
             (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
@@ -348,7 +348,7 @@ pub mod acr_cluster {
             if al_truthy(pidp(old_pid)) {
                 broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
             }
-            reg_send(reply_to, vec![sym("unreg-ok"), pidp(old_pid)]);
+            reg_send(reply_to, vec![sym("unreg-ok"), nm, pidp(old_pid)]);
             reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-nodes")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
             (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
@@ -610,8 +610,10 @@ pub mod acr_cluster {
                 None
             }
             Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("reg-ok")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let ok = head(tail(__xar_m));
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("reg-ok")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|nm, ok| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    let nm = head(tail(__xar_m));
+                    let ok = head(tail(tail(__xar_m)));
                     (!ok.is_none())
                 } else {
                     None
@@ -630,8 +632,10 @@ pub mod acr_cluster {
                 None
             }
             Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("whereis-reply")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let res = head(tail(__xar_m));
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("whereis-reply")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|nm, res| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    let nm = head(tail(__xar_m));
+                    let res = head(tail(tail(__xar_m)));
                     if al_truthy(pidp(res)) {
                         res
                     } else {
@@ -654,8 +658,10 @@ pub mod acr_cluster {
                 None
             }
             Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("unreg-ok")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let ok = head(tail(__xar_m));
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("unreg-ok")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|nm, ok| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    let nm = head(tail(__xar_m));
+                    let ok = head(tail(tail(__xar_m)));
                     (!ok.is_none())
                 } else {
                     None
@@ -863,12 +869,13 @@ pub mod acr_cluster {
     }
 
     /// Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+    /// Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
     /// Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
     // local
     // !caps: !io
     fn tls_write_frame(conn: tls::Tlsconnection, payload: String) -> Option<tls::Tlsconnection> {
         let plen = payload.len();
-        if (plen > 4194304) {
+        if ((plen < 0) || (plen > 4194304)) {
             tls::acr_tls_close(conn);
             None
         } else {
@@ -1172,31 +1179,37 @@ pub mod acr_cluster {
     }
 
     /// Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-    /// handler maps each decrypted request payload string to its response payload string.
+    /// Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
     // !caps: (!io !fs-ro !actors !try !dyn)
     pub fn cluster_tls_listen(port: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String) -> ClusterTlsListener {
         let pub_ = tls::acr_tls_cert_pubkey(cert_der);
-        if (pub_.is_none() || (!(pub_.len() == 32))) {
+        if ((cert_der.len() > 262131) || pub_.is_none() || (!(pub_.len() == 32))) {
             panic!("{}", "cluster-tls-listen: invalid Ed25519 certificate");
+        } else if (!(priv_seed.len() == 32)) {
+            panic!("{}", "cluster-tls-listen: invalid Ed25519 private seed");
         } else {
-            let lr = net::acr_tcp_listen(port);
-            let lfd = head(lr);
-            let actual_port = tail(lr);
-            let sr = xa_try(
-                (|| {
-                    spawn(
-                        (|| {
-                            tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, make_tlsaccstate(None, HashMap::new(), HashMap::new(), HashMap::new(), 0))
-                        }),
-                        None
-                    )
-                })
-            );
-            if al_eq(al_at(sr, 0), sym("ok")) {
-                make_clustertlslistener(lfd, actual_port, cert_der, pub_, al_at(sr, 1))
+            let lr = net::acr_tcp_listen_opt(port);
+            if lr.is_none() {
+                panic!("{}", concat("cluster-tls-listen: failed to listen on port ", port.to_string()));
             } else {
-                net::acr_tcp_close(lfd);
-                panic!("{}", "cluster-tls-listen: could not spawn acceptor");
+                let lfd = head(lr);
+                let actual_port = tail(lr);
+                let sr = xa_try(
+                    (|| {
+                        spawn(
+                            (|| {
+                                tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, make_tlsaccstate(None, HashMap::new(), HashMap::new(), HashMap::new(), 0))
+                            }),
+                            None
+                        )
+                    })
+                );
+                if al_eq(al_at(sr, 0), sym("ok")) {
+                    make_clustertlslistener(lfd, actual_port, cert_der, pub_, al_at(sr, 1))
+                } else {
+                    net::acr_tcp_close(lfd);
+                    panic!("{}", "cluster-tls-listen: could not spawn acceptor");
+                }
             }
         }
     }
@@ -1247,7 +1260,7 @@ pub mod acr_cluster {
     }
 
     /// Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-    /// Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+    /// Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
     // !caps: !io
     pub fn cluster_tls_send(conn: tls::Tlsconnection, payload: String, timeout_ms: i64) -> P {
         let result = {

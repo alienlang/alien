@@ -1018,122 +1018,119 @@ func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, p
 }
 
 // Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
-// static ELF64 binary. Runs Stage 1 + ACR audit/rewrite/preempt pass, validates the AArch64 ACR
-// manifest + ASM IR, live-lowers optional Alien-S v2 routines for "aarch64", verifies AIR + ASM
-// call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+// static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
+// the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
+// verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
-	s1 := xaAirM4bStage1User(forms, "all", true, true, o2P)
-	topFn := nth(0, s1)
-	fnLblMap0 := nth(1, s1)
-	cmod0b := nth(2, s1)
-	dataMap := nth(3, s1)
-	lmod0 := nth(4, s1)
-	usesJitP := nth(5, s1)
-	bcloRefs0 := nth(6, s1)
-	if alTruthy(usesJitP) {
-		panic("acr-compile-a64: JIT-host compilation is not supported by the ACR runtime")
+	fr := xaAcrFront(
+		forms,
+		o2P,
+		preemptP,
+		"acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+	)
+	topFn := nth(0, fr)
+	fnLblMap0 := nth(1, fr)
+	cmod0b := nth(2, fr)
+	dataMap := nth(3, fr)
+	lmod1 := nth(4, fr)
+	bcloRefs1 := nth(5, fr)
+	fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
+	a64AsmIr := xaAcrA64FullAsmIr()
+	man := xaAcrA64Manifest(a64AsmIr)
+	manifest := xaAcrPrepareManifest(man)
+	stockRaw := alTail(manifest)
+	vr := alHead(manifest)
+	if (!alTruthy(xaAcrOkP(vr))) {
+		panic(alTail(vr))
+	} else if (!(xaAcrManBridgeMap(man) == nil)) {
+		panic("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest")
 	} else {
-		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
-		lmod1 := nth(0, passRes)
-		bcloRefs1 := nth(1, passRes)
-		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
-		a64AsmIr := xaAcrA64FullAsmIr()
-		man := xaAcrA64Manifest(a64AsmIr)
-		manifest := xaAcrPrepareManifest(man)
-		stockRaw := alTail(manifest)
-		vr := alHead(manifest)
-		if (!alTruthy(xaAcrOkP(vr))) {
-			panic(alTail(vr))
-		} else if (!(xaAcrManBridgeMap(man) == nil)) {
-			panic("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest")
+		vv := alTail(vr)
+		optData := nth(0, vv)
+		optRforms0 := nth(1, vv)
+		optSigs := nth(2, vv)
+		optLbls := nth(3, vv)
+		dataNorm0 := nth(5, vv)
+		userLfuncs := xaAirModFuncs(lmod1)
+		uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
+		optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+		asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
+		shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64")
+		optRforms := nth(0, shaken)
+		dataNorm := nth(1, shaken)
+		mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
+		mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
+		optFns0 := xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs)
+		optFns := xaAirLFixEffectsOpts(optFns0, true)
+		_asmOk := xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man))
+		optLmod := xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"})
+		ver := xaAcrVerifyModPar(optLmod, true)
+		if (nth(0, ver) == nil) {
+			panic(alCat("acr-compile-a64: optional AIR verification failed: ", xaBeA64JoinErrs(nth(1, ver))))
 		} else {
-			vv := alTail(vr)
-			optData := nth(0, vv)
-			optRforms0 := nth(1, vv)
-			optSigs := nth(2, vv)
-			optLbls := nth(3, vv)
-			dataNorm0 := nth(5, vv)
-			userLfuncs := xaAirModFuncs(lmod1)
-			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-			optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
-			asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
-			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64")
-			optRforms := nth(0, shaken)
-			dataNorm := nth(1, shaken)
-			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
-			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
-			optFns0 := xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs)
-			optFns := xaAirLFixEffectsOpts(optFns0, true)
-			_asmOk := xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man))
-			optLmod := xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"})
-			ver := xaAirVerifyModOpts(optLmod, true)
-			if (nth(0, ver) == nil) {
-				panic(alCat("acr-compile-a64: optional AIR verification failed: ", xaBeA64JoinErrs(nth(1, ver))))
-			} else {
-				cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b)
-				fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
-				raTgt := xaAirRaTargetA64()
-				svM := xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)
-				uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0, svM)
-				uChunks := nth(0, uPr)
-				cmod0c1 := nth(1, uPr)
-				tPr := xaAcrA64CompileUserChunks(
-					alTail(fSp),
-					fnLblMap,
-					dataMap,
-					cmod0c1,
-					preemptP,
-					raTgt,
-					nth(2, uPr),
-					svM,
-				)
-				topChunks := nth(0, tPr)
-				cmod0c := nth(1, tPr)
-				mf := nth(2, tPr)
-				bcloTbl := xaAirRtBcloTable()
-				bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
-				bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
-				uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
-				asmRefs := xaAcrRtStockAsmRefs()
-				uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
-				extraRoots := xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, nil))
-				rtPr := xaAirRtShakenModAndLblMapOpts("aarch64", nil, extraRoots, nil)
-				rtMod := alHead(rtPr)
-				rtFnLblMap := alTail(rtPr)
-				bcloRefs3 := xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c))
-				rtModData := xaAirModData(rtMod)
-				rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
-				cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
-				rtRes := xaBeA64CompileModPackedPar(xaAirModFuncs(rtMod), rtFnLblMap, rtDm, cmod0r, nil, nil)
-				rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
-				rtChunks := nth(0, rtPl)
-				cmod1 := xaBeA64CmodResetCode(nth(1, rtPl))
-				optDm := xaBeA64BuildDataMapLoop(optData, map[any]any{})
-				cmod1p := xaAirPreinternDataLoop(optData, cmod1)
-				optRes := xaBeA64CompileModPackedPar(optFns, mergedLbls, optDm, cmod1p, nil, nil)
-				optPl := func() any { if alTruthy(xaAirErrP(optRes)) { return func() any { panic(alTail(optRes)) }() }; return alTail(optRes) }()
-				optChunks := nth(0, optPl)
-				cmod2 := xaBeA64CmodResetCode(nth(1, optPl))
-				asmChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(a64AsmIr, 0, xaBeA64StreamNew(0, nil)))
-				ipr := xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
-				modf := alHead(ipr)
-				initIr := alTail(ipr)
-				bcloRefsF := xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(nil, modf))
-				jitStubs := xaBeA64UnusedJitCliStubs(rtMod)
-				pfxIr := xaAppendFast(xaBeA64TrampolineIr(), jitStubs)
-				pfxChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0, xaBeA64StreamNew(0, nil)))
-				initChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0, xaBeA64StreamNew(0, nil)))
-				codeChunks := alCons(pfxChunk, xaAppendFast(
-					rtChunks,
-					xaAppendFast(optChunks, alCons(asmChunk, xaAppendFast(uChunks, alCons(initChunk, topChunks)))),
-				))
-				rtData := xaBeA64RtDataForOpts(bcloRefsF, nil)
-				acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, nil), nil))
-				udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-				dataForms := xaAppendFast(rtData, xaAppendFast(acrData, udata))
-				return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, nil)
-			}
+			cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b)
+			fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
+			raTgt := xaAirRaTargetA64()
+			svM := xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)
+			uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0, svM)
+			uChunks := nth(0, uPr)
+			cmod0c1 := nth(1, uPr)
+			tPr := xaAcrA64CompileUserChunks(
+				alTail(fSp),
+				fnLblMap,
+				dataMap,
+				cmod0c1,
+				preemptP,
+				raTgt,
+				nth(2, uPr),
+				svM,
+			)
+			topChunks := nth(0, tPr)
+			cmod0c := nth(1, tPr)
+			mf := nth(2, tPr)
+			bcloTbl := xaAirRtBcloTable()
+			bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
+			bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
+			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
+			asmRefs := xaAcrRtStockAsmRefs()
+			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
+			extraRoots := xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, nil))
+			rtPr := xaAirRtShakenModAndLblMapOpts("aarch64", nil, extraRoots, nil)
+			rtMod := alHead(rtPr)
+			rtFnLblMap := alTail(rtPr)
+			bcloRefs3 := xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c))
+			rtModData := xaAirModData(rtMod)
+			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
+			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
+			rtRes := xaBeA64CompileModPackedPar(xaAirModFuncs(rtMod), rtFnLblMap, rtDm, cmod0r, nil, nil)
+			rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
+			rtChunks := nth(0, rtPl)
+			cmod1 := xaBeA64CmodResetCode(nth(1, rtPl))
+			optDm := xaBeA64BuildDataMapLoop(optData, map[any]any{})
+			cmod1p := xaAirPreinternDataLoop(optData, cmod1)
+			optRes := xaBeA64CompileModPackedPar(optFns, mergedLbls, optDm, cmod1p, nil, nil)
+			optPl := func() any { if alTruthy(xaAirErrP(optRes)) { return func() any { panic(alTail(optRes)) }() }; return alTail(optRes) }()
+			optChunks := nth(0, optPl)
+			cmod2 := xaBeA64CmodResetCode(nth(1, optPl))
+			asmChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(a64AsmIr, 0, xaBeA64StreamNew(0, nil)))
+			ipr := xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
+			modf := alHead(ipr)
+			initIr := alTail(ipr)
+			bcloRefsF := xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(nil, modf))
+			jitStubs := xaBeA64UnusedJitCliStubs(rtMod)
+			pfxIr := xaAppendFast(xaBeA64TrampolineIr(), jitStubs)
+			pfxChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0, xaBeA64StreamNew(0, nil)))
+			initChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0, xaBeA64StreamNew(0, nil)))
+			codeChunks := alCons(pfxChunk, xaAppendFast(
+				rtChunks,
+				xaAppendFast(optChunks, alCons(asmChunk, xaAppendFast(uChunks, alCons(initChunk, topChunks)))),
+			))
+			rtData := xaBeA64RtDataForOpts(bcloRefsF, nil)
+			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, nil), nil))
+			udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+			dataForms := xaAppendFast(rtData, xaAppendFast(acrData, udata))
+			return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, nil)
 		}
 	}
 }

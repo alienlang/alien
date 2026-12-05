@@ -503,94 +503,91 @@ fn xa_acr_c_full_manifest() -> Val {
 }
 
 /// Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
-/// Rejects JIT-host programs fail-closed, runs audit/rewrite + preemption poll pass, live-lowers the
-/// validated ACR runtime manifest, tree-shakes stock runtime via merged refs, verifies every user
-/// function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+/// Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
+/// live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
+/// merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
 // local
 // !caps: (!jit !io !try)
 fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
-    let s1 = xa_air_m4b_stage1_user(forms, "all", true, true, o2_p);
-    let top_fn = nth(0, s1);
-    let fn_lbl_map0 = nth(1, s1);
-    let cmod0b = nth(2, s1);
-    let data_map = nth(3, s1);
-    let lmod0 = nth(4, s1);
-    let uses_jit_p = nth(5, s1);
-    let bclo_refs0 = nth(6, s1);
-    if al_truthy(uses_jit_p) {
-        panic!("{}", "acr-compile: JIT-host compilation is not supported by the ACR runtime");
+    let fr = xa_acr_front(
+        forms,
+        o2_p,
+        preempt_p,
+        "acr-compile: JIT-host compilation is not supported by the ACR runtime"
+    );
+    let top_fn = nth(0, fr);
+    let fn_lbl_map0 = nth(1, fr);
+    let cmod0b = nth(2, fr);
+    let data_map = nth(3, fr);
+    let lmod1 = nth(4, fr);
+    let bclo_refs1 = nth(5, fr);
+    let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
+    let man = xa_acr_c_full_manifest();
+    let manifest = xa_acr_prepare_manifest(man);
+    let stock_raw = tail(manifest);
+    let vr = head(manifest);
+    if (!al_truthy(xa_acr_ok_p(vr))) {
+        panic!("{}", tail(vr));
+    } else if (!xa_acr_man_bridge_map(man).is_none()) {
+        panic!("{}", "acr-compile: unexpected bridge-map in bundled ACR runtime manifest");
     } else {
-        let pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p);
-        let lmod1 = nth(0, pass_res);
-        let bclo_refs1 = nth(1, pass_res);
-        let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
-        let man = xa_acr_c_full_manifest();
-        let manifest = xa_acr_prepare_manifest(man);
-        let stock_raw = tail(manifest);
-        let vr = head(manifest);
-        if (!al_truthy(xa_acr_ok_p(vr))) {
-            panic!("{}", tail(vr));
-        } else if (!xa_acr_man_bridge_map(man).is_none()) {
-            panic!("{}", "acr-compile: unexpected bridge-map in bundled ACR runtime manifest");
+        let vv = tail(vr);
+        let opt_data = nth(0, vv);
+        let opt_rforms0 = nth(1, vv);
+        let opt_sigs = nth(2, vv);
+        let opt_lbls = nth(3, vv);
+        let asm_norm = nth(4, vv);
+        let data_norm0 = nth(5, vv);
+        let user_lfuncs = xa_air_mod_funcs(lmod1);
+        let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
+        let opt_user_refs = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+        let asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None);
+        let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "x86-64");
+        let opt_rforms = nth(0, shaken);
+        let data_norm = nth(1, shaken);
+        let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+        let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
+        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);
+        let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
+        let _asm_ok = xa_acr_c_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
+        let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
+        let ver = xa_acr_verify_mod_par(opt_lmod, true);
+        if (nth(0, ver)).is_none() {
+            panic!("{}", concat("acr-compile: optional AIR verification failed: ", xa_be_x64_join_errs(nth(1, ver))));
         } else {
-            let vv = tail(vr);
-            let opt_data = nth(0, vv);
-            let opt_rforms0 = nth(1, vv);
-            let opt_sigs = nth(2, vv);
-            let opt_lbls = nth(3, vv);
-            let asm_norm = nth(4, vv);
-            let data_norm0 = nth(5, vv);
-            let user_lfuncs = xa_air_mod_funcs(lmod1);
-            let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
-            let opt_user_refs = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
-            let asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None);
-            let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "x86-64");
-            let opt_rforms = nth(0, shaken);
-            let data_norm = nth(1, shaken);
-            let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
-            let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
-            let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);
-            let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
-            let _asm_ok = xa_acr_c_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
-            let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
-            let ver = xa_air_verify_mod_opts(opt_lmod, true);
-            if (nth(0, ver)).is_none() {
-                panic!("{}", concat("acr-compile: optional AIR verification failed: ", xa_be_x64_join_errs(nth(1, ver))));
+            let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+            let asm_refs = xa_acr_rt_stock_asm_refs();
+            let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
+            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None);
+            let cmod0d = nth(0, s2);
+            let sst2 = nth(1, s2);
+            let bclo_refs = nth(2, s2);
+            let opt_dm = xa_be_x64_build_data_map_loop(opt_data, HashMap::new());
+            let opr = xa_acr_c_compile_opt_fns(opt_fns, opt_data, merged_lbls, opt_dm, cmod0d, sst2);
+            let cmod_opt = xa_cmod_upd(head(opr), _code, None);
+            let sst_opt0 = tail(opr);
+            let sst_opt = (if asm_norm.is_none() { sst_opt0 } else { xa_stream_add_ir(asm_norm, 4194304, sst_opt0) });
+            let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), None, None);
+            let fpr = xa_acr_c_compile_user_fns(head(f_sp), xa_air_mod_data(lmod1), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt, 0);
+            let cmod1 = xa_cmod_upd(nth(0, fpr), _code, None);
+            let sst3 = nth(1, fpr);
+            let tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, xa_air_ra_target_x64(), None, nth(2, fpr));
+            let ipr = xa_air_m4b_compile_init_program(nth(0, tpr), top_fn, sst3);
+            let modf = head(ipr);
+            let sstf = xa_air_stream_irs(nth(1, tpr), tail(ipr));
+            let bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf));
+            let rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None);
+            let mf = nth(2, tpr);
+            let rtdata = if data_norm.is_none() {
+                rtdata0
             } else {
-                let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
-                let asm_refs = xa_acr_rt_stock_asm_refs();
-                let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
-                let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None);
-                let cmod0d = nth(0, s2);
-                let sst2 = nth(1, s2);
-                let bclo_refs = nth(2, s2);
-                let opt_dm = xa_be_x64_build_data_map_loop(opt_data, HashMap::new());
-                let opr = xa_acr_c_compile_opt_fns(opt_fns, opt_data, merged_lbls, opt_dm, cmod0d, sst2);
-                let cmod_opt = xa_cmod_upd(head(opr), _code, None);
-                let sst_opt0 = tail(opr);
-                let sst_opt = (if asm_norm.is_none() { sst_opt0 } else { xa_stream_add_ir(asm_norm, 4194304, sst_opt0) });
-                let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), None, None);
-                let fpr = xa_acr_c_compile_user_fns(head(f_sp), xa_air_mod_data(lmod1), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt, 0);
-                let cmod1 = xa_cmod_upd(nth(0, fpr), _code, None);
-                let sst3 = nth(1, fpr);
-                let tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, xa_air_ra_target_x64(), None, nth(2, fpr));
-                let ipr = xa_air_m4b_compile_init_program(nth(0, tpr), top_fn, sst3);
-                let modf = head(ipr);
-                let sstf = xa_air_stream_irs(nth(1, tpr), tail(ipr));
-                let bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf));
-                let rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None);
-                let mf = nth(2, tpr);
-                let rtdata = if data_norm.is_none() {
-                    rtdata0
-                } else {
-                    xa_append_fast(
-                        rtdata0,
-                        cons(vec![xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None))
-                    )
-                };
-                let udata = xa_build_user_data(modf);
-                xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
-            }
+                xa_append_fast(
+                    rtdata0,
+                    cons(vec![xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None))
+                )
+            };
+            let udata = xa_build_user_data(modf);
+            xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
         }
     }
 }

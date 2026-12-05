@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 415 fns, 12 structs | 61 effectful]
+// [Alien pure view (ts) | 428 fns, 12 structs | 61 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -312,15 +312,56 @@ export namespace acr_tls {
     }
   }
 
-  /** Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil. */
+  /** Format a 16-bit value as four lowercase hex digits (one IPv6 group). */
+  // local
+  function ipv6Hex16(v: bigint): string {
+    return (ipv6NibbleChar(((v >> 12n) & 15n)) + ipv6NibbleChar(((v >> 8n) & 15n)) + ipv6NibbleChar(((v >> 4n) & 15n)) + ipv6NibbleChar((v & 15n)));
+  }
+
+  /** Index of the last ":" in s at or before byte i, or -1. */
+  // local
+  function ipv6LastColon(s: string, i: bigint): bigint {
+    if ((i < 0n)) {
+      return -1n;
+    } else if ((al_at(s, i) === 58n)) {
+      return i;
+    } else {
+      return ipv6LastColon(s, al_wrap((i - 1n)));
+    }
+  }
+
+  /**
+   * Rewrite the RFC 4291 section 2.2 trailing dotted quad (x:x:x:x:x:x:d.d.d.d, e.g. ::ffff:127.0.0.1) as its two
+   * 16-bit groups. Returns s unchanged when it has no dot, and "" (never a valid literal) when the text after the
+   * last colon is not a canonical IPv4 literal.
+   */
+  // local
+  function ipv6ExpandDottedTail(s: string): string {
+    if ((bytesFindByte(s, 0n, 46n) < 0n)) {
+      return s;
+    } else {
+      const c = ipv6LastColon(s, al_wrap((al_len(s) - 1n)));
+      const v4 = ((c < 0n) ? null : parseIpv4Bytes(al_sub(s, al_wrap((c + 1n)), al_len(s))));
+      if ((v4 === null)) {
+        return "";
+      } else {
+        return (al_sub(s, 0n, al_wrap((c + 1n))) + ipv6Hex16((al_wrap((al_at(v4, 0n) << 8n)) | al_at(v4, 1n))) + ":" + ipv6Hex16((al_wrap((al_at(v4, 2n) << 8n)) | al_at(v4, 3n))));
+      }
+    }
+  }
+
+  /**
+   * Parse an RFC 4291 IPv6 literal (supporting :: compression, a trailing dotted-quad IPv4 part and optional
+   * brackets) to 16 bytes, or nil.
+   */
   // local
   function parseIpv6Bytes(s0: string): string | null {
     const n0 = al_len(s0);
-    const s = (
+    const s = ipv6ExpandDottedTail((
       ((n0 >= 2n) && (al_at(s0, 0n) === 91n) && (al_at(s0, al_wrap((n0 - 1n))) === 93n))
         ? al_sub(s0, 1n, al_wrap((n0 - 1n)))
         : s0
-    );
+    ));
     const n = al_len(s);
     const dpos = stringFind(s, "::", 0n);
     if ((dpos < 0n)) {
@@ -360,29 +401,65 @@ export namespace acr_tls {
     );
   }
 
-  /** Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs. */
+  /** Drop one trailing root dot from an absolute DNS name; RFC 6125 compares names without it. */
   // local
-  function hostnameDnsPatternMatch(host: string, pattern: string): boolean {
-    if (((al_len(host) === 0n) ||
-      (al_len(pattern) === 0n) ||
+  function dnsStripRootDot(s: string): string {
+    if (((al_len(s) > 0n) && (al_at(s, al_wrap((al_len(s) - 1n))) === 46n))) {
+      return al_sub(s, 0n, al_wrap((al_len(s) - 1n)));
+    } else {
+      return s;
+    }
+  }
+
+  /** Return t if DNS name s is empty or has an empty label (a leading or trailing dot, or two adjacent dots). */
+  // local
+  function dnsEmptyLabelP(s: string): boolean {
+    return (
+      al_bool((al_len(s) === 0n)) ||
+      (
+        al_bool((al_at(s, 0n) === 46n)) ||
+        (
+          al_bool((al_at(s, al_wrap((al_len(s) - 1n))) === 46n)) ||
+          al_bool((stringFind(s, "..", 0n) >= 0n))
+        )
+      )
+    );
+  }
+
+  /**
+   * Match one RFC 6125 DNS identity after dropping one trailing root dot from each side: an exact name, or a
+   * single left-most "*" label standing for one non-empty host label over a suffix of at least two labels.
+   * Empty labels, NULs, IP literals (as host or pattern), a "*" in the host and any other "*" never match.
+   */
+  // local
+  function hostnameDnsPatternMatch(host0: string, pattern0: string): boolean {
+    const host = dnsStripRootDot(host0);
+    const pattern = dnsStripRootDot(pattern0);
+    if ((al_truthy(dnsEmptyLabelP(host)) ||
+      al_truthy(dnsEmptyLabelP(pattern)) ||
       (bytesFindByte(host, 0n, 0n) >= 0n) ||
       (bytesFindByte(pattern, 0n, 0n) >= 0n) ||
+      (bytesFindByte(host, 0n, 42n) >= 0n) ||
       al_truthy(hostnameIpLiteral(host)) ||
       al_truthy(hostnameIpLiteral(pattern)))) {
       return null;
     } else if ((!((al_len(pattern) > 2n) && (al_at(pattern, 0n) === 42n) && (al_at(pattern, 1n) === 46n)))) {
-      return dnsEqual(host, pattern);
+      return ((bytesFindByte(pattern, 0n, 42n) < 0n) ? dnsEqual(host, pattern) : null);
     } else {
       const suffix = al_sub(pattern, 1n, al_len(pattern));
       const dot2 = bytesFindByte(suffix, 1n, 46n);
       const split = bytesFindByte(host, 0n, 46n);
       return (
-        (dot2 >= 0n)
+        (bytesFindByte(suffix, 0n, 42n) < 0n)
           ? (
-            (split > 0n)
+            (dot2 >= 0n)
               ? (
-                (al_wrap((al_len(host) - split)) === al_len(suffix))
-                  ? dnsEqual(al_sub(host, split, al_len(host)), suffix)
+                (split > 0n)
+                  ? (
+                    (al_wrap((al_len(host) - split)) === al_len(suffix))
+                      ? dnsEqual(al_sub(host, split, al_len(host)), suffix)
+                      : null
+                  )
                   : null
               )
               : null
@@ -667,18 +744,23 @@ export namespace acr_tls {
   }
 
   /**
-   * Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
-   * Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
+   * Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
+   * local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
    */
-  // macro
-  export function exactToBytes32(value: unknown): unknown {
-    return [sym("let*"), [[sym("number#"), value], [sym("radix#"), 18446744073709551616n], [sym("hi#"), [sym("/"), sym("number#"), sym("radix#")]], [sym("hi2#"), [sym("/"), sym("hi#"), sym("radix#")]]], [sym("cat"), [sym("bytes-u64"), [sym("mod"), sym("number#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi2#"), sym("radix#")]], [sym("bytes-u64"), [sym("/"), sym("hi2#"), sym("radix#")]]]];
+  // local
+  function decimalToLe32(dec: string): string {
+    const number = al_int(dec);
+    const radix = 18446744073709551616n;
+    const hi = al_div(number, radix);
+    const hi2 = al_div(hi, radix);
+    return (bytesU64(al_mod(number, radix)) + bytesU64(al_mod(hi, radix)) + bytesU64(al_mod(hi2, radix)) + bytesU64(al_div(hi2, radix)));
   }
 
-  /** Load four exact little-endian words, without introducing a fixnum guard on the result. */
-  // macro
-  export function bytes32ToExact(value: unknown): unknown {
-    return [sym("let"), [[sym("input#"), value], [sym("radix#"), 18446744073709551616n]], [sym("+"), [sym("bytes-u64-at"), sym("input#"), 0n], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 8n], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 16n], [sym("*"), sym("radix#"), [sym("bytes-u64-at"), sym("input#"), 24n]]]]]]]];
+  /** Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value. */
+  // local
+  function le32Decimal(input: string): string {
+    const radix = 18446744073709551616n;
+    return String((bytesU64At(input, 0n) + (radix * (bytesU64At(input, 8n) + (radix * (bytesU64At(input, 16n) + (radix * bytesU64At(input, 24n))))))));
   }
 
   /** Mask a fixnum to the low 32 bits. */
@@ -1039,32 +1121,120 @@ export namespace acr_tls {
     return x25519Scalarmult(k, base9);
   }
 
-  /** Update one ChaCha20 quarter-round in a uniquely owned, packed state. */
+  /**
+   * Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
+   * the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
+   * xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
+   */
   // local
-  function qrState(s: bigint[] /* len=16 */, a: bigint, b: bigint, c: bigint, d: bigint): bigint[] /* len=16 */ {
-    const x = al_vec_ref(s, a);
-    const y = al_vec_ref(s, b);
-    const z = al_vec_ref(s, c);
-    const w = al_vec_ref(s, d);
-    const x_2 = u32Plus(x, y);
-    const w_2 = u32Rotl((w ^ x_2), 16n);
-    const z_2 = u32Plus(z, w_2);
-    const y_2 = u32Rotl((y ^ z_2), 12n);
-    const x_3 = u32Plus(x_2, y_2);
-    const w_3 = u32Rotl((w_2 ^ x_3), 8n);
-    const z_3 = u32Plus(z_2, w_3);
-    const y_3 = u32Rotl((y_2 ^ z_3), 7n);
-    return i64VecSet(i64VecSet(i64VecSet(i64VecSet(s, a, x_3), b, y_3), c, z_3), d, w_3);
+  function cc20Rounds(r: bigint, x0: bigint, x1: bigint, x2: bigint, x3: bigint, x4: bigint, x5: bigint, x6: bigint, x7: bigint, x8: bigint, x9: bigint, x10: bigint, x11: bigint, x12: bigint, x13: bigint, x14: bigint, x15: bigint): readonly bigint[] /* len=16 */ {
+    if ((r === 10n)) {
+      return [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15];
+    } else {
+      const x0_2 = (al_wrap((x0 + x4)) & 4294967295n);
+      const x12_2 = (x12 ^ x0_2);
+      const x12_3 = ((al_wrap((x12_2 << 16n)) | (x12_2 >> 16n)) & 4294967295n);
+      const x8_2 = (al_wrap((x8 + x12_3)) & 4294967295n);
+      const x4_2 = (x4 ^ x8_2);
+      const x4_3 = ((al_wrap((x4_2 << 12n)) | (x4_2 >> 20n)) & 4294967295n);
+      const x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295n);
+      const x12_4 = (x12_3 ^ x0_3);
+      const x12_5 = ((al_wrap((x12_4 << 8n)) | (x12_4 >> 24n)) & 4294967295n);
+      const x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295n);
+      const x4_4 = (x4_3 ^ x8_3);
+      const x4_5 = ((al_wrap((x4_4 << 7n)) | (x4_4 >> 25n)) & 4294967295n);
+      const x1_2 = (al_wrap((x1 + x5)) & 4294967295n);
+      const x13_2 = (x13 ^ x1_2);
+      const x13_3 = ((al_wrap((x13_2 << 16n)) | (x13_2 >> 16n)) & 4294967295n);
+      const x9_2 = (al_wrap((x9 + x13_3)) & 4294967295n);
+      const x5_2 = (x5 ^ x9_2);
+      const x5_3 = ((al_wrap((x5_2 << 12n)) | (x5_2 >> 20n)) & 4294967295n);
+      const x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295n);
+      const x13_4 = (x13_3 ^ x1_3);
+      const x13_5 = ((al_wrap((x13_4 << 8n)) | (x13_4 >> 24n)) & 4294967295n);
+      const x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295n);
+      const x5_4 = (x5_3 ^ x9_3);
+      const x5_5 = ((al_wrap((x5_4 << 7n)) | (x5_4 >> 25n)) & 4294967295n);
+      const x2_2 = (al_wrap((x2 + x6)) & 4294967295n);
+      const x14_2 = (x14 ^ x2_2);
+      const x14_3 = ((al_wrap((x14_2 << 16n)) | (x14_2 >> 16n)) & 4294967295n);
+      const x10_2 = (al_wrap((x10 + x14_3)) & 4294967295n);
+      const x6_2 = (x6 ^ x10_2);
+      const x6_3 = ((al_wrap((x6_2 << 12n)) | (x6_2 >> 20n)) & 4294967295n);
+      const x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295n);
+      const x14_4 = (x14_3 ^ x2_3);
+      const x14_5 = ((al_wrap((x14_4 << 8n)) | (x14_4 >> 24n)) & 4294967295n);
+      const x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295n);
+      const x6_4 = (x6_3 ^ x10_3);
+      const x6_5 = ((al_wrap((x6_4 << 7n)) | (x6_4 >> 25n)) & 4294967295n);
+      const x3_2 = (al_wrap((x3 + x7)) & 4294967295n);
+      const x15_2 = (x15 ^ x3_2);
+      const x15_3 = ((al_wrap((x15_2 << 16n)) | (x15_2 >> 16n)) & 4294967295n);
+      const x11_2 = (al_wrap((x11 + x15_3)) & 4294967295n);
+      const x7_2 = (x7 ^ x11_2);
+      const x7_3 = ((al_wrap((x7_2 << 12n)) | (x7_2 >> 20n)) & 4294967295n);
+      const x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295n);
+      const x15_4 = (x15_3 ^ x3_3);
+      const x15_5 = ((al_wrap((x15_4 << 8n)) | (x15_4 >> 24n)) & 4294967295n);
+      const x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295n);
+      const x7_4 = (x7_3 ^ x11_3);
+      const x7_5 = ((al_wrap((x7_4 << 7n)) | (x7_4 >> 25n)) & 4294967295n);
+      const x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295n);
+      const x15_6 = (x15_5 ^ x0_4);
+      const x15_7 = ((al_wrap((x15_6 << 16n)) | (x15_6 >> 16n)) & 4294967295n);
+      const x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295n);
+      const x5_6 = (x5_5 ^ x10_4);
+      const x5_7 = ((al_wrap((x5_6 << 12n)) | (x5_6 >> 20n)) & 4294967295n);
+      const x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295n);
+      const x15_8 = (x15_7 ^ x0_5);
+      const x15_9 = ((al_wrap((x15_8 << 8n)) | (x15_8 >> 24n)) & 4294967295n);
+      const x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295n);
+      const x5_8 = (x5_7 ^ x10_5);
+      const x5_9 = ((al_wrap((x5_8 << 7n)) | (x5_8 >> 25n)) & 4294967295n);
+      const x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295n);
+      const x12_6 = (x12_5 ^ x1_4);
+      const x12_7 = ((al_wrap((x12_6 << 16n)) | (x12_6 >> 16n)) & 4294967295n);
+      const x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295n);
+      const x6_6 = (x6_5 ^ x11_4);
+      const x6_7 = ((al_wrap((x6_6 << 12n)) | (x6_6 >> 20n)) & 4294967295n);
+      const x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295n);
+      const x12_8 = (x12_7 ^ x1_5);
+      const x12_9 = ((al_wrap((x12_8 << 8n)) | (x12_8 >> 24n)) & 4294967295n);
+      const x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295n);
+      const x6_8 = (x6_7 ^ x11_5);
+      const x6_9 = ((al_wrap((x6_8 << 7n)) | (x6_8 >> 25n)) & 4294967295n);
+      const x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295n);
+      const x13_6 = (x13_5 ^ x2_4);
+      const x13_7 = ((al_wrap((x13_6 << 16n)) | (x13_6 >> 16n)) & 4294967295n);
+      const x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295n);
+      const x7_6 = (x7_5 ^ x8_4);
+      const x7_7 = ((al_wrap((x7_6 << 12n)) | (x7_6 >> 20n)) & 4294967295n);
+      const x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295n);
+      const x13_8 = (x13_7 ^ x2_5);
+      const x13_9 = ((al_wrap((x13_8 << 8n)) | (x13_8 >> 24n)) & 4294967295n);
+      const x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295n);
+      const x7_8 = (x7_7 ^ x8_5);
+      const x7_9 = ((al_wrap((x7_8 << 7n)) | (x7_8 >> 25n)) & 4294967295n);
+      const x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295n);
+      const x14_6 = (x14_5 ^ x3_4);
+      const x14_7 = ((al_wrap((x14_6 << 16n)) | (x14_6 >> 16n)) & 4294967295n);
+      const x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295n);
+      const x4_6 = (x4_5 ^ x9_4);
+      const x4_7 = ((al_wrap((x4_6 << 12n)) | (x4_6 >> 20n)) & 4294967295n);
+      const x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295n);
+      const x14_8 = (x14_7 ^ x3_5);
+      const x14_9 = ((al_wrap((x14_8 << 8n)) | (x14_8 >> 24n)) & 4294967295n);
+      const x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295n);
+      const x4_8 = (x4_7 ^ x9_5);
+      const x4_9 = ((al_wrap((x4_8 << 7n)) | (x4_8 >> 25n)) & 4294967295n);
+      return cc20Rounds(al_wrap((r + 1n)), x0_5, x1_5, x2_5, x3_5, x4_9, x5_9, x6_9, x7_9, x8_5, x9_5, x10_5, x11_5, x12_9, x13_9, x14_9, x15_9);
+    }
   }
 
-  /** Pack constants, key, counter and nonce into the RFC 8439 layout. */
+  /** Pack the eight key words and three nonce words of an RFC 8439 block input once per message. */
   // local
-  function chacha20InitState(key: string, counter: bigint, nonce: string): bigint[] /* len=16 */ {
-    return [...[
-      1634760805n,
-      857760878n,
-      2036477234n,
-      1797285236n,
+  function cc20KeyWords(key: string, nonce: string): readonly bigint[] /* len=11 */ {
+    return [
       bytesU32At(key, 0n),
       bytesU32At(key, 4n),
       bytesU32At(key, 8n),
@@ -1073,45 +1243,121 @@ export namespace acr_tls {
       bytesU32At(key, 20n),
       bytesU32At(key, 24n),
       bytesU32At(key, 28n),
-      counter,
       bytesU32At(nonce, 0n),
       bytesU32At(nonce, 4n),
       bytesU32At(nonce, 8n)
-    ]];
+    ];
   }
 
-  /** Apply ten column/diagonal double rounds without allocating intermediate states. */
+  /** Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout). */
   // local
-  function chacha20Rounds(r: bigint, s: bigint[] /* len=16 */): bigint[] /* len=16 */ {
-    if ((r === 10n)) {
-      return s;
-    } else {
-      const s_2: bigint[] /* len=16 */ = qrState(s, 0n, 4n, 8n, 12n);
-      const s_3: bigint[] /* len=16 */ = qrState(s_2, 1n, 5n, 9n, 13n);
-      const s_4: bigint[] /* len=16 */ = qrState(s_3, 2n, 6n, 10n, 14n);
-      const s_5: bigint[] /* len=16 */ = qrState(s_4, 3n, 7n, 11n, 15n);
-      const s_6: bigint[] /* len=16 */ = qrState(s_5, 0n, 5n, 10n, 15n);
-      const s_7: bigint[] /* len=16 */ = qrState(s_6, 1n, 6n, 11n, 12n);
-      const s_8: bigint[] /* len=16 */ = qrState(s_7, 2n, 7n, 8n, 13n);
-      const s_9: bigint[] /* len=16 */ = qrState(s_8, 3n, 4n, 9n, 14n);
-      return chacha20Rounds(al_wrap((r + 1n)), s_9);
-    }
+  function cc20Mix(kn: readonly bigint[] /* len=11 */, ctr: bigint): readonly bigint[] /* len=16 */ {
+    return cc20Rounds(0n, 1634760805n, 857760878n, 2036477234n, 1797285236n, al_at(kn, 0n), al_at(kn, 1n), al_at(kn, 2n), al_at(kn, 3n), al_at(kn, 4n), al_at(kn, 5n), al_at(kn, 6n), al_at(kn, 7n), ctr, al_at(kn, 8n), al_at(kn, 9n), al_at(kn, 10n));
   }
 
-  /** Add the initial state back into the mixed state and serialize little-endian. */
+  /** Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward). */
   // local
-  function chacha20Serialize(init: bigint[] /* len=16 */, mixed: bigint[] /* len=16 */, i: bigint, acc: readonly string[]): string {
-    if ((i === 16n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      return chacha20Serialize(init, mixed, al_wrap((i + 1n)), cons(bytesU32(u32Plus(al_vec_ref(init, i), al_vec_ref(mixed, i))), acc));
-    }
+  function cc20BlockBytes(m: readonly bigint[] /* len=16 */, kn: readonly bigint[] /* len=11 */, ctr: bigint): string {
+    return bytesConcat(
+      [
+        bytesU32((al_wrap((al_at(m, 0n) + 1634760805n)) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 1n) + 857760878n)) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 2n) + 2036477234n)) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 3n) + 1797285236n)) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 4n) + al_at(kn, 0n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 5n) + al_at(kn, 1n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 6n) + al_at(kn, 2n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 7n) + al_at(kn, 3n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 8n) + al_at(kn, 4n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 9n) + al_at(kn, 5n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 10n) + al_at(kn, 6n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 11n) + al_at(kn, 7n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 12n) + ctr)) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 13n) + al_at(kn, 8n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 14n) + al_at(kn, 9n))) & 4294967295n)),
+        bytesU32((al_wrap((al_at(m, 15n) + al_at(kn, 10n))) & 4294967295n))
+      ]
+    );
+  }
+
+  /**
+   * XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
+   * the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
+   */
+  // local
+  function cc20XorFull(data: string, off: bigint, m: readonly bigint[] /* len=16 */, kn: readonly bigint[] /* len=11 */, ctr: bigint, acc: readonly string[]): readonly string[] {
+    const __th_1 = acc;
+    const __th_2 = cons(
+      bytesU32((bytesU32At(data, off) ^ (al_wrap((al_at(m, 0n) + 1634760805n)) & 4294967295n))),
+      __th_1
+    );
+    const __th_3 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 4n))) ^ (al_wrap((al_at(m, 1n) + 857760878n)) & 4294967295n))),
+      __th_2
+    );
+    const __th_4 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 8n))) ^ (al_wrap((al_at(m, 2n) + 2036477234n)) & 4294967295n))),
+      __th_3
+    );
+    const __th_5 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 12n))) ^ (al_wrap((al_at(m, 3n) + 1797285236n)) & 4294967295n))),
+      __th_4
+    );
+    const __th_6 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 16n))) ^ (al_wrap((al_at(m, 4n) + al_at(kn, 0n))) & 4294967295n))),
+      __th_5
+    );
+    const __th_7 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 20n))) ^ (al_wrap((al_at(m, 5n) + al_at(kn, 1n))) & 4294967295n))),
+      __th_6
+    );
+    const __th_8 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 24n))) ^ (al_wrap((al_at(m, 6n) + al_at(kn, 2n))) & 4294967295n))),
+      __th_7
+    );
+    const __th_9 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 28n))) ^ (al_wrap((al_at(m, 7n) + al_at(kn, 3n))) & 4294967295n))),
+      __th_8
+    );
+    const __th_10 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 32n))) ^ (al_wrap((al_at(m, 8n) + al_at(kn, 4n))) & 4294967295n))),
+      __th_9
+    );
+    const __th_11 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 36n))) ^ (al_wrap((al_at(m, 9n) + al_at(kn, 5n))) & 4294967295n))),
+      __th_10
+    );
+    const __th_12 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 40n))) ^ (al_wrap((al_at(m, 10n) + al_at(kn, 6n))) & 4294967295n))),
+      __th_11
+    );
+    const __th_13 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 44n))) ^ (al_wrap((al_at(m, 11n) + al_at(kn, 7n))) & 4294967295n))),
+      __th_12
+    );
+    const __th_14 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 48n))) ^ (al_wrap((al_at(m, 12n) + ctr)) & 4294967295n))),
+      __th_13
+    );
+    const __th_15 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 52n))) ^ (al_wrap((al_at(m, 13n) + al_at(kn, 8n))) & 4294967295n))),
+      __th_14
+    );
+    const __th_16 = cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 56n))) ^ (al_wrap((al_at(m, 14n) + al_at(kn, 9n))) & 4294967295n))),
+      __th_15
+    );
+    return cons(
+      bytesU32((bytesU32At(data, al_wrap((off + 60n))) ^ (al_wrap((al_at(m, 15n) + al_at(kn, 10n))) & 4294967295n))),
+      __th_16
+    );
   }
 
   /** Produce a block after the caller has checked key, nonce and counter bounds. */
   // local
   function chacha20BlockCore(key: string, counter: bigint, nonce: string): string {
-    return chacha20Serialize(chacha20InitState(key, counter, nonce), chacha20Rounds(0n, chacha20InitState(key, counter, nonce)), 0n, null);
+    const kn = cc20KeyWords(key, nonce);
+    return cc20BlockBytes(cc20Mix(kn, counter), kn, counter);
   }
 
   /** Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter. */
@@ -1150,21 +1396,26 @@ export namespace acr_tls {
     }
   }
 
-  /** Encrypt/decrypt without slicing or copying each input block. */
+  /**
+   * Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
+   * and only a short final block is serialized first.
+   */
   // local
-  function chacha20Stream(key: string, ctr: bigint, nonce: string, data: string, off: bigint, acc: readonly string[]): string {
+  function chacha20Stream(kn: readonly bigint[] /* len=11 */, ctr: bigint, data: string, off: bigint, acc: readonly string[]): string {
     const rem = al_wrap((al_len(data) - off));
     if ((rem <= 0n)) {
       return bytesConcat(reverse(acc));
+    } else if ((rem >= 64n)) {
+      return chacha20Stream(kn, al_wrap((ctr + 1n)), data, al_wrap((off + 64n)), cc20XorFull(data, off, cc20Mix(kn, ctr), kn, ctr, acc));
     } else {
-      return chacha20Stream(key, al_wrap((ctr + 1n)), nonce, data, al_wrap((off + 64n)), chacha20XorBlock(data, chacha20BlockCore(key, ctr, nonce), off, 0n, ((rem < 64n) ? rem : 64n), acc));
+      return bytesConcat(reverse(chacha20XorBlock(data, cc20BlockBytes(cc20Mix(kn, ctr), kn, ctr), off, 0n, rem, acc)));
     }
   }
 
   /** Encrypt/decrypt a stream without ever reusing block counter zero on overflow. */
   export function chacha20Encrypt(key: string, counter: bigint, nonce: string, plaintext: string): string {
     if (al_truthy(chacha20InputsOk(key, counter, nonce, al_len(plaintext)))) {
-      return chacha20Stream(key, counter, nonce, plaintext, 0n, null);
+      return chacha20Stream(cc20KeyWords(key, nonce), counter, plaintext, 0n, null);
     } else {
       throw new Error("Invalid ChaCha20 key, nonce or counter range");
     }
@@ -2056,12 +2307,6 @@ export namespace acr_tls {
     ]];
   }
 
-  /** Ed25519 group order L. */
-  // macro
-  export function edL(): unknown {
-    return 7237005577332262213973186563042994240857116359379907606001950938285454250989n;
-  }
-
   /** Ed25519 base point y coordinate (4/5 mod p). */
   // local
   function edBy(): Field {
@@ -2295,7 +2540,7 @@ export namespace acr_tls {
   function edWindowSelfCheck(): boolean {
     const tbl = edTable(edB());
     const k = (bytesU64(-1n) + bytesU64(81985529216486895n) + zeroBytes(15n) + bytesByte(15n));
-    const lb = exactToBytes32(edL());
+    const lb = decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989");
     return (
       al_equal(edEncodePoint(edScalarmult(k, tbl, true)), edEncodePoint(edScalarmult(k, tbl, null))) &&
       al_equal(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity()))
@@ -2370,7 +2615,7 @@ export namespace acr_tls {
   /** Reduce the 64-byte little-endian hash modulo the group order. */
   // local
   function edHashToScalar(h: string): string {
-    return exactToBytes32(al_mod((bytes32ToExact(al_sub(h, 0n, 32n)) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * bytes32ToExact(al_sub(h, 32n, 64n)))), edL()));
+    return decimalToLe32(String(al_mod((al_int(le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
   }
 
   /**
@@ -2391,7 +2636,7 @@ export namespace acr_tls {
       const rEnc = edEncodePoint(edScalarmult(rSc, btbl, true));
       const kHash = sha512((rEnc + pub + msg));
       const k = edHashToScalar(kHash);
-      const sv = exactToBytes32(al_mod((bytes32ToExact(rSc) + (bytes32ToExact(k) * bytes32ToExact(a))), edL()));
+      const sv = decimalToLe32(String(al_mod((al_int(le32Decimal(rSc)) + (al_int(le32Decimal(k)) * al_int(le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
       return (rEnc + sv);
     }
   }
@@ -2423,7 +2668,7 @@ export namespace acr_tls {
       return null;
     } else {
       const sv = al_sub(sig, 32n, 64n);
-      if ((bytes32ToExact(sv) >= edL())) {
+      if ((al_int(le32Decimal(sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989n)) {
         return null;
       } else {
         const rBytes = al_sub(sig, 0n, 32n);
@@ -2467,12 +2712,6 @@ export namespace acr_tls {
     }
   }
 
-  /** Decode an unsigned big-endian value inside its caller, preserving BigInt promotion. */
-  // macro
-  export function beToInt(value: unknown): unknown {
-    return [sym("int"), [sym("be-to-decimal-loop"), value, 0n, "0"]];
-  }
-
   /** Emit fixed-width bytes while carrying the exact value as a decimal string. */
   // local
   function intStringToBeLoop(v: string, n: bigint, acc: readonly string[]): string {
@@ -2484,12 +2723,6 @@ export namespace acr_tls {
     }
   }
 
-  /** Encode an unsigned local exact integer without imposing an i64 function guard. */
-  // macro
-  export function intToBe(value: unknown, count: unknown): unknown {
-    return [sym("int-string-to-be-loop"), [sym("str"), value], count, null];
-  }
-
   /** Count significant bits while carrying the exact value as decimal text. */
   // local
   function intBitLength(v: string, n: bigint): bigint {
@@ -2499,24 +2732,6 @@ export namespace acr_tls {
     } else {
       return intBitLength(String(al_div(number, 2n)), al_wrap((n + 1n)));
     }
-  }
-
-  /** NIST P-256 field prime. */
-  // macro
-  export function p256P(): unknown {
-    return 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-  }
-
-  /** NIST P-256 subgroup order. */
-  // macro
-  export function p256N(): unknown {
-    return 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
-  }
-
-  /** Reduce a local exact integer to its canonical P-256 field representative. */
-  // macro
-  export function p256Mod(value: unknown): unknown {
-    return [sym("mod"), value, [sym("p256-p")]];
   }
 
   /** Binary modular exponentiation with exact state serialized across recursive calls. */
@@ -2533,35 +2748,14 @@ export namespace acr_tls {
     }
   }
 
-  /** Raise a value modulo m without applying an i64 guard to exact operands. */
-  // macro
-  export function modPow(base: unknown, exp: unknown, modulus: unknown): unknown {
-    return [sym("int"), [sym("mod-pow-loop"), [sym("str"), [sym("mod"), base, modulus]], [sym("str"), exp], [sym("str"), modulus], "1"]];
-  }
-
-  /** Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields. */
+  /**
+   * Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
+   * it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
+   */
   export interface P256Point {
     readonly x: string;
     readonly y: string;
     readonly z: string;
-  }
-
-  /** Read a serialized Jacobian x coordinate as a local exact integer. */
-  // macro
-  export function p256X(point: unknown): unknown {
-    return [sym("int"), [sym("p256point-x"), point]];
-  }
-
-  /** Read a serialized Jacobian y coordinate as a local exact integer. */
-  // macro
-  export function p256Y(point: unknown): unknown {
-    return [sym("int"), [sym("p256point-y"), point]];
-  }
-
-  /** Read a serialized Jacobian z coordinate as a local exact integer. */
-  // macro
-  export function p256Z(point: unknown): unknown {
-    return [sym("int"), [sym("p256point-z"), point]];
   }
 
   /** Return the P-256 identity point. */
@@ -2573,20 +2767,21 @@ export namespace acr_tls {
   /** Double a Jacobian point using the a=-3 formulas from SEC 1. */
   // local
   function p256Double(p: P256Point): P256Point {
-    if (((p256Z(p) === 0n) || (p256Y(p) === 0n))) {
+    const y = al_int(p256pointY(p));
+    const z = al_int(p256pointZ(p));
+    if (((z === 0n) || (y === 0n))) {
       return p256Infinity();
     } else {
-      const x = p256X(p);
-      const y = p256Y(p);
-      const z = p256Z(p);
-      const yy = p256Mod((y * y));
-      const yyyy = p256Mod((yy * yy));
-      const zz = p256Mod((z * z));
-      const s = p256Mod((4n * (x * yy)));
-      const m = p256Mod((3n * (p256Mod((x - zz)) * p256Mod((x + zz)))));
-      const nx = p256Mod(((m * m) - (2n * s)));
-      const ny = p256Mod(((m * p256Mod((s - nx))) - (8n * yyyy)));
-      const nz = p256Mod((2n * (y * z)));
+      const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+      const x = al_int(p256pointX(p));
+      const yy = al_mod((y * y), pp);
+      const yyyy = al_mod((yy * yy), pp);
+      const zz = al_mod((z * z), pp);
+      const s = al_mod((4n * (x * yy)), pp);
+      const m = al_mod((3n * (al_mod((x - zz), pp) * al_mod((x + zz), pp))), pp);
+      const nx = al_mod(((m * m) - (2n * s)), pp);
+      const ny = al_mod(((m * al_mod((s - nx), pp)) - (8n * yyyy)), pp);
+      const nz = al_mod((2n * (y * z)), pp);
       return makeP256point(String(nx), String(ny), String(nz));
     }
   }
@@ -2594,17 +2789,20 @@ export namespace acr_tls {
   /** Add two Jacobian points, handling identity, equality and opposite points explicitly. */
   // local
   function p256Add(p: P256Point, q: P256Point): P256Point {
-    if ((p256Z(p) === 0n)) {
+    const pz = al_int(p256pointZ(p));
+    const qz = al_int(p256pointZ(q));
+    if ((pz === 0n)) {
       return q;
-    } else if ((p256Z(q) === 0n)) {
+    } else if ((qz === 0n)) {
       return p;
     } else {
-      const z1z1 = p256Mod((p256Z(p) * p256Z(p)));
-      const z2z2 = p256Mod((p256Z(q) * p256Z(q)));
-      const u1 = p256Mod((p256X(p) * z2z2));
-      const u2 = p256Mod((p256X(q) * z1z1));
-      const s1 = p256Mod((p256Y(p) * (p256Z(q) * z2z2)));
-      const s2 = p256Mod((p256Y(q) * (p256Z(p) * z1z1)));
+      const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+      const z1z1 = al_mod((pz * pz), pp);
+      const z2z2 = al_mod((qz * qz), pp);
+      const u1 = al_mod((al_int(p256pointX(p)) * z2z2), pp);
+      const u2 = al_mod((al_int(p256pointX(q)) * z1z1), pp);
+      const s1 = al_mod((al_int(p256pointY(p)) * (qz * z2z2)), pp);
+      const s2 = al_mod((al_int(p256pointY(q)) * (pz * z1z1)), pp);
       if ((u1 === u2)) {
         if ((s1 === s2)) {
           return p256Double(p);
@@ -2612,14 +2810,14 @@ export namespace acr_tls {
           return p256Infinity();
         }
       } else {
-        const h = p256Mod((u2 - u1));
-        const r = p256Mod((s2 - s1));
-        const hh = p256Mod((h * h));
-        const hhh = p256Mod((h * hh));
-        const v = p256Mod((u1 * hh));
-        const nx = p256Mod((((r * r) - hhh) - (2n * v)));
-        const ny = p256Mod(((r * p256Mod((v - nx))) - (s1 * hhh)));
-        const nz = p256Mod((h * (p256Z(p) * p256Z(q))));
+        const h = al_mod((u2 - u1), pp);
+        const r = al_mod((s2 - s1), pp);
+        const hh = al_mod((h * h), pp);
+        const hhh = al_mod((h * hh), pp);
+        const v = al_mod((u1 * hh), pp);
+        const nx = al_mod((((r * r) - hhh) - (2n * v)), pp);
+        const ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
+        const nz = al_mod((h * (pz * qz)), pp);
         return makeP256point(String(nx), String(ny), String(nz));
       }
     }
@@ -2636,18 +2834,13 @@ export namespace acr_tls {
     }
   }
 
-  /** Multiply a P-256 point by a local exact scalar. */
-  // macro
-  export function p256Mul(scalar: unknown, point: unknown): unknown {
-    return [sym("p256-mul-loop"), [sym("str"), scalar], point, [sym("p256-infinity")]];
-  }
-
   /** Convert a non-infinity Jacobian x coordinate to serialized affine form. */
   // local
   function p256AffineX(p: P256Point): string {
-    const zi = modPow(p256Z(p), (p256P() - 2n), p256P());
-    const zi2 = p256Mod((zi * zi));
-    return String(p256Mod((p256X(p) * zi2)));
+    const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+    const zi = al_int(modPowLoop(String(al_mod(al_int(p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+    const zi2 = al_mod((zi * zi), pp);
+    return String(al_mod((al_int(p256pointX(p)) * zi2), pp));
   }
 
   /** Validate and decode an uncompressed SEC1 P-256 public point. */
@@ -2656,11 +2849,12 @@ export namespace acr_tls {
     if (((!(al_len(wire) === 65n)) || (!(al_at(wire, 0n) === 4n)))) {
       return null;
     } else {
-      const x = beToInt(al_sub(wire, 1n, 33n));
-      const y = beToInt(al_sub(wire, 33n, 65n));
-      if (((x >= p256P()) ||
-        (y >= p256P()) ||
-        (!(p256Mod((y * y)) === p256Mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n)))))) {
+      const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+      const x = al_int(beToDecimalLoop(al_sub(wire, 1n, 33n), 0n, "0"));
+      const y = al_int(beToDecimalLoop(al_sub(wire, 33n, 65n), 0n, "0"));
+      if (((x >= pp) ||
+        (y >= pp) ||
+        (!(al_mod((y * y), pp) === al_mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n), pp))))) {
         return null;
       } else {
         return makeP256point(String(x), String(y), "1");
@@ -2684,7 +2878,7 @@ export namespace acr_tls {
         ((n > 1n) && (al_at(s, start) === 0n) && ((al_at(s, al_wrap((start + 1n))) & 128n) === 0n)))) {
         return null;
       } else {
-        return cons(String(beToInt(al_sub(s, start, next))), next);
+        return cons(String(al_int(beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
       }
     }
   }
@@ -2712,40 +2906,35 @@ export namespace acr_tls {
     }
   }
 
-  /** Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation. */
+  /** Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order). */
   export function ecdsaP256Verify(publicKey: string, msg: string, signature: string): boolean {
     const q = p256DecodePublic(publicKey);
     const rs = ecdsaDerRs(signature);
     if (((q === null) || (rs === null))) {
       return null;
     } else {
+      const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
       const r = al_int(head(rs));
       const s = al_int(tail(rs));
-      if (((r <= 0n) || (r >= p256N()) || (s <= 0n) || (s >= p256N()))) {
+      if (((r <= 0n) || (r >= pn) || (s <= 0n) || (s >= pn))) {
         return null;
       } else {
-        const w = modPow(s, (p256N() - 2n), p256N());
-        const z = beToInt(sha256(msg));
-        const u1 = al_mod((z * w), p256N());
-        const u2 = al_mod((r * w), p256N());
+        const w = al_int(modPowLoop(String(al_mod(s, pn)), String((pn - 2n)), String(pn), "1"));
+        const z = al_int(beToDecimalLoop(sha256(msg), 0n, "0"));
+        const u1 = al_mod((z * w), pn);
+        const u2 = al_mod((r * w), pn);
         const g = makeP256point(
           "48439561293906451759052585252797914202762949526041747995844080717082404635286",
           "36134250956749795798585127919587881956611106672985015071877198253568414405109",
           "1"
         );
-        const rpoint = p256Add(p256Mul(u1, g), p256Mul(u2, q));
+        const rpoint = p256Add(p256MulLoop(String(u1), g, p256Infinity()), p256MulLoop(String(u2), q, p256Infinity()));
         return (
-          al_bool((!(p256Z(rpoint) === 0n))) &&
-          al_bool((al_mod(al_int(p256AffineX(rpoint)), p256N()) === r))
+          al_bool((!(al_int(p256pointZ(rpoint)) === 0n))) &&
+          al_bool((al_mod(al_int(p256AffineX(rpoint)), pn) === r))
         );
       }
     }
-  }
-
-  /** 2^256: ladder scalars are shifted into [2^256, 2^257) so every signature runs 257 ladder steps. */
-  // macro
-  export function p256Two256(): unknown {
-    return 115792089237316195423570985008687907853269984665640564039457584007913129639936n;
   }
 
   /** The NIST P-256 base point G in Jacobian form. */
@@ -2779,23 +2968,29 @@ export namespace acr_tls {
   }
 
   /**
-   * Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) has bit 256 set and
-   * is congruent to k, so the ladder length never depends on the leading zero bits of k.
+   * Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
+   * congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
    */
   // local
   function p256MulBaseSecret(kb: string): P256Point {
-    const k1 = (beToInt(kb) + p256N());
-    const k2 = ((k1 < p256Two256()) ? (k1 + p256N()) : k1);
-    return p256Ladder(intToBe(k2, 33n), 255n, p256Generator(), p256Double(p256Generator()));
+    const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
+    const k1 = (al_int(beToDecimalLoop(kb, 0n, "0")) + pn);
+    const k2 = (
+      (k1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936n)
+        ? (k1 + pn)
+        : k1
+    );
+    return p256Ladder(intStringToBeLoop(String(k2), 33n, null), 255n, p256Generator(), p256Double(p256Generator()));
   }
 
-  /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point. */
+  /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime). */
   // local
   function p256EncodeAffine(p: P256Point): string {
-    const zi = modPow(p256Z(p), (p256P() - 2n), p256P());
-    const zi2 = p256Mod((zi * zi));
-    const zi3 = p256Mod((zi2 * zi));
-    return (bytesByte(4n) + intToBe(p256Mod((p256X(p) * zi2)), 32n) + intToBe(p256Mod((p256Y(p) * zi3)), 32n));
+    const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+    const zi = al_int(modPowLoop(String(al_mod(al_int(p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+    const zi2 = al_mod((zi * zi), pp);
+    const zi3 = al_mod((zi2 * zi), pp);
+    return (bytesByte(4n) + intStringToBeLoop(String(al_mod((al_int(p256pointX(p)) * zi2), pp)), 32n, null) + intStringToBeLoop(String(al_mod((al_int(p256pointY(p)) * zi3), pp)), 32n, null));
   }
 
   /** A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n. */
@@ -2804,8 +2999,11 @@ export namespace acr_tls {
     return (
       (al_len(d) === 32n)
         ? (() => {
-          const v = beToInt(d);
-          return (al_bool((v > 0n)) && al_bool((v < p256N())));
+          const v = al_int(beToDecimalLoop(d, 0n, "0"));
+          return (
+            al_bool((v > 0n)) &&
+            al_bool((v < 115792089210356248762697446949407573529996955224135760342422259061068512044369n))
+          );
         })()
         : null
     );
@@ -2835,15 +3033,16 @@ export namespace acr_tls {
   /** One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero. */
   // local
   function ecdsaP256SignWith(dBytes: string, zBytes: string, kb: string): string | null {
-    const d = beToInt(dBytes);
-    const z = beToInt(zBytes);
-    const k = beToInt(kb);
-    const r = al_mod(al_int(p256AffineX(p256MulBaseSecret(kb))), p256N());
-    const s = al_mod((modPow(k, (p256N() - 2n), p256N()) * (z + (r * d))), p256N());
+    const pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
+    const d = al_int(beToDecimalLoop(dBytes, 0n, "0"));
+    const z = al_int(beToDecimalLoop(zBytes, 0n, "0"));
+    const k = al_int(beToDecimalLoop(kb, 0n, "0"));
+    const r = al_mod(al_int(p256AffineX(p256MulBaseSecret(kb))), pn);
+    const s = al_mod((al_int(modPowLoop(String(al_mod(k, pn)), String((pn - 2n)), String(pn), "1")) * (z + (r * d))), pn);
     if (((r === 0n) || (s === 0n))) {
       return null;
     } else {
-      return derSeq((derUint32Bytes(intToBe(r, 32n), 0n) + derUint32Bytes(intToBe(s, 32n), 0n)));
+      return derSeq((derUint32Bytes(intStringToBeLoop(String(r), 32n, null), 0n) + derUint32Bytes(intStringToBeLoop(String(s), 32n, null), 0n)));
     }
   }
 
@@ -2875,7 +3074,7 @@ export namespace acr_tls {
     if ((!al_truthy(p256ScalarOk(privateKey)))) {
       return null;
     } else {
-      const h1 = intToBe(al_mod(beToInt(sha256(msg)), p256N()), 32n);
+      const h1 = intStringToBeLoop(String(al_mod(al_int(beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
       const one = bytesU64(72340172838076673n);
       const v0 = (one + one + one + one);
       const k1 = hmacSha256(zeroBytes(32n), (v0 + bytesByte(0n) + privateKey + h1));
@@ -3119,8 +3318,8 @@ export namespace acr_tls {
   /** Recover a fixed-width RSA encoded message after checking signature range. */
   // local
   function rsaRecover(modulus: string, exponent: bigint, signature: string): string | null {
-    const n = beToInt(modulus);
-    const s = beToInt(signature);
+    const n = al_int(beToDecimalLoop(modulus, 0n, "0"));
+    const s = al_int(beToDecimalLoop(signature, 0n, "0"));
     const k = al_len(modulus);
     if (((k < 256n) ||
       (k > 512n) ||
@@ -3133,7 +3332,7 @@ export namespace acr_tls {
       (!((al_at(modulus, 0n) & 128n) === 128n)))) {
       return null;
     } else {
-      return intToBe(modPow(s, exponent, n), k);
+      return intStringToBeLoop(modPowLoop(String(al_mod(s, n)), String(exponent), String(n), "1"), k, null);
     }
   }
 
@@ -4084,7 +4283,8 @@ export namespace acr_tls {
   /**
    * Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
    * Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
-   * post-handshake reassembly, the HTTP reader and validators, and CertificateEntry extensions.
+   * post-handshake reassembly, the HTTP reader and validators, CertificateEntry extensions, strict
+   * X.509 extension DER, identity matching and the certificate validity window.
    */
   export function acrTlsSelfCheck(): boolean {
     const last = makeWord64(4294967295n, 4294967294n);
@@ -4140,7 +4340,11 @@ export namespace acr_tls {
                                                                                           al_truthy(tlsPostHsSelfCheck())
                                                                                             ? (
                                                                                               al_truthy(httpsSelfCheck())
-                                                                                                ? (al_truthy(tlsCertMsgSelfCheck()) ? tlsAesAlpnSelfCheck() : null)
+                                                                                                ? (
+                                                                                                  al_truthy(tlsCertMsgSelfCheck())
+                                                                                                    ? (al_truthy(tlsAesAlpnSelfCheck()) ? x509SelfCheck() : null)
+                                                                                                    : null
+                                                                                                )
                                                                                                 : null
                                                                                             )
                                                                                             : null
@@ -4356,6 +4560,193 @@ export namespace acr_tls {
         al_bool((tlsExtractLeafCert(tlsCertMsgFixture(der, (bytesU16Be(18n) + bytesU16Be(0n)))) === null)) &&
         al_bool((tlsExtractCertChain(tlsCertMsgFixture(der, (bytesU16Be(5n) + bytesU16Be(0n)))) === null))
       )
+    );
+  }
+
+  /** Decode a BasicConstraints extnValue given as a byte list, or nil when x509-parse-basic-constraints rejects it. */
+  // local
+  function x509BcProbe(bytes: readonly bigint[], acc: readonly string[]): X509Extensions | null {
+    if ((bytes === null)) {
+      const der = bytesConcat(reverse(acc));
+      return x509ParseBasicConstraints(der, 0n, al_len(der), x509ExtensionDefaults());
+    } else {
+      return x509BcProbe(tail(bytes), cons(bytesByte(head(bytes)), acc));
+    }
+  }
+
+  /** A CA certificate stub valid from nb through na, for validity-window checks. */
+  // local
+  function x509WindowCert(nb: bigint, na: bigint): X509Certificate {
+    return makeX509certificate(
+      "",
+      "",
+      sym("none"),
+      "",
+      "",
+      "",
+      nb,
+      na,
+      "",
+      null,
+      null,
+      null,
+      true,
+      -1n,
+      null,
+      null,
+      null,
+      true,
+      makeX509publickey(sym("none"), "", 0n),
+      true
+    );
+  }
+
+  /**
+   * Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
+   * certificate validity window under the trailing epoch clock.
+   */
+  // local
+  function x509SelfCheck(): boolean {
+    const empty = x509BcProbe([48n, 0n], null);
+    const ca = x509BcProbe([48n, 3n, 1n, 1n, 255n], null);
+    const ca0 = x509BcProbe([48n, 6n, 1n, 1n, 255n, 2n, 1n, 0n], null);
+    const v6 = parseIpv6Bytes("::ffff:127.0.0.1");
+    return (
+      (!(empty === null))
+        ? (
+          (!al_truthy(x509extensionsIsCa(empty)))
+            ? (
+              (x509extensionsPathLen(empty) === -1n)
+                ? (
+                  (!(ca === null))
+                    ? (
+                      al_truthy(x509extensionsIsCa(ca))
+                        ? (
+                          (x509extensionsPathLen(ca) === -1n)
+                            ? (
+                              (!(ca0 === null))
+                                ? (
+                                  al_truthy(x509extensionsIsCa(ca0))
+                                    ? (
+                                      (x509extensionsPathLen(ca0) === 0n)
+                                        ? (
+                                          (x509BcProbe([48n, 2n, 255n, 255n], null) === null)
+                                            ? (
+                                              (x509BcProbe([48n, 3n, 1n, 1n, 1n], null) === null)
+                                                ? (
+                                                  (x509BcProbe([48n, 4n, 1n, 2n, 255n, 255n], null) === null)
+                                                    ? (
+                                                      (x509BcProbe([48n, 5n, 1n, 1n, 255n, 255n, 255n], null) === null)
+                                                        ? (
+                                                          (x509BcProbe([48n, 8n, 1n, 1n, 255n, 2n, 1n, 0n, 5n, 0n], null) === null)
+                                                            ? (
+                                                              (x509BcProbe([48n, 3n, 4n, 1n, 0n], null) === null)
+                                                                ? (
+                                                                  (!(al_truthy(hostnameDnsPatternMatch("bank.com.", "*.com."))))
+                                                                    ? (
+                                                                      (!(al_truthy(hostnameDnsPatternMatch("bank.com", "*.com"))))
+                                                                        ? (
+                                                                          (!(al_truthy(hostnameDnsPatternMatch("a..com", "*..com"))))
+                                                                            ? (
+                                                                              (!(al_truthy(hostnameDnsPatternMatch("a.b.com", "*.*.com"))))
+                                                                                ? (
+                                                                                  (!(al_truthy(hostnameDnsPatternMatch("127.0.0.1.", "127.0.0.1."))))
+                                                                                    ? (
+                                                                                      (!(al_truthy(hostnameDnsPatternMatch("www.example.com..", "www.example.com"))))
+                                                                                        ? (
+                                                                                          al_truthy(hostnameDnsPatternMatch("www.example.com.", "www.example.com"))
+                                                                                            ? (
+                                                                                              al_truthy(hostnameDnsPatternMatch("a.example.com", "*.example.com."))
+                                                                                                ? (
+                                                                                                  (!(v6 === null))
+                                                                                                    ? (
+                                                                                                      al_equal(v6, parseIpv6Bytes("0:0:0:0:0:ffff:7f00:1"))
+                                                                                                        ? (
+                                                                                                          (!(parseIpv6Bytes("[::1.2.3.4]") === null))
+                                                                                                            ? (
+                                                                                                              al_equal(parseIpv6Bytes("[::1.2.3.4]"), parseIpv6Bytes("::102:304"))
+                                                                                                                ? (
+                                                                                                                  (parseIpv6Bytes("::ffff:127.0.0.256") === null)
+                                                                                                                    ? (
+                                                                                                                      (parseIpv6Bytes("1:2:3:4:5:6:7:1.2.3.4") === null)
+                                                                                                                        ? (
+                                                                                                                          (parseIpv6Bytes("::ffff:1.2.3.4:5") === null)
+                                                                                                                            ? (
+                                                                                                                              (parseIpv6Bytes("1.2.3.4") === null)
+                                                                                                                                ? (
+                                                                                                                                  al_truthy(x509IssuerValid(x509WindowCert(1001n, 2000n), 1000n))
+                                                                                                                                    ? (
+                                                                                                                                      (!(al_truthy(x509IssuerValid(x509WindowCert(1002n, 2000n), 1000n))))
+                                                                                                                                        ? (
+                                                                                                                                          al_truthy(x509IssuerValid(x509WindowCert(0n, 1000n), 1000n))
+                                                                                                                                            ? al_bool((!(al_truthy(x509IssuerValid(x509WindowCert(0n, 999n), 1000n)))))
+                                                                                                                                            : null
+                                                                                                                                        )
+                                                                                                                                        : null
+                                                                                                                                    )
+                                                                                                                                    : null
+                                                                                                                                )
+                                                                                                                                : null
+                                                                                                                            )
+                                                                                                                            : null
+                                                                                                                        )
+                                                                                                                        : null
+                                                                                                                    )
+                                                                                                                    : null
+                                                                                                                )
+                                                                                                                : null
+                                                                                                            )
+                                                                                                            : null
+                                                                                                        )
+                                                                                                        : null
+                                                                                                    )
+                                                                                                    : null
+                                                                                                )
+                                                                                                : null
+                                                                                            )
+                                                                                            : null
+                                                                                        )
+                                                                                        : null
+                                                                                    )
+                                                                                    : null
+                                                                                )
+                                                                                : null
+                                                                            )
+                                                                            : null
+                                                                        )
+                                                                        : null
+                                                                    )
+                                                                    : null
+                                                                )
+                                                                : null
+                                                            )
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
     );
   }
 
@@ -5194,35 +5585,38 @@ export namespace acr_tls {
     }
   }
 
-  /** Decode BasicConstraints cA and optional pathLenConstraint. */
+  /**
+   * Decode BasicConstraints strictly: the SEQUENCE holds an optional cA BOOLEAN (exactly one 0x00 or 0xFF octet)
+   * and then an optional canonical pathLenConstraint INTEGER, nothing else; any other or trailing content is nil.
+   */
   // local
   function x509ParseBasicConstraints(buf: string, start: bigint, end: bigint, state: X509Extensions): X509Extensions | null {
     const seq = derReadTlv(buf, start, end);
     if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === end)))) {
       return null;
     } else {
-      const first = ((nth(1n, seq) === nth(2n, seq)) ? null : derReadTlv(buf, nth(1n, seq), nth(2n, seq)));
-      const ca = (
-        al_bool((!(first === null))) &&
-        (
-          al_bool((nth(0n, first) === 1n)) &&
-          (
-            al_bool((al_wrap((nth(2n, first) - nth(1n, first))) === 1n)) &&
-            al_bool((!(al_at(buf, nth(1n, first)) === 0n)))
-          )
-        )
+      const cend = nth(2n, seq);
+      const first = ((nth(1n, seq) === cend) ? null : derReadTlv(buf, nth(1n, seq), cend));
+      const boolP = (al_bool((!(first === null))) && al_bool((nth(0n, first) === 1n)));
+      const bval = (
+        (al_truthy(boolP) && (al_wrap((nth(2n, first) - nth(1n, first))) === 1n))
+          ? al_at(buf, nth(1n, first))
+          : -1n
       );
-      const poff = (((!(first === null)) && (nth(0n, first) === 1n)) ? nth(3n, first) : nth(1n, seq));
-      const pt = ((poff === nth(2n, seq)) ? null : derReadTlv(buf, poff, nth(2n, seq)));
+      const poff = (al_truthy(boolP) ? nth(3n, first) : nth(1n, seq));
+      const pt = ((poff === cend) ? null : derReadTlv(buf, poff, cend));
       const pv = ((pt === null) ? -1n : derUnsignedValue(buf, pt));
-      if ((((!(pt === null)) && (pv === null)) || ((!(pt === null)) && (!(nth(3n, pt) === nth(2n, seq)))))) {
+      if ((((first === null) && (!(nth(1n, seq) === cend))) ||
+        (al_truthy(boolP) && (!(bval === 0n)) && (!(bval === 255n))) ||
+        ((pt === null) && (!(poff === cend))) ||
+        ((!(pt === null)) && ((pv === null) || (!(nth(3n, pt) === cend)))))) {
         return null;
       } else {
         return makeX509extensions(
           x509extensionsSanDnsNames(state),
           x509extensionsSanIpNames(state),
           x509extensionsSanPresent(state),
-          ca,
+          al_bool((bval === 255n)),
           ((pt === null) ? -1n : al_int(pv)),
           x509extensionsKeyUsagePresent(state),
           x509extensionsKeyCertSign(state),
@@ -5499,18 +5893,35 @@ export namespace acr_tls {
     }
   }
 
+  /**
+   * Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
+   * true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+   */
+  // local
+  function x509ClockSlack(): bigint {
+    return 1n;
+  }
+
+  /**
+   * Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
+   * certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+   */
+  // local
+  function x509TimeValid(cert: X509Certificate, now: bigint): boolean {
+    return (
+      al_bool((al_wrap((now + x509ClockSlack())) >= x509certificateNotBefore(cert))) &&
+      al_bool((now <= x509certificateNotAfter(cert)))
+    );
+  }
+
   /** Require current validity and CA/keyCertSign constraints for an issuing certificate. */
   // local
   function x509IssuerValid(cert: X509Certificate, now: bigint): boolean {
     return (
-      (now >= x509certificateNotBefore(cert))
+      al_truthy(x509TimeValid(cert, now))
         ? (
-          (now <= x509certificateNotAfter(cert))
-            ? (
-              al_truthy(x509certificateIsCa(cert))
-                ? ((!al_truthy(x509certificateKeyUsagePresent(cert))) ? true : x509certificateKeyCertSign(cert))
-                : null
-            )
+          al_truthy(x509certificateIsCa(cert))
+            ? ((!al_truthy(x509certificateKeyUsagePresent(cert))) ? true : x509certificateKeyCertSign(cert))
             : null
         )
         : null
@@ -5552,25 +5963,6 @@ export namespace acr_tls {
     );
   }
 
-  /**
-   * Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
-   * charging each signature check against budget.
-   */
-  // local
-  function x509TryRoots(cert: X509Certificate, roots: readonly X509Certificate[], now: bigint, caBelow: bigint, budget: bigint): X509PathRes {
-    if ((roots === null)) {
-      return makeX509pathres(null, budget);
-    } else if ((budget <= 0n)) {
-      return makeX509pathres(null, 0n);
-    } else if ((!(al_truthy(x509IssuerEligible(cert, head(roots), now, caBelow))))) {
-      return x509TryRoots(cert, tail(roots), now, caBelow, budget);
-    } else if (al_truthy(x509VerifySignature(cert, head(roots)))) {
-      return makeX509pathres(true, al_wrap((budget - 1n)));
-    } else {
-      return x509TryRoots(cert, tail(roots), now, caBelow, al_wrap((budget - 1n)));
-    }
-  }
-
   /** EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent). */
   // local
   function x509EkuPermits(cert: X509Certificate, clientAuth: boolean): boolean {
@@ -5578,6 +5970,26 @@ export namespace acr_tls {
       return x509certificateEkuClientAuth(cert);
     } else {
       return x509certificateEkuServerAuth(cert);
+    }
+  }
+
+  /**
+   * Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+   * enforcing purpose EKU (serverAuth or clientAuth) and charging each signature check against budget.
+   */
+  // local
+  function x509TryRoots(cert: X509Certificate, roots: readonly X509Certificate[], now: bigint, caBelow: bigint, clientAuth: boolean, budget: bigint): X509PathRes {
+    if ((roots === null)) {
+      return makeX509pathres(null, budget);
+    } else if ((budget <= 0n)) {
+      return makeX509pathres(null, 0n);
+    } else if (((!(al_truthy(x509EkuPermits(head(roots), clientAuth)))) ||
+      (!(al_truthy(x509IssuerEligible(cert, head(roots), now, caBelow)))))) {
+      return x509TryRoots(cert, tail(roots), now, caBelow, clientAuth, budget);
+    } else if (al_truthy(x509VerifySignature(cert, head(roots)))) {
+      return makeX509pathres(true, al_wrap((budget - 1n)));
+    } else {
+      return x509TryRoots(cert, tail(roots), now, caBelow, clientAuth, al_wrap((budget - 1n)));
     }
   }
 
@@ -5634,7 +6046,7 @@ export namespace acr_tls {
     if (((depth > 16n) || (budget <= 0n))) {
       return makeX509pathres(null, ((budget <= 0n) ? 0n : budget));
     } else {
-      const r = x509TryRoots(cert, roots, now, caBelow, budget);
+      const r = x509TryRoots(cert, roots, now, caBelow, clientAuth, budget);
       if (al_truthy(x509pathresOk(r))) {
         return r;
       } else {
@@ -5674,16 +6086,12 @@ export namespace acr_tls {
                     ? (() => {
                       const leaf = head(chain);
                       return (
-                        (now >= x509certificateNotBefore(leaf))
+                        al_truthy(x509TimeValid(leaf, now))
                           ? (
-                            (now <= x509certificateNotAfter(leaf))
+                            al_truthy(x509LeafUsageOk(leaf, null))
                               ? (
-                                al_truthy(x509LeafUsageOk(leaf, null))
-                                  ? (
-                                    al_truthy(x509EndpointMatch(hostname, x509certificateSanDnsNames(leaf), x509certificateSanIpNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
-                                      ? x509pathresOk(x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, null, x509MaxSigChecks()))
-                                      : null
-                                  )
+                                al_truthy(x509EndpointMatch(hostname, x509certificateSanDnsNames(leaf), x509certificateSanIpNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
+                                  ? x509pathresOk(x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, null, x509MaxSigChecks()))
                                   : null
                               )
                               : null
@@ -5718,14 +6126,10 @@ export namespace acr_tls {
                     ? (() => {
                       const leaf = head(chain);
                       return (
-                        (now >= x509certificateNotBefore(leaf))
+                        al_truthy(x509TimeValid(leaf, now))
                           ? (
-                            (now <= x509certificateNotAfter(leaf))
-                              ? (
-                                al_truthy(x509LeafUsageOk(leaf, true))
-                                  ? x509pathresOk(x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, true, x509MaxSigChecks()))
-                                  : null
-                              )
+                            al_truthy(x509LeafUsageOk(leaf, true))
+                              ? x509pathresOk(x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, true, x509MaxSigChecks()))
                               : null
                           )
                           : null

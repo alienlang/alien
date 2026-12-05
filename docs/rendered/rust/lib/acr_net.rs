@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 55 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 55 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -18,6 +18,9 @@ pub mod acr_net {
 
     /// Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
     pub type ParsePosVal = (i64, i64);
+
+    /// Parsed RFC-1035 DNS answer section pairing next byte offset with resolved IP strings.
+    pub type DnsAnswersRes = (i64, Vec<String>);
 
     /// Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
     pub type DnsParsedResp = (Symbol, Vec<String>);
@@ -434,6 +437,80 @@ pub mod acr_net {
         __acr_rt_udp_close(fd)
     }
 
+    /// Scan dotted-decimal IPv4 octets in s[pos..end) without allocating intermediate pairs.
+    // local
+    fn ipv4_lit_scan(s: String, pos: i64, end: i64, oct: i64, acc: i64, nd: i64) -> bool {
+        if (pos >= end) {
+            ((oct == 3) && (nd > 0))
+        } else {
+            let c = al_at(s, pos);
+            if ((c >= 48) && (c <= 57)) {
+                let nv = al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48))));
+                if ((nv > 255) || (nd >= 3)) {
+                    None
+                } else {
+                    ipv4_lit_scan(s, al_wrap((pos + 1)), end, oct, nv, al_wrap((nd + 1)))
+                }
+            } else if ((c == 46) && (nd > 0) && (oct < 3)) {
+                ipv4_lit_scan(s, al_wrap((pos + 1)), end, al_wrap((oct + 1)), 0, 0)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Return t iff s[start..end) is a valid dotted-decimal IPv4 literal without allocating substrings.
+    // local
+    fn ipv4_lit_range_p(s: String, start: i64, end: i64) -> bool {
+        let n = al_wrap((end - start));
+        if ((n < 7) || (n > 15)) {
+            None
+        } else {
+            ipv4_lit_scan(s, start, end, 0, 0, 0)
+        }
+    }
+
+    /// Return t iff already-validated IPv4 literal s has no leading zeros in any octet (already canonical).
+    // local
+    fn ipv4_canonical_p(s: String, pos: i64, n: i64, at_start: bool) -> bool {
+        if (pos >= n) {
+            true
+        } else {
+            let c = al_at(s, pos);
+            if (c == 46) {
+                ipv4_canonical_p(s, al_wrap((pos + 1)), n, true)
+            } else if (al_truthy(at_start) &&
+                (c == 48) &&
+                (al_wrap((pos + 1)) < n) &&
+                (!(al_at(s, al_wrap((pos + 1))) == 46))) {
+                None
+            } else {
+                ipv4_canonical_p(s, al_wrap((pos + 1)), n, None)
+            }
+        }
+    }
+
+    /// Return t iff s contains any ASCII uppercase letter A..Z.
+    // local
+    fn dns_has_upper_p(s: String, pos: i64, n: i64) -> bool {
+        if (pos >= n) {
+            None
+        } else {
+            let c = al_at(s, pos);
+            if ((c >= 65) && (c <= 90)) {
+                true
+            } else {
+                dns_has_upper_p(s, al_wrap((pos + 1)), n)
+            }
+        }
+    }
+
+    /// Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
+    // local
+    fn ipv4_literal_p(s: String) -> bool {
+        ipv4_lit_range_p(s, 0, s.len())
+    }
+
     /// Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
     // local
     fn ipv4_parse_oct(s: String, pos: i64, n: i64, acc: i64, nd: i64) -> Option<ParsePosVal> {
@@ -460,67 +537,38 @@ pub mod acr_net {
         }
     }
 
-    /// Check whether s[pos..n) consists of rem remaining dotted-decimal IPv4 octets.
-    // local
-    fn ipv4_lit_loop(s: String, pos: i64, n: i64, oct: i64) -> bool {
-        let r = ipv4_parse_oct(s, pos, n, 0, 0);
-        if r.is_none() {
-            None
-        } else {
-            let npos = head(r);
-            if (oct == 3) {
-                (npos == n)
-            } else if ((npos < n) && (al_at(s, npos) == 46)) {
-                ipv4_lit_loop(s, al_wrap((npos + 1)), n, al_wrap((oct + 1)))
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
-    // local
-    fn ipv4_literal_p(s: String) -> bool {
-        let n = s.len();
-        if ((n < 7) || (n > 15)) {
-            None
-        } else {
-            ipv4_lit_loop(s, 0, n, 0)
-        }
-    }
-
     /// Return t iff byte c is an ASCII hexadecimal digit.
     // local
     fn hex_digit_p(c: i64) -> bool {
         (((c >= 48) && (c <= 57)) || (((c >= 97) && (c <= 102)) || ((c >= 65) && (c <= 70))))
     }
 
-    /// Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
+    /// Scan 1..4 ASCII hex digits in s[pos..end), returning the next byte offset or -1 if invalid.
     // local
-    fn ipv6_scan_hex(s: String, pos: i64, n: i64, nd: i64) -> Option<ParsePosVal> {
-        if (pos >= n) {
+    fn ipv6_scan_hex_end(s: String, pos: i64, end: i64, nd: i64) -> i64 {
+        if (pos >= end) {
             if (nd > 0) {
-                cons(pos, nd)
+                pos
             } else {
-                None
+                -1
             }
         } else if al_truthy(hex_digit_p(al_at(s, pos))) {
             if (nd >= 4) {
-                None
+                -1
             } else {
-                ipv6_scan_hex(s, al_wrap((pos + 1)), n, al_wrap((nd + 1)))
+                ipv6_scan_hex_end(s, al_wrap((pos + 1)), end, al_wrap((nd + 1)))
             }
         } else if (nd > 0) {
-            cons(pos, nd)
+            pos
         } else {
-            None
+            -1
         }
     }
 
-    /// Validate IPv6 groups starting at pos with ng groups seen and has-dc tracking "::".
+    /// Validate IPv6 groups in s[pos..end) with ng groups seen and has-dc tracking "::", zero allocations.
     // local
-    fn ipv6_lit_loop(s: String, pos: i64, n: i64, ng: i64, has_dc: bool) -> bool {
-        if (pos >= n) {
+    fn ipv6_lit_loop(s: String, pos: i64, end: i64, ng: i64, has_dc: bool) -> bool {
+        if (pos >= end) {
             if al_truthy(has_dc) {
                 (ng < 8)
             } else {
@@ -529,63 +577,66 @@ pub mod acr_net {
         } else if (ng >= 8) {
             None
         } else {
-            let r = ipv6_scan_hex(s, pos, n, 0);
-            if r.is_none() {
+            let npos = ipv6_scan_hex_end(s, pos, end, 0);
+            if (npos < 0) {
                 None
-            } else {
-                let npos = head(r);
-                if ((npos < n) && (al_at(s, npos) == 46)) {
-                    if al_truthy((if (ng > 0) { true } else { has_dc })) {
-                        if (ng <= 6) {
-                            if al_truthy(ipv4_literal_p((&s[pos..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
-                                (if al_truthy(has_dc) { (al_wrap((ng + 2)) < 8) } else { (al_wrap((ng + 2)) == 8) })
-                            } else {
-                                None
-                            }
+            } else if ((npos < end) && (al_at(s, npos) == 46)) {
+                if al_truthy((if (ng > 0) { true } else { has_dc })) {
+                    if (ng <= 6) {
+                        if al_truthy(ipv4_lit_range_p(s, pos, end)) {
+                            (if al_truthy(has_dc) { (al_wrap((ng + 2)) < 8) } else { (al_wrap((ng + 2)) == 8) })
                         } else {
                             None
                         }
                     } else {
                         None
                     }
-                } else if (npos == n) {
-                    if al_truthy(has_dc) {
-                        (al_wrap((ng + 1)) < 8)
-                    } else {
-                        (al_wrap((ng + 1)) == 8)
-                    }
-                } else if (!(al_at(s, npos) == 58)) {
-                    None
-                } else if (al_wrap((npos + 1)) == n) {
-                    None
-                } else if (al_at(s, al_wrap((npos + 1))) == 58) {
-                    if al_truthy(has_dc) {
-                        None
-                    } else {
-                        ipv6_lit_loop(s, al_wrap((npos + 2)), n, al_wrap((ng + 1)), true)
-                    }
                 } else {
-                    ipv6_lit_loop(s, al_wrap((npos + 1)), n, al_wrap((ng + 1)), has_dc)
+                    None
                 }
+            } else if (npos == end) {
+                if al_truthy(has_dc) {
+                    (al_wrap((ng + 1)) < 8)
+                } else {
+                    (al_wrap((ng + 1)) == 8)
+                }
+            } else if (!(al_at(s, npos) == 58)) {
+                None
+            } else if (al_wrap((npos + 1)) == end) {
+                None
+            } else if (al_at(s, al_wrap((npos + 1))) == 58) {
+                if al_truthy(has_dc) {
+                    None
+                } else {
+                    ipv6_lit_loop(s, al_wrap((npos + 2)), end, al_wrap((ng + 1)), true)
+                }
+            } else {
+                ipv6_lit_loop(s, al_wrap((npos + 1)), end, al_wrap((ng + 1)), has_dc)
             }
+        }
+    }
+
+    /// Return t iff s[start..end) is a valid IPv6 literal without allocating substrings.
+    // local
+    fn ipv6_lit_range_p(s: String, start: i64, end: i64) -> bool {
+        let n = al_wrap((end - start));
+        if ((n < 2) || (n > 45)) {
+            None
+        } else if (al_at(s, start) == 58) {
+            if (al_at(s, al_wrap((start + 1))) == 58) {
+                ipv6_lit_loop(s, al_wrap((start + 2)), end, 0, true)
+            } else {
+                None
+            }
+        } else {
+            ipv6_lit_loop(s, start, end, 0, None)
         }
     }
 
     /// Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped).
     // local
     fn ipv6_literal_p(s: String) -> bool {
-        let n = s.len();
-        if ((n < 2) || (n > 45)) {
-            None
-        } else if (al_at(s, 0) == 58) {
-            if (al_at(s, 1) == 58) {
-                ipv6_lit_loop(s, 2, n, 0, true)
-            } else {
-                None
-            }
-        } else {
-            ipv6_lit_loop(s, 0, n, 0, None)
-        }
+        ipv6_lit_range_p(s, 0, s.len())
     }
 
     /// Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
@@ -662,18 +713,6 @@ pub mod acr_net {
         }
     }
 
-    /// Split s[pos..end) on horizontal whitespace into a list of non-empty tokens.
-    // local
-    fn dns_split_ws(s: String, pos: i64, end: i64, acc: Vec<String>) -> Vec<String> {
-        let p0 = dns_skip_ws(s, pos, end);
-        if (p0 >= end) {
-            reverse(acc)
-        } else {
-            let p1 = dns_scan_tok(s, p0, end);
-            dns_split_ws(s, p1, end, cons((&s[p0..p1] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-        }
-    }
-
     /// Find the next newline byte (10) in s[pos..n), returning n if none.
     // local
     fn dns_find_nl(s: String, pos: i64, n: i64) -> i64 {
@@ -697,36 +736,64 @@ pub mod acr_net {
         }
     }
 
-    /// Return t iff any hostname token in names matches target-lc case-insensitively.
+    /// Return t iff s[pos..pos+tlen) equals already-lowercased target-lc ASCII case-insensitively.
     // local
-    fn dns_host_match_p(target_lc: String, names: Vec<String>) -> bool {
-        if names.is_none() {
-            None
-        } else if (target_lc == string_downcase(head(names))) {
+    fn dns_ascii_eq_lc_p(s: String, pos: i64, target_lc: String, ti: i64, tlen: i64) -> bool {
+        if (ti >= tlen) {
             true
         } else {
-            dns_host_match_p(target_lc, tail(names))
+            let c0 = al_at(s, al_wrap((pos + ti)));
+            let c = (if ((c0 >= 65) && (c0 <= 90)) { al_wrap((c0 + 32)) } else { c0 });
+            if (c == al_at(target_lc, ti)) {
+                dns_ascii_eq_lc_p(s, pos, target_lc, al_wrap((ti + 1)), tlen)
+            } else {
+                None
+            }
         }
     }
 
-    /// Scan /etc/hosts lines collecting all IP addresses matching target-lc.
+    /// Scan whitespace-separated hostname tokens in txt[pos..lim) for an ASCII case-insensitive match to target-lc.
     // local
-    fn dns_hosts_loop(txt: String, pos: i64, n: i64, target_lc: String, acc: Vec<String>) -> Vec<String> {
+    fn dns_hosts_line_match_p(txt: String, pos: i64, lim: i64, target_lc: String, tlen: i64) -> bool {
+        let p0 = dns_skip_ws(txt, pos, lim);
+        if (p0 >= lim) {
+            None
+        } else {
+            let p1 = dns_scan_tok(txt, p0, lim);
+            if ((al_wrap((p1 - p0)) == tlen) && al_truthy(dns_ascii_eq_lc_p(txt, p0, target_lc, 0, tlen))) {
+                true
+            } else {
+                dns_hosts_line_match_p(txt, p1, lim, target_lc, tlen)
+            }
+        }
+    }
+
+    /// Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines.
+    // local
+    fn dns_hosts_loop(txt: String, pos: i64, n: i64, target_lc: String, tlen: i64, acc: Vec<String>) -> Vec<String> {
         if (pos >= n) {
             reverse(acc)
         } else {
             let nl = dns_find_nl(txt, pos, n);
             let lim = dns_strip_comment(txt, pos, nl, None);
-            let toks = dns_split_ws(txt, pos, lim, None);
             let next_pos = (if (nl < n) { al_wrap((nl + 1)) } else { n });
-            if (pairp(toks) &&
-                pairp(tail(toks)) &&
-                (al_truthy(ipv4_literal_p(head(toks))) || al_truthy(ipv6_literal_p(head(toks)))) &&
-                al_truthy(dns_host_match_p(target_lc, tail(toks))) &&
-                (!(al_truthy(dns_str_mem_p(head(toks), acc))))) {
-                dns_hosts_loop(txt, next_pos, n, target_lc, cons(head(toks), acc))
+            let ip0 = dns_skip_ws(txt, pos, lim);
+            if (ip0 >= lim) {
+                dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
             } else {
-                dns_hosts_loop(txt, next_pos, n, target_lc, acc)
+                let ip1 = dns_scan_tok(txt, ip0, lim);
+                if ((ip1 < lim) &&
+                    al_truthy(dns_hosts_line_match_p(txt, ip1, lim, target_lc, tlen)) &&
+                    (al_truthy(ipv4_lit_range_p(txt, ip0, ip1)) || al_truthy(ipv6_lit_range_p(txt, ip0, ip1)))) {
+                    let ip = (&txt[ip0..ip1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    if al_truthy(dns_str_mem_p(ip, acc)) {
+                        dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
+                    } else {
+                        dns_hosts_loop(txt, next_pos, n, target_lc, tlen, cons(ip, acc))
+                    }
+                } else {
+                    dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
+                }
             }
         }
     }
@@ -739,11 +806,13 @@ pub mod acr_net {
         if (txt.len() == 0) {
             None
         } else {
-            dns_hosts_loop(txt, 0, txt.len(), string_downcase(host), None)
+            let hlen = host.len();
+            let lc = (if al_truthy(dns_has_upper_p(host, 0, hlen)) { string_downcase(host) } else { host });
+            dns_hosts_loop(txt, 0, txt.len(), lc, hlen, None)
         }
     }
 
-    /// Scan /etc/resolv.conf lines collecting valid nameserver IP strings.
+    /// Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines.
     // local
     fn dns_resolv_loop(txt: String, pos: i64, n: i64, acc: Vec<String>) -> Vec<String> {
         if (pos >= n) {
@@ -751,16 +820,32 @@ pub mod acr_net {
         } else {
             let nl = dns_find_nl(txt, pos, n);
             let lim = dns_strip_comment(txt, pos, nl, true);
-            let toks = dns_split_ws(txt, pos, lim, None);
             let next_pos = (if (nl < n) { al_wrap((nl + 1)) } else { n });
-            if (pairp(toks) &&
-                pairp(tail(toks)) &&
-                (head(toks) == "nameserver") &&
-                (al_truthy(ipv4_literal_p(nth(1, toks))) || al_truthy(ipv6_literal_p(nth(1, toks)))) &&
-                (!(al_truthy(dns_str_mem_p(nth(1, toks), acc))))) {
-                dns_resolv_loop(txt, next_pos, n, cons(nth(1, toks), acc))
-            } else {
+            let k0 = dns_skip_ws(txt, pos, lim);
+            if (k0 >= lim) {
                 dns_resolv_loop(txt, next_pos, n, acc)
+            } else {
+                let k1 = dns_scan_tok(txt, k0, lim);
+                if ((al_wrap((k1 - k0)) == 10) && al_truthy(string_eq_at(txt, k0, "nameserver"))) {
+                    let v0 = dns_skip_ws(txt, k1, lim);
+                    if (v0 >= lim) {
+                        dns_resolv_loop(txt, next_pos, n, acc)
+                    } else {
+                        let v1 = dns_scan_tok(txt, v0, lim);
+                        if (al_truthy(ipv4_lit_range_p(txt, v0, v1)) || al_truthy(ipv6_lit_range_p(txt, v0, v1))) {
+                            let ip = (&txt[v0..v1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                            if al_truthy(dns_str_mem_p(ip, acc)) {
+                                dns_resolv_loop(txt, next_pos, n, acc)
+                            } else {
+                                dns_resolv_loop(txt, next_pos, n, cons(ip, acc))
+                            }
+                        } else {
+                            dns_resolv_loop(txt, next_pos, n, acc)
+                        }
+                    }
+                } else {
+                    dns_resolv_loop(txt, next_pos, n, acc)
+                }
             }
         }
     }
@@ -777,19 +862,28 @@ pub mod acr_net {
         }
     }
 
-    /// Encode an unsigned 16-bit integer as a 2-byte big-endian string.
-    // local
-    fn dns_u16_bytes(v: i64) -> String {
-        bytes_concat(vec![bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
-    }
-
     /// Read an unsigned 16-bit big-endian integer from pkt at byte offset off.
     // local
     fn dns_read_u16(pkt: String, off: i64) -> i64 {
         (al_wrap((al_at(pkt, off) << 8)) | al_at(pkt, al_wrap((off + 1))))
     }
 
-    /// Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
+    /// Return t iff s[pos..end) contains no NUL, ASCII control characters, whitespace, or DEL.
+    // local
+    fn dns_bytes_clean_p(s: String, pos: i64, end: i64) -> bool {
+        if (pos >= end) {
+            true
+        } else {
+            let c = al_at(s, pos);
+            if ((c <= 32) || (c == 127)) {
+                None
+            } else {
+                dns_bytes_clean_p(s, al_wrap((pos + 1)), end)
+            }
+        }
+    }
+
+    /// Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes.
     // local
     fn dns_encode_labels(s: String, pos: i64, n: i64, acc: Vec<String>) -> Option<String> {
         if (pos >= n) {
@@ -799,7 +893,7 @@ pub mod acr_net {
             let dot = (if ((dot0 >= 0) && (dot0 < n)) { dot0 } else { -1 });
             let end = (if (dot < 0) { n } else { dot });
             let llen = al_wrap((end - pos));
-            if ((llen <= 0) || (llen > 63)) {
+            if ((llen <= 0) || (llen > 63) || (!(al_truthy(dns_bytes_clean_p(s, pos, end))))) {
                 None
             } else {
                 let acc1 = cons(
@@ -815,7 +909,7 @@ pub mod acr_net {
         }
     }
 
-    /// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
+    /// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes.
     // local
     fn dns_encode_qname(host: String) -> Option<String> {
         let n0 = host.len();
@@ -827,51 +921,43 @@ pub mod acr_net {
         }
     }
 
-    /// Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
+    /// Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname.
     // local
-    fn dns_build_query(txid: i64, host: String, qtype: i64) -> Option<String> {
-        let qname = dns_encode_qname(host);
-        if qname.is_none() {
-            None
-        } else {
-            bytes_concat(
-                vec![
-                    dns_u16_bytes(txid),
-                    dns_u16_bytes(256),
-                    dns_u16_bytes(1),
-                    dns_u16_bytes(0),
-                    dns_u16_bytes(0),
-                    dns_u16_bytes(0),
-                    qname,
-                    dns_u16_bytes(qtype),
-                    dns_u16_bytes(1)
-                ]
-            )
-        }
+    fn dns_build_query_qname(txid: i64, qname: String, qtype: i64) -> String {
+        let hdr0 = bytes_u32((((txid >> 8) & 255) | (al_wrap(((txid & 255) << 8)) | 65536)));
+        let hdr1 = bytes_u64(256);
+        let tail_2 = bytes_u32((((qtype >> 8) & 255) | (al_wrap(((qtype & 255) << 8)) | 16777216)));
+        concat(hdr0, hdr1, qname, tail_2)
     }
 
-    /// Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
+    /// Validate a DNS name chain at off with segment lower bound base, cumulative wire length nlen <= 255,
+    /// and strictly backward compression pointers (12 <= ptr < base, max 16 hops) preventing loops and forward jumps.
     // local
-    fn dns_validate_name(pkt: String, off: i64, plen: i64, jumps: i64) -> bool {
+    fn dns_validate_name(pkt: String, off: i64, base: i64, plen: i64, nlen: i64, jumps: i64) -> bool {
         if ((off < 12) || (off >= plen) || (jumps > 16)) {
             None
         } else {
             let b = al_at(pkt, off);
             if (b == 0) {
-                true
+                (al_wrap((nlen + 1)) <= 255)
             } else if ((b & 192) == 192) {
                 if (al_wrap((off + 1)) >= plen) {
                     None
                 } else {
                     let ptr = (al_wrap(((b & 63) << 8)) | al_at(pkt, al_wrap((off + 1))));
-                    dns_validate_name(pkt, ptr, plen, al_wrap((jumps + 1)))
+                    if ((ptr < 12) || (ptr >= base)) {
+                        None
+                    } else {
+                        dns_validate_name(pkt, ptr, ptr, plen, nlen, al_wrap((jumps + 1)))
+                    }
                 }
             } else if ((b & 192) == 0) {
+                let nlen1 = al_wrap((al_wrap((nlen + 1)) + b));
                 let next = al_wrap((al_wrap((off + 1)) + b));
-                if (next > plen) {
+                if ((nlen1 > 254) || (next >= plen)) {
                     None
                 } else {
-                    dns_validate_name(pkt, next, plen, jumps)
+                    dns_validate_name(pkt, next, base, plen, nlen1, jumps)
                 }
             } else {
                 None
@@ -879,32 +965,40 @@ pub mod acr_net {
         }
     }
 
-    /// Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
+    /// Skip an RFC-1035 domain name starting at off (segment start base, cumulative wire length nlen <= 255),
+    /// rejecting forward/header/looping compression pointers and truncated labels. Returns next offset or -1.
     // local
-    fn dns_skip_name(pkt: String, off: i64, plen: i64, jumps: i64) -> i64 {
-        if ((off < 12) || (off >= plen) || (jumps > 16)) {
+    fn dns_skip_name(pkt: String, off: i64, base: i64, plen: i64, nlen: i64) -> i64 {
+        if ((off < 12) || (off >= plen)) {
             -1
         } else {
             let b = al_at(pkt, off);
             if (b == 0) {
-                al_wrap((off + 1))
+                if (al_wrap((nlen + 1)) <= 255) {
+                    al_wrap((off + 1))
+                } else {
+                    -1
+                }
             } else if ((b & 192) == 192) {
                 if (al_wrap((off + 1)) >= plen) {
                     -1
                 } else {
                     let ptr = (al_wrap(((b & 63) << 8)) | al_at(pkt, al_wrap((off + 1))));
-                    if al_truthy(dns_validate_name(pkt, ptr, plen, al_wrap((jumps + 1)))) {
+                    if ((ptr < 12) || (ptr >= base)) {
+                        -1
+                    } else if al_truthy(dns_validate_name(pkt, ptr, ptr, plen, nlen, 1)) {
                         al_wrap((off + 2))
                     } else {
                         -1
                     }
                 }
             } else if ((b & 192) == 0) {
+                let nlen1 = al_wrap((al_wrap((nlen + 1)) + b));
                 let next = al_wrap((al_wrap((off + 1)) + b));
-                if (next > plen) {
+                if ((nlen1 > 254) || (next >= plen)) {
                     -1
                 } else {
-                    dns_skip_name(pkt, next, plen, jumps)
+                    dns_skip_name(pkt, next, base, plen, nlen1)
                 }
             } else {
                 -1
@@ -912,17 +1006,47 @@ pub mod acr_net {
         }
     }
 
-    /// Skip rem DNS question entries starting at off, returning next offset or -1 on error.
+    /// Compare rem label bytes in pkt[po..) and qname[qo..) ASCII case-insensitively.
     // local
-    fn dns_skip_questions(pkt: String, off: i64, plen: i64, rem: i64) -> i64 {
+    fn dns_label_eq_ci_p(pkt: String, po: i64, qname: String, qo: i64, rem: i64) -> bool {
         if (rem <= 0) {
-            off
+            true
         } else {
-            let off1 = dns_skip_name(pkt, off, plen, 0);
-            if ((off1 < 0) || (al_wrap((off1 + 4)) > plen)) {
+            let a0 = al_at(pkt, po);
+            let b0 = al_at(qname, qo);
+            let a = (if ((a0 >= 65) && (a0 <= 90)) { al_wrap((a0 + 32)) } else { a0 });
+            let b = (if ((b0 >= 65) && (b0 <= 90)) { al_wrap((b0 + 32)) } else { b0 });
+            if (a == b) {
+                dns_label_eq_ci_p(pkt, al_wrap((po + 1)), qname, al_wrap((qo + 1)), al_wrap((rem - 1)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Verify that the uncompressed Question QNAME at pkt[off..plen) matches wire qname case-insensitively.
+    /// Returns the byte offset immediately after the Question QNAME, or -1 on mismatch or truncation.
+    // local
+    fn dns_match_qname(pkt: String, off: i64, plen: i64, qname: String, qoff: i64, qlen: i64) -> i64 {
+        if ((qoff >= qlen) || (off >= plen)) {
+            -1
+        } else {
+            let qb = al_at(qname, qoff);
+            let pb = al_at(pkt, off);
+            if (!(qb == pb)) {
+                -1
+            } else if (qb == 0) {
+                if (al_wrap((qoff + 1)) == qlen) {
+                    al_wrap((off + 1))
+                } else {
+                    -1
+                }
+            } else if ((al_wrap((al_wrap((qoff + 1)) + qb)) > qlen) || (al_wrap((al_wrap((off + 1)) + pb)) >= plen)) {
+                -1
+            } else if (!(al_truthy(dns_label_eq_ci_p(pkt, al_wrap((off + 1)), qname, al_wrap((qoff + 1)), qb)))) {
                 -1
             } else {
-                dns_skip_questions(pkt, al_wrap((off1 + 4)), plen, al_wrap((rem - 1)))
+                dns_match_qname(pkt, al_wrap((al_wrap((off + 1)) + pb)), plen, qname, al_wrap((al_wrap((qoff + 1)) + qb)), qlen)
             }
         }
     }
@@ -933,19 +1057,44 @@ pub mod acr_net {
         concat((al_at(pkt, off)).to_string(), ".", (al_at(pkt, al_wrap((off + 1)))).to_string(), ".", (al_at(pkt, al_wrap((off + 2)))).to_string(), ".", (al_at(pkt, al_wrap((off + 3)))).to_string())
     }
 
-    /// Format a 16-bit integer v in lowercase hexadecimal without leading zeros.
+    /// Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
     // local
-    fn dns_hex16_loop(v: i64, sh: i64, started: bool, acc: Vec<String>) -> String {
-        if (sh < 0) {
-            bytes_concat(reverse(acc))
+    fn dns_hex_nib(nib: i64) -> i64 {
+        if (nib < 10) {
+            al_wrap((48 + nib))
         } else {
-            let nib = ((v >> (sh & 63)) & 15);
-            if ((!(nib == 0)) || al_truthy(started) || (sh == 0)) {
-                let ch = (if (nib < 10) { al_wrap((48 + nib)) } else { al_wrap((87 + nib)) });
-                dns_hex16_loop(v, al_wrap((sh - 4)), true, cons(bytes_byte(ch), acc))
+            al_wrap((87 + nib))
+        }
+    }
+
+    /// Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice.
+    // local
+    fn dns_hex16(v: i64) -> String {
+        if (v < 16) {
+            bytes_byte(dns_hex_nib(v))
+        } else {
+            let c0 = dns_hex_nib(((v >> 12) & 15));
+            let c1 = dns_hex_nib(((v >> 8) & 15));
+            let c2 = dns_hex_nib(((v >> 4) & 15));
+            let c3 = dns_hex_nib((v & 15));
+            let w4 = bytes_u32((c0 | (al_wrap((c1 << 8)) | (al_wrap((c2 << 16)) | al_wrap((c3 << 24))))));
+            if (v >= 4096) {
+                w4
+            } else if (v >= 256) {
+                (&w4[1..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             } else {
-                dns_hex16_loop(v, al_wrap((sh - 4)), None, acc)
+                (&w4[2..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             }
+        }
+    }
+
+    /// Drop k leading elements from a list of 16-bit words.
+    // local
+    fn dns_drop_words(ws: Vec<i64>, k: i64) -> Vec<i64> {
+        if ((k <= 0) || ws.is_none()) {
+            ws
+        } else {
+            dns_drop_words(tail(ws), al_wrap((k - 1)))
         }
     }
 
@@ -974,18 +1123,18 @@ pub mod acr_net {
         }
     }
 
-    /// Emit canonical RFC-5952 IPv6 text chunks from 8 16-bit groups.
+    /// Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i.
     // local
     fn dns_fmt_ipv6_loop(ws: Vec<i64>, i: i64, bpos: i64, blen: i64, acc: Vec<String>) -> String {
-        if (i >= 8) {
+        if ((i >= 8) || ws.is_none()) {
             bytes_concat(reverse(acc))
         } else if ((blen >= 2) && (i == bpos)) {
-            dns_fmt_ipv6_loop(ws, al_wrap((i + blen)), bpos, blen, cons("::", acc))
+            dns_fmt_ipv6_loop(dns_drop_words(ws, blen), al_wrap((i + blen)), bpos, blen, cons("::", acc))
         } else {
-            let sep = (if ((i > 0) && (!((blen >= 2) && (i == al_wrap((bpos + blen)))))) { ":" } else { "" });
-            let grp = dns_hex16_loop(nth(i, ws), 12, None, None);
-            let acc1 = (if (sep.len() > 0) { cons(grp, cons(sep, acc)) } else { cons(grp, acc) });
-            dns_fmt_ipv6_loop(ws, al_wrap((i + 1)), bpos, blen, acc1)
+            let need_sep = ((i > 0) && (!((blen >= 2) && (i == al_wrap((bpos + blen))))));
+            let grp = dns_hex16(head(ws));
+            let acc1 = (if al_truthy(need_sep) { cons(grp, cons(":", acc)) } else { cons(grp, acc) });
+            dns_fmt_ipv6_loop(tail(ws), al_wrap((i + 1)), bpos, blen, acc1)
         }
     }
 
@@ -997,14 +1146,35 @@ pub mod acr_net {
         dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
     }
 
-    /// Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
-    /// Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
+    /// Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error.
     // local
-    fn dns_parse_answers(pkt: String, off: i64, plen: i64, rem: i64, want_qtype: i64, acc: Vec<String>) -> Vec<String> {
+    fn dns_skip_rrs(pkt: String, off: i64, plen: i64, rem: i64) -> i64 {
         if (rem <= 0) {
-            reverse(acc)
+            off
         } else {
-            let off1 = dns_skip_name(pkt, off, plen, 0);
+            let off1 = dns_skip_name(pkt, off, off, plen, 0);
+            if ((off1 < 0) || (al_wrap((off1 + 10)) > plen)) {
+                -1
+            } else {
+                let rdlen = dns_read_u16(pkt, al_wrap((off1 + 8)));
+                let next = al_wrap((al_wrap((off1 + 10)) + rdlen));
+                if (next > plen) {
+                    -1
+                } else {
+                    dns_skip_rrs(pkt, next, plen, al_wrap((rem - 1)))
+                }
+            }
+        }
+    }
+
+    /// Parse rem DNS answer RRs starting at off, returning (cons next-off ips) or nil on any malformed RR.
+    /// Rejects truncated RRs, bad names, and IN A / AAAA records with invalid RDLENGTH.
+    // local
+    fn dns_parse_answers(pkt: String, off: i64, plen: i64, rem: i64, want_qtype: i64, acc: Vec<String>) -> Option<DnsAnswersRes> {
+        if (rem <= 0) {
+            cons(off, reverse(acc))
+        } else {
+            let off1 = dns_skip_name(pkt, off, off, plen, 0);
             if ((off1 < 0) || (al_wrap((off1 + 10)) > plen)) {
                 None
             } else {
@@ -1015,15 +1185,19 @@ pub mod acr_net {
                 let next = al_wrap((rdata + rdlen));
                 if (next > plen) {
                     None
+                } else if ((rclass == 1) && (rtype == 1) && (!(rdlen == 4))) {
+                    None
+                } else if ((rclass == 1) && (rtype == 28) && (!(rdlen == 16))) {
+                    None
                 } else {
-                    let acc1 = (if ((rclass == 1) && (rtype == 1) && (rdlen == 4) && ((want_qtype == 0) || (want_qtype == 1))) { {
+                    let acc1 = (if ((rclass == 1) && (rtype == 1) && ((want_qtype == 0) || (want_qtype == 1))) { {
                         let ip = dns_fmt_ipv4_rdata(pkt, rdata);
                         if al_truthy(dns_str_mem_p(ip, acc)) {
                             acc
                         } else {
                             cons(ip, acc)
                         }
-                    } } else { (if ((rclass == 1) && (rtype == 28) && (rdlen == 16) && ((want_qtype == 0) || (want_qtype == 28))) { {
+                    } } else { (if ((rclass == 1) && (rtype == 28) && ((want_qtype == 0) || (want_qtype == 28))) { {
                         let ip = dns_fmt_ipv6_rdata(pkt, rdata);
                         if al_truthy(dns_str_mem_p(ip, acc)) {
                             acc
@@ -1038,9 +1212,10 @@ pub mod acr_net {
     }
 
     /// Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
-    /// Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
+    /// Rejects non-zero OPCODE/RCODE, TC=1, QDCOUNT > 1, mismatched questions, impossible header counts,
+    /// and truncated or malformed Answer, Authority, or Additional RRs.
     // local
-    fn dns_parse_response(pkt: String, expected_txid: i64, want_qtype: i64) -> Option<DnsParsedResp> {
+    fn dns_parse_response(pkt: String, expected_txid: i64, expected_qname: String, want_qtype: i64) -> Option<DnsParsedResp> {
         let plen = pkt.len();
         if (plen < 12) {
             None
@@ -1049,16 +1224,39 @@ pub mod acr_net {
             let flags = dns_read_u16(pkt, 2);
             if ((!(txid == expected_txid)) || ((flags & 32768) == 0)) {
                 None
-            } else if ((!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
+            } else if ((!((flags & 30720) == 0)) || (!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
                 cons(sym("ok"), None)
             } else {
                 let qdcount = dns_read_u16(pkt, 4);
                 let ancount = dns_read_u16(pkt, 6);
-                let aoff = dns_skip_questions(pkt, 12, plen, qdcount);
-                if (aoff < 0) {
+                let nscount = dns_read_u16(pkt, 8);
+                let arcount = dns_read_u16(pkt, 10);
+                let aoff = (if (qdcount == 0) { 12 } else { (if (qdcount == 1) { {
+                    let qend = dns_match_qname(pkt, 12, plen, expected_qname, 0, expected_qname.len());
+                    if ((qend < 0) || (al_wrap((qend + 4)) > plen)) {
+                        -1
+                    } else {
+                        let qtype = dns_read_u16(pkt, qend);
+                        let qclass = dns_read_u16(pkt, al_wrap((qend + 2)));
+                        if ((qclass == 1) && ((want_qtype == 0) || (qtype == want_qtype))) {
+                            al_wrap((qend + 4))
+                        } else {
+                            -1
+                        }
+                    }
+                } } else { -1 }) });
+                let total_rrs = al_wrap((ancount + al_wrap((nscount + arcount))));
+                if ((aoff < 0) || (al_wrap((total_rrs * 11)) > al_wrap((plen - aoff)))) {
                     cons(sym("ok"), None)
                 } else {
-                    cons(sym("ok"), dns_parse_answers(pkt, aoff, plen, ancount, want_qtype, None))
+                    let ans = dns_parse_answers(pkt, aoff, plen, ancount, want_qtype, None);
+                    if ans.is_none() {
+                        cons(sym("ok"), None)
+                    } else if (dns_skip_rrs(pkt, head(ans), plen, al_wrap((nscount + arcount))) < 0) {
+                        cons(sym("ok"), None)
+                    } else {
+                        cons(sym("ok"), tail(ans))
+                    }
                 }
             }
         }
@@ -1118,47 +1316,50 @@ pub mod acr_net {
         if (pos >= n) {
             cons(head_2, tail_2)
         } else {
-            let r = ipv6_scan_hex(s, pos, n, 0);
-            if r.is_none() {
+            let npos = ipv6_scan_hex_end(s, pos, n, 0);
+            if (npos < 0) {
                 cons(head_2, tail_2)
-            } else {
-                let npos = head(r);
-                if ((npos < n) && (al_at(s, npos) == 46)) {
-                    let ws = dns_parse_ipv4_words(s, pos, n);
-                    let w0 = nth(0, ws);
-                    let w1 = nth(1, ws);
-                    if al_truthy(in_tail) {
-                        cons(head_2, cons(w1, cons(w0, tail_2)))
-                    } else {
-                        cons(cons(w1, cons(w0, head_2)), tail_2)
-                    }
+            } else if ((npos < n) && (al_at(s, npos) == 46)) {
+                let ws = dns_parse_ipv4_words(s, pos, n);
+                let w0 = nth(0, ws);
+                let w1 = nth(1, ws);
+                if al_truthy(in_tail) {
+                    cons(head_2, cons(w1, cons(w0, tail_2)))
                 } else {
-                    let w = dns_parse_hex_val(s, pos, npos, 0);
-                    let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
-                    let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
-                    if (npos >= n) {
-                        cons(head1, tail1)
-                    } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
-                        dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, true, head1, tail1)
-                    } else {
-                        dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
-                    }
+                    cons(cons(w1, cons(w0, head_2)), tail_2)
+                }
+            } else {
+                let w = dns_parse_hex_val(s, pos, npos, 0);
+                let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
+                let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
+                if (npos >= n) {
+                    cons(head1, tail1)
+                } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
+                    dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, true, head1, tail1)
+                } else {
+                    dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
                 }
             }
         }
     }
 
-    /// Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
-    /// replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
-    /// lowercase form for IPv6. Non-literals are returned unchanged.
+    /// Canonicalize a validated nameserver literal into rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 form
+    /// without re-validating or allocating when already canonical (e.g. "127.0.0.1", "::1", "::").
     // local
-    fn dns_canonical_ip(ip: String) -> String {
+    fn dns_canonical_ip(ip: String, is_v4: bool, is_v6: bool) -> String {
         if (ip == "localhost") {
             "127.0.0.1"
-        } else if al_truthy(ipv4_literal_p(ip)) {
-            let os = ipv4_octets(ip, 0, ip.len(), None);
-            concat((nth(0, os)).to_string(), ".", (nth(1, os)).to_string(), ".", (nth(2, os)).to_string(), ".", (nth(3, os)).to_string())
-        } else if (!al_truthy(ipv6_literal_p(ip))) {
+        } else if al_truthy(is_v4) {
+            let n = ip.len();
+            if al_truthy(ipv4_canonical_p(ip, 0, n, true)) {
+                ip
+            } else {
+                let os = ipv4_octets(ip, 0, n, None);
+                concat((nth(0, os)).to_string(), ".", (nth(1, os)).to_string(), ".", (nth(2, os)).to_string(), ".", (nth(3, os)).to_string())
+            }
+        } else if (!al_truthy(is_v6)) {
+            ip
+        } else if ((ip == "::1") || (ip == "::")) {
             ip
         } else {
             let n = ip.len();
@@ -1177,14 +1378,27 @@ pub mod acr_net {
         }
     }
 
+    /// Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums.
+    // local
+    fn dns_clamp_timeout(timeout_ms: i64, default_ms: i64) -> i64 {
+        if (timeout_ms <= 0) {
+            default_ms
+        } else if (timeout_ms > 86400000) {
+            86400000
+        } else {
+            timeout_ms
+        }
+    }
+
     /// Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-    /// Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+    /// Accepts only datagrams from server-ip:server-port; counts skips-left only on bad packets from
+    /// the queried server so spoofed traffic from unrelated ports cannot abort the query early.
     // local
     // !caps: !io
-    fn dns_recv_loop(fd: i64, txid: i64, qtype: i64, server_ip: String, server_port: i64, deadline_ns: i64) -> Vec<String> {
+    fn dns_recv_loop(fd: i64, txid: i64, qname: String, qtype: i64, server_ip: String, server_port: i64, deadline_ns: i64, skips_left: i64) -> Vec<String> {
         let now = sys_time_ns();
         let rem_ns = al_wrap((deadline_ns - now));
-        if (rem_ns <= 0) {
+        if ((rem_ns <= 0) || (skips_left <= 0)) {
             None
         } else {
             let rem_ms0 = al_wrap(al_div(al_wrap((rem_ns + 999999)), 1000000));
@@ -1196,13 +1410,13 @@ pub mod acr_net {
                 let peer_ip = nth(1, rec);
                 let peer_port = nth(2, rec);
                 if ((!(peer_ip == server_ip)) || (!(peer_port == server_port))) {
-                    dns_recv_loop(fd, txid, qtype, server_ip, server_port, deadline_ns)
+                    dns_recv_loop(fd, txid, qname, qtype, server_ip, server_port, deadline_ns, skips_left)
                 } else {
-                    let parsed = dns_parse_response(head(rec), txid, qtype);
+                    let parsed = dns_parse_response(head(rec), txid, qname, qtype);
                     if pairp(parsed) {
                         tail(parsed)
                     } else {
-                        dns_recv_loop(fd, txid, qtype, server_ip, server_port, deadline_ns)
+                        dns_recv_loop(fd, txid, qname, qtype, server_ip, server_port, deadline_ns, al_wrap((skips_left - 1)))
                     }
                 }
             }
@@ -1210,46 +1424,92 @@ pub mod acr_net {
     }
 
     /// Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
-    /// Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+    /// Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/malformed input or response.
     // !caps: !io
     pub fn acr_dns_query_server(host: String, server_ip: String, server_port: i64, qtype: i64, timeout_ms: i64) -> Vec<String> {
-        let tmo = (if (timeout_ms <= 0) { 2000 } else { timeout_ms });
-        let now = sys_time_ns();
-        let txid0 = ((now >> 4) & 65535);
-        let txid = (if (txid0 == 0) { 1 } else { txid0 });
-        let pkt = dns_build_query(txid, host, qtype);
-        if pkt.is_none() {
+        if ((server_port < 1) || (server_port > 65535) || (qtype < 0) || (qtype > 65535)) {
             None
         } else {
-            let canon_srv = dns_canonical_ip(server_ip);
-            let bind_host = (if al_truthy(ipv6_literal_p(server_ip)) { "::" } else { "0.0.0.0" });
-            let bp = acr_udp_bind_opt(bind_host, 0);
-            if bp.is_none() {
+            let is_v4 = ipv4_literal_p(server_ip);
+            let is_v6 = (if al_truthy(is_v4) { None } else { ipv6_literal_p(server_ip) });
+            let srv_ok = if al_truthy(is_v4) {
+                is_v4
+            } else {
+                (if al_truthy(is_v6) { is_v6 } else { (server_ip == "localhost") })
+            };
+            if (!al_truthy(srv_ok)) {
                 None
             } else {
-                let fd = head(bp);
-                let sent = acr_udp_send_to_opt(fd, server_ip, server_port, pkt, tmo);
-                if sent.is_none() {
-                    acr_udp_close(fd);
+                let qname = dns_encode_qname(host);
+                if qname.is_none() {
                     None
                 } else {
-                    let res = dns_recv_loop(fd, txid, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))));
-                    acr_udp_close(fd);
-                    res
+                    let tmo = dns_clamp_timeout(timeout_ms, 2000);
+                    let now = sys_time_ns();
+                    let txid0 = (((now >> 4) | (now >> 20)) & 65535);
+                    let txid = (if (txid0 == 0) { 1 } else { txid0 });
+                    let pkt = dns_build_query_qname(txid, qname, qtype);
+                    let canon_srv = dns_canonical_ip(server_ip, is_v4, is_v6);
+                    let bind_host = (if al_truthy(is_v6) { "::" } else { "0.0.0.0" });
+                    let bp = acr_udp_bind_opt(bind_host, 0);
+                    if bp.is_none() {
+                        None
+                    } else {
+                        let fd = head(bp);
+                        let sent = acr_udp_send_to_opt(fd, canon_srv, server_port, pkt, tmo);
+                        if (sent.is_none() || (!(sent == pkt.len()))) {
+                            acr_udp_close(fd);
+                            None
+                        } else {
+                            let res = dns_recv_loop(fd, txid, qname, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))), 256);
+                            acr_udp_close(fd);
+                            res
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Append elements of ys not already in xs (preserving order).
+    /// Collect elements of ys not present in xs or acc (in reverse order).
+    // local
+    fn dns_merge_filter(xs: Vec<String>, ys: Vec<String>, acc: Vec<String>) -> Vec<String> {
+        if ys.is_none() {
+            reverse(acc)
+        } else if (al_truthy(dns_str_mem_p(head(ys), xs)) || al_truthy(dns_str_mem_p(head(ys), acc))) {
+            dns_merge_filter(xs, tail(ys), acc)
+        } else {
+            dns_merge_filter(xs, tail(ys), cons(head(ys), acc))
+        }
+    }
+
+    /// Append elements of ys not already in xs (preserving order in linear time).
     // local
     fn dns_merge_ips(xs: Vec<String>, ys: Vec<String>) -> Vec<String> {
         if ys.is_none() {
             xs
-        } else if al_truthy(dns_str_mem_p(head(ys), xs)) {
-            dns_merge_ips(xs, tail(ys))
+        } else if xs.is_none() {
+            dns_merge_filter(None, ys, None)
         } else {
-            dns_merge_ips(append(xs, vec![head(ys)]), tail(ys))
+            let extra = dns_merge_filter(xs, ys, None);
+            if extra.is_none() {
+                xs
+            } else {
+                append(xs, extra)
+            }
+        }
+    }
+
+    /// Split remaining budget rem-ns evenly across slots without overflowing 61-bit fixnums.
+    // local
+    fn dns_slot_timeout_ms(rem_ns: i64, slots: i64) -> i64 {
+        let rem_ms = al_wrap(al_div(al_wrap((rem_ns + 999999)), 1000000));
+        let s = (if (slots < 1) { 1 } else { slots });
+        let per = al_wrap(al_div(al_wrap((rem_ms + al_wrap((s - 1)))), s));
+        if (per < 1) {
+            1
+        } else {
+            per
         }
     }
 
@@ -1267,18 +1527,13 @@ pub mod acr_net {
             } else {
                 let nsrv = servers.len();
                 let slots4 = al_wrap((nsrv * 2));
-                let per_ms0 = al_wrap(al_div(al_wrap((rem_ns + al_wrap((al_wrap((slots4 * 1000000)) - 1)))), al_wrap((slots4 * 1000000))));
-                let per_ms = (if (per_ms0 < 1) { 1 } else { per_ms0 });
+                let per_ms = dns_slot_timeout_ms(rem_ns, slots4);
                 let srv = head(servers);
                 let ips4 = acr_dns_query_server(host, srv, 53, 1, per_ms);
                 let rem2_ns = al_wrap((deadline_ns - sys_time_ns()));
                 let slots6 = al_wrap((slots4 - 1));
                 let ips6 = if (rem2_ns > 0) {
-                    {
-                        let m2 = al_wrap(al_div(al_wrap((rem2_ns + al_wrap((al_wrap((slots6 * 1000000)) - 1)))), al_wrap((slots6 * 1000000))));
-                        let t2 = (if (m2 < 1) { 1 } else { m2 });
-                        acr_dns_query_server(host, srv, 53, 28, t2)
-                    }
+                    acr_dns_query_server(host, srv, 53, 28, dns_slot_timeout_ms(rem2_ns, slots6))
                 } else {
                     None
                 };
@@ -1296,7 +1551,10 @@ pub mod acr_net {
     /// Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
     // !caps: (!io !fs-ro !try)
     pub fn acr_dns_resolve(host: String, timeout_ms: i64) -> Vec<String> {
-        if (al_truthy(ipv4_literal_p(host)) || al_truthy(ipv6_literal_p(host))) {
+        let hlen = host.len();
+        if ((hlen <= 0) || (hlen > 254) || (!(al_truthy(dns_bytes_clean_p(host, 0, hlen))))) {
+            None
+        } else if (al_truthy(ipv4_literal_p(host)) || al_truthy(ipv6_literal_p(host))) {
             vec![host]
         } else {
             let from_hosts = dns_lookup_hosts(host);
@@ -1307,7 +1565,7 @@ pub mod acr_net {
                 if servers.is_none() {
                     None
                 } else {
-                    let tmo = (if (timeout_ms <= 0) { 3000 } else { timeout_ms });
+                    let tmo = dns_clamp_timeout(timeout_ms, 3000);
                     dns_try_servers(host, servers, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))))
                 }
             }

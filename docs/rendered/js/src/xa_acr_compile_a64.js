@@ -876,117 +876,114 @@ function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, tar
 
 /**
  * Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
- * static ELF64 binary. Runs Stage 1 + ACR audit/rewrite/preempt pass, validates the AArch64 ACR
- * manifest + ASM IR, live-lowers optional Alien-S v2 routines for "aarch64", verifies AIR + ASM
- * call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+ * static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
+ * the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
+ * verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
  */
 /** @caps (!jit !io !try) */
 function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
-  const s1 = xaAirM4bStage1User(forms, "all", true, true, o2P);
-  const topFn = nth(0n, s1);
-  const fnLblMap0 = nth(1n, s1);
-  const cmod0b = nth(2n, s1);
-  const dataMap = nth(3n, s1);
-  const lmod0 = nth(4n, s1);
-  const usesJitP = nth(5n, s1);
-  const bcloRefs0 = nth(6n, s1);
-  if (al_truthy(usesJitP)) {
-    throw new Error("acr-compile-a64: JIT-host compilation is not supported by the ACR runtime");
+  const fr = xaAcrFront(
+    forms,
+    o2P,
+    preemptP,
+    "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+  );
+  const topFn = nth(0n, fr);
+  const fnLblMap0 = nth(1n, fr);
+  const cmod0b = nth(2n, fr);
+  const dataMap = nth(3n, fr);
+  const lmod1 = nth(4n, fr);
+  const bcloRefs1 = nth(5n, fr);
+  const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
+  const a64AsmIr = xaAcrA64FullAsmIr();
+  const man = xaAcrA64Manifest(a64AsmIr);
+  const manifest = xaAcrPrepareManifest(man);
+  const stockRaw = tail(manifest);
+  const vr = head(manifest);
+  if ((!al_truthy(xaAcrOkP(vr)))) {
+    throw new Error(tail(vr));
+  } else if ((!(xaAcrManBridgeMap(man) === null))) {
+    throw new Error("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
   } else {
-    const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
-    const lmod1 = nth(0n, passRes);
-    const bcloRefs1 = nth(1n, passRes);
-    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
-    const a64AsmIr = xaAcrA64FullAsmIr();
-    const man = xaAcrA64Manifest(a64AsmIr);
-    const manifest = xaAcrPrepareManifest(man);
-    const stockRaw = tail(manifest);
-    const vr = head(manifest);
-    if ((!al_truthy(xaAcrOkP(vr)))) {
-      throw new Error(tail(vr));
-    } else if ((!(xaAcrManBridgeMap(man) === null))) {
-      throw new Error("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
+    const vv = tail(vr);
+    const optData = nth(0n, vv);
+    const optRforms0 = nth(1n, vv);
+    const optSigs = nth(2n, vv);
+    const optLbls = nth(3n, vv);
+    const dataNorm0 = nth(5n, vv);
+    const userLfuncs = xaAirModFuncs(lmod1);
+    const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
+    const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
+    const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64");
+    const optRforms = nth(0n, shaken);
+    const dataNorm = nth(1n, shaken);
+    const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+    const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
+    const optFns0 = xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs);
+    const optFns = xaAirLFixEffectsOpts(optFns0, true);
+    const _asmOk = xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man));
+    const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
+    const ver = xaAcrVerifyModPar(optLmod, true);
+    if ((nth(0n, ver) === null)) {
+      throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
-      const vv = tail(vr);
-      const optData = nth(0n, vv);
-      const optRforms0 = nth(1n, vv);
-      const optSigs = nth(2n, vv);
-      const optLbls = nth(3n, vv);
-      const dataNorm0 = nth(5n, vv);
-      const userLfuncs = xaAirModFuncs(lmod1);
-      const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-      const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
-      const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
-      const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64");
-      const optRforms = nth(0n, shaken);
-      const dataNorm = nth(1n, shaken);
-      const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
-      const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
-      const optFns0 = xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs);
-      const optFns = xaAirLFixEffectsOpts(optFns0, true);
-      const _asmOk = xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man));
-      const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
-      const ver = xaAirVerifyModOpts(optLmod, true);
-      if ((nth(0n, ver) === null)) {
-        throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
-      } else {
-        const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
-        const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
-        const raTgt = xaAirRaTargetA64();
-        const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
-        const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0n, svM);
-        const uChunks = nth(0n, uPr);
-        const cmod0c1 = nth(1n, uPr);
-        const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2n, uPr), svM);
-        const topChunks = nth(0n, tPr);
-        const cmod0c = nth(1n, tPr);
-        const mf = nth(2n, tPr);
-        const bcloTbl = xaAirRtBcloTable();
-        const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
-        const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
-        const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
-        const asmRefs = xaAcrRtStockAsmRefs();
-        const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
-        const extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, null));
-        const rtPr = xaAirRtShakenModAndLblMapOpts("aarch64", null, extraRoots, null);
-        const rtMod = head(rtPr);
-        const rtFnLblMap = tail(rtPr);
-        const bcloRefs3 = xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
-        const rtModData = xaAirModData(rtMod);
-        const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
-        const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
-        const rtRes = xaBeA64CompileModPackedPar(xaAirModFuncs(rtMod), rtFnLblMap, rtDm, cmod0r, null, null);
-        const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
-        const rtChunks = nth(0n, rtPl);
-        const cmod1 = xaBeA64CmodResetCode(nth(1n, rtPl));
-        const optDm = xaBeA64BuildDataMapLoop(optData, new Map());
-        const cmod1p = xaAirPreinternDataLoop(optData, cmod1);
-        const optRes = xaBeA64CompileModPackedPar(optFns, mergedLbls, optDm, cmod1p, null, null);
-        const optPl = (al_truthy(xaAirErrP(optRes)) ? (() => { throw new Error(tail(optRes)); })() : tail(optRes));
-        const optChunks = nth(0n, optPl);
-        const cmod2 = xaBeA64CmodResetCode(nth(1n, optPl));
-        const asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(a64AsmIr, 0n, xaBeA64StreamNew(0n, null)));
-        const ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap);
-        const modf = head(ipr);
-        const initIr = tail(ipr);
-        const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
-        const jitStubs = xaBeA64UnusedJitCliStubs(rtMod);
-        const pfxIr = xaAppendFast(xaBeA64TrampolineIr(), jitStubs);
-        const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
-        const initChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0n, xaBeA64StreamNew(0n, null)));
-        const codeChunks = cons(
-          pfxChunk,
-          xaAppendFast(
-            rtChunks,
-            xaAppendFast(optChunks, cons(asmChunk, xaAppendFast(uChunks, cons(initChunk, topChunks))))
-          )
-        );
-        const rtData = xaBeA64RtDataForOpts(bcloRefsF, null);
-        const acrData = cons([sym("align8")], xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, null), null));
-        const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
-        const dataForms = xaAppendFast(rtData, xaAppendFast(acrData, udata));
-        return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, null);
-      }
+      const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
+      const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
+      const raTgt = xaAirRaTargetA64();
+      const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
+      const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0n, svM);
+      const uChunks = nth(0n, uPr);
+      const cmod0c1 = nth(1n, uPr);
+      const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2n, uPr), svM);
+      const topChunks = nth(0n, tPr);
+      const cmod0c = nth(1n, tPr);
+      const mf = nth(2n, tPr);
+      const bcloTbl = xaAirRtBcloTable();
+      const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
+      const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
+      const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
+      const asmRefs = xaAcrRtStockAsmRefs();
+      const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
+      const extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, null));
+      const rtPr = xaAirRtShakenModAndLblMapOpts("aarch64", null, extraRoots, null);
+      const rtMod = head(rtPr);
+      const rtFnLblMap = tail(rtPr);
+      const bcloRefs3 = xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
+      const rtModData = xaAirModData(rtMod);
+      const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
+      const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
+      const rtRes = xaBeA64CompileModPackedPar(xaAirModFuncs(rtMod), rtFnLblMap, rtDm, cmod0r, null, null);
+      const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
+      const rtChunks = nth(0n, rtPl);
+      const cmod1 = xaBeA64CmodResetCode(nth(1n, rtPl));
+      const optDm = xaBeA64BuildDataMapLoop(optData, new Map());
+      const cmod1p = xaAirPreinternDataLoop(optData, cmod1);
+      const optRes = xaBeA64CompileModPackedPar(optFns, mergedLbls, optDm, cmod1p, null, null);
+      const optPl = (al_truthy(xaAirErrP(optRes)) ? (() => { throw new Error(tail(optRes)); })() : tail(optRes));
+      const optChunks = nth(0n, optPl);
+      const cmod2 = xaBeA64CmodResetCode(nth(1n, optPl));
+      const asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(a64AsmIr, 0n, xaBeA64StreamNew(0n, null)));
+      const ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap);
+      const modf = head(ipr);
+      const initIr = tail(ipr);
+      const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
+      const jitStubs = xaBeA64UnusedJitCliStubs(rtMod);
+      const pfxIr = xaAppendFast(xaBeA64TrampolineIr(), jitStubs);
+      const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
+      const initChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0n, xaBeA64StreamNew(0n, null)));
+      const codeChunks = cons(
+        pfxChunk,
+        xaAppendFast(
+          rtChunks,
+          xaAppendFast(optChunks, cons(asmChunk, xaAppendFast(uChunks, cons(initChunk, topChunks))))
+        )
+      );
+      const rtData = xaBeA64RtDataForOpts(bcloRefsF, null);
+      const acrData = cons([sym("align8")], xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, null), null));
+      const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+      const dataForms = xaAppendFast(rtData, xaAppendFast(acrData, udata));
+      return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, null);
     }
   }
 }

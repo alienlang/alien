@@ -2326,20 +2326,21 @@ def acr_http__http_shared_listeners(fd: int, n: int) -> list[int]:
     else:
         return cons(fd, acr_http__http_shared_listeners(fd, al_wrap((n - 1))))
 
-# Builds supervisor specs for all listeners so shutdown covers the entire group.
+# Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+# distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
 # Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 # local
 # !caps: (!io !actors !e)
-def acr_http__http_listener_specs(listeners: list[int], reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> list[Any]:
+def acr_http__http_listener_specs(listeners: list[int], reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int, idx: int) -> list[Any]:
     if (listeners is None):
         result = None
     else:
         result = cons(
             sup.acr_child_spec(
-                sym("http-listener"),
+                string_to_symbol(("http-listener-" + str(idx))),
                 (lambda : acr_http__accept_loop_actor(head(listeners), reaper, poll_ms))
             ),
-            acr_http__http_listener_specs(tail(listeners), reaper, poll_ms)
+            acr_http__http_listener_specs(tail(listeners), reaper, poll_ms, al_wrap((idx + 1)))
         )
     assert al_truthy(sup.childspec(sym, sym, _bange)), "ensures"
     return result
@@ -2376,7 +2377,7 @@ def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str
             }
             poll_ms = acr_http__opt_i64(opts, sym(":accept-poll-ms"), 200)
             reaper = spawn((lambda : acr_http__conn_reaper_loop(handler, cfg, self(), {})), None)
-            specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms)
+            specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms, 0)
             sup_pid = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
             handle = acr_http__hrec({
                 sym(":lfd"): lfd,

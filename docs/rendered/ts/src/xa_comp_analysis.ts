@@ -331,18 +331,21 @@ export function xaCmodTraceFn(mod: unknown): unknown {
 }
 
 /**
- * Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
- * (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+ * Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+ * tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
  */
 export function xaTraceStdHelperP(fname: string): boolean {
   const n = al_len(fname);
   return (
     (al_bool((n >= 7n)) && al_equal(al_sub(fname, 0n, 7n), "xa-std-")) ||
     (
-      (al_bool((n >= 14n)) && al_equal(al_sub(fname, 0n, 14n), "xa-json-plain-")) ||
+      (al_bool((n >= 8n)) && al_equal(al_sub(fname, 0n, 8n), "xa-json-")) ||
       (
-        (al_bool((n >= 8n)) && al_equal(al_sub(fname, 0n, 8n), "xa-kcmp-")) ||
-        (al_bool((n >= 8n)) && al_equal(al_sub(fname, 0n, 8n), "xa-pvec-"))
+        (al_bool((n >= 7n)) && al_equal(al_sub(fname, 0n, 7n), "xa-u32-")) ||
+        (
+          (al_bool((n >= 8n)) && al_equal(al_sub(fname, 0n, 8n), "xa-kcmp-")) ||
+          (al_bool((n >= 8n)) && al_equal(al_sub(fname, 0n, 8n), "xa-pvec-"))
+        )
       )
     )
   );

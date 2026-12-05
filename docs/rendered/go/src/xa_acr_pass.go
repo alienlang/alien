@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,8 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -1405,8 +1407,190 @@ func xaAcrPProcFns(fns any, userFns any, preemptP any, pollInst any, acc any, nF
 	}
 }
 
+// Minimum function count before an ACR phase pays for the worker pool; smaller modules stay sequential.
+func xaAcrPgMinFns() any {
+	return 48
+}
+
+// Target number of weight-balanced groups per phase: enough to balance the 8 pool threads while staying
+// below pmap-vec's 126-task direct dispatch limit (a group-split pass yields at most 2x + 1 groups).
+func xaAcrPgNtasks() any {
+	return 48
+}
+
+// Pair every AIR function with its size weight (2 + instruction count per block) in order: (witems . total).
+func xaAcrPgWeighFns(fns any, acc any, tot any) any {
+	if (fns == nil) {
+		return alCons(reverse(acc), tot)
+	} else {
+		w := xaAirHfnWeight(alHead(fns))
+		return xaAcrPgWeighFns(alTail(fns), alCons(alCons(w, alHead(fns)), acc), alWrap((tot + w)))
+	}
+}
+
+// Split weighted items into contiguous groups in order: a group closes once it reaches cap, and an item that would
+// push a non-empty group past cap opens a new group, so heavy items run alone. Returns the groups in order.
+func xaAcrPgGroupLoop(witems any, cap_2 any, cur any, curW any, acc any) any {
+	if (witems == nil) {
+		return reverse(func() any { if (cur == nil) { return acc }; return alCons(reverse(cur), acc) }())
+	} else {
+		w := alHead(alHead(witems))
+		it := alTail(alHead(witems))
+		nw := alWrap((curW + w))
+		if ((!(cur == nil)) && (nw > cap_2)) {
+			if (w >= cap_2) {
+				return xaAcrPgGroupLoop(alTail(witems), cap_2, nil, 0, alCons([]any{it}, alCons(reverse(cur), acc)))
+			} else {
+				return xaAcrPgGroupLoop(alTail(witems), cap_2, []any{it}, w, alCons(reverse(cur), acc))
+			}
+		} else if (nw >= cap_2) {
+			return xaAcrPgGroupLoop(alTail(witems), cap_2, nil, 0, alCons(reverse(alCons(it, cur)), acc))
+		} else {
+			return xaAcrPgGroupLoop(alTail(witems), cap_2, alCons(it, cur), nw, acc)
+		}
+	}
+}
+
+// Group cap for a total weight: total / ntasks, at least 1.
+func xaAcrPgCap(tot any, ntasks any) any {
+	c := alWrap(alDiv(tot, ntasks))
+	if (c < 1) {
+		return 1
+	} else {
+		return c
+	}
+}
+
+// Partition AIR functions into contiguous weight-balanced groups for ordered pmap-vec dispatch.
+func xaAcrPgFnGroups(fns any, ntasks any) any {
+	wr := xaAcrPgWeighFns(fns, nil, 0)
+	return xaAcrPgGroupLoop(alHead(wr), xaAcrPgCap(alTail(wr), ntasks), nil, 0, nil)
+}
+
+// True when a function list is large enough for a parallel ACR phase.
+func xaAcrPgP(fns any) any {
+	return (xaListLen(fns) >= xaAcrPgMinFns())
+}
+
+// pmap-vec worker: audit, rewrite and poll one contiguous group of functions; returns (fns n-fns n-rw n-polls).
+// local
+func xaAcrPProcChunk(task any) any {
+	return xaAcrPProcFns(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nil, 0, 0, 0)
+}
+
+// Build the proc-chunk task vector (group user-fns preempt-p poll-inst), one task per group in order.
+// local
+func xaAcrPMkProcTasks(groups any, userFns any, preemptP any, pollInst any, acc any) any {
+	if (groups == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAcrPMkProcTasks(
+			alTail(groups),
+			userFns,
+			preemptP,
+			pollInst,
+			alCons([]any{alHead(groups), userFns, preemptP, pollInst}, acc),
+		)
+	}
+}
+
+// Concatenate proc-chunk results in group order and sum their function, rewrite and poll counts.
+// local
+func xaAcrPMergeProc(resVec any, i any, n any, accRev any, nFns any, nRw any, nPolls any) any {
+	if (i >= n) {
+		return []any{reverse(accRev), nFns, nRw, nPolls}
+	} else {
+		r := alAt(resVec, i)
+		return xaAcrPMergeProc(
+			resVec,
+			alWrap((i + 1)),
+			n,
+			xaRevPrepend(nth(0, r), accRev),
+			alWrap((nFns + nth(1, r))),
+			alWrap((nRw + nth(2, r))),
+			alWrap((nPolls + nth(3, r))),
+		)
+	}
+}
+
+// xa-acr-p-proc-fns over contiguous weight-balanced groups in parallel: the same functions, counts and first error.
+// local
+func xaAcrPProcFnsPar(fns any, userFns any, preemptP any, pollInst any) any {
+	if (!alTruthy(xaAcrPgP(fns))) {
+		return xaAcrPProcFns(fns, userFns, preemptP, pollInst, nil, 0, 0, 0)
+	} else {
+		tasks := xaAcrPMkProcTasks(xaAcrPgFnGroups(fns, xaAcrPgNtasks()), userFns, preemptP, pollInst, nil)
+		resVec := pmapVec(xaAcrPProcChunk, tasks)
+		return xaAcrPMergeProc(resVec, 0, alLen(resVec), nil, 0, 0, 0)
+	}
+}
+
+// pmap-vec worker: verify one contiguous group of AIR functions against the shared module context, returning
+// the reversed diagnostic accumulator xa-air-v-verify-funcs-loop builds.
+// local
+func xaAcrVerifyChunk(task any) any {
+	return xaAirVVerifyFuncsLoop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nil)
+}
+
+// Build the verify-chunk task vector (group mod-attrs fn-map data-map allow-priv-p) in group order.
+// local
+func xaAcrMkVerifyTasks(groups any, modAttrs any, fnMap any, dataMap any, allowPrivP any, acc any) any {
+	if (groups == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAcrMkVerifyTasks(
+			alTail(groups),
+			modAttrs,
+			fnMap,
+			dataMap,
+			allowPrivP,
+			alCons([]any{alHead(groups), modAttrs, fnMap, dataMap, allowPrivP}, acc),
+		)
+	}
+}
+
+// Stack the reversed per-group accumulators onto acc in group order, as the sequential loop would.
+// local
+func xaAcrVerifyMerge(resVec any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAcrVerifyMerge(resVec, alWrap((i + 1)), n, xaAppendFast(alAt(resVec, i), acc))
+	}
+}
+
+// Parallel twin of xa-air-verify-mod-opts: the same module-level data, name and entry-alias checks, then every
+// function verified in contiguous parallel groups, returning the identical (ok-p errors) result in order.
+func xaAcrVerifyModPar(mod any, allowPrivP any) any {
+	funcs := xaAirModFuncs(mod)
+	if (!alTruthy(xaAcrPgP(funcs))) {
+		return xaAirVerifyModOpts(mod, allowPrivP)
+	} else {
+		modAttrs := xaAirModAttrs(mod)
+		ep := func() any { if ((allowPrivP == nil) && alTruthy(xaAirVHasAttrP(modAttrs, "privileged"))) { return []any{alCat("[AIR verify] ", alCat(alStr(xaAirModName(mod)), ": Module declares privileged attr without allow-privileged-p"))} }; return nil }()
+		modPrivP := alAnd(allowPrivP, func() any { return xaAirVHasAttrP(modAttrs, "privileged") })
+		dmRes := xaAirVBuildDataMapOpts(xaAirModData(mod), map[any]any{}, modPrivP, ep)
+		dataMap := alHead(dmRes)
+		fmRes := xaAirVBuildFnMap(funcs, map[any]any{}, alTail(dmRes))
+		fnMap := alHead(fmRes)
+		e1b := xaAirVCheckAllEntryAliases(funcs, fnMap, map[any]any{}, alTail(fmRes))
+		tasks := xaAcrMkVerifyTasks(
+			xaAcrPgFnGroups(funcs, xaAcrPgNtasks()),
+			modAttrs,
+			fnMap,
+			dataMap,
+			allowPrivP,
+			nil,
+		)
+		resVec := pmapVec(xaAcrVerifyChunk, tasks)
+		errs := reverse(xaAcrVerifyMerge(resVec, 0, alLen(resVec), e1b))
+		return []any{(errs == nil), errs}
+	}
+}
+
 // Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
 // insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+// Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 func xaAcrAuditAndRewriteMod(lmod any, cmod0b any, bcloRefs0 any, preemptP any) any {
 	_d0 := xaAcrPAuditSexpStk([]any{xaAirModData(lmod)}, "lmod-data")
 	_d1 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmdata(cmod0b)}, "cmod-data") }()
@@ -1415,14 +1599,380 @@ func xaAcrAuditAndRewriteMod(lmod any, cmod0b any, bcloRefs0 any, preemptP any) 
 	fns0 := xaAirModFuncs(lmod)
 	userFns := xaAcrPFnNameSet(fns0, map[any]any{})
 	pollInst := xaAcrPMkPollInst()
-	pr := xaAcrPProcFns(fns0, userFns, preemptP, pollInst, nil, 0, 0, 0)
+	pr := xaAcrPProcFnsPar(fns0, userFns, preemptP, pollInst)
 	fns1 := xaAirLFixEffectsOpts(nth(0, pr), nil)
 	lmodNew := xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns1, xaAirModAttrs(lmod))
-	ver := xaAirVerifyModOpts(lmodNew, nil)
+	ver := xaAcrVerifyModPar(lmodNew, nil)
 	if (nth(0, ver) == nil) {
 		panic(alCat("acr-pass: AIR verification failed: ", xaBeX64JoinErrs(nth(1, ver))))
 	} else {
 		return []any{lmodNew, bcloNew, []any{nth(1, pr), nth(2, pr), nth(3, pr)}}
+	}
+}
+
+// Lower the 8 stage-1 def chunks in order on this thread, as xa-air-m4b-par-vhl-chunk lowers each chunk, raising
+// a chunk's lowering error; returns a list of (hfuncs chunk-data data-kinds) in chunk order.
+// local
+func xaAcrFrLowerChunks(tasks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		task := alAt(tasks, i)
+		st0 := xaAirLMkSt(nth(2, task), map[any]any{}, nil, nth(0, task))
+		st0a := xaAirLStSetOpts(st0, nth(4, task), nil, nil, nth(3, task))
+		lr := xaAirLLowerDefsLoop(nth(1, task), st0a, nil)
+		if alTruthy(xaAirErrP(lr)) {
+			panic(alTail(lr))
+		} else {
+			chunkData := alTail(alTail(lr))
+			return xaAcrFrLowerChunks(
+				tasks,
+				alWrap((i + 1)),
+				n,
+				alCons([]any{alHead(alTail(lr)), chunkData, xaAirH2lBuildDataKinds(chunkData, map[any]any{})}, acc),
+			)
+		}
+	}
+}
+
+// Concatenate every chunk's lowered functions in chunk order.
+// local
+func xaAcrFrAllHfns(chunks any, accRev any) any {
+	if (chunks == nil) {
+		return reverse(accRev)
+	} else {
+		return xaAcrFrAllHfns(alTail(chunks), xaRevPrepend(nth(0, alHead(chunks)), accRev))
+	}
+}
+
+// Concatenate every chunk's AIR data in chunk order (the stage-1 module data).
+// local
+func xaAcrFrAllData(chunks any, accRev any) any {
+	if (chunks == nil) {
+		return reverse(accRev)
+	} else {
+		return xaAcrFrAllData(alTail(chunks), xaRevPrepend(nth(1, alHead(chunks)), accRev))
+	}
+}
+
+// Total size weight of one function group.
+// local
+func xaAcrFrGroupWeight(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAcrFrGroupWeight(alTail(fns), alWrap((acc + xaAirHfnWeight(alHead(fns)))))
+	}
+}
+
+// Push (weight . (canonical-index . task)) for every group of one chunk; returns (next-index . acc).
+// local
+func xaAcrFrPushGroups(groups any, dk any, ctx any, idx any, acc any) any {
+	if (groups == nil) {
+		return alCons(idx, acc)
+	} else {
+		return xaAcrFrPushGroups(
+			alTail(groups),
+			dk,
+			ctx,
+			alWrap((idx + 1)),
+			alCons(alCons(xaAcrFrGroupWeight(alHead(groups), 0), alCons(idx, alCons(alHead(groups), alCons(dk, ctx)))), acc),
+		)
+	}
+}
+
+// Build the weighted fused-pass tasks of all chunks in canonical (chunk, group) order.
+// local
+func xaAcrFrMkTasks(chunks any, cap_2 any, ctx any, idx any, acc any) any {
+	if (chunks == nil) {
+		return reverse(acc)
+	} else {
+		c := alHead(chunks)
+		groups := xaAcrPgGroupLoop(alHead(xaAcrPgWeighFns(nth(0, c), nil, 0)), cap_2, nil, 0, nil)
+		r := xaAcrFrPushGroups(groups, nth(2, c), ctx, idx, acc)
+		return xaAcrFrMkTasks(alTail(chunks), cap_2, ctx, alHead(r), alTail(r))
+	}
+}
+
+// Name set of the fused pass, built before the functions are optimized: every function name maps to t, or to its
+// hook triple when its base name is a hook stub. It equals the xa-acr-p-fn-name-set map of the canonical path
+// whenever every stub passes xa-acr-p-check-hook-stub, which xa-acr-fr-check-stubs applies in the pool.
+// local
+func xaAcrFrNameSet(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		nm := xaAirFnName(alHead(fns))
+		hk := xaAcrPHookInfo(nm)
+		return xaAcrFrNameSet(
+			alTail(fns),
+			xaSbPut(nm, func() any { if (hk == nil) { return true }; return hk }(), acc),
+		)
+	}
+}
+
+// Apply xa-acr-p-check-hook-stub to every optimized, not yet rewritten function of a group that user-fns maps to a
+// hook triple (the same function form xa-acr-p-fn-name-set checks on the canonical path); raises on a bad stub.
+// local
+func xaAcrFrCheckStubs(fns any, userFns any) any {
+	if (fns == nil) {
+		return true
+	} else if pairp(xaSbGetVal(xaAirFnName(alHead(fns)), userFns)) {
+		_ok := xaAcrPCheckHookStub(alHead(fns), xaSbGetVal(xaAirFnName(alHead(fns)), userFns))
+		return xaAcrFrCheckStubs(alTail(fns), userFns)
+	} else {
+		return xaAcrFrCheckStubs(alTail(fns), userFns)
+	}
+}
+
+// pmap-vec worker of the fused pass over one group (fns data-kinds user-fns preempt-p poll-inst bclo-tbl): stock
+// AIR-H opt -> H2L -> AIR-L opt, the stage-1 JIT/builtin-closure scans of the optimized functions, the hook-stub
+// checks, then the ACR audit/rewrite/poll. Returns (rewritten-fns n-fns n-rw n-polls jit-p bclo-refs-in-first-use-order).
+// local
+func xaAcrFrChunk(task any) any {
+	lfns := xaAirParVhlList(nth(0, task), nth(1, task), nil, nil)
+	jitP := alOr(
+		xaAirRtAnyJitFnP(lfns),
+		func() any {
+			return xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, nil))
+		},
+	)
+	br := xaAirRtCollectFnsBclos(lfns, nth(5, task), map[any]any{}, nil)
+	_stubs := xaAcrFrCheckStubs(lfns, nth(2, task))
+	pr := xaAcrPProcFns(lfns, nth(2, task), nth(3, task), nth(4, task), nil, 0, 0, 0)
+	return []any{nth(0, pr), nth(1, pr), nth(2, pr), nth(3, pr), jitP, reverse(alTail(br))}
+}
+
+// Strip weights and canonical indices from LPT-sorted tasks: (task-vec . canonical-index-list).
+// local
+func xaAcrFrUnzip(sorted any, tasksRev any, idxsRev any) any {
+	if (sorted == nil) {
+		return alCons(xaAirListToVec(reverse(tasksRev)), reverse(idxsRev))
+	} else {
+		it := alTail(alHead(sorted))
+		return xaAcrFrUnzip(alTail(sorted), alCons(alTail(it), tasksRev), alCons(alHead(it), idxsRev))
+	}
+}
+
+// Index pool results by canonical task index.
+// local
+func xaAcrFrIndexRes(resVec any, p any, idxs any, m any) any {
+	if (idxs == nil) {
+		return m
+	} else {
+		return xaAcrFrIndexRes(
+			resVec,
+			alWrap((p + 1)),
+			alTail(idxs),
+			xaSbPut(alHead(idxs), alAt(resVec, p), m),
+		)
+	}
+}
+
+// Add the builtin-closure labels of one group (in first-use order) to the running first-use set.
+// local
+func xaAcrFrMergeRefs(refs any, seen any, acc any) any {
+	if (refs == nil) {
+		return alCons(seen, acc)
+	} else if alTruthy(xaSbHasP(alHead(refs), seen)) {
+		return xaAcrFrMergeRefs(alTail(refs), seen, acc)
+	} else {
+		return xaAcrFrMergeRefs(alTail(refs), xaSbPut(alHead(refs), true, seen), alCons(alHead(refs), acc))
+	}
+}
+
+// Fold group results in canonical order: (rewritten-fns n-fns n-rw n-polls jit-p bclo-seen bclo-acc-rev).
+// local
+func xaAcrFrFold(rm any, i any, n any, accRev any, nFns any, nRw any, nPolls any, jitP any, seen any, bacc any) any {
+	if (i >= n) {
+		return []any{reverse(accRev), nFns, nRw, nPolls, jitP, seen, bacc}
+	} else {
+		r := xaSbGetVal(i, rm)
+		mr := xaAcrFrMergeRefs(nth(5, r), seen, bacc)
+		return xaAcrFrFold(
+			rm,
+			alWrap((i + 1)),
+			n,
+			xaRevPrepend(nth(0, r), accRev),
+			alWrap((nFns + nth(1, r))),
+			alWrap((nRw + nth(2, r))),
+			alWrap((nPolls + nth(3, r))),
+			alOr(jitP, func() any { return nth(4, r) }),
+			alHead(mr),
+			alTail(mr),
+		)
+	}
+}
+
+// Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
+// xa-acr-front answers by replaying the canonical front half.
+// local
+func xaAcrFrFast(cmod0 any, topFn any, fnLblMap0 any, preemptP any, jitMsg any) any {
+	sr := xaAirLScanCmod(cmod0, topFn, nil)
+	if alTruthy(xaAirErrP(sr)) {
+		panic(alTail(sr))
+	} else {
+		defs := nth(1, alTail(sr))
+		nDefs := xaListLen(defs)
+		tasks := xaAirSplitChunksLoop(
+			defs,
+			0,
+			8,
+			alDiv(nDefs, 8),
+			alMod(nDefs, 8),
+			0,
+			1000000,
+			nth(0, alTail(sr)),
+			topFn,
+			xaAirLCmodPureCloP(cmod0, true),
+			nil,
+			nil,
+			nil,
+		)
+		chunks := xaAcrFrLowerChunks(tasks, 0, alLen(tasks), nil)
+		hfns := xaAcrFrAllHfns(chunks, nil)
+		modData := xaAcrFrAllData(chunks, nil)
+		bcloTbl := xaAirRtBcloTable()
+		ctx := []any{xaAcrFrNameSet(hfns, map[any]any{}), preemptP, xaAcrPMkPollInst(), bcloTbl}
+		cap_2 := xaAcrPgCap(alTail(xaAcrPgWeighFns(hfns, nil, 0)), xaAcrPgNtasks())
+		wtasks := xaAcrFrMkTasks(chunks, cap_2, ctx, 0, nil)
+		uz := xaAcrFrUnzip(xaAirWsortDesc(wtasks), nil, nil)
+		resVec := pmapVec(xaAcrFrChunk, alHead(uz))
+		fr := xaAcrFrFold(
+			xaAcrFrIndexRes(resVec, 0, alTail(uz), map[any]any{}),
+			0,
+			alLen(resVec),
+			nil,
+			0,
+			0,
+			0,
+			nil,
+			map[any]any{},
+			nil,
+		)
+		lfns := nth(0, fr)
+		fnLblMap := xaAirRegLiftedLamsLoop(lfns, fnLblMap0, 0)
+		cmod0b := xaAirEmitLamClos(lfns, fnLblMap, topFn, cmod0)
+		dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+		b1 := xaAirRtScanSexpBclos(modData, bcloTbl, nth(5, fr), nth(6, fr))
+		if (alTruthy(nth(4, fr)) || alTruthy(xaAirRtAnyJitRefP(alTail(b1)))) {
+			panic(jitMsg)
+		} else {
+			b2 := xaAirRtScanSexpBclos(xaCmodXcmdata(cmod0b), bcloTbl, alHead(b1), alTail(b1))
+			b3 := xaAirRtScanSexpBclos(xaCmodXcmquos(cmod0b), bcloTbl, alHead(b2), alTail(b2))
+			_d0 := xaAcrPAuditSexpStk([]any{modData}, "lmod-data")
+			_d1 := xaAcrPAuditSexpStk([]any{xaCmodXcmdata(cmod0b)}, "cmod-data")
+			_d2 := xaAcrPAuditSexpStk([]any{xaCmodXcmquos(cmod0b)}, "cmod-quotes")
+			bcloNew := xaAcrPFilterBcloRefs(reverse(alTail(b3)), nil)
+			lmod1 := xaAirMkMod("module", modData, xaAirLFixEffectsOpts(lfns, nil), []any{"target-independent"})
+			ver := xaAcrVerifyModPar(lmod1, nil)
+			if (nth(0, ver) == nil) {
+				panic(alCat("acr-pass: AIR verification failed: ", xaBeX64JoinErrs(nth(1, ver))))
+			} else {
+				return []any{
+					topFn,
+					fnLblMap,
+					cmod0b,
+					dataMap,
+					lmod1,
+					bcloNew,
+					[]any{nth(1, fr), nth(2, fr), nth(3, fr)},
+				}
+			}
+		}
+	}
+}
+
+// Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
+// 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
+// xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+// local
+func xaAcrFrSeq(cmod0 any, topFn any, fnLblMap0 any, parP any, preemptP any, jitMsg any) any {
+	resPr := func() any {
+		if alTruthy(parP) {
+			sr := xaAirLScanCmod(cmod0, topFn, nil)
+			if alTruthy(xaAirErrP(sr)) {
+				panic(alTail(sr))
+			} else {
+				fnSigs := nth(0, alTail(sr))
+				defs := nth(1, alTail(sr))
+				pureClo := xaAirLCmodPureCloP(cmod0, true)
+				nDefs := xaListLen(defs)
+				nworkers := 8
+				qd := alDiv(nDefs, nworkers)
+				rd := alMod(nDefs, nworkers)
+				tasks := xaAirSplitChunksLoop(
+					defs,
+					0,
+					nworkers,
+					qd,
+					rd,
+					0,
+					1000000,
+					fnSigs,
+					topFn,
+					pureClo,
+					nil,
+					nil,
+					nil,
+				)
+				resVec := pmapVec(xaAirM4bParVhlChunk, tasks)
+				mpr := xaAirMergeLowerChunks(resVec, 0, nil, nil)
+				lfuncs := alHead(mpr)
+				modData := alTail(mpr)
+				fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+				cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
+				dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+				lmod := xaAirMkMod("module", modData, lfuncs, []any{"target-independent"})
+				return []any{fnLblMap, cmod0b, dataMap, lmod}
+			}
+		} else {
+			lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+			hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+			hfuncs0 := xaAirModFuncs(hmod)
+			modData := xaAirModData(hmod)
+			fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+			cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+			dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+			lmod := xaAirOptCompileHmod(nil, hmod)
+			return []any{fnLblMap, cmod0b, dataMap, lmod}
+		}
+	}()
+	fnLblMap := nth(0, resPr)
+	cmod0b := nth(1, resPr)
+	lmod := nth(3, resPr)
+	if alTruthy(xaAirRtModUsesJitP(lmod)) {
+		panic(jitMsg)
+	} else {
+		passRes := xaAcrAuditAndRewriteMod(lmod, cmod0b, xaAirRtCollectBcloRefs(lmod, cmod0b), preemptP)
+		return []any{topFn, fnLblMap, cmod0b, nth(2, resPr), nth(0, passRes), nth(1, passRes), nth(2, passRes)}
+	}
+}
+
+// ACR front half shared by the x86-64 and AArch64 pipelines: prepare the user module once (as stock stage 1 does),
+// then take the fused parallel fast path for parallel-size programs, replaying the canonical front half on any
+// fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+// !caps: (!jit !io !try)
+func xaAcrFront(forms any, o2P any, preemptP any, jitMsg any) any {
+	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	sb := xaCmodSandboxP(cmod0)
+	parP := ((sb == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
+	if (!alTruthy(parP)) {
+		return xaAcrFrSeq(cmod0, topFn, fnLblMap0, nil, preemptP, jitMsg)
+	} else {
+		r := xaTry(
+			func() any {
+				return xaAcrFrFast(cmod0, topFn, fnLblMap0, preemptP, jitMsg)
+			},
+		)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return xaAcrFrSeq(cmod0, topFn, fnLblMap0, true, preemptP, jitMsg)
+		}
 	}
 }
 
@@ -2329,6 +2879,113 @@ func xaAcrStAssert(condP any, msg any) any {
 	} else {
 		panic(alCat("acr-pass-selftest FAILED: ", msg))
 	}
+}
+
+// Cons n trivial filler definitions (st-fill-<i>) onto acc, so a selftest module reaches the parallel size of the
+// fused front half.
+// local
+func xaAcrStFillForms(i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAcrStFillForms(
+			alWrap((i + 1)),
+			n,
+			alCons([]any{
+				alSym("def"),
+				alSym(alCat("st-fill-", numberToString(i))),
+				[]any{alSym("x")},
+				[]any{alSym("fx+"), alSym("x"), i},
+			}, acc),
+		)
+	}
+}
+
+// Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
+// local
+// !caps: (!jit !io !try)
+func xaAcrStFrontRun(forms any, o2P any, fastP any) any {
+	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	lm := xaAirBuildFnLblMap(cmod0, topFn)
+	if alTruthy(fastP) {
+		return xaAcrFrFast(cmod0, topFn, lm, true, "acr-st: jit")
+	} else {
+		return xaAcrFrSeq(cmod0, topFn, lm, true, true, "acr-st: jit")
+	}
+}
+
+// Assert that the fused fast path returns exactly the canonical front half (-O1 and -O2) on a parallel-size module
+// with a hook stub, and that a malformed stub there fails the fast path and draws the canonical rejection.
+// local
+// !caps: (!jit !io !try)
+func xaAcrStFrontFastPath() any {
+	good := xaAcrStFillForms(
+		0,
+		180,
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("__acr_rt_link"),
+				[]any{alSym("p")},
+				[]any{alSym("!actors")},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("s"), []any{alSym("self")}}},
+					[]any{alSym("eq"), alSym("p"), alSym("s")},
+				},
+			},
+			[]any{
+				alSym("def"),
+				alSym("do-link"),
+				[]any{alSym("p")},
+				[]any{alSym("!actors")},
+				[]any{alSym("__acr_rt_link"), alSym("p")},
+			},
+		},
+	)
+	bad := xaAcrStFillForms(
+		0,
+		180,
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("__acr_rt_link"),
+				[]any{alSym("p")},
+				[]any{alSym("eq"), alSym("p"), alSym("p")},
+			},
+			[]any{
+				alSym("def"),
+				alSym("do-link"),
+				[]any{alSym("p")},
+				[]any{alSym("!actors")},
+				[]any{alSym("__acr_rt_link"), alSym("p")},
+			},
+		},
+	)
+	fastBad := xaTry(
+		func() any {
+			return xaAcrStFrontRun(bad, nil, true)
+		},
+	)
+	frontBad := xaTry(
+		func() any {
+			return xaAcrFront(bad, nil, true, "acr-st: jit")
+		},
+	)
+	xaAcrStAssert(
+		alEqual(xaAcrStFrontRun(good, nil, true), xaAcrStFrontRun(good, nil, nil)),
+		"fused front half differs from the canonical front half (-O1)",
+	)
+	xaAcrStAssert(
+		alEqual(xaAcrStFrontRun(good, true, true), xaAcrStFrontRun(good, true, nil)),
+		"fused front half differs from the canonical front half (-O2)",
+	)
+	xaAcrStAssert(
+		alEq(alAt(fastBad, 0), alSym("err")),
+		"fused front half accepted a malformed hook stub",
+	)
+	return xaAcrStExpectMsg("front-fast-path-bad-stub", frontBad, "must declare !actors")
 }
 
 // Check that no stock actor rt_clo_* label remains in bclo-refs.
@@ -3555,6 +4212,7 @@ func xaAcrSelftestPass() any {
 		)
 		xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
 	}
+	xaAcrStFrontFastPath()
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))
 }
 
