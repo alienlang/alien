@@ -520,6 +520,133 @@
           (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "b" (toml/TStr "x"))))
           (toml/toml-table (list (cons "b" (toml/TStr "x")) (cons "a" (toml/toml-int 1)))))))))
 
+;; ---------------------------------------------------------------------------
+;; 6. Resource bounds and formatter depth parity (round 74 audit regressions)
+;; ---------------------------------------------------------------------------
+
+;; Builds k nested single-element arrays of tables { a = [ { a = [ ... inner ... ] } ] }.
+(def- nest-aot ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-aot (fx- k 1) (tbl1 "a" (toml/toml-array (list inner))))))
+
+;; Builds k nested single-element arrays around inner.
+(def- nest-arr ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-arr (fx- k 1) (toml/toml-array (list inner)))))
+
+;; Builds k nested single-key tables { a = { a = ... inner ... } }.
+(def- nest-tab ((k i64) (inner toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= k 0)
+    inner
+    (nest-tab (fx- k 1) (tbl1 "a" inner))))
+
+;; Returns t when toml-format v succeeds and toml-parse-opts at the hard depth ceiling reads back an equal value.
+(def- fmt-parse-max? ((v toml/TomlVal)) -> bool
+  (match (toml/toml-format v)
+    ((res/Err _) nil)
+    ((res/Ok fs)
+     (match (toml/toml-parse-opts fs (toml/make-tomlopts 1024 100000000 67108864))
+       ((res/Err _) nil)
+       ((res/Ok v2) (toml/toml-equal? v v2))))))
+
+;; Array elements count against max-keys (default caps bounded neither 8M-element arrays nor their 2 GB parse
+;; trees); toml-format nesting matches the parser's depth model (arrays of tables are two levels, and an empty
+;; array or inline table one level below the ceiling was emitted unreadably); toml-equal? no longer overflows
+;; the stack on deep constructed values; float literals have no length cap.
+(def- t-round74-regressions ((tl Tally)) -> Tally
+  (let* ((k3 (toml/make-tomlopts 64 3 1024))
+         (long-frac (cat "0." (rep "1" 5000)))
+         (us-frac (cat "0." (rep "1_" 3000) "1"))
+         (f-ones (f64 "0.1111111111111111")))
+    (->> tl
+      ;; max-keys counts every array element (nested ones and inline tables included)
+      (ck "max-keys 3: key + 2 elements ok"
+        (match (toml/toml-parse-opts "a = [1, 2]" k3) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "max-keys 3: key + 3 elements rejected" "max-keys" (toml/toml-parse-opts "a = [1, 2, 3]" k3))
+      (ck-err-need "max-keys 3: nested elements counted" "max-keys" (toml/toml-parse-opts "a = [[1], [2]]" k3))
+      (ck-err-need "max-keys 3: inline tables in array counted" "max-keys" (toml/toml-parse-opts "a = [{}, {}, {}]" k3))
+      (ck-err-need "max-keys 3: elements inside inline table counted" "max-keys"
+        (toml/toml-parse-opts "t = { a = [1, 2] }" k3))
+      (ck "max-keys 3: trailing comma is not an element"
+        (match (toml/toml-parse-opts "a = [1, 2,]" k3) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "default caps: key + 99,999 elements ok"
+        (match (toml/toml-parse (cat "a = [" (rep "0," 99998) "0]")) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck-err-need "default caps: 100,001 array elements rejected" "max-keys"
+        (toml/toml-parse (cat "a = [" (rep "0," 100000) "0]")))
+      (ck-err-need "default caps: 100,001 empty arrays rejected" "max-keys"
+        (toml/toml-parse (cat "a = [" (rep "[]," 100000) "[]]")))
+      ;; toml-format depth parity with toml-parse-opts at the 1024 ceiling
+      (ck "format 512 nested arrays of tables round-trips at max depth"
+        (fmt-parse-max? (nest-aot 512 (toml/toml-empty-table))))
+      (ck-err-str "format rejects 513 nested arrays of tables" "max depth"
+        (toml/toml-format (nest-aot 513 (toml/toml-empty-table))))
+      (ck "format empty array at depth 1024 round-trips"
+        (fmt-parse-max? (tbl1 "a" (nest-arr 1023 (toml/toml-array nil)))))
+      (ck-err-str "format rejects empty array at depth 1025" "max depth"
+        (toml/toml-format (tbl1 "a" (nest-arr 1024 (toml/toml-array nil)))))
+      (ck-err-str "format rejects empty inline table at depth 1025" "max depth"
+        (toml/toml-format (tbl1 "a" (nest-arr 1024 (toml/toml-empty-table)))))
+      (ck-err-str "format rejects [] value in a depth-1024 table" "max depth"
+        (toml/toml-format (nest-tab 1024 (tbl1 "x" (toml/toml-array nil)))))
+      (ck "format scalar value in a depth-1024 table round-trips"
+        (fmt-parse-max? (nest-tab 1024 (tbl1 "x" (toml/toml-int 1)))))
+      ;; toml-equal? runs in constant stack: constructed values may nest far deeper than max-parse-depth
+      (ck "toml-equal? 300k-deep arrays"
+        (toml/toml-equal? (nest-arr 300000 (toml/toml-int 1)) (nest-arr 300000 (toml/toml-int 1))))
+      (ck "toml-equal? 300k-deep arrays with different leaves"
+        (not (toml/toml-equal? (nest-arr 300000 (toml/toml-int 1)) (nest-arr 300000 (toml/toml-int 2)))))
+      (ck "toml-equal? 300k-deep tables"
+        (toml/toml-equal? (nest-tab 300000 (toml/toml-int 1)) (nest-tab 300000 (toml/toml-int 1))))
+      (ck "toml-equal? 300k-deep table vs array"
+        (not (toml/toml-equal? (nest-tab 300000 (toml/toml-int 1))
+                               (nest-tab 299999 (toml/toml-array (list (toml/toml-int 1)))))))
+      ;; Float literals of any length (native f64 parsing is linear and correctly rounded)
+      (ck-ok "float 5000-digit fraction" (cat "f = " long-frac) (tbl1 "f" (toml/TFloat f-ones)))
+      (ck-ok "float 3000 underscores" (cat "f = " us-frac) (tbl1 "f" (toml/TFloat f-ones)))
+      (ck-ok "float 5000-digit fraction in array" (cat "f = [" long-frac ", -" long-frac "e0]")
+        (tbl1 "f" (toml/toml-array (list (toml/TFloat f-ones) (toml/TFloat (f64- 0.0 f-ones)))))))))
+
+;; Decodes and re-encodes strings long enough to collapse their 64-chunk lists into blocks many times, with
+;; escapes, CRLFs, and line-ending backslashes at run boundaries, checking exact values and formatter round trips.
+(def- t-string-chunk-blocks ((tl Tally)) -> Tally
+  (let* ((nl-esc (rep "\\n" 10000))
+         (mixed (rep "ab\\t\\u00e9\\U0001F600\\\"" 2000))
+         (grin (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (crlf-ml (rep "x\r\n" 5000))
+         (lebs (rep "y\\\r\n   \n\t" 3000))
+         (ctl (rep (cat (bytes-byte 0) "a" (bytes-byte 31) "\"\\" (bytes-byte 127)) 3000)))
+    (->> tl
+      (ck-ok "basic 10k escapes" (cat "s = \"" nl-esc "\"") (tbl1 "s" (toml/TStr (rep "\n" 10000))))
+      (ck-ok "basic escape first and last" "s = \"\\tmid\\n\"" (tbl1 "s" (toml/TStr "\tmid\n")))
+      (ck-ok "basic mixed escapes x2000" (cat "s = \"" mixed "\"")
+        (tbl1 "s" (toml/TStr (rep (cat "ab\t" "é" grin "\"") 2000))))
+      (ck-ok "ml basic 5k CRLF" (cat "s = \"\"\"" crlf-ml "\"\"\"") (tbl1 "s" (toml/TStr (rep "x\n" 5000))))
+      (ck-ok "ml basic CRLF then escape then 2 quotes" "s = \"\"\"a\r\nb\\tc\"\"\"\"\""
+        (tbl1 "s" (toml/TStr "a\nb\tc\"\"")))
+      (ck-ok "ml basic 3k line-ending backslashes" (cat "s = \"\"\"" lebs "z\"\"\"")
+        (tbl1 "s" (toml/TStr (cat (rep "y" 3000) "z"))))
+      (ck-ok "ml basic escape then trailing quote" "s = \"\"\"\\u0041\"\"\"\"" (tbl1 "s" (toml/TStr "A\"")))
+      (ck-ok "ml literal 5k CRLF" (cat "s = '''" crlf-ml "'''") (tbl1 "s" (toml/TStr (rep "x\n" 5000))))
+      (ck-ok "ml literal CRLF then 2 quotes" "s = '''a\r\nb'''''" (tbl1 "s" (toml/TStr "a\nb''")))
+      (ck-err "basic escape then unterminated" "s = \"a\\nb")
+      (ck-err "ml basic CRLF then unterminated" "s = \"\"\"a\r\nb")
+      (ck-err "ml literal CRLF then control char" (cat "s = '''a\r\nb" (bytes-byte 1) "'''"))
+      (ck "format 18k control and quote escapes round-trips"
+        (let ((v (tbl1 "s" (toml/TStr ctl))))
+          (match (toml/toml-format v)
+            ((res/Err _) nil)
+            ((res/Ok fs)
+             (and (equal fs (cat "s = \"" (rep "\\u0000a\\u001F\\\"\\\\\\u007F" 3000) "\"\n"))
+                  (match (toml/toml-parse fs)
+                    ((res/Err _) nil)
+                    ((res/Ok v2) (toml/toml-equal? v v2))))))))
+      (ck "format size cap exact at 6x escape"
+        (let ((v (tbl1 "s" (toml/TStr (rep (bytes-byte 0) 20)))))
+          (and (match (toml/toml-format-opts v 127) ((res/Ok fs) (fx= (len fs) 127)) ((res/Err _) nil))
+               (match (toml/toml-format-opts v 126) ((res/Ok _) nil) ((res/Err _) t))))))))
+
 ;; Formats failure labels separated by newlines for readable test output.
 (def- join-fails ((xs (list str))) -> str
   (cond
@@ -534,7 +661,9 @@
               (t-numbers-and-bools)
               (t-datetimes)
               (t-tables-and-rules)
-              (t-limits-and-api))))
+              (t-limits-and-api)
+              (t-round74-regressions)
+              (t-string-chunk-blocks))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "exp_toml_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
