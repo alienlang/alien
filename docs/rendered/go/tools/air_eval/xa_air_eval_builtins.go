@@ -223,32 +223,12 @@ func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeState) bool {
 	op := nth(2, ins)
 	args := nth(3, ins)
 	rname := func() any { if (alEqual(op, "call.rt") && pairp(args)) { return nth(1, alHead(args)) }; return nil }()
-	return alOr(
-		alEqual(op, "call.clo"),
-		func() any {
-			return alOr(
-				alEqual(op, "h.mv.call"),
-				func() any {
-					return alOr(
-						alEqual(rname, "rt_b_funcall"),
-						func() any {
-							return alOr(
-								alEqual(rname, "rt_b_apply"),
-								func() any {
-									return alOr(
-										xaireVarResultsP(nth(7, calleeFn)),
-										func() any {
-											return (xaireListLen(nth(3, calleeFn)) >= 1)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(op, "call.clo") ||
+		alEqual(op, "h.mv.call") ||
+		alEqual(rname, "rt_b_funcall") ||
+		alEqual(rname, "rt_b_apply") ||
+		alTruthy(xaireVarResultsP(nth(7, calleeFn))) ||
+		(xaireListLen(nth(3, calleeFn)) >= 1))
 }
 
 // Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.

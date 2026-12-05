@@ -23,6 +23,10 @@
     ((res/Ok b) b)
     ((res/Err _) "")))
 
+;; Fails the fixture immediately when a checked constructor rejects known-valid input.
+(def- val ((r (res/Result c/CborVal str))) -> c/CborVal
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
 ;; True when needle occurs in s.
 (def- contains? ((s str) (needle str)) -> bool
   (fx>= (string-find s needle 0) 0))
@@ -62,7 +66,7 @@
 (def- text-entries ((i i64) (n i64) (acc (list (pair c/CborVal c/CborVal)))) -> (list (pair c/CborVal c/CborVal))
   (if (fx>= i n)
     acc
-    (text-entries (fx+ i 1) n (cons (cons (c/cbor-text (cat "k" (str i))) (c/CUInt 0 i)) acc))))
+    (text-entries (fx+ i 1) n (cons (cons (val (c/cbor-text (cat "k" (str i)))) (val (c/cbor-int i))) acc))))
 
 ;; Adds a failure unless the step took under 1 s.
 (def- timed ((label str) (us i64) (ok bool) (fails (list str))) -> (list str)
@@ -74,7 +78,7 @@
 ;; Encodes, decodes (with duplicate detection and deterministically), and prints a 100,000-entry map (200,001
 ;; items, so the decoders get a 300,000-item budget) under 1 s per step.
 (def- linear-checks ((fails (list str))) -> (list str) !io
-  (let* ((m (c/cbor-map (text-entries 0 100000 nil)))
+  (let* ((m (val (c/cbor-map (text-entries 0 100000 nil))))
          (opts (c/cboropts-with-max-items (c/cbor-default-opts) 300000))
          (t0 (sys-time-ns))
          (enc (c/cbor-encode m))
@@ -100,9 +104,9 @@
   (let* ((big (rep "a" 67108860))
          (fit (sub big 0 67108859))
          (t0 (sys-time-ns))
-         (over (c/cbor-encode (c/cbor-bytes big)))
+         (over (c/cbor-encode (val (c/cbor-bytes big))))
          (u-over (us-since t0))
-         (exact (c/cbor-encode (c/cbor-bytes fit)))
+         (exact (c/cbor-encode (val (c/cbor-bytes fit))))
          (input (cat (hx "5a03fffffb") fit))
          (huge (c/cboropts-with-max-bytes (c/cbor-default-opts) 1099511627776)))
     (->> fails
@@ -112,12 +116,12 @@
       (check "an exactly 64 MiB encoding is accepted"
              (match exact ((res/Ok b) (fx= (len b) 67108864)) ((res/Err _) nil)))
       (check "diagnostics past 64 MiB are refused"
-             (match (c/cbor-to-diag (c/cbor-bytes big)) ((res/Ok _) nil) ((res/Err e) (contains? e "max-bytes"))))
+             (match (c/cbor-to-diag (val (c/cbor-bytes big))) ((res/Ok _) nil) ((res/Err e) (contains? e "max-bytes"))))
       (check "hex past 64 MiB is refused" (match (c/cbor-hex big) ((res/Ok _) nil) ((res/Err _) t)))
       (check "a 64 MiB input passes the default 16 MiB limit only by error" (rejects? input "max-bytes"))
       (check "a 64 MiB input decodes with max-bytes clamped to 64 MiB"
              (match (c/cbor-decode-opts input huge)
-               ((res/Ok (c/CBytes b)) (fx= (len b) 67108859))
+               ((res/Ok v) (match (c/cbor-body v) ((res/Some b) (fx= (len b) 67108859)) (_ nil)))
                (_ nil))))))
 
 ;; Big-endian 4-byte encoding of v.
@@ -134,13 +138,16 @@
       (check "the 64 MiB indefinite-key document is exactly 64 MiB" (fx= (len doc) 67108864))
       (check "an exactly 64 MiB indefinite-length array map key decodes"
              (match (c/cbor-decode-opts doc o)
-               ((res/Ok (c/CMap es))
-                (and (fx= (len es) 1) (match (car (car es)) ((c/CArray xs) (fx= (len xs) 65536)) (_ nil))))
+               ((res/Ok m)
+                (match (c/cbor-entries m)
+                  ((res/Some es) (and (fx= (len es) 1)
+                                      (match (c/cbor-items (car (car es))) ((res/Some xs) (fx= (len xs) 65536)) (_ nil))))
+                  (_ nil)))
                (_ nil))))))
 
 ;; Wraps v as the only key of k nested maps.
 (def- wrap-keys ((k i64) (v c/CborVal)) -> c/CborVal
-  (if (fx<= k 0) v (wrap-keys (fx- k 1) (c/CMap (list (cons v (c/CUInt 0 0)))))))
+  (if (fx<= k 0) v (wrap-keys (fx- k 1) (val (c/cbor-map (list (cons v (val (c/cbor-int 0)))))))))
 
 ;; Best decode time in microseconds over k runs of s, or -1 when a run fails.
 (def- best-decode-us ((s str) (o c/CborOpts) (k i64) (best i64)) -> i64 !io
@@ -172,7 +179,7 @@
   (let ((d (c/cbor-default-opts))
         (r1 (cat (rep (hx "a1") 63) (hx "99c350") (rep (bytes-byte 0) 50000) (rep (bytes-byte 0) 63)))
         (r2 (cat (rep (hx "a1") 63) (hx "7a00200000") (rep (hx "c3a9") 1048576) (rep (bytes-byte 0) 63)))
-        (v3 (wrap-keys 511 (c/CText (rep (hx "c3a9") 524288)))))
+        (v3 (wrap-keys 511 (val (c/cbor-text (rep (hx "c3a9") 524288))))))
     (->> fails
       (fast "decode 63 nested map keys around a 50,000-item array" (best-decode-us r1 d 3 -1))
       (fast "decode 63 nested map keys around 2 MiB of UTF-8" (best-decode-us r2 d 3 -1))

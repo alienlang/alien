@@ -2482,12 +2482,8 @@ func gsWriteLoop(tr h2.H2transport, data string, off int64, ms int64) bool {
 		return true
 	} else {
 		end := gc.imin(alLen(data), alWrap((off + gsWriteChunk())))
-		return alAnd(
-			gt.trWriteAll(tr, alSub(data, off, end), ms),
-			func() any {
-				return gsWriteLoop(tr, data, end, ms)
-			},
-		)
+		return (alTruthy(gt.trWriteAll(tr, alSub(data, off, end), ms)) &&
+			alTruthy(gsWriteLoop(tr, data, end, ms)))
 	}
 }
 
@@ -2554,7 +2550,7 @@ func gsAwaitingP(s GsStream) bool {
 // True for an incomplete request that received no bytes for the idle budget.
 // local
 func gsStalledP(s GsStream, now int64, idleNs int64) bool {
-	return alAnd(gsAwaitingP(s), func() any { return (alWrap((gsstreamRxAt(s) + idleNs)) <= now) })
+	return (alTruthy(gsAwaitingP(s)) && (alWrap((gsstreamRxAt(s) + idleNs)) <= now))
 }
 
 // Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
@@ -3646,12 +3642,7 @@ func pathOkLoop(s string, i int64, n int64) bool {
 // True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
 // local
 func grpcPathOk(path string) bool {
-	return alAnd(
-		(alLen(path) > 0),
-		func() any {
-			return alAnd((alAt(path, 0) == 47), func() any { return pathOkLoop(path, 0, alLen(path)) })
-		},
-	)
+	return ((alLen(path) > 0) && (alAt(path, 0) == 47) && alTruthy(pathOkLoop(path, 0, alLen(path))))
 }
 
 // Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
@@ -3858,7 +3849,7 @@ func grpcClose(c GrpcClient) bool {
 				reason := alHead(alTail(alTail(__xar_m_2)))
 				_ = reason
 				if alEqual(p, writer) {
-					return alAnd(ok, func() any { return alEq(reason, alSym("normal")) })
+					return (alTruthy(ok) && alEq(reason, alSym("normal")))
 				}
 			}
 			panic("non-exhaustive")

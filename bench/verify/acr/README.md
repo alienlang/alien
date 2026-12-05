@@ -44,7 +44,7 @@ Models one actor across any number of re-armed I/O operations, for both reactor 
 | Model step | Source |
 | --- | --- |
 | `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:2888-2893` |
-| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:2448-2449` |
+| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io_pool.aln:2284-2285` |
 | `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:3358-3374` |
 | `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:3377` |
 | `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:2193-2196` |
@@ -131,10 +131,10 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 
 | Model step | Source |
 | --- | --- |
-| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:1370-1374`, `:1425-1431`, `:1470-1476` |
-| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1553-1556` (under `rt_w1s_proc_lock`, `:1543-1557`) |
-| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1558` (routine at `:1177-1187`) |
-| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:1210-1247` (called at `:1574`) |
+| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io_pool.aln:1151-1155`, `:1209-1215`, `:1254-1260` |
+| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io_pool.aln:1340-1343` (under `rt_w1s_proc_lock`, `:1330-1344`) |
+| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io_pool.aln:1345` (routine at `:955-965`) |
+| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io_pool.aln:988-1025` (called at `:1361`) |
 | `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:112-169` (gates at `:124`, `:133`, `:135`, `:137`) |
 
 - `DirtyIO.reachable_inv`: published borrowers never exceed refs. The PID stays pinned until `wait4`, and a reaped slot has no refs and no publications.

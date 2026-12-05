@@ -17,7 +17,7 @@
   (export Int64 make-int64 int64-v SqlValue SqlNull SqlInt SqlReal SqlText SqlBool
           SqlDb SqlResult make-sqlresult sqlresult-columns sqlresult-rows sqlresult-changes
           SqlRun make-sqlrun sqlrun-db sqlrun-results SqlSteps make-sqlsteps sqlsteps-db sqlsteps-results sqlsteps-error
-          sql-open sql-open-limits sql-exec sql-exec-params sql-exec-each sql-exec-each-params sql-query
+          sql-open sql-open-limits sql-bulk-insert sql-exec sql-exec-params sql-exec-each sql-exec-each-params sql-query
           sql-int sql-real sql-text sql-bool sql-null sql-value-text sql-value-typeof sql-render-value
           sql-in-transaction sql-table-names sql-max-rows sql-max-depth sql-max-length)
 
@@ -1528,6 +1528,38 @@
                           (if (or (fx= live 0) (> (int64-v v) (int64-v m))) v m))
                         maxid)))
          (Table name cols (pvec-push rows row) (fx+ live 1) ipk newmax t (indexes-update ixs row slot t nil))))))
+
+  ;; Apply each destination column's storage affinity to one bulk-import row.
+  (def- bulk-affinity-row ((cols (vec Column)) (row (vec SqlValue)) (i i64) (acc (list SqlValue)))
+      -> (vec SqlValue)
+    (if (fx>= i (len cols))
+      (apply vec (reverse acc))
+      (bulk-affinity-row cols row (fx+ i 1)
+                         (cons (apply-col-aff (at row i) (col-aff (at cols i))) acc))))
+
+  ;; Inserts already typed rows into one table without reparsing one INSERT statement per row.
+  (def- bulk-insert-rows ((tb Table) (rows (list (vec SqlValue)))) -> Table
+    (if (null rows)
+      tb
+      (let ((row (car rows))
+            (cols (table-cols tb)))
+        (if (not (fx= (len row) (len cols)))
+          (fail "bulk insert row has wrong column count")
+          (bulk-insert-rows (table-insert tb (bulk-affinity-row cols row 0 nil)) (cdr rows))))))
+
+  ;; Bulk-import typed rows into an existing table, preserving constraints and indexes atomically.
+  (def sql-bulk-insert ((db SqlDb) (table-name str) (rows (list (vec SqlValue)))) -> (res/Result SqlDb str)
+    (catch-return
+      (match db
+        ((SqlDb sc snap mr md)
+         (match sc
+           ((Schema tabs ixs)
+            (let* ((key (string-downcase table-name))
+                   (tb (if (has tabs key) (get tabs key) (fail (cat "no such table: " table-name)))))
+              (if (fx> (fx+ (table-live tb) (len rows)) mr)
+                (fail "bulk insert would exceed max-rows limit")
+                (let ((tb2 (bulk-insert-rows tb rows)))
+                  (res/Ok (SqlDb (Schema (put tabs key tb2) ixs) snap mr md)))))))))))
 
   ;; Table with the row at slot removed.
   (def- table-delete ((tb Table) (slot i64)) -> Table
@@ -3202,14 +3234,18 @@
                  ((<= n -64) (sql-int (if (< x 0) -1 0)))
                  (t (SqlInt (shr64 xi (- 0 n)))))))))))
 
-  ;; x shifted left by n bits, wrapping in 64 bits.
+  ;; x shifted left by n bits, wrapping in 64 bits. The 2^63 / 2^64 wrap boundaries are spelled through the
+  ;; signed 64-bit limits so every intermediate stays `i64`: a bare 2^63 or 2^64 literal is typed `int` under
+  ;; Wave-T11 and would widen `w` out of the `i64` the Int64 field declares.
   (def- shl64 ((x Int64) (n i64)) -> Int64
     (if (fx<= n 0)
       x
       (let* ((v (* (int64-v x) 2))
              (w (cond
-                  ((>= v 9223372036854775808) (- v 18446744073709551616))
-                  ((< v -9223372036854775808) (+ v 18446744073709551616))
+                  ((> v 9223372036854775807)
+                   (- (- (- v 9223372036854775807) 9223372036854775807) 2))
+                  ((< v -9223372036854775808)
+                   (+ (+ (+ v 9223372036854775807) 9223372036854775807) 2))
                   (t v))))
         (shl64 (make-int64 w) (fx- n 1)))))
 
@@ -4408,18 +4444,26 @@
           (make-step db2 r j))
         (make-step db (no-rows 0) (perr p j)))))
 
+  ;; Catches one statement's parse or execution error outside the recursive statement driver.
+  (def- step-one-safe ((p Ps) (i i64) (db SqlDb) (params (vec SqlValue))) -> (res/Result Step str)
+    (catch-return (res/Ok (step-one p i db params))))
+
   ;; Parses and runs statements one at a time from token i; each is atomic and execution stops at the first error.
   (def- step-loop ((p Ps) (i i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlSteps
     (cond
       ((fx= (tok-kind (tk p i)) 8) (make-sqlsteps db (reverse acc) ""))
       ((is p i ";") (step-loop p (fx+ i 1) db params acc))
-      (t (match (catch-return (res/Ok (step-one p i db params)))
+      (t (match (step-one-safe p i db params)
            ((res/Ok one) (step-loop p (step-next one) (step-db one) params (cons (step-res one) acc)))
            ((res/Err e) (make-sqlsteps db (reverse acc) e))))))
 
+  ;; Lexes a statement-by-statement script while containing parser errors.
+  (def- step-parser-safe ((db SqlDb) (sql str)) -> (res/Result Ps str)
+    (catch-return (res/Ok (match db ((SqlDb _c _s _m md) (make-ps (lex sql) sql md))))))
+
   ;; Executes a script statement by statement with parameters, like sqlite3_exec in autocommit mode.
   (def sql-exec-each-params ((db SqlDb) (sql str) (params (vec SqlValue))) -> SqlSteps
-    (match (catch-return (res/Ok (match db ((SqlDb _c _s _m md) (make-ps (lex sql) sql md)))))
+    (match (step-parser-safe db sql)
       ((res/Ok p) (step-loop p 0 db params nil))
       ((res/Err e) (make-sqlsteps db nil e))))
 
