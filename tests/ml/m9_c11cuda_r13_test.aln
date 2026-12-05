@@ -865,10 +865,11 @@
     (assert-eq "half PTX grid-stride widths" 12 (count-substr ptx-txt "%nctaid.x" 0 0))
     (assert-eq "half PTX has no 32-bit index" 0 (count-substr ptx-txt "mad.lo.u32" 0 0))
     (write-file ptx-path ptx-txt)
-    (let* ((root "/data/users/yariv/fbsource/third-party/cuda/")
-           (tools (list (cons "12.8" (cat root "cuda_12.8.0/x64-linux/bin/ptxas"))
-                        (cons "12.8.1" (cat root "cuda_12.8.1/x64-linux/bin/ptxas"))
-                        (cons "13.3" (cat root "cuda_13.3.0/x64-linux/bin/ptxas")))))
+    (let* ((env-p (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+           (w-p (sh/which "ptxas"))
+           (tools (list (cons "env" env-p)
+                        (cons "path" (if (stringp w-p) w-p ""))
+                        (cons "cuda" "/usr/local/cuda/bin/ptxas"))))
       (check-ptxas-tools! tools tmpdir ptx-path 0))))
 
 ;; Runs check-ptxas! for sm_80 and sm_90 with every available ptxas, reporting [SKIP] for missing ones.
@@ -986,7 +987,7 @@
 (def- run-suite! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((gcc (sh/which "gcc"))
          (cc (if (null gcc) (error "gcc not found (required for the C11 daemon builds)") gcc))
-         (san-cc (first-existing (list "/usr/local/fbcode/platform010/bin/clang.par" (sh/which "clang"))))
+         (san-cc (first-existing (list (sh/getenv-or "ALIEN_ML_SAN_CC" "") (sh/which "clang"))))
          (flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
          (b-native (build-variant! "gcc -O3 -march=native"
                                    (append (cons cc (cons "-O3" (cons "-march=native" flags)))

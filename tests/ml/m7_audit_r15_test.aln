@@ -604,8 +604,8 @@
 (def find-ptxas () (!fs-ro !exec)
   (let ((env (sh/getenv "ALIEN_ML_PTXAS"))
         (w (sh/which "ptxas"))
-        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-        (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas"))
+        (c13 "/usr/local/cuda/bin/ptxas")
+        (c12 (sh/getenv-or "ALIEN_ML_PTXAS12" "/usr/local/cuda-12.8/bin/ptxas")))
     (cond
       ((exe-path-p env) env)
       ((exe-path-p w) w)

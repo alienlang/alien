@@ -243,20 +243,20 @@
     (fx= (at (sh/exec-cmd (list cc "-fsanitize=undefined" src "-o" exe) "") 0) 0)))
 
 ;; R45-2 gate: driver plain (cc) and under -fsanitize=float-cast-overflow UBSan with the first compiler
-;; whose sanitizer runtime links (fbcode clang.par, clang, then gcc).
+;; whose sanitizer runtime links (ALIEN_ML_SAN_CC, clang, then gcc).
 (def- test-neon-quant! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
   (print "[R45-2] rt_neon_ops.h Q8 row quantizer underflowed scale and rt_rne_i32 rounding parity...")
   (let ((cc (sh/which "cc"))
         (gcc (sh/which "gcc"))
         (clang (sh/which "clang"))
-        (fbclang "/usr/local/fbcode/platform010/bin/clang.par"))
+        (fbclang (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
     (if (null cc)
       (progn (print "  [SKIP] R45-2 driver: cc not found") t)
       (progn
         (run-quant-driver! "R45-2 driver" cc nil (sh/path-join tmpdir "r45_quant"))
         (print "  [OK] FLT_TRUE_MIN scale for an underflowed nonzero row, exact codes, rt_rne_i32 parity")
         (let ((san (cond
-                     ((and (sh/file-p fbclang) (ubsan-works-p fbclang tmpdir)) fbclang)
+                     ((and (fx> (len fbclang) 0) (sh/file-p fbclang) (ubsan-works-p fbclang tmpdir)) fbclang)
                      ((and (not (null clang)) (ubsan-works-p clang tmpdir)) clang)
                      ((and (not (null gcc)) (ubsan-works-p gcc tmpdir)) gcc)
                      (t nil))))

@@ -3,7 +3,7 @@
 ;;;   /tmp/out_bin_s20 --call main
 ;;;   /tmp/out_bin_s20 --call main -- parity [dump]
 ;;;   /tmp/out_bin_s20 --call main -- bench L D B S eager|checkpoint [iters] [f32|bf16]
-;;; Set CUDA_VISIBLE_DEVICES=1 and take /tmp/alien-swarm/gpu1.lock on the benchmark devvm.
+;;; Set CUDA_VISIBLE_DEVICES=1 and take /tmp/alien-swarm/gpu1.lock on the benchmark GPU host.
 ;;; Large eager DAGs can exceed the runtime's batch op limit.
 
 (import exp.bench :as bench)

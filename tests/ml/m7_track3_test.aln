@@ -86,14 +86,18 @@
 
 ;; Locates NVIDIA ptxas via PATH or standard CUDA install directories.
 (def find-ptxas () (!fs-ro !exec)
-  (let ((w (sh/which "ptxas"))
-        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-        (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+  (let ((env13 (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (env12 (sh/getenv-or "ALIEN_ML_PTXAS12" ""))
+        (w (sh/which "ptxas"))
+        (u13 "/usr/local/cuda-13.3/bin/ptxas")
+        (u12 "/usr/local/cuda-12.8/bin/ptxas")
         (u0 "/usr/local/cuda/bin/ptxas"))
     (cond
+      ((exe-path-p env13) env13)
+      ((exe-path-p env12) env12)
       ((exe-path-p w) w)
-      ((exe-path-p c13) c13)
-      ((exe-path-p c12) c12)
+      ((exe-path-p u13) u13)
+      ((exe-path-p u12) u12)
       ((exe-path-p u0) u0)
       (t nil))))
 

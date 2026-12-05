@@ -907,8 +907,7 @@
          (w (sh/which "ptxas"))
          (cands (list env
                       (if (stringp w) w "")
-                      "/usr/local/cuda/bin/ptxas"
-                      "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")))
+                      "/usr/local/cuda/bin/ptxas")))
     (find-exec-loop cands)))
 
 ;; Returns the first non-empty executable path in cands, or nil.

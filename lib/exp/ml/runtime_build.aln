@@ -96,18 +96,19 @@
               (cons 'ok out-path)
               (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))
 
-  ;; Collects available C11 compilers (preferring fbcode clang.par for ASan/UBSan if present).
+  ;; Collects available C11 compilers (preferring ALIEN_ML_SAN_CC for ASan/UBSan if set).
   (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)
     (let* ((g (sh/which "gcc"))
            (c (sh/which "cc"))
            (cl (sh/which "clang"))
-           (fbcl "/usr/local/fbcode/platform010/bin/clang.par")
+           (san-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+           (has-san (and (fx> (len san-cc) 0) (sh/file-p san-cc)))
            (base (append (if (null g) nil (list g))
                          (append (if (null c) nil (list c))
                                  (if (null cl) nil (list cl))))))
       (cond
-        ((and asan-p (sh/file-p fbcl)) (cons fbcl base))
-        ((sh/file-p fbcl) (append base (list fbcl)))
+        ((and asan-p has-san) (cons san-cc base))
+        (has-san (append base (list san-cc)))
         (t base))))
 
   ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar.
