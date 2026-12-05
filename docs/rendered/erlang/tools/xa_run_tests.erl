@@ -2500,7 +2500,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
         "lib/exp/path.aln",
-        "lib/exp/lsp.aln"
+        "lib/exp/lsp.aln",
+        "lib/exp/prop.aln",
+        "lib/exp/prop_json.aln",
+        "lib/exp/prop_try.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2519,7 +2522,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
         "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln"
+        "tools/scripts/alien-lsp.aln",
+        "tools/scripts/alien-prop.aln"
     ],
     TestFs = [
         "tests/tooling_harness_check.aln",
@@ -2553,7 +2557,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_jsonrpc_regress_test.aln",
         "tests/exp_lib_fastpaths_test.aln",
         "tests/exp_lsp_test.aln",
-        "tests/exp_lsp_e2e_test.aln"
+        "tests/exp_lsp_e2e_test.aln",
+        "tests/exp_prop_test.aln",
+        "tests/exp_prop_cli_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2784,6 +2790,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-lsp-e2e-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["lsp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-prop-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prop"]),
             EnvS,
             Wd,
             nil
