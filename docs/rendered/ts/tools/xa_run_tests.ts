@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 82 effectful]
+// [Alien pure view (ts) | 165 fns, 0 structs | 86 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1685,6 +1685,8 @@ export function xrtCompilerModules(): unknown {
     "src/xa_acr_a64_switch.aln",
     "src/xa_acr_links.aln",
     "src/xa_acr_runtime.aln",
+    "src/xa_acr_runtime_core.aln",
+    "src/xa_acr_runtime_sched.aln",
     "src/xa_acr_dirty_io.aln",
     "src/xa_acr_dirty_io_pool.aln",
     "src/xa_acr_reactor.aln",
@@ -2683,18 +2685,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
   );
 }
 
-/** Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites. */
-/** @caps !fs-ro */
-export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
-  const repo = cfg.get("repo");
-  const needCd = cfg.get("need-cd");
-  const wd = (al_truthy(needCd) ? repo : null);
-  const selfExe = cfg.get("self-exe");
-  const augPath = cfg.get("aug-path");
-  const scriptPath = cfg.get("script-path");
-  const envS = [cons("PATH", scriptPath)];
-  const envM5b = [cons("PATH", scriptPath), cons("FULL_A64_COMPILER", cfg.get("full-a64"))];
-  const fmtFiles = xrtFmtCheckFiles(repo);
+/** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
+// local
+function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: unknown, scriptPath: unknown, envS: unknown, envM5b: unknown): unknown {
   return [
     xrtCmdJob("alien-runner summary-selftest", "", [selfExe, "summary-selftest"], [cons("PATH", scriptPath), cons("ALIEN_TEST_JOBS", null)], wd, null),
     xrtMkJob(sym("verify-selftest"), "run_verify --summary-selftest", "", [repo, needCd, scriptPath]),
@@ -2730,7 +2723,14 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtMkJob(sym("temp-cmd"), "air-m5a-selftest", "", [repo, needCd, "air-m5a", xrtAlnScript(repo, "tests/run_air_m5a_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "air-m5b-selftest", "", [repo, needCd, "air-m5b", xrtAlnScript(repo, "tests/run_air_m5b_selftest.aln", null), envM5b]),
     xrtMkJob(sym("temp-cmd"), "air-m6-features", "", [repo, needCd, "air-m6f", xrtAlnScript(repo, "tests/air_m6_features_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "air-m6-selfhost", "", [repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "air-m6-selfhost", "", [repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", null), envS])
+  ];
+}
+
+/** Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order. */
+// local
+function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
+  return [
     xrtCmdJob("exp-pkg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pkg"]), envS, wd, null),
     xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", null), envS, wd, null),
     xrtCmdJob("exp-script-pure-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pure"]), envS, wd, null),
@@ -2768,7 +2768,14 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-graphql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), envS, wd, null),
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
-    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
+    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null)
+  ];
+}
+
+/** Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order. */
+// local
+function xrtWave1ToolJobs(cfg: unknown, repo: unknown, needCd: unknown, wd: unknown, augPath: unknown, scriptPath: unknown, envS: unknown, irvLog: unknown, fmtFiles: unknown): unknown {
+  return [
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
@@ -2798,6 +2805,27 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [fmtFiles, envS, wd]),
     xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envS, wd, null)
   ];
+}
+
+/** Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites. */
+/** @caps !fs-ro */
+export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
+  const repo = cfg.get("repo");
+  const needCd = cfg.get("need-cd");
+  const wd = (al_truthy(needCd) ? repo : null);
+  const selfExe = cfg.get("self-exe");
+  const augPath = cfg.get("aug-path");
+  const scriptPath = cfg.get("script-path");
+  const envS = [cons("PATH", scriptPath)];
+  const envM5b = [cons("PATH", scriptPath), cons("FULL_A64_COMPILER", cfg.get("full-a64"))];
+  const fmtFiles = xrtFmtCheckFiles(repo);
+  return append(
+    xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
+    append(
+      xrtWave1ExpJobs(repo, envS, wd),
+      xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles)
+    )
+  );
 }
 
 /** Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie. */
@@ -3229,6 +3257,219 @@ export function xrtStBadCliLoop(selfExe: unknown, cases: unknown, fail: unknown)
   }
 }
 
+/** Run summary-selftest Cases 1-3 covering serial clean, skip-aware, and failing step accounting. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xrtStSerialCases(f: unknown): unknown {
+  const s1a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-clean", "", ["/bin/sh", "-c", "echo ok"], null, null, null));
+  const r1 = xrtSummary(s1a);
+  const l1 = s.splitLines(xrtCapturedText(tail(r1)));
+  const f0 = xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", f);
+  const f1 = xrtStCheck(xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0);
+  const f2 = xrtStCheck(al_bool((head(r1) === 0n)), "case1 clean rc", f1);
+  const s2a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], null, null, null));
+  const s2b = xrtRunSerialStep(s2a, xrtCmdJob("fake-skip", "", [
+    "/bin/sh",
+    "-c",
+    "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+  ], null, null, null));
+  const r2 = xrtSummary(s2b);
+  const l2 = s.splitLines(xrtCapturedText(tail(r2)));
+  const f3 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
+  const f4 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir"))))), "case2 ir plain PASS absent", f3);
+  const f5 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4);
+  const f6 = xrtStCheck(xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5);
+  const f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6);
+  const f8 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "all steps passed"))))), "case2 no plain all-passed", f7);
+  const f9 = xrtStCheck(al_bool((head(r2) === 0n)), "case2 skip rc must stay 0", f8);
+  const s3a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-bad", "", ["/bin/sh", "-c", "exit 3"], null, null, null));
+  const r3 = xrtSummary(s3a);
+  const l3 = s.splitLines(xrtCapturedText(tail(r3)));
+  const f10 = xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9);
+  return xrtStCheck(al_bool((head(r3) === 1n)), "case3 fail rc", f10);
+}
+
+/** Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees. */
+// local
+/** @caps (!io !fs) */
+function xrtStDupDefsCases(ddRoot: unknown, ddTools: unknown, ddSrc: unknown, f: unknown): unknown {
+  const _m1 = sh.mkdirP(ddTools);
+  const _m2 = sh.mkdirP(ddSrc);
+  const _w1 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n");
+  const _w2 = writeFile(sh.pathJoin(ddSrc, "xa_a.aln"), "(def q () 1)\n");
+  const _w3 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+  const _w4 = writeFile(sh.pathJoin(ddSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n");
+  const dd1 = xrtDupDefsCheck(ddRoot);
+  const f12 = xrtStCheck(al_bool((al_at(dd1, 0n) === 0n)), "case3b dup_defs_check rejected a clean tree", f);
+  const _w5 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n");
+  const dd2 = xrtDupDefsCheck(ddRoot);
+  const f13 = xrtStCheck(al_bool((!(al_at(dd2, 0n) === 0n))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12);
+  const _w6 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n");
+  const dd2b = xrtDupDefsCheck(ddRoot);
+  const f13b = xrtStCheck(al_bool((!(al_at(dd2b, 0n) === 0n))), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13);
+  const _w6b = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n");
+  const _w7 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n");
+  const dd3 = xrtDupDefsCheck(ddRoot);
+  const f14a = xrtStCheck(al_bool((!(al_at(dd3, 0n) === 0n))), "case3b dup_defs_check missed a cross-module repeat in src/", f13b);
+  const _w7b = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n");
+  const dd3b = xrtDupDefsCheck(ddRoot);
+  const f14 = xrtStCheck(al_bool((!(al_at(dd3b, 0n) === 0n))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a);
+  const _w7c = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+  const ddEmbed = (";; payload whose column-0 lines are string bytes\n" + "(def xa-c-embed () -> str\n" + "  \"(def q () 1)\n" + "(defun r () \\\"x\\\")\n" + "(def s () \\\"(\\\")\")\n" + ";; |bar| in a comment: \"quote\n" + "(def xa-c-sym () '|a\n" + "(def q () 2)|)\n" + "(def xa-c-after () 1)\n");
+  const _w7d = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
+  const dd3c = xrtDupDefsCheck(ddRoot);
+  const f14c = xrtStCheck(al_bool((al_at(dd3c, 0n) === 0n)), "case3c dup_defs_check counted text inside a multi-line literal", f14);
+  const _w7e = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), (ddEmbed + "(def q () 9)\n"));
+  const dd3d = xrtDupDefsCheck(ddRoot);
+  const f14d = xrtStCheck(((!(al_at(dd3d, 0n) === 0n)) ? s.contains(al_at(dd3d, 1n), "\nq\n") : null), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c);
+  const _w7f = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n");
+  const dd3e = xrtDupDefsCheck(ddRoot);
+  const f14e = xrtStCheck(((!(al_at(dd3e, 0n) === 0n)) ? s.contains(al_at(dd3e, 1n), "unterminated string") : null), "case3e dup_defs_check accepted a file that ends inside a string literal", f14d);
+  const _w7g = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
+  return f14e;
+}
+
+/** Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors. */
+// local
+/** @caps (!io !fs !exec !actors !try) */
+function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unknown): unknown {
+  const p4Log = sh.pathJoin(tdir, "p4.log");
+  const s4a = xrtRunWave(xrtNewState(true), 2n, [
+    xrtCmdJob("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], null, null, null),
+    xrtCmdJob("fake-p2", "", [
+      "/bin/sh",
+      "-c",
+      "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""
+    ], null, null, null),
+    xrtCmdJob("fake-p3", "", [
+      "/bin/sh",
+      "-c",
+      "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+    ], null, null, null),
+    xrtCmdJob("fake-p4", p4Log, ["/bin/sh", "-c", "echo saved-line; exit 0"], null, null, null)
+  ]);
+  const r4 = xrtSummary(s4a);
+  const l4 = s.splitLines(xrtCapturedText(tail(r4)));
+  const i4a = xrtLineIndex(l4, ">>> fake-p1", 0n);
+  const i4b = xrtLineIndex(l4, ">>> fake-p2", 0n);
+  const i4c = xrtLineIndex(l4, ">>> fake-p3", 0n);
+  const i4d = xrtLineIndex(l4, ">>> fake-p4", 0n);
+  const f15 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f);
+  const f16 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15);
+  const f17 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16);
+  const f18 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
+  const f19 = xrtStCheck(xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18);
+  const f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19);
+  const f21 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l4, "all steps passed"))))), "case4 wave no plain all-passed", f20);
+  const f22 = xrtStCheck(al_bool((head(r4) === 0n)), "case4 wave skip rc must stay 0", f21);
+  const f23 = xrtStCheck((
+    al_bool((i4a >= 0n)) &&
+    (al_bool((i4b > i4a)) && (al_bool((i4c > i4b)) && al_bool((i4d > i4c))))
+  ), "case4 wave ordering broken", f22);
+  const p4Body = sh.readFileOr(p4Log, null);
+  const p4Rc = sh.readFileOr((p4Log + ".rc"), null);
+  const p4Ok = (
+    stringp(p4Body)
+      ? (
+        stringp(p4Rc)
+          ? (
+            al_truthy(xrtHasExactLineP(s.splitLines(p4Body), "saved-line"))
+              ? al_equal(s.trim(p4Rc), "0")
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const f24 = xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23);
+  const s5a = xrtRunWave(xrtNewState(true), 3n, [
+    xrtCmdJob("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], null, null, null),
+    xrtCmdJob("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], null, null, null),
+    xrtCmdJob("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], null, null, null)
+  ]);
+  const r5 = xrtSummary(s5a);
+  const l5 = s.splitLines(xrtCapturedText(tail(r5)));
+  const i5a = xrtLineIndex(l5, ">>> fake-ok1", 0n);
+  const i5b = xrtLineIndex(l5, ">>> fake-bad2", 0n);
+  const i5c = xrtLineIndex(l5, ">>> fake-ok3", 0n);
+  const f25 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok1"), "case5 ok1", f24);
+  const f26 = xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25);
+  const f27 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26);
+  const f28 = xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27);
+  const f29 = xrtStCheck(al_bool((head(r5) === 1n)), "case5 wave fail rc must be 1", f28);
+  const f30 = xrtStCheck((al_bool((i5a >= 0n)) && (al_bool((i5b > i5a)) && al_bool((i5c > i5b)))), "case5 wave ordering broken", f29);
+  const s6a = xrtRunWave(xrtNewState(true), 0n, [
+    xrtCmdJob("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], null, null, null),
+    xrtCmdJob("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], null, null, null)
+  ]);
+  const r6 = xrtSummary(s6a);
+  const l6 = s.splitLines(xrtCapturedText(tail(r6)));
+  const f31 = xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30);
+  const f32 = xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31);
+  const f33 = xrtStCheck(al_bool((head(r6) === 1n)), "case6 SIGKILLed job rc must be 1", f32);
+  const _w8 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+  const s6b = xrtRunWave(xrtNewState(true), 2n, [
+    xrtCmdJob("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], null, null, null),
+    xrtMkJob(sym("dup-defs"), "actor-dup-clean", "", ddRoot),
+    xrtCmdJob("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], null, null, null)
+  ]);
+  const r6b = xrtSummary(s6b);
+  const l6b = s.splitLines(xrtCapturedText(tail(r6b)));
+  const i6a = xrtLineIndex(l6b, ">>> actor-cmd1", 0n);
+  const i6b = xrtLineIndex(l6b, ">>> actor-dup-clean", 0n);
+  const i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0n);
+  return xrtStCheck((
+    (head(r6b) === 0n)
+      ? (
+        al_truthy(xrtHasPassDurLineP(l6b, "actor-dup-clean"))
+          ? (al_bool((i6a >= 0n)) && (al_bool((i6b > i6a)) && al_bool((i6c > i6b))))
+          : null
+      )
+      : null
+  ), "case6b heterogeneous actor wave", f33);
+}
+
+/** Run summary-selftest Cases 7-8 covering invalid CLI flags, empty ALIEN_TEST_JOBS, cap16, and result-list mismatches. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xrtStCliAndAccountingCases(selfExe: unknown, f: unknown): unknown {
+  const badCases = [
+    cons("-j ''", ["-j", "", "deps"]),
+    cons("--jobs ''", ["--jobs", "", "deps"]),
+    cons("-j 0", ["-j", "0", "deps"]),
+    cons("-j0", ["-j0", "deps"]),
+    cons("-j abc", ["-j", "abc", "deps"]),
+    cons("-j huge", ["-j", "100000000000000000000", "deps"]),
+    cons("--jobs=", ["--jobs=", "deps"]),
+    cons("--jobs 10000", ["--jobs", "10000", "deps"]),
+    cons("-j missing", ["-j"]),
+    cons("--jobs missing", ["--jobs"]),
+    cons("--gc-size abc", ["--gc-size", "abc", "deps"]),
+    cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]),
+    cons("--gc-size=65536", ["--gc-size=65536", "deps"])
+  ];
+  const f35 = xrtStBadCliLoop(selfExe, badCases, f);
+  const r7Env = sh.execEnv([cons("ALIEN_TEST_JOBS", "")], [selfExe, "deps"], "");
+  const f36 = xrtStCheck(al_bool((al_at(r7Env, 0n) === 2n)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + al_str(al_at(r7Env, 0n)) + ")"), f35);
+  const f37 = xrtStCheck((
+    al_bool((xrtCap16(34n) === 16n)) &&
+    (
+      al_bool((xrtCap16(3n) === 3n)) &&
+      (al_bool((xrtCap16(0n) === 1n)) && al_bool((xrtCap16(-5n) === 1n)))
+    )
+  ), "case7 cap16 broken", f36);
+  const probeJobs = [xrtCmdJob("expected", "", null, null, null, null)];
+  const probeResults = [["wrong", 0n, "", "", 0n]];
+  const probeState = xrtNewState(true);
+  return xrtStCheck((
+    al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, null))) === 1n)) &&
+    (
+      al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) === 1n)) &&
+      al_bool((head(xrtSummary(xrtRecordShResults(probeState, null, probeResults))) === 1n))
+    )
+  ), "case8 missing, mismatched, or extra results must fail", f37);
+}
+
 /** Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xrtCmdSummarySelftest(cfg: unknown): unknown {
@@ -3238,199 +3479,15 @@ export function xrtCmdSummarySelftest(cfg: unknown): unknown {
     return 1n;
   } else {
     const selfExe = cfg.get("self-exe");
-    const s1a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-clean", "", ["/bin/sh", "-c", "echo ok"], null, null, null));
-    const r1 = xrtSummary(s1a);
-    const l1 = s.splitLines(xrtCapturedText(tail(r1)));
-    const f0 = xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", 0n);
-    const f1 = xrtStCheck(xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0);
-    const f2 = xrtStCheck(al_bool((head(r1) === 0n)), "case1 clean rc", f1);
-    const s2a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], null, null, null));
-    const s2b = xrtRunSerialStep(s2a, xrtCmdJob("fake-skip", "", [
-      "/bin/sh",
-      "-c",
-      "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
-    ], null, null, null));
-    const r2 = xrtSummary(s2b);
-    const l2 = s.splitLines(xrtCapturedText(tail(r2)));
-    const f3 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
-    const f4 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir"))))), "case2 ir plain PASS absent", f3);
-    const f5 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4);
-    const f6 = xrtStCheck(xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5);
-    const f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6);
-    const f8 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "all steps passed"))))), "case2 no plain all-passed", f7);
-    const f9 = xrtStCheck(al_bool((head(r2) === 0n)), "case2 skip rc must stay 0", f8);
-    const s3a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-bad", "", ["/bin/sh", "-c", "exit 3"], null, null, null));
-    const r3 = xrtSummary(s3a);
-    const l3 = s.splitLines(xrtCapturedText(tail(r3)));
-    const f10 = xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9);
-    const f11 = xrtStCheck(al_bool((head(r3) === 1n)), "case3 fail rc", f10);
     const ddRoot = sh.pathJoin(tdir, "dd");
     const ddTools = sh.pathJoin(ddRoot, "tools");
     const ddSrc = sh.pathJoin(ddRoot, "src");
-    const _m1 = sh.mkdirP(ddTools);
-    const _m2 = sh.mkdirP(ddSrc);
-    const _w1 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n");
-    const _w2 = writeFile(sh.pathJoin(ddSrc, "xa_a.aln"), "(def q () 1)\n");
-    const _w3 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
-    const _w4 = writeFile(sh.pathJoin(ddSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n");
-    const dd1 = xrtDupDefsCheck(ddRoot);
-    const f12 = xrtStCheck(al_bool((al_at(dd1, 0n) === 0n)), "case3b dup_defs_check rejected a clean tree", f11);
-    const _w5 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n");
-    const dd2 = xrtDupDefsCheck(ddRoot);
-    const f13 = xrtStCheck(al_bool((!(al_at(dd2, 0n) === 0n))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12);
-    const _w6 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n");
-    const dd2b = xrtDupDefsCheck(ddRoot);
-    const f13b = xrtStCheck(al_bool((!(al_at(dd2b, 0n) === 0n))), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13);
-    const _w6b = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n");
-    const _w7 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n");
-    const dd3 = xrtDupDefsCheck(ddRoot);
-    const f14a = xrtStCheck(al_bool((!(al_at(dd3, 0n) === 0n))), "case3b dup_defs_check missed a cross-module repeat in src/", f13b);
-    const _w7b = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n");
-    const dd3b = xrtDupDefsCheck(ddRoot);
-    const f14 = xrtStCheck(al_bool((!(al_at(dd3b, 0n) === 0n))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a);
-    const _w7c = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
-    const ddEmbed = (";; payload whose column-0 lines are string bytes\n" + "(def xa-c-embed () -> str\n" + "  \"(def q () 1)\n" + "(defun r () \\\"x\\\")\n" + "(def s () \\\"(\\\")\")\n" + ";; |bar| in a comment: \"quote\n" + "(def xa-c-sym () '|a\n" + "(def q () 2)|)\n" + "(def xa-c-after () 1)\n");
-    const _w7d = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
-    const dd3c = xrtDupDefsCheck(ddRoot);
-    const f14c = xrtStCheck(al_bool((al_at(dd3c, 0n) === 0n)), "case3c dup_defs_check counted text inside a multi-line literal", f14);
-    const _w7e = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), (ddEmbed + "(def q () 9)\n"));
-    const dd3d = xrtDupDefsCheck(ddRoot);
-    const f14d = xrtStCheck(((!(al_at(dd3d, 0n) === 0n)) ? s.contains(al_at(dd3d, 1n), "\nq\n") : null), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c);
-    const _w7f = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n");
-    const dd3e = xrtDupDefsCheck(ddRoot);
-    const f14e = xrtStCheck(((!(al_at(dd3e, 0n) === 0n)) ? s.contains(al_at(dd3e, 1n), "unterminated string") : null), "case3e dup_defs_check accepted a file that ends inside a string literal", f14d);
-    const _w7g = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
-    const p4Log = sh.pathJoin(tdir, "p4.log");
-    const s4a = xrtRunWave(xrtNewState(true), 2n, [
-      xrtCmdJob("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], null, null, null),
-      xrtCmdJob("fake-p2", "", [
-        "/bin/sh",
-        "-c",
-        "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""
-      ], null, null, null),
-      xrtCmdJob("fake-p3", "", [
-        "/bin/sh",
-        "-c",
-        "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
-      ], null, null, null),
-      xrtCmdJob("fake-p4", p4Log, ["/bin/sh", "-c", "echo saved-line; exit 0"], null, null, null)
-    ]);
-    const r4 = xrtSummary(s4a);
-    const l4 = s.splitLines(xrtCapturedText(tail(r4)));
-    const i4a = xrtLineIndex(l4, ">>> fake-p1", 0n);
-    const i4b = xrtLineIndex(l4, ">>> fake-p2", 0n);
-    const i4c = xrtLineIndex(l4, ">>> fake-p3", 0n);
-    const i4d = xrtLineIndex(l4, ">>> fake-p4", 0n);
-    const f15 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14e);
-    const f16 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15);
-    const f17 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16);
-    const f18 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
-    const f19 = xrtStCheck(xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18);
-    const f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19);
-    const f21 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l4, "all steps passed"))))), "case4 wave no plain all-passed", f20);
-    const f22 = xrtStCheck(al_bool((head(r4) === 0n)), "case4 wave skip rc must stay 0", f21);
-    const f23 = xrtStCheck((
-      al_bool((i4a >= 0n)) &&
-      (al_bool((i4b > i4a)) && (al_bool((i4c > i4b)) && al_bool((i4d > i4c))))
-    ), "case4 wave ordering broken", f22);
-    const p4Body = sh.readFileOr(p4Log, null);
-    const p4Rc = sh.readFileOr((p4Log + ".rc"), null);
-    const p4Ok = (
-      stringp(p4Body)
-        ? (
-          stringp(p4Rc)
-            ? (
-              al_truthy(xrtHasExactLineP(s.splitLines(p4Body), "saved-line"))
-                ? al_equal(s.trim(p4Rc), "0")
-                : null
-            )
-            : null
-        )
-        : null
-    );
-    const f24 = xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23);
-    const s5a = xrtRunWave(xrtNewState(true), 3n, [
-      xrtCmdJob("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], null, null, null),
-      xrtCmdJob("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], null, null, null),
-      xrtCmdJob("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], null, null, null)
-    ]);
-    const r5 = xrtSummary(s5a);
-    const l5 = s.splitLines(xrtCapturedText(tail(r5)));
-    const i5a = xrtLineIndex(l5, ">>> fake-ok1", 0n);
-    const i5b = xrtLineIndex(l5, ">>> fake-bad2", 0n);
-    const i5c = xrtLineIndex(l5, ">>> fake-ok3", 0n);
-    const f25 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok1"), "case5 ok1", f24);
-    const f26 = xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25);
-    const f27 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26);
-    const f28 = xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27);
-    const f29 = xrtStCheck(al_bool((head(r5) === 1n)), "case5 wave fail rc must be 1", f28);
-    const f30 = xrtStCheck((al_bool((i5a >= 0n)) && (al_bool((i5b > i5a)) && al_bool((i5c > i5b)))), "case5 wave ordering broken", f29);
-    const s6a = xrtRunWave(xrtNewState(true), 0n, [
-      xrtCmdJob("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], null, null, null),
-      xrtCmdJob("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], null, null, null)
-    ]);
-    const r6 = xrtSummary(s6a);
-    const l6 = s.splitLines(xrtCapturedText(tail(r6)));
-    const f31 = xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30);
-    const f32 = xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31);
-    const f33 = xrtStCheck(al_bool((head(r6) === 1n)), "case6 SIGKILLed job rc must be 1", f32);
-    const _w8 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
-    const s6b = xrtRunWave(xrtNewState(true), 2n, [
-      xrtCmdJob("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], null, null, null),
-      xrtMkJob(sym("dup-defs"), "actor-dup-clean", "", ddRoot),
-      xrtCmdJob("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], null, null, null)
-    ]);
-    const r6b = xrtSummary(s6b);
-    const l6b = s.splitLines(xrtCapturedText(tail(r6b)));
-    const i6a = xrtLineIndex(l6b, ">>> actor-cmd1", 0n);
-    const i6b = xrtLineIndex(l6b, ">>> actor-dup-clean", 0n);
-    const i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0n);
-    const f34 = xrtStCheck((
-      (head(r6b) === 0n)
-        ? (
-          al_truthy(xrtHasPassDurLineP(l6b, "actor-dup-clean"))
-            ? (al_bool((i6a >= 0n)) && (al_bool((i6b > i6a)) && al_bool((i6c > i6b))))
-            : null
-        )
-        : null
-    ), "case6b heterogeneous actor wave", f33);
-    const badCases = [
-      cons("-j ''", ["-j", "", "deps"]),
-      cons("--jobs ''", ["--jobs", "", "deps"]),
-      cons("-j 0", ["-j", "0", "deps"]),
-      cons("-j0", ["-j0", "deps"]),
-      cons("-j abc", ["-j", "abc", "deps"]),
-      cons("-j huge", ["-j", "100000000000000000000", "deps"]),
-      cons("--jobs=", ["--jobs=", "deps"]),
-      cons("--jobs 10000", ["--jobs", "10000", "deps"]),
-      cons("-j missing", ["-j"]),
-      cons("--jobs missing", ["--jobs"]),
-      cons("--gc-size abc", ["--gc-size", "abc", "deps"]),
-      cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]),
-      cons("--gc-size=65536", ["--gc-size=65536", "deps"])
-    ];
-    const f35 = xrtStBadCliLoop(selfExe, badCases, f34);
-    const r7Env = sh.execEnv([cons("ALIEN_TEST_JOBS", "")], [selfExe, "deps"], "");
-    const f36 = xrtStCheck(al_bool((al_at(r7Env, 0n) === 2n)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + al_str(al_at(r7Env, 0n)) + ")"), f35);
-    const f37 = xrtStCheck((
-      al_bool((xrtCap16(34n) === 16n)) &&
-      (
-        al_bool((xrtCap16(3n) === 3n)) &&
-        (al_bool((xrtCap16(0n) === 1n)) && al_bool((xrtCap16(-5n) === 1n)))
-      )
-    ), "case7 cap16 broken", f36);
-    const probeJobs = [xrtCmdJob("expected", "", null, null, null, null)];
-    const probeResults = [["wrong", 0n, "", "", 0n]];
-    const probeState = xrtNewState(true);
-    const f38 = xrtStCheck((
-      al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, null))) === 1n)) &&
-      (
-        al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) === 1n)) &&
-        al_bool((head(xrtSummary(xrtRecordShResults(probeState, null, probeResults))) === 1n))
-      )
-    ), "case8 missing, mismatched, or extra results must fail", f37);
+    const f1 = xrtStSerialCases(0n);
+    const f2 = xrtStDupDefsCases(ddRoot, ddTools, ddSrc, f1);
+    const f3 = xrtStWaveCases(tdir, ddRoot, ddSrc, f2);
+    const f4 = xrtStCliAndAccountingCases(selfExe, f3);
     sh.rmRf(tdir);
-    if ((f38 === 0n)) {
+    if ((f4 === 0n)) {
       print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)");
       return 0n;
     } else {

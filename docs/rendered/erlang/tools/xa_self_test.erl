@@ -984,6 +984,8 @@ xat_compiler_modules() ->
         "xa_acr_a64_switch",
         "xa_acr_links",
         "xa_acr_runtime",
+        "xa_acr_runtime_core",
+        "xa_acr_runtime_sched",
         "xa_acr_dirty_io",
         "xa_acr_dirty_io_pool",
         "xa_acr_reactor",
