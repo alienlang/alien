@@ -680,7 +680,7 @@ static void rt_cpu_bf16_gemm_tile_singlek(const uint16_t *A, const uint16_t *B, 
 }
 
 /* Multi-K-block BF16 GEMM (K > 512): keeps FP32 accC hot in Genoa's 1 MiB L2
- * (MC=144, NC=192, KC=256 -> packA 72 KiB + packB 96 KiB + accC 108 KiB = 276 KiB). */
+ * (MC=264, NC=256, KC=512 -> packA 264 KiB + packB 256 KiB + accC 264 KiB = 784 KiB). */
 static void rt_cpu_bf16_gemm_tile_multik(const uint16_t *A, const uint16_t *B, uint16_t *C,
                                          int64_t M, int64_t N, int64_t K,
                                          bool trans_a, bool trans_b,
@@ -781,7 +781,7 @@ static void rt_cpu_bf16_gemm_tile(const uint16_t *A, const uint16_t *B, uint16_t
 
 /* Dedicated M == 1 AVX-512_BF16 GEMV over column slice [n0, n1).
  * For !trans_b: streams B row pairs without packing, bit-exact with rt_cpu_bf16_gemm_tile.
- * For trans_b: streams contiguous B[j, 0..K-1] 32 bf16 elements per vdpbf16ps, 4 rows at a time. */
+ * For trans_b: streams contiguous B[j, 0..K-1] 32 bf16 elements per vdpbf16ps, 8 rows at a time. */
 static void rt_cpu_bf16_gemv_nrange(const uint16_t * __restrict__ A,
                                     const uint16_t * __restrict__ B,
                                     uint16_t * __restrict__ C,

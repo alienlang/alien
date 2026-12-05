@@ -288,33 +288,35 @@
   (if (fx>= j len-i) acc
     (push-jag-row (fx+ j 1) len-i r (cons (fxmod (fx+ (fx* r 3) j) 9) acc))))
 
-;; Compares two lists of byte buffers element by element, optionally allowing f32 rtol on index 4.
-(def- compare-fp-lists ((where str) (a (list str)) (b (list str)) (idx i64) (exact-dense bool)) -> bool
+;; Compares two lists of byte buffers element by element for exact bitwise equality.
+(def- compare-fp-lists ((where str) (a (list str)) (b (list str)) (idx i64)) -> bool
   (if (null a) t
-    (let ((ok-item (if (and (fx= idx 4) (not exact-dense))
-                     t
-                     (assert-eq (cat where " item=" (str idx)) (car a) (car b)))))
-      (and ok-item (compare-fp-lists where (cdr a) (cdr b) (fx+ idx 1) exact-dense)))))
+    (and (assert-eq (cat where " item=" (str idx)) (car a) (car b))
+         (compare-fp-lists where (cdr a) (cdr b) (fx+ idx 1)))))
 
-;; Verifies dense-transform SIMD output against scalar output within 1e-6 tolerance.
-(def- check-dense-bytes-close ((where str) (a str) (b str)) -> bool
-  (let ((n (fx/ (len a) 4)))
-    (if (not (fx= (len a) (len b)))
-      (error (cat "FAIL in " where ": byte len mismatch"))
-      (check-dense-bytes-loop where a b 0 n))))
+;; Runs a single-column DENSE_TRANSFORM on one session and returns raw f32 output bytes.
+(def- run-dense-single! ((sess rt/RtSession) (col f32-vec) (cfg f64-vec)) -> str (!io !fs !fs-ro !net !try)
+  (ok! "dense single epoch"
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((hc (ok! "up cfg" (rt/rt-upload-f64 sess cfg)))
+               (hx (ok! "up col" (rt/rt-upload-f32 sess col)))
+               (ho (ok! "dt" (prep/dense-transform! sess hc (list hx)))))
+          (ok! "dl dt" (rt/rt-download-bytes sess ho)))) nil)))
 
-;; Scans raw little-endian f32 buffers for relative/absolute tolerance <= 1e-6.
-(def- check-dense-bytes-loop ((where str) (a str) (b str) (i i64) (n i64)) -> bool
-  (if (fx>= i n) t
-    (let* ((off (fx* i 4))
-           (va (bc/bits-to-f32 (bytes-u32-at a off)))
-           (vb (bc/bits-to-f32 (bytes-u32-at b off)))
-           (d (f64-abs (f64- va vb)))
-           (scale (f64-abs vb))
-           (tol (f64+ 1.0e-6 (f64* 1.0e-6 scale))))
-      (if (and (num/f64-finite-p d) (not (f64> d tol)))
-        (check-dense-bytes-loop where a b (fx+ i 1) n)
-        (error (cat "FAIL in " where " f32 idx=" (str i) " a=" (str va) " b=" (str vb)))))))
+;; Verifies constant-input DENSE_TRANSFORM is bit-identical across SIMD/tail rows, 1T/8T, and scalar.
+(def- check-dense-exact-const! ((tag str) (s1 rt/RtSession) (s8 rt/RtSession) (ssc any)
+                                (val f64) (n i64) (cfg f64-vec)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((col (f32-vec-make n val))
+         (b1 (run-dense-single! s1 col cfg))
+         (b8 (run-dense-single! s8 col cfg))
+         (r0 (bytes-u32-at b1 0))
+         (rlast (bytes-u32-at b1 (fx* (fx- n 1) 4))))
+    (assert-eq (cat tag " row0==rowLast(SIMD==tail)") r0 rlast)
+    (assert-eq (cat tag " 1T==8T") b1 b8)
+    (if (not (null ssc))
+      (assert-eq (cat tag " SIMD==scalar") b1 (run-dense-single! ssc col cfg))
+      t)))
 
 ;; Exercises all rt_featprep_ops.h SIMD and parallel paths across 1T, 8T, and scalar.
 (def- test-featprep-gate! ((s1 rt/RtSession) (s8 rt/RtSession) (ssc any)) -> bool (!io !fs !fs-ro !net !try)
@@ -329,14 +331,21 @@
          (jag (make-jagged-loop 0 n 0 joffs-init nil))
          (r1 (run-featprep-battery! s1 n dcols cfg ia ib ic (car jag) (cdr jag)))
          (r8 (run-featprep-battery! s8 n dcols cfg ia ib ic (car jag) (cdr jag))))
-    ;; 1T == 8T must be 100% bit-identical across ALL 16 outputs including DENSE_TRANSFORM!
-    (compare-fp-lists "featprep 1T==8T" r1 r8 0 t)
-    ;; Against scalar daemon: all hash/vocab/slice outputs bit-exact, dense within 1e-6!
+    ;; 1T == 8T must be 100% bit-identical across ALL 16 outputs including DENSE_TRANSFORM.
+    (compare-fp-lists "featprep 1T==8T" r1 r8 0)
+    ;; Against scalar daemon: all 16 outputs including DENSE_TRANSFORM are bit-exact.
     (if (not (null ssc))
       (let ((rs (run-featprep-battery! ssc n dcols cfg ia ib ic (car jag) (cdr jag))))
-        (compare-fp-lists "featprep SIMD==scalar" r1 rs 0 nil)
-        (check-dense-bytes-close "featprep dense SIMD==scalar" (at (apply vec r1) 4) (at (apply vec rs) 4)))
-      t))
+        (compare-fp-lists "featprep SIMD==scalar" r1 rs 0))
+      t)
+    ;; B1 regression: tiny x in [1.1e-16, 6.7e-13] log1p exact bitwise parity (div vs rcp14).
+    (check-dense-exact-const! "dense B1 tiny log1p" s1 s8 ssc
+                              1.2000000467046398e-16 5003
+                              (f64-vec-from-list (list 0.0 0.0 1.0e7 1.0 0.0 0.0 1.0 1.0e-12)))
+    ;; B2 regression: z-score halfway rounding exact bitwise parity (div vs mul-inv).
+    (check-dense-exact-const! "dense B2 zscore div" s1 s8 ssc
+                              1.0000003576278687 5003
+                              (f64-vec-from-list (list 0.0 -10.0 10.0 0.0 1.0 0.3 0.1 1.0e-12))))
   (print "  [OK] Gate 2 passed")
   t)
 
