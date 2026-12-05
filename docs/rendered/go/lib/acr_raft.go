@@ -572,6 +572,50 @@ func makeRaftrouterst(n int64, nodes map[int64]AlPid[RaftNodeMsg], groups map[in
 	return RaftRouterSt{N: n, Nodes: nodes, Groups: groups, Alive: alive, Terms: terms, Roles: roles, CachedLeader: cachedLeader, NextRef: nextRef, DropEvery: dropEvery, DupEvery: dupEvery, ReorderEvery: reorderEvery, Counter: counter, HeldFrom: heldFrom, HeldTo: heldTo, Held: held, StatFwd: statFwd, StatDrop: statDrop, StatDup: statDup, StatReord: statReord}
 }
 
+// Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
+// macro
+func setSt(st any, updates ...any) any {
+	go_ := func(self any, acc any, us any) any {
+		if (us == nil) {
+			return acc
+		} else {
+			return self(self, []any{alHead(alHead(us)), acc, alHead(alTail(alHead(us)))}, alTail(us))
+		}
+	}
+	return go_(go_, st, updates)
+}
+
+// Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms.
+// macro
+func rcall(cluster any, msgCtor any, args ...any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{alSym("__ref"), []any{alSym("new-ref"), cluster}}},
+		[]any{
+			alSym("router-call"),
+			cluster,
+			alSym("__ref"),
+			alCons(msgCtor, alCons([]any{alSym("self")}, alCons(alSym("__ref"), args))),
+			2000,
+		},
+	}
+}
+
+// Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch.
+// macro
+func rcallAs(cluster any, msgCtor any, args any, default_ any, pat any, expr any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{alSym("__res"), alCons(alSym("rcall"), alCons(cluster, alCons(msgCtor, args)))}},
+		[]any{
+			alSym("if"),
+			[]any{alSym("null"), alSym("__res")},
+			default_,
+			[]any{alSym("match"), alSym("__res"), []any{pat, expr}, []any{alSym("_"), default_}},
+		},
+	}
+}
+
 // Logical clock period in milliseconds: one heartbeat per tick on leaders.
 // local
 func tickMs() int64 {
@@ -692,12 +736,11 @@ func logDropRange(m map[int64]RaftLogEntry, from int64, to int64) map[int64]Raft
 // Append one entry at last-index + 1 in O(log n), updating the cached tail index and term.
 // local
 func stAppend(st RaftNodeState, e RaftLogEntry) RaftNodeState {
-	return raftnodestateWithLastTerm(
-		raftnodestateWithLastIndex(
-			raftnodestateWithLog(st, alPut(raftnodestateLog(st), raftlogentryIndex(e), e)),
-			raftlogentryIndex(e),
-		),
-		raftlogentryTerm(e),
+	return setSt(
+		st,
+		raftnodestateWithLog(alPut(raftnodestateLog(st), raftlogentryIndex(e), e)),
+		raftnodestateWithLastIndex(raftlogentryIndex(e)),
+		raftnodestateWithLastTerm(raftlogentryTerm(e)),
 	)
 }
 
@@ -705,15 +748,11 @@ func stAppend(st RaftNodeState, e RaftLogEntry) RaftNodeState {
 // local
 func stTruncateAfter(st RaftNodeState, keepIndex int64) RaftNodeState {
 	keepTerm := raftTermAt(st, keepIndex)
-	return raftnodestateWithLastTerm(
-		raftnodestateWithLastIndex(
-			raftnodestateWithLog(
-				st,
-				logDropRange(raftnodestateLog(st), alWrap((keepIndex + 1)), raftnodestateLastIndex(st)),
-			),
-			keepIndex,
-		),
-		keepTerm,
+	return setSt(
+		st,
+		raftnodestateWithLog(logDropRange(raftnodestateLog(st), alWrap((keepIndex + 1)), raftnodestateLastIndex(st))),
+		raftnodestateWithLastIndex(keepIndex),
+		raftnodestateWithLastTerm(keepTerm),
 	)
 }
 
@@ -768,9 +807,11 @@ func raftMakeNode(id int64, term int64, role AlSym, votedFor *int64, entries []R
 // local
 func stepDownIfHigher(st RaftNodeState, rpcTerm int64) RaftNodeState {
 	if (rpcTerm > raftnodestateTerm(st)) {
-		return raftnodestateWithVotedFor(
-			raftnodestateWithRole(raftnodestateWithTerm(st, rpcTerm), alSym("follower")),
-			nil,
+		return setSt(
+			st,
+			raftnodestateWithTerm(rpcTerm),
+			raftnodestateWithRole(alSym("follower")),
+			raftnodestateWithVotedFor(nil),
 		)
 	} else {
 		return st
@@ -2077,15 +2118,12 @@ func routerForward(rs RaftRouterSt, from int64, to int64, rpc RaftRpc) RaftRoute
 				),
 			)
 		} else if (alTruthy(chaosHit(raftrouterstReorderEvery(rs1), c)) && (raftrouterstHeld(rs1) == nil)) {
-			return raftrouterstWithHeld(
-				raftrouterstWithHeldTo(
-					raftrouterstWithHeldFrom(
-						raftrouterstWithStatReord(rs1, alWrap((raftrouterstStatReord(rs1) + 1))),
-						from,
-					),
-					to,
-				),
-				rpc,
+			return setSt(
+				rs1,
+				raftrouterstWithStatReord(alWrap((raftrouterstStatReord(rs1) + 1))),
+				raftrouterstWithHeldFrom(from),
+				raftrouterstWithHeldTo(to),
+				raftrouterstWithHeld(rpc),
 			)
 		} else {
 			routerDeliver(rs1, from, to, rpc)
@@ -2291,9 +2329,11 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		_ = dupEvery
 		reorderEvery := __xar_v.ReorderEvery
 		_ = reorderEvery
-		rs1 := raftrouterstWithReorderEvery(
-			raftrouterstWithDupEvery(raftrouterstWithDropEvery(rs, dropEvery), dupEvery),
-			reorderEvery,
+		rs1 := setSt(
+			rs,
+			raftrouterstWithDropEvery(dropEvery),
+			raftrouterstWithDupEvery(dupEvery),
+			raftrouterstWithReorderEvery(reorderEvery),
 		)
 		rs2 := func() any { if (reorderEvery > 0) { return rs1 }; return releaseHeld(rs1) }()
 		send(replyTo, RaftReply{Ref: ref, Res: ResBool{Ok: true}})
@@ -2585,112 +2625,50 @@ func raftKvCasOn(cluster RaftCluster, nodeId int64, key string, expected string,
 // Split the transport into group-a, group-b, and a third group of all unlisted nodes.
 // !caps: !actors
 func raftPartition(cluster RaftCluster, groupA []int64, groupB []int64) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(
-				cluster,
-				ref,
-				RouterPartition{ReplyTo: self(), Ref: ref, GroupA: groupA, GroupB: groupB},
-				2000,
-			)
-		}(),
-	)
+	return resultBool(rcall(cluster, routerpartition, groupA, groupB))
 }
 
 // Restore full transport connectivity.
 // !caps: !actors
 func raftHeal(cluster RaftCluster) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(cluster, ref, RouterHeal{ReplyTo: self(), Ref: ref}, 2000)
-		}(),
-	)
+	return resultBool(rcall(cluster, routerheal))
 }
 
 // Crash one replica: it stops participating but keeps persistent state for restart.
 // !caps: !actors
 func raftKillNode(cluster RaftCluster, id int64) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(cluster, ref, RouterAlive{ReplyTo: self(), Ref: ref, Id: id, Alive: nil}, 2000)
-		}(),
-	)
+	return resultBool(rcall(cluster, routeralive, id, nil))
 }
 
 // Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
 // !caps: !actors
 func raftRestartNode(cluster RaftCluster, id int64) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(cluster, ref, RouterAlive{ReplyTo: self(), Ref: ref, Id: id, Alive: true}, 2000)
-		}(),
-	)
+	return resultBool(rcall(cluster, routeralive, id, true))
 }
 
 // Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
 // !caps: !actors
 func raftSetChaos(cluster RaftCluster, dropEvery int64, dupEvery int64, reorderEvery int64) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(
-				cluster,
-				ref,
-				RouterChaos{ReplyTo: self(), Ref: ref, DropEvery: dropEvery, DupEvery: dupEvery, ReorderEvery: reorderEvery},
-				2000,
-			)
-		}(),
-	)
+	return resultBool(rcall(cluster, routerchaos, dropEvery, dupEvery, reorderEvery))
 }
 
 // Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
 // !caps: !actors
 func raftChaosStats(cluster RaftCluster) *[]any {
-	res := func() any {
-		ref := newRef(cluster)
-		return routerCall(cluster, ref, RouterStats{ReplyTo: self(), Ref: ref}, 2000)
-	}()
-	if (res == nil) {
-		return nil
-	} else {
-		__xar_m := res
-		if __xar_v, ok := __xar_m.(ResStats); ok {
-			f := __xar_v.Forwarded
-			_ = f
-			d := __xar_v.Dropped
-			_ = d
-			u := __xar_v.Duplicated
-			_ = u
-			r := __xar_v.Reordered
-			_ = r
-			return []any{f, d, u, r}
-		}
-		return nil
-	}
+	return rcallAs(
+		cluster,
+		routerstats,
+		nil,
+		nil,
+		ResStats{Forwarded: f, Dropped: d, Duplicated: u, Reordered: r},
+		[]any{f, d, u, r},
+	)
 }
 
 // Return the discovered majority-backed leader id, or -1 while none is known.
 // !caps: !actors
 func raftLeader(cluster RaftCluster) int64 {
-	res := func() any {
-		ref := newRef(cluster)
-		return routerCall(cluster, ref, RouterLeader{ReplyTo: self(), Ref: ref}, 2000)
-	}()
-	if (res == nil) {
-		return -1
-	} else {
-		__xar_m := res
-		if __xar_v, ok := __xar_m.(ResLeader); ok {
-			id := __xar_v.LeaderId
-			_ = id
-			return id
-		}
-		return -1
-	}
+	return rcallAs(cluster, routerleader, nil, -1, ResLeader{LeaderId: id}, id)
 }
 
 // Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
@@ -2708,42 +2686,18 @@ func raftAwaitLeader(cluster RaftCluster, timeoutMs int64) int64 {
 // Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
 // !caps: !actors
 func raftNodeState(cluster RaftCluster, id int64) *RaftNodeState {
-	res := func() any {
-		ref := newRef(cluster)
-		return routerCall(cluster, ref, RouterInspect{ReplyTo: self(), Ref: ref, Id: id}, 2000)
-	}()
-	if (res == nil) {
-		return nil
-	} else {
-		__xar_m := res
-		if __xar_v, ok := __xar_m.(ResState); ok {
-			st := __xar_v.St
-			_ = st
-			return st
-		}
-		return nil
-	}
+	return rcallAs(cluster, routerinspect, id(), nil, ResState{St: st}, st)
 }
 
 // Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
 // !caps: !actors
 func raftSnapshot(cluster RaftCluster) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(cluster, ref, RouterSnapshot{ReplyTo: self(), Ref: ref}, 2000)
-		}(),
-	)
+	return resultBool(rcall(cluster, routersnapshot))
 }
 
 // Stop the router and every replica actor.
 // !caps: !actors
 func raftClusterStop(cluster RaftCluster) bool {
-	return resultBool(
-		func() any {
-			ref := newRef(cluster)
-			return routerCall(cluster, ref, RouterStop{ReplyTo: self(), Ref: ref}, 2000)
-		}(),
-	)
+	return resultBool(rcall(cluster, routerstop))
 }
 

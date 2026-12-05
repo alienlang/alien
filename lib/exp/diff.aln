@@ -69,6 +69,23 @@
   (def- out-msg () -> str
     "diff: output exceeds max-output-bytes")
 
+  ;; Sequential Result binder: each (var expr) binds the res/Ok payload of expr to var in order, and the first res/Err
+  ;; is returned as is; expands to the nested match forms it replaces.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
+                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Appends each string piece to strbuf sb in order, expanding to the nested strbuf-push-str! chain.
+  (defmacro sb-push (sb &rest pieces)
+    (let ((go (lambda (self acc xs)
+                (if (null xs) acc (self self (list 'strbuf-push-str! acc (car xs)) (cdr xs))))))
+      (go go sb pieces)))
+
   ;; Vector holding the strings of xs in order.
   (def- list-to-vec ((xs (list str))) -> (vec str)
     (apply vec xs))
@@ -876,9 +893,8 @@
     (let ((a (diff-a d))
           (b (diff-b d))
           (es (diff-edits d)))
-      (match (replay-check a b es 0 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok n) (sized-str (replay-emit a b es (strbuf-new (fx+ n 1))) n)))))
+      (ok-let ((n (replay-check a b es 0 0 0)))
+        (sized-str (replay-emit a b es (strbuf-new (fx+ n 1))) n))))
 
   ;; Contents of sb when it holds exactly the n bytes its size pass computed, otherwise an internal error.
   (def- sized-str ((sb !strbuf) (n i64)) -> (res/Result str str)
@@ -1094,15 +1110,13 @@
     (if (null hs)
       sb
       (let* ((h (car hs))
-             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "@@ -") (range-str (hunk-old-start h) (hunk-old-count h))))
-             ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 " +") (range-str (hunk-new-start h) (hunk-new-count h))))
-             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 " @@") (hunk-heading h)) "\n")))
-        (render-hunks (render-lines s3 (hunk-lines h)) (cdr hs)))))
+             ((s1 !strbuf) (sb-push sb "@@ -" (range-str (hunk-old-start h) (hunk-old-count h)) " +"
+                                    (range-str (hunk-new-start h) (hunk-new-count h)) " @@" (hunk-heading h) "\n")))
+        (render-hunks (render-lines s1 (hunk-lines h)) (cdr hs)))))
 
   ;; Appends the "--- old" and "+++ new" header lines of p.
   (def- push-header ((sb !strbuf) (p Patch)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "--- ") (patch-old-label p)) "\n")))
-      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "+++ ") (patch-new-label p)) "\n")))
+    (sb-push sb "--- " (patch-old-label p) "\n" "+++ " (patch-new-label p) "\n"))
 
   ;; GNU unified text of p (nothing at all when p has no hunks). The exact size is computed first, so the text is
   ;; built only when it fits max-bytes (capped at 64 MiB); Err for a newline in a label or heading.
@@ -1112,12 +1126,10 @@
       ((or (has-nl (patch-old-label p)) (has-nl (patch-new-label p))) (res/Err "diff: label contains a newline"))
       (t
        (let ((cap (imin (imax max-bytes 0) (max-str-bytes))))
-         (match (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)
-           ((res/Err e) (res/Err e))
-           ((res/Ok n)
-            (if (fx> n cap)
-              (res/Err (out-msg))
-              (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) p) (patch-hunks p)) n))))))))
+         (ok-let ((n (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)))
+           (if (fx> n cap)
+             (res/Err (out-msg))
+             (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) p) (patch-hunks p)) n)))))))
 
   ;; GNU `diff -U ctx --label old-label --label new-label` of texts a and b (Myers, or patience when set) under lim.
   (def unified-format-with ((lim DiffLimits) (ctx i64) (patience bool) (old-label str) (new-label str) (a str) (b str))
@@ -1127,12 +1139,9 @@
       ((or (fx>= (bytes-find-byte old-label 0 10) 0) (fx>= (bytes-find-byte new-label 0 10) 0))
        (res/Err "diff: label contains a newline"))
       (t
-       (match (diff-lines-mode lim a b (if patience 1 0) 0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok d)
-          (match (diff-to-patch d old-label new-label ctx)
-            ((res/Err e) (res/Err e))
-            ((res/Ok p) (unified-render p (out-cap lim)))))))))
+       (ok-let ((d (diff-lines-mode lim a b (if patience 1 0) 0))
+                (p (diff-to-patch d old-label new-label ctx)))
+         (unified-render p (out-cap lim))))))
 
   ;; GNU `diff -u --label old-label --label new-label` of texts a and b: Myers, 3 lines of context, default limits.
   (def unified-format ((old-label str) (new-label str) (a str) (b str)) -> (res/Result str str)
@@ -1191,7 +1200,7 @@
     (if (null acc)
       (res/Err (line-err "no-newline marker without a line" ln))
       (let* ((hl (car acc))
-             (tx (match hl ((HCtx x) x) ((HDel x) x) ((HAdd x) x)))
+             (tx (hline-text hl))
              (n (len tx)))
         (if (or (fx= n 0) (not (fx= (byte tx (fx- n 1)) 10)))
           (res/Err (line-err "repeated no-newline marker" ln))
@@ -1253,12 +1262,10 @@
                       ((or (fx< oi 0) (fx< ni 0)) (res/Err (line-err "hunk starts at line 0" ln)))
                       ((or (fx< oi po) (fx< ni pn)) (res/Err (line-err "hunks overlap or are out of order" ln)))
                       (t
-                       (match (parse-body s e (fx+ ln 1) oc nc nil nil nil)
-                         ((res/Err m) (res/Err m))
-                         ((res/Ok pb)
-                          (parse-hunks s (pbody-next pb) (pbody-ln pb) (fx+ oi oc) (fx+ ni nc)
-                                       (or (pbody-oe pb) (pbody-ne pb))
-                                       (cons (make-hunk os oc ns nc (sub s (fx+ i4 3) (fx- e 1)) (pbody-lines pb)) acc)))))))))))))))
+                       (ok-let ((pb (parse-body s e (fx+ ln 1) oc nc nil nil nil)))
+                         (parse-hunks s (pbody-next pb) (pbody-ln pb) (fx+ oi oc) (fx+ ni nc)
+                                      (or (pbody-oe pb) (pbody-ne pb))
+                                      (cons (make-hunk os oc ns nc (sub s (fx+ i4 3) (fx- e 1)) (pbody-lines pb)) acc))))))))))))))
 
   ;; Parses the hunks from offset i to the end of the text; eof is set once a hunk ended a file.
   (def- parse-hunks ((s str) (i i64) (ln i64) (po i64) (pn i64) (eof bool) (acc (list Hunk)))
@@ -1283,9 +1290,8 @@
                 (ln (fx+ (count-lines text 0 h 0) 1)))
            (if (fx< e2 0)
              (res/Err (line-err "patch ends without a newline" (fx+ ln 1)))
-             (match (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)
-               ((res/Err m) (res/Err m))
-               ((res/Ok hs) (res/Ok (make-patch (sub text (fx+ h 4) (fx- e1 1)) (sub text (fx+ e1 4) (fx- e2 1)) hs))))))))))
+             (ok-let ((hs (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)))
+               (res/Ok (make-patch (sub text (fx+ h 4) (fx- e1 1)) (sub text (fx+ e1 4) (fx- e2 1)) hs)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; GNU unified diff: exact applier
@@ -1342,12 +1348,10 @@
           ((or (fx> si (len lines)) (fx> sc (fx- (len lines) si))) (res/Err (cat "diff: hunk " (str hno) " is out of range")))
           ((not (fx= di (fx+ outn (fx- si pos)))) (res/Err (cat "diff: hunk " (str hno) " has inconsistent line offsets")))
           (t
-           (match (ap-body lines (hunk-lines h) rev hno si 0 (ap-copy lines pos si acc))
-             ((res/Err m) (res/Err m))
-             ((res/Ok st)
-              (if (or (not (fx= (apst-k st) (fx+ si sc))) (not (fx= (apst-n st) dc)))
-                (res/Err (cat "diff: hunk " (str hno) " line counts do not match its header"))
-                (ap-hunks lines (cdr hs) rev (fx+ hno 1) (fx+ si sc) (fx+ di dc) (apst-acc st))))))))))
+           (ok-let ((st (ap-body lines (hunk-lines h) rev hno si 0 (ap-copy lines pos si acc))))
+             (if (or (not (fx= (apst-k st) (fx+ si sc))) (not (fx= (apst-n st) dc)))
+               (res/Err (cat "diff: hunk " (str hno) " line counts do not match its header"))
+               (ap-hunks lines (cdr hs) rev (fx+ hno 1) (fx+ si sc) (fx+ di dc) (apst-acc st)))))))))
 
   ;; True when every line of xs ends with "\n".
   (def- all-terminated ((xs (list str))) -> bool
@@ -1372,19 +1376,16 @@
   (def patch-apply ((p Patch) (text str) (rev bool) (lim DiffLimits)) -> (res/Result str str)
     (if (fx> (count-lines text 0 (len text) 0) (difflimits-max-lines lim))
       (res/Err "diff: input exceeds max-lines")
-      (match (ap-hunks (split-lines text) (patch-hunks p) rev 1 0 0 nil)
-        ((res/Err m) (res/Err m))
-        ((res/Ok out)
-         (cond
-           ((and (pairp out) (not (all-terminated (cdr out)))) (res/Err "diff: a line without newline is not the last line"))
-           ((fx> (bytes-list out 0) (out-cap lim)) (res/Err (out-msg)))
-           (t (res/Ok (join-rev out))))))))
+      (ok-let ((out (ap-hunks (split-lines text) (patch-hunks p) rev 1 0 0 nil)))
+        (cond
+          ((and (pairp out) (not (all-terminated (cdr out)))) (res/Err "diff: a line without newline is not the last line"))
+          ((fx> (bytes-list out 0) (out-cap lim)) (res/Err (out-msg)))
+          (t (res/Ok (join-rev out)))))))
 
   ;; Parses patch and applies it to text (rev set: maps the new text back to the old one) under lim.
   (def unified-apply-with ((lim DiffLimits) (rev bool) (text str) (patch str)) -> (res/Result str str)
-    (match (unified-parse patch)
-      ((res/Err m) (res/Err m))
-      ((res/Ok p) (patch-apply p text rev lim))))
+    (ok-let ((p (unified-parse patch)))
+      (patch-apply p text rev lim)))
 
   ;; Applies a unified diff to the old text, giving the new text; fails closed on any mismatch.
   (def unified-apply ((a str) (patch str)) -> (res/Result str str)
@@ -1493,14 +1494,10 @@
   ;; 3-way merge under lim built like GNU diff3 (`diff --horizon-lines=100 side base` per side); Err once the merged
   ;; text and conflict sides would pass max-output-bytes.
   (def merge3-with ((lim DiffLimits) (base str) (ours str) (theirs str)) -> (res/Result Merge3 str)
-    (match (diff-lines-mode lim ours base 2 100)
-      ((res/Err m) (res/Err m))
-      ((res/Ok d0)
-       (match (diff-lines-mode lim theirs base 2 100)
-         ((res/Err m) (res/Err m))
-         ((res/Ok d1)
-          (m3-loop (diff-b d0) (diff-a d0) (diff-a d1) (swap-boxes (edits-changes (diff-edits d0) nil) nil)
-                   (swap-boxes (edits-changes (diff-edits d1) nil) nil) 0 0 0 0 0 (out-cap lim) nil nil))))))
+    (ok-let ((d0 (diff-lines-mode lim ours base 2 100))
+             (d1 (diff-lines-mode lim theirs base 2 100)))
+      (m3-loop (diff-b d0) (diff-a d0) (diff-a d1) (swap-boxes (edits-changes (diff-edits d0) nil) nil)
+               (swap-boxes (edits-changes (diff-edits d1) nil) nil) 0 0 0 0 0 (out-cap lim) nil nil)))
 
   ;; 3-way merge under the default limits.
   (def merge3 ((base str) (ours str) (theirs str)) -> (res/Result Merge3 str)

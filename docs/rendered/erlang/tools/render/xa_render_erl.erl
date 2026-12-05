@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_erl_kw/0, xar_erl_bifs/0, xar_erl_helper_names/0, xar_erl_is_lower/1, xar_erl_is_upper/1, xar_erl_is_digit/1, xar_erl_low_cc/1, xar_erl_hex_esc/1, xar_erl_escape_quoted_loop/6, xar_erl_escape_str/1, xar_erl_escape_atom_q/1, xar_erl_bare_atom_chars_p/3, xar_erl_bare_atom_p/2, xar_fnv1a_loop/4, xar_hash_hex8/1, xar_utf8_safe_cut/2, xar_erl_atom_utf8_len/4, xar_erl_atom_utf8_cut/5, xar_erl_cap_atom/2, xar_erl_atom_lit/2, xar_erl_san_atom_loop/4, xar_erl_fix_atom_head/2, xar_erl_san_atom_base/2, xar_erl_mod_segs_loop/3, xar_erl_mod_atom/2, xar_erl_mangle_bases_and_map/4, xar_erl_mangle_assign2/8, xar_erl_mark_bifs/2, xar_erl_collect_all_udefs/2, xar_erl_build_mangle/2, xar_erl_atom_ident/2, xar_erl_var_loop/5, xar_erl_var_base/1, xar_erl_env_make/8, xar_erl_env_rmap/1, xar_erl_env_used/1, xar_erl_env_kw/1, xar_erl_env_curmod/1, xar_erl_env_aliases/1, xar_erl_env_unqual/1, xar_erl_env_funs/1, xar_erl_env_vars/1, xar_erl_env_with_used/2, xar_erl_env_with_mod/4, xar_erl_fresh_var_loop/3, xar_erl_alloc_var/2, xar_erl_fresh_tmp/2, xar_erl_find_char_loop/4, xar_erl_fix_float_str/1, xar_erl_f64_lit/1, xar_erl_num_lit/1, xar_erl_annotate_line/1, xar_erl_detect_single_mod_loop/2, xar_erl_single_mod/1, xar_erl_is_single_mod_p/2, xar_erl_flat_fn_name/4, xar_erl_count_params_loop/3, xar_fn_fixed_arity/3, xar_erl_bind_params_ex/8, xar_erl_render_type_list/5, xar_erl_resolve_type_atom/3, xar_erl_tvar_name/1, xar_erl_render_type/4, xar_erl_collect_funs_loop/8, xar_erl_add_seen_list/2, xar_erl_resolve_call_target/3, xar_erl_lookup_fun_entry/3, xar_erl_lookup_var_macro/3, xar_erl_pack_var_args/3, xar_erl_pack_rest_args/2, xar_erl_lookup_var_def/2, xar_erl_adt_tag/2, xar_erl_struct_rec_name/3, xar_erl_quote_list/3, xar_erl_render_quote/2, xar_erl_qq_list_has_splice_p/1, xar_erl_qq_plain_list/5, xar_erl_qq_splice_parts/5, xar_erl_render_qq_depth/4, xar_erl_render_qq/3, xar_erl_static_bool_p/2, xar_erl_all_static_bool_p/2, xar_erl_guard_args_safe_in_p/3, xar_erl_guard_safe_in_p/3, xar_erl_guard_safe_p/2, xar_erl_cond_list/4, xar_erl_cond/3, xar_erl_guard_expr_list/4, xar_erl_guard_expr/3, xar_erl_pat_expand_list/2, xar_erl_pat_expand_list_alts/4, xar_erl_expand_or_list/2, xar_erl_expand_or_pat/1, xar_erl_prepend_head/3, xar_erl_pat_list/6, xar_erl_pat_struct_fields/8, xar_erl_render_pat/5, xar_erl_expr_list/4, xar_erl_fold_bin/3, xar_erl_fold_cmp/3, xar_erl_infix_op/1, xar_erl_cmp_op/1, xar_erl_render_seq_items/5, xar_erl_render_body/5, xar_erl_let_prep/6, xar_erl_render_let/7, xar_erl_letstar_loop/5, xar_erl_render_letstar/6, xar_erl_bind_vars_loop/3, xar_erl_render_mvlet/7, xar_erl_fmt_branch/4, xar_erl_render_if/6, xar_erl_render_cond_loop/4, xar_erl_fmt_delim/5, xar_erl_render_andor/5, xar_erl_case_guard_list/4, xar_erl_render_case_clauses/6, xar_erl_render_case/5, xar_erl_pat_is_wild_p/4, xar_erl_render_match_alts/10, xar_erl_render_match_clauses/7, xar_erl_render_match_on_var/6, xar_erl_render_match/5, xar_erl_find_wild_clause/4, xar_erl_render_recv_alts/10, xar_erl_render_recv_clauses/7, xar_erl_render_recv_match/4, xar_erl_map_pairs/2, xar_erl_render_spawn/3, xar_erl_expr/5, xar_erl_call_expr/5, xar_erl_render_asserts/5, xar_erl_render_decreases/4, xar_erl_fmt_spec_params/2, xar_erl_has_any_type_p/1, xar_erl_render_defun/7, xar_erl_struct_field_pairs/3, xar_erl_pair_cdrs/2, xar_erl_struct_ctor_args/4, xar_erl_struct_field_helpers/8, xar_erl_render_struct/5, xar_erl_data_var_type/4, xar_erl_data_field_types/5, xar_erl_data_variants_types/5, xar_erl_tparams_vars/2, xar_erl_render_data/5, xar_erl_prim_type_p/1, xar_erl_builtin_type_set/0, xar_erl_tparams_dup_p/2, xar_erl_tvar_used_list_p/2, xar_erl_tvar_used_p/2, xar_erl_alias_tparams_vars/3, xar_erl_type_safe_list_p/5, xar_erl_type_safe_p/5, xar_erl_collect_type_aliases_loop/8, xar_erl_filter_safe_once/5, xar_erl_compute_safe_types/3, xar_erl_finalize_safe_types/4, xar_erl_render_type_alias/6, xar_erl_env_apply_import/3, xar_erl_render_forms_loop/12, xar_erl_helpers_used/1, xar_erl_render_helpers/1, xar_erl_trait_ptys/5, xar_erl_trait_callbacks/6, xar_erl_render_trait/5, xar_erl_vec_elem_guard/3, xar_erl_impl_resolve_tkey/3, xar_erl_adt_tag_checks/4, xar_erl_struct_key_atom/3, xar_erl_type_guard/4, xar_erl_split_guarded/6, xar_erl_order_impls/4, xar_erl_param_vars/2, xar_erl_dispatch_clauses/9, xar_erl_trait_dispatchers/6, xar_erl_render_impl_defs/5, xar_erl_render_impl/5, xar_render_erl_program_docs/4, xar_render_erl_program/3]).
 
@@ -222,19 +222,13 @@ xar_erl_hex_esc(Cc) ->
 xar_erl_escape_quoted_loop(S, I, N, Qcc, Seg, Acc) ->
     case (I >= N) of
         true ->
-            Acc2 = case (I > Seg) of
-                true -> al_cons(al_sub(S, Seg, I), Acc);
-                false -> Acc
-            end,
+            Acc2 = xar_cge_flush(S, Seg, I, Acc),
             Qstr = bytes_byte(Qcc),
             bytes_concat(al_cons(Qstr, lists:reverse(al_cons(Qstr, Acc2))));
         false ->
             Cc = al_at(S, I),
             case ((Cc =:= Qcc) orelse (Cc =:= 92) orelse (Cc < 32) orelse (Cc =:= 127)) of
-                true -> Acc2_1 = case (I > Seg) of
-                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                    false -> Acc
-                end,
+                true -> Acc2_1 = xar_cge_flush(S, Seg, I, Acc),
                 Rep = case (Cc =:= 10) of
                     true -> "\\n";
                     false -> case (Cc =:= 13) of
@@ -260,17 +254,13 @@ xar_erl_escape_quoted_loop(S, I, N, Qcc, Seg, Acc) ->
                     case (K > 0) of
                         true -> xar_erl_escape_quoted_loop(S, al_wrap((I + K)), N, Qcc, Seg, Acc);
                         false ->
-                            Acc2_2 = case (I > Seg) of
-                                true -> al_cons(al_sub(S, Seg, I), Acc);
-                                false -> Acc
-                            end,
                             xar_erl_escape_quoted_loop(
                                 S,
                                 al_wrap((I + 1)),
                                 N,
                                 Qcc,
                                 al_wrap((I + 1)),
-                                al_cons(xar_erl_hex_esc(Cc), Acc2_2)
+                                al_cons(xar_erl_hex_esc(Cc), xar_cge_flush(S, Seg, I, Acc))
                             )
                     end;
                     false -> xar_erl_escape_quoted_loop(S, al_wrap((I + 1)), N, Qcc, Seg, Acc)
@@ -2934,6 +2924,12 @@ xar_erl_expr(Expr, Env, Stbl, InSeq, Lvl) ->
         end
     end.
 
+%% Render one `xar-cge-m-cond` dispatch row as `pre` + comma-joined Erlang arguments + `suf`, threading used vars.
+% local
+xar_erl_m_call(Pre, Suf, Args, Env, Stbl) ->
+    {values, Avals, U1} = xar_erl_expr_list(Args, Env, Stbl, nil),
+    {values, (Pre ++ string_join(Avals, ", ") ++ Suf), U1}.
+
 %% Dispatch symbol-headed call expressions to Erlang special forms, actors, arithmetic, type predicates, collections, ADTs, or function calls.
 xar_erl_call_expr(Expr, Env, Stbl, InSeq, Lvl) ->
     Hd = al_car(Expr),
@@ -2943,629 +2939,456 @@ xar_erl_call_expr(Expr, Env, Stbl, InSeq, Lvl) ->
     Kw = xar_erl_env_kw(Env),
     U = xar_erl_env_used(Env),
     Lhit = maps:get(Hn, xar_erl_env_rmap(Env), nil),
-    case ((not al_truthy(xar_special_head_p(Hn))) andalso (not (Lhit =:= nil orelse Lhit =:= []))) of
-        true -> {values, Avals0, U1} = xar_erl_expr_list(Args, Env, Stbl, nil),
-        Avals = xar_erl_pack_rest_args(Avals0, xar_lamvar_call_k(Hd, Stbl)),
-        {values, (Lhit ++ "(" ++ string_join(Avals, ", ") ++ ")"), U1};
-        false -> case (Hn =:= "quote") of
-            true -> {values, case (is_list(Args) andalso Args =/= []) of
-    true -> xar_indent_cont(xar_erl_render_quote(al_car(Args), Kw), xar_indent(Lvl));
-    false -> "nil"
-end, U};
-            false -> case (Hn =:= "quasiquote") of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_erl_render_qq(al_car(Args), Env, Stbl);
-                    false -> {values, "nil", U}
+    xar_cge_m_cond(
+        Hn,
+        N,
+        xar_erl_m_call(Args, Env, Stbl),
+        (((not al_truthy(xar_special_head_p(Hn))) andalso (not (Lhit =:= nil orelse Lhit =:= []))))(begin
+            {values, Avals0, U1} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            Avals = xar_erl_pack_rest_args(Avals0, xar_lamvar_call_k(Hd, Stbl)),
+            {values, (Lhit ++ "(" ++ string_join(Avals, ", ") ++ ")"), U1}
+        end),
+        ((Hn =:= "quote"))({values, case (is_list(Args) andalso Args =/= []) of
+            true -> xar_indent_cont(xar_erl_render_quote(al_car(Args), Kw), xar_indent(Lvl));
+            false -> "nil"
+        end, U}),
+        ((Hn =:= "quasiquote"))(case (is_list(Args) andalso Args =/= []) of
+            true -> xar_erl_render_qq(al_car(Args), Env, Stbl);
+            false -> {values, "nil", U}
+        end),
+        ((Hn =:= "__xa_vec_lit"))(begin
+            {values, Avals_1, U1_1} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            {values, xar_erl_fmt_delim("al_vec([", "])", Avals_1, Lvl, 100), U1_1}
+        end),
+        ((Hn =:= "->>"))(xar_erl_expr(xar_desugar_thread(Args, Env), Env, Stbl, InSeq, Lvl)),
+        ((Hn =:= "if"))(case (N < 2) of
+            true -> {values, "nil", U};
+            false ->
+                xar_erl_render_if(
+                    al_car(Args),
+                    al_car(al_cdr(Args)),
+                    case (N >= 3) of
+                        true -> al_car(al_cdr(al_cdr(Args)));
+                        false -> nil
+                    end,
+                    Env,
+                    Stbl,
+                    Lvl
+                )
+        end),
+        ((Hn =:= "cond"))(xar_erl_render_cond_loop(Args, Env, Stbl, Lvl)),
+        (xar_str_eq2(Hn, "and", "or"))(xar_erl_render_andor(Hn, Args, Env, Stbl, Lvl)),
+        (((Hn =:= "not") andalso (N =:= 1)))(begin
+            {values, S, U1_2} = xar_erl_cond(al_car(Args), Env, Stbl),
+            {values, ("(not " ++ S ++ ")"), U1_2}
+        end),
+        (xar_str_eq2(Hn, "let", "par-let"))(case (not (is_list(Args) andalso Args =/= [])) of
+            true -> {values, "nil", U};
+            false ->
+                xar_erl_render_let(
+                    al_car(Args),
+                    case al_null(al_cdr(Args)) of
+                        true -> [nil];
+                        false -> al_cdr(Args)
+                    end,
+                    (Hn =:= "par-let"),
+                    Env,
+                    Stbl,
+                    InSeq,
+                    Lvl
+                )
+        end),
+        ((Hn =:= "let*"))(case (not (is_list(Args) andalso Args =/= [])) of
+            true -> {values, "nil", U};
+            false ->
+                xar_erl_render_letstar(
+                    al_car(Args),
+                    case al_null(al_cdr(Args)) of
+                        true -> [nil];
+                        false -> al_cdr(Args)
+                    end,
+                    Env,
+                    Stbl,
+                    InSeq,
+                    Lvl
+                )
+        end),
+        (xar_str_eq2(Hn, "bind", "mv-let"))(case (N < 2) of
+            true -> {values, "nil", U};
+            false ->
+                xar_erl_render_mvlet(
+                    al_car(Args),
+                    al_car(al_cdr(Args)),
+                    case al_null(al_cdr(al_cdr(Args))) of
+                        true -> [nil];
+                        false -> al_cdr(al_cdr(Args))
+                    end,
+                    Env,
+                    Stbl,
+                    InSeq,
+                    Lvl
+                )
+        end),
+        ((Hn =:= "progn"))(xar_erl_render_body(Args, Env, Stbl, InSeq, Lvl)),
+        ((Hn =:= "with-arena"))(begin
+            Ilvl = case al_truthy(InSeq) of
+                true -> Lvl;
+                false -> al_wrap((Lvl + 1))
+            end,
+            {values, Bstr, U1_3} = xar_erl_render_body(Args, Env, Stbl, true, Ilvl),
+            case al_truthy(InSeq) of
+                true -> {values, ("% with-arena\n" ++ xar_indent(Ilvl) ++ Bstr), U1_3};
+                false -> {values, ("begin\n" ++ xar_indent(Ilvl) ++ "% with-arena\n" ++ xar_indent(Ilvl) ++ Bstr ++ "\n" ++ xar_indent(Lvl) ++ "end"), U1_3}
+            end
+        end),
+        ((Hn =:= "case"))(case (not (is_list(Args) andalso Args =/= [])) of
+            true -> {values, "nil", U};
+            false -> xar_erl_render_case(al_car(Args), al_cdr(Args), Env, Stbl, Lvl)
+        end),
+        ((Hn =:= "match"))(case (not (is_list(Args) andalso Args =/= [])) of
+            true -> {values, "nil", U};
+            false -> xar_erl_render_match(al_car(Args), al_cdr(Args), Env, Stbl, Lvl)
+        end),
+        ("self")(0, "self"),
+        ((Hn =:= "spawn"))(xar_erl_render_spawn(Args, Env, Stbl)),
+        (("erlang:monitor(process, ")(")"))(1, "monitor"),
+        ("erlang:demonitor")(1, "demonitor"),
+        (((Hn =:= "send") andalso (N =:= 2)))(begin
+            {values, P, U1_4} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, M, U2} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_4), Stbl, nil, 0),
+            {values, ("(" ++ P ++ " ! " ++ M ++ ")"), U2}
+        end),
+        (((Hn =:= "recv") andalso (N =:= 0)))(begin
+            {values, Mv, Env1} = xar_erl_fresh_tmp("AlMsg", Env),
+            {values, ("receive " ++ Mv ++ " -> " ++ Mv ++ " end"), xar_erl_env_used(Env1)}
+        end),
+        (((Hn =:= "recv-timeout") andalso (N =:= 1)))(begin
+            {values, Ms, U1_5} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, Mv_1, Env1_1} = xar_erl_fresh_tmp("AlMsg", xar_erl_env_with_used(Env, U1_5)),
+            {values, ("receive " ++ Mv_1 ++ " -> " ++ Mv_1 ++ " after " ++ Ms ++ " -> nil end"), xar_erl_env_used(Env1_1)}
+        end),
+        ((Hn =:= "recv-match"))(xar_erl_render_recv_match(Args, Env, Stbl, Lvl)),
+        ((Hn =:= "lambda"))(begin
+            Params = case (is_list(Args) andalso Args =/= []) of
+                true -> al_car(Args);
+                false -> nil
+            end,
+            Rest = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                true -> al_cdr(Args);
+                false -> [nil]
+            end,
+            {values, _HasRet, _RetTy, Body} = xar_split_defun_body(Rest),
+            {values, Pnames, _Pt, _Pr, _Pu, Env1_2} = xar_erl_bind_params_ex(Params, nil, Env, Stbl, nil, nil, nil, nil),
+            {values, Bstr_1, U1_6} = xar_erl_render_body(Body, Env1_2, Stbl, true, al_wrap((Lvl + 1))),
+            {values, ("fun(" ++ string_join(Pnames, ", ") ++ ") -> " ++ Bstr_1 ++ " end"), U1_6}
+        end),
+        (((Hn =:= "funcall") andalso (N >= 1)))(begin
+            {values, Fs, U1_7} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, Avals0_1, U2_1} = xar_erl_expr_list(al_cdr(Args), xar_erl_env_with_used(Env, U1_7), Stbl, nil),
+            Fcall = case (is_atom(al_car(Args)) andalso
+                (not al_null(maps:get(al_str(al_car(Args)), xar_erl_env_rmap(Env), nil)))) of
+                true -> Fs;
+                false -> ("(" ++ Fs ++ ")")
+            end,
+            Avals_2 = xar_erl_pack_rest_args(Avals0_1, xar_lamvar_call_k(al_car(Args), Stbl)),
+            {values, (Fcall ++ "(" ++ string_join(Avals_2, ", ") ++ ")"), U2_1}
+        end),
+        ("al_apply")(2, "apply"),
+        ((Hn =:= "values"))(begin
+            {values, Avals_3, U1_8} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            case (Avals_3 =:= nil orelse Avals_3 =:= []) of
+                true -> {values, "{values}", U1_8};
+                false -> case al_null(al_cdr(Avals_3)) of
+                    true -> {values, al_car(Avals_3), U1_8};
+                    false -> {values, ("{values, " ++ string_join(Avals_3, ", ") ++ "}"), U1_8}
+                end
+            end
+        end),
+        ((Hn =:= "error"))(begin
+            {values, Avals_4, U1_9} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            case (Avals_4 =:= nil orelse Avals_4 =:= []) of
+                true -> {values, "error(alien_error)", U1_9};
+                false -> case al_null(al_cdr(Avals_4)) of
+                    true -> {values, ("error(" ++ al_car(Avals_4) ++ ")"), U1_9};
+                    false -> {values, ("error({" ++ string_join(Avals_4, ", ") ++ "})"), U1_9}
+                end
+            end
+        end),
+        ((Hn =:= "catch-return"))(begin
+            Cbody = case (Args =:= nil orelse Args =:= []) of
+                true -> [nil];
+                false -> Args
+            end,
+            {values, Bstr_2, U1_10} = xar_erl_render_body(Cbody, Env, Stbl, true, al_wrap((Lvl + 1))),
+            {values, Rv, Env1_3} = xar_erl_fresh_tmp("AlRv", xar_erl_env_with_used(Env, U1_10)),
+            Pad = xar_indent(Lvl),
+            Cpad = xar_indent(al_wrap((Lvl + 1))),
+            {values, ("try\n" ++ Cpad ++ Bstr_2 ++ "\n" ++ Pad ++ "catch\n" ++ Cpad ++ "throw:{al_return, " ++ Rv ++ "} -> " ++ Rv ++ "\n" ++ Pad ++ "end"), xar_erl_env_used(Env1_3)}
+        end),
+        ((Hn =:= "return-val"))(begin
+            {values, Vstr, U1_11} = case (Args =:= nil orelse Args =:= []) of
+                true -> {values, "nil", U};
+                false -> xar_erl_expr(al_car(Args), Env, Stbl, nil, 0)
+            end,
+            {values, ("throw({al_return, " ++ Vstr ++ "})"), U1_11}
+        end),
+        (((Hn =:= "future") andalso (N >= 1)))(begin
+            {values, Bstr_3, U1_12} = xar_erl_render_body(Args, Env, Stbl, true, al_wrap((Lvl + 1))),
+            {values, ("al_future(fun() -> " ++ Bstr_3 ++ " end)"), U1_12}
+        end),
+        ("al_force")(1, "force"),
+        (((Hn =:= "futurep") andalso (N =:= 1)))(begin
+            {values, Xs, U1_13} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            case al_truthy(xar_atom_expr_p(al_car(Args))) of
+                true -> {values, ("(is_tuple(" ++ Xs ++ ") andalso element(1, " ++ Xs ++ ") =:= al_future)"), U1_13};
+                false -> {values, ("al_futurep(" ++ Xs ++ ")"), U1_13}
+            end
+        end),
+        ("al_try")(1, "xa-try"),
+        (((Hn =:= "setq") andalso (N =:= 2) andalso is_atom(al_car(Args))))(begin
+            Katom = xar_erl_atom_lit(al_str(al_car(Args)), Kw),
+            {values, Vs, U1_14} = xar_erl_expr(al_car(al_cdr(Args)), Env, Stbl, nil, 0),
+            {values, Tv, Env1_4} = xar_erl_fresh_tmp("AlSet", xar_erl_env_with_used(Env, U1_14)),
+            {values, ("begin " ++ Tv ++ " = " ++ Vs ++ ", _ = put(" ++ Katom ++ ", " ++ Tv ++ "), " ++ Tv ++ " end"), xar_erl_env_used(Env1_4)}
+        end),
+        (((Hn =:= "while") andalso (N >= 1)))(begin
+            {values, Cs, U1_15} = xar_erl_cond(al_car(Args), Env, Stbl),
+            {values, Bs, U2_2} = xar_erl_render_body(
+                case al_null(al_cdr(Args)) of
+                    true -> [nil];
+                    false -> al_cdr(Args)
+                end,
+                xar_erl_env_with_used(Env, U1_15),
+                Stbl,
+                true,
+                al_wrap((Lvl + 1))
+            ),
+            {values, ("al_while(fun() -> " ++ Cs ++ " end, fun() -> " ++ Bs ++ " end)"), U2_2}
+        end),
+        (case al_truthy(xar_str_eq2(Hn, "/", "fx/")) of true -> (N >= 2); false -> nil end)(begin
+            {values, Avals_5, U1_16} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            Res = xar_render_helper_fold("al_div", al_cdr(Avals_5), al_car(Avals_5)),
+            {values, case (Hn =:= "fx/") of
+            true -> ("al_wrap(" ++ Res ++ ")");
+            false -> Res
+        end, U1_16}
+        end),
+        (case al_truthy(xar_str_eq2(Hn, "mod", "fxmod")) of true -> (N >= 2); false -> nil end)(begin
+            {values, Avals_6, U1_17} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            {values, xar_render_helper_fold("al_mod", al_cdr(Avals_6), al_car(Avals_6)), U1_17}
+        end),
+        ((not al_null(xar_erl_infix_op(Hn))))(begin
+            Op = xar_erl_infix_op(Hn),
+            Wrap = xar_fx_wrap_op_p(Hn),
+            case (N =:= 0) of
+                true -> case ((Hn =:= "+") orelse (Hn =:= "fx+") orelse (Hn =:= "f64+")) of
+                    true -> {values, "0", U};
+                    false -> case ((Hn =:= "*") orelse (Hn =:= "fx*") orelse (Hn =:= "f64*")) of
+                        true -> {values, "1", U};
+                        false -> {values, "0", U}
+                    end
                 end;
-                false -> case (Hn =:= "__xa_vec_lit") of
-                    true -> {values, Avals_1, U1_1} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                    {values, xar_erl_fmt_delim("al_vec([", "])", Avals_1, Lvl, 100), U1_1};
-                    false -> case (Hn =:= "->>") of
-                        true -> xar_erl_expr(xar_desugar_thread(Args, Env), Env, Stbl, InSeq, Lvl);
-                        false -> case (Hn =:= "if") of
-                            true -> case (N < 2) of
-                                true -> {values, "nil", U};
-                                false ->
-                                    xar_erl_render_if(
-                                        al_car(Args),
-                                        al_car(al_cdr(Args)),
-                                        case (N >= 3) of
-                                            true -> al_car(al_cdr(al_cdr(Args)));
-                                            false -> nil
-                                        end,
-                                        Env,
-                                        Stbl,
-                                        Lvl
-                                    )
-                            end;
-                            false -> case (Hn =:= "cond") of
-                                true -> xar_erl_render_cond_loop(Args, Env, Stbl, Lvl);
-                                false -> case al_truthy(xar_str_eq2(Hn, "and", "or")) of
-                                    true -> xar_erl_render_andor(Hn, Args, Env, Stbl, Lvl);
-                                    false -> case ((Hn =:= "not") andalso (N =:= 1)) of
-                                        true -> {values, S, U1_2} = xar_erl_cond(al_car(Args), Env, Stbl),
-                                        {values, ("(not " ++ S ++ ")"), U1_2};
-                                        false -> case al_truthy(xar_str_eq2(Hn, "let", "par-let")) of
-                                            true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                true -> {values, "nil", U};
-                                                false ->
-                                                    xar_erl_render_let(
-                                                        al_car(Args),
-                                                        case al_null(al_cdr(Args)) of
-                                                            true -> [nil];
-                                                            false -> al_cdr(Args)
-                                                        end,
-                                                        (Hn =:= "par-let"),
-                                                        Env,
-                                                        Stbl,
-                                                        InSeq,
-                                                        Lvl
-                                                    )
-                                            end;
-                                            false -> case (Hn =:= "let*") of
-                                                true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                    true -> {values, "nil", U};
-                                                    false ->
-                                                        xar_erl_render_letstar(
-                                                            al_car(Args),
-                                                            case al_null(al_cdr(Args)) of
-                                                                true -> [nil];
-                                                                false -> al_cdr(Args)
-                                                            end,
-                                                            Env,
-                                                            Stbl,
-                                                            InSeq,
-                                                            Lvl
-                                                        )
-                                                end;
-                                                false -> case al_truthy(xar_str_eq2(Hn, "bind", "mv-let")) of
-                                                    true -> case (N < 2) of
-                                                        true -> {values, "nil", U};
-                                                        false ->
-                                                            xar_erl_render_mvlet(
-                                                                al_car(Args),
-                                                                al_car(al_cdr(Args)),
-                                                                case al_null(al_cdr(al_cdr(Args))) of
-                                                                    true -> [nil];
-                                                                    false -> al_cdr(al_cdr(Args))
-                                                                end,
-                                                                Env,
-                                                                Stbl,
-                                                                InSeq,
-                                                                Lvl
-                                                            )
-                                                    end;
-                                                    false -> case (Hn =:= "progn") of
-                                                        true -> xar_erl_render_body(Args, Env, Stbl, InSeq, Lvl);
-                                                        false -> case (Hn =:= "with-arena") of
-                                                            true -> Ilvl = case al_truthy(InSeq) of
-                                                                true -> Lvl;
-                                                                false -> al_wrap((Lvl + 1))
-                                                            end,
-                                                            {values, Bstr, U1_3} = xar_erl_render_body(Args, Env, Stbl, true, Ilvl),
-                                                            case al_truthy(InSeq) of
-                                                                true -> {values, ("% with-arena\n" ++ xar_indent(Ilvl) ++ Bstr), U1_3};
-                                                                false -> {values, ("begin\n" ++ xar_indent(Ilvl) ++ "% with-arena\n" ++ xar_indent(Ilvl) ++ Bstr ++ "\n" ++ xar_indent(Lvl) ++ "end"), U1_3}
-                                                            end;
-                                                            false -> case (Hn =:= "case") of
-                                                                true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                                    true -> {values, "nil", U};
-                                                                    false -> xar_erl_render_case(al_car(Args), al_cdr(Args), Env, Stbl, Lvl)
-                                                                end;
-                                                                false -> case (Hn =:= "match") of
-                                                                    true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                                        true -> {values, "nil", U};
-                                                                        false -> xar_erl_render_match(al_car(Args), al_cdr(Args), Env, Stbl, Lvl)
-                                                                    end;
-                                                                    false -> case ((Hn =:= "self") andalso (N =:= 0)) of
-                                                                        true -> {values, "self()", U};
-                                                                        false -> case (Hn =:= "spawn") of
-                                                                            true -> xar_erl_render_spawn(Args, Env, Stbl);
-                                                                            false -> case ((Hn =:= "monitor") andalso (N =:= 1)) of
-                                                                                true -> {values, P, U1_4} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                {values, ("erlang:monitor(process, " ++ P ++ ")"), U1_4};
-                                                                                false -> case ((Hn =:= "demonitor") andalso (N =:= 1)) of
-                                                                                    true -> {values, R, U1_5} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                    {values, ("erlang:demonitor(" ++ R ++ ")"), U1_5};
-                                                                                    false -> case ((Hn =:= "send") andalso (N =:= 2)) of
-                                                                                        true -> {values, P_1, U1_6} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                        {values, M, U2} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_6), Stbl, nil, 0),
-                                                                                        {values, ("(" ++ P_1 ++ " ! " ++ M ++ ")"), U2};
-                                                                                        false -> case ((Hn =:= "recv") andalso (N =:= 0)) of
-                                                                                            true -> {values, Mv, Env1} = xar_erl_fresh_tmp("AlMsg", Env),
-                                                                                            {values, ("receive " ++ Mv ++ " -> " ++ Mv ++ " end"), xar_erl_env_used(Env1)};
-                                                                                            false -> case ((Hn =:= "recv-timeout") andalso (N =:= 1)) of
-                                                                                                true -> {values, Ms, U1_7} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                {values, Mv_1, Env1_1} = xar_erl_fresh_tmp("AlMsg", xar_erl_env_with_used(Env, U1_7)),
-                                                                                                {values, ("receive " ++ Mv_1 ++ " -> " ++ Mv_1 ++ " after " ++ Ms ++ " -> nil end"), xar_erl_env_used(Env1_1)};
-                                                                                                false -> case (Hn =:= "recv-match") of
-                                                                                                    true -> xar_erl_render_recv_match(Args, Env, Stbl, Lvl);
-                                                                                                    false -> case (Hn =:= "lambda") of
-                                                                                                        true -> Params = case (is_list(Args) andalso Args =/= []) of
-                                                                                                            true -> al_car(Args);
-                                                                                                            false -> nil
-                                                                                                        end,
-                                                                                                        Rest = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                                                                            true -> al_cdr(Args);
-                                                                                                            false -> [nil]
-                                                                                                        end,
-                                                                                                        {values, _HasRet, _RetTy, Body} = xar_split_defun_body(Rest),
-                                                                                                        {values, Pnames, _Pt, _Pr, _Pu, Env1_2} = xar_erl_bind_params_ex(Params, nil, Env, Stbl, nil, nil, nil, nil),
-                                                                                                        {values, Bstr_1, U1_8} = xar_erl_render_body(Body, Env1_2, Stbl, true, al_wrap((Lvl + 1))),
-                                                                                                        {values, ("fun(" ++ string_join(Pnames, ", ") ++ ") -> " ++ Bstr_1 ++ " end"), U1_8};
-                                                                                                        false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                                                                            true -> {values, Fs, U1_9} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                            {values, Avals0_1, U2_1} = xar_erl_expr_list(al_cdr(Args), xar_erl_env_with_used(Env, U1_9), Stbl, nil),
-                                                                                                            Fcall = case (is_atom(al_car(Args)) andalso
-                                                                                                                (not al_null(maps:get(al_str(al_car(Args)), xar_erl_env_rmap(Env), nil)))) of
-                                                                                                                true -> Fs;
-                                                                                                                false -> ("(" ++ Fs ++ ")")
-                                                                                                            end,
-                                                                                                            Avals_2 = xar_erl_pack_rest_args(Avals0_1, xar_lamvar_call_k(al_car(Args), Stbl)),
-                                                                                                            {values, (Fcall ++ "(" ++ string_join(Avals_2, ", ") ++ ")"), U2_1};
-                                                                                                            false -> case ((Hn =:= "apply") andalso (N =:= 2)) of
-                                                                                                                true -> {values, Fs_1, U1_10} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                {values, As, U2_2} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_10), Stbl, nil, 0),
-                                                                                                                {values, ("al_apply(" ++ Fs_1 ++ ", " ++ As ++ ")"), U2_2};
-                                                                                                                false -> case (Hn =:= "values") of
-                                                                                                                    true -> {values, Avals_3, U1_11} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                    case (Avals_3 =:= nil orelse Avals_3 =:= []) of
-                                                                                                                        true -> {values, "{values}", U1_11};
-                                                                                                                        false -> case al_null(al_cdr(Avals_3)) of
-                                                                                                                            true -> {values, al_car(Avals_3), U1_11};
-                                                                                                                            false -> {values, ("{values, " ++ string_join(Avals_3, ", ") ++ "}"), U1_11}
-                                                                                                                        end
-                                                                                                                    end;
-                                                                                                                    false -> case (Hn =:= "error") of
-                                                                                                                        true -> {values, Avals_4, U1_12} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                        case (Avals_4 =:= nil orelse Avals_4 =:= []) of
-                                                                                                                            true -> {values, "error(alien_error)", U1_12};
-                                                                                                                            false -> case al_null(al_cdr(Avals_4)) of
-                                                                                                                                true -> {values, ("error(" ++ al_car(Avals_4) ++ ")"), U1_12};
-                                                                                                                                false -> {values, ("error({" ++ string_join(Avals_4, ", ") ++ "})"), U1_12}
-                                                                                                                            end
-                                                                                                                        end;
-                                                                                                                        false -> case (Hn =:= "catch-return") of
-                                                                                                                            true -> Cbody = case (Args =:= nil orelse Args =:= []) of
-                                                                                                                                true -> [nil];
-                                                                                                                                false -> Args
-                                                                                                                            end,
-                                                                                                                            {values, Bstr_2, U1_13} = xar_erl_render_body(Cbody, Env, Stbl, true, al_wrap((Lvl + 1))),
-                                                                                                                            {values, Rv, Env1_3} = xar_erl_fresh_tmp("AlRv", xar_erl_env_with_used(Env, U1_13)),
-                                                                                                                            Pad = xar_indent(Lvl),
-                                                                                                                            Cpad = xar_indent(al_wrap((Lvl + 1))),
-                                                                                                                            {values, ("try\n" ++ Cpad ++ Bstr_2 ++ "\n" ++ Pad ++ "catch\n" ++ Cpad ++ "throw:{al_return, " ++ Rv ++ "} -> " ++ Rv ++ "\n" ++ Pad ++ "end"), xar_erl_env_used(Env1_3)};
-                                                                                                                            false -> case (Hn =:= "return-val") of
-                                                                                                                                true -> {values, Vstr, U1_14} = case (Args =:= nil orelse Args =:= []) of
-                                                                                                                                    true -> {values, "nil", U};
-                                                                                                                                    false -> xar_erl_expr(al_car(Args), Env, Stbl, nil, 0)
-                                                                                                                                end,
-                                                                                                                                {values, ("throw({al_return, " ++ Vstr ++ "})"), U1_14};
-                                                                                                                                false -> case ((Hn =:= "future") andalso (N >= 1)) of
-                                                                                                                                    true -> {values, Bstr_3, U1_15} = xar_erl_render_body(Args, Env, Stbl, true, al_wrap((Lvl + 1))),
-                                                                                                                                    {values, ("al_future(fun() -> " ++ Bstr_3 ++ " end)"), U1_15};
-                                                                                                                                    false -> case ((Hn =:= "force") andalso (N =:= 1)) of
-                                                                                                                                        true -> {values, Fs_2, U1_16} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                        {values, ("al_force(" ++ Fs_2 ++ ")"), U1_16};
-                                                                                                                                        false -> case ((Hn =:= "futurep") andalso (N =:= 1)) of
-                                                                                                                                            true -> {values, Xs, U1_17} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                            case al_truthy(xar_atom_expr_p(al_car(Args))) of
-                                                                                                                                                true -> {values, ("(is_tuple(" ++ Xs ++ ") andalso element(1, " ++ Xs ++ ") =:= al_future)"), U1_17};
-                                                                                                                                                false -> {values, ("al_futurep(" ++ Xs ++ ")"), U1_17}
-                                                                                                                                            end;
-                                                                                                                                            false -> case ((Hn =:= "xa-try") andalso (N =:= 1)) of
-                                                                                                                                                true -> {values, Ts, U1_18} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                {values, ("al_try(" ++ Ts ++ ")"), U1_18};
-                                                                                                                                                false -> case ((Hn =:= "setq") andalso (N =:= 2) andalso is_atom(al_car(Args))) of
-                                                                                                                                                    true -> Katom = xar_erl_atom_lit(al_str(al_car(Args)), Kw),
-                                                                                                                                                    {values, Vs, U1_19} = xar_erl_expr(al_car(al_cdr(Args)), Env, Stbl, nil, 0),
-                                                                                                                                                    {values, Tv, Env1_4} = xar_erl_fresh_tmp("AlSet", xar_erl_env_with_used(Env, U1_19)),
-                                                                                                                                                    {values, ("begin " ++ Tv ++ " = " ++ Vs ++ ", _ = put(" ++ Katom ++ ", " ++ Tv ++ "), " ++ Tv ++ " end"), xar_erl_env_used(Env1_4)};
-                                                                                                                                                    false -> case ((Hn =:= "while") andalso (N >= 1)) of
-                                                                                                                                                        true -> {values, Cs, U1_20} = xar_erl_cond(al_car(Args), Env, Stbl),
-                                                                                                                                                        {values, Bs, U2_3} = xar_erl_render_body(
-                                                                                                                                                            case al_null(al_cdr(Args)) of
-                                                                                                                                                                true -> [nil];
-                                                                                                                                                                false -> al_cdr(Args)
-                                                                                                                                                            end,
-                                                                                                                                                            xar_erl_env_with_used(Env, U1_20),
-                                                                                                                                                            Stbl,
-                                                                                                                                                            true,
-                                                                                                                                                            al_wrap((Lvl + 1))
-                                                                                                                                                        ),
-                                                                                                                                                        {values, ("al_while(fun() -> " ++ Cs ++ " end, fun() -> " ++ Bs ++ " end)"), U2_3};
-                                                                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "/", "fx/")) andalso (N >= 2)) of
-                                                                                                                                                            true -> {values, Avals_5, U1_21} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                            Res = xar_render_helper_fold("al_div", al_cdr(Avals_5), al_car(Avals_5)),
-                                                                                                                                                            {values, case (Hn =:= "fx/") of
-    true -> ("al_wrap(" ++ Res ++ ")");
-    false -> Res
-end, U1_21};
-                                                                                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "mod", "fxmod")) andalso (N >= 2)) of
-                                                                                                                                                                true -> {values, Avals_6, U1_22} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                {values, xar_render_helper_fold("al_mod", al_cdr(Avals_6), al_car(Avals_6)), U1_22};
-                                                                                                                                                                false -> case (not al_null(xar_erl_infix_op(Hn))) of
-                                                                                                                                                                    true -> Op = xar_erl_infix_op(Hn),
-                                                                                                                                                                    Wrap = xar_fx_wrap_op_p(Hn),
-                                                                                                                                                                    case (N =:= 0) of
-                                                                                                                                                                        true -> case ((Hn =:= "+") orelse (Hn =:= "fx+") orelse (Hn =:= "f64+")) of
-                                                                                                                                                                            true -> {values, "0", U};
-                                                                                                                                                                            false -> case ((Hn =:= "*") orelse (Hn =:= "fx*") orelse (Hn =:= "f64*")) of
-                                                                                                                                                                                true -> {values, "1", U};
-                                                                                                                                                                                false -> {values, "0", U}
-                                                                                                                                                                            end
-                                                                                                                                                                        end;
-                                                                                                                                                                        false -> case (N =:= 1) of
-                                                                                                                                                                            true -> {values, A0, U1_23} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                            case ((Hn =:= "-") orelse (Hn =:= "fx-") orelse (Hn =:= "f64-")) of
-                                                                                                                                                                                true -> R_1 = ("(-" ++ xar_wrap_recv(A0) ++ ")"),
-                                                                                                                                                                                {values, case al_truthy(Wrap) of
-    true -> ("al_wrap(" ++ R_1 ++ ")");
-    false -> R_1
-end, U1_23};
-                                                                                                                                                                                false -> {values, A0, U1_23}
-                                                                                                                                                                            end;
-                                                                                                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "fxshl", "fxshr")) andalso (N =:= 2)) of
-                                                                                                                                                                                true -> {values, A0_1, U1_24} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                A1Ast = al_car(al_cdr(Args)),
-                                                                                                                                                                                {values, A1, U2_4} = xar_erl_expr(A1Ast, xar_erl_env_with_used(Env, U1_24), Stbl, nil, 0),
-                                                                                                                                                                                Rhs = case (is_number(A1Ast) andalso (A1Ast >= 0) andalso (A1Ast =< 63)) of
-                                                                                                                                                                                    true -> A1;
-                                                                                                                                                                                    false -> ("(" ++ A1 ++ " band 63)")
-                                                                                                                                                                                end,
-                                                                                                                                                                                R_2 = ("(" ++ A0_1 ++ " " ++ Op ++ " " ++ Rhs ++ ")"),
-                                                                                                                                                                                {values, case al_truthy(Wrap) of
-    true -> ("al_wrap(" ++ R_2 ++ ")");
-    false -> R_2
-end, U2_4};
-                                                                                                                                                                                false -> {values, Avals_7, U1_25} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                R_3 = xar_erl_fold_bin(Op, al_cdr(Avals_7), al_car(Avals_7)),
-                                                                                                                                                                                {values, case al_truthy(Wrap) of
-    true -> ("al_wrap(" ++ R_3 ++ ")");
-    false -> R_3
-end, U1_25}
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> case (not al_null(xar_erl_cmp_op(Hn))) of
-                                                                                                                                                                        true -> Op_1 = xar_erl_cmp_op(Hn),
-                                                                                                                                                                        case (N < 2) of
-                                                                                                                                                                            true -> {values, "true", U};
-                                                                                                                                                                            false ->
-                                                                                                                                                                                {values, Avals_8, U1_26} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                {values, xar_erl_fold_cmp(Op_1, Avals_8, nil), U1_26}
-                                                                                                                                                                        end;
-                                                                                                                                                                        false -> case ((Hn =:= "null") andalso (N =:= 1)) of
-                                                                                                                                                                            true -> {values, A0_2, U1_27} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                            case al_truthy(xar_atom_expr_p(al_car(Args))) of
-                                                                                                                                                                                true -> {values, ("(" ++ A0_2 ++ " =:= nil orelse " ++ A0_2 ++ " =:= [])"), U1_27};
-                                                                                                                                                                                false -> {values, ("al_null(" ++ A0_2 ++ ")"), U1_27}
-                                                                                                                                                                            end;
-                                                                                                                                                                            false -> case ((Hn =:= "pairp") andalso (N =:= 1)) of
-                                                                                                                                                                                true -> {values, A0_3, U1_28} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                case al_truthy(xar_atom_expr_p(al_car(Args))) of
-                                                                                                                                                                                    true -> {values, ("(is_list(" ++ A0_3 ++ ") andalso " ++ A0_3 ++ " =/= [])"), U1_28};
-                                                                                                                                                                                    false -> {values, ("al_pairp(" ++ A0_3 ++ ")"), U1_28}
-                                                                                                                                                                                end;
-                                                                                                                                                                                false -> case ((Hn =:= "numberp") andalso (N =:= 1)) of
-                                                                                                                                                                                    true -> {values, A0_4, U1_29} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                    {values, ("is_number(" ++ A0_4 ++ ")"), U1_29};
-                                                                                                                                                                                    false -> case ((Hn =:= "f64p") andalso (N =:= 1)) of
-                                                                                                                                                                                        true -> {values, A0_5, U1_30} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                        {values, ("is_float(" ++ A0_5 ++ ")"), U1_30};
-                                                                                                                                                                                        false -> case ((Hn =:= "symbolp") andalso (N =:= 1)) of
-                                                                                                                                                                                            true -> {values, A0_6, U1_31} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                            {values, ("is_atom(" ++ A0_6 ++ ")"), U1_31};
-                                                                                                                                                                                            false -> case ((Hn =:= "stringp") andalso (N =:= 1)) of
-                                                                                                                                                                                                true -> {values, A0_7, U1_32} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                {values, ("is_list(" ++ A0_7 ++ ")"), U1_32};
-                                                                                                                                                                                                false -> case ((Hn =:= "mapp") andalso (N =:= 1)) of
-                                                                                                                                                                                                    true -> {values, A0_8, U1_33} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                    {values, ("is_map(" ++ A0_8 ++ ")"), U1_33};
-                                                                                                                                                                                                    false -> case ((Hn =:= "pidp") andalso (N =:= 1)) of
-                                                                                                                                                                                                        true -> {values, A0_9, U1_34} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                        {values, ("is_pid(" ++ A0_9 ++ ")"), U1_34};
-                                                                                                                                                                                                        false -> case ((Hn =:= "pvecp") andalso (N =:= 1)) of
-                                                                                                                                                                                                            true -> {values, A0_10, U1_35} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                            {values, ("al_vecp(" ++ A0_10 ++ ")"), U1_35};
-                                                                                                                                                                                                            false -> case (((Hn =:= "vecp") orelse
-                                                                                                                                                                                                                    (Hn =:= "i64-vecp") orelse
-                                                                                                                                                                                                                    (Hn =:= "f64-vecp") orelse
-                                                                                                                                                                                                                    (Hn =:= "f32-vecp") orelse
-                                                                                                                                                                                                                    (Hn =:= "i32-vecp") orelse
-                                                                                                                                                                                                                    (Hn =:= "u8-vecp")) andalso
-                                                                                                                                                                                                                (N =:= 1)) of
-                                                                                                                                                                                                                true -> {values, A0_11, U1_36} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                case al_truthy(xar_atom_expr_p(al_car(Args))) of
-                                                                                                                                                                                                                    true -> {values, ("(is_tuple(" ++ A0_11 ++ ") andalso element(1, " ++ A0_11 ++ ") =:= al_vec)"), U1_36};
-                                                                                                                                                                                                                    false -> {values, ("al_vecp(" ++ A0_11 ++ ")"), U1_36}
-                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
-                                                                                                                                                                                                                    true -> {values, H, U1_37} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                    TlAst = al_car(al_cdr(Args)),
-                                                                                                                                                                                                                    case ((TlAst =:= nil orelse TlAst =:= []) orelse
-                                                                                                                                                                                                                        ((is_list(TlAst) andalso TlAst =/= []) andalso
-                                                                                                                                                                                                                            is_atom(al_car(TlAst)) andalso
-                                                                                                                                                                                                                            (al_car(TlAst) =:= quote) andalso
-                                                                                                                                                                                                                            al_null(al_car(al_cdr(TlAst))))) of
-                                                                                                                                                                                                                        true -> {values, ("[" ++ H ++ "]"), U1_37};
-                                                                                                                                                                                                                        false -> case ((is_list(TlAst) andalso TlAst =/= []) andalso
-                                                                                                                                                                                                                            is_atom(al_car(TlAst)) andalso
-                                                                                                                                                                                                                            al_truthy(xar_str_eq2(al_str(al_car(TlAst)), "list", "cons"))) of
-                                                                                                                                                                                                                            true -> {values, Tl, U2_5} = xar_erl_expr(TlAst, xar_erl_env_with_used(Env, U1_37), Stbl, nil, 0),
-                                                                                                                                                                                                                            {values, ("[" ++ H ++ " | " ++ Tl ++ "]"), U2_5};
-                                                                                                                                                                                                                            false -> {values, Tl_1, U2_6} = xar_erl_expr(TlAst, xar_erl_env_with_used(Env, U1_37), Stbl, nil, 0),
-                                                                                                                                                                                                                            {values, ("al_cons(" ++ H ++ ", " ++ Tl_1 ++ ")"), U2_6}
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                    false -> case ((Hn =:= "car") andalso (N =:= 1)) of
-                                                                                                                                                                                                                        true -> {values, A0_12, U1_38} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                        {values, ("al_car(" ++ A0_12 ++ ")"), U1_38};
-                                                                                                                                                                                                                        false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                            true -> {values, A0_13, U1_39} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                            {values, ("al_cdr(" ++ A0_13 ++ ")"), U1_39};
-                                                                                                                                                                                                                            false -> case ((Hn =:= "cadr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                true -> {values, A0_14, U1_40} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                {values, ("al_car(al_cdr(" ++ A0_14 ++ "))"), U1_40};
-                                                                                                                                                                                                                                false -> case ((Hn =:= "cddr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                    true -> {values, A0_15, U1_41} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                    {values, ("al_cdr(al_cdr(" ++ A0_15 ++ "))"), U1_41};
-                                                                                                                                                                                                                                    false -> case (Hn =:= "list") of
-                                                                                                                                                                                                                                        true -> {values, Avals_9, U1_42} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                        {values, xar_erl_fmt_delim("[", "]", Avals_9, Lvl, 100), U1_42};
-                                                                                                                                                                                                                                        false -> case (Hn =:= "vec") of
-                                                                                                                                                                                                                                            true -> {values, Avals_10, U1_43} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                            {values, xar_erl_fmt_delim("al_vec([", "])", Avals_10, Lvl, 100), U1_43};
-                                                                                                                                                                                                                                            false -> case ((Hn =:= "nth") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                true -> {values, I, U1_44} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                {values, Xs_1, U2_7} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_44), Stbl, nil, 0),
-                                                                                                                                                                                                                                                {values, ("al_nth(" ++ I ++ ", " ++ Xs_1 ++ ")"), U2_7};
-                                                                                                                                                                                                                                                false -> case ((Hn =:= "reverse") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                    true -> {values, Xs_2, U1_45} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                    {values, ("lists:reverse(" ++ Xs_2 ++ ")"), U1_45};
-                                                                                                                                                                                                                                                    false -> case ((Hn =:= "append") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                        true -> {values, A, U1_46} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                        {values, B, U2_8} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_46), Stbl, nil, 0),
-                                                                                                                                                                                                                                                        {values, ("(" ++ A ++ " ++ " ++ B ++ ")"), U2_8};
-                                                                                                                                                                                                                                                        false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                            true -> {values, "#{}", U};
-                                                                                                                                                                                                                                                            false -> case (Hn =:= "map") of
-                                                                                                                                                                                                                                                                true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                                                                                                                                                                                                    true -> {values, "#{}", U};
-                                                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                                                        {values, Avals_11, U1_47} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                        {values, ("#{" ++ string_join(xar_erl_map_pairs(Avals_11, nil), ", ") ++ "}"), U1_47}
-                                                                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "map-get", "get")) andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                    true -> {values, M_1, U1_48} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                    {values, K, U2_9} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_48), Stbl, nil, 0),
-                                                                                                                                                                                                                                                                    {values, ("maps:get(" ++ K ++ ", " ++ M_1 ++ ", nil)"), U2_9};
-                                                                                                                                                                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                        true -> {values, Avals_12, U1_49} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                        {values, ("al_map_get_or(" ++ string_join(Avals_12, ", ") ++ ")"), U1_49};
-                                                                                                                                                                                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                            true -> {values, Avals_13, U1_50} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                            {values, ("al_vec_get_or(" ++ string_join(Avals_13, ", ") ++ ")"), U1_50};
-                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                true -> {values, Avals_14, U1_51} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                {values, ("al_list_head_or(" ++ string_join(Avals_14, ", ") ++ ")"), U1_51};
-                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "try-parse-lisp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                    true -> {values, A0_16, U1_52} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                    {values, ("al_try_parse_lisp(" ++ A0_16 ++ ")"), U1_52};
-                                                                                                                                                                                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-has", "has")) andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                        true -> {values, M_2, U1_53} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                        {values, K_1, U2_10} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_53), Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                        {values, ("maps:is_key(" ++ K_1 ++ ", " ++ M_2 ++ ")"), U2_10};
-                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "map-put") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                            true -> {values, Avals_15, U1_54} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                            {values, ("maps:put(" ++ al_car(al_cdr(Avals_15)) ++ ", " ++ al_car(al_cdr(al_cdr(Avals_15))) ++ ", " ++ al_car(Avals_15) ++ ")"), U1_54};
-                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "put") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                true -> {values, Avals_16, U1_55} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                {values, ("al_put(" ++ string_join(Avals_16, ", ") ++ ")"), U1_55};
-                                                                                                                                                                                                                                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                    true -> {values, M_3, U1_56} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                    {values, K_2, U2_11} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_56), Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                    {values, ("maps:remove(" ++ K_2 ++ ", " ++ M_3 ++ ")"), U2_11};
-                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "map-keys") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                        true -> {values, M_4, U1_57} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                        {values, ("maps:keys(" ++ M_4 ++ ")"), U1_57};
-                                                                                                                                                                                                                                                                                                        false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
-                                                                                                                                                                                                                                                                                                            true -> {values, Avals_17, U1_58} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                            case (Avals_17 =:= nil orelse Avals_17 =:= []) of
-                                                                                                                                                                                                                                                                                                                true -> {values, "\"\"", U1_58};
-                                                                                                                                                                                                                                                                                                                false -> case al_null(al_cdr(Avals_17)) of
-                                                                                                                                                                                                                                                                                                                    true -> {values, al_car(Avals_17), U1_58};
-                                                                                                                                                                                                                                                                                                                    false -> {values, ("(" ++ string_join(Avals_17, " ++ ") ++ ")"), U1_58}
-                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "str") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                true -> {values, A0_17, U1_59} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                {values, ("al_str(" ++ A0_17 ++ ")"), U1_59};
-                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "int") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                    true -> {values, A0_18, U1_60} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                    {values, ("al_int(" ++ A0_18 ++ ")"), U1_60};
-                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "f64") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                        true -> A0Ast = al_car(Args),
-                                                                                                                                                                                                                                                                                                                        case (is_number(A0Ast) andalso
-                                                                                                                                                                                                                                                                                                                            (A0Ast >= -9223372036854775808) andalso
-                                                                                                                                                                                                                                                                                                                            (A0Ast =< 9223372036854775807)) of
-                                                                                                                                                                                                                                                                                                                            true -> {values, (al_str(A0Ast) ++ ".0"), U};
-                                                                                                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                                                                                                {values, A0_19, U1_61} = xar_erl_expr(A0Ast, Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                {values, ("al_f64(" ++ A0_19 ++ ")"), U1_61}
-                                                                                                                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "f64->int") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                            true -> {values, A0_20, U1_62} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                            {values, ("trunc(" ++ A0_20 ++ ")"), U1_62};
-                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "f64->str") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                true -> {values, A0_21, U1_63} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                {values, ("al_str(" ++ A0_21 ++ ")"), U1_63};
-                                                                                                                                                                                                                                                                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                    true -> {values, A0_22, U1_64} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                    {values, ("al_sym(" ++ A0_22 ++ ")"), U1_64};
-                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "string-downcase") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                        true -> {values, A0_23, U1_65} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                        {values, ("string:lowercase(" ++ A0_23 ++ ")"), U1_65};
-                                                                                                                                                                                                                                                                                                                                        false -> case (((Hn =:= "string-length") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "pvec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "map-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "length") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "slice-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "i64-vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "f64-vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "f32-vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "i32-vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "u8-vec-len") orelse
-                                                                                                                                                                                                                                                                                                                                                (Hn =:= "len")) andalso
-                                                                                                                                                                                                                                                                                                                                            (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                            true -> {values, A0_24, U1_66} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                            {values, ("al_len(" ++ A0_24 ++ ")"), U1_66};
-                                                                                                                                                                                                                                                                                                                                            false -> case (((Hn =:= "at") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "vec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "pvec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "char-code-at") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "byte") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "i64-vec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "f64-vec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "f32-vec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "i32-vec-ref") orelse
-                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "u8-vec-ref")) andalso
-                                                                                                                                                                                                                                                                                                                                                (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                true -> {values, V, U1_67} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                {values, I_1, U2_12} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_67), Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                {values, ("al_at(" ++ V ++ ", " ++ I_1 ++ ")"), U2_12};
-                                                                                                                                                                                                                                                                                                                                                false -> case (((Hn =:= "sub") orelse (Hn =:= "slice") orelse (Hn =:= "substring")) andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                                                                    true -> {values, Avals_18, U1_68} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                    {values, ("al_sub(" ++ string_join(Avals_18, ", ") ++ ")"), U1_68};
-                                                                                                                                                                                                                                                                                                                                                    false -> case (((Hn =:= "i64-vec-from-list") orelse
-                                                                                                                                                                                                                                                                                                                                                            (Hn =:= "f64-vec-from-list") orelse
-                                                                                                                                                                                                                                                                                                                                                            (Hn =:= "f32-vec-from-list") orelse
-                                                                                                                                                                                                                                                                                                                                                            (Hn =:= "i32-vec-from-list") orelse
-                                                                                                                                                                                                                                                                                                                                                            (Hn =:= "u8-vec-from-list")) andalso
-                                                                                                                                                                                                                                                                                                                                                        (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                        true -> {values, Xs_3, U1_69} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                        {values, ("al_vec(" ++ Xs_3 ++ ")"), U1_69};
-                                                                                                                                                                                                                                                                                                                                                        false -> case (((Hn =:= "i64-vec-make") orelse
-                                                                                                                                                                                                                                                                                                                                                                (Hn =:= "f32-vec-make") orelse
-                                                                                                                                                                                                                                                                                                                                                                (Hn =:= "i32-vec-make") orelse
-                                                                                                                                                                                                                                                                                                                                                                (Hn =:= "u8-vec-make")) andalso
-                                                                                                                                                                                                                                                                                                                                                            (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                            true -> {values, Cnt, U1_70} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                            {values, Fill, U2_13} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_70), Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                            {values, ("al_vec(lists:duplicate(" ++ Cnt ++ ", " ++ Fill ++ "))"), U2_13};
-                                                                                                                                                                                                                                                                                                                                                            false -> case (((Hn =:= "i64-vec-sum") orelse
-                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "f64-vec-sum") orelse
-                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "f32-vec-sum") orelse
-                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "i32-vec-sum") orelse
-                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "u8-vec-sum")) andalso
-                                                                                                                                                                                                                                                                                                                                                                (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                true -> {values, V_1, U1_71} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
-                                                                                                                                                                                                                                                                                                                                                                {values, ("al_vec_sum(" ++ V_1 ++ ")"), U1_71};
-                                                                                                                                                                                                                                                                                                                                                                false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
-                                                                                                                                                                                                                                                                                                                                                                    true -> {values, _Ak, _Bk, Vmem, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),
-                                                                                                                                                                                                                                                                                                                                                                    {values, Avals_19, U1_72} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                    Tag = xar_erl_adt_tag(Vmem, Kw),
-                                                                                                                                                                                                                                                                                                                                                                    case (Avals_19 =:= nil orelse Avals_19 =:= []) of
-                                                                                                                                                                                                                                                                                                                                                                        true -> {values, ("{" ++ Tag ++ "}"), U1_72};
-                                                                                                                                                                                                                                                                                                                                                                        false -> {values, ("{" ++ Tag ++ ", " ++ string_join(Avals_19, ", ") ++ "}"), U1_72}
-                                                                                                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                                                                                                    false -> Target = xar_erl_resolve_call_target(Hn, Env, Stbl),
-                                                                                                                                                                                                                                                                                                                                                                    Vk = xar_erl_lookup_var_macro(Hn, Env, Stbl),
-                                                                                                                                                                                                                                                                                                                                                                    {values, Avals_20, U1_73} = xar_erl_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                    Fvals = case (Vk =:= nil orelse Vk =:= []) of
-                                                                                                                                                                                                                                                                                                                                                                        true -> Avals_20;
-                                                                                                                                                                                                                                                                                                                                                                        false -> xar_erl_pack_var_args(Avals_20, Vk, nil)
-                                                                                                                                                                                                                                                                                                                                                                    end,
-                                                                                                                                                                                                                                                                                                                                                                    {values, xar_erl_fmt_delim((Target ++ "("), ")", Fvals, Lvl, 100), U1_73}
-                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                false -> case (N =:= 1) of
+                    true -> {values, A0, U1_18} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+                    case ((Hn =:= "-") orelse (Hn =:= "fx-") orelse (Hn =:= "f64-")) of
+                        true -> R = ("(-" ++ xar_wrap_recv(A0) ++ ")"),
+                        {values, case al_truthy(Wrap) of
+            true -> ("al_wrap(" ++ R ++ ")");
+            false -> R
+        end, U1_18};
+                        false -> {values, A0, U1_18}
+                    end;
+                    false -> case (al_truthy(xar_str_eq2(Hn, "fxshl", "fxshr")) andalso (N =:= 2)) of
+                        true -> {values, A0_1, U1_19} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+                        A1Ast = al_car(al_cdr(Args)),
+                        {values, A1, U2_3} = xar_erl_expr(A1Ast, xar_erl_env_with_used(Env, U1_19), Stbl, nil, 0),
+                        Rhs = case (is_number(A1Ast) andalso (A1Ast >= 0) andalso (A1Ast =< 63)) of
+                            true -> A1;
+                            false -> ("(" ++ A1 ++ " band 63)")
+                        end,
+                        R_1 = ("(" ++ A0_1 ++ " " ++ Op ++ " " ++ Rhs ++ ")"),
+                        {values, case al_truthy(Wrap) of
+            true -> ("al_wrap(" ++ R_1 ++ ")");
+            false -> R_1
+        end, U2_3};
+                        false -> {values, Avals_7, U1_20} = xar_erl_expr_list(Args, Env, Stbl, nil),
+                        R_2 = xar_erl_fold_bin(Op, al_cdr(Avals_7), al_car(Avals_7)),
+                        {values, case al_truthy(Wrap) of
+            true -> ("al_wrap(" ++ R_2 ++ ")");
+            false -> R_2
+        end, U1_20}
                     end
                 end
             end
-        end
-    end.
+        end),
+        ((not al_null(xar_erl_cmp_op(Hn))))(begin
+            Op_1 = xar_erl_cmp_op(Hn),
+            case (N < 2) of
+                true -> {values, "true", U};
+                false ->
+                    {values, Avals_8, U1_21} = xar_erl_expr_list(Args, Env, Stbl, nil),
+                    {values, xar_erl_fold_cmp(Op_1, Avals_8, nil), U1_21}
+            end
+        end),
+        (((Hn =:= "null") andalso (N =:= 1)))(begin
+            {values, A0_2, U1_22} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            case al_truthy(xar_atom_expr_p(al_car(Args))) of
+                true -> {values, ("(" ++ A0_2 ++ " =:= nil orelse " ++ A0_2 ++ " =:= [])"), U1_22};
+                false -> {values, ("al_null(" ++ A0_2 ++ ")"), U1_22}
+            end
+        end),
+        (((Hn =:= "pairp") andalso (N =:= 1)))(begin
+            {values, A0_3, U1_23} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            case al_truthy(xar_atom_expr_p(al_car(Args))) of
+                true -> {values, ("(is_list(" ++ A0_3 ++ ") andalso " ++ A0_3 ++ " =/= [])"), U1_23};
+                false -> {values, ("al_pairp(" ++ A0_3 ++ ")"), U1_23}
+            end
+        end),
+        ("is_number")(1, "numberp"),
+        ("is_float")(1, "f64p"),
+        ("is_atom")(1, "symbolp"),
+        ("is_list")(1, "stringp"),
+        ("is_map")(1, "mapp"),
+        ("is_pid")(1, "pidp"),
+        ("al_vecp")(1, "pvecp"),
+        ((((Hn =:= "vecp") orelse
+                (Hn =:= "i64-vecp") orelse
+                (Hn =:= "f64-vecp") orelse
+                (Hn =:= "f32-vecp") orelse
+                (Hn =:= "i32-vecp") orelse
+                (Hn =:= "u8-vecp")) andalso
+            (N =:= 1)))(begin
+            {values, A0_4, U1_24} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            case al_truthy(xar_atom_expr_p(al_car(Args))) of
+                true -> {values, ("(is_tuple(" ++ A0_4 ++ ") andalso element(1, " ++ A0_4 ++ ") =:= al_vec)"), U1_24};
+                false -> {values, ("al_vecp(" ++ A0_4 ++ ")"), U1_24}
+            end
+        end),
+        (((Hn =:= "cons") andalso (N =:= 2)))(begin
+            {values, H, U1_25} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            TlAst = al_car(al_cdr(Args)),
+            case ((TlAst =:= nil orelse TlAst =:= []) orelse
+                ((is_list(TlAst) andalso TlAst =/= []) andalso
+                    is_atom(al_car(TlAst)) andalso
+                    (al_car(TlAst) =:= quote) andalso
+                    al_null(al_car(al_cdr(TlAst))))) of
+                true -> {values, ("[" ++ H ++ "]"), U1_25};
+                false -> case ((is_list(TlAst) andalso TlAst =/= []) andalso
+                    is_atom(al_car(TlAst)) andalso
+                    al_truthy(xar_str_eq2(al_str(al_car(TlAst)), "list", "cons"))) of
+                    true -> {values, Tl, U2_4} = xar_erl_expr(TlAst, xar_erl_env_with_used(Env, U1_25), Stbl, nil, 0),
+                    {values, ("[" ++ H ++ " | " ++ Tl ++ "]"), U2_4};
+                    false -> {values, Tl_1, U2_5} = xar_erl_expr(TlAst, xar_erl_env_with_used(Env, U1_25), Stbl, nil, 0),
+                    {values, ("al_cons(" ++ H ++ ", " ++ Tl_1 ++ ")"), U2_5}
+                end
+            end
+        end),
+        ("al_car")(1, "car"),
+        ("al_cdr")(1, "cdr"),
+        (("al_car(al_cdr(")("))"))(1, "cadr"),
+        (("al_cdr(al_cdr(")("))"))(1, "cddr"),
+        ((Hn =:= "list"))(begin
+            {values, Avals_9, U1_26} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            {values, xar_erl_fmt_delim("[", "]", Avals_9, Lvl, 100), U1_26}
+        end),
+        ((Hn =:= "vec"))(begin
+            {values, Avals_10, U1_27} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            {values, xar_erl_fmt_delim("al_vec([", "])", Avals_10, Lvl, 100), U1_27}
+        end),
+        ("al_nth")(2, "nth"),
+        ("lists:reverse")(1, "reverse"),
+        (((Hn =:= "append") andalso (N =:= 2)))(begin
+            {values, A, U1_28} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, B, U2_6} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_28), Stbl, nil, 0),
+            {values, ("(" ++ A ++ " ++ " ++ B ++ ")"), U2_6}
+        end),
+        (((Hn =:= "make-map") andalso (N =:= 0)))({values, "#{}", U}),
+        ((Hn =:= "map"))(case (Args =:= nil orelse Args =:= []) of
+            true -> {values, "#{}", U};
+            false ->
+                {values, Avals_11, U1_29} = xar_erl_expr_list(Args, Env, Stbl, nil),
+                {values, ("#{" ++ string_join(xar_erl_map_pairs(Avals_11, nil), ", ") ++ "}"), U1_29}
+        end),
+        (case al_truthy(xar_str_eq2(Hn, "map-get", "get")) of true -> (N =:= 2); false -> nil end)(begin
+            {values, M_1, U1_30} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, K, U2_7} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_30), Stbl, nil, 0),
+            {values, ("maps:get(" ++ K ++ ", " ++ M_1 ++ ", nil)"), U2_7}
+        end),
+        ("al_map_get_or")(3, "map-get-or", "get-or"),
+        ("al_vec_get_or")(3, "vec-get-or", "pvec-get-or"),
+        ("al_list_head_or")(2, "list-head-or"),
+        ("al_try_parse_lisp")(1, "try-parse-lisp"),
+        (case al_truthy(xar_str_eq2(Hn, "map-has", "has")) of true -> (N =:= 2); false -> nil end)(begin
+            {values, M_2, U1_31} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, K_1, U2_8} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_31), Stbl, nil, 0),
+            {values, ("maps:is_key(" ++ K_1 ++ ", " ++ M_2 ++ ")"), U2_8}
+        end),
+        (((Hn =:= "map-put") andalso (N =:= 3)))(begin
+            {values, Avals_12, U1_32} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            {values, ("maps:put(" ++ al_car(al_cdr(Avals_12)) ++ ", " ++ al_car(al_cdr(al_cdr(Avals_12))) ++ ", " ++ al_car(Avals_12) ++ ")"), U1_32}
+        end),
+        ("al_put")(3, "put"),
+        (case al_truthy(xar_str_eq2(Hn, "map-del", "del")) of true -> (N =:= 2); false -> nil end)(begin
+            {values, M_3, U1_33} = xar_erl_expr(al_car(Args), Env, Stbl, nil, 0),
+            {values, K_2, U2_9} = xar_erl_expr(al_car(al_cdr(Args)), xar_erl_env_with_used(Env, U1_33), Stbl, nil, 0),
+            {values, ("maps:remove(" ++ K_2 ++ ", " ++ M_3 ++ ")"), U2_9}
+        end),
+        ("maps:keys")(1, "map-keys"),
+        (xar_str_eq2(Hn, "string-append", "cat"))(begin
+            {values, Avals_13, U1_34} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            case (Avals_13 =:= nil orelse Avals_13 =:= []) of
+                true -> {values, "\"\"", U1_34};
+                false -> case al_null(al_cdr(Avals_13)) of
+                    true -> {values, al_car(Avals_13), U1_34};
+                    false -> {values, ("(" ++ string_join(Avals_13, " ++ ") ++ ")"), U1_34}
+                end
+            end
+        end),
+        ("al_str")(1, "str"),
+        ("al_int")(1, "int"),
+        (((Hn =:= "f64") andalso (N =:= 1)))(begin
+            A0Ast = al_car(Args),
+            case (is_number(A0Ast) andalso
+                (A0Ast >= -9223372036854775808) andalso
+                (A0Ast =< 9223372036854775807)) of
+                true -> {values, (al_str(A0Ast) ++ ".0"), U};
+                false ->
+                    {values, A0_5, U1_35} = xar_erl_expr(A0Ast, Env, Stbl, nil, 0),
+                    {values, ("al_f64(" ++ A0_5 ++ ")"), U1_35}
+            end
+        end),
+        ("trunc")(1, "f64->int"),
+        ("al_str")(1, "f64->str"),
+        ("al_sym")(1, "string-to-symbol", "sym"),
+        ("string:lowercase")(1, "string-downcase"),
+        ("al_len")(1, "string-length", "vec-len", "pvec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"),
+        ("al_at")(2, "at", "vec-ref", "pvec-ref", "char-code-at", "byte", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"),
+        ("al_sub")(3, "sub", "slice", "substring"),
+        ("al_vec")(1, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"),
+        (("al_vec(lists:duplicate(")("))"))(2, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"),
+        ("al_vec_sum")(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+        (xar_adt_ctor_head_p(Hn, Env, Stbl))(begin
+            {values, _Ak, _Bk, Vmem, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),
+            {values, Avals_14, U1_36} = xar_erl_expr_list(Args, Env, Stbl, nil),
+            Tag = xar_erl_adt_tag(Vmem, Kw),
+            case (Avals_14 =:= nil orelse Avals_14 =:= []) of
+                true -> {values, ("{" ++ Tag ++ "}"), U1_36};
+                false -> {values, ("{" ++ Tag ++ ", " ++ string_join(Avals_14, ", ") ++ "}"), U1_36}
+            end
+        end),
+        t(
+            begin
+                Target = xar_erl_resolve_call_target(Hn, Env, Stbl),
+                Vk = xar_erl_lookup_var_macro(Hn, Env, Stbl),
+                {values, Avals_15, U1_37} = xar_erl_expr_list(Args, Env, Stbl, nil),
+                Fvals = case (Vk =:= nil orelse Vk =:= []) of
+                    true -> Avals_15;
+                    false -> xar_erl_pack_var_args(Avals_15, Vk, nil)
+                end,
+                {values, xar_erl_fmt_delim((Target ++ "("), ")", Fvals, Lvl, 100), U1_37}
+            end
+        )
+    ).
 
 %% Render `requires` or `ensures` contract predicates as indented `al_assert(..., kind)` Erlang expressions.
 xar_erl_render_asserts(Exprs, Kind, Env, Stbl, Acc) ->
@@ -4805,109 +4628,43 @@ xar_erl_render_helpers(Body) ->
     case al_null(maps:keys(Used)) of
         true -> "";
         false ->
-            ("%% Alien semantics helpers\n\n" ++ case maps:is_key("al_truthy", Used) of
-    true -> ("al_truthy(nil) -> false;\n" ++ "al_truthy(false) -> false;\n" ++ "al_truthy(_) -> true.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_assert", Used) of
-    true -> ("al_assert(Cond, Kind) ->\n" ++ "    case al_truthy(Cond) of\n" ++ "        true -> ok;\n" ++ "        false -> erlang:error({contract_failed, Kind})\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_div", Used) of
-    true -> ("al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n" ++ "    Q = A div B,\n" ++ "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n" ++ "        true -> Q - 1;\n" ++ "        false -> Q\n" ++ "    end;\n" ++ "al_div(A, B) when is_float(A), is_float(B) ->\n" ++ "    A / B.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_mod", Used) of
-    true -> ("al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n" ++ "    M = A rem B,\n" ++ "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n" ++ "        true -> M + B;\n" ++ "        false -> M\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_wrap", Used) of
-    true -> ("al_wrap(X) when is_integer(X) ->\n" ++ "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_equal", Used) of
-    true -> "al_equal(A, B) -> A =:= B.\n\n";
-    false -> ""
-end ++ case maps:is_key("al_eq", Used) of
-    true -> "al_eq(A, B) -> A =:= B.\n\n";
-    false -> ""
-end ++ case maps:is_key("al_vec", Used) of
-    true -> "al_vec(Xs) -> {al_vec, Xs}.\n\n";
-    false -> ""
-end ++ case maps:is_key("al_at", Used) of
-    true -> ("al_at(nil, _) -> nil;\n" ++ "al_at({al_vec, L}, I) ->\n" ++ "    Len = length(L),\n" ++ "    K = case I < 0 of true -> Len + I; false -> I end,\n" ++ "    lists:nth(K + 1, L);\n" ++ "al_at(L, I) when is_list(L) ->\n" ++ "    Len = length(L),\n" ++ "    K = case I < 0 of true -> Len + I; false -> I end,\n" ++ "    lists:nth(K + 1, L).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_map_get_or", Used) of
-    true -> ("al_map_get_or(M, K, D) when is_map(M) ->\n" ++ "    case maps:find(K, M) of\n" ++ "        {ok, V} -> V;\n" ++ "        error -> D\n" ++ "    end;\n" ++ "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_vec_get_or", Used) of
-    true -> ("al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n" ++ "    Len = length(L),\n" ++ "    K = case I < 0 of true -> Len + I; false -> I end,\n" ++ "    case K >= 0 andalso K < Len of\n" ++ "        true -> lists:nth(K + 1, L);\n" ++ "        false -> D\n" ++ "    end;\n" ++ "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_list_head_or", Used) of
-    true -> ("al_list_head_or(nil, D) -> D;\n" ++ "al_list_head_or([], D) -> D;\n" ++ "al_list_head_or([H | _], _) -> H;\n" ++ "al_list_head_or(_, _) -> erlang:error(badarg).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_try_parse_lisp", Used) of
-    true -> ("al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n" ++ "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_put", Used) of
-    true -> ("al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n" ++ "al_put({al_vec, L}, I, V) ->\n" ++ "    Len = length(L),\n" ++ "    K = case I < 0 of true -> Len + I; false -> I end,\n" ++ "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n" ++ "    {al_vec, Prefix ++ [V | Suffix]}.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_len", Used) of
-    true -> ("al_len(nil) -> 0;\n" ++ "al_len({al_vec, L}) -> length(L);\n" ++ "al_len(M) when is_map(M) -> map_size(M);\n" ++ "al_len(L) when is_list(L) -> length(L);\n" ++ "al_len(B) when is_binary(B) -> byte_size(B).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_sub", Used) of
-    true -> ("al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n" ++ "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_nth", Used) of
-    true -> ("al_nth(I, L) when is_list(L), I >= 0 ->\n" ++ "    case I < length(L) of\n" ++ "        true -> lists:nth(I + 1, L);\n" ++ "        false -> nil\n" ++ "    end;\n" ++ "al_nth(_, _) -> nil.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_cons", Used) of
-    true -> ("al_cons(H, nil) -> [H];\n" ++ "al_cons(H, T) -> [H | T].\n\n");
-    false -> ""
-end ++ case maps:is_key("al_car", Used) of
-    true -> ("al_car([H | _]) -> H;\n" ++ "al_car(_) -> nil.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_cdr", Used) of
-    true -> ("al_cdr([_ | T]) -> T;\n" ++ "al_cdr(_) -> nil.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_str", Used) of
-    true -> ("al_str(X) when is_integer(X) -> integer_to_list(X);\n" ++ "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n" ++ "al_str(X) when is_atom(X) -> atom_to_list(X);\n" ++ "al_str(X) when is_list(X) -> X;\n" ++ "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_int", Used) of
-    true -> ("al_int(X) when is_integer(X) -> X;\n" ++ "al_int(X) when is_float(X) -> trunc(X);\n" ++ "al_int(S) when is_list(S) ->\n" ++ "    case string:to_integer(string:trim(S, leading)) of\n" ++ "        {N, _} when is_integer(N) -> N;\n" ++ "        _ -> 0\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_f64", Used) of
-    true -> ("al_f64(X) when is_float(X) -> X;\n" ++ "al_f64(X) when is_integer(X) ->\n" ++ "    try float(X)\n" ++ "    catch\n" ++ "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n" ++ "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n" ++ "    end;\n" ++ "al_f64(S) when is_list(S) ->\n" ++ "    case string:to_float(S) of\n" ++ "        {F, _} when is_float(F) -> F;\n" ++ "        _ -> al_f64(al_int(S))\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_sym", Used) of
-    true -> ("al_sym(S) when is_list(S) -> list_to_atom(S);\n" ++ "al_sym(A) when is_atom(A) -> A.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_vec_sum", Used) of
-    true -> ("al_vec_sum({al_vec, L}) -> lists:sum(L);\n" ++ "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n");
-    false -> ""
-end ++ case maps:is_key("al_apply", Used) of
-    true -> "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n";
-    false -> ""
-end ++ case maps:is_key("al_future", Used) of
-    true -> ("al_future(Thunk) ->\n" ++ "    Ref = make_ref(),\n" ++ "    Parent = self(),\n" ++ "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n" ++ "    {al_future, Ref}.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_force", Used) of
-    true -> ("al_force({al_future, Ref}) ->\n" ++ "    receive {Ref, Val} -> Val end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_try", Used) of
-    true -> ("al_try(Thunk) ->\n" ++ "    try {al_vec, [ok, Thunk()]}\n" ++ "    catch _:Reason -> {al_vec, [err, Reason]}\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_while", Used) of
-    true -> ("al_while(Cond, Body) ->\n" ++ "    case Cond() of\n" ++ "        true -> Body(), al_while(Cond, Body);\n" ++ "        false -> nil\n" ++ "    end.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_pairp", Used) of
-    true -> ("al_pairp([_ | _]) -> true;\n" ++ "al_pairp(_) -> false.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_null", Used) of
-    true -> ("al_null(nil) -> true;\n" ++ "al_null([]) -> true;\n" ++ "al_null(_) -> false.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_vecp", Used) of
-    true -> ("al_vecp({al_vec, _}) -> true;\n" ++ "al_vecp(_) -> false.\n\n");
-    false -> ""
-end ++ case maps:is_key("al_futurep", Used) of
-    true -> ("al_futurep({al_future, _}) -> true;\n" ++ "al_futurep(_) -> false.\n\n");
-    false -> ""
-end)
+            ("%% Alien semantics helpers\n\n" ++ xar_cge_m_prelude(
+    Used,
+    ("al_truthy")("al_truthy(nil) -> false;\n", "al_truthy(false) -> false;\n", "al_truthy(_) -> true.\n\n"),
+    ("al_assert")("al_assert(Cond, Kind) ->\n", "    case al_truthy(Cond) of\n", "        true -> ok;\n", "        false -> erlang:error({contract_failed, Kind})\n", "    end.\n\n"),
+    ("al_div")("al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    Q = A div B,\n", "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n", "        true -> Q - 1;\n", "        false -> Q\n", "    end;\n", "al_div(A, B) when is_float(A), is_float(B) ->\n", "    A / B.\n\n"),
+    ("al_mod")("al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    M = A rem B,\n", "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n", "        true -> M + B;\n", "        false -> M\n", "    end.\n\n"),
+    ("al_wrap")("al_wrap(X) when is_integer(X) ->\n", "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n"),
+    ("al_equal")("al_equal(A, B) -> A =:= B.\n\n"),
+    ("al_eq")("al_eq(A, B) -> A =:= B.\n\n"),
+    ("al_vec")("al_vec(Xs) -> {al_vec, Xs}.\n\n"),
+    ("al_at")("al_at(nil, _) -> nil;\n", "al_at({al_vec, L}, I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L);\n", "al_at(L, I) when is_list(L) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L).\n\n"),
+    ("al_map_get_or")("al_map_get_or(M, K, D) when is_map(M) ->\n", "    case maps:find(K, M) of\n", "        {ok, V} -> V;\n", "        error -> D\n", "    end;\n", "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n"),
+    ("al_vec_get_or")("al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    case K >= 0 andalso K < Len of\n", "        true -> lists:nth(K + 1, L);\n", "        false -> D\n", "    end;\n", "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n"),
+    ("al_list_head_or")("al_list_head_or(nil, D) -> D;\n", "al_list_head_or([], D) -> D;\n", "al_list_head_or([H | _], _) -> H;\n", "al_list_head_or(_, _) -> erlang:error(badarg).\n\n"),
+    ("al_try_parse_lisp")("al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n", "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n"),
+    ("al_put")("al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n", "al_put({al_vec, L}, I, V) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n", "    {al_vec, Prefix ++ [V | Suffix]}.\n\n"),
+    ("al_len")("al_len(nil) -> 0;\n", "al_len({al_vec, L}) -> length(L);\n", "al_len(M) when is_map(M) -> map_size(M);\n", "al_len(L) when is_list(L) -> length(L);\n", "al_len(B) when is_binary(B) -> byte_size(B).\n\n"),
+    ("al_sub")("al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n", "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n"),
+    ("al_nth")("al_nth(I, L) when is_list(L), I >= 0 ->\n", "    case I < length(L) of\n", "        true -> lists:nth(I + 1, L);\n", "        false -> nil\n", "    end;\n", "al_nth(_, _) -> nil.\n\n"),
+    ("al_cons")("al_cons(H, nil) -> [H];\n", "al_cons(H, T) -> [H | T].\n\n"),
+    ("al_car")("al_car([H | _]) -> H;\n", "al_car(_) -> nil.\n\n"),
+    ("al_cdr")("al_cdr([_ | T]) -> T;\n", "al_cdr(_) -> nil.\n\n"),
+    ("al_str")("al_str(X) when is_integer(X) -> integer_to_list(X);\n", "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n", "al_str(X) when is_atom(X) -> atom_to_list(X);\n", "al_str(X) when is_list(X) -> X;\n", "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n"),
+    ("al_int")("al_int(X) when is_integer(X) -> X;\n", "al_int(X) when is_float(X) -> trunc(X);\n", "al_int(S) when is_list(S) ->\n", "    case string:to_integer(string:trim(S, leading)) of\n", "        {N, _} when is_integer(N) -> N;\n", "        _ -> 0\n", "    end.\n\n"),
+    ("al_f64")("al_f64(X) when is_float(X) -> X;\n", "al_f64(X) when is_integer(X) ->\n", "    try float(X)\n", "    catch\n", "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n", "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n", "    end;\n", "al_f64(S) when is_list(S) ->\n", "    case string:to_float(S) of\n", "        {F, _} when is_float(F) -> F;\n", "        _ -> al_f64(al_int(S))\n", "    end.\n\n"),
+    ("al_sym")("al_sym(S) when is_list(S) -> list_to_atom(S);\n", "al_sym(A) when is_atom(A) -> A.\n\n"),
+    ("al_vec_sum")("al_vec_sum({al_vec, L}) -> lists:sum(L);\n", "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n"),
+    ("al_apply")("al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n"),
+    ("al_future")("al_future(Thunk) ->\n", "    Ref = make_ref(),\n", "    Parent = self(),\n", "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n", "    {al_future, Ref}.\n\n"),
+    ("al_force")("al_force({al_future, Ref}) ->\n", "    receive {Ref, Val} -> Val end.\n\n"),
+    ("al_try")("al_try(Thunk) ->\n", "    try {al_vec, [ok, Thunk()]}\n", "    catch _:Reason -> {al_vec, [err, Reason]}\n", "    end.\n\n"),
+    ("al_while")("al_while(Cond, Body) ->\n", "    case Cond() of\n", "        true -> Body(), al_while(Cond, Body);\n", "        false -> nil\n", "    end.\n\n"),
+    ("al_pairp")("al_pairp([_ | _]) -> true;\n", "al_pairp(_) -> false.\n\n"),
+    ("al_null")("al_null(nil) -> true;\n", "al_null([]) -> true;\n", "al_null(_) -> false.\n\n"),
+    ("al_vecp")("al_vecp({al_vec, _}) -> true;\n", "al_vecp(_) -> false.\n\n"),
+    ("al_futurep")("al_futurep({al_future, _}) -> true;\n", "al_futurep(_) -> false.\n\n")
+))
     end.
 
 %% Render the parameter types of a trait method header for an Erlang callback comment.

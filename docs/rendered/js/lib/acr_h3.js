@@ -692,17 +692,23 @@ function acr_h3__settingsValid(s, off, seen) {
   }
 }
 
+/** Bind adjacent QUIC varint results without attempting the second read when the first fails. */
+// macro
+function acr_h3__withVlqPair(names, s, off, ...body) {
+  const fst = head(names);
+  const snd = head(tail(names));
+  return [sym("let*"), [[fst, [sym("q/quic-vlq-decode"), s, off]], [snd, [sym("if"), [sym("null"), fst], null, [sym("q/quic-vlq-decode"), s, [sym("cdr"), fst]]]]], ...body];
+}
+
 /** Decode the pairs of a validated SETTINGS payload. */
 // local
 /** @param {string} s @param {bigint} off @param {readonly [bigint, bigint][]} acc @returns {readonly [bigint, bigint][]} */
 function acr_h3__decSettings(s, off, acc) {
-  const k = q.quicVlqDecode(s, off);
-  const v = ((k === null) ? null : q.quicVlqDecode(s, tail(k)));
-  if (((k === null) || (v === null))) {
-    return reverse(acc);
-  } else {
-    return acr_h3__decSettings(s, tail(v), cons(cons(head(k), head(v)), acc));
-  }
+  return acr_h3__withVlqPair(k(v), s, off, (
+    ((k === null) || (v === null))
+      ? reverse(acc)
+      : acr_h3__decSettings(s, tail(v), cons(cons(head(k), head(v)), acc))
+  ));
 }
 
 /** Decode a payload that must be exactly one varint. */
@@ -783,24 +789,24 @@ function acr_h3__frameStatus(s, off) {
 // local
 /** @param {string} s @param {bigint} off @returns {([AcrH3__H3Frame, bigint] | null)} */
 function acr_h3__frameAt(s, off) {
-  const t1 = q.quicVlqDecode(s, off);
-  const l1 = ((t1 === null) ? null : q.quicVlqDecode(s, tail(t1)));
-  if (((t1 === null) || (l1 === null))) {
-    return null;
-  } else {
-    const p0 = tail(l1);
-    const n = head(l1);
-    const f = (
-      ((n < 0n) || (n > al_wrap((al_len(s) - p0))))
-        ? null
-        : acr_h3__makeFrame(head(t1), al_sub(s, p0, al_wrap((p0 + n))))
-    );
-    if ((f === null)) {
-      return null;
-    } else {
-      return cons(f, al_wrap((p0 + n)));
-    }
-  }
+  return acr_h3__withVlqPair(t1(l1), s, off, (
+    ((t1 === null) || (l1 === null))
+      ? null
+      : (() => {
+        const p0 = tail(l1);
+        const n = head(l1);
+        const f = (
+          ((n < 0n) || (n > al_wrap((al_len(s) - p0))))
+            ? null
+            : acr_h3__makeFrame(head(t1), al_sub(s, p0, al_wrap((p0 + n))))
+        );
+        if ((f === null)) {
+          return null;
+        } else {
+          return cons(f, al_wrap((p0 + n)));
+        }
+      })()
+  ));
 }
 
 /** Decode every frame in a complete buffer. */
@@ -1624,29 +1630,29 @@ function acr_h3__requestFrameCode(s, off, fromServer) {
   if ((off >= al_len(s))) {
     return 0n;
   } else {
-    const t1 = q.quicVlqDecode(s, off);
-    const l1 = ((t1 === null) ? null : q.quicVlqDecode(s, tail(t1)));
-    const ft = ((t1 === null) ? -1n : head(t1));
-    if (((ft === 2n) ||
-      (ft === 3n) ||
-      (ft === 4n) ||
-      (ft === 6n) ||
-      (ft === 7n) ||
-      (ft === 8n) ||
-      (ft === 9n) ||
-      (ft === 13n))) {
-      return 261n;
-    } else if ((ft === 5n)) {
-      if (al_truthy(fromServer)) {
-        return 264n;
-      } else {
+    return acr_h3__withVlqPair(t1(l1), s, off, (() => {
+      const ft = ((t1 === null) ? -1n : head(t1));
+      if (((ft === 2n) ||
+        (ft === 3n) ||
+        (ft === 4n) ||
+        (ft === 6n) ||
+        (ft === 7n) ||
+        (ft === 8n) ||
+        (ft === 9n) ||
+        (ft === 13n))) {
         return 261n;
+      } else if ((ft === 5n)) {
+        if (al_truthy(fromServer)) {
+          return 264n;
+        } else {
+          return 261n;
+        }
+      } else if (((l1 === null) || (head(l1) > al_wrap((al_len(s) - tail(l1)))))) {
+        return 262n;
+      } else {
+        return acr_h3__requestFrameCode(s, al_wrap((tail(l1) + head(l1))), fromServer);
       }
-    } else if (((l1 === null) || (head(l1) > al_wrap((al_len(s) - tail(l1)))))) {
-      return 262n;
-    } else {
-      return acr_h3__requestFrameCode(s, al_wrap((tail(l1) + head(l1))), fromServer);
-    }
+    })());
   }
 }
 
@@ -1728,13 +1734,7 @@ function acr_h3__badCtlCode(buf, got) {
 // local
 /** @param {string} buf @returns {bigint} */
 function acr_h3__declaredLen(buf) {
-  const t1 = q.quicVlqDecode(buf, 0n);
-  const l1 = ((t1 === null) ? null : q.quicVlqDecode(buf, tail(t1)));
-  if ((l1 === null)) {
-    return -1n;
-  } else {
-    return head(l1);
-  }
+  return acr_h3__withVlqPair(t1(l1), buf, 0n, ((l1 === null) ? -1n : head(l1)));
 }
 
 /**

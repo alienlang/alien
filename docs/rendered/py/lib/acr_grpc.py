@@ -500,15 +500,28 @@ def acr_grpc__ms_until(deadline: int, now: int) -> int:
     else:
         return acr_grpc__ceil_div(al_wrap((deadline - now)), 1000000)
 
+# Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
+# macro
+def acr_grpc__grpc_be_bytes(value, width):
+    octets = (lambda self, i, acc: (
+        acc
+        if al_num_eq(i, width)
+        else (
+            lambda v:
+                self(self, (i + 1), cons([sym("bytes-byte"), [sym("fxand"), v, 255]], acc))
+        )((value if al_num_eq(i, 0) else [sym("fxshr"), value, (i * 8)]))
+    ))
+    return cons(sym("cat"), octets(octets, 0, None))
+
 # Encode v as 4 big-endian bytes.
 # local
 def acr_grpc__u32_be(v: int) -> str:
-    return (bytes_byte(((v >> 24) & 255)) + bytes_byte(((v >> 16) & 255)) + bytes_byte(((v >> 8) & 255)) + bytes_byte((v & 255)))
+    return acr_grpc__grpc_be_bytes(v, 4)
 
 # Encode v as 2 big-endian bytes.
 # local
 def acr_grpc__u16_be(v: int) -> str:
-    return (bytes_byte(((v >> 8) & 255)) + bytes_byte((v & 255)))
+    return acr_grpc__grpc_be_bytes(v, 2)
 
 # Read a big-endian 16-bit integer at off.
 # local
@@ -3601,6 +3614,11 @@ def acr_grpc__parse_status(s: str) -> int:
         else:
             return v
 
+# Build a failed response for paths that have neither messages nor response metadata.
+# macro
+def acr_grpc__grpc_stream_error(code, detail):
+    return [sym("make-grpcstreamresponse"), code, detail, None, [sym("map")], [sym("map")]]
+
 # Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
 # fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
 # local
@@ -3655,26 +3673,14 @@ def acr_grpc__interpret(res: h2.H2result) -> AcrGrpc__GrpcStreamResponse:
             else:
                 return None
     elif False:
-        return acr_grpc__make_grpcstreamresponse(
-            (1 if al_num_eq(code, 8) else (14 if al_num_eq(code, 7) else 13)),
-            ("stream reset (HTTP/2 error " + str(code) + ")"),
-            None,
-            {},
-            {}
-        )
+        return acr_grpc__grpc_stream_error((1 if al_num_eq(code, 8) else (14 if al_num_eq(code, 7) else 13)), ("stream reset (HTTP/2 error " + str(code) + ")"))
     elif False:
-        return acr_grpc__make_grpcstreamresponse(
-            14,
-            ("connection GOAWAY (HTTP/2 error " + str(code) + ")"),
-            None,
-            {},
-            {}
-        )
+        return acr_grpc__grpc_stream_error(14, ("connection GOAWAY (HTTP/2 error " + str(code) + ")"))
     elif False:
         if al_equal(detail, "request timeout"):
-            return acr_grpc__make_grpcstreamresponse(4, "deadline exceeded", None, {}, {})
+            return acr_grpc__grpc_stream_error(4, "deadline exceeded")
         else:
-            return acr_grpc__make_grpcstreamresponse(14, detail, None, {}, {})
+            return acr_grpc__grpc_stream_error(14, detail)
     else:
         return None
 
@@ -3817,7 +3823,7 @@ def acr_grpc__call_await(proxy: Pid[AcrGrpc__GrpcCallReply], until: int) -> h2.H
 # !caps: (!io !actors)
 def acr_grpc__grpc_call_raw(c: AcrGrpc__GrpcClient, path: str, body: str, md: dict[str, str], timeout_ms: int) -> AcrGrpc__GrpcStreamResponse:
     if (not al_truthy(acr_grpc__grpc_path_ok(path))):
-        return acr_grpc__make_grpcstreamresponse(3, "invalid grpc request path", None, {}, {})
+        return acr_grpc__grpc_stream_error(3, "invalid grpc request path")
     else:
         wait = (acr_grpc__imin(timeout_ms, 86400000) if (timeout_ms > 0) else 3600000)
         until = al_wrap((net.acr_monotonic_ns() + al_wrap((wait * 1000000))))
@@ -3841,7 +3847,7 @@ def acr_grpc__grpc_call_raw(c: AcrGrpc__GrpcClient, path: str, body: str, md: di
 def acr_grpc__grpc_call_stream(c: AcrGrpc__GrpcClient, service: str, method: str, req: str, md: dict[str, str], timeout_ms: int) -> AcrGrpc__GrpcStreamResponse:
     __xar_m = pb.grpc_encode_frame(None, req)
     if False:
-        return acr_grpc__make_grpcstreamresponse(8, e, None, {}, {})
+        return acr_grpc__grpc_stream_error(8, e)
     elif False:
         return acr_grpc__grpc_call_raw(c, ("/" + service + "/" + method), wire, md, timeout_ms)
     else:

@@ -160,6 +160,14 @@
   (def- bit-len ((v i64) (acc i64)) -> i64
     (if (fx= v 0) acc (bit-len (fxshr v 1) (fx+ acc 1))))
 
+  ;; Unsigned 16-bit little-endian value at offset p (caller checks bounds).
+  (def- le16 ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Little-endian 2-byte encoding of the low 16 bits of v.
+  (def- le16-str ((v i64)) -> str
+    (cat (bytes-byte v) (bytes-byte (fxshr v 8))))
+
   ;; Unsigned 32-bit little-endian value at offset p (caller checks bounds).
   (def- le32 ((s str) (p i64)) -> i64
     (bytes-u32-at s p))
@@ -365,13 +373,26 @@
   (def- inf-done ((pos i64) (bc i64) (pg u8-vec) (done (list str)) (olen i64)) -> InfRes
     (InfDone (bytes-concat (reverse (cons (page-str pg (fxand olen 4095)) done))) (fx- pos (fxshr bc 3))))
 
+  ;; Emit an inline bit-reader refill when bc <= 28, binding p1, b1, c1 around body.
+  (defmacro with-refill (src n pos bb bc p1 b1 c1 body)
+    (let ((k (sym "__rk")))
+      (list 'let*
+        (list (list k (list 'if (list 'fx<= bc 28) (list 'fill-n pos n) 0))
+              (list b1 (list 'if (list 'fx= k 0) bb (list 'fxor bb (list 'fxshl (list 'load-le src pos k) bc))))
+              (list p1 (list 'fx+ pos k))
+              (list c1 (list 'fx+ bc (list 'fxshl k 3))))
+        body)))
+
+  ;; Emit inline 10-bit fast-table Huffman lookup with canonical slow-path fallback.
+  (defmacro huff-dec10 (tab bb)
+    (let ((e0 (sym "__he0")))
+      (list 'let (list (list e0 (list 'i64-vec-ref tab (list 'fxand bb 1023))))
+        (list 'if (list 'fx> e0 0) e0 (list 'hd-slow tab 1024 bb 1 0 0 0)))))
+
   ;; Reads a block header (BFINAL, BTYPE) and dispatches to the stored, fixed or dynamic block decoder.
   (def- inf-block ((src str) (n i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx Ctx) (done (list str))
                    (olen i64) (lim i64)) -> InfRes
-    (let* ((k (if (fx<= bc 28) (fill-n pos n) 0))
-           (b1 (if (fx= k 0) bb (fxor bb (fxshl (load-le src pos k) bc))))
-           (p1 (fx+ pos k))
-           (c1 (fx+ bc (fxshl k 3))))
+    (with-refill src n pos bb bc p1 b1 c1
       (if (fx< c1 3)
         (InfFail (eof-msg))
         (let ((fin (fx= (fxand b1 1) 1))
@@ -392,8 +413,8 @@
     (let ((p (fx- pos (fxshr bc 3))))
       (if (fx> (fx+ p 4) n)
         (InfFail (eof-msg))
-        (let ((ln (fxor (byte src p) (fxshl (byte src (fx+ p 1)) 8)))
-              (nl (fxor (byte src (fx+ p 2)) (fxshl (byte src (fx+ p 3)) 8))))
+        (let ((ln (le16 src p))
+              (nl (le16 src (fx+ p 2))))
           (cond
             ((not (fx= ln (fxxor nl 65535))) (InfFail "deflate: invalid stored block lengths"))
             ((fx> (fx+ (fx+ p 4) ln) n) (InfFail (eof-msg)))
@@ -416,29 +437,25 @@
   ;; Decodes literal/length symbols of a Huffman block until end-of-block (the hot loop).
   (def- inf-codes ((src str) (n i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx Ctx) (done (list str))
                    (olen i64) (lim i64) (lt i64-vec) (dt i64-vec) (fin bool)) -> InfRes
-    (let* ((k (if (fx<= bc 28) (fill-n pos n) 0))
-           (b1 (if (fx= k 0) bb (fxor bb (fxshl (load-le src pos k) bc))))
-           (p1 (fx+ pos k))
-           (c1 (fx+ bc (fxshl k 3)))
-           (e0 (i64-vec-ref lt (fxand b1 1023)))
-           (e (if (fx> e0 0) e0 (hd-slow lt 1024 b1 1 0 0 0)))
-           (l (fxand e 15)))
-      (cond
-        ((fx< e 0) (InfFail "deflate: invalid literal/length code"))
-        ((fx> l c1) (InfFail (eof-msg)))
-        (t (let ((sym (fxshr e 4))
-                 (b2 (fxshr b1 l))
-                 (c2 (fx- c1 l)))
-             (cond
-               ((fx< sym 256)
-                (cond
-                  ((fx>= olen lim) (InfFail (limit-msg)))
-                  ((fx= (fxand olen 4095) 4095)
-                   (let ((s (page-str (u8-vec-set pg 4095 sym) 4096)))
-                     (inf-codes src n p1 b2 c2 (u8-vec-make 4096 0) (ring-put cx olen s) (cons s done) (fx+ olen 1) lim lt dt fin)))
-                  (t (inf-codes src n p1 b2 c2 (u8-vec-set pg (fxand olen 4095) sym) cx done (fx+ olen 1) lim lt dt fin))))
-               ((fx= sym 256) (if fin (inf-done p1 c2 pg done olen) (inf-block src n p1 b2 c2 pg cx done olen lim)))
-               (t (inf-match src n p1 b2 c2 pg cx done olen lim lt dt fin sym))))))))
+    (with-refill src n pos bb bc p1 b1 c1
+      (let* ((e (huff-dec10 lt b1))
+             (l (fxand e 15)))
+        (cond
+          ((fx< e 0) (InfFail "deflate: invalid literal/length code"))
+          ((fx> l c1) (InfFail (eof-msg)))
+          (t (let ((sym (fxshr e 4))
+                   (b2 (fxshr b1 l))
+                   (c2 (fx- c1 l)))
+               (cond
+                 ((fx< sym 256)
+                  (cond
+                    ((fx>= olen lim) (InfFail (limit-msg)))
+                    ((fx= (fxand olen 4095) 4095)
+                     (let ((s (page-str (u8-vec-set pg 4095 sym) 4096)))
+                       (inf-codes src n p1 b2 c2 (u8-vec-make 4096 0) (ring-put cx olen s) (cons s done) (fx+ olen 1) lim lt dt fin)))
+                    (t (inf-codes src n p1 b2 c2 (u8-vec-set pg (fxand olen 4095) sym) cx done (fx+ olen 1) lim lt dt fin))))
+                 ((fx= sym 256) (if fin (inf-done p1 c2 pg done olen) (inf-block src n p1 b2 c2 pg cx done olen lim)))
+                 (t (inf-match src n p1 b2 c2 pg cx done olen lim lt dt fin sym)))))))))
 
   ;; Decodes a back-reference (length extra bits, distance code and extra bits), validates it, and copies it,
   ;; retiring the page when the copy fills it.
@@ -450,50 +467,43 @@
              (le (vec-ref (len-extra) li)))
         (if (fx> le bc)
           (InfFail (eof-msg))
-          (let* ((ln (fx+ (vec-ref (len-base) li) (fxand bb (fx- (fxshl 1 le) 1))))
-                 (b1 (fxshr bb le))
-                 (c1 (fx- bc le))
-                 (k (if (fx<= c1 28) (fill-n pos n) 0))
-                 (b2 (if (fx= k 0) b1 (fxor b1 (fxshl (load-le src pos k) c1))))
-                 (p2 (fx+ pos k))
-                 (c2 (fx+ c1 (fxshl k 3)))
-                 (e0 (i64-vec-ref dt (fxand b2 1023)))
-                 (e (if (fx> e0 0) e0 (hd-slow dt 1024 b2 1 0 0 0)))
-                 (dl (fxand e 15))
-                 (ds (fxshr e 4)))
-            (cond
-              ((fx< e 0) (InfFail "deflate: invalid distance code"))
-              ((fx> dl c2) (InfFail (eof-msg)))
-              ((fx> ds 29) (InfFail "deflate: invalid distance code"))
-              (t (let* ((de (vec-ref (dist-extra) ds))
-                        (b3 (fxshr b2 dl))
-                        (c3 (fx- c2 dl)))
-                   (if (fx> de c3)
-                     (InfFail (eof-msg))
-                     (let ((dist (fx+ (vec-ref (dist-base) ds) (fxand b3 (fx- (fxshl 1 de) 1))))
-                           (b4 (fxshr b3 de))
-                           (c4 (fx- c3 de)))
-                       (cond
-                         ((fx> dist olen) (InfFail "deflate: invalid distance too far back"))
-                         ((fx> (fx+ olen ln) lim) (InfFail (limit-msg)))
-                         (t (let* ((po (fxand olen 4095))
-                                   (k1 (imin ln (fx- 4096 po)))
-                                   ((pg1 !u8-vec) (copy-pg pg (ctx-ring cx) (fx- olen po) olen (fx- olen dist) k1)))
-                              (if (fx< (fx+ po k1) 4096)
-                                (inf-codes src n p2 b4 c4 pg1 cx done (fx+ olen ln) lim lt dt fin)
-                                (let* ((s (page-str pg1 4096))
-                                       (h2 (ring-put cx olen s))
-                                       (o1 (fx+ olen k1)))
-                                  (inf-codes src n p2 b4 c4 (copy-pg (u8-vec-make 4096 0) (ctx-ring h2) o1 o1 (fx- o1 dist) (fx- ln k1))
-                                             h2 (cons s done) (fx+ olen ln) lim lt dt fin))))))))))))))))
+          (let ((ln (fx+ (vec-ref (len-base) li) (fxand bb (fx- (fxshl 1 le) 1))))
+                (b1 (fxshr bb le))
+                (c1 (fx- bc le)))
+            (with-refill src n pos b1 c1 p2 b2 c2
+              (let* ((e (huff-dec10 dt b2))
+                     (dl (fxand e 15))
+                     (ds (fxshr e 4)))
+                (cond
+                  ((fx< e 0) (InfFail "deflate: invalid distance code"))
+                  ((fx> dl c2) (InfFail (eof-msg)))
+                  ((fx> ds 29) (InfFail "deflate: invalid distance code"))
+                  (t (let* ((de (vec-ref (dist-extra) ds))
+                            (b3 (fxshr b2 dl))
+                            (c3 (fx- c2 dl)))
+                       (if (fx> de c3)
+                         (InfFail (eof-msg))
+                         (let ((dist (fx+ (vec-ref (dist-base) ds) (fxand b3 (fx- (fxshl 1 de) 1))))
+                               (b4 (fxshr b3 de))
+                               (c4 (fx- c3 de)))
+                           (cond
+                             ((fx> dist olen) (InfFail "deflate: invalid distance too far back"))
+                             ((fx> (fx+ olen ln) lim) (InfFail (limit-msg)))
+                             (t (let* ((po (fxand olen 4095))
+                                       (k1 (imin ln (fx- 4096 po)))
+                                       ((pg1 !u8-vec) (copy-pg pg (ctx-ring cx) (fx- olen po) olen (fx- olen dist) k1)))
+                                  (if (fx< (fx+ po k1) 4096)
+                                    (inf-codes src n p2 b4 c4 pg1 cx done (fx+ olen ln) lim lt dt fin)
+                                    (let* ((s (page-str pg1 4096))
+                                           (h2 (ring-put cx olen s))
+                                           (o1 (fx+ olen k1)))
+                                      (inf-codes src n p2 b4 c4 (copy-pg (u8-vec-make 4096 0) (ctx-ring h2) o1 o1 (fx- o1 dist) (fx- ln k1))
+                                                 h2 (cons s done) (fx+ olen ln) lim lt dt fin))))))))))))))))))
 
   ;; Reads HLIT, HDIST and HCLEN of a dynamic block header.
   (def- inf-dyn ((src str) (n i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx Ctx) (done (list str))
                  (olen i64) (lim i64) (fin bool)) -> InfRes
-    (let* ((k (if (fx<= bc 28) (fill-n pos n) 0))
-           (b1 (if (fx= k 0) bb (fxor bb (fxshl (load-le src pos k) bc))))
-           (p1 (fx+ pos k))
-           (c1 (fx+ bc (fxshl k 3))))
+    (with-refill src n pos bb bc p1 b1 c1
       (if (fx< c1 14)
         (InfFail (eof-msg))
         (let ((nlen (fx+ (fxand b1 31) 257))
@@ -510,10 +520,7 @@
       (match (hb-build cl 0 19 7 2)
         ((HErr m) (InfFail m))
         ((HOk ct) (inf-lens src n pos bb bc pg cx done olen lim fin nlen ndist ct (i64-vec-make (fx+ nlen ndist) 0) 0)))
-      (let* ((k (if (fx<= bc 28) (fill-n pos n) 0))
-             (b1 (if (fx= k 0) bb (fxor bb (fxshl (load-le src pos k) bc))))
-             (p1 (fx+ pos k))
-             (c1 (fx+ bc (fxshl k 3))))
+      (with-refill src n pos bb bc p1 b1 c1
         (if (fx< c1 3)
           (InfFail (eof-msg))
           (inf-cl src n p1 (fxshr b1 3) (fx- c1 3) pg cx done olen lim fin nlen ndist ncl (fx+ i 1)
@@ -528,27 +535,24 @@
                   (olen i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (ct i64-vec) (lens !i64-vec) (i i64)) -> InfRes
     (if (fx>= i (fx+ nlen ndist))
       (inf-tables src n pos bb bc pg cx done olen lim fin nlen ndist lens)
-      (let* ((k (if (fx<= bc 28) (fill-n pos n) 0))
-             (b1 (if (fx= k 0) bb (fxor bb (fxshl (load-le src pos k) bc))))
-             (p1 (fx+ pos k))
-             (c1 (fx+ bc (fxshl k 3)))
-             (e (hd-sym ct 127 b1))
-             (l (fxand e 15)))
-        (if (or (fx< e 0) (fx> l c1))
-          (InfFail (eof-msg))
-          (let ((sym (fxshr e 4))
-                (b2 (fxshr b1 l))
-                (c2 (fx- c1 l)))
-            (if (fx< sym 16)
-              (inf-lens src n p1 b2 c2 pg cx done olen lim fin nlen ndist ct (i64-vec-set lens i sym) (fx+ i 1))
-              (let* ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7)))
-                     (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
-                     (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i64-vec-ref lens (fx- i 1))))))
-                (cond
-                  ((fx> xb c2) (InfFail (eof-msg)))
-                  ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfFail "deflate: invalid code length repeat"))
-                  (t (inf-lens src n p1 (fxshr b2 xb) (fx- c2 xb) pg cx done olen lim fin nlen ndist ct
-                               (fill-lens lens i rep v) (fx+ i rep)))))))))))
+      (with-refill src n pos bb bc p1 b1 c1
+        (let* ((e (hd-sym ct 127 b1))
+               (l (fxand e 15)))
+          (if (or (fx< e 0) (fx> l c1))
+            (InfFail (eof-msg))
+            (let ((sym (fxshr e 4))
+                  (b2 (fxshr b1 l))
+                  (c2 (fx- c1 l)))
+              (if (fx< sym 16)
+                (inf-lens src n p1 b2 c2 pg cx done olen lim fin nlen ndist ct (i64-vec-set lens i sym) (fx+ i 1))
+                (let* ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7)))
+                       (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
+                       (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i64-vec-ref lens (fx- i 1))))))
+                  (cond
+                    ((fx> xb c2) (InfFail (eof-msg)))
+                    ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfFail "deflate: invalid code length repeat"))
+                    (t (inf-lens src n p1 (fxshr b2 xb) (fx- c2 xb) pg cx done olen lim fin nlen ndist ct
+                                 (fill-lens lens i rep v) (fx+ i rep))))))))))))
 
   ;; Builds the literal/length and distance decode tables of a dynamic block, then decodes its symbols.
   (def- inf-tables ((src str) (n i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx Ctx) (done (list str))
@@ -623,14 +627,14 @@
            (p1 (cond
                  ((fx= (fxand flg 4) 0) p0)
                  ((fx> (fx+ p0 2) n) -1)
-                 (t (fx+ (fx+ p0 2) (fxor (byte s p0) (fxshl (byte s (fx+ p0 1)) 8))))))
+                 (t (fx+ (fx+ p0 2) (le16 s p0)))))
            (p2 (cond ((fx< p1 0) -1) ((fx> p1 n) -1) ((fx= (fxand flg 8) 0) p1) (t (past-nul s p1))))
            (p3 (cond ((fx< p2 0) -1) ((fx= (fxand flg 16) 0) p2) (t (past-nul s p2)))))
       (cond
         ((fx< p3 0) (GzBad "gzip: truncated header"))
         ((fx= (fxand flg 2) 0) (GzAt p3))
         ((fx> (fx+ p3 2) n) (GzBad "gzip: truncated header"))
-        ((not (fx= (fxand (crc32 (sub s h p3)) 65535) (fxor (byte s p3) (fxshl (byte s (fx+ p3 1)) 8))))
+        ((not (fx= (fxand (crc32 (sub s h p3)) 65535) (le16 s p3)))
          (GzBad "gzip: header crc mismatch"))
         (t (GzAt (fx+ p3 2))))))
 
@@ -991,8 +995,7 @@
            (last (fx= e b))
            (ln (fx- e a))
            (w1 (bw-align (bw-put w (if (and fin last) 1 0) 3)))
-           (hd (bytes-concat (list (bytes-byte ln) (bytes-byte (fxshr ln 8)) (bytes-byte (fxxor ln 255))
-                                   (bytes-byte (fxxor (fxshr ln 8) 255)))))
+           (hd (cat (le16-str ln) (le16-str (fxxor ln 65535))))
            (w2 (make-bitw (cons (sub s a e) (cons hd (bitw-acc w1))) 0 0)))
       (if last w2 (emit-stored s e b w2 fin))))
 
@@ -1191,13 +1194,14 @@
            (h (bytes-concat
                 (list (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (bytes-byte flg) (le32-str (gzipopts-mtime o))
                       (bytes-byte (cond ((fx= lv 9) 2) ((fx= lv 1) 4) (t 0))) (bytes-byte 255)
-                      (if (fx> (len ex) 0) (cat (bytes-byte (len ex)) (bytes-byte (fxshr (len ex) 8)) ex) "")
+                      (if (fx> (len ex) 0) (cat (le16-str (len ex)) ex) "")
                       (if (fx> (len nm) 0) (cat nm (bytes-byte 0)) "")
                       (if (fx> (len cm) 0) (cat cm (bytes-byte 0)) "")))))
-      (if (gzipopts-hcrc o)
-        (let ((hc (crc32 h)))
-          (cat h (bytes-byte hc) (bytes-byte (fxshr hc 8))))
-        h)))
+      (if (gzipopts-hcrc o) (cat h (le16-str (crc32 h))) h)))
+
+  ;; Wraps data in a single-member gzip container at normalized level lv with validated header opts.
+  (def- gz-wrap ((data str) (lv i64) (opts GzipOpts)) -> str
+    (bytes-concat (list (gz-head lv opts) (deflate-compress-level data lv) (le32-str (crc32 data)) (le32-str (len data)))))
 
   ;; Compresses data to a single-member gzip stream with header fields from opts: (Err msg) when the name or
   ;; comment contains a NUL byte, the extra field exceeds 65535 bytes, or mtime is outside [0, 2^32).
@@ -1207,15 +1211,11 @@
       ((fx>= (bytes-find-byte (gzipopts-comment opts) 0 0) 0) (res/Err "gzip: comment contains a NUL byte"))
       ((fx> (len (gzipopts-extra opts)) 65535) (res/Err "gzip: extra field longer than 65535 bytes"))
       ((or (< (gzipopts-mtime opts) 0) (> (gzipopts-mtime opts) 4294967295)) (res/Err "gzip: mtime out of range"))
-      (t (let ((lv (norm-level level)))
-           (res/Ok (bytes-concat (list (gz-head lv opts) (deflate-compress-level data lv) (le32-str (crc32 data))
-                                       (le32-str (len data)))))))))
+      (t (res/Ok (gz-wrap data (norm-level level) opts)))))
 
   ;; Compresses data to a single-member gzip stream (no optional fields, MTIME 0, OS 255) at level 0..9.
   (def gzip-compress-level ((data str) (level i64)) -> str
-    (let ((lv (norm-level level)))
-      (bytes-concat (list (gz-head lv (make-gzipopts "" "" "" 0 nil)) (deflate-compress-level data lv) (le32-str (crc32 data))
-                          (le32-str (len data))))))
+    (gz-wrap data (norm-level level) (make-gzipopts "" "" "" 0 nil)))
 
   ;; Compresses data to a single-member gzip stream at the default level 6.
   (def gzip-compress ((data str)) -> str

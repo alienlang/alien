@@ -35,6 +35,12 @@
   (def- otp-demonitor ((ref i64)) -> bool !actors
     (__acr_rt_demonitor ref))
 
+  ;; Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
+  (defmacro recv-match-opt (neg-expr after-expr default-expr &rest clauses)
+    (list 'if (list 'fx< neg-expr 0)
+      (cons 'recv-match clauses)
+      (cons 'recv-match (append clauses (list (list (list ':after after-expr) default-expr))))))
+
   ;; ================================================================
   ;; 1. gen-server
   ;; ================================================================
@@ -87,16 +93,10 @@
   ;; Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
   (def- (gen-proxy-wait q r k) ((srv (pid (GenMsg q r k))) (ref i64) (mref i64)
                                 (timeout-ms i64)) -> (? (pair bool r)) (!io !actors)
-    (if (fx< timeout-ms 0)
-      (recv-match
-        ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
-        ((list 'exit p _) :when (equal p srv) nil)
-        ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) nil))
-      (recv-match
-        ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
-        ((list 'exit p _) :when (equal p srv) nil)
-        ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) nil)
-        ((:after timeout-ms) nil))))
+    (recv-match-opt timeout-ms timeout-ms nil
+      ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
+      ((list 'exit p _) :when (equal p srv) nil)
+      ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) nil)))
 
   ;; One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
   ;; forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
@@ -131,14 +131,9 @@
     (let* (((me (pid (GenReply r))) (self))
            (ref (sys-time-ns))
            (_p (spawn (lambda () (gen-call-proxy srv req ref me timeout-ms)) nil)))
-      (if (fx< timeout-ms 0)
-        (recv-match
-          ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
-          ((GenCallFailed r2) :when (fx= r2 ref) nil))
-        (recv-match
-          ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
-          ((GenCallFailed r2) :when (fx= r2 ref) nil)
-          ((:after (fx+ timeout-ms 2000)) nil)))))
+      (recv-match-opt timeout-ms (fx+ timeout-ms 2000) nil
+        ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
+        ((GenCallFailed r2) :when (fx= r2 ref) nil))))
 
   ;; Asynchronous fire-and-forget cast to a gen-server.
   (def (gen-cast q r k) ((srv (pid (GenMsg q r k))) (msg k)) -> bool !actors
@@ -343,45 +338,33 @@
       ((DynSupStopped _) (dsup-flush-stale))
       ((:after 0) t)))
 
+  ;; Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+  (defmacro dsup-rpc (sup-pid msg-ctor msg-args reply-ctor has-val)
+    (let ((reply-pat (if has-val (list reply-ctor 'r2 'val) (list reply-ctor 'r2)))
+          (reply-res (if has-val 'val 't)))
+      (list 'progn
+        (list 'dsup-flush-stale)
+        (list 'let* (list (list (list 'me (list 'pid (list 'DynSupReply 'm))) '(self)) '(ref (sys-time-ns)))
+          (list 'send sup-pid (cons msg-ctor (cons 'ref (cons 'me msg-args))))
+          (list 'recv-match
+            (list reply-pat ':when '(fx= r2 ref) reply-res)
+            '((:after 10000) nil))))))
+
   ;; Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying.
   (def (dyn-sup-start-child m) ((sup-pid (pid (DynSupCmd m))) (id sym)) -> (? (pid m)) (!io !actors)
-    (dsup-flush-stale)
-    (let* (((me (pid (DynSupReply m))) (self))
-           (ref (sys-time-ns)))
-      (send sup-pid (DynSupStartChild ref me id))
-      (recv-match
-        ((DynSupStarted r2 cpid) :when (fx= r2 ref) cpid)
-        ((:after 10000) nil))))
+    (dsup-rpc sup-pid DynSupStartChild (id) DynSupStarted t))
 
   ;; Terminate a child by id; t only when its death was confirmed, nil if unknown or not yet dead.
   (def (dyn-sup-terminate-child m) ((sup-pid (pid (DynSupCmd m))) (id sym)) -> bool (!io !actors)
-    (dsup-flush-stale)
-    (let* (((me (pid (DynSupReply m))) (self))
-           (ref (sys-time-ns)))
-      (send sup-pid (DynSupTermChild ref me id))
-      (recv-match
-        ((DynSupTermed r2 ok) :when (fx= r2 ref) ok)
-        ((:after 10000) nil))))
+    (dsup-rpc sup-pid DynSupTermChild (id) DynSupTermed t))
 
   ;; Query the dynamic supervisor for the current list of children as (list (pair sym pid)).
   (def (dyn-sup-which-children m) ((sup-pid (pid (DynSupCmd m)))) -> (list (pair sym (pid m))) (!io !actors)
-    (dsup-flush-stale)
-    (let* (((me (pid (DynSupReply m))) (self))
-           (ref (sys-time-ns)))
-      (send sup-pid (DynSupWhichChildren ref me))
-      (recv-match
-        ((DynSupChildren r2 result) :when (fx= r2 ref) result)
-        ((:after 10000) nil))))
+    (dsup-rpc sup-pid DynSupWhichChildren () DynSupChildren t))
 
   ;; Cleanly stop the dynamic supervisor, killing all children concurrently (5 s shared deadline).
   (def (dyn-sup-stop m) ((sup-pid (pid (DynSupCmd m)))) -> bool (!io !actors)
-    (dsup-flush-stale)
-    (let* (((me (pid (DynSupReply m))) (self))
-           (ref (sys-time-ns)))
-      (send sup-pid (DynSupStop ref me))
-      (recv-match
-        ((DynSupStopped r2) :when (fx= r2 ref) t)
-        ((:after 10000) nil))))
+    (dsup-rpc sup-pid DynSupStop () DynSupStopped nil))
 
   ;; ================================================================
   ;; 3. task-pool
@@ -425,6 +408,28 @@
     (back (list (TpPending a r)))
     (npend i64)
     (max-pend i64))
+
+  ;; Emit a make-tpstate expression replacing only the specified (:field expr) pairs on st.
+  (defmacro upd-tpstate (st &rest updates)
+    (let* ((sv (if (symbolp st) st '__tp_st))
+           (fields (list (cons ':idle 'tpstate-idle)
+                         (cons ':all 'tpstate-all)
+                         (cons ':busy 'tpstate-busy)
+                         (cons ':front 'tpstate-front)
+                         (cons ':back 'tpstate-back)
+                         (cons ':npend 'tpstate-npend)
+                         (cons ':max-pend 'tpstate-max-pend)))
+           (find-upd (lambda (self f acc-fn us)
+                       (cond
+                         ((null us) (list acc-fn sv))
+                         ((eq (car (car us)) f) (car (cdr (car us))))
+                         (t (self self f acc-fn (cdr us))))))
+           (args (lambda (self fs acc)
+                   (if (null fs)
+                     (reverse acc)
+                     (self self (cdr fs) (cons (find-upd find-upd (car (car fs)) (cdr (car fs)) updates) acc)))))
+           (form (cons 'make-tpstate (args args fields nil))))
+      (if (symbolp st) form (list 'let (list (list sv st)) form))))
 
   ;; Worker actor loop: executes captured worker-fn on submitted args and reports results to the pool.
   (def- (tp-worker-loop a r !e) ((pool (pid (TaskPoolCmd a r)))
@@ -479,11 +484,6 @@
       acc
       (tp-spawn-workers pool worker-fn (fx- n 1) (cons (tp-spawn-worker pool worker-fn) acc))))
 
-  ;; Copy a pool state with replaced queue fields.
-  (def- (tp-with-queue a r) ((st (TpState a r)) (front (list (TpPending a r)))
-                             (back (list (TpPending a r))) (npend i64)) -> (TpState a r)
-    (make-tpstate (tpstate-idle st) (tpstate-all st) (tpstate-busy st) front back npend (tpstate-max-pend st)))
-
   ;; Pop the next pending task whose caller has not given up, dropping expired ones; returns
   ;; (pair task-or-nil state).
   (def- (tp-pop-live a r) ((st (TpState a r))) -> (pair (? (TpPending a r)) (TpState a r)) !io
@@ -491,11 +491,11 @@
           (back (tpstate-back st)))
       (cond
         ((and (null front) (null back)) (cons nil st))
-        ((null front) (tp-pop-live (tp-with-queue st (reverse back) nil (tpstate-npend st))))
+        ((null front) (tp-pop-live (upd-tpstate st (:front (reverse back)) (:back nil))))
         (t
          (let* ((task (car front))
                 (dl (tppending-deadline task))
-                (st1 (tp-with-queue st (cdr front) back (fx- (tpstate-npend st) 1))))
+                (st1 (upd-tpstate st (:front (cdr front)) (:npend (fx- (tpstate-npend st) 1)))))
            (if (and (fx> dl 0) (fx> (sys-time-ns) dl))
              (tp-pop-live st1)
              (cons task st1)))))))
@@ -506,13 +506,11 @@
            (task (car popped))
            (st1 (cdr popped)))
       (if (null task)
-        (make-tpstate (cons w (tpstate-idle st1)) (tpstate-all st1) (tpstate-busy st1)
-          (tpstate-front st1) (tpstate-back st1) (tpstate-npend st1) (tpstate-max-pend st1))
+        (upd-tpstate st1 (:idle (cons w (tpstate-idle st1))))
         (progn
           (send w (TpRunTask (tppending-ref task) (tppending-caller task) (tppending-arg task)))
-          (make-tpstate (tpstate-idle st1) (tpstate-all st1)
-            (put (tpstate-busy st1) w (make-tpinflight (tppending-ref task) (tppending-caller task)))
-            (tpstate-front st1) (tpstate-back st1) (tpstate-npend st1) (tpstate-max-pend st1))))))
+          (upd-tpstate st1
+            (:busy (put (tpstate-busy st1) w (make-tpinflight (tppending-ref task) (tppending-caller task)))))))))
 
   ;; Reply TpError to every queued caller.
   (def- (tp-fail-pending a r) ((ps (list (TpPending a r)))) -> bool !actors
@@ -545,26 +543,22 @@
             (let ((w (car idle)))
               (send w (TpRunTask ref caller arg))
               (tp-pool-loop pool-self worker-fn
-                (make-tpstate (cdr idle) (tpstate-all st) (put busy w (make-tpinflight ref caller))
-                  (tpstate-front st) (tpstate-back st) (tpstate-npend st) (tpstate-max-pend st)))))
+                (upd-tpstate st (:idle (cdr idle)) (:busy (put busy w (make-tpinflight ref caller)))))))
            ((fx>= (tpstate-npend st) (tpstate-max-pend st))
             (send caller (TpFull ref))
             (tp-pool-loop pool-self worker-fn st))
            (t
             (tp-pool-loop pool-self worker-fn
-              (tp-with-queue st (tpstate-front st)
-                (cons (make-tppending ref caller arg dl) (tpstate-back st))
-                (fx+ (tpstate-npend st) 1))))))
+              (upd-tpstate st
+                (:back (cons (make-tppending ref caller arg dl) (tpstate-back st)))
+                (:npend (fx+ (tpstate-npend st) 1)))))))
         ((TpDone ref caller result worker-pid)
          (if (and (has busy worker-pid)
                   (fx= (tpinflight-ref (get busy worker-pid)) ref)
                   (equal (tpinflight-caller (get busy worker-pid)) caller))
            (progn
              (send caller (TpResult ref result))
-             (tp-pool-loop pool-self worker-fn
-               (tp-assign (make-tpstate idle (tpstate-all st) (del busy worker-pid)
-                            (tpstate-front st) (tpstate-back st) (tpstate-npend st) (tpstate-max-pend st))
-                 worker-pid)))
+             (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid)))
            (tp-pool-loop pool-self worker-fn st)))
         ((list 'exit dead-w _)
          (if (and (pidp dead-w) (tp-member (tpstate-all st) dead-w))
@@ -577,9 +571,7 @@
                   (all1 (tp-remove-worker (tpstate-all st) dead-w nil))
                   (new-w (tp-spawn-worker pool-self worker-fn)))
              (tp-pool-loop pool-self worker-fn
-               (tp-assign (make-tpstate idle1 (cons new-w all1) busy1
-                            (tpstate-front st) (tpstate-back st) (tpstate-npend st) (tpstate-max-pend st))
-                 new-w)))
+               (tp-assign (upd-tpstate st (:idle idle1) (:all (cons new-w all1)) (:busy busy1)) new-w)))
            (tp-pool-loop pool-self worker-fn st)))
         ((TpPoolStop)
          (tp-fail-busy (map-keys busy) busy)
@@ -625,16 +617,10 @@
            (ref (sys-time-ns))
            (dl (if (fx< timeout-ms 0) 0 (fx+ ref (fx* timeout-ms 1000000)))))
       (send pool (TpSubmit ref me arg dl))
-      (if (fx< timeout-ms 0)
-        (recv-match
-          ((TpResult r2 result) :when (fx= r2 ref) result)
-          ((TpError r2) :when (fx= r2 ref) nil)
-          ((TpFull r2) :when (fx= r2 ref) nil))
-        (recv-match
-          ((TpResult r2 result) :when (fx= r2 ref) result)
-          ((TpError r2) :when (fx= r2 ref) nil)
-          ((TpFull r2) :when (fx= r2 ref) nil)
-          ((:after timeout-ms) nil)))))
+      (recv-match-opt timeout-ms timeout-ms nil
+        ((TpResult r2 result) :when (fx= r2 ref) result)
+        ((TpError r2) :when (fx= r2 ref) nil)
+        ((TpFull r2) :when (fx= r2 ref) nil))))
 
   ;; Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
   (def (task-pool-stop a r) ((pool (pid (TaskPoolCmd a r)))) -> bool !actors

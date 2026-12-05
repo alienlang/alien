@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 14 structs | 46 effectful]
+// [Alien pure view (ts) | 56 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -73,6 +73,17 @@ export namespace acr_otp {
   /** @caps !actors */
   function otpDemonitor(ref: bigint): boolean {
     return __acr_rt_demonitor(ref);
+  }
+
+  /** Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr. */
+  // macro
+  export function recvMatchOpt(negExpr: unknown, afterExpr: unknown, defaultExpr: unknown, ...clauses: readonly unknown[]): unknown {
+    return [
+      sym("if"),
+      [sym("fx<"), negExpr, 0n],
+      cons(sym("recv-match"), clauses),
+      cons(sym("recv-match"), append(clauses, [[[sym(":after"), afterExpr], defaultExpr]]))
+    ];
   }
 
   /** Reply messages sent by a gen-server (or a call proxy) back to a synchronous caller. */
@@ -153,56 +164,7 @@ export namespace acr_otp {
   // local
   /** @caps (!io !actors) */
   function genProxyWait<Q, R, K>(srv: Pid<GenMsg<Q, R, K>>, ref: bigint, mref: bigint, timeoutMs: bigint): [boolean, R] | null {
-    if ((timeoutMs < 0n)) {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "GenCallReply")) {
-        const r2 = __xar_msg.ref;
-        const reply = __xar_msg.val;
-        if ((r2 === ref)) {
-          return cons(true, reply);
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const p = head(tail(__xar_msg));
-        if (al_equal(p, srv)) {
-          return null;
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym(":down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
-        const mr = head(tail(__xar_msg));
-        if (((mref > 0n) && al_equal(mr, mref))) {
-          return null;
-        }
-      }
-      return null;
-    } else {
-      const __xar_msg = recvTimeout(timeoutMs); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GenCallReply")) {
-          const r2 = __xar_m.ref;
-          const reply = __xar_m.val;
-          if ((r2 === ref)) {
-            return cons(true, reply);
-          }
-        }
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, srv)) {
-            return null;
-          }
-        }
-        if ((isPair(__xar_m) && (head(__xar_m) === sym(":down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (tail(tail(tail(tail(__xar_m)))) === null)))))) {
-          const mr = head(tail(__xar_m));
-          if (((mref > 0n) && al_equal(mr, mref))) {
-            return null;
-          }
-        }
-        return null;
-      }
-    }
+    return recvMatchOpt(timeoutMs, timeoutMs, null, (GenCallReply(r2, reply))(_when, al_bool((r2 === ref)), cons(true, reply)), [sym("exit"), p, _](_when, al_equal(p, srv), null), [sym(":down"), mr, _, _](_when, (al_bool((mref > 0n)) && al_equal(mr, mref)), null));
   }
 
   /**
@@ -271,44 +233,7 @@ export namespace acr_otp {
       }),
       null
     );
-    if ((timeoutMs < 0n)) {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "GenCallReply")) {
-        const r2 = __xar_msg.ref;
-        const reply = __xar_msg.val;
-        if ((r2 === ref)) {
-          return reply;
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "GenCallFailed")) {
-        const r2 = __xar_msg.ref;
-        if ((r2 === ref)) {
-          return null;
-        }
-      }
-      return null;
-    } else {
-      const __xar_msg = recvTimeout(al_wrap((timeoutMs + 2000n))); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GenCallReply")) {
-          const r2 = __xar_m.ref;
-          const reply = __xar_m.val;
-          if ((r2 === ref)) {
-            return reply;
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GenCallFailed")) {
-          const r2 = __xar_m.ref;
-          if ((r2 === ref)) {
-            return null;
-          }
-        }
-        return null;
-      }
-    }
+    return recvMatchOpt(timeoutMs, al_wrap((timeoutMs + 2000n)), null, (GenCallReply(r2, reply))(_when, al_bool((r2 === ref)), reply), GenCallFailed(r2)(_when, al_bool((r2 === ref)), null));
   }
 
   /** Asynchronous fire-and-forget cast to a gen-server. */
@@ -659,95 +584,52 @@ export namespace acr_otp {
     }
   }
 
+  /** Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref. */
+  // macro
+  export function dsupRpc(supPid: unknown, msgCtor: unknown, msgArgs: unknown, replyCtor: unknown, hasVal: unknown): unknown {
+    const replyPat = (al_truthy(hasVal) ? [replyCtor, sym("r2"), sym("val")] : [replyCtor, sym("r2")]);
+    const replyRes = (al_truthy(hasVal) ? sym("val") : true);
+    return [
+      sym("progn"),
+      [sym("dsup-flush-stale")],
+      [
+        sym("let*"),
+        [
+          [[sym("me"), [sym("pid"), [sym("dynsupreply"), sym("m")]]], [sym("self")]],
+          [sym("ref"), [sym("sys-time-ns")]]
+        ],
+        [sym("send"), supPid, cons(msgCtor, cons(sym("ref"), cons(sym("me"), msgArgs)))],
+        [
+          sym("recv-match"),
+          [replyPat, sym(":when"), [sym("fx="), sym("r2"), sym("ref")], replyRes],
+          [[sym(":after"), 10000n], null]
+        ]
+      ]
+    ];
+  }
+
   /** Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying. */
   /** @caps (!io !actors) */
   export function dynSupStartChild<M>(supPid: Pid<DynSupCmd<M>>, id: string): Pid<M> | null {
-    dsupFlushStale();
-    const me: Pid<DynSupReply<M>> = self();
-    const ref = sysTimeNs();
-    send(supPid, DynSupStartChild(ref, me, id));
-    const __xar_msg = recvTimeout(10000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DynSupStarted")) {
-        const r2 = __xar_m.ref;
-        const cpid = __xar_m.cpid;
-        if ((r2 === ref)) {
-          return cpid;
-        }
-      }
-      return null;
-    }
+    return dsupRpc(supPid, dynsupstartchild, id(), dynsupstarted, true);
   }
 
   /** Terminate a child by id; t only when its death was confirmed, nil if unknown or not yet dead. */
   /** @caps (!io !actors) */
   export function dynSupTerminateChild<M>(supPid: Pid<DynSupCmd<M>>, id: string): boolean {
-    dsupFlushStale();
-    const me: Pid<DynSupReply<M>> = self();
-    const ref = sysTimeNs();
-    send(supPid, DynSupTermChild(ref, me, id));
-    const __xar_msg = recvTimeout(10000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DynSupTermed")) {
-        const r2 = __xar_m.ref;
-        const ok = __xar_m.ok;
-        if ((r2 === ref)) {
-          return ok;
-        }
-      }
-      return null;
-    }
+    return dsupRpc(supPid, dynsuptermchild, id(), dynsuptermed, true);
   }
 
   /** Query the dynamic supervisor for the current list of children as (list (pair sym pid)). */
   /** @caps (!io !actors) */
   export function dynSupWhichChildren<M>(supPid: Pid<DynSupCmd<M>>): readonly [string, Pid<M>][] {
-    dsupFlushStale();
-    const me: Pid<DynSupReply<M>> = self();
-    const ref = sysTimeNs();
-    send(supPid, DynSupWhichChildren(ref, me));
-    const __xar_msg = recvTimeout(10000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DynSupChildren")) {
-        const r2 = __xar_m.ref;
-        const result = __xar_m.items;
-        if ((r2 === ref)) {
-          return result;
-        }
-      }
-      return null;
-    }
+    return dsupRpc(supPid, dynsupwhichchildren, null, dynsupchildren, true);
   }
 
   /** Cleanly stop the dynamic supervisor, killing all children concurrently (5 s shared deadline). */
   /** @caps (!io !actors) */
   export function dynSupStop<M>(supPid: Pid<DynSupCmd<M>>): boolean {
-    dsupFlushStale();
-    const me: Pid<DynSupReply<M>> = self();
-    const ref = sysTimeNs();
-    send(supPid, DynSupStop(ref, me));
-    const __xar_msg = recvTimeout(10000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DynSupStopped")) {
-        const r2 = __xar_m.ref;
-        if ((r2 === ref)) {
-          return true;
-        }
-      }
-      return null;
-    }
+    return dsupRpc(supPid, dynsupstop, null, dynsupstopped, null);
   }
 
   /** Reply messages sent from a task pool back to a submitter (TpFull: queue at max-pending). */
@@ -790,6 +672,43 @@ export namespace acr_otp {
     readonly back: readonly TpPending<A, R>[];
     readonly npend: bigint;
     readonly maxPend: bigint;
+  }
+
+  /** Emit a make-tpstate expression replacing only the specified (:field expr) pairs on st. */
+  // macro
+  export function updTpstate(st: unknown, ...updates: readonly unknown[]): unknown {
+    const sv = (symbolp(st) ? st : sym("__tp_st"));
+    const fields = [
+      cons(sym(":idle"), sym("tpstate-idle")),
+      cons(sym(":all"), sym("tpstate-all")),
+      cons(sym(":busy"), sym("tpstate-busy")),
+      cons(sym(":front"), sym("tpstate-front")),
+      cons(sym(":back"), sym("tpstate-back")),
+      cons(sym(":npend"), sym("tpstate-npend")),
+      cons(sym(":max-pend"), sym("tpstate-max-pend"))
+    ];
+    const findUpd = ((self, f, accFn, us) => {
+      if ((us === null)) {
+        return [accFn, sv];
+      } else if (al_eq(head(head(us)), f)) {
+        return head(tail(head(us)));
+      } else {
+        return self(self, f, accFn, tail(us));
+      }
+    });
+    const args = ((self, fs, acc) => {
+      if ((fs === null)) {
+        return reverse(acc);
+      } else {
+        return self(self, tail(fs), cons(findUpd(findUpd, head(head(fs)), tail(head(fs)), updates), acc));
+      }
+    });
+    const form = cons(sym("make-tpstate"), args(args, fields, null));
+    if (symbolp(st)) {
+      return form;
+    } else {
+      return [sym("let"), [[sv, st]], form];
+    }
   }
 
   /** Worker actor loop: executes captured worker-fn on submitted args and reports results to the pool. */
@@ -878,20 +797,6 @@ export namespace acr_otp {
     }
   }
 
-  /** Copy a pool state with replaced queue fields. */
-  // local
-  function tpWithQueue<A, R>(st: TpState<A, R>, front: readonly TpPending<A, R>[], back: readonly TpPending<A, R>[], npend: bigint): TpState<A, R> {
-    return makeTpstate(
-      tpstateIdle(st),
-      tpstateAll(st),
-      tpstateBusy(st),
-      front,
-      back,
-      npend,
-      tpstateMaxPend(st)
-    );
-  }
-
   /**
    * Pop the next pending task whose caller has not given up, dropping expired ones; returns
    * (pair task-or-nil state).
@@ -904,11 +809,11 @@ export namespace acr_otp {
     if (((front === null) && (back === null))) {
       return cons(null, st);
     } else if ((front === null)) {
-      return tpPopLive(tpWithQueue(st, reverse(back), null, tpstateNpend(st)));
+      return tpPopLive(updTpstate(st, _front(reverse(back)), _back(null)));
     } else {
       const task = head(front);
       const dl = tppendingDeadline(task);
-      const st1 = tpWithQueue(st, tail(front), back, al_wrap((tpstateNpend(st) - 1n)));
+      const st1 = updTpstate(st, _front(tail(front)), _npend(al_wrap((tpstateNpend(st) - 1n))));
       if (((dl > 0n) && (sysTimeNs() > dl))) {
         return tpPopLive(st1);
       } else {
@@ -925,26 +830,10 @@ export namespace acr_otp {
     const task = head(popped);
     const st1 = tail(popped);
     if ((task === null)) {
-      return makeTpstate(
-        cons(w, tpstateIdle(st1)),
-        tpstateAll(st1),
-        tpstateBusy(st1),
-        tpstateFront(st1),
-        tpstateBack(st1),
-        tpstateNpend(st1),
-        tpstateMaxPend(st1)
-      );
+      return updTpstate(st1, _idle(cons(w, tpstateIdle(st1))));
     } else {
       send(w, TpRunTask(tppendingRef(task), tppendingCaller(task), tppendingArg(task)));
-      return makeTpstate(
-        tpstateIdle(st1),
-        tpstateAll(st1),
-        mapPut(tpstateBusy(st1), w, makeTpinflight(tppendingRef(task), tppendingCaller(task))),
-        tpstateFront(st1),
-        tpstateBack(st1),
-        tpstateNpend(st1),
-        tpstateMaxPend(st1)
-      );
+      return updTpstate(st1, _busy(mapPut(tpstateBusy(st1), w, makeTpinflight(tppendingRef(task), tppendingCaller(task)))));
     }
   }
 
@@ -991,20 +880,12 @@ export namespace acr_otp {
       if ((!(idle === null))) {
         const w = head(idle);
         send(w, TpRunTask(ref, caller, arg));
-        return tpPoolLoop(poolSelf, workerFn, makeTpstate(
-          tail(idle),
-          tpstateAll(st),
-          mapPut(busy, w, makeTpinflight(ref, caller)),
-          tpstateFront(st),
-          tpstateBack(st),
-          tpstateNpend(st),
-          tpstateMaxPend(st)
-        ));
+        return tpPoolLoop(poolSelf, workerFn, updTpstate(st, _idle(tail(idle)), _busy(mapPut(busy, w, makeTpinflight(ref, caller)))));
       } else if ((tpstateNpend(st) >= tpstateMaxPend(st))) {
         send(caller, TpFull(ref));
         return tpPoolLoop(poolSelf, workerFn, st);
       } else {
-        return tpPoolLoop(poolSelf, workerFn, tpWithQueue(st, tpstateFront(st), cons(makeTppending(ref, caller, arg, dl), tpstateBack(st)), al_wrap((tpstateNpend(st) + 1n))));
+        return tpPoolLoop(poolSelf, workerFn, updTpstate(st, _back(cons(makeTppending(ref, caller, arg, dl), tpstateBack(st))), _npend(al_wrap((tpstateNpend(st) + 1n)))));
       }
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TpDone")) {
@@ -1016,15 +897,7 @@ export namespace acr_otp {
         (tpinflightRef(busy.get(workerPid)) === ref) &&
         al_equal(tpinflightCaller(busy.get(workerPid)), caller))) {
         send(caller, TpResult(ref, result));
-        return tpPoolLoop(poolSelf, workerFn, tpAssign(makeTpstate(
-          idle,
-          tpstateAll(st),
-          mapDel(busy, workerPid),
-          tpstateFront(st),
-          tpstateBack(st),
-          tpstateNpend(st),
-          tpstateMaxPend(st)
-        ), workerPid));
+        return tpPoolLoop(poolSelf, workerFn, tpAssign(updTpstate(st, _busy(mapDel(busy, workerPid))), workerPid));
       } else {
         return tpPoolLoop(poolSelf, workerFn, st);
       }
@@ -1044,15 +917,7 @@ export namespace acr_otp {
         const idle1 = tpRemoveWorker(idle, deadW, null);
         const all1 = tpRemoveWorker(tpstateAll(st), deadW, null);
         const newW = tpSpawnWorker(poolSelf, workerFn);
-        return tpPoolLoop(poolSelf, workerFn, tpAssign(makeTpstate(
-          idle1,
-          cons(newW, all1),
-          busy1,
-          tpstateFront(st),
-          tpstateBack(st),
-          tpstateNpend(st),
-          tpstateMaxPend(st)
-        ), newW));
+        return tpPoolLoop(poolSelf, workerFn, tpAssign(updTpstate(st, _idle(idle1), _all(cons(newW, all1)), _busy(busy1)), newW));
       } else {
         return tpPoolLoop(poolSelf, workerFn, st);
       }
@@ -1125,56 +990,7 @@ export namespace acr_otp {
     const ref = sysTimeNs();
     const dl = ((timeoutMs < 0n) ? 0n : al_wrap((ref + al_wrap((timeoutMs * 1000000n)))));
     send(pool, TpSubmit(ref, me, arg, dl));
-    if ((timeoutMs < 0n)) {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TpResult")) {
-        const r2 = __xar_msg.ref;
-        const result = __xar_msg.val;
-        if ((r2 === ref)) {
-          return result;
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TpError")) {
-        const r2 = __xar_msg.ref;
-        if ((r2 === ref)) {
-          return null;
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TpFull")) {
-        const r2 = __xar_msg.ref;
-        if ((r2 === ref)) {
-          return null;
-        }
-      }
-      return null;
-    } else {
-      const __xar_msg = recvTimeout(timeoutMs); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TpResult")) {
-          const r2 = __xar_m.ref;
-          const result = __xar_m.val;
-          if ((r2 === ref)) {
-            return result;
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TpError")) {
-          const r2 = __xar_m.ref;
-          if ((r2 === ref)) {
-            return null;
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TpFull")) {
-          const r2 = __xar_m.ref;
-          if ((r2 === ref)) {
-            return null;
-          }
-        }
-        return null;
-      }
-    }
+    return recvMatchOpt(timeoutMs, timeoutMs, null, (TpResult(r2, result))(_when, al_bool((r2 === ref)), result), TpError(r2)(_when, al_bool((r2 === ref)), null), TpFull(r2)(_when, al_bool((r2 === ref)), null));
   }
 
   /** Stop the task pool: queued and in-flight callers get TpError, then all workers stop. */
