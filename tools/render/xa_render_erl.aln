@@ -71,13 +71,13 @@
 ;; Valid Erlang string / single-quoted atom escaper (handles UTF-8 and raw bytes)
 (def xar-erl-escape-quoted-loop (s i n qcc seg acc)
   (if (fx>= i n)
-    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+    (let ((acc2 (xar-cge-flush s seg i acc))
           (qstr (bytes-byte qcc)))
       (bytes-concat (cons qstr (reverse (cons qstr acc2)))))
     (let ((cc (at s i)))
       (cond
         ((or (fx= cc qcc) (fx= cc 92) (fx< cc 32) (fx= cc 127))
-         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+         (let* ((acc2 (xar-cge-flush s seg i acc))
                 (rep (cond
                        ((fx= cc 10) "\\n")
                        ((fx= cc 13) "\\r")
@@ -91,9 +91,8 @@
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)
              (xar-erl-escape-quoted-loop s (fx+ i k) n qcc seg acc)
-             (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-               (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc (fx+ i 1)
-                 (cons (xar-erl-hex-esc cc) acc2))))))
+             (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc (fx+ i 1)
+               (cons (xar-erl-hex-esc cc) (xar-cge-flush s seg i acc))))))
         (t (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc seg acc))))))
 
 ;; Wrap a byte string as a double-quoted Erlang string literal with lossless UTF-8 and raw-byte escaping.
@@ -1809,6 +1808,11 @@
       (t
        (xar-erl-call-expr expr env stbl in-seq lvl)))))
 
+;; Render one `xar-cge-m-cond` dispatch row as `pre` + comma-joined Erlang arguments + `suf`, threading used vars.
+(def- xar-erl-m-call (pre suf args env stbl)
+  (bind (avals u1) (xar-erl-expr-list args env stbl nil)
+    (values (cat pre (string-join avals ", ") suf) u1)))
+
 ;; Dispatch symbol-headed call expressions to Erlang special forms, actors, arithmetic, type predicates, collections, ADTs, or function calls.
 (def xar-erl-call-expr (expr env stbl in-seq lvl)
   (let* ((hd (car expr))
@@ -1818,7 +1822,7 @@
          (kw (xar-erl-env-kw env))
          (u (xar-erl-env-used env))
          (lhit (get (xar-erl-env-rmap env) hn)))
-    (cond
+    (xar-cge-m-cond hn n (xar-erl-m-call args env stbl)
       ;; Local variable holding a fun (shadows non-special builtins)
       ((and (not (xar-special-head-p hn)) (not (null lhit)))
        (bind (avals0 u1) (xar-erl-expr-list args env stbl nil)
@@ -1884,14 +1888,10 @@
          (values "nil" u)
          (xar-erl-render-match (car args) (cdr args) env stbl lvl)))
       ;; Actors (native Erlang superpower!)
-      ((and (equal hn "self") (fx= n 0)) (values "self()" u))
+      ("self" 0 "self")
       ((equal hn "spawn") (xar-erl-render-spawn args env stbl))
-      ((and (equal hn "monitor") (fx= n 1))
-       (bind (p u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "erlang:monitor(process, " p ")") u1)))
-      ((and (equal hn "demonitor") (fx= n 1))
-       (bind (r u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "erlang:demonitor(" r ")") u1)))
+      (("erlang:monitor(process, " ")") 1 "monitor")
+      ("erlang:demonitor" 1 "demonitor")
       ((and (equal hn "send") (fx= n 2))
        (bind (p u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (m u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
@@ -1921,10 +1921,7 @@
                           (cat "(" fs ")")))
                  (avals (xar-erl-pack-rest-args avals0 (xar-lamvar-call-k (car args) stbl))))
              (values (cat fcall "(" (string-join avals ", ") ")") u2)))))
-      ((and (equal hn "apply") (fx= n 2))
-       (bind (fs u1) (xar-erl-expr (car args) env stbl nil 0)
-         (bind (as u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
-           (values (cat "al_apply(" fs ", " as ")") u2))))
+      ("al_apply" 2 "apply")
       ((equal hn "values")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
          (cond
@@ -1954,17 +1951,13 @@
       ((and (equal hn "future") (fx>= n 1))
        (bind (bstr u1) (xar-erl-render-body args env stbl t (fx+ lvl 1))
          (values (cat "al_future(fun() -> " bstr " end)") u1)))
-      ((and (equal hn "force") (fx= n 1))
-       (bind (fs u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_force(" fs ")") u1)))
+      ("al_force" 1 "force")
       ((and (equal hn "futurep") (fx= n 1))
        (bind (xs u1) (xar-erl-expr (car args) env stbl nil 0)
          (if (xar-atom-expr-p (car args))
            (values (cat "(is_tuple(" xs ") andalso element(1, " xs ") =:= al_future)") u1)
            (values (cat "al_futurep(" xs ")") u1))))
-      ((and (equal hn "xa-try") (fx= n 1))
-       (bind (ts u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_try(" ts ")") u1)))
+      ("al_try" 1 "xa-try")
       ((and (equal hn "setq") (fx= n 2) (symbolp (car args)))
        (let ((katom (xar-erl-atom-lit (str (car args)) kw)))
          (bind (vs u1) (xar-erl-expr (cadr args) env stbl nil 0)
@@ -2032,27 +2025,13 @@
          (if (xar-atom-expr-p (car args))
            (values (cat "(is_list(" a0 ") andalso " a0 " =/= [])") u1)
            (values (cat "al_pairp(" a0 ")") u1))))
-      ((and (equal hn "numberp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_number(" a0 ")") u1)))
-      ((and (equal hn "f64p") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_float(" a0 ")") u1)))
-      ((and (equal hn "symbolp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_atom(" a0 ")") u1)))
-      ((and (equal hn "stringp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_list(" a0 ")") u1)))
-      ((and (equal hn "mapp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_map(" a0 ")") u1)))
-      ((and (equal hn "pidp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "is_pid(" a0 ")") u1)))
-      ((and (equal hn "pvecp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_vecp(" a0 ")") u1)))
+      ("is_number" 1 "numberp")
+      ("is_float" 1 "f64p")
+      ("is_atom" 1 "symbolp")
+      ("is_list" 1 "stringp")
+      ("is_map" 1 "mapp")
+      ("is_pid" 1 "pidp")
+      ("al_vecp" 1 "pvecp")
       ((and (or (equal hn "vecp") (equal hn "i64-vecp") (equal hn "f64-vecp")
                 (equal hn "f32-vecp") (equal hn "i32-vecp") (equal hn "u8-vecp"))
             (fx= n 1))
@@ -2074,31 +2053,18 @@
              (t
               (bind (tl u2) (xar-erl-expr tl-ast (xar-erl-env-with-used env u1) stbl nil 0)
                 (values (cat "al_cons(" h ", " tl ")") u2)))))))
-      ((and (equal hn "car") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_car(" a0 ")") u1)))
-      ((and (equal hn "cdr") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_cdr(" a0 ")") u1)))
-      ((and (equal hn "cadr") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_car(al_cdr(" a0 "))") u1)))
-      ((and (equal hn "cddr") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_cdr(al_cdr(" a0 "))") u1)))
+      ("al_car" 1 "car")
+      ("al_cdr" 1 "cdr")
+      (("al_car(al_cdr(" "))") 1 "cadr")
+      (("al_cdr(al_cdr(" "))") 1 "cddr")
       ((equal hn "list")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
          (values (xar-erl-fmt-delim "[" "]" avals lvl 100) u1)))
       ((equal hn "vec")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
          (values (xar-erl-fmt-delim "al_vec([" "])" avals lvl 100) u1)))
-      ((and (equal hn "nth") (fx= n 2))
-       (bind (i u1) (xar-erl-expr (car args) env stbl nil 0)
-         (bind (xs u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
-           (values (cat "al_nth(" i ", " xs ")") u2))))
-      ((and (equal hn "reverse") (fx= n 1))
-       (bind (xs u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "lists:reverse(" xs ")") u1)))
+      ("al_nth" 2 "nth")
+      ("lists:reverse" 1 "reverse")
       ((and (equal hn "append") (fx= n 2))
        (bind (a u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (b u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
@@ -2114,18 +2080,10 @@
        (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
            (values (cat "maps:get(" k ", " m ", nil)") u2))))
-      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_map_get_or(" (string-join avals ", ") ")") u1)))
-      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_vec_get_or(" (string-join avals ", ") ")") u1)))
-      ((and (equal hn "list-head-or") (fx= n 2))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_list_head_or(" (string-join avals ", ") ")") u1)))
-      ((and (equal hn "try-parse-lisp") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_try_parse_lisp(" a0 ")") u1)))
+      ("al_map_get_or" 3 "map-get-or" "get-or")
+      ("al_vec_get_or" 3 "vec-get-or" "pvec-get-or")
+      ("al_list_head_or" 2 "list-head-or")
+      ("al_try_parse_lisp" 1 "try-parse-lisp")
       ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
        (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
@@ -2133,16 +2091,12 @@
       ((and (equal hn "map-put") (fx= n 3))
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
          (values (cat "maps:put(" (cadr avals) ", " (car (cddr avals)) ", " (car avals) ")") u1)))
-      ((and (equal hn "put") (fx= n 3))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_put(" (string-join avals ", ") ")") u1)))
+      ("al_put" 3 "put")
       ((and (xar-str-eq2 hn "map-del" "del") (fx= n 2))
        (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
            (values (cat "maps:remove(" k ", " m ")") u2))))
-      ((and (equal hn "map-keys") (fx= n 1))
-       (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "maps:keys(" m ")") u1)))
+      ("maps:keys" 1 "map-keys")
       ;; Strings, indexing, slicing, conversions, packed vecs
       ((xar-str-eq2 hn "string-append" "cat")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
@@ -2150,64 +2104,24 @@
            ((null avals) (values "\"\"" u1))
            ((null (cdr avals)) (values (car avals) u1))
            (t (values (cat "(" (string-join avals " ++ ") ")") u1)))))
-      ((and (equal hn "str") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_str(" a0 ")") u1)))
-      ((and (equal hn "int") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_int(" a0 ")") u1)))
+      ("al_str" 1 "str")
+      ("al_int" 1 "int")
       ((and (equal hn "f64") (fx= n 1))
        (let ((a0-ast (car args)))
          (if (and (numberp a0-ast) (>= a0-ast -9223372036854775808) (<= a0-ast 9223372036854775807))
            (values (cat (str a0-ast) ".0") u)
            (bind (a0 u1) (xar-erl-expr a0-ast env stbl nil 0)
              (values (cat "al_f64(" a0 ")") u1)))))
-      ((and (equal hn "f64->int") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "trunc(" a0 ")") u1)))
-      ((and (equal hn "f64->str") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_str(" a0 ")") u1)))
-      ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_sym(" a0 ")") u1)))
-      ((and (equal hn "string-downcase") (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "string:lowercase(" a0 ")") u1)))
-      ((and (or (equal hn "string-length") (equal hn "vec-len") (equal hn "pvec-len")
-                (equal hn "map-len") (equal hn "length") (equal hn "slice-len")
-                (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "f32-vec-len") (equal hn "i32-vec-len")
-                (equal hn "u8-vec-len") (equal hn "len"))
-            (fx= n 1))
-       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_len(" a0 ")") u1)))
-      ((and (or (equal hn "at") (equal hn "vec-ref") (equal hn "pvec-ref")
-                (equal hn "char-code-at") (equal hn "byte")
-                (equal hn "i64-vec-ref") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "i32-vec-ref")
-                (equal hn "u8-vec-ref"))
-            (fx= n 2))
-       (bind (v u1) (xar-erl-expr (car args) env stbl nil 0)
-         (bind (i u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
-           (values (cat "al_at(" v ", " i ")") u2))))
-      ((and (or (equal hn "sub") (equal hn "slice") (equal hn "substring")) (fx= n 3))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_sub(" (string-join avals ", ") ")") u1)))
-      ((and (or (equal hn "i64-vec-from-list") (equal hn "f64-vec-from-list") (equal hn "f32-vec-from-list")
-                (equal hn "i32-vec-from-list") (equal hn "u8-vec-from-list"))
-            (fx= n 1))
-       (bind (xs u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_vec(" xs ")") u1)))
-      ((and (or (equal hn "i64-vec-make") (equal hn "f32-vec-make")
-                (equal hn "i32-vec-make") (equal hn "u8-vec-make"))
-            (fx= n 2))
-       (bind (cnt u1) (xar-erl-expr (car args) env stbl nil 0)
-         (bind (fill u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
-           (values (cat "al_vec(lists:duplicate(" cnt ", " fill "))") u2))))
-      ((and (or (equal hn "i64-vec-sum") (equal hn "f64-vec-sum") (equal hn "f32-vec-sum")
-                (equal hn "i32-vec-sum") (equal hn "u8-vec-sum"))
-            (fx= n 1))
-       (bind (v u1) (xar-erl-expr (car args) env stbl nil 0)
-         (values (cat "al_vec_sum(" v ")") u1)))
+      ("trunc" 1 "f64->int")
+      ("al_str" 1 "f64->str")
+      ("al_sym" 1 "string-to-symbol" "sym")
+      ("string:lowercase" 1 "string-downcase")
+      ("al_len" 1 "string-length" "vec-len" "pvec-len" "map-len" "length" "slice-len" "i64-vec-len" "f64-vec-len" "f32-vec-len" "i32-vec-len" "u8-vec-len" "len")
+      ("al_at" 2 "at" "vec-ref" "pvec-ref" "char-code-at" "byte" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref" "i32-vec-ref" "u8-vec-ref")
+      ("al_sub" 3 "sub" "slice" "substring")
+      ("al_vec" 1 "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
+      (("al_vec(lists:duplicate(" "))") 2 "i64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
+      ("al_vec_sum" 1 "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
       ;; ADT constructors -> tagged tuples {none}, {some, Val}
       ((xar-adt-ctor-head-p hn env stbl)
        (bind (_ak _bk vmem _tm) (xar-resolve-adt-var hn env stbl)
@@ -2827,172 +2741,142 @@
       ""
       (cat
         "%% Alien semantics helpers\n\n"
-        (if (has used "al_truthy")
-          (cat "al_truthy(nil) -> false;\n"
-               "al_truthy(false) -> false;\n"
-               "al_truthy(_) -> true.\n\n") "")
-        (if (has used "al_assert")
-          (cat "al_assert(Cond, Kind) ->\n"
-               "    case al_truthy(Cond) of\n"
-               "        true -> ok;\n"
-               "        false -> erlang:error({contract_failed, Kind})\n"
-               "    end.\n\n") "")
-        (if (has used "al_div")
-          (cat "al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
-               "    Q = A div B,\n"
-               "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n"
-               "        true -> Q - 1;\n"
-               "        false -> Q\n"
-               "    end;\n"
-               "al_div(A, B) when is_float(A), is_float(B) ->\n"
-               "    A / B.\n\n") "")
-        (if (has used "al_mod")
-          (cat "al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
-               "    M = A rem B,\n"
-               "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n"
-               "        true -> M + B;\n"
-               "        false -> M\n"
-               "    end.\n\n") "")
-        (if (has used "al_wrap")
-          (cat "al_wrap(X) when is_integer(X) ->\n"
-               "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n") "")
-        (if (has used "al_equal") "al_equal(A, B) -> A =:= B.\n\n" "")
-        (if (has used "al_eq") "al_eq(A, B) -> A =:= B.\n\n" "")
-        (if (has used "al_vec") "al_vec(Xs) -> {al_vec, Xs}.\n\n" "")
-        (if (has used "al_at")
-          (cat "al_at(nil, _) -> nil;\n"
-               "al_at({al_vec, L}, I) ->\n"
-               "    Len = length(L),\n"
-               "    K = case I < 0 of true -> Len + I; false -> I end,\n"
-               "    lists:nth(K + 1, L);\n"
-               "al_at(L, I) when is_list(L) ->\n"
-               "    Len = length(L),\n"
-               "    K = case I < 0 of true -> Len + I; false -> I end,\n"
-               "    lists:nth(K + 1, L).\n\n") "")
-        (if (has used "al_map_get_or")
-          (cat "al_map_get_or(M, K, D) when is_map(M) ->\n"
-               "    case maps:find(K, M) of\n"
-               "        {ok, V} -> V;\n"
-               "        error -> D\n"
-               "    end;\n"
-               "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n") "")
-        (if (has used "al_vec_get_or")
-          (cat "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n"
-               "    Len = length(L),\n"
-               "    K = case I < 0 of true -> Len + I; false -> I end,\n"
-               "    case K >= 0 andalso K < Len of\n"
-               "        true -> lists:nth(K + 1, L);\n"
-               "        false -> D\n"
-               "    end;\n"
-               "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n") "")
-        (if (has used "al_list_head_or")
-          (cat "al_list_head_or(nil, D) -> D;\n"
-               "al_list_head_or([], D) -> D;\n"
-               "al_list_head_or([H | _], _) -> H;\n"
-               "al_list_head_or(_, _) -> erlang:error(badarg).\n\n") "")
-        (if (has used "al_try_parse_lisp")
-          (cat "al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n"
-               "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n") "")
-        (if (has used "al_put")
-          (cat "al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n"
-               "al_put({al_vec, L}, I, V) ->\n"
-               "    Len = length(L),\n"
-               "    K = case I < 0 of true -> Len + I; false -> I end,\n"
-               "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n"
-               "    {al_vec, Prefix ++ [V | Suffix]}.\n\n") "")
-        (if (has used "al_len")
-          (cat "al_len(nil) -> 0;\n"
-               "al_len({al_vec, L}) -> length(L);\n"
-               "al_len(M) when is_map(M) -> map_size(M);\n"
-               "al_len(L) when is_list(L) -> length(L);\n"
-               "al_len(B) when is_binary(B) -> byte_size(B).\n\n") "")
-        (if (has used "al_sub")
-          (cat "al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n"
-               "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n") "")
-        (if (has used "al_nth")
-          (cat "al_nth(I, L) when is_list(L), I >= 0 ->\n"
-               "    case I < length(L) of\n"
-               "        true -> lists:nth(I + 1, L);\n"
-               "        false -> nil\n"
-               "    end;\n"
-               "al_nth(_, _) -> nil.\n\n") "")
-        (if (has used "al_cons")
-          (cat "al_cons(H, nil) -> [H];\n"
-               "al_cons(H, T) -> [H | T].\n\n") "")
-        (if (has used "al_car")
-          (cat "al_car([H | _]) -> H;\n"
-               "al_car(_) -> nil.\n\n") "")
-        (if (has used "al_cdr")
-          (cat "al_cdr([_ | T]) -> T;\n"
-               "al_cdr(_) -> nil.\n\n") "")
-        (if (has used "al_str")
-          (cat "al_str(X) when is_integer(X) -> integer_to_list(X);\n"
-               "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n"
-               "al_str(X) when is_atom(X) -> atom_to_list(X);\n"
-               "al_str(X) when is_list(X) -> X;\n"
-               "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n") "")
-        (if (has used "al_int")
-          (cat "al_int(X) when is_integer(X) -> X;\n"
-               "al_int(X) when is_float(X) -> trunc(X);\n"
-               "al_int(S) when is_list(S) ->\n"
-               "    case string:to_integer(string:trim(S, leading)) of\n"
-               "        {N, _} when is_integer(N) -> N;\n"
-               "        _ -> 0\n"
-               "    end.\n\n") "")
-        (if (has used "al_f64")
-          (cat "al_f64(X) when is_float(X) -> X;\n"
-               "al_f64(X) when is_integer(X) ->\n"
-               "    try float(X)\n"
-               "    catch\n"
-               "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n"
-               "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n"
-               "    end;\n"
-               "al_f64(S) when is_list(S) ->\n"
-               "    case string:to_float(S) of\n"
-               "        {F, _} when is_float(F) -> F;\n"
-               "        _ -> al_f64(al_int(S))\n"
-               "    end.\n\n") "")
-        (if (has used "al_sym")
-          (cat "al_sym(S) when is_list(S) -> list_to_atom(S);\n"
-               "al_sym(A) when is_atom(A) -> A.\n\n") "")
-        (if (has used "al_vec_sum")
-          (cat "al_vec_sum({al_vec, L}) -> lists:sum(L);\n"
-               "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n") "")
-        (if (has used "al_apply")
-          "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n" "")
-        (if (has used "al_future")
-          (cat "al_future(Thunk) ->\n"
-               "    Ref = make_ref(),\n"
-               "    Parent = self(),\n"
-               "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n"
-               "    {al_future, Ref}.\n\n") "")
-        (if (has used "al_force")
-          (cat "al_force({al_future, Ref}) ->\n"
-               "    receive {Ref, Val} -> Val end.\n\n") "")
-        (if (has used "al_try")
-          (cat "al_try(Thunk) ->\n"
-               "    try {al_vec, [ok, Thunk()]}\n"
-               "    catch _:Reason -> {al_vec, [err, Reason]}\n"
-               "    end.\n\n") "")
-        (if (has used "al_while")
-          (cat "al_while(Cond, Body) ->\n"
-               "    case Cond() of\n"
-               "        true -> Body(), al_while(Cond, Body);\n"
-               "        false -> nil\n"
-               "    end.\n\n") "")
-        (if (has used "al_pairp")
-          (cat "al_pairp([_ | _]) -> true;\n"
-               "al_pairp(_) -> false.\n\n") "")
-        (if (has used "al_null")
-          (cat "al_null(nil) -> true;\n"
-               "al_null([]) -> true;\n"
-               "al_null(_) -> false.\n\n") "")
-        (if (has used "al_vecp")
-          (cat "al_vecp({al_vec, _}) -> true;\n"
-               "al_vecp(_) -> false.\n\n") "")
-        (if (has used "al_futurep")
-          (cat "al_futurep({al_future, _}) -> true;\n"
-               "al_futurep(_) -> false.\n\n") "")))))
+        (xar-cge-m-prelude used
+          ("al_truthy" "al_truthy(nil) -> false;\n"
+                       "al_truthy(false) -> false;\n"
+                       "al_truthy(_) -> true.\n\n")
+          ("al_assert" "al_assert(Cond, Kind) ->\n"
+                       "    case al_truthy(Cond) of\n"
+                       "        true -> ok;\n"
+                       "        false -> erlang:error({contract_failed, Kind})\n"
+                       "    end.\n\n")
+          ("al_div" "al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
+                    "    Q = A div B,\n"
+                    "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n"
+                    "        true -> Q - 1;\n"
+                    "        false -> Q\n"
+                    "    end;\n"
+                    "al_div(A, B) when is_float(A), is_float(B) ->\n"
+                    "    A / B.\n\n")
+          ("al_mod" "al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n"
+                    "    M = A rem B,\n"
+                    "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n"
+                    "        true -> M + B;\n"
+                    "        false -> M\n"
+                    "    end.\n\n")
+          ("al_wrap" "al_wrap(X) when is_integer(X) ->\n"
+                     "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n")
+          ("al_equal" "al_equal(A, B) -> A =:= B.\n\n")
+          ("al_eq" "al_eq(A, B) -> A =:= B.\n\n")
+          ("al_vec" "al_vec(Xs) -> {al_vec, Xs}.\n\n")
+          ("al_at" "al_at(nil, _) -> nil;\n"
+                   "al_at({al_vec, L}, I) ->\n"
+                   "    Len = length(L),\n"
+                   "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                   "    lists:nth(K + 1, L);\n"
+                   "al_at(L, I) when is_list(L) ->\n"
+                   "    Len = length(L),\n"
+                   "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                   "    lists:nth(K + 1, L).\n\n")
+          ("al_map_get_or" "al_map_get_or(M, K, D) when is_map(M) ->\n"
+                           "    case maps:find(K, M) of\n"
+                           "        {ok, V} -> V;\n"
+                           "        error -> D\n"
+                           "    end;\n"
+                           "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n")
+          ("al_vec_get_or" "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n"
+                           "    Len = length(L),\n"
+                           "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                           "    case K >= 0 andalso K < Len of\n"
+                           "        true -> lists:nth(K + 1, L);\n"
+                           "        false -> D\n"
+                           "    end;\n"
+                           "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n")
+          ("al_list_head_or" "al_list_head_or(nil, D) -> D;\n"
+                             "al_list_head_or([], D) -> D;\n"
+                             "al_list_head_or([H | _], _) -> H;\n"
+                             "al_list_head_or(_, _) -> erlang:error(badarg).\n\n")
+          ("al_try_parse_lisp" "al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n"
+                               "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n")
+          ("al_put" "al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n"
+                    "al_put({al_vec, L}, I, V) ->\n"
+                    "    Len = length(L),\n"
+                    "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+                    "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n"
+                    "    {al_vec, Prefix ++ [V | Suffix]}.\n\n")
+          ("al_len" "al_len(nil) -> 0;\n"
+                    "al_len({al_vec, L}) -> length(L);\n"
+                    "al_len(M) when is_map(M) -> map_size(M);\n"
+                    "al_len(L) when is_list(L) -> length(L);\n"
+                    "al_len(B) when is_binary(B) -> byte_size(B).\n\n")
+          ("al_sub" "al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n"
+                    "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n")
+          ("al_nth" "al_nth(I, L) when is_list(L), I >= 0 ->\n"
+                    "    case I < length(L) of\n"
+                    "        true -> lists:nth(I + 1, L);\n"
+                    "        false -> nil\n"
+                    "    end;\n"
+                    "al_nth(_, _) -> nil.\n\n")
+          ("al_cons" "al_cons(H, nil) -> [H];\n"
+                     "al_cons(H, T) -> [H | T].\n\n")
+          ("al_car" "al_car([H | _]) -> H;\n"
+                    "al_car(_) -> nil.\n\n")
+          ("al_cdr" "al_cdr([_ | T]) -> T;\n"
+                    "al_cdr(_) -> nil.\n\n")
+          ("al_str" "al_str(X) when is_integer(X) -> integer_to_list(X);\n"
+                    "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n"
+                    "al_str(X) when is_atom(X) -> atom_to_list(X);\n"
+                    "al_str(X) when is_list(X) -> X;\n"
+                    "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n")
+          ("al_int" "al_int(X) when is_integer(X) -> X;\n"
+                    "al_int(X) when is_float(X) -> trunc(X);\n"
+                    "al_int(S) when is_list(S) ->\n"
+                    "    case string:to_integer(string:trim(S, leading)) of\n"
+                    "        {N, _} when is_integer(N) -> N;\n"
+                    "        _ -> 0\n"
+                    "    end.\n\n")
+          ("al_f64" "al_f64(X) when is_float(X) -> X;\n"
+                    "al_f64(X) when is_integer(X) ->\n"
+                    "    try float(X)\n"
+                    "    catch\n"
+                    "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n"
+                    "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n"
+                    "    end;\n"
+                    "al_f64(S) when is_list(S) ->\n"
+                    "    case string:to_float(S) of\n"
+                    "        {F, _} when is_float(F) -> F;\n"
+                    "        _ -> al_f64(al_int(S))\n"
+                    "    end.\n\n")
+          ("al_sym" "al_sym(S) when is_list(S) -> list_to_atom(S);\n"
+                    "al_sym(A) when is_atom(A) -> A.\n\n")
+          ("al_vec_sum" "al_vec_sum({al_vec, L}) -> lists:sum(L);\n"
+                        "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n")
+          ("al_apply" "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n")
+          ("al_future" "al_future(Thunk) ->\n"
+                       "    Ref = make_ref(),\n"
+                       "    Parent = self(),\n"
+                       "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n"
+                       "    {al_future, Ref}.\n\n")
+          ("al_force" "al_force({al_future, Ref}) ->\n"
+                      "    receive {Ref, Val} -> Val end.\n\n")
+          ("al_try" "al_try(Thunk) ->\n"
+                    "    try {al_vec, [ok, Thunk()]}\n"
+                    "    catch _:Reason -> {al_vec, [err, Reason]}\n"
+                    "    end.\n\n")
+          ("al_while" "al_while(Cond, Body) ->\n"
+                      "    case Cond() of\n"
+                      "        true -> Body(), al_while(Cond, Body);\n"
+                      "        false -> nil\n"
+                      "    end.\n\n")
+          ("al_pairp" "al_pairp([_ | _]) -> true;\n"
+                      "al_pairp(_) -> false.\n\n")
+          ("al_null" "al_null(nil) -> true;\n"
+                     "al_null([]) -> true;\n"
+                     "al_null(_) -> false.\n\n")
+          ("al_vecp" "al_vecp({al_vec, _}) -> true;\n"
+                     "al_vecp(_) -> false.\n\n")
+          ("al_futurep" "al_futurep({al_future, _}) -> true;\n"
+                        "al_futurep(_) -> false.\n\n"))))))
 
 ;; ---- Erlang program entrypoints ----
 
