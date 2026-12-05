@@ -1,10 +1,11 @@
-# [Alien pure view (python) | 19 fns, 3 structs | 1 effectful]
+# [Alien pure view (python) | 21 fns, 3 structs | 1 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 A = TypeVar("A")
 Err = TypeVar("Err")
 Ok = TypeVar("Ok")
+from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -163,10 +164,9 @@ def compute_adt_score(seed: int) -> int:
 def compute_adt_none(fallback: int) -> int:
     return adt_core__unwrap_or(AdtCore__None(), (fallback if (fallback >= 0) else 0))
 
-# Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
+# Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 # local
-# !unique: iv: !i32-vec, -> !i32-vec
-def bump_i32(iv: list[int], rem: int) -> list[int]:
+def bump_i32(iv: Annotated[list[int], 4], rem: int) -> Annotated[list[int], 4]:
     # decreases: rem
     assert (rem >= 0), "requires"
     if (rem <= 0):
@@ -181,21 +181,29 @@ def bump_i32(iv: list[int], rem: int) -> list[int]:
 
 # Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 # local
-# !unique: -> !i32-vec
-def make_bumped_i32() -> list[int]:
+def make_bumped_i32() -> Annotated[list[int], 4]:
     return bump_i32(([10] * 4), 4)
 
-# Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+# Allocates the 4-lane packed i32 weight vector consumed by the dot product.
+# local
+def make_weights_i32() -> Annotated[list[int], 4]:
+    return ([2] * 4)
+
+# Builds the 5-byte u8 tag buffer carrying a marker byte at index 2.
+# local
+def make_tags_u8() -> Annotated[list[int], 5]:
+    return u8_vec_set(([65] * 5), 2, 73)
+
+# Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 # local
 def simd_summary() -> SimdStats:
-    w0 = ([2] * 4)
+    w0 = make_weights_i32()
     iv1 = make_bumped_i32()
     idot_raw = (i32_vec_dot(w0, iv1) if al_num_eq(al_len(w0), al_len(iv1)) else 0)
     idot = (idot_raw if ((idot_raw >= 0) and (idot_raw <= 1000000)) else 0)
     isum_raw = sum(iv1)
     isum = (isum_raw if ((isum_raw >= 0) and (isum_raw <= 1000000)) else 0)
-    uv0 = ([65] * 5)
-    uv1 = u8_vec_set(uv0, 2, 73)
+    uv1 = make_tags_u8()
     uidx_raw = u8_vec_find(uv1, 73, 0)
     uidx = (uidx_raw if ((uidx_raw >= -1) and (uidx_raw <= 1000000)) else -1)
     usum_raw = sum(uv1)
@@ -221,9 +229,9 @@ def split_budget(total: int) -> ScorePair:
     else:
         return [0, 0]
 
-# Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+# Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values.
 # local
-def make_entry(id: int) -> list[int]:
+def make_entry(id: int) -> Annotated[list[int], 2]:
     if ((id >= 0) and (id <= 100000)):
         return [id, (id * id)]
     else:

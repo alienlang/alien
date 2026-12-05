@@ -20,10 +20,11 @@
       (rng-key (num/u64-lo u) (num/u64-hi u))))
 
   ;; Execute rem remaining Philox-4x32 rounds with Salmon et al. SC11 constants.
+  ;; The exact 4-lane output block is length-indexed so -O2 folds away each lane read's bounds check.
   (def- philox-rounds ((c0 i64) (c1 i64) (c2 i64) (c3 i64)
-                       (k0 i64) (k1 i64) (rem i64)) -> (list i64)
+                       (k0 i64) (k1 i64) (rem i64)) -> (i64-vec 4)
     (if (fx<= rem 0)
-      (list c0 c1 c2 c3)
+      (i64-vec-from-list (list c0 c1 c2 c3))
       (let* ((p0 (num/u32-mul-wide 3528531795 c0))
              (lo0 (car p0))
              (hi0 (cdr p0))
@@ -36,6 +37,11 @@
              (nk1 (num/u32-add k1 3144134277)))
         (philox-rounds nc0 lo1 nc2 lo0 nk0 nk1 (fx- rem 1)))))
 
+  ;; Run the 10-round core on four counter lanes, the in-module path that skips the counter-list round trip.
+  (def- philox-block ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (key (pair i64 i64))) -> (i64-vec 4)
+    (philox-rounds (num/u32-mask c0) (num/u32-mask c1) (num/u32-mask c2) (num/u32-mask c3)
+                   (num/u32-mask (car key)) (num/u32-mask (cdr key)) 10))
+
   ;; Run exact 10-round Philox-4x32-10 on a 4-element u32 counter list and (k0 . k1) key pair.
   (def philox-4x32-10 ((ctr (list i64)) (key (pair i64 i64))) -> (list i64)
     (let* ((c0 (num/u32-mask (car ctr)))
@@ -45,15 +51,17 @@
            (c2 (num/u32-mask (car t2)))
            (c3 (num/u32-mask (car (cdr t2))))
            (k0 (num/u32-mask (car key)))
-           (k1 (num/u32-mask (cdr key))))
-      (philox-rounds c0 c1 c2 c3 k0 k1 10)))
+           (k1 (num/u32-mask (cdr key)))
+           ((out (i64-vec 4)) (philox-rounds c0 c1 c2 c3 k0 k1 10)))
+      (list (i64-vec-ref out 0) (i64-vec-ref out 1)
+            (i64-vec-ref out 2) (i64-vec-ref out 3))))
 
   ;; Derive an independent child key by folding an integer tag through a domain-separated Philox block.
   (def rng-split ((key (pair i64 i64)) (fold-in i64)) -> (pair i64 i64)
     (let* ((u (num/u64-from-fixnum fold-in))
-           (ctr (list (num/u64-lo u) (num/u64-hi u) 1397771348 1262836016))
-           (out (philox-4x32-10 ctr key)))
-      (cons (car out) (car (cdr out)))))
+           ((out (i64-vec 4)) (philox-block (num/u64-lo u) (num/u64-hi u)
+                                            1397771348 1262836016 key)))
+      (cons (i64-vec-ref out 0) (i64-vec-ref out 1))))
 
   ;; Convert an unsigned 32-bit word into an exact IEEE f32 uniform variate in [0.0, 1.0).
   (def u32-to-uniform-f32 ((u i64)) -> f64
@@ -72,13 +80,11 @@
     (if (fx>= i n)
       v
       (let* ((bu (num/u64-from-fixnum blk))
-             (out (philox-4x32-10 (list (num/u64-lo bu) (num/u64-hi bu) 0 0) key))
-             (r0 (car out))
-             (t1 (cdr out))
-             (r1 (car t1))
-             (t2 (cdr t1))
-             (r2 (car t2))
-             (r3 (car (cdr t2)))
+             ((out (i64-vec 4)) (philox-block (num/u64-lo bu) (num/u64-hi bu) 0 0 key))
+             (r0 (i64-vec-ref out 0))
+             (r1 (i64-vec-ref out 1))
+             (r2 (i64-vec-ref out 2))
+             (r3 (i64-vec-ref out 3))
              ((v1 !f32-vec) (set-if-lt v i n (u32-to-uniform-f32 r0)))
              ((v2 !f32-vec) (set-if-lt v1 (fx+ i 1) n (u32-to-uniform-f32 r1)))
              ((v3 !f32-vec) (set-if-lt v2 (fx+ i 2) n (u32-to-uniform-f32 r2)))
@@ -108,13 +114,11 @@
     (if (fx>= i n)
       v
       (let* ((bu (num/u64-from-fixnum blk))
-             (out (philox-4x32-10 (list (num/u64-lo bu) (num/u64-hi bu) 1 0) key))
-             (r0 (car out))
-             (t1 (cdr out))
-             (r1 (car t1))
-             (t2 (cdr t1))
-             (r2 (car t2))
-             (r3 (car (cdr t2)))
+             ((out (i64-vec 4)) (philox-block (num/u64-lo bu) (num/u64-hi bu) 1 0 key))
+             (r0 (i64-vec-ref out 0))
+             (r1 (i64-vec-ref out 1))
+             (r2 (i64-vec-ref out 2))
+             (r3 (i64-vec-ref out 3))
              (p0 (box-muller-pair r0 r1))
              (p1 (box-muller-pair r2 r3))
              ((v1 !f32-vec) (set-if-lt v i n (car p0)))

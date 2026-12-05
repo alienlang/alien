@@ -3,7 +3,7 @@
 ;;; nullable (? T) with flow-sensitive narrowing, heterogeneous (tuple ...),
 ;;; typed bind over (values ...), typed lambda, effect-polymorphic (!e) helpers,
 ;;; inline refinements, verified recursion (decreases), scoped (with-arena ...),
-;;; deep match with :when, linear !i32-vec + u8-vec SIMD ops, and full certification
+;;; deep match with :when, linear length-indexed !i32-vec + u8-vec SIMD ops, and full certification
 ;;; under --strict-types, --verify (Lean 4), and --verify-native (alien-verify).
 ;;; Run: build/alien --strict-types --file examples/hello_pure.aln --run demo
 
@@ -97,8 +97,8 @@
 (def- compute-adt-none ((fallback i64)) -> i64
   (adt/unwrap-or (adt/None) (if (>= fallback 0) fallback 0)))
 
-;; Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
-(def- bump-i32 ((iv !i32-vec) (rem i64 (>= rem 0))) -> !i32-vec
+;; Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
+(def- bump-i32 ((iv (!i32-vec 4)) (rem i64 (>= rem 0))) -> (!i32-vec 4)
   (decreases rem)
   (if (<= rem 0)
     iv
@@ -110,19 +110,26 @@
         iv))))
 
 ;; Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
-(def- make-bumped-i32 () -> !i32-vec
+(def- make-bumped-i32 () -> (!i32-vec 4)
   (bump-i32 (i32-vec-make 4 10) 4))
 
-;; Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+;; Allocates the 4-lane packed i32 weight vector consumed by the dot product.
+(def- make-weights-i32 () -> (i32-vec 4)
+  (i32-vec-make 4 2))
+
+;; Builds the 5-byte u8 tag buffer carrying a marker byte at index 2.
+(def- make-tags-u8 () -> (u8-vec 5)
+  (u8-vec-set (u8-vec-make 5 65) 2 73))
+
+;; Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 (def- simd-summary () -> SimdStats
-  (let* ((w0 (i32-vec-make 4 2))
+  (let* ((w0 (make-weights-i32))
          (iv1 (make-bumped-i32))
          (idot-raw (if (= (i32-vec-len w0) (i32-vec-len iv1)) (i32-vec-dot w0 iv1) 0))
          (idot (if (and (>= idot-raw 0) (<= idot-raw 1000000)) idot-raw 0))
          (isum-raw (i32-vec-sum iv1))
          (isum (if (and (>= isum-raw 0) (<= isum-raw 1000000)) isum-raw 0))
-         (uv0 (u8-vec-make 5 65))
-         (uv1 (u8-vec-set uv0 2 73))
+         (uv1 (make-tags-u8))
          (uidx-raw (u8-vec-find uv1 73 0))
          (uidx (if (and (>= uidx-raw -1) (<= uidx-raw 1000000)) uidx-raw -1))
          (usum-raw (u8-vec-sum uv1))
@@ -145,8 +152,8 @@
       (vec q r))
     (vec 0 0)))
 
-;; Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
-(def- make-entry ((id i64)) -> (vec i64)
+;; Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values.
+(def- make-entry ((id i64)) -> (vec i64 2)
   (if (and (>= id 0) (<= id 100000))
     (vec id (* id id))
     (vec 0 0)))
