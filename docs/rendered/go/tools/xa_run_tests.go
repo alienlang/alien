@@ -2759,6 +2759,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_toml_test.aln",
 		"tests/exp_toml_dos_time.aln",
 		"tests/exp_toml_mem_test.aln",
+		"tests/exp_cbor_scale_test.aln",
 		"tests/exp_graph_test.aln",
 		"tests/exp_diff_test.aln",
 		"tests/exp_diff_scale_test.aln",
