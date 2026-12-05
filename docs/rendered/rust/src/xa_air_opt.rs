@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 581 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 584 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -903,18 +903,51 @@ pub fn xa_air_opt_blk_succs_args(args: Val, blkidx: Val, acc: Val, seen: Val, cn
     }
 }
 
-/// Scans block instructions for h.catch.enter handler targets without allocating per-block maps.
+/// Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps.
 pub fn xa_air_opt_blk_succs_insts(insts: Val, i: Val, n: Val, blkidx: Val, acc: Val, seen: Val, cnt: Val) -> Val {
     if (i >= n) {
         acc
     } else {
         let ins = al_vec_ref(insts, i);
         let op = xa_air_inst_op(ins);
-        if ((op == "h.catch.enter") || al_eq(op, sym("h.catch.enter"))) {
+        if ((op == "h.catch.enter") ||
+            al_eq(op, sym("h.catch.enter")) ||
+            (op == "h.case") ||
+            al_eq(op, sym("h.case"))) {
             let res = xa_air_opt_blk_succs_args(xa_air_inst_args(ins), blkidx, acc, seen, cnt);
             xa_air_opt_blk_succs_insts(insts, al_wrap((i + 1)), n, blkidx, nth(0, res), nth(1, res), nth(2, res))
         } else {
             xa_air_opt_blk_succs_insts(insts, al_wrap((i + 1)), n, blkidx, acc, seen, cnt)
+        }
+    }
+}
+
+/// Checks whether any instruction in insts[i..n) is an h.case body-level dispatch.
+// local
+fn xa_air_opt_insts_has_hcase_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else {
+        let op = xa_air_inst_op(al_vec_ref(insts, i));
+        if ((op == "h.case") || al_eq(op, sym("h.case"))) {
+            true
+        } else {
+            xa_air_opt_insts_has_hcase_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
+// local
+fn xa_air_opt_rpo_has_hcase_p(rpo: Val, blocks: Vec<Val>) -> bool {
+    if rpo.is_none() {
+        None
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)));
+        if al_truthy(xa_air_opt_insts_has_hcase_p(insts, 0, insts.len())) {
+            true
+        } else {
+            xa_air_opt_rpo_has_hcase_p(tail(rpo), blocks)
         }
     }
 }
@@ -1359,7 +1392,13 @@ pub fn xa_air_opt_prune_unreachable_with_rpo(blocks: Val, blkidx: Val, rr_opt: V
     if (nb <= 1) {
         vec![blocks, blkidx, None, (if (nb == 1) { vec![0] } else { None })]
     } else {
-        let rr = (if rr_opt.is_none() { xa_air_opt_blks_rpo(blocks, blkidx) } else { rr_opt });
+        let rr0 = (if rr_opt.is_none() { xa_air_opt_blks_rpo(blocks, blkidx) } else { rr_opt });
+        let rr = if ((xa_air_opt_rn_count(tail(rr0)) < nb) &&
+                al_truthy(xa_air_opt_rpo_has_hcase_p(head(rr0), blocks))) {
+            xa_air_opt_blks_rpo_opt(blocks, blkidx, true)
+        } else {
+            rr0
+        };
         let rpo = head(rr);
         let rpo_num = tail(rr);
         if (xa_air_opt_rn_count(rpo_num) == nb) {
@@ -5462,7 +5501,20 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     let gv_rr = (if al_truthy(pre_chg) { None } else { nth(3, gv) });
     let cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (if gv_rr.is_none() { None } else { head(gv_rr) }));
     let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (if (al_truthy(pre_chg) || al_truthy(tail(cr))) { None } else { gv_rr }));
-    let dr = xa_air_opt_dce_after_prune(pr, has_hnd);
+    let has_hcase = if (!al_truthy(has_hnd)) {
+        if ((nth(0, pr)).len() > 1) {
+            if (!(al_eq(nth(3, pr), (if gv_rr.is_none() { None } else { head(gv_rr) })))) {
+                xa_air_opt_rpo_has_hcase_p(nth(3, pr), nth(0, pr))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let dr = xa_air_opt_dce_after_prune(pr, (if al_truthy(has_hnd) { has_hnd } else { has_hcase }));
     let rf = if (al_truthy(tail(pt)) ||
             al_truthy(nth(2, gv)) ||
             al_truthy(pre_chg) ||
@@ -12331,7 +12383,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     } else {
         xa_air_opt_l_jump_thread_core_opt(sr_blks, has_hcase)
     };
-    let rr0 = (if al_truthy(tail(tr)) { None } else { sr_rr });
+    let rr0 = (if (al_truthy(tail(tr)) || al_truthy(has_hcase)) { None } else { sr_rr });
     let sc = if (nb <= 1) {
         vec![
             head(tr),
@@ -12340,7 +12392,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
             (if (nb == 1) { cons(vec![0], map_put(HashMap::new(), 0, 0)) } else { None })
         ]
     } else {
-        xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, has_hnd, has_hcase)
+        xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, (if al_truthy(has_hnd) { has_hnd } else { has_hcase }), has_hcase)
     };
     let sc_blks = nth(0, sc);
     let sc_blkidx = nth(1, sc);
@@ -13608,7 +13660,8 @@ pub fn xa_air_opt_selftest() -> Val {
         xa_air_opt_st_check({
             let er = xa_air_opt_blks_rpo_opt(vec![], None, None);
             (head(er).is_none() && (xa_air_opt_rn_count(tail(er)) == 0))
-        }, "rpo-empty-blocks")
+        }, "rpo-empty-blocks"),
+        xa_air_opt_st_check(xa_air_opt_st_hcase_kept_p(), "h-l-hcase-targets-kept")
     ];
     let fails = xa_air_opt_st_collect_fails(checks, None);
     if fails.is_none() {
@@ -13616,6 +13669,29 @@ pub fn xa_air_opt_selftest() -> Val {
     } else {
         vec![None, "xa-air-opt-selftest", fails]
     }
+}
+
+/// Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.
+// local
+fn xa_air_opt_st_hcase_kept_p() -> Val {
+    let src = "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))";
+    let pr = xa_air_parse_str(src);
+    let ho = (if al_truthy(xa_air_err_p(pr)) { pr } else { xa_air_opt_h_mod(tail(pr)) });
+    let hv = (if al_truthy(xa_air_err_p(ho)) { vec![None, None] } else { xa_air_verify_mod(tail(ho)) });
+    let hfn = (if al_truthy(xa_air_err_p(ho)) { None } else { xa_air_opt_st_find_fn(tail(ho), "f") });
+    let lo = (if al_truthy(xa_air_err_p(pr)) { pr } else { xa_air_opt_l_mod(tail(pr)) });
+    let lv = (if al_truthy(xa_air_err_p(lo)) { vec![None, None] } else { xa_air_verify_mod(tail(lo)) });
+    let lfn = (if al_truthy(xa_air_err_p(lo)) { None } else { xa_air_opt_st_find_fn(tail(lo), "f") });
+    (
+        (!head(hv).is_none()) &&
+        (
+            (!hfn.is_none()) &&
+            (
+                (xa_air_fn_blocks(hfn).len() == 3) &&
+                ((!head(lv).is_none()) && ((!lfn.is_none()) && (xa_air_fn_blocks(lfn).len() == 3)))
+            )
+        )
+    )
 }
 
 /// Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

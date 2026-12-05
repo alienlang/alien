@@ -3583,10 +3583,11 @@ pub fn xav_fx_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fa
     }
 }
 
-/// Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
-/// followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
-/// fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
-pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> Val {
+/// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
+/// or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
+/// On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
+/// hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val) -> Val {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         (-1, 0)
@@ -3595,7 +3596,12 @@ pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, 
         let op0 = head(ins0);
         let ins1 = al_at(imap, al_wrap((i0 - 1)));
         let op1 = head(ins1);
-        let r = (if ((op1 == 28) && numberp(nth(1, ins1)) && (nth(1, ins1) == nth(2, ins1))) { nth(1, ins1) } else { (if ((op1 == 10) && numberp(nth(1, ins1)) && (nth(2, ins1) == 0)) { nth(1, ins1) } else { -1 }) });
+        let r = (if ((op1 == 28) && numberp(nth(1, ins1)) && (nth(1, ins1) == nth(2, ins1))) { nth(1, ins1) } else { (if ((op1 == 10) &&
+            numberp(nth(1, ins1)) &&
+            numberp(nth(2, ins1)) &&
+            (!(f64p(nth(2, ins1)))) &&
+            al_truthy(xav_i32_ok_p(nth(2, ins1))) &&
+            ((nth(2, ins1) & 7) == 0)) { nth(1, ins1) } else { -1 }) });
         if ((r < 0) || (r >= 16) || (!((op0 == 5) || (op0 == 6)))) {
             (-1, 0)
         } else {
@@ -3610,7 +3616,9 @@ pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, 
             if (z_blk < 0) {
                 (-1, 0)
             } else {
-                (z_blk, xav_bit(r))
+                let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+                let v1 = al_map_get_or(vids, r, r);
+                (z_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
             }
         }
     }
@@ -8495,7 +8503,7 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiI
         (gb, gm, -1, 0)
     } else {
         let (ib, im) = xav_impl_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (if pairp(pre) { tail(pre) } else { None }));
-        let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, al_wrap((b + 1)));
+        let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (if pairp(pre) { head(pre) } else { None }));
         if (ib >= 0) {
             (ib, im, zb, zm)
         } else {
@@ -9577,7 +9585,10 @@ pub fn xav_air_negative_tests() -> Val {
         xav_amir_neg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142", 2, true, vec![0, "xfn_aneg142"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 12], vec![13, 0, 7], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143", 2, true, vec![0, "xfn_aneg143"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 5], vec![13, 0, 7], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 0, 11], vec![3, 5, -56, 0], vec![2, 1, 5, -56], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-zero-guard-polarity", "xfn_aneg144", 2, true, vec![0, "xfn_aneg144"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![10, 7, 7], vec![140, "e", 0], vec![141, 0], vec![28, 0, 0], vec![5, "e", 9], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, true, vec![0, "xfn_aneg145"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 5], vec![28, 0, 0], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+        xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, true, vec![0, "xfn_aneg145"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 5], vec![28, 0, 0], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2, true, vec![0, "xfn_aneg146"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 7], vec![5, "ne", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2, true, vec![0, "xfn_aneg147"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 64], vec![5, "e", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, true, vec![0, "xfn_aneg148"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 7], vec![4, 0, 7], vec![28, 7, 7], vec![5, "ne", 9], vec![148, 1, 0, 7, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
     ]
 }
 
@@ -9607,7 +9618,9 @@ pub fn xav_air_mir_positive_tests() -> Val {
                 None
             ]
         ),
-        xav_amir_pos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2, true, vec![0, "xfn_apos8"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![10, 7, 7], vec![140, "e", 0], vec![141, 0], vec![28, 0, 0], vec![5, "e", 1], vec![7, 9], vec![0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+        xav_amir_pos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2, true, vec![0, "xfn_apos8"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![10, 7, 7], vec![140, "e", 0], vec![141, 0], vec![28, 0, 0], vec![5, "e", 1], vec![7, 9], vec![0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-fixconst-guard", "xfn_apos9", 2, true, vec![0, "xfn_apos9"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 64], vec![5, "ne", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2, true, vec![0, "xfn_apos10"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 2, 7], vec![1, 0, 2], vec![28, 2, 2], vec![5, "ne", 9], vec![148, 1, 0, 2, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
     ]
 }
 
@@ -10080,6 +10093,18 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
         cons(
             "air-mir-neg-zero-guard-rbp-copy",
             "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fixconst-guard-nontag0",
+            "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fixconst-guard-polarity",
+            "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-zero-guard-copy-clobbered",
+            "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 }
