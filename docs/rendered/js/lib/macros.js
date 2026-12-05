@@ -464,7 +464,7 @@ function macros__validTypeIdentP(s) {
         return (
           al_bool((stringFind(low, "|", 0n) >= 0n)) ||
           al_bool((stringFind(
-            "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+            "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
             ("|" + (low + "|")),
             0n
           ) < 0n))

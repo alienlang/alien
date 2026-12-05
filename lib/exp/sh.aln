@@ -30,11 +30,20 @@
   ;; Environment overrides applied left to right, so the last pair naming a variable wins.
   (type EnvPairs (list EnvPair))
 
+  ;; Typed PID of a pool worker actor receiving indexed jobs or the nil shutdown sentinel.
+  (type (WorkerPid k s) (pid (? (IndexedJob k s))))
+
+  ;; Typed completion message sent from a pool worker back to its coordinator.
+  (type (WorkerDoneMsg k s) (tuple sym (WorkerPid k s) i64 (ParallelResult k)))
+
+  ;; Typed PID of the pool coordinator receiving worker completion notices.
+  (type (ParentPid k s) (pid (WorkerDoneMsg k s)))
+
   ;; List of spawned worker actor PIDs.
-  (type PidList (list pid))
+  (type (PidList k s) (list (WorkerPid k s)))
 
   ;; Membership map tracking currently alive worker actor PIDs.
-  (type LiveWorkers (map pid bool))
+  (type (LiveWorkers k s) (map (WorkerPid k s) bool))
 
   ;; Subprocess execution result tuple carrying normalized exit code, stdout, and stderr.
   (type ExecResult (tuple i64 str str))
@@ -47,13 +56,13 @@
   (type (TimedRssResult r) (tuple i64 str str i64 r))
 
   ;; Submitted job spec #(id argv env-pairs cwd timeout-secs) over job-id type k and timeout type s.
-  (type (JobSpec k s) (tuple k ArgvList (? EnvPairs) (? str) (? s)))
+  (type (JobSpec k s) (tuple k ArgvList (? EnvPairs) (? str) s))
 
   ;; Job spec tagged with its 0-based submission index, as dispatched to a worker.
-  (type (IndexedJob k s) (tuple i64 k ArgvList (? EnvPairs) (? str) (? s)))
+  (type (IndexedJob k s) (tuple i64 k ArgvList (? EnvPairs) (? str) s))
 
   ;; Map from active worker PIDs to their currently executing job descriptors.
-  (type (ActiveJobs k s) (map pid (IndexedJob k s)))
+  (type (ActiveJobs k s) (map (WorkerPid k s) (IndexedJob k s)))
 
   ;; Parallel worker execution result tuple carrying job id, exit code, stdout, stderr, and elapsed ms.
   (type (ParallelResult k) (tuple k i64 str str i64))
@@ -116,25 +125,38 @@
   (def- has-nul-p ((s str)) -> bool
     (fx>= (bytes-find-byte s 0 0) 0))
 
-  ;; Check that a value is a non-empty string free of NUL bytes.
-  (def- valid-nonempty-str-p ((s (? str))) -> bool
-    (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
+  ;; Check that a value is a non-empty string free of NUL bytes (polymorphic so dynamic validation never traps).
+  (def- (valid-nonempty-str-p a) ((s a)) -> bool
+    (if (stringp s)
+      (let ((ss (as-str s)))
+        (and (fx> (len ss) 0) (not (has-nul-p ss))))
+      nil))
 
-  ;; Check that a value is a string (possibly empty) free of NUL bytes.
-  (def- valid-str-p ((s (? str))) -> bool
-    (and (stringp s) (not (has-nul-p s))))
+  ;; Check that a value is a string (possibly empty) free of NUL bytes (polymorphic so dynamic validation never traps).
+  (def- (valid-str-p a) ((s a)) -> bool
+    (if (stringp s)
+      (not (has-nul-p (as-str s)))
+      nil))
 
-  ;; Validate that an argv list is a non-empty proper list of NUL-free strings.
+  ;; Validate that an argv tail is a proper list of NUL-free strings without trapping on improper tails.
   (def- valid-argv-loop ((xs ArgvList)) -> bool
     (cond
       ((null xs) t)
       ((not (pairp xs)) nil)
       ((not (valid-str-p (car xs))) nil)
-      (t (valid-argv-loop (cdr xs)))))
+      (t
+       (let ((rest (cdr xs)))
+         (or (null rest) (and (pairp rest) (valid-argv-loop rest)))))))
+
+  ;; Typed half of valid-argv-p, entered only after (pairp argv) holds.
+  (def- valid-argv-pair-p ((argv ArgvList)) -> bool
+    (and (valid-nonempty-str-p (car argv))
+         (let ((rest (cdr argv)))
+           (or (null rest) (and (pairp rest) (valid-argv-loop rest))))))
 
   ;; Check that argv is a non-empty proper list of NUL-free strings with a non-empty executable name.
-  (def- valid-argv-p ((argv ArgvList)) -> bool
-    (and (pairp argv) (valid-nonempty-str-p (car argv)) (valid-argv-loop (cdr argv))))
+  (def- (valid-argv-p a) ((argv a)) -> bool
+    (and (pairp argv) (apply valid-argv-pair-p (list argv))))
 
   ;; Validate that a byte can begin a POSIX environment variable name ([A-Za-z_]).
   (def- env-start-byte-p ((c i64)) -> bool
@@ -155,26 +177,32 @@
       (t (valid-env-name-loop s (fx+ i 1) n))))
 
   ;; Check that name matches ^[A-Za-z_][A-Za-z0-9_]*$ so shell env lookups can never inject syntax.
-  (def- valid-env-name-p ((name (? str))) -> bool
-    (and (stringp name)
-         (fx> (len name) 0)
-         (env-start-byte-p (at name 0))
-         (valid-env-name-loop name 1 (len name))))
+  (def- (valid-env-name-p a) ((name a)) -> bool
+    (if (stringp name)
+      (let ((s (as-str name)))
+        (and (fx> (len s) 0)
+             (env-start-byte-p (at s 0))
+             (valid-env-name-loop s 1 (len s))))
+      nil))
 
   ;; Check that a bare command name has no path separator, NUL, empty value, or dot-traversal segment.
-  (def- valid-bare-name-p ((name (? str))) -> bool
-    (and (stringp name)
-         (valid-nonempty-str-p name)
-         (not (equal name "."))
-         (not (equal name ".."))
-         (fx< (bytes-find-byte name 0 47) 0)))
+  (def- (valid-bare-name-p a) ((name a)) -> bool
+    (if (stringp name)
+      (let ((s (as-str name)))
+        (and (valid-nonempty-str-p s)
+             (not (equal s "."))
+             (not (equal s ".."))
+             (fx< (bytes-find-byte s 0 47) 0)))
+      nil))
 
   ;; Check that a mktemp prefix is safe to embed in a filename template (no slash, NUL, or '..').
-  (def- valid-prefix-p ((pfx (? str))) -> bool
-    (and (stringp pfx)
-         (valid-nonempty-str-p pfx)
-         (fx< (bytes-find-byte pfx 0 47) 0)
-         (fx< (string-find pfx ".." 0) 0)))
+  (def- (valid-prefix-p a) ((pfx a)) -> bool
+    (if (stringp pfx)
+      (let ((s (as-str pfx)))
+        (and (valid-nonempty-str-p s)
+             (fx< (bytes-find-byte s 0 47) 0)
+             (fx< (string-find s ".." 0) 0)))
+      nil))
 
   ;; Strip exactly one trailing LF (the line terminator of pwd/readlink/mktemp output), keeping a CR that is part
   ;; of the path itself so "dir\r" never collapses to a sibling "dir".
@@ -582,7 +610,7 @@
     (let ((tr (xa-try (lambda () -> str (read-file path)))))
       (if (eq (at tr 0) 'ok)
         (cons t (at tr 1))
-        (cons nil (at tr 1)))))
+        (cons nil (str (at tr 1))))))
 
   ;; Compare two regular files byte-for-byte in pure Alien via sys-stat and guarded read-file (zero subprocess forks).
   (def files-equal-p ((p1 (? str)) (p2 (? str))) -> bool (!fs-ro !try)
@@ -1337,6 +1365,8 @@
                 (vec 127 "" "run-parallel: invalid argv"))
                ((and (not (null dir)) (not (valid-nonempty-str-p dir)))
                 (vec 127 "" "run-parallel: invalid cwd"))
+               ((and (not (null env-pairs)) (not (pairp env-pairs)))
+                (vec 127 "" "exec-env: env-pairs must be a proper list"))
                (t
                 (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
                   (if (not (at built 0))
@@ -1368,7 +1398,7 @@
       (vec id (at res 0) (at res 1) (at res 2) dt)))
 
   ;; Worker OS-thread actor loop executing pure-data job specs until it receives a nil shutdown sentinel.
-  (def- pool-worker-loop ((parent pid)) -> bool (!io !fs-ro !exec !actors !try)
+  (def- (pool-worker-loop k s) ((parent (ParentPid k s))) -> bool (!io !fs-ro !exec !actors !try)
     (let ((msg (recv)))
       (if (null msg)
         nil
@@ -1411,7 +1441,7 @@
                           (cons (vec idx (at sp 0) (at sp 1) (at sp 2) (at sp 3) (at sp 4)) acc)))))
 
   ;; Spawn and monitor n bounded OS-thread worker actors pointing back to parent.
-  (def- spawn-pool-workers ((parent pid) (n i64) (acc PidList)) -> PidList (!io !fs-ro !exec !actors !try)
+  (def- (spawn-pool-workers k s) ((parent (ParentPid k s)) (n i64) (acc (PidList k s))) -> (PidList k s) (!io !fs-ro !exec !actors !try)
     (if (fx<= n 0)
       acc
       (let ((pid (spawn pool-worker-loop (list parent))))
@@ -1420,13 +1450,13 @@
           (spawn-pool-workers parent (fx- n 1) (cons pid acc))))))
 
   ;; Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been consumed.
-  (def- init-live-workers ((pids PidList) (acc LiveWorkers)) -> LiveWorkers
+  (def- (init-live-workers k s) ((pids (PidList k s)) (acc (LiveWorkers k s))) -> (LiveWorkers k s)
     (if (null pids)
       acc
       (init-live-workers (cdr pids) (put acc (car pids) t))))
 
   ;; Send one initial job to each spawned worker and return #(remaining-jobs pending-count active-map).
-  (def- (dispatch-initial-jobs k s) ((pids PidList) (jobs (list (IndexedJob k s))) (pending i64) (active (ActiveJobs k s)))
+  (def- (dispatch-initial-jobs k s) ((pids (PidList k s)) (jobs (list (IndexedJob k s))) (pending i64) (active (ActiveJobs k s)))
       -> (InitialDispatch k s) !actors
     (if (or (null pids) (null jobs))
       (vec jobs pending active)
@@ -1448,8 +1478,8 @@
 
   ;; Collect worker results and monitor DOWN notices into an index-keyed HAMT map while feeding queued jobs.
   (def- (pool-coord-loop k s) ((rem-jobs (list (IndexedJob k s))) (pending i64) (results (ResultMap k))
-                               (active (ActiveJobs k s)) (live LiveWorkers))
-      -> (pair (ResultMap k) LiveWorkers) !actors
+                               (active (ActiveJobs k s)) (live (LiveWorkers k s)))
+      -> (pair (ResultMap k) (LiveWorkers k s)) !actors
     (if (fx<= pending 0)
       (cons results live)
       (let ((ev (recv-match
@@ -1486,7 +1516,7 @@
                   (pool-coord-loop rem-jobs pending1 results1 active1 live1)))))))))
 
   ;; Consume remaining normal monitor DOWN notices for our own workers so none leak into the caller's mailbox.
-  (def- drain-worker-downs ((live LiveWorkers)) -> bool !actors
+  (def- (drain-worker-downs k s) ((live (LiveWorkers k s))) -> bool !actors
     (if (fx<= (map-len live) 0)
       nil
       (let ((wpid (recv-match

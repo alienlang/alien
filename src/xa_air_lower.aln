@@ -1868,6 +1868,21 @@
     (let ((r (xa-air-l-emit1 "v" "val" op (list (list 'var acc) (list 'var (car vnames))) st)))
       (xa-air-l-fold-binop-loop op (car r) (cdr vnames) (cdr r)))))
 
+;; Fold the third and later operands of a direct +, - or * call, tagging each step `(attr vfold t)` so its cold path
+;; (rt_add2_fold / rt_sub2_fold / rt_mul2_fold) raises alien-eval's f64-fold diagnostic for a non-f64 operand.
+(def xa-air-l-fold-arith-loop (op acc vnames st)
+  (if (null vnames)
+    (cons acc st)
+    (let ((r (xa-air-l-emit1-attrs "v" "val" op (list (list 'var acc) (list 'var (car vnames)))
+               (list (list "vfold" t)) st)))
+      (xa-air-l-fold-arith-loop op (car r) (cdr vnames) (cdr r)))))
+
+;; Left-fold a direct 2+ operand +, - or *: the first binary step is a plain AIR-H op (so (+ 1.5 2) still raises
+;; "Expected integer") and every later step continues the fold through xa-air-l-fold-arith-loop.
+(def xa-air-l-fold-arith (op vnames st)
+  (let ((r (xa-air-l-emit1 "v" "val" op (list (list 'var (car vnames)) (list 'var (car (cdr vnames)))) st)))
+    (xa-air-l-fold-arith-loop op (car r) (cdr (cdr vnames)) (cdr r))))
+
 ;; Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions.
 (def xa-air-l-build-list-loop (rev-vs tail-v st)
   (if (null rev-vs)
@@ -2951,7 +2966,7 @@
                     (list (list 'var (car vnames)) (list 'var (car rz))) (cdr rz))))
           (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
        (t
-        (let ((r (xa-air-l-fold-binop-loop "h.add" (car vnames) (cdr vnames) st)))
+        (let ((r (xa-air-l-fold-arith "h.add" vnames st)))
           (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))))
     ((eq tag 'prim-sub)
      (if (null (cdr vnames))
@@ -2959,7 +2974,7 @@
               (r (xa-air-l-emit1 "v" "val" "h.sub"
                    (list (list 'var (car rz)) (list 'var (car vnames))) (cdr rz))))
          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))
-       (let ((r (xa-air-l-fold-binop-loop "h.sub" (car vnames) (cdr vnames) st)))
+       (let ((r (xa-air-l-fold-arith "h.sub" vnames st)))
          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))))
     ((eq tag 'prim-mul)
      (cond
@@ -2972,7 +2987,7 @@
                     (list (list 'var (car vnames)) (list 'var (car ro))) (cdr ro))))
           (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
        (t
-        (let ((r (xa-air-l-fold-binop-loop "h.mul" (car vnames) (cdr vnames) st)))
+        (let ((r (xa-air-l-fold-arith "h.mul" vnames st)))
           (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))))
     ((eq tag 'prim-div)
      (let ((r (xa-air-l-fold-binop-loop "h.div" (car vnames) (cdr vnames) st)))
@@ -5618,8 +5633,11 @@
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          ((xa-air-l-builtin-sym-p bnm)
+          ;; A first-class funcall/apply closure needs no `dyn` where indirect calls are already verified pure, exactly
+          ;; like a direct (funcall f ...) on an unknown f (xa-air-l-plan-builtin-opts).
           (let* ((bi (xa-air-l-rt-builtin bnm))
-                 (cap (if (null bi) (xa-op-required-cap bnm) (nth 3 bi)))
+                 (cap0 (if (null bi) (xa-op-required-cap bnm) (nth 3 bi)))
+                 (cap (if (and (equal cap0 "dyn") (xa-air-l-pure-clo-ok-p st)) nil cap0))
                  (attrs (if (null cap) nil (list (list "cap" cap))))
                  (st0 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
@@ -10979,6 +10997,16 @@
     ((equal op "h.mul") (list "l.mul.ovf" "rt_mul2" t))
     (t nil)))
 
+;; Like xa-air-h2l-gen-arith-info, but a later step of a direct n-ary fold (`(attr vfold t)`) falls back to the
+;; rt_*2_fold routine, which raises the f64-fold diagnostic when the accumulator is f64 and the operand is not.
+(def xa-air-h2l-gen-arith-info-attrs (op attrs)
+  (cond
+    ((not (xa-air-v-has-attr-p attrs "vfold")) (xa-air-h2l-gen-arith-info op))
+    ((equal op "h.add") (list "l.add.ovf" "rt_add2_fold" nil))
+    ((equal op "h.sub") (list "l.sub.ovf" "rt_sub2_fold" nil))
+    ((equal op "h.mul") (list "l.mul.ovf" "rt_mul2_fold" t))
+    (t nil)))
+
 ;; Map generic numeric comparisons (`h.lt`/`le`/`gt`/`ge`/`h.num.eq`) to `(l-cmp-op runtime-fallback)` descriptors.
 (def xa-air-h2l-gen-cmp-info (op)
   (cond
@@ -12899,7 +12927,7 @@
             (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
       (t
        (let ((rtn (xa-air-h2l-rt-op-name op (xa-list-len args)))
-             (gai (xa-air-h2l-gen-arith-info op))
+             (gai (xa-air-h2l-gen-arith-info-attrs op attrs))
              (gci (xa-air-h2l-gen-cmp-info op)))
          (cond
            ((or (not (null (xa-air-h2l-fx-bin-l-op op)))

@@ -570,6 +570,12 @@
                   (s/fmt-table (list "a" "" "") (list (list "b" "" ""))) "a\n-\nb"))
          (_26b (assert-eq "fmt-table header separator keeps empty interior columns"
                   (s/fmt-table (list "a" "" "b") nil) "a    b\n-    -"))
+         (_26c (assert-eq "fmt-table uniformly mixed rows compile and align"
+                  (s/fmt-table (list "Name" "Count") (list (list "foo" 42) (list "bar" 99)))
+                  "Name  Count\n----  -----\nfoo   42\nbar   99"))
+         (_26d (assert-eq "fmt-table single mixed row compiles and aligns"
+                  (s/fmt-table (list "K" "V") (list (list "k" 1.5)))
+                  "K  V\n-  ---\nk  1.5"))
          (d4300 (cat "9" (rep-str "0" 4299)))
          (_27 (assert-eq "M10 parse-uint 4300 digits" (s/parse-uint d4300) (string-to-number d4300)))
          (_28 (assert-eq "M10 parse-uint 4301 digits" (s/parse-uint (cat d4300 "0")) nil))
@@ -634,7 +640,15 @@
          (_38 (assert-err "R17 short DEL rejected" (cli/parse-args nil (list (list "dl" 'flag (bytes-byte 127) nil "Dl")))))
          (_39 (assert-err "R17 long NUL rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 0) "b") 'flag nil nil "Nl")))))
          (_40 (assert-err "R17 long ctrl 0x01 rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 1) "b") 'flag nil nil "Ct")))))
-         (_41 (assert-err "R17 long DEL rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 127) "b") 'flag nil nil "Dl"))))))
+         (_41 (assert-err "R17 long DEL rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 127) "b") 'flag nil nil "Dl")))))
+         ;; R28: format-usage prints normalized defaults (unquoted ints, widened f64s) matching parse-args
+         (norm-usage (cli/format-usage "app" "" (list (list "port" 'int "-p" "8080" "TCP port")
+                                                      (list "rate" 'f64 "-r" 5 "Rate"))))
+         (_42 (assert-true "R28 usage formats normalized string int default without quotes"
+                           (and (s/contains norm-usage "(default: 8080)")
+                                (not (s/contains norm-usage "(default: \"8080\")")))))
+         (_43 (assert-true "R28 usage formats normalized int f64 default as float"
+                           (s/contains norm-usage "(default: 5.0)"))))
     'wave1-cli-ok))
 
 ;; Entry point running all pure module tests under --caps none and returning a summary list.

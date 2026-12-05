@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 892 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3071,6 +3071,28 @@ export function xaAirLFoldBinopLoop(op: unknown, acc: unknown, vnames: unknown, 
   }
 }
 
+/**
+ * Fold the third and later operands of a direct +, - or * call, tagging each step `(attr vfold t)` so its cold path
+ * (rt_add2_fold / rt_sub2_fold / rt_mul2_fold) raises alien-eval's f64-fold diagnostic for a non-f64 operand.
+ */
+export function xaAirLFoldArithLoop(op: unknown, acc: unknown, vnames: unknown, st: unknown): unknown {
+  if ((vnames === null)) {
+    return cons(acc, st);
+  } else {
+    const r = xaAirLEmit1Attrs("v", "val", op, [[sym("var"), acc], [sym("var"), head(vnames)]], [["vfold", true]], st);
+    return xaAirLFoldArithLoop(op, head(r), tail(vnames), tail(r));
+  }
+}
+
+/**
+ * Left-fold a direct 2+ operand +, - or *: the first binary step is a plain AIR-H op (so (+ 1.5 2) still raises
+ * "Expected integer") and every later step continues the fold through xa-air-l-fold-arith-loop.
+ */
+export function xaAirLFoldArith(op: unknown, vnames: unknown, st: unknown): unknown {
+  const r = xaAirLEmit1("v", "val", op, [[sym("var"), head(vnames)], [sym("var"), head(tail(vnames))]], st);
+  return xaAirLFoldArithLoop(op, head(r), tail(tail(vnames)), tail(r));
+}
+
 /** Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions. */
 export function xaAirLBuildListLoop(revVs: unknown, tailV: unknown, st: unknown): unknown {
   if ((revVs === null)) {
@@ -4480,7 +4502,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
       const r = xaAirLEmit1("v", "val", "h.add", [[sym("var"), head(vnames)], [sym("var"), head(rz)]], tail(rz));
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     } else {
-      const r = xaAirLFoldBinopLoop("h.add", head(vnames), tail(vnames), st);
+      const r = xaAirLFoldArith("h.add", vnames, st);
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     }
   } else if (al_eq(tag, sym("prim-sub"))) {
@@ -4489,7 +4511,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
       const r = xaAirLEmit1("v", "val", "h.sub", [[sym("var"), head(rz)], [sym("var"), head(vnames)]], tail(rz));
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     } else {
-      const r = xaAirLFoldBinopLoop("h.sub", head(vnames), tail(vnames), st);
+      const r = xaAirLFoldArith("h.sub", vnames, st);
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     }
   } else if (al_eq(tag, sym("prim-mul"))) {
@@ -4501,7 +4523,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
       const r = xaAirLEmit1("v", "val", "h.mul", [[sym("var"), head(vnames)], [sym("var"), head(ro)]], tail(ro));
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     } else {
-      const r = xaAirLFoldBinopLoop("h.mul", head(vnames), tail(vnames), st);
+      const r = xaAirLFoldArith("h.mul", vnames, st);
       return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
     }
   } else if (al_eq(tag, sym("prim-div"))) {
@@ -7925,7 +7947,8 @@ export function xaAirLEval(expr: unknown, env: unknown, inTail: unknown, wantMv:
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     } else if (al_truthy(xaAirLBuiltinSymP(bnm))) {
       const bi = xaAirLRtBuiltin(bnm);
-      const cap = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));
+      const cap0 = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));
+      const cap = ((al_equal(cap0, "dyn") && al_truthy(xaAirLPureCloOkP(st))) ? null : cap0);
       const attrs = ((cap === null) ? null : [["cap", cap]]);
       const st0 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
@@ -15598,6 +15621,24 @@ export function xaAirH2lGenArithInfo(op: unknown): unknown {
   }
 }
 
+/**
+ * Like xa-air-h2l-gen-arith-info, but a later step of a direct n-ary fold (`(attr vfold t)`) falls back to the
+ * rt_*2_fold routine, which raises the f64-fold diagnostic when the accumulator is f64 and the operand is not.
+ */
+export function xaAirH2lGenArithInfoAttrs(op: unknown, attrs: unknown): unknown {
+  if ((!(al_truthy(xaAirVHasAttrP(attrs, "vfold"))))) {
+    return xaAirH2lGenArithInfo(op);
+  } else if (al_equal(op, "h.add")) {
+    return ["l.add.ovf", "rt_add2_fold", null];
+  } else if (al_equal(op, "h.sub")) {
+    return ["l.sub.ovf", "rt_sub2_fold", null];
+  } else if (al_equal(op, "h.mul")) {
+    return ["l.mul.ovf", "rt_mul2_fold", true];
+  } else {
+    return null;
+  }
+}
+
 /** Map generic numeric comparisons (`h.lt`/`le`/`gt`/`ge`/`h.num.eq`) to `(l-cmp-op runtime-fallback)` descriptors. */
 export function xaAirH2lGenCmpInfo(op: unknown): unknown {
   if (al_equal(op, "h.lt")) {
@@ -18087,7 +18128,7 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
     }
   } else {
     const rtn = xaAirH2lRtOpName(op, xaListLen(args));
-    const gai = xaAirH2lGenArithInfo(op);
+    const gai = xaAirH2lGenArithInfoAttrs(op, attrs);
     const gci = xaAirH2lGenCmpInfo(op);
     if (((!(xaAirH2lFxBinLOp(op) === null)) ||
       (!(xaAirH2lFxCmpLOp(op) === null)) ||
