@@ -154,6 +154,8 @@ def xa_acr_a64_strip_svc_apple(ir, acc):
             ],
             acc
         ))
+    elif al_equal(head(ir), [sym("lbl"), "rt_acr_sys_mremap"]):
+        return xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), cons([sym("ret")], cons([sym("movn"), 0, 21, 0], cons([sym("lbl"), "rt_acr_sys_mremap"], acc))))
     elif (al_equal(head(ir), [sym("movz"), 8, 94, 0]) and
         pairp(tail(ir)) and
         al_equal(head(tail(ir)), [sym("svc"), 0])):

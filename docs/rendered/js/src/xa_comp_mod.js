@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1003 fns, 0 structs | 111 effectful]
+// [Alien pure view (js) | 1008 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -12452,16 +12452,17 @@ function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, trace
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP) {
-  return xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, null);
+  return xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, null, null);
 }
 
 /**
  * AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
- * (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
+ * (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
+ * `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
  */
 /** @caps (!jit !try) */
-function xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash) {
-  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash);
+function xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash, mtOpts) {
+  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash, mtOpts);
   return xaAirPrepCmodCanonTail(al_at(hd, 0n), al_at(hd, 1n), o2);
 }
 
@@ -12478,10 +12479,12 @@ function xaAirPrepCmodCanonTail(mod1c, mres0, o2) {
 
 /**
  * Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
- * the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
+ * the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
+ * the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
+ * `xa-air-prep-cmod-mt`.
  */
 /** @caps (!jit !try) */
-function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash) {
+function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash, mtOpts) {
   const cspec = xaParseCapsSpec(capsStr);
   const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
   const cflags0 = (
@@ -12491,7 +12494,7 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
   );
   const strictTc = al_eq(tcMode, sym("strict"));
   const noTc = (al_bool((!al_truthy(strictTc))) && al_bool((!(tcMode === null))));
-  const cflags = xaCflagsWithTc(cflags0, noTc, strictTc);
+  const cflags = xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts);
   const uforms = (al_truthy(preP) ? forms : xaExpandUserMacrosOpts(forms, allowStash));
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd);
@@ -12518,11 +12521,28 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const mod1r = xaScanTopLoopPre(pforms, mod0);
   const mod1 = xaRstlLowerCmod(mod1r);
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
-  const mod1s = xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd);
+  const mod1s = xaAirShakeMod(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd);
   const _dead = xaAirCheckDroppedUserFns(mod1u, mod1s);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
   return [mod1c, mres0];
+}
+
+/**
+ * Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
+ * non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+ */
+function xaAirMtStdRoots(mtOpts, mod, stdRoots) {
+  if ((mtOpts === null)) {
+    return stdRoots;
+  } else {
+    const ffi = xaCmodFfi(mod);
+    const exps = (pairp(ffi) ? tail(ffi) : null);
+    const expRoots = xaObjExportFnNames(exps, null);
+    const cbRoots = xaObjCbFnNames(xaFfiCollectCallbacks(mod), null);
+    const entRoots = ((nth(2n, mtOpts) === null) ? ["xa-cli-main", "main"] : null);
+    return xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots)));
+  }
 }
 
 /**
@@ -18377,7 +18397,17 @@ function xaAirM4bParVhlChunk(task) {
 /** M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage. */
 /** @caps (!jit !io !try) */
 function xaAirM4bStage1User(forms, capsStr, shk, pure, o2) {
-  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true);
+  return xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, null);
+}
+
+/** `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64). */
+/** @caps (!jit !io !try) */
+function xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, mtOpts) {
+  const cmod0 = (
+    (mtOpts === null)
+      ? xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true)
+      : xaAirPrepCmodCore(forms, capsStr, shk, null, pure, o2, null, null, true, xaAirCliTcMode(), null, null, mtOpts)
+  );
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -18493,7 +18523,7 @@ function xaAirM4bStage3Compile(lfuncs, fnLblMap, dataMap, cmod0d, topFn, sst2) {
  */
 /** @caps (!jit !io !try) */
 function xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
-  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true, xaAirCliTcMode(), null, null);
+  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true, xaAirCliTcMode(), null, null, null);
   const mod1c = al_at(hd, 0n);
   const mres0 = al_at(hd, 1n);
   const r = xaTry(
@@ -19559,7 +19589,7 @@ function xaCompileAirM4bElfContractsO2(forms) {
 /** @caps (!jit !io !try) */
 function xaCompileAirM4bElfEval(forms) {
   const tcMode = (al_truthy(xaCliNoTypecheckP()) ? true : (al_truthy(xaCliStrictTypesP()) ? sym("strict") : null));
-  return xaCompileAirM4bCmodElf(xaAirPrepCmodCore(forms, "all", true, null, true, null, null, null, true, tcMode, null, true), null);
+  return xaCompileAirM4bCmodElf(xaAirPrepCmodCore(forms, "all", true, null, true, null, null, null, true, tcMode, null, true, null), null);
 }
 
 /** Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary. */
@@ -20100,6 +20130,45 @@ function xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, acc) {
   return xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, true, acc);
 }
 
+/**
+ * Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
+ * placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
+ */
+function xaObjA64HasFnP(fns, nm) {
+  if ((fns === null)) {
+    return null;
+  } else if (al_equal(xaAirFnName(head(fns)), nm)) {
+    return true;
+  } else {
+    return xaObjA64HasFnP(tail(fns), nm);
+  }
+}
+
+/**
+ * Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
+ * (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
+ * never start a thread keep their runtime list and get no extra IR.
+ */
+function xaObjA64ApplePthreadSwap(appleP, fns) {
+  if ((al_truthy(appleP) && al_truthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")))) {
+    return cons(xaAirRtPalDropFallbackTramp(fns, null), xaAirRtPalA64PthreadTrampIr());
+  } else {
+    return cons(fns, null);
+  }
+}
+
+/**
+ * Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
+ * (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
+ */
+function xaObjA64DarwinMainRoots(appleP, libP, roots) {
+  if ((al_truthy(appleP) && (!al_truthy(libP)))) {
+    return cons("rt_sigaction_ign_pipe", roots);
+  } else {
+    return roots;
+  }
+}
+
 /** Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets. */
 function xaObjA64StripCloneLoop(ir, acc) {
   if ((ir === null)) {
@@ -20112,11 +20181,16 @@ function xaObjA64StripCloneLoop(ir, acc) {
 }
 
 /**
- * Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
- * try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
+ * Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
+ * a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
+ * c-str FFI buffers when a try catches a trap.
  */
-function xaObjA64RtTramps(appleP, ffiP) {
-  const core = (al_truthy(appleP) ? xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), null) : xaBeA64TrampCoreIr());
+function xaObjA64RtTramps(stripCloneP, ffiP) {
+  const core = (
+    al_truthy(stripCloneP)
+      ? xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), null)
+      : xaBeA64TrampCoreIr()
+  );
   return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()));
 }
 
@@ -20315,7 +20389,7 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const extraRoots = xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls);
+  const extraRoots = xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
   const rtLblMap = tail(rtPr);
@@ -20327,14 +20401,18 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
-  const rr = xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, null);
+  const pswap = xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod));
+  const rr = xaObjA64CompileFns(head(pswap), rtLblMap, rtDm, cmod2, raTgt, null);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
   const ipr = xaBeA64InitProgramIr(cmod3, topFn, fnLblMap);
   const modf = head(ipr);
   const initIr = tail(ipr);
   const bcloRefs = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
-  const trampIr = xaObjA64RtTramps(appleP, (al_truthy(libP) ? libP : hasFfi));
+  const trampIr = xaAppendFast(
+    xaObjA64RtTramps((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), (al_truthy(libP) ? libP : hasFfi)),
+    tail(pswap)
+  );
   const expIr = xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, null);
   const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
