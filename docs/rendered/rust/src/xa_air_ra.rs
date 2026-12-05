@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 757 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 763 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -648,31 +648,31 @@ fn xa_air_ra_ivsort_merge(a: Vec<Val>, b: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
 
 /// Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
 /// xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
-pub fn xa_air_ra_ivsort_asc(xs: Val, prev: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_ivsort_asc(xs: Val, prev: Val, sp: i64, acc: Val) -> Val {
     if xs.is_none() {
         cons(acc, xs)
     } else {
         let x = head(xs);
         let sx = x[2];
-        let sp = prev[2];
         if ((sx < sp) || ((sx == sp) && (x[0] < prev[0]))) {
             cons(acc, xs)
         } else {
-            xa_air_ra_ivsort_asc(tail(xs), x, cons(x, acc))
+            xa_air_ra_ivsort_asc(tail(xs), x, sx, cons(x, acc))
         }
     }
 }
 
 /// Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`.
-pub fn xa_air_ra_ivsort_desc(xs: Val, prev: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_ivsort_desc(xs: Val, prev: Val, sp: i64, acc: Val) -> Val {
     if xs.is_none() {
         cons(acc, xs)
     } else {
         let x = head(xs);
         let sx = x[2];
-        let sp = prev[2];
         if ((sx < sp) || ((sx == sp) && (x[0] < prev[0]))) {
-            xa_air_ra_ivsort_desc(tail(xs), x, cons(x, acc))
+            xa_air_ra_ivsort_desc(tail(xs), x, sx, cons(x, acc))
         } else {
             cons(acc, xs)
         }
@@ -687,17 +687,17 @@ pub fn xa_air_ra_ivsort_runs(xs: Val, acc: Val) -> Val {
     } else {
         let x0 = head(xs);
         let rest = tail(xs);
+        let s0 = x0[2];
         if (pairp(rest) &&
             al_truthy({
                 let x1 = head(rest);
                 let s1 = x1[2];
-                let s0 = x0[2];
                 ((s1 < s0) || ((s1 == s0) && (x1[0] < x0[0])))
             })) {
-            let r = xa_air_ra_ivsort_desc(rest, x0, vec![x0]);
+            let r = xa_air_ra_ivsort_desc(rest, x0, s0, vec![x0]);
             xa_air_ra_ivsort_runs(tail(r), cons(head(r), acc))
         } else {
-            let r = xa_air_ra_ivsort_asc(rest, x0, vec![x0]);
+            let r = xa_air_ra_ivsort_asc(rest, x0, s0, vec![x0]);
             xa_air_ra_ivsort_runs(tail(r), cons(reverse(head(r)), acc))
         }
     }
@@ -4686,7 +4686,8 @@ pub fn xa_air_ra_walk_soft_uses(uses: Val, ipos: Val, acc: Val) -> Val {
 /// Linearly numbers one block's instructions (2 slots per inst) while tracking spans, fixed/tied hint events (newest
 /// first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
 /// `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
-pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid: Val, id_map: Val, astk: Val, st_p: Val, spans: Val, fixed_ev: Val, tied_ev: Val, arena_m: Val, cand: Val, flag_open: Val, fr_acc: Val, sp_acc: Val, call_acc: Val, clob_acc: Val, ae_acc: Val, fclob_acc: Val, csp_acc: Val, soft_acc: Val, dlist: Val, cand_l: Val, x64_p: Val, cold_p: Val, tied2_ev: Val) -> Val {
+// local
+fn xa_air_ra_iv_walk_insts(minsts: Vec<Val>, i: i64, n: i64, blk_start: i64, bid: i64, id_map: Val, astk: Val, st_p: Val, spans: Val, fixed_ev: Val, tied_ev: Val, arena_m: Val, cand: Val, flag_open: Val, fr_acc: Val, sp_acc: Val, call_acc: Val, clob_acc: Val, ae_acc: Val, fclob_acc: Val, csp_acc: Val, soft_acc: Val, dlist: Val, cand_l: Val, x64_p: Val, cold_p: Val, tied2_ev: Val) -> Val {
     if (i >= n) {
         let blk_end = al_wrap((blk_start + al_wrap((2 * al_wrap((n + 1))))));
         let fr_acc1 = (if flag_open.is_none() { fr_acc } else { cons(cons(flag_open, blk_end), fr_acc) });
@@ -5378,7 +5379,8 @@ pub fn xa_air_ra_lm_keys(lm: Val) -> Val {
 
 /// Backward walk over one block, closing defs before opening uses at each instruction. Keep both
 /// operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
-pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, defs: Val, uses: Val, ipos: Val, rng: Val, lm: Val, nlm: Val, lout: Val) -> Val {
+// local
+fn xa_air_ra_rngl_insts(minsts: Vec<Val>, i: i64, defs: Val, uses: Val, ipos: i64, rng: Val, lm: Val, nlm: Val, lout: Val) -> Val {
     if pairp(defs) {
         let d = head(defs);
         let vid = d[1];
@@ -5780,19 +5782,68 @@ fn xa_air_ra_ccd_count(dlist: Val, n: Val, cnt: Vec<i64>) -> Vec<i64> {
     }
 }
 
+/// Materializes only the single-definition copy links. Subsequent walks need no map lookups or count checks.
+// local
+// !unique: links: !i64-vec, -> !i64-vec
+fn xa_air_ra_ccd_links(ds: Val, cand: Val, cnt: Vec<i64>, links: Vec<i64>) -> Vec<i64> {
+    if ds.is_none() {
+        links
+    } else {
+        let d = head(ds);
+        let u = cand.get(d);
+        xa_air_ra_ccd_links(tail(ds), cand, cnt, if ((al_vec_ref(cnt, d) == 1) && (al_vec_ref(cnt, u) == 1)) {
+            i64_vec_set(links, d, u)
+        } else {
+            links
+        })
+    }
+}
+
+/// Same 64-hop cutoff as the checker, including cycles and exactly-64-hop paths to a terminal root.
+// local
+fn xa_air_ra_ccd_follow(v: i64, links: Vec<i64>, k: i64) -> i64 {
+    let u = al_vec_ref(links, v);
+    if (u < 0) {
+        v
+    } else if (k <= 0) {
+        -1
+    } else {
+        xa_air_ra_ccd_follow(u, links, al_wrap((k - 1)))
+    }
+}
+
+/// Looks up qualifying copy roots in the dense link table; emits events in the same order as the sparse walk.
+// local
+fn xa_air_ra_ccd_roots(ds: Val, links: Vec<i64>, acc: Val) -> Val {
+    if ds.is_none() {
+        acc
+    } else {
+        let d = head(ds);
+        let u = al_vec_ref(links, d);
+        let r = (if (u < 0) { -1 } else { xa_air_ra_ccd_follow(u, links, 63) });
+        xa_air_ra_ccd_roots(tail(ds), links, (if (r < 0) { acc } else { cons(cons(d, r), acc) }))
+    }
+}
+
 /// Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
-/// def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
-/// walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
-/// (at most 4000 slots, so the in-place vector stays in the nursery).
+/// def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
+/// and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
 pub fn xa_air_ra_cc_roots(cand: Val, cand_l: Val, dlist: Val, n: Val) -> Val {
     if cand_l.is_none() {
         None
     } else {
-        xa_air_ra_sort_car(xa_air_ra_cc_roots_loop(cand_l, cand, if ((n <= 4000) && al_truthy(xa_air_ra_ccd_ok_p(cand_l, cand, n))) {
-            xa_air_ra_ccd_count(dlist, n, xa_air_ra_ccd_want(cand_l, cand, vec![-1; (n) as usize]))
+        xa_air_ra_sort_car(if ((n <= 4000) && al_truthy(xa_air_ra_ccd_ok_p(cand_l, cand, n))) {
+            {
+                let cnt = xa_air_ra_ccd_count(dlist, n, xa_air_ra_ccd_want(cand_l, cand, vec![-1; (n) as usize]));
+                if pairp(tail(tail(tail(tail(cand_l))))) {
+                    xa_air_ra_ccd_roots(cand_l, xa_air_ra_ccd_links(cand_l, cand, cnt, vec![-1; (n) as usize]), None)
+                } else {
+                    xa_air_ra_cc_roots_loop(cand_l, cand, cnt, None)
+                }
+            }
         } else {
-            xa_air_ra_cc_count_list(dlist, xa_air_ra_cc_want(cand_l, cand, HashMap::new()))
-        }, None))
+            xa_air_ra_cc_roots_loop(cand_l, cand, xa_air_ra_cc_count_list(dlist, xa_air_ra_cc_want(cand_l, cand, HashMap::new())), None)
+        })
     }
 }
 
@@ -6034,7 +6085,8 @@ pub fn xa_air_ra_ev_to_map(evs: Val, kind: Val, m: Val) -> Val {
 /// positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
 /// hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
 /// `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
-pub fn xa_air_ra_iv_build_list_loop(vregs: Val, i: Val, n: Val, spans: Val, arena_m: Val, must_spill_m: Val, xpc: Val, rng: Val, has_arena: Val, has_ms: Val, xq_mode: Val, xq: Val, zip_p: Val, fe: Val, te: Val, ie: Val, oe: Val, ce: Val, le: Val, t2e: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_iv_build_list_loop(vregs: Vec<Val>, i: i64, n: i64, spans: Val, arena_m: Val, must_spill_m: Val, xpc: Val, rng: Val, has_arena: Val, has_ms: Val, xq_mode: Val, xq: Val, zip_p: Val, fe: Val, te: Val, ie: Val, oe: Val, ce: Val, le: Val, t2e: Val, acc: Val) -> Val {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -11492,6 +11544,37 @@ pub fn xa_air_ra_cc_chain_ok_p(n: Val, target: Val) -> Val {
     (!(nth(0, xa_air_ra_check_result(mfn, target, xa_air_ra_allocate(mfn, target)))).is_none())
 }
 
+/// Compare both root walkers directly so the test cannot take the sparse dispatch in both arms.
+// local
+fn xa_air_ra_ccd_parity_p(cand: Val, ds: Val, defs: Val, n: Val, expected: Val) -> Val {
+    let cnt = xa_air_ra_ccd_count(defs, n, xa_air_ra_ccd_want(ds, cand, vec![-1; (n) as usize]));
+    let links = xa_air_ra_ccd_links(ds, cand, cnt, vec![-1; (n) as usize]);
+    let dense = xa_air_ra_sort_car(xa_air_ra_ccd_roots(ds, links, None));
+    let sparse_cnt = xa_air_ra_cc_count_list(defs, xa_air_ra_cc_want(ds, cand, HashMap::new()));
+    let sparse = xa_air_ra_sort_car(xa_air_ra_cc_roots_loop(ds, cand, sparse_cnt, None));
+    ((dense == sparse) && (dense == expected))
+}
+
+/// Build a chain rooted at 0. The 64th copy qualifies and the 65th must not get a root event.
+// local
+fn xa_air_ra_ccd_test_chain(d: i64, cand: Val, ds: Val, expected: Val) -> Val {
+    if (d == 0) {
+        xa_air_ra_ccd_parity_p(cand, ds, cons(0, ds), 66, expected)
+    } else {
+        xa_air_ra_ccd_test_chain(al_wrap((d - 1)), map_put(cand, d, al_wrap((d - 1))), cons(d, ds), (if (d <= 64) { cons(cons(d, 0), expected) } else { expected }))
+    }
+}
+
+/// Exercise the hop boundary, a cycle, and links with redefined or missing sources.
+// local
+fn xa_air_ra_ccd_test_p() -> Val {
+    if al_truthy(xa_air_ra_ccd_test_chain(65, HashMap::new(), None, None)) {
+        xa_air_ra_ccd_parity_p(HashMap::from([(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 6), (8, 9)]), vec![0, 1, 2, 3, 4, 6, 7, 8], vec![0, 1, 2, 3, 4, 5, 5, 6, 7, 8], 10, vec![cons(0, 4), cons(1, 4), cons(2, 4), cons(3, 4)])
+    } else {
+        None
+    }
+}
+
 /// Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 pub fn xa_air_ra_bench_run(mfn: Val, target: Val) -> Val {
     let r_full = xa_air_ra_allocate(mfn, target);
@@ -12688,10 +12771,14 @@ pub fn xa_air_ra_bench_suite() -> Val {
     } else {
         None
     };
-    let cc_chain_ok = if al_truthy(xa_air_ra_cc_chain_ok_p(64, tx64)) {
-        if al_truthy(xa_air_ra_cc_chain_ok_p(65, tx64)) {
-            if al_truthy(xa_air_ra_cc_chain_ok_p(64, ta64)) {
-                xa_air_ra_cc_chain_ok_p(65, ta64)
+    let cc_chain_ok = if al_truthy(xa_air_ra_ccd_test_p()) {
+        if al_truthy(xa_air_ra_cc_chain_ok_p(64, tx64)) {
+            if al_truthy(xa_air_ra_cc_chain_ok_p(65, tx64)) {
+                if al_truthy(xa_air_ra_cc_chain_ok_p(64, ta64)) {
+                    xa_air_ra_cc_chain_ok_p(65, ta64)
+                } else {
+                    None
+                }
             } else {
                 None
             }

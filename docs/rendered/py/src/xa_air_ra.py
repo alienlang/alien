@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 757 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 763 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -570,28 +570,28 @@ def xa_air_ra_ivsort_merge(a: list[Any], b: list[Any], acc: list[Any]) -> list[A
 
 # Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
 # xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
-def xa_air_ra_ivsort_asc(xs, prev, acc):
+# local
+def xa_air_ra_ivsort_asc(xs, prev, sp: int, acc):
     if (xs is None):
         return cons(acc, xs)
     else:
         x = head(xs)
         sx = x[2]
-        sp = prev[2]
         if ((sx < sp) or (al_num_eq(sx, sp) and (x[0] < prev[0]))):
             return cons(acc, xs)
         else:
-            return xa_air_ra_ivsort_asc(tail(xs), x, cons(x, acc))
+            return xa_air_ra_ivsort_asc(tail(xs), x, sx, cons(x, acc))
 
 # Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`.
-def xa_air_ra_ivsort_desc(xs, prev, acc):
+# local
+def xa_air_ra_ivsort_desc(xs, prev, sp: int, acc):
     if (xs is None):
         return cons(acc, xs)
     else:
         x = head(xs)
         sx = x[2]
-        sp = prev[2]
         if ((sx < sp) or (al_num_eq(sx, sp) and (x[0] < prev[0]))):
-            return xa_air_ra_ivsort_desc(tail(xs), x, cons(x, acc))
+            return xa_air_ra_ivsort_desc(tail(xs), x, sx, cons(x, acc))
         else:
             return cons(acc, xs)
 
@@ -603,21 +603,19 @@ def xa_air_ra_ivsort_runs(xs, acc):
     else:
         x0 = head(xs)
         rest = tail(xs)
+        s0 = x0[2]
         if (pairp(rest) and
             al_truthy((
                 lambda x1:
                     (
                         lambda s1:
-                            (
-                                lambda s0:
-                                    (al_bool((s1 < s0)) or (al_bool(al_num_eq(s1, s0)) and al_bool((x1[0] < x0[0]))))
-                            )(x0[2])
+                            (al_bool((s1 < s0)) or (al_bool(al_num_eq(s1, s0)) and al_bool((x1[0] < x0[0]))))
                     )(x1[2])
             )(head(rest)))):
-            r = xa_air_ra_ivsort_desc(rest, x0, [x0])
+            r = xa_air_ra_ivsort_desc(rest, x0, s0, [x0])
             return xa_air_ra_ivsort_runs(tail(r), cons(head(r), acc))
         else:
-            r = xa_air_ra_ivsort_asc(rest, x0, [x0])
+            r = xa_air_ra_ivsort_asc(rest, x0, s0, [x0])
             return xa_air_ra_ivsort_runs(tail(r), cons(reverse(head(r)), acc))
 
 # Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
@@ -4053,7 +4051,8 @@ def xa_air_ra_walk_soft_uses(uses, ipos, acc):
 # Linearly numbers one block's instructions (2 slots per inst) while tracking spans, fixed/tied hint events (newest
 # first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
 # `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
-def xa_air_ra_iv_walk_insts(minsts, i, n, blk_start, bid, id_map, astk, st_p, spans, fixed_ev, tied_ev, arena_m, cand, flag_open, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, csp_acc, soft_acc, dlist, cand_l, x64_p, cold_p, tied2_ev):
+# local
+def xa_air_ra_iv_walk_insts(minsts: list[Any], i: int, n: int, blk_start: int, bid: int, id_map, astk, st_p, spans, fixed_ev, tied_ev, arena_m, cand, flag_open, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, csp_acc, soft_acc, dlist, cand_l, x64_p, cold_p, tied2_ev):
     if (i >= n):
         blk_end = al_wrap((blk_start + al_wrap((2 * al_wrap((n + 1))))))
         fr_acc1 = (fr_acc if (flag_open is None) else cons(cons(flag_open, blk_end), fr_acc))
@@ -4662,7 +4661,8 @@ def xa_air_ra_lm_keys(lm):
 
 # Backward walk over one block, closing defs before opening uses at each instruction. Keep both
 # operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
-def xa_air_ra_rngl_insts(minsts, i, defs, uses, ipos, rng, lm, nlm, lout):
+# local
+def xa_air_ra_rngl_insts(minsts: list[Any], i: int, defs, uses, ipos: int, rng, lm, nlm, lout):
     if pairp(defs):
         d = head(defs)
         vid = d[1]
@@ -5000,19 +5000,62 @@ def xa_air_ra_ccd_count(dlist, n, cnt: list[int]) -> list[int]:
         else:
             return xa_air_ra_ccd_count(tail(dlist), n, cnt)
 
+# Materializes only the single-definition copy links. Subsequent walks need no map lookups or count checks.
+# local
+# !unique: links: !i64-vec, -> !i64-vec
+def xa_air_ra_ccd_links(ds, cand, cnt: list[int], links: list[int]) -> list[int]:
+    if (ds is None):
+        return links
+    else:
+        d = head(ds)
+        u = cand.get(d)
+        return xa_air_ra_ccd_links(tail(ds), cand, cnt, (
+            i64_vec_set(links, d, u)
+            if (al_num_eq(al_vec_ref(cnt, d), 1) and al_num_eq(al_vec_ref(cnt, u), 1))
+            else links
+        ))
+
+# Same 64-hop cutoff as the checker, including cycles and exactly-64-hop paths to a terminal root.
+# local
+def xa_air_ra_ccd_follow(v: int, links: list[int], k: int) -> int:
+    u = al_vec_ref(links, v)
+    if (u < 0):
+        return v
+    elif (k <= 0):
+        return -1
+    else:
+        return xa_air_ra_ccd_follow(u, links, al_wrap((k - 1)))
+
+# Looks up qualifying copy roots in the dense link table; emits events in the same order as the sparse walk.
+# local
+def xa_air_ra_ccd_roots(ds, links: list[int], acc):
+    if (ds is None):
+        return acc
+    else:
+        d = head(ds)
+        u = al_vec_ref(links, d)
+        r = (-1 if (u < 0) else xa_air_ra_ccd_follow(u, links, 63))
+        return xa_air_ra_ccd_roots(tail(ds), links, (acc if (r < 0) else cons(cons(d, r), acc)))
+
 # Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
-# def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
-# walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
-# (at most 4000 slots, so the in-place vector stays in the nursery).
+# def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
+# and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
 def xa_air_ra_cc_roots(cand, cand_l, dlist, n):
     if (cand_l is None):
         return None
     else:
-        return xa_air_ra_sort_car(xa_air_ra_cc_roots_loop(cand_l, cand, (
-            xa_air_ra_ccd_count(dlist, n, xa_air_ra_ccd_want(cand_l, cand, ([-1] * n)))
+        return xa_air_ra_sort_car((
+            (
+                lambda cnt:
+                    (
+                        xa_air_ra_ccd_roots(cand_l, xa_air_ra_ccd_links(cand_l, cand, cnt, ([-1] * n)), None)
+                        if pairp(tail(tail(tail(tail(cand_l)))))
+                        else xa_air_ra_cc_roots_loop(cand_l, cand, cnt, None)
+                    )
+            )(xa_air_ra_ccd_count(dlist, n, xa_air_ra_ccd_want(cand_l, cand, ([-1] * n))))
             if ((n <= 4000) and al_truthy(xa_air_ra_ccd_ok_p(cand_l, cand, n)))
-            else xa_air_ra_cc_count_list(dlist, xa_air_ra_cc_want(cand_l, cand, {}))
-        ), None))
+            else xa_air_ra_cc_roots_loop(cand_l, cand, xa_air_ra_cc_count_list(dlist, xa_air_ra_cc_want(cand_l, cand, {})), None)
+        ))
 
 # Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
 def xa_air_ra_st_level(v, half, i, n, acc):
@@ -5215,7 +5258,8 @@ def xa_air_ra_ev_to_map(evs, kind, m):
 # positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
 # hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
 # `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
-def xa_air_ra_iv_build_list_loop(vregs, i, n, spans, arena_m, must_spill_m, xpc, rng, has_arena, has_ms, xq_mode, xq, zip_p, fe, te, ie, oe, ce, le, t2e, acc):
+# local
+def xa_air_ra_iv_build_list_loop(vregs: list[Any], i: int, n: int, spans, arena_m, must_spill_m, xpc, rng, has_arena, has_ms, xq_mode, xq, zip_p, fe, te, ie, oe, ce, le, t2e, acc):
     if (i >= n):
         return reverse(acc)
     else:
@@ -9919,6 +9963,33 @@ def xa_air_ra_cc_chain_ok_p(n, target):
     mfn = xa_air_ra_cc_chain_mfn(n)
     return al_bool((not (nth(0, xa_air_ra_check_result(mfn, target, xa_air_ra_allocate(mfn, target))) is None)))
 
+# Compare both root walkers directly so the test cannot take the sparse dispatch in both arms.
+# local
+def xa_air_ra_ccd_parity_p(cand, ds, defs, n, expected):
+    cnt = xa_air_ra_ccd_count(defs, n, xa_air_ra_ccd_want(ds, cand, ([-1] * n)))
+    links = xa_air_ra_ccd_links(ds, cand, cnt, ([-1] * n))
+    dense = xa_air_ra_sort_car(xa_air_ra_ccd_roots(ds, links, None))
+    sparse_cnt = xa_air_ra_cc_count_list(defs, xa_air_ra_cc_want(ds, cand, {}))
+    sparse = xa_air_ra_sort_car(xa_air_ra_cc_roots_loop(ds, cand, sparse_cnt, None))
+    return (al_equal(dense, sparse) and al_equal(dense, expected))
+
+# Build a chain rooted at 0. The 64th copy qualifies and the 65th must not get a root event.
+# local
+def xa_air_ra_ccd_test_chain(d: int, cand, ds, expected):
+    if al_num_eq(d, 0):
+        return xa_air_ra_ccd_parity_p(cand, ds, cons(0, ds), 66, expected)
+    else:
+        return xa_air_ra_ccd_test_chain(al_wrap((d - 1)), map_put(cand, d, al_wrap((d - 1))), cons(d, ds), (cons(cons(d, 0), expected) if (d <= 64) else expected))
+
+# Exercise the hop boundary, a cycle, and links with redefined or missing sources.
+# local
+def xa_air_ra_ccd_test_p():
+    return (
+        xa_air_ra_ccd_parity_p({0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 6: 7, 7: 6, 8: 9}, [0, 1, 2, 3, 4, 6, 7, 8], [0, 1, 2, 3, 4, 5, 5, 6, 7, 8], 10, [cons(0, 4), cons(1, 4), cons(2, 4), cons(3, 4)])
+        if al_truthy(xa_air_ra_ccd_test_chain(65, {}, None, None))
+        else None
+    )
+
 # Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 def xa_air_ra_bench_run(mfn, target):
     r_full = xa_air_ra_allocate(mfn, target)
@@ -11057,11 +11128,15 @@ def xa_air_ra_bench_suite():
     )
     cc_chain_ok = (
         (
-            (xa_air_ra_cc_chain_ok_p(65, ta64) if al_truthy(xa_air_ra_cc_chain_ok_p(64, ta64)) else None)
-            if al_truthy(xa_air_ra_cc_chain_ok_p(65, tx64))
+            (
+                (xa_air_ra_cc_chain_ok_p(65, ta64) if al_truthy(xa_air_ra_cc_chain_ok_p(64, ta64)) else None)
+                if al_truthy(xa_air_ra_cc_chain_ok_p(65, tx64))
+                else None
+            )
+            if al_truthy(xa_air_ra_cc_chain_ok_p(64, tx64))
             else None
         )
-        if al_truthy(xa_air_ra_cc_chain_ok_p(64, tx64))
+        if al_truthy(xa_air_ra_ccd_test_p())
         else None
     )
     fast_ae_mfn = xa_air_ra_mk_mfn("fast_ae_cold", xa_air_list_to_vec(
