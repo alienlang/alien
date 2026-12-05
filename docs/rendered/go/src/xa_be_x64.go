@@ -28725,8 +28725,9 @@ func xaBeX64EmitJit(uIrs any, initIr any, topIrs any, udata any, symalist any, j
 }
 
 // Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
-// symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
-// sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+// symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+// to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+// const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
 func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 	initregs := []any{3, 14, 15}
 	ctx0 := makeXaFnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, initregs, 0, nil)
@@ -28751,7 +28752,8 @@ func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 	b3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod3)), objpfx, b2)
 	b4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod3)), objpfx, b3)
 	b5 := xaRevPrepend(quocode, b4)
-	b6 := func() any { if (xaCmodXcmtops(smod3) == nil) { return b5 }; return xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))) }()
+	b5f := func() any { if alTruthy(sbP) { return b5 }; return xaAsm(b5, call("rt_w2s_jit_init_freeze")) }()
+	b6 := func() any { if (xaCmodXcmtops(smod3) == nil) { return b5f }; return xaAsm(b5f, call(xaBeX64FnLbl(topFn, fnLblMap))) }()
 	b7 := xaRtEpiOnto(b6)
 	return alCons(smod3, xaPeepholeForMod(reverse(b7), smod3))
 }

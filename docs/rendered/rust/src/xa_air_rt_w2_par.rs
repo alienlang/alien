@@ -1514,7 +1514,7 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         ],
                         vec![sym("call-void"), "rt_w2p_tc_lock_clr", 2],
                         vec![sym("call-void"), "rt_spin_unlock", sym("slk")],
-                        vec![sym("ret")]
+                        vec![sym("tailcall"), "rt_w2s_freeze_chain_gc"]
                     ]
                 ],
                 vec![
@@ -1731,7 +1731,7 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                     vec![sym("call-void"), "rt_spin_unlock", sym("slk")],
                     vec![
                         sym("if"),
-                        vec![sym("!="), sym("need_gc"), 0],
+                        vec![sym("!="), vec![sym("or"), vec![sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0],
                         vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
                     ]
                 ]

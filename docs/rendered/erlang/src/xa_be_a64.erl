@@ -38922,6 +38922,7 @@ xa_be_a64_init_quotes_loop(Quos, MaxSlot, Cmod, Acc) ->
 
 %% Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
 %% for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+%% JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
 xa_be_a64_init_program_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
     Qr = xa_be_a64_init_quotes_loop(lists:reverse(xa_cmod_xcmquos(Cmod)), 0, Cmod, nil),
     Nq0 = al_nth(0, Qr),
@@ -39012,7 +39013,10 @@ xa_be_a64_init_program_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
                 (SbP =:= nil orelse SbP =:= []) andalso
                 (Initlbl =:= "xa_init_program")) of
                 true -> xa_be_a64_emit([bl, "rt_freeze_const_globals"], St2);
-                false -> St2
+                false -> case ((Allowskip =:= nil orelse Allowskip =:= []) andalso (SbP =:= nil orelse SbP =:= [])) of
+                    true -> xa_be_a64_emit([bl, "rt_w2s_jit_init_freeze"], St2);
+                    false -> St2
+                end
             end,
             St3 = case al_truthy(HasTop) of
                 true ->
