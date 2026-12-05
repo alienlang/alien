@@ -2807,10 +2807,15 @@ export namespace acr_http {
     } else {
       const method = al_at(rl, 1n);
       const version = al_at(rl, 4n);
-      const ka = shouldKeepAliveP(version, headers);
       const te = headers.get("transfer-encoding");
+      const hasTe = al_bool((!(te === null)));
+      const ka = (
+        (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
+          ? null
+          : shouldKeepAliveP(version, headers)
+      );
       const cl = headers.get("content-length");
-      const framed = (al_bool((!(te === null))) || al_bool((!(cl === null))));
+      const framed = (al_truthy(hasTe) ? hasTe : al_bool((!(cl === null))));
       const next = al_wrap((end + 4n));
       const br = (
         al_truthy(framed)
@@ -3359,8 +3364,12 @@ export namespace acr_http {
         const path = al_at(rl, 2n);
         const query = al_at(rl, 3n);
         const version = al_at(rl, 4n);
-        const ka = shouldKeepAliveP(version, headers);
         const hasTe = al_bool(headers.has("transfer-encoding"));
+        const ka = (
+          (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
+            ? null
+            : shouldKeepAliveP(version, headers)
+        );
         const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
         const hasCl = al_bool(headers.has("content-length"));
         if ((al_truthy(hasTe) && al_truthy(hasCl))) {
