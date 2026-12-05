@@ -793,8 +793,11 @@
          (st4 (w4-check st3 "dup labels: Win64/tc-r15 and default x86-64 object assemblers reject a label defined twice"
                 (and (not (fx= (nth 0 d1) 0)) (w4-contains-p (nth 2 d1) "duplicate label definition: f")
                      (not (fx= (nth 0 d2) 0)) (w4-contains-p (nth 2 d2) "duplicate label definition: f"))))
+         ;; the frontend now rejects reserved C symbols first (R2 #3); the assembler check above stays as defense in depth
          (st5 (w4-check st4 "dup labels: export-c named like a callback trampoline (__alien_cb_0_add7) no longer aliases it"
-                (and (not (fx= (nth 0 d3) 0)) (w4-contains-p (nth 2 d3) "duplicate label definition: __alien_cb_0_add7"))))
+                (and (not (fx= (nth 0 d3) 0))
+                     (or (w4-contains-p (nth 2 d3) "reserved internal prefix __alien_: __alien_cb_0_add7")
+                         (w4-contains-p (nth 2 d3) "duplicate label definition: __alien_cb_0_add7")))))
          (cb-l (w4-compiler-call "xa-be-x64-emit-callback-tramps"
                  "(((\"__alien_cb_0_add2\" \"add2\" ((a i64) (b i64)) \"i64\")) nil nil)"))
          (cb-p (w4-compiler-call "xa-be-x64-emit-callback-tramps"
