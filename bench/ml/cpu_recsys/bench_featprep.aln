@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Criteo-like 13 dense / 26 categorical / 2 jagged feature CPU benchmark.
 ;;; Generate with bench_featprep_ref.py generate DIR ROWS. Then set FEATPREP_DIR,
-;;; FEATPREP_RT, FEATPREP_PYTHON and ALIEN_ML_THREADS (1, 8, or 32). Run from repo
-;;; root: build/alien --lib-dir lib --file bench/ml/cpu_recsys/bench_featprep.aln --run xa-cli-main
+;;; FEATPREP_RT, FEATPREP_PYTHON and ALIEN_ML_THREADS (1, 8, 16, or 32).
+;;; The baseline uses the daemon-reported pool budget, e.g. 16 if 32 is capped.
+;;; Run from repo root: build/alien --lib-dir lib --file bench/ml/cpu_recsys/bench_featprep.aln --run xa-cli-main
 ;;; Run under the same memory cap for both variants; the baseline is a child of
 ;;; this driver. Inputs are resident; timings exclude setup, fixture I/O, and verification.
 (import exp.ml.featprep_rt :as fp)
@@ -172,19 +173,20 @@
   (let* ((root (env-required "FEATPREP_DIR"))
          (rt-bin (env-required "FEATPREP_RT"))
          (python (env-required "FEATPREP_PYTHON"))
-         (nt (s/parse-int-strict (env-required "ALIEN_ML_THREADS"))))
+         (requested (s/parse-int-strict (env-required "ALIEN_ML_THREADS"))))
     (cond
-      ((not (or (equal nt 1) (equal nt 8) (equal nt 32)))
-       (error "ALIEN_ML_THREADS must be 1, 8, or 32"))
+      ((not (or (equal requested 1) (equal requested 8) (equal requested 16) (equal requested 32)))
+       (error "ALIEN_ML_THREADS must be 1, 8, 16, or 32"))
       ((not (sh/exec-p python))
        (let ((_ (print "[SKIP] featprep baseline: Python executable not found"))) 1))
       ((not (sh/exec-p rt-bin))
        (let ((_ (print "[SKIP] featprep daemon: runtime executable not found"))) 1))
       (t
        (let* ((sess (must (rt/rt-start rt-bin "cpu")))
+              (nt (must (fp/featprep-cpu-thread-budget sess)))
               (inputs (load-inputs! sess root))
               (rows (inputs-rows inputs)))
-         (print (cat "rows=" (str rows) " threads=" (str nt)))
+         (print (cat "rows=" (str rows) " requested_threads=" (str requested) " pool_threads=" (str nt)))
          (alien-run! sess inputs t)
          (reference-run! python root nt t)
          (print "PARITY_OK (dense rtol=1e-6, categorical/CSR/raw hashes exact)")

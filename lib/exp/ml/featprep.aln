@@ -289,9 +289,11 @@
           (vocab-loop (cdr ids) rest threshold out n)
           (vocab-loop (cdr ids) rest threshold (put out id n) (fx+ n 1))))))
 
-  ;; Fits the reference vocab for small columns; nil counts means unit frequency.
+  ;; Fits a small vocab with aligned counts, or unit frequency if counts is nil.
   (def vocab-build-ref ((ids (list i64)) (counts (list i64)) (min-count i64)) -> (pair i64 (map i64 i64))
-    (vocab-loop ids counts min-count (map) 0))
+    (if (or (null counts) (fx= (len ids) (len counts)))
+      (vocab-loop ids counts min-count (map) 0)
+      (error "vocab build: counts length must match IDs")))
 
   ;; Maps an ID to the fitted vocab or a reproducible OOV bucket following it.
   (def vocab-remap-ref ((vocab (pair i64 (map i64 i64))) (id i64) (num-oov i64) (seed U64)) -> i64
