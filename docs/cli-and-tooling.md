@@ -217,7 +217,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 | Flag | Description |
 |---|---|
-| `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`; `x86_64-linux` and `arm64-linux` are accepted aliases; `aarch64-linux` cross-compiles a Linux AArch64 binary from any host, also under `--acr`). |
+| `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`, or `aarch64-apple-darwin` on a [macOS Apple Silicon host](MULTI-TARGET.md#native-macos-apple-silicon-host-build); `x86_64-linux` and `arm64-linux` are accepted aliases; `aarch64-linux` cross-compiles a Linux AArch64 binary from any host, also under `--acr`). |
 | `--acr` | Opt into the first-party **ACR** M:N preemptive green-actor runtime (shorthand for `--runtime=acr`; default builds never invoke ACR and pay zero runtime overhead). Fails closed on a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace` and `--profile`/`--profile-json`, which ACR builds cannot honor. On Apple targets (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`) `--acr` requires `--out-obj` (or `--link-*`) and builds a Mach-O object with the kqueue reactor and libSystem pthreads (iOS objects are always libraries); it accepts only `--file`, `--lib`, `--lib-prefix` and `-O2`. See [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md). |
 | `--runtime <stock\|acr>` | Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`). |
 | `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary. |
