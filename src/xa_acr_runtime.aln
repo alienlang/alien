@@ -95,8 +95,8 @@
         (quad-data 64)
         (label "acr_steal_enabled")
         (quad-data 1)
-        ;; Actor-region slab configuration and allocator state. Slab slots are
-        ;; page-aligned [stack | TC | nursery | remset] regions.
+        ;; Actor-region slab configuration and allocator state. A slab slot has a stack, compact TC state,
+        ;; nursery and remset; its full TC comes from a separate pool.
         (label "acr_slab_enabled")
         (quad-data 1)
         (label "acr_nursery_bytes")
@@ -125,12 +125,29 @@
         (quad-data 0)
         (label "acr_slab_batches")
         (quad-data 0)
+        ;; Pooled 128 KiB TCs for slab actors: freelist, bump chunk and 32-node batch stack (all under acr_tcp_lock),
+        ;; the number of TCs attached to green actors, and the attached-TC count above which recv-parked actors
+        ;; detach their TC into their compact in-slot block (ALIEN_ACR_TC_CACHE).
+        (label "acr_tcp_lock")
+        (quad-data 0)
+        (label "acr_tcp_free")
+        (quad-data 0)
+        (label "acr_tcp_cur")
+        (quad-data 0)
+        (label "acr_tcp_end")
+        (quad-data 0)
+        (label "acr_tcp_batches")
+        (quad-data 0)
+        (label "acr_tc_cache")
+        (quad-data 1024)
         ;; Seeded simulator state is scheduler-worker local after startup.
         (label "acr_sim_seed")
         (quad-data 0)
         (label "acr_sim_rng")
         (quad-data 0)
         (label "acr_sim_started")
+        (quad-data 0)
+        (label "acr_sim_tc_oom")
         (quad-data 0)
         ;; Workers in an unbounded idle sleep (not napping on a peer backlog); a producer leaving a shallow stealable
         ;; runq wakes one of them only when this is nonzero.
@@ -159,7 +176,12 @@
         (label "acr_conn_fl_lock")
         (quad-data 0)
         (label "acr_conn_fl_head")
-        (quad-data 0))
+        (quad-data 0)
+        ;; The checkout counter is written by every worker. Keep it away from read-mostly flags and locks.
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (label "acr_tc_attached")
+        (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0))
       (xa-rt-data-bclo "acr_apply_list_clo" "rt_acr_apply_list_entry" 0)
       (xa-rt-data-bclo "rt_acr_clo_self" "rt_acr_self" 0)
       (xa-rt-data-bclo "rt_acr_clo_spawn" "rt_acr_spawn" 2)
@@ -181,7 +203,9 @@
     "acr_slab_lock" "acr_slab_cur" "acr_slab_end"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
-    "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_idle_sleepers"
+    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
+    "acr_tc_attached" "acr_tc_cache"
+    "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers"
     "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
@@ -303,6 +327,8 @@
     (data "acr_d_env_guard_pages" "raw" "ALIEN_ACR_GUARD_PAGES=")
     (data "acr_d_env_nursery_kb" "raw" "ALIEN_ACR_NURSERY_KB=")
     (data "acr_d_env_sim_seed" "raw" "ALIEN_ACR_SIM_SEED=")
+    (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
+    (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_down_normal" "raw" (
       5 4 4 0 0 0 100 111 119 110 5 8 0 0 0 0 0 0 0 0 5 4 6 0 0 0 110 111 114 109 97 108))
@@ -400,12 +426,11 @@
       (call-void "rt_acr_scrub_qwords" (+ tc 122880) 14))
 
     ;; Allocate one actor region, returning (stack, tc, nursery, remset) or zeros on failure.
-    ;; Slab slots are [stack | TC | nursery | remset] carved 256 per mmap. The TC base sits 2144 bytes into the page
-    ;; above the stack (stack top == TC, so the first frames share that page) and the nursery starts at TC+123008,
-    ;; so a small actor dirties three pages (TC head + stack top, TC+63392, ACR slots + nursery head) and maps
-    ;; TC+69632 read-only. Legacy mode (ALIEN_ACR_SLAB=0 or ALIEN_ACR_GUARD_PAGES=1) keeps one mapping plus a
-    ;; PROT_NONE guard page per actor, with the same TC+123008 nursery/remset offsets: never page aligned, so a GC
-    ;; that replaces them cannot punch a hole into the region that the kernel could hand to another mapping.
+    ;; A slab slot has no in-place TC: the stack ends 2560 bytes into the top page, an 896-byte TC snapshot
+    ;; follows, and the canonical nursery begins at +3456. A small parked actor dirties one slot page.
+    ;; The slab returns a null TC; callers check the stack address for allocation failure. Legacy mode keeps the
+    ;; guarded stack and TC in one mapping, with nursery at TC+123008. Both canonical buffer pairs are unaligned
+    ;; so GC replacement cannot punch holes in an actor region.
     (routine "rt_acr_alloc_actor_region" () -> (i64 i64 i64 i64)
       (attrs noguard)
       (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
@@ -420,27 +445,27 @@
             (let* ((tc i64 (+ m ssz))
                    (ns i64 (+ tc 123008)))
               (ret m tc ns (+ ns nsz)))))
-        (let* ((slot_sz i64 (+ (+ ssz 131072) nsz))
+        (let* ((slot_sz i64 (+ (+ ssz nsz) 8192))
                (lk i64 (sym-addr "acr_slab_lock"))
                (fp i64 (sym-addr "acr_slab_free"))
                (stk i64 0))
           ;; Recycled slots come from this worker's slot magazine (sched TC+124064, batches under the slab lock),
           ;; else the global single-slot stack or a split global batch, popped under the slab lock (a lock-free pop
           ;; would be ABA-unsafe), so native main also reuses slots that workers retired in batches.
-          ;; A slot is identified by its TC; its stack base is TC - ssz - 2144 by construction.
+          ;; Free slots are identified by their snapshot address with link words at +112/+120.
           (let ((mslot i64 (call "rt_acr_mag_slot" 124064)))
             (if (!= mslot 0)
-              (let ((h i64 (call "rt_acr_mag_pop" mslot 122944 122952 lk (sym-addr "acr_slab_batches"))))
-                (if (!= h 0)
-                  (let ((ns i64 (+ h 123008)))
-                    (ret (- (- h ssz) 2144) h ns (+ ns nsz)))))))
+              (let ((b i64 (call "rt_acr_mag_pop" mslot 112 120 lk (sym-addr "acr_slab_batches"))))
+                (if (!= b 0)
+                  (let ((ns i64 (+ b 896)))
+                    (ret (- (- b ssz) 2560) 0 ns (+ ns nsz)))))))
           (call-void "rt_spin_lock" lk)
-          (let ((head i64 (call "rt_acr_glob_pop" fp (sym-addr "acr_slab_batches") 122944 122952)))
-            (if (!= head 0)
+          (let ((b i64 (call "rt_acr_glob_pop" fp (sym-addr "acr_slab_batches") 112 120)))
+            (if (!= b 0)
               (progn
                 (call-void "rt_spin_unlock" lk)
-                (let ((ns i64 (+ head 123008)))
-                  (ret (- (- head ssz) 2144) head ns (+ ns nsz))))))
+                (let ((ns i64 (+ b 896)))
+                  (ret (- (- b ssz) 2560) 0 ns (+ ns nsz))))))
           (let ((cur i64 (load i64 (i64->ptr (sym-addr "acr_slab_cur")) 0))
                 (end i64 (load i64 (i64->ptr (sym-addr "acr_slab_end")) 0)))
             (if (or (== cur 0) (u> (+ cur slot_sz) end))
@@ -456,33 +481,31 @@
           (call-void "rt_spin_unlock" lk)
           ;; Fresh anonymous pages are zero; nothing here touches the slot, so its pages fault in on the worker
           ;; that first runs the actor (rt_acr_init_tc) instead of serializing on the spawner.
-          (let* ((tc i64 (+ (+ stk ssz) 2144))
-                 (ns i64 (+ tc 123008)))
-            (ret stk tc ns (+ ns nsz))))))
+          (let ((ns i64 (+ (+ stk ssz) 3456)))
+            (ret stk 0 ns (+ ns nsz))))))
 
-    ;; Release an actor region once its heap resources are detached. Slab slots stay mapped and are pushed on the
-    ;; recycled-slot stack after rt_acr_scrub_tc. Both layouts keep the canonical nursery and remset at TC+123008
-    ;; (never page aligned, so no GC munmap ever removes their pages), hence a legacy region always goes back whole;
-    ;; a retained ns or rb outside the canonical spot is a separate base-sized mapping and is unmapped on its own.
+    ;; Recycle an off-stack slab slot after its heap and pooled TC are released. In either layout, a retained
+    ;; buffer outside the canonical spot is a separate base-sized mapping and is unmapped on its own.
     (routine "rt_acr_free_actor_region" ((stk i64) (tc i64) (ns i64) (rb i64) (ssz i64)) -> ()
       (attrs noguard)
-      (if (or (== stk 0) (== tc 0) (<= ssz 0)) (ret))
+      (if (or (== stk 0) (<= ssz 0)) (ret))
       (let* ((nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
-             (cns i64 (+ tc 123008)))
+             (slab i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0))
+             (b i64 (+ (+ stk ssz) 2560))
+             (cns i64 (if (== slab 0) (+ tc 123008) (+ b 896))))
         (if (and (!= ns 0) (!= ns cns)) (sys-void munmap ns nsz))
         (if (and (!= rb 0) (!= rb (+ cns nsz))) (sys-void munmap rb 4096))
-        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
+        (if (!= slab 0)
           (let ((lk i64 (sym-addr "acr_slab_lock"))
                 (fp i64 (sym-addr "acr_slab_free"))
                 (mslot i64 (call "rt_acr_mag_slot" 124064)))
-            (call-void "rt_acr_scrub_tc" tc)
             (if (!= mslot 0)
               (progn
-                (call-void "rt_acr_mag_push" mslot tc 122944 122952 lk (sym-addr "acr_slab_batches"))
+                (call-void "rt_acr_mag_push" mslot b 112 120 lk (sym-addr "acr_slab_batches"))
                 (ret)))
             (call-void "rt_spin_lock" lk)
-            (store i64 (i64->ptr (+ tc 122944)) 0 (load i64 (i64->ptr fp) 0))
-            (store i64 (i64->ptr fp) 0 tc)
+            (store i64 (i64->ptr b) 112 (load i64 (i64->ptr fp) 0))
+            (store i64 (i64->ptr fp) 0 b)
             (call-void "rt_spin_unlock" lk)
             (ret)))
         ;; A legacy region is one [guarded stack | TC | nursery | remset] mapping with no holes; it goes back whole.
@@ -507,6 +530,107 @@
         (store i64 (i64->ptr gbatch) 0 (load i64 (i64->ptr (+ b blink)) 0))
         (store i64 (i64->ptr fp) 0 (load i64 (i64->ptr (+ b link)) 0))
         (ret b)))
+
+    ;; Pop a slab TC from the worker magazine (+124088 on its scheduler TC) or a locked global batch.
+    ;; Keep the full 128 KiB extent private: transient runtime scratch also lives outside the snapshot ranges.
+    (routine "rt_acr_tc_get" () -> (i64)
+      (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_tcp_lock"))
+            (fp i64 (sym-addr "acr_tcp_free"))
+            (batches i64 (sym-addr "acr_tcp_batches"))
+            (mslot i64 (call "rt_acr_mag_slot" 124088)))
+        (if (!= mslot 0)
+          (let ((tc i64 (call "rt_acr_mag_pop" mslot 122944 122952 lk batches)))
+            (if (!= tc 0) (ret tc))))
+        (call-void "rt_spin_lock" lk)
+        (let ((tc i64 (call "rt_acr_glob_pop" fp batches 122944 122952)))
+          (if (!= tc 0)
+            (progn (call-void "rt_spin_unlock" lk) (ret tc))))
+        (let ((cur i64 (load i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0))
+              (end i64 (load i64 (i64->ptr (sym-addr "acr_tcp_end")) 0)))
+          (if (== cur end)
+            (let ((m i64 (sys mmap 0 4194304 3 34 -1 0)))
+              (if (or (<= m 0) (u> m -4096))
+                (progn (call-void "rt_spin_unlock" lk) (ret 0)))
+              (set! cur m)
+              (store i64 (i64->ptr (sym-addr "acr_tcp_end")) 0 (+ m 4194304))))
+          (store i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 (+ cur 131072))
+          (call-void "rt_spin_unlock" lk)
+          (ret cur))))
+
+    ;; Return an off-stack TC after unlinking it from its descriptor; a new owner clears or restores its state.
+    (routine "rt_acr_tc_put" ((tc i64)) -> ()
+      (attrs noguard)
+      (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 -1)
+      (let ((lk i64 (sym-addr "acr_tcp_lock"))
+            (fp i64 (sym-addr "acr_tcp_free"))
+            (mslot i64 (call "rt_acr_mag_slot" 124088)))
+        (if (!= mslot 0)
+          (progn
+            (call-void "rt_acr_mag_push" mslot tc 122944 122952 lk (sym-addr "acr_tcp_batches"))
+            (ret)))
+        (call-void "rt_spin_lock" lk)
+        (store i64 (i64->ptr (+ tc 122944)) 0 (load i64 (i64->ptr fp) 0))
+        (store i64 (i64->ptr fp) 0 tc)
+        (call-void "rt_spin_unlock" lk)))
+
+    ;; Prepare a TC for a new slab actor, including empty sbin/future tables for spawn-time capture.
+    (routine "rt_acr_tc_fresh" () -> (i64)
+      (attrs noguard)
+      (let ((tc i64 (call "rt_acr_tc_alloc")))
+        (if (== tc 0) (ret 0))
+        (call-void "rt_acr_clear_tc" tc)
+        (store i64 (i64->ptr tc) 0 tc)
+        (store val (i64->ptr tc) 65480 (nil))
+        (ret tc)))
+
+    ;; Count every TC checked out of the pool, including reuse from a magazine or global batch.
+    (routine "rt_acr_tc_alloc" () -> (i64)
+      (attrs noguard)
+      (let ((tc i64 (call "rt_acr_tc_get")))
+        (if (!= tc 0) (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 1))
+        (ret tc)))
+
+    ;; Match rt_w2p_copy_capture's source-heap test: only a heap closure needs registration in a child TC.
+    (routine "rt_acr_fn_needs_tc" ((fn val)) -> (i64)
+      (attrs noguard)
+      (let* ((obj i64 (- (val->i64 fn) 4))
+             (ns i64 (tc-load nursery-start))
+             (hp i64 (hp-get))
+             (os i64 (tc-load old-start))
+             (ob i64 (tc-load old-bump)))
+        (ret (if (or (and (!= ns 0) (u>= obj ns) (u< obj hp))
+                     (and (!= os 0) (u>= obj os) (u< obj ob))) 1 0))))
+
+    ;; A recv frame can move only when no active runtime scope retains TC-local scratch or a TC pointer.
+    ;; Check catch-top, overflow args, sandbox, JIT, arena, pool-steal, FFI, suppression and dirty I/O.
+    (routine "rt_acr_tc_clean" ((tc i64)) -> (i64)
+      (attrs noguard)
+      (let ((tp ptr (i64->ptr tc)))
+        (ret (if (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
+                     (!= (load i64 tp 400) 0) (!= (load i64 tp 65472) 0) (!= (load i64 tp 65496) 0)
+                     (!= (load i64 tp 69632) 0) (!= (load i64 tp 70040) 0)
+                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0) (!= (load i64 tp 122984) 0)) 0 1))))
+
+    ;; Save or restore the five live TC ranges (same as rt_acr_clear_tc, except the base word).
+    ;; HP/HL and stack roots remain on the suspended actor's stack; pointed-to heap mappings do not move.
+    ;; The permanent allocator and epoch-guarded intern caches at higher offsets stay with the physical TC.
+    (routine "rt_acr_tc_snapshot" ((tc i64) (b i64) (restore i64)) -> ()
+      (attrs noguard)
+      (if (== restore 0)
+        (progn
+          (memcpy (i64->ptr b) (i64->ptr (+ tc 122880)) 112)
+          (memcpy (i64->ptr (+ b 112)) (i64->ptr (+ tc 8)) 504)
+          (memcpy (i64->ptr (+ b 616)) (i64->ptr (+ tc 63392)) 32)
+          (memcpy (i64->ptr (+ b 648)) (i64->ptr (+ tc 65472)) 64)
+          (memcpy (i64->ptr (+ b 712)) (i64->ptr (+ tc 69632)) 168))
+        (progn
+          (memcpy (i64->ptr (+ tc 122880)) (i64->ptr b) 112)
+          (memcpy (i64->ptr (+ tc 8)) (i64->ptr (+ b 112)) 504)
+          (memcpy (i64->ptr (+ tc 63392)) (i64->ptr (+ b 616)) 32)
+          (memcpy (i64->ptr (+ tc 65472)) (i64->ptr (+ b 648)) 64)
+          (memcpy (i64->ptr (+ tc 69632)) (i64->ptr (+ b 712)) 168)
+          (store i64 (i64->ptr tc) 0 tc))))
 
     ;; Move a plain local spawn-argument wire node into a 256-byte ACR block so a live but not yet started actor
     ;; pins 256 bytes instead of a 4 KiB message page; returns the node to store at act+112. Nodes carrying
@@ -934,7 +1058,6 @@
                                   (== (load i64 (i64->ptr vhead) 144) 0))
                         (let ((vnxt i64 (load i64 (i64->ptr vhead) 56)))
                           (store-rel i64 (i64->ptr vhead) 8 wid)
-                          (store i64 (i64->ptr (+ (load i64 (i64->ptr vhead) 32) 122896)) 0 w)
                           (if (== first 0) (set! first vhead))
                           (set! last vhead)
                           (set! got (+ got 1))
@@ -1050,15 +1173,17 @@
       (call-void "rt_spin_unlock" w)
       (ret 0 0 0 0))
 
-    ;; Initialize act's private TC (heap bounds, GC roots, stack limit, ACR scheduler slots) for worker w and
-    ;; synthesize its first context frame at stack top == TC, returning saved_rsp. Slab actors run this lazily on
-    ;; the worker that first schedules them, so their pages fault in there. It writes TC+63392 first because that
-    ;; page is read before the error hook is stored, avoiding a zero-page copy-on-write fault; TC+69632.. stays
-    ;; untouched (read-only zero page) unless the actor uses shared binaries or futures.
+    ;; Initialize act's attached TC (heap bounds, GC roots, stack limit, ACR scheduler slots) for worker w and
+    ;; synthesize its first context frame, returning saved_rsp. The stack top is the TC itself for legacy regions
+    ;; (TC == stack + size) and the slot's top page + 2560 for slab actors, whose pooled TC (cleared, or carrying a
+    ;; spawn-time closure capture) is attached by the caller; slab actors run this on the worker that first
+    ;; schedules them, so their top page faults in there.
     (routine "rt_acr_init_tc" ((act i64) (w i64) (ns i64) (rb i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (load i64 (i64->ptr act) 32))
              (stk i64 (load i64 (i64->ptr act) 40))
+             (ssz i64 (load i64 (i64->ptr act) 48))
+             (top i64 (if (== tc (+ stk ssz)) tc (+ (+ stk ssz) 2560)))
              (tp ptr (i64->ptr tc))
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
              (guard_off i64 (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0))
@@ -1091,7 +1216,7 @@
         (store i64 (i64->ptr (+ tc 122960)) 0 0)
         (store i64 (i64->ptr (+ tc 122968)) 0 0)
         (store i64 (i64->ptr (+ tc 122976)) 0 0)
-        (ret (call "rt_acr_ctx_init_frame" tc (sym-addr "rt_acr_actor_entry") ns (+ ns nsz)))))
+        (ret (call "rt_acr_ctx_init_frame" top (sym-addr "rt_acr_actor_entry") ns (+ ns nsz)))))
 
     ;; Deliver under mailbox -> worker lock order (native main: xadd its wake seq +152; wake only if +120 set).
     ;; Returns 1 (delivered), 0 (dead), -1 (full) or -2 (OOM); rejected wire nodes remain owned by caller.
@@ -1185,7 +1310,6 @@
                         (if (!= w cur_w)
                           (progn
                             (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
-                            (store i64 (i64->ptr (+ (load i64 (i64->ptr act) 32) 122896)) 0 cur_w)
                             (xadd i64 (i64->ptr w) 56 -1)
                             (xadd i64 (i64->ptr cur_w) 56 1)
                             (call-void "rt_spin_unlock" w)
@@ -1212,7 +1336,6 @@
                                    (oidx i64 (urem (+ (+ cidx 1) (urem (load i64 (i64->ptr act) 0) (- nwk 1))) nwk))
                                    (ow i64 (+ warr (* oidx 192))))
                               (store-rel i64 (i64->ptr act) 8 oidx)
-                              (store i64 (i64->ptr (+ (load i64 (i64->ptr act) 32) 122896)) 0 ow)
                               (xadd i64 (i64->ptr w) 56 -1)
                               (xadd i64 (i64->ptr ow) 56 1)
                               (call-void "rt_spin_unlock" w)
@@ -1259,7 +1382,12 @@
         (let ((streak i64 (load i64 (i64->ptr w) 120)))
           ;; Unlocked runnext hint: an empty slot means no handoff target, so skip both locks (a racing
           ;; delivery that fills it just takes the ordinary park path).
-          (if (or (>= streak 64) (== (load-acq i64 (i64->ptr w) 80) 0)) (ret 0))
+          ;; Above the attached-TC cache limit the receiver parks through the scheduler instead, which can detach
+          ;; its TC into its compact block.
+          (if (or (>= streak 64) (== (load-acq i64 (i64->ptr w) 80) 0)
+                  (> (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
+                     (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0)))
+            (ret 0))
           (let ((mlk i64 (+ act 64)))
             (call-void "rt_spin_lock" mlk)
             (if (or (!= (load i64 (i64->ptr act) 168) 0)
@@ -1269,13 +1397,15 @@
                 (ret 0)))
             (call-void "rt_spin_lock" w)
             (let ((next i64 (load i64 (i64->ptr w) 80)))
-              ;; A never-run actor needs rt_acr_init_tc on the scheduler path; decline the direct handoff.
-              (if (or (== next 0) (== (load i64 (i64->ptr next) 24) 0))
+              ;; A never-run actor needs rt_acr_init_tc and a compact one needs a TC attached on the scheduler
+              ;; path; decline the direct handoff.
+              (if (or (== next 0) (== (load i64 (i64->ptr next) 24) 0) (== (load i64 (i64->ptr next) 32) 0))
                 (progn
                   (call-void "rt_spin_unlock" w)
                   (call-void "rt_spin_unlock" mlk)
                   (ret 0)))
               (let ((ntc i64 (load i64 (i64->ptr next) 32)))
+                (store i64 (i64->ptr (+ ntc 122896)) 0 w)
                 (store i64 (i64->ptr w) 80 0)
                 (store-rel i64 (i64->ptr act) 16 4)
                 (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
@@ -1315,11 +1445,11 @@
         (call-void "rt_spin_unlock" (+ act 64))
         (store i64 (i64->ptr act) 40 0)
         (store i64 (i64->ptr act) 48 0)
-        ;; A retained nursery or remset is the canonical in-slot one (TC+123008) or nothing: a GC-grown external
+        ;; A retained nursery or remset is the canonical in-slot one or nothing: a GC-grown external
         ;; mapping is unmapped whole by rt_acr_actor_finish. Defensively release any other one here so neither the
         ;; pool nor the slab freelist can carry an external mapping it would later ignore.
         (if (!= atc 0)
-          (let* ((cns i64 (+ atc 123008))
+          (let* ((cns i64 (if (== atc (+ sb ssz)) (+ atc 123008) (+ (+ sb ssz) 3456)))
                  (bnsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
             (if (and (!= saved_ns 0) (!= saved_ns cns))
               (progn (sys-void munmap saved_ns bnsz) (set! saved_ns 0)))
@@ -1345,6 +1475,10 @@
                   (store i64 (i64->ptr w) 136 (+ pcnt 1))
                   (set! pooled 1))))
             (call-void "rt_spin_unlock" w)))
+        ;; A slab actor's attached pooled TC goes back to the TC pool (it is fully cleared or restored on reuse).
+        (if (and (!= sb 0) (!= atc 0) (!= atc (+ sb ssz)))
+          (if (!= atc (load i64 (i64->ptr (load i64 (i64->ptr w) 48)) 124104))
+            (call-void "rt_acr_tc_put" atc)))
         (if (== pooled 0)
           (call-void "rt_acr_free_actor_region" sb atc saved_ns saved_rb ssz))
         (call-void "rt_acr_tbl_unlink" act)
@@ -1476,12 +1610,12 @@
               ;; Seeded simulator: start only after native main's deterministic batch, then pick a seeded FIFO slot.
               (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)
                 (set! act (call "rt_acr_pop_ready" w)))
-              ;; Reset handoff streak; if a timer fired or a handoff burst hit its cap, service FIFO runq ahead of runnext
-              ;; so expired timers and queued actors never starve behind tight ping-pong or ring handoffs.
+              ;; Also service FIFO every 16th turn: detached receivers can keep filling runnext without
+              ;; direct handoffs, which would otherwise leave the handoff streak at zero indefinitely.
               (let ((streak i64 (load i64 (i64->ptr w) 120)))
                 (store i64 (i64->ptr w) 120 0)
-                (if (and (or (!= pushed_timer 0) (>= streak 64))
-                         (!= (load i64 (i64->ptr w) 8) 0))
+                (if (and (!= (load i64 (i64->ptr w) 8) 0)
+                         (or (!= pushed_timer 0) (>= streak 64) (== (and (load i64 (i64->ptr w) 144) 15) 0)))
                   (let ((rn i64 (load i64 (i64->ptr w) 80)))
                     (if (!= rn 0)
                       (progn
@@ -1597,10 +1731,29 @@
                             (store i64 (i64->ptr lg_p) 0 4)))
                         (store-rel i64 (i64->ptr w) 176 0)
                         (continue)))))))
-            ;; A never-run slab actor (saved_rsp == 0) gets its TC and first frame built here, on this worker.
+            ;; A detached receiver (or a static-closure actor before its first run) has no published TC.
+            ;; Restore before release-publishing. force_exit reads with acquire under mbox_lock, which also
+            ;; serializes unlinking/recycling. Attaching replaces only a null link, not a live TC.
+            (if (== (load i64 (i64->ptr act) 32) 0)
+              (let* ((started i64 (load i64 (i64->ptr act) 24))
+                     (ntc i64 (if (== started 0) (call "rt_acr_tc_fresh")
+                                (if (== (load i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0) 0)
+                                  (call "rt_acr_tc_alloc") 0))))
+                (if (== ntc 0)
+                  (progn
+                    ;; The worker's reserved TC is loaned only for forced teardown. Init or recv observes the
+                    ;; kill flag before user code; teardown never parks, and reap leaves the reservation here.
+                    (set! ntc (load i64 (i64->ptr (load i64 (i64->ptr w) 48)) 124104))
+                    (call-void "rt_acr_clear_tc" ntc)
+                    (store i64 (i64->ptr ntc) 0 ntc)
+                    (store val (i64->ptr ntc) 65480 (nil))
+                    (store-rel i64 (i64->ptr act) 192 2)))
+                (if (!= started 0)
+                  (call-void "rt_acr_tc_snapshot" ntc
+                    (+ (+ (load i64 (i64->ptr act) 40) (load i64 (i64->ptr act) 48)) 2560) 1))
+                (store-rel i64 (i64->ptr act) 32 ntc)))
             (if (== (load i64 (i64->ptr act) 24) 0)
-              (let* ((ltc i64 (load i64 (i64->ptr act) 32))
-                     (lns i64 (+ ltc 123008))
+              (let* ((lns i64 (+ (+ (load i64 (i64->ptr act) 40) (load i64 (i64->ptr act) 48)) 3456))
                      (srsp i64 (call "rt_acr_init_tc" act w lns
                                  (+ lns (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))))
                 (store i64 (i64->ptr act) 24 srsp)))
@@ -1611,6 +1764,7 @@
                                 budget
                                 (+ 1 (urem (call "rt_acr_sim_rand") budget)))))
               (store i64 (i64->ptr (+ atc 122880)) 0 slice)
+              (store i64 (i64->ptr (+ atc 122896)) 0 w)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
               (store i64 (i64->ptr w) 88 act)
@@ -1637,14 +1791,36 @@
                     (call-void "rt_spin_unlock" w)
                     (if (!= wake_p 0)
                       (call-void "rt_acr_wake_sleeping_peer" w)))
-                  (if (== yk 2)
-                    (let ((park_dl i64 (load i64 (i64->ptr (+ atc 122936)) 0)))
+                  (if (or (== yk 2) (== yk 6))
+                    (let* ((park_dl i64 (load i64 (i64->ptr (+ atc 122936)) 0))
+                           (stk_c i64 (load i64 (i64->ptr act) 40))
+                           ;; Detach the TC of a slab actor parked by recv (6) while more TCs than the cache limit
+                           ;; are attached, the TC is clean and no wake is already pending: copy its regions into
+                           ;; the compact block before the park commit makes the actor wakeable.
+                           (detach i64 (if (and (== yk 6)
+                                                (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
+                                                (!= stk_c 0)
+                                                (!= atc (+ stk_c (load i64 (i64->ptr act) 48))))
+                                         (if (and (> (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
+                                                     (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0))
+                                                  (== (load-acq i64 (i64->ptr act) 168) 0)
+                                                  (!= (load-acq i64 (i64->ptr act) 192) 2)
+                                                  (!= (call "rt_acr_tc_clean" atc) 0))
+                                           1 0)
+                                         0))
+                           (b i64 (+ (+ stk_c (load i64 (i64->ptr act) 48)) 2560)))
+                      (if (!= detach 0)
+                        (call-void "rt_acr_tc_snapshot" atc b 0))
                       ;; An already-expired deadline is fired by the next timer scan, which always runs before
                       ;; this worker sleeps.
                       (let ((mlk i64 (+ act 64))
                             (wake_p i64 0))
                         ;; Strict lock order: act.mbox_lock -> w.lock.
                         (call-void "rt_spin_lock" mlk)
+                        ;; force_exit reads act+32 and its dirty-job word under mbox_lock. Remove that link
+                        ;; before making the actor wakeable or recycling the TC. A kill wakes it to restore
+                        ;; the snapshot, then recv checks the kill flag before touching mail or user code.
+                        (if (!= detach 0) (store i64 (i64->ptr act) 32 0))
                         (call-void "rt_spin_lock" w)
                         (if (or (!= (load i64 (i64->ptr act) 168) 0)
                                 (== (load-acq i64 (i64->ptr act) 192) 2))
@@ -1670,6 +1846,7 @@
                               (store i64 (i64->ptr act) 128 0))))
                         (call-void "rt_spin_unlock" w)
                         (call-void "rt_spin_unlock" mlk)
+                        (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
                         (if (!= wake_p 0)
                           (call-void "rt_acr_wake_sleeping_peer" w))))
                     (if (or (== yk 3) (== yk 4))
@@ -1866,14 +2043,22 @@
                               (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_slab")) 15 1 0 1)))
                (nur_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_kb")) 21 16 16 256))
                (nur_bytes i64 (and (+ (* nur_kb 1024) 4095) -4096))
+               ;; Attached-TC cache: up to this many slab actors keep a pooled TC while parked in recv; beyond it a
+               ;; recv park detaches the TC into the actor's compact in-slot block (0 = always detach).
+               (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 1024 0 1000000))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
           (store-rel i64 (i64->ptr (sym-addr "acr_sim_seed")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_rng")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_started")) 0 0)
+          ;; Simulator fault injection affects only detached receiver reattachment, never startup allocation.
+          (if (!= sim_seed 0)
+            (let ((fail_reattach i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_sim_tc_oom")) 21 0 0 1)))
+              (store i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0 fail_reattach)))
           (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
+          (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
@@ -1893,7 +2078,9 @@
             (let ((i i64 0))
               (while (< i nw)
                 (let* ((w i64 (+ warr (* i 192)))
-                       (stk i64 (sys mmap 0 2097152 3 34 -1 0)))
+                       ;; Append a dedicated emergency TC after the OS stack, without reducing stack headroom.
+                       (map_sz i64 (if (== slab_en 0) 2097152 2228224))
+                       (stk i64 (sys mmap 0 map_sz 3 34 -1 0)))
                   (if (or (<= stk 0) (u> stk -4096))
                     (progn
                       (call-void "rt_spin_unlock" slk)
@@ -1901,17 +2088,19 @@
                       (ret)))
                   (if (< (sys mprotect stk 4096 0) 0)
                     (progn
-                      (sys-void munmap stk 2097152)
+                      (sys-void munmap stk map_sz)
                       (call-void "rt_spin_unlock" slk)
                       (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                       (ret)))
                   (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
                     (if (== tc 0)
                       (progn
-                        (sys-void munmap stk 2097152)
+                        (sys-void munmap stk map_sz)
                         (call-void "rt_spin_unlock" slk)
                         (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                         (ret)))
+                    (if (!= slab_en 0)
+                      (store i64 (i64->ptr tc) 124104 (+ stk 2097152)))
                     (store i64 (i64->ptr w) 72 i)
                     (store i64 (i64->ptr w) 184 sim_seed)
                     (store i64 (i64->ptr w) 48 tc)
@@ -1922,7 +2111,7 @@
                       (if (< tid 0)
                         (progn
                           (sys-void munmap tc 131072)
-                          (sys-void munmap stk 2097152)
+                          (sys-void munmap stk map_sz)
                           (call-void "rt_spin_unlock" slk)
                           (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                           (ret))))))
@@ -2120,18 +2309,26 @@
             (tc-store remset-buf 0)
             (tc-store remset-count 0)
             (tc-store remset-cap 0)
-            ;; Retain the configured initial nursery and standard 4 KiB remset across reuse.
-            (let ((base_nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
-              (if (and (!= ns 0) (== nsz base_nsz))
+            ;; Retain the configured initial nursery and standard 4 KiB remset across reuse: for a slab actor only
+            ;; its canonical in-slot pair (slot top page + 3456, then the remset right after the nursery); a grown
+            ;; nursery that reclaim trimmed back to the base size or a re-created remset is a separate mapping.
+            (let* ((base_nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
+                   (stk1 i64 (load i64 (i64->ptr act) 40))
+                   (ssz1 i64 (load i64 (i64->ptr act) 48))
+                   (slab1 i64 (if (and (!= stk1 0) (!= tc1 (+ stk1 ssz1))) 1 0))
+                   (cns i64 (if (!= slab1 0) (+ (+ stk1 ssz1) 3456) (+ tc1 123008)))
+                   (keep_ns i64 (if (== ns cns) 1 0))
+                   (keep_rb i64 (if (== rb (+ cns base_nsz)) 1 0)))
+              (if (!= keep_ns 0)
                 (store i64 (i64->ptr (+ tc1 122968)) 0 ns)
                 (progn
                   (store i64 (i64->ptr (+ tc1 122968)) 0 0)
-                  (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz)))))
-            (if (and (!= rb 0) (== rc 512))
-              (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
-              (progn
-                (store i64 (i64->ptr (+ tc1 122976)) 0 0)
-                (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3)))))
+                  (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))))
+              (if (!= keep_rb 0)
+                (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
+                (progn
+                  (store i64 (i64->ptr (+ tc1 122976)) 0 0)
+                  (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3))))))
             (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
             (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
               (sys-void munmap alt_s (- alt_e alt_s))))
@@ -2239,7 +2436,9 @@
                              (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
                              (sched_rsp i64 (load i64 (i64->ptr w) 40))
                              (sched_tc i64 (load i64 (i64->ptr w) 48)))
-                        (store i64 (i64->ptr (+ tc 122928)) 0 2)
+                        ;; YIELD_PARK_RECV (6): no TC address is used after this switch. Unlike YIELD_PARK_IO,
+                        ;; this suspend point has no pending reactor waiter; rt_acr_tc_clean checks the callers.
+                        (store i64 (i64->ptr (+ tc 122928)) 0 6)
                         (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
                         (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
                         (call-void "rt_acr_finish_handoff"))
@@ -2291,7 +2490,7 @@
         (store i64 (i64->ptr p) 8 raw)
         (ret (i64->val (or p 5)))))
 
-    ;; (spawn fn args) -> spawn a preemptive green actor with 64 KiB nursery, guarded stack,
+    ;; (spawn fn args) -> spawn a preemptive green actor with a private nursery, checked stack,
     ;; power-of-two-choices worker placement, and full rollback on any pre-commit failure.
     (routine "rt_acr_spawn" ((fn val) (args val)) -> (val)
       (call-void "rt_w1s_chk_cap" 32)
@@ -2368,26 +2567,38 @@
                   (set! tc atc)
                   (set! ns0 ans)
                   (set! rb0 arb)
-                  (if (== tc 0)
+                  (if (== stk 0)
                     (progn
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
                       (ret (nil))))))
-              ;; Slab slots and legacy regions (fresh or pooled) always own their canonical nursery and remset at
-              ;; TC+123008, which no GC munmap can remove (never page aligned).
-              (set! ns0 (+ tc 123008))
-              (set! rb0 (+ ns0 nur_bytes))
+              (if (== slab 0)
+                (progn (set! ns0 (+ tc 123008)) (set! rb0 (+ ns0 nur_bytes)))
+                (if (!= (call "rt_acr_fn_needs_tc" fn_keep) 0)
+                  (progn
+                    (set! tc (call "rt_acr_tc_fresh"))
+                    (if (== tc 0)
+                      (progn
+                        (call-void "rt_acr_free_actor_region" stk 0 ns0 rb0 stk_bytes)
+                        (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
+                        (call-void "rt_w2p_msg_free" amsg)
+                        (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
+                        (ret (nil)))))))
               ;; Static closures return untouched without writing the child TC; captured heap closures are copied into
               ;; a private block and register shared binaries/futures only in the child's TC tables (+69648/+69720).
               (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn_keep tc)
                 (let ((act i64 (if (< cap_b 0) 0 (call "rt_acr_desc_alloc"))))
                   (if (== act 0)
                     (progn
-                      (call-void "rt_w2p_sbin_release_all_tc" tc 1)
-                      (call-void "rt_w1s_fut_weak_release_all" tc 0)
-                      (call-void "rt_w2p_fut_drain_dead" tc)
-                      (call-void "rt_w1s_fut_weak_unmap_tab" tc)
+                      ;; A slab actor without a spawn-time TC owns no registrations yet.
+                      (if (!= tc 0)
+                        (progn
+                          (call-void "rt_w2p_sbin_release_all_tc" tc 1)
+                          (call-void "rt_w1s_fut_weak_release_all" tc 0)
+                          (call-void "rt_w2p_fut_drain_dead" tc)
+                          (call-void "rt_w1s_fut_weak_unmap_tab" tc)
+                          (if (!= slab 0) (call-void "rt_acr_tc_put" tc))))
                       (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
                       (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
@@ -2632,6 +2843,13 @@
       (list "rt_acr_scrub_tc" (list "i64") nil)
       (list "rt_acr_alloc_actor_region" nil (list "i64" "i64" "i64" "i64"))
       (list "rt_acr_free_actor_region" (list "i64" "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_tc_get" nil (list "i64"))
+      (list "rt_acr_tc_alloc" nil (list "i64"))
+      (list "rt_acr_tc_put" (list "i64") nil)
+      (list "rt_acr_tc_fresh" nil (list "i64"))
+      (list "rt_acr_fn_needs_tc" (list "val") (list "i64"))
+      (list "rt_acr_tc_clean" (list "i64") (list "i64"))
+      (list "rt_acr_tc_snapshot" (list "i64" "i64" "i64") nil)
       (list "rt_acr_glob_pop" (list "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_sarg_compact" (list "i64") (list "i64"))
       (list "rt_acr_sarg_free" (list "i64") nil)
