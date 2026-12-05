@@ -15,7 +15,7 @@
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
-          rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
+          rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
           rt-enable-fast-ipc! rt-fast-raw-rpc!
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
@@ -731,13 +731,13 @@
       (rt-rpc-framed sess id-str (cat "V1 " id-str " " cmd))))
 
   ;; Sends a V1 framed command, validates the response prefix and req-id, and returns payload.
-  (def- rt-rpc ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+  (def rt-rpc ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (if (has-ctl-char-p cmd)
       (cons 'err "rt-rpc: invalid control character in command")
       (rt-rpc-checked sess cmd)))
 
   ;; Sends an RPC command and parses the single integer handle/value payload.
-  (def- rt-rpc-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+  (def rt-rpc-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess cmd)))
       (if (eq (car r) 'err)
         r
