@@ -1842,7 +1842,7 @@ func xaAirRtW2pLockCodecRoutines() any {
 						},
 						[]any{alSym("call-void"), "rt_w2p_tc_lock_clr", 2},
 						[]any{alSym("call-void"), "rt_spin_unlock", alSym("slk")},
-						[]any{alSym("ret")},
+						[]any{alSym("tailcall"), "rt_w2s_freeze_chain_gc"},
 					},
 				},
 				[]any{
@@ -2170,7 +2170,11 @@ func xaAirRtW2pLockCodecRoutines() any {
 					[]any{alSym("call-void"), "rt_spin_unlock", alSym("slk")},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("need_gc"), 0},
+						[]any{
+							alSym("!="),
+							[]any{alSym("or"), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, alSym("need_gc")},
+							0,
+						},
 						[]any{
 							alSym("progn"),
 							[]any{alSym("tc-store"), alSym("is-major"), 1},
