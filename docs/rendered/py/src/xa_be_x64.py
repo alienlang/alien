@@ -3735,6 +3735,7 @@ def xa_be_x64_emit_stack_guard(frame_bytes, st):
 
 # Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 # fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+# A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
     counted_p = xa_be_x64_fr_counted_p(fr)
     frameless_p = xa_be_x64_fr_frameless_p(fr)
@@ -3749,6 +3750,7 @@ def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
         if (al_truthy(sb_p) and (tot_bytes > 32768))
         else True
     )
+    _gc_fchk = (xa_frame_slots_check(n_tot) if al_truthy(counted_p) else 0)
     st0 = xa_be_x64_emit_entry_aliases(aliases, xa_be_x64_emit([0, fn_lbl], st))
     st1a = (
         st0

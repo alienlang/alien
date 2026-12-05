@@ -4273,6 +4273,7 @@ func xaBeX64EmitStackGuard(frameBytes any, st any) any {
 
 // Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 // fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+// A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st any) any {
 	countedP := xaBeX64FrCountedP(fr)
 	framelessP := xaBeX64FrFramelessP(fr)
@@ -4283,6 +4284,7 @@ func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st an
 	totBytes := xaBeX64FrTotBytes(fr)
 	sbP := alAnd((!alTruthy(noguardP)), func() any { return xaCmodSandboxP(nth(2, st)) })
 	_sbFchk := func() any { if (alTruthy(sbP) && (totBytes > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
+	_gcFchk := func() any { if alTruthy(countedP) { return xaFrameSlotsCheck(nTot) }; return 0 }()
 	st0 := xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([]any{0, fnLbl}, st))
 	st1a := func() any {
 		if alTruthy(noguardP) {
