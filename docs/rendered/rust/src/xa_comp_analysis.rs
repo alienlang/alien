@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2700 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5607,7 +5607,12 @@ pub fn xa_mac_data_expand_vars(vars: Val, tsym: Val, tpsyms: Val, base: Val, idx
         let mkparams = xa_mac_struct_mk_params(fspecs, None);
         let vsym = string_to_symbol(vname);
         let vpredsym = string_to_symbol(concat(vname, "-p"));
-        let mkfn = xa_mac_gen_defun(vsym, tpsyms, mkparams, tsym, cons(xa_mac_bi_sym("vec", stbl), cons(tagk, fnames)));
+        let mkbody = if (m == 0) {
+            vec![sym("__xa_vec_lit"), tagk]
+        } else {
+            cons(xa_mac_bi_sym("vec", stbl), cons(tagk, fnames))
+        };
+        let mkfn = xa_mac_gen_defun(vsym, tpsyms, mkparams, tsym, mkbody);
         let vpredfn = vec![
             sym("defun"),
             vpredsym,
@@ -26662,6 +26667,31 @@ pub fn xa_typ_vec_adt_spec(hn: Val, args: Val, stypes: Val) -> Val {
     }
 }
 
+/// Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+pub fn xa_typ_nullary_adt_literal(args: Val, fn_: Val, stypes: Val) -> Val {
+    if (pairp(args) && tail(args).is_none() && numberp(head(args)) && (!f64p(head(args)))) {
+        let tag = head(args);
+        let spec = xa_typ_vec_adt_spec("vec", args, stypes);
+        if spec.is_none() {
+            None
+        } else {
+            let ty = head(spec);
+            let rec = xa_sb_get_val(
+                concat("data:", (&ty[7..ty.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                stypes
+            );
+            let variant = nth((tag - head(rec)), nth(1, rec));
+            if (fn_ == head(variant).to_string()) {
+                ty
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
 /// Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
 pub fn xa_typ_vec_chk_step(st: Val, fb: Val, es: Val, fts: Val, env: Val, kstk: Val, state: Val) -> Val {
     if es.is_none() {
@@ -26999,7 +27029,7 @@ pub fn xa_typ_eval(expr: Val, env: Val, kstk: Val, state: Val) -> Val {
             if (hn == "quote") {
                 xa_typ_cont(xa_typ_quote_type(head(args)), kstk, state)
             } else if (hn == "__xa_vec_lit") {
-                xa_typ_cont("vec", kstk, state)
+                xa_typ_cont(al_or(xa_typ_nullary_adt_literal(args, nth(0, state), nth(2, state)), || "vec"), kstk, state)
             } else if ((hn == "progn") || (hn == "with-arena")) {
                 if args.is_none() {
                     xa_typ_cont(0, kstk, state)
@@ -39566,7 +39596,11 @@ pub fn xa_gtyp_eval(expr: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Va
             } else {
                 let hn = hd.to_string();
                 if (hn == "__xa_vec_lit") {
-                    let qr = xa_gtyp_quote_eval(expr, None, dyn_);
+                    let qr = if al_truthy(xa_typ_nullary_adt_literal(args, state[0], state[3])) {
+                        xa_gtyp_eval_vec("vec", args, vec!["i64"], state, dyn_)
+                    } else {
+                        xa_gtyp_quote_eval(expr, None, dyn_)
+                    };
                     xa_gtyp_cont(head(qr), env, kstk, state, tail(qr))
                 } else if (hn == "__xa_uniq") {
                     xa_gtyp_eval_uniq(args, env, kstk, state, dyn_)

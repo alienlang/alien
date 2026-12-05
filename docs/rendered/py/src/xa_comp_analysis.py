@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2699 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2700 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4846,7 +4846,12 @@ def xa_mac_data_expand_vars(vars, tsym, tpsyms, base, idx, tpset, stbl, acc):
         mkparams = xa_mac_struct_mk_params(fspecs, None)
         vsym = string_to_symbol(vname)
         vpredsym = string_to_symbol((vname + "-p"))
-        mkfn = xa_mac_gen_defun(vsym, tpsyms, mkparams, tsym, cons(xa_mac_bi_sym("vec", stbl), cons(tagk, fnames)))
+        mkbody = (
+            [sym("__xa_vec_lit"), tagk]
+            if al_num_eq(m, 0)
+            else cons(xa_mac_bi_sym("vec", stbl), cons(tagk, fnames))
+        )
+        mkfn = xa_mac_gen_defun(vsym, tpsyms, mkparams, tsym, mkbody)
         vpredfn = [
             sym("defun"),
             vpredsym,
@@ -22991,6 +22996,24 @@ def xa_typ_vec_adt_spec(hn, args, stypes):
     else:
         return None
 
+# Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+def xa_typ_nullary_adt_literal(args, fn, stypes):
+    if (pairp(args) and (tail(args) is None) and numberp(head(args)) and (not f64p(head(args)))):
+        tag = head(args)
+        spec = xa_typ_vec_adt_spec("vec", args, stypes)
+        if (spec is None):
+            return None
+        else:
+            ty = head(spec)
+            rec = xa_sb_get_val(("data:" + al_sub(ty, 7, al_len(ty))), stypes)
+            variant = nth((tag - head(rec)), nth(1, rec))
+            if al_equal(fn, str(head(variant))):
+                return ty
+            else:
+                return None
+    else:
+        return None
+
 # Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
 def xa_typ_vec_chk_step(st, fb, es, fts, env, kstk, state):
     if (es is None):
@@ -23276,7 +23299,7 @@ def xa_typ_eval(expr, env, kstk, state):
             if al_equal(hn, "quote"):
                 return xa_typ_cont(xa_typ_quote_type(head(args)), kstk, state)
             elif al_equal(hn, "__xa_vec_lit"):
-                return xa_typ_cont("vec", kstk, state)
+                return xa_typ_cont(al_or(xa_typ_nullary_adt_literal(args, nth(0, state), nth(2, state)), lambda: "vec"), kstk, state)
             elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
                 if (args is None):
                     return xa_typ_cont(0, kstk, state)
@@ -34355,7 +34378,11 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
             else:
                 hn = str(hd)
                 if al_equal(hn, "__xa_vec_lit"):
-                    qr = xa_gtyp_quote_eval(expr, None, dyn)
+                    qr = (
+                        xa_gtyp_eval_vec("vec", args, ["i64"], state, dyn)
+                        if al_truthy(xa_typ_nullary_adt_literal(args, state[0], state[3]))
+                        else xa_gtyp_quote_eval(expr, None, dyn)
+                    )
                     return xa_gtyp_cont(head(qr), env, kstk, state, tail(qr))
                 elif al_equal(hn, "__xa_uniq"):
                     return xa_gtyp_eval_uniq(args, env, kstk, state, dyn)

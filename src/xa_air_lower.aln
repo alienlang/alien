@@ -8833,7 +8833,7 @@
         ((equal hn "quote")
          (xa-air-l-cw-run ks (cons (if (fx= argc 1) (xa-air-l-cw-datum-kind (car args)) 'none) vs) ctx))
         ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-         (xa-air-l-cw-run ks (cons (list 'S 'tup argc) vs) ctx))
+         (xa-air-l-cw-run ks (cons (xa-air-l-cw-vec-lit-kind args argc) vs) ctx))
         ((and (fx= c0 95) (equal hn "__xa_uniq"))
          (if (fx>= argc 2)
            (xa-air-l-cw-ev (nth 1 args) env ks vs ctx)

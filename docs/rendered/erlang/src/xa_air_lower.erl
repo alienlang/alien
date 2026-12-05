@@ -14845,7 +14845,7 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
                             Ctx
                         );
                         false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_vec_lit")) of
-                            true -> xa_air_l_cw_run(Ks, al_cons([s, tup, Argc], Vs), Ctx);
+                            true -> xa_air_l_cw_run(Ks, al_cons(xa_air_l_cw_vec_lit_kind(Args, Argc), Vs), Ctx);
                             false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_uniq")) of
                                 true -> case (Argc >= 2) of
                                     true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);

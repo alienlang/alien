@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2700 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5776,7 +5776,8 @@ function xaMacDataExpandVars(vars, tsym, tpsyms, base, idx, tpset, stbl, acc) {
     const mkparams = xaMacStructMkParams(fspecs, null);
     const vsym = stringToSymbol(vname);
     const vpredsym = stringToSymbol((vname + "-p"));
-    const mkfn = xaMacGenDefun(vsym, tpsyms, mkparams, tsym, cons(xaMacBiSym("vec", stbl), cons(tagk, fnames)));
+    const mkbody = ((m === 0n) ? [sym("__xa_vec_lit"), tagk] : cons(xaMacBiSym("vec", stbl), cons(tagk, fnames)));
+    const mkfn = xaMacGenDefun(vsym, tpsyms, mkparams, tsym, mkbody);
     const vpredfn = [
       sym("defun"),
       vpredsym,
@@ -27432,6 +27433,28 @@ function xaTypVecAdtSpec(hn, args, stypes) {
   }
 }
 
+/** Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals. */
+function xaTypNullaryAdtLiteral(args, fn, stypes) {
+  if ((pairp(args) && (tail(args) === null) && numberp(head(args)) && (!f64p(head(args))))) {
+    const tag = head(args);
+    const spec = xaTypVecAdtSpec("vec", args, stypes);
+    if ((spec === null)) {
+      return null;
+    } else {
+      const ty = head(spec);
+      const rec = xaSbGetVal(("data:" + al_sub(ty, 7n, al_len(ty))), stypes);
+      const variant = nth((tag - head(rec)), nth(1n, rec));
+      if (al_equal(fn, al_str(head(variant)))) {
+        return ty;
+      } else {
+        return null;
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call. */
 function xaTypVecChkStep(st, fb, es, fts, env, kstk, state) {
   if ((es === null)) {
@@ -27771,7 +27794,7 @@ function xaTypEval(expr, env, kstk, state) {
       if (al_equal(hn, "quote")) {
         return xaTypCont(xaTypQuoteType(head(args)), kstk, state);
       } else if (al_equal(hn, "__xa_vec_lit")) {
-        return xaTypCont("vec", kstk, state);
+        return xaTypCont(al_or(xaTypNullaryAdtLiteral(args, nth(0n, state), nth(2n, state)), () => "vec"), kstk, state);
       } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
         if ((args === null)) {
           return xaTypCont(0n, kstk, state);
@@ -40931,7 +40954,11 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
         {
           const hn = al_str(hd);
           if (al_equal(hn, "__xa_vec_lit")) {
-            const qr = xaGtypQuoteEval(expr, null, dyn);
+            const qr = (
+              al_truthy(xaTypNullaryAdtLiteral(args, al_vec_ref(state, 0n), al_vec_ref(state, 3n)))
+                ? xaGtypEvalVec("vec", args, ["i64"], state, dyn)
+                : xaGtypQuoteEval(expr, null, dyn)
+            );
             return xaGtypCont(head(qr), env, kstk, state, tail(qr));
           } else if (al_equal(hn, "__xa_uniq")) {
             return xaGtypEvalUniq(args, env, kstk, state, dyn);

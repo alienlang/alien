@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 584 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 591 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3765,6 +3765,14 @@ pub fn xa_air_opt_h_resolve_cval(opnd: Val, cval_m: Val) -> Val {
             }
         } else if al_eq(tag, sym("var")) {
             cval_m.get(nth(1, opnd))
+        } else if al_eq(tag, sym("imm-data")) {
+            let literals = cval_m.get(sym("literal-vecs"));
+            let v = (if literals.is_none() { None } else { literals.get((nth(1, opnd)).to_string()) });
+            if v.is_none() {
+                None
+            } else {
+                cons(sym("vec"), v)
+            }
         } else {
             None
         }
@@ -3855,7 +3863,34 @@ pub fn xa_air_opt_h_eval_gen_arith(opstr: Val, a: Val, b: Val) -> Val {
     }
 }
 
-/// Intra-block AIR-H constant-folding loop for h.null?, h.eq/h.ne, fixnum/generic arithmetic, and comparisons.
+/// Evaluates safe scalar projections of a boxed static vector, preserving errors on other operands.
+pub fn xa_air_opt_h_cfold_vec_read(op: Val, args: Val, cval_m: Val) -> Val {
+    let a = xa_air_opt_h_resolve_cval(head(args), cval_m);
+    if (!(al_eq(head(a), sym("vec")))) {
+        None
+    } else {
+        let v = tail(a);
+        let n = v.len();
+        if (op == "h.vec.len") {
+            cons(sym("fix"), n)
+        } else {
+            let idx = xa_air_opt_h_resolve_cval(nth(1, args), cval_m);
+            let i = tail(idx);
+            if (al_eq(head(idx), sym("fix")) && (i >= 0) && (i < n)) {
+                let e = al_vec_ref(v, i);
+                if (numberp(e) && (!f64p(e)) && al_truthy(xa_air_l_fixnum_fits(e))) {
+                    cons(sym("fix"), e)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Intra-block AIR-H constant folding for immutable vector reads, predicates, and scalar arithmetic.
 pub fn xa_air_opt_h_cfold_insts(insts: Val, i: Val, n: Val, cval_m: Val, cb1_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![(if al_truthy(chg) { xa_air_list_to_vec(reverse(acc)) } else { insts }), cval_m, cb1_m, chg]
@@ -3878,6 +3913,25 @@ pub fn xa_air_opt_h_cfold_insts(insts: Val, i: Val, n: Val, cval_m: Val, cb1_m: 
         if ((opstr == "h.const") && stringp(d0) && pairp(args)) {
             let cv = xa_air_opt_h_resolve_cval(nth(0, args), cval_m);
             xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (if cv.is_none() { cval_m } else { map_put(cval_m, d0, cv) }), cb1_m, cons(ins, acc), chg)
+        } else if ((opstr == "h.refine") && stringp(d0) && pairp(args)) {
+            let cv = xa_air_opt_h_resolve_cval(head(args), cval_m);
+            xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (if al_eq(head(cv), sym("vec")) { map_put(cval_m, d0, cv) } else { cval_m }), cb1_m, cons(ins, acc), chg)
+        } else if (stringp(d0) && pairp(args) && ((opstr == "h.vec.len") || (opstr == "h.vec.ref"))) {
+            let cv = xa_air_opt_h_cfold_vec_read(opstr, args, cval_m);
+            if cv.is_none() {
+                xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, cval_m, cb1_m, cons(ins, acc), chg)
+            } else {
+                let ni = xa_air_mk_inst(dsts, "h.const", vec![vec![sym("imm-i"), tail(cv)]], vec!["fix"], src, None);
+                xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv), cb1_m, cons(ni, acc), true)
+            }
+        } else if ((opstr == "h.is") &&
+            stringp(d0) &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind")) &&
+            (xa_air_v_op_arg1(head(args)) == "vec") &&
+            al_eq(head(xa_air_opt_h_resolve_cval(nth(1, args), cval_m)), sym("vec"))) {
+            let ni = xa_air_opt_h_b1_fold_inst(dsts, src, attrs, true);
+            xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, cval_m, map_put(cb1_m, d0, sym("true")), cons(ni, acc), true)
         } else if ((opstr == "h.null?") && stringp(d0) && pairp(args)) {
             let ca = xa_air_opt_h_resolve_cval(nth(0, args), cval_m);
             if ca.is_none() {
@@ -3990,13 +4044,18 @@ pub fn xa_air_opt_h_cfold_rpo_loop(rpo: Val, blocks: Val, cval_m: Val, cb1_m: Va
 }
 
 /// Executes AIR-H constant folding and branch simplification on a block vector and merges modified blocks.
-pub fn xa_air_opt_h_cfold_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val) -> Val {
+pub fn xa_air_opt_h_cfold_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val, literals: Val) -> Val {
     let nb = blocks.len();
     if (nb <= 0) {
         cons(blocks, None)
     } else {
         let rpo = (if (nb == 1) { vec![0] } else { (if (!rpo_opt.is_none()) { rpo_opt } else { head(xa_air_opt_blks_rpo(blocks, blkidx)) }) });
-        let blks_m = xa_air_opt_h_cfold_rpo_loop(rpo, blocks, HashMap::new(), HashMap::new(), HashMap::new());
+        let cvals = if literals.is_none() {
+            HashMap::new()
+        } else {
+            map_put(HashMap::new(), sym("literal-vecs"), literals)
+        };
+        let blks_m = xa_air_opt_h_cfold_rpo_loop(rpo, blocks, cvals, HashMap::new(), HashMap::new());
         if (blks_m.len() == 0) {
             cons(blocks, None)
         } else {
@@ -4007,7 +4066,7 @@ pub fn xa_air_opt_h_cfold_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val) -> Va
 
 /// Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_h_cfold_core(blocks: Val, blkidx: Val) -> Val {
-    xa_air_opt_h_cfold_with_rpo(blocks, blkidx, None)
+    xa_air_opt_h_cfold_with_rpo(blocks, blkidx, None, None)
 }
 
 /// Standalone AIR-H constant-folding and branch-simplification pass on a function.
@@ -4261,7 +4320,7 @@ pub fn xa_air_opt_h_inline_params_ok_p(params: Val, valtbl: Val) -> Val {
     }
 }
 
-/// Ensures every imm-data operand in a candidate callee references only immutable data (string, symbol, bigint).
+/// Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
 pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
     if args.is_none() {
         true
@@ -4269,7 +4328,7 @@ pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
         let a = head(args);
         if al_eq(xa_air_v_op_tag(a), sym("imm-data")) {
             let dk = data_kinds.get(xa_air_v_op_arg1(a).to_string());
-            if ((dk == "string") || (dk == "symbol") || (dk == "bigint")) {
+            if ((dk == "string") || (dk == "symbol") || (dk == "bigint") || (dk == "vec")) {
                 xa_air_opt_h_inline_data_ok_p(tail(args), data_kinds)
             } else {
                 None
@@ -4297,7 +4356,6 @@ pub fn xa_air_opt_h_inline_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val) -> 
             (opstr == "h.arena.enter") ||
             (opstr == "h.arena.exit") ||
             (opstr == "h.clo.new") ||
-            (opstr == "h.refine") ||
             (opstr == "h.case") ||
             (opstr == "l.alloca") ||
             (opstr == "l.clo.self") ||
@@ -4441,30 +4499,35 @@ pub fn xa_air_opt_h_inline_acyclic_p(blocks: Val, blkidx: Val) -> Val {
     }
 }
 
-/// Validates all blocks of a multi-block inline candidate against the 35-inst cap, handler exclusion, and op/term rules.
-pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: Val, valtbl: Val, blkidx: Val, data_kinds: Val, tot_insts: Val) -> Val {
+/// Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
+/// safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
+/// into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: Val, valtbl: Val, blkidx: Val, data_kinds: Val, tot_insts: Val, ret_count: Val, max_insts: Val) -> Val {
     if (b >= nb) {
-        (tot_insts <= 35)
+        (ret_count >= 1)
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
         let ni = insts.len();
         let ntot = al_wrap((tot_insts + ni));
         let term = xa_air_blk_term(blk);
-        if ((ntot <= 35) &&
+        let nret = (if (xa_air_term_op(term).to_string() == "ret") { al_wrap((ret_count + 1)) } else { ret_count });
+        if ((al_wrap((ntot + nb)) <= max_insts) &&
             (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) &&
             al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl)) &&
             al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds)) &&
             al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, true)) &&
             al_truthy(xa_air_opt_h_inline_term_refs_valid_p(xa_air_term_args(term), blkidx))) {
-            xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot)
+            xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot, nret, max_insts)
         } else {
             None
         }
     }
 }
 
-/// Classifies whether a function is inlineable at AIR-H: single-block leaf (<=20 insts) or acyclic 2-6 block DAG (<=35 insts, <=1 ret).
+/// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
+/// `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
+/// callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
 pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)) {
         None
@@ -4473,6 +4536,8 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let nb = blocks.len();
         let valtbl = xa_air_fn_valtbl(fn_);
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
+        let pure_p = (xa_air_fn_caps(fn_) == 0);
+        let max_insts = (if al_truthy(pure_p) { 190 } else { 35 });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
@@ -4498,11 +4563,11 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             } else {
                 None
             }
-        } else if ((nb >= 2) && (nb <= 6) && (nrets <= 1)) {
+        } else if ((nb >= 2) && (nrets <= 1) && ((al_truthy(pure_p) && (nb <= 32)) || (nb <= 6))) {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
             if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
-                if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0)) {
+                if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0, 0, max_insts)) {
                     xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
                 } else {
                     None
@@ -4516,13 +4581,24 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
     }
 }
 
-/// Indexes module static-data declarations by name to their kind string for inline-safety checks.
+/// Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
 pub fn xa_air_opt_h_inline_build_data_kinds(data_list: Val, acc: Val) -> Val {
     if data_list.is_none() {
         acc
     } else {
         let d = head(data_list);
-        xa_air_opt_h_inline_build_data_kinds(tail(data_list), map_put(acc, (nth(0, d)).to_string(), (nth(1, d)).to_string()))
+        let name = (nth(0, d)).to_string();
+        let kind = (nth(1, d)).to_string();
+        let payload = nth(2, d);
+        let next = map_put(acc, name, kind);
+        xa_air_opt_h_inline_build_data_kinds(tail(data_list), if ((kind == "vec") && vecp(payload)) {
+            {
+                let old = acc.get(sym("literal-vecs"));
+                map_put(next, sym("literal-vecs"), map_put((if old.is_none() { HashMap::new() } else { old }), name, payload))
+            }
+        } else {
+            next
+        })
     }
 }
 
@@ -4667,6 +4743,9 @@ pub fn xa_air_opt_h_inline_rename_dsts(cdsts: Val, inst_facts: Val, op: Val, use
 }
 
 /// Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
+/// `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
+/// keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
+/// is then dead-coded or folded by cfold.
 pub fn xa_air_opt_h_inline_clone_insts(cinsts: Val, i: Val, n: Val, call_src: Val, used_names: Val, cur_vt: Val, cnt: Val, inl_subst: Val, acc: Val) -> Val {
     if (i >= n) {
         vec![used_names, cur_vt, cnt, inl_subst, acc]
@@ -4674,7 +4753,16 @@ pub fn xa_air_opt_h_inline_clone_insts(cinsts: Val, i: Val, n: Val, call_src: Va
         let cins = al_vec_ref(cinsts, i);
         let op = xa_air_inst_op(cins);
         let cfacts = xa_air_inst_facts(cins);
-        let nargs = xa_air_opt_h_inline_subst_ops(xa_air_inst_args(cins), inl_subst, None);
+        let oargs = xa_air_inst_args(cins);
+        let sargs = xa_air_opt_h_inline_subst_ops(oargs, inl_subst, None);
+        let nargs = if (((if stringp(op) { op } else { op.to_string() }) == "h.refine") &&
+                pairp(sargs) &&
+                pairp(oargs) &&
+                (!(al_eq(xa_air_v_op_tag(head(sargs)), sym("var"))))) {
+            cons(head(oargs), tail(sargs))
+        } else {
+            sargs
+        };
         let dr = xa_air_opt_h_inline_rename_dsts(xa_air_inst_dsts(cins), cfacts, op, used_names, cur_vt, cnt, inl_subst, None);
         let ndsts = nth(0, dr);
         let u1 = nth(1, dr);
@@ -5021,7 +5109,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 } else {
                     None
                 };
-                let net_added = al_wrap((al_wrap((tot_cni + al_wrap((bp_emit + cnb)))) - 1));
+                let net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))));
                 xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, true)
             }
         }
@@ -5152,13 +5240,135 @@ pub fn xa_air_opt_h_inline_fns_loop(fns: Val, cand_map: Val, acc: Val) -> Val {
     }
 }
 
-/// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice.
+/// True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
+/// into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+pub fn xa_air_opt_h_tc_devirt_ok_p(callee: Val) -> Val {
+    (
+        (!callee.is_none()) &&
+        (
+            (!al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee))) &&
+            (
+                (xa_air_fn_caps(callee) == 0) &&
+                ((xa_air_fn_blocks(callee).len() == 1) && (xa_list_len(xa_air_fn_rets(callee)) == 1))
+            )
+        )
+    )
+}
+
+/// Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
+/// trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
+/// Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
+pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val) -> Val {
+    let term = xa_air_blk_term(blk);
+    if term.is_none() {
+        vec![blk, used_names, cnt]
+    } else {
+        let opstr = xa_air_term_op(term).to_string();
+        let is_tc = ((opstr == "tailcall") || (opstr == "tailcall.u"));
+        let targs = (if al_truthy(is_tc) { xa_air_term_args(term) } else { None });
+        let first = (if pairp(targs) { head(targs) } else { None });
+        let cnm = if (al_truthy(is_tc) && (!first.is_none()) && al_eq(xa_air_v_op_tag(first), sym("imm-sym"))) {
+            xa_air_v_op_arg1(first).to_string()
+        } else {
+            None
+        };
+        let callee = (if (cnm.is_none() || (cnm == caller_name)) { None } else { cand_map.get(cnm) });
+        let ok = if (!callee.is_none()) {
+            if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee)) {
+                ((xa_list_len(caller_rets) == 1) && (head(caller_rets) == head(xa_air_fn_rets(callee))))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(ok)) {
+            vec![blk, used_names, cnt]
+        } else {
+            let dty = head(caller_rets);
+            let tsrc = xa_air_term_src(term);
+            let fr = xa_air_opt_fresh_var("tcd_", cnt, used_names);
+            let dname = head(fr);
+            let ncnt = tail(fr);
+            let nused = map_put(used_names, dname, true);
+            let dst = vec![dname, dty, None];
+            let call_ins = xa_air_mk_inst(vec![dst], "call", targs, None, tsrc, None);
+            let old_insts = xa_air_blk_insts(blk);
+            let ni = old_insts.len();
+            let new_insts = xa_air_list_to_vec(reverse(cons(call_ins, xa_air_opt_vec_to_rev_list(old_insts, 0, ni, None))));
+            let new_term = xa_air_mk_term("ret", vec![vec![sym("var"), dname]], tsrc, None);
+            let new_blk = xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                new_insts,
+                new_term,
+                xa_air_blk_attrs(blk)
+            );
+            vec![new_blk, nused, ncnt]
+        }
+    }
+}
+
+/// Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
+pub fn xa_air_opt_h_tc_devirt_fn_loop(blocks: Val, i: Val, n: Val, caller_name: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        vec![xa_air_list_to_vec(reverse(acc)), chg]
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        let dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_names, cnt);
+        let nb = nth(0, dr);
+        let nused = nth(1, dr);
+        let ncnt = nth(2, dr);
+        xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (if al_truthy(chg) { chg } else { (!(al_eq(nb, blk))) }))
+    }
+}
+
+/// Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
+pub fn xa_air_opt_h_tc_devirt_fn(fn_: Val, cand_map: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let used = {
+        let v = xa_air_fn_valtbl(fn_);
+        if mapp(v) {
+            v
+        } else {
+            HashMap::new()
+        }
+    };
+    let dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn_), xa_air_fn_rets(fn_), cand_map, used, 0, None, None);
+    if (nth(1, dr)).is_none() {
+        fn_
+    } else {
+        xa_air_opt_rebuild_fn(fn_, nth(0, dr))
+    }
+}
+
+/// Devirt every function in the module list before the main inliner runs.
+pub fn xa_air_opt_h_tc_devirt_fns_loop(fns: Val, cand_map: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_opt_h_tc_devirt_fns_loop(tail(fns), cand_map, cons(xa_air_opt_h_tc_devirt_fn(head(fns), cand_map), acc))
+    }
+}
+
+/// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
+/// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
+/// nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
+/// devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
 pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
     let cand_map = xa_air_opt_h_inline_build_cands(funcs, data_kinds, HashMap::new());
     if (cand_map.len() == 0) {
         funcs
     } else {
-        xa_air_opt_h_inline_fns_loop(funcs, cand_map, None)
+        let devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, cand_map, None);
+        let cand_map2 = if al_eq(devirt_fns, funcs) {
+            cand_map
+        } else {
+            xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, HashMap::new())
+        };
+        xa_air_opt_h_inline_fns_loop(devirt_fns, cand_map2, None)
     }
 }
 
@@ -5476,7 +5686,7 @@ pub fn xa_air_opt_h_pre_blkidx(blocks: Val, i: Val, nb: Val, blkidx: Val) -> Val
 /// Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
 /// GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
 /// refolding over any CFG whose joins lost predecessors until no further branch folds).
-pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
+pub fn xa_air_opt_h_fn_with_literals(fn_: Val, literals: Val) -> Val {
     let blocks0 = xa_air_fn_blocks(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
@@ -5499,7 +5709,7 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
         blkidx0
     };
     let gv_rr = (if al_truthy(pre_chg) { None } else { nth(3, gv) });
-    let cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (if gv_rr.is_none() { None } else { head(gv_rr) }));
+    let cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (if gv_rr.is_none() { None } else { head(gv_rr) }), literals);
     let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (if (al_truthy(pre_chg) || al_truthy(tail(cr))) { None } else { gv_rr }));
     let has_hcase = if (!al_truthy(has_hnd)) {
         if ((nth(0, pr)).len() > 1) {
@@ -5520,7 +5730,7 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
             al_truthy(pre_chg) ||
             al_truthy(tail(cr)) ||
             al_truthy(nth(2, pr))) {
-        xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((head(dr).len() + 2)), None)
+        xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((head(dr).len() + 2)), None, literals)
     } else {
         None
     };
@@ -5539,12 +5749,17 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     }
 }
 
+/// Optimizes an isolated function without information about the enclosing module's data declarations.
+pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
+    xa_air_opt_h_fn_with_literals(fn_, None)
+}
+
 /// Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 /// gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
 /// and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 /// kind the AIR verifier rejects). Returns (blocks . changed).
 pub fn xa_air_opt_h_refold(blocks: Val, blkidx: Val) -> Val {
-    let r = xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((blocks.len() + 2)), None);
+    let r = xa_air_opt_h_refold_loop(blocks, blkidx, al_wrap((blocks.len() + 2)), None, None);
     cons(nth(0, r), nth(1, r))
 }
 
@@ -5552,20 +5767,20 @@ pub fn xa_air_opt_h_refold(blocks: Val, blkidx: Val) -> Val {
 /// follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 /// Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
 /// Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
-pub fn xa_air_opt_h_refold_loop(blocks: Val, blkidx: Val, fuel: i64, chg: Val) -> Val {
+pub fn xa_air_opt_h_refold_loop(blocks: Val, blkidx: Val, fuel: i64, chg: Val, literals: Val) -> Val {
     let fr = xa_air_opt_h_facts_with_rpo(blocks, blkidx);
     let rr = nth(2, fr);
     if (nth(1, fr)).is_none() {
         vec![blocks, chg, blkidx]
     } else {
         let fb = nth(0, fr);
-        let cr = xa_air_opt_h_cfold_with_rpo(fb, blkidx, (if rr.is_none() { None } else { head(rr) }));
+        let cr = xa_air_opt_h_cfold_with_rpo(fb, blkidx, (if rr.is_none() { None } else { head(rr) }), literals);
         let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx, (if al_truthy(tail(cr)) { None } else { rr }));
         let dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr));
         if ((fuel > 0) &&
             (al_truthy(nth(2, pr)) ||
                 (al_truthy(tail(cr)) && al_truthy(xa_air_opt_h_term_folded_p(fb, head(cr), 0, fb.len()))))) {
-            xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((fuel - 1)), true)
+            xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((fuel - 1)), true, literals)
         } else {
             vec![head(dr), true, nth(1, pr)]
         }
@@ -5585,24 +5800,38 @@ pub fn xa_air_opt_h_term_folded_p(old: Val, new: Val, b: i64, nb: i64) -> Val {
 }
 
 /// Applies the per-function AIR-H optimization pipeline across a module's function list.
-pub fn xa_air_opt_h_fns_loop(fns: Val, acc: Val) -> Val {
+pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_h_fns_loop(tail(fns), cons(xa_air_opt_h_fn(head(fns)), acc))
+        xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(head(fns), literals), acc))
     }
 }
 
-/// Runs the AIR-H module optimization pipeline (optional inlining, per-function passes, and effect fixpoint).
+/// Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
+/// round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
+/// through a 1-block pure ADT constructor) can further propagate, and an effect fixpoint.
 pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
     if (!(pairp(hmod) && al_eq(head(hmod), sym("air-mod")))) {
         xa_air_err("xa-air-opt-h-mod: expected air-mod record")
     } else {
+        let kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
+        let literals = kinds.get(sym("literal-vecs"));
         let hmod1 = (if al_truthy(no_inline_p) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
-        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), None);
-        let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged");
-        let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
-        xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), fns, xa_air_mod_attrs(hmod1)))
+        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, None);
+        let hmod2 = if al_truthy(no_inline_p) {
+            hmod1
+        } else {
+            xa_air_opt_h_inline_mod(xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), fns1, xa_air_mod_attrs(hmod1)))
+        };
+        let fns2 = if al_truthy(no_inline_p) {
+            fns1
+        } else {
+            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, None)
+        };
+        let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
+        let fns = xa_air_l_fix_effects_opts(fns2, priv_p);
+        xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod2), xa_air_mod_data(hmod2), fns, xa_air_mod_attrs(hmod2)))
     }
 }
 
