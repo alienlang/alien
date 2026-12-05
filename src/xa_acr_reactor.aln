@@ -61,6 +61,9 @@
         (quad-data 0)
         (label "acr_reactor_fdst")
         (quad-data 0)
+        ;; Empty epoll_pwait(0) rounds a reactor busy-polls after a productive batch (0 = block at once).
+        (label "acr_reactor_rspin")
+        (quad-data 0)
         (label "acr_tcp_fd_lock")
         (quad-data 0)
         ;; Eight cache-line-separated stripes replace the former global hot-path lock.
@@ -119,7 +122,7 @@
 (def xa-acr-reactor-data-labels ()
   (list "acr_reactor_inited" "acr_reactor_init_lock"
     "acr_reactor_nshards" "acr_reactor_shard_base"
-    "acr_reactor_fdst"
+    "acr_reactor_fdst" "acr_reactor_rspin"
     "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_node_listen_claimed"
     "acr_ctrl_inited" "acr_ctrl_init_lock" "acr_ctrl_q_lock"
     "acr_ctrl_q_head" "acr_ctrl_q_tail" "acr_ctrl_q_futex" "acr_ctrl_q_len"
@@ -142,7 +145,7 @@
 
 ;; Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
 ;; Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51,
-;; sendmsg=46.
+;; sendmsg=46, sendfile=40, splice=275, io_uring_setup=425.
 ;; SysV 4th arg is rcx (reg 1); Linux syscall ABI expects 4th arg in r10 (reg 10), 5th in r8, 6th in r9.
 (def xa-acr-reactor-x64-asm-ir ()
   (reverse
@@ -172,11 +175,25 @@
       (label "rt_acr_sys_sendmsg")
       (mov-ri 0 46)
       (syscall)
+      (ret)
+      (label "rt_acr_sys_sendfile")
+      (mov-rr 10 1)
+      (mov-ri 0 40)
+      (syscall)
+      (ret)
+      (label "rt_acr_sys_splice")
+      (mov-rr 10 1)
+      (mov-ri 0 275)
+      (syscall)
+      (ret)
+      (label "rt_acr_sys_io_uring_setup")
+      (mov-ri 0 425)
+      (syscall)
       (ret))))
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
 ;; Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204,
-;; sendmsg=211.
+;; sendmsg=211, sendfile=71, splice=76, io_uring_setup=425.
 ;; On AArch64 Linux syscall ABI, arguments 0..5 are already in x0..x5.
 (def xa-acr-reactor-a64-asm-ir ()
   (list
@@ -203,6 +220,18 @@
     (list 'lbl "rt_acr_sys_sendmsg")
     (list 'movz 8 211 0)
     (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_sendfile")
+    (list 'movz 8 71 0)
+    (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_splice")
+    (list 'movz 8 76 0)
+    (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_io_uring_setup")
+    (list 'movz 8 425 0)
+    (list 'svc 0)
     (list 'ret)))
 
 ;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
@@ -213,7 +242,10 @@
     (list "rt_acr_sys_epoll_pwait" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_sys_eventfd2" (list "i64" "i64") (list "i64"))
     (list "rt_acr_sys_getsockname" (list "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_sendmsg" (list "i64" "i64" "i64") (list "i64"))))
+    (list "rt_acr_sys_sendmsg" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_sendfile" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_splice" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_io_uring_setup" (list "i64" "i64") (list "i64"))))
 
 ;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
@@ -247,7 +279,8 @@
   '((data "acr_d_reactor_empty" "string" "")
     (data "acr_d_reactor_localhost" "raw" "localhost")
     (data "acr_d_msg_reactor_init_err" "string" "ACR epoll reactor initialization error\n")
-    (data "acr_d_env_reactors" "raw" "ALIEN_ACR_REACTORS=")))
+    (data "acr_d_env_reactors" "raw" "ALIEN_ACR_REACTORS=")
+    (data "acr_d_env_rspin" "raw" "ALIEN_ACR_REACTOR_SPIN=")))
 
 ;; Return Alien-S v2 routines shared by the sharded epoll + eventfd2 reactor threads.
 (def- xa-acr-reactor-core-routines ()
@@ -416,7 +449,8 @@
             (call-void "rt_acr_reactor_wake_list" wake_head)))))
 
     ;; Complete and wake, with ready value res, every waiter whose i64 field at byte offset off equals key
-    ;; (+64 close_key or +40 actor_ptr), re-arming or deleting each EPOLLONESHOT fd it leaves idle.
+    ;; (+64 close_key, which also matches the +80 second close key, or +40 actor_ptr), re-arming or
+    ;; deleting each EPOLLONESHOT fd it leaves idle.
     ;; Scans ALL N reactor shards so a force-killed actor's waiters are found regardless of fd assignment.
     (routine "rt_acr_reactor_cancel_where" ((off i64) (key i64) (res i64)) -> ()
       (attrs noguard)
@@ -435,7 +469,8 @@
             (let ((cur i64 (load i64 (i64->ptr whd) 0)))
               (while (!= cur 0)
                 (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                  (if (== (load i64 (i64->ptr (+ cur off)) 0) key)
+                  (if (or (== (load i64 (i64->ptr (+ cur off)) 0) key)
+                          (and (== off 64) (== (load i64 (i64->ptr cur) 80) key)))
                     (let ((wfd i64 (load i64 (i64->ptr cur) 16)))
                       (call-void "rt_acr_reactor_unlink_locked" whd cur)
                       (if (== (call "rt_acr_reactor_fd_et_locked" wfd) 0)
@@ -477,7 +512,9 @@
             (drain_buf i64 (ptr->i64 (alloca 8)))
             (need_drain i64 0)
             (stride i64 (if (== (arch-id) 0) 12 16))
-            (data_off i64 (if (== (arch-id) 0) 4 8)))
+            (data_off i64 (if (== (arch-id) 0) 4 8))
+            (spin i64 0)
+            (rspin i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_rspin")) 0)))
         (while (== 1 1)
           ;; 1. Drain eventfd BEFORE scanning waiters when signaled so concurrent timer registration never misses a wake.
           (if (!= need_drain 0)
@@ -486,9 +523,10 @@
               (set! need_drain 0)))
           ;; 2. Only visit the wait list when its earliest possible deadline expires. Removal can
           ;; leave an early hint, never a late one. New earlier deadlines nudge this shard via eventfd.
-          (let* ((now i64 (call "rt_w1s_now_ns"))
-                 (nwp i64 (+ shard_base 32))
+          ;; The clock is read only while some deadline is pending (no syscall per batch otherwise).
+          (let* ((nwp i64 (+ shard_base 32))
                  (next i64 (load-acq i64 (i64->ptr nwp) 0))
+                 (now i64 (if (== next 0) 0 (call "rt_w1s_now_ns")))
                  (min_tmo i64 -1))
             (if (and (!= next 0) (<= next now))
               (let ((wake_head i64 0))
@@ -517,7 +555,9 @@
               (let ((diff i64 (- next now)))
                 (set! min_tmo (if (> diff 1000000000) 1000 (sdiv (+ diff 999999) 1000000)))))
             ;; 3. Wait for kernel readiness or timeout via epoll_pwait (works on both x86-64 and AArch64).
-            (let ((n i64 (call "rt_acr_sys_epoll_pwait" epfd ev_buf 64 min_tmo 0 8)))
+            ;; After a productive batch, up to rspin further zero-timeout polls harvest back-to-back
+            ;; readiness without a kernel sleep/wake; an idle shard blocks at once.
+            (let ((n i64 (call "rt_acr_sys_epoll_pwait" epfd ev_buf 64 (if (> spin 0) 0 min_tmo) 0 8)))
               (if (and (< n 0) (!= n -4))
                 ;; Defensive 1ms backoff on unexpected persistent epoll_pwait error (never busy-spin).
                 (let ((ts ptr (alloca 16)))
@@ -575,7 +615,8 @@
                     (set! i (+ i 1)))
                   (call-void "rt_spin_unlock" rlk)
                   (if (!= w_ready 0)
-                    (call-void "rt_acr_reactor_wake_list" w_ready)))))))))
+                    (call-void "rt_acr_reactor_wake_list" w_ready))))
+              (if (> n 0) (set! spin rspin) (if (> spin 0) (set! spin (- spin 1)))))))))
 
     ;; Lazily initialize N dedicated epoll + eventfd2 reactor OS threads (shards).
     ;; N = ALIEN_ACR_REACTORS env var (default 4, range 1..16).
@@ -601,6 +642,9 @@
                        (call-void "rt_spin_unlock" lk)
                        (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
               (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 fst)
+              ;; Reactor busy-poll rounds after a productive batch (ALIEN_ACR_REACTOR_SPIN, default 0 = off).
+              (let ((rspin_n i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_rspin")) 23 0 0 4096)))
+                (store-rel i64 (i64->ptr (sym-addr "acr_reactor_rspin")) 0 rspin_n))
               ;; Initialize each shard: epoll_create1, eventfd2, register evfd, spawn reactor thread.
               (let ((si i64 0)
                     (ev_i i64 (ptr->i64 (alloca 16))))
@@ -675,7 +719,7 @@
             (if (< now 0) (ret now))
             (let ((tc i64 (if (> timeout_ms 86400000) 86400000 timeout_ms)))
               (set! dl (+ now (* tc 1000000))))))
-        (tailcall "rt_acr_reactor_wait_impl" fd events_mask dl close_key 0)))
+        (tailcall "rt_acr_reactor_wait_impl" fd events_mask dl close_key 0 0)))
 
     ;; Park on an owned TCP/UDP handle fd until readiness, cancellation of close_key, or the absolute
     ;; monotonic deadline dl_ns (< 0 = none). The caller already read the clock to compute dl_ns, and the
@@ -683,20 +727,39 @@
     (routine "rt_acr_reactor_wait_fd_dl" ((fd i64) (events_mask i64) (dl_ns i64) (close_key i64)) -> (i64)
       (attrs noguard)
       (if (< fd 0) (ret -9))
-      (tailcall "rt_acr_reactor_wait_impl" fd events_mask (if (< dl_ns 0) 0 dl_ns) close_key 1))
+      (tailcall "rt_acr_reactor_wait_impl" fd events_mask (if (< dl_ns 0) 0 dl_ns) close_key 0 1))
+
+    ;; Park on owned-handle fd for one EAGAIN of an operation with timeout tmo_ms (< 0 = none) whose
+    ;; absolute deadline so far is deadline (< 0 = not yet fixed), cancelled by closing either close_key or
+    ;; the second owned-TCP key key2 (0 = none). Returns (ready result, deadline to carry into the next
+    ;; wait); the result is 0 once that deadline has passed.
+    (routine "rt_acr_reactor_wait_op" ((fd i64) (events_mask i64) (deadline i64) (tmo_ms i64) (close_key i64)
+                                       (key2 i64))
+             -> (i64 i64)
+      (attrs noguard)
+      (if (< fd 0) (ret -9 deadline))
+      (if (< tmo_ms 0)
+        (let ((r0 i64 (call "rt_acr_reactor_wait_impl" fd events_mask 0 close_key key2 1)))
+          (ret r0 deadline)))
+      (let-mv ((d2 i64) (w2 i64)) (call "rt_acr_net_wait_dl" deadline tmo_ms)
+        (if (< w2 0) (ret 0 deadline))
+        (let ((r2 i64 (call "rt_acr_reactor_wait_impl" fd events_mask w2 close_key key2 1)))
+          (ret r2 d2))))
 
     ;; Shared reactor park: link a stack-pinned waiter (deadline dl, 0 = none) and sleep until the
-    ;; reactor completes it. persist != 0 (owned-handle fd) registers fd edge-triggered on first use and
-    ;; returns a pending edge immediately when one arrived earlier; otherwise fd is armed EPOLLONESHOT
+    ;; reactor completes it, or a close of close_key or of the second owned-TCP key key2 (0 = none) cancels
+    ;; it. persist != 0 (owned-handle fd) registers fd edge-triggered on first use and returns a pending
+    ;; edge immediately when one arrived earlier; otherwise fd is armed EPOLLONESHOT
     ;; (ADD first, MOD on EEXIST) and deleted by the reactor once idle.
     ;; Routes to fd's reactor shard (fd % nshards).
-    (routine "rt_acr_reactor_wait_impl" ((fd i64) (events_mask i64) (dl0 i64) (close_key i64) (persist i64)) -> (i64)
+    (routine "rt_acr_reactor_wait_impl" ((fd i64) (events_mask i64) (dl0 i64) (close_key i64) (key2 i64)
+                                         (persist i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_acr_reactor_ensure")
       (let ((act i64 (call "rt_acr_current_actor"))
             (dl i64 (if (== dl0 0) 0 (if (< dl0 1) 1 dl0))))
         (let* ((sp i64 (call "rt_acr_reactor_shard_ptr" fd))
-               (w i64 (ptr->i64 (alloca 80)))
+               (w i64 (ptr->i64 (alloca 96)))
                (ev_i i64 (ptr->i64 (alloca 16)))
                (epfd i64 (load-acq i64 (i64->ptr sp) 8))
                (evfd i64 (load-acq i64 (i64->ptr sp) 16))
@@ -711,6 +774,7 @@
           (store i64 (i64->ptr w) 48 0)
           (store i64 (i64->ptr w) 56 0)
           (store i64 (i64->ptr w) 64 close_key)
+          (store i64 (i64->ptr w) 80 key2)
           ;; Reset act.io_done BEFORE inserting waiter or adding fd to epoll so wakeup can never be lost.
           (store-rel i64 (i64->ptr act) 216 0)
           (let ((need_evfd i64 0)
@@ -735,6 +799,11 @@
                     (if (or (< uh 4096)
                             (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
                       (progn (call-void "rt_spin_unlock" rlk) (ret -9)))))))
+            ;; The second key is always an owned TCP handle key, checked the same way.
+            (if (and (!= key2 0)
+                     (or (< key2 4097) (u> key2 1152921504606846976)
+                         (== (call "rt_acr_tcp_fd_live_p" (- key2 1)) 0)))
+              (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
             ;; A raw-fd wait on an owned handle's fd joins its edge-triggered registration: re-arming it
             ;; EPOLLONESHOT would disarm the handle's permanent registration after one event.
             (if (== pers 0) (set! pers (call "rt_acr_reactor_fd_et_locked" fd)))
@@ -1713,7 +1782,8 @@
                 (ret out)))))))
 
     ;; Non-blocking IPv4 TCP write loop with MSG_NOSIGNAL|MSG_DONTWAIT (never raises SIGPIPE).
-    ;; Returns bytes written fixnum or nil on error/timeout.
+    ;; Returns bytes written fixnum or nil on error/timeout. A 5-slot socket-only transfer spec vector
+    ;; (splice or io_uring probe; files need rt_acr_tcp_sendfile) selects rt_acr_tcp_xfer instead.
     (routine "rt_acr_tcp_write" ((fd_val val) (data_str val) (timeout_ms_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (let ((fw i64 (val->i64 fd_val))
@@ -1721,6 +1791,8 @@
             (tw i64 (val->i64 timeout_ms_val)))
         (if (or (!= (and fw 7) 0) (!= (and tw 7) 0))
           (progn (call-void "rt_err_not_num") (ret (nil))))
+        (if (== (and dw 7) 5)
+          (tailcall "rt_acr_tcp_xfer" fd_val data_str timeout_ms_val 0))
         (if (!= (and dw 7) 2)
           (progn (call-void "rt_err_not_str") (ret (nil))))
         (let* ((th i64 (sar fw 3))
@@ -1751,6 +1823,272 @@
               (set! off (+ off rc))))
           (call-void "rt_acr_tcp_fd_put" th)
           (ret (if (!= ok 0) (fix-word (shl off 3)) (nil))))))
+
+    ;; Zero-copy file transfer hook (!io + !fs-ro) onto owned TCP handle fd_val: spec is the 5-slot vector
+    ;; #(1 path off cnt prefix) described at rt_acr_tcp_xfer. Returns the bytes written as a fixnum, -1 when
+    ;; path is not a regular file holding the requested bytes (nothing written), or nil on a bad handle,
+    ;; socket error, timeout or forced exit.
+    (routine "rt_acr_tcp_sendfile" ((fd_val val) (spec val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      (call-void "rt_w1s_chk_cap" 2)
+      (let ((fw i64 (val->i64 fd_val))
+            (sw i64 (val->i64 spec))
+            (tw i64 (val->i64 timeout_ms_val)))
+        (if (or (!= (and fw 7) 0) (!= (and tw 7) 0))
+          (progn (call-void "rt_err_not_num") (ret (nil))))
+        (if (!= (and sw 7) 5)
+          (progn (call-void "rt_err_not_str") (ret (nil))))
+        (tailcall "rt_acr_tcp_xfer" fd_val spec timeout_ms_val 1)))
+
+    ;; Return 0 once the transfer of the current actor act must stop (a forced exit is pending, or the
+    ;; absolute deadline, >= 0 when set, has passed), else 1. Called between bounded transfer chunks.
+    (routine "rt_acr_xfer_live" ((act i64) (deadline i64)) -> (i64)
+      (attrs noguard)
+      (if (== (load-acq i64 (i64->ptr act) 192) 2) (ret 0))
+      (if (< deadline 0) (ret 1))
+      (let ((now i64 (call "rt_w1s_now_ns")))
+        (ret (if (or (< now 0) (>= now deadline)) 0 1))))
+
+    ;; Absolute monotonic deadline of a whole transfer with timeout tmo_ms, fixed before its first syscall:
+    ;; -1 when tmo_ms <= 0 (none, or never wait), else now + tmo_ms (capped at one day), or 0 (already
+    ;; expired) if the clock cannot be read.
+    (routine "rt_acr_xfer_deadline" ((tmo_ms i64)) -> (i64)
+      (attrs noguard)
+      (if (<= tmo_ms 0) (ret -1))
+      (let ((now i64 (call "rt_w1s_now_ns")))
+        (if (< now 0) (ret 0))
+        (ret (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)))))
+
+    ;; Zero-copy transfer onto owned TCP handle fd_val. spec is a generic 5-slot vector #(op path a b prefix);
+    ;; allow_file is 1 only from the !fs-ro rt_acr_tcp_sendfile hook. op 1 (file hook only) opens regular file
+    ;; path non-blocking, checks that b bytes (b < 0 = all) exist from byte offset a, and only then writes
+    ;; prefix (corked with MSG_MORE) and sendfile(2)s the b file bytes in bounded chunks; op 2 splice(2)s up to
+    ;; b bytes (b < 0 = until EOF) from owned TCP handle a through a kernel pipe; op 3 probes io_uring
+    ;; support. timeout_ms_val bounds the whole transfer from entry (< 0 none, 0 never wait), and every chunk
+    ;; rechecks it and a pending forced exit. Returns the bytes written to the socket (op 3: 1 or the negative
+    ;; errno of io_uring_setup) as a fixnum, -1 for an op 1 open/stat/type/size failure (nothing written), or
+    ;; nil on a malformed spec, op not allowed here, bad handle, socket error, timeout or forced exit.
+    (routine "rt_acr_tcp_xfer" ((fd_val val) (spec val) (timeout_ms_val val) (allow_file i64)) -> (val)
+      (let* ((fw i64 (val->i64 fd_val))
+             (sw i64 (val->i64 spec))
+             (tw i64 (val->i64 timeout_ms_val))
+             (so i64 (- sw 5)))
+        (if (or (!= (and (load i64 (i64->ptr so) 0) 248) 104) (!= (load i64 (i64->ptr so) 8) 5))
+          (progn (call-void "rt_err_not_str") (ret (nil))))
+        (let ((e0 i64 (load i64 (i64->ptr so) 16))
+              (e1 i64 (load i64 (i64->ptr so) 24))
+              (e2 i64 (load i64 (i64->ptr so) 32))
+              (e3 i64 (load i64 (i64->ptr so) 40))
+              (e4 i64 (load i64 (i64->ptr so) 48)))
+          (if (or (!= (and e0 7) 0) (!= (and e1 7) 2) (!= (and e2 7) 0) (!= (and e3 7) 0) (!= (and e4 7) 2))
+            (progn (call-void "rt_err_not_num") (ret (nil))))
+          (let ((op i64 (sar e0 3))
+                (th i64 (sar fw 3))
+                (tmo_ms i64 (sar tw 3))
+                (a i64 (sar e2 3))
+                (b i64 (sar e3 3)))
+            ;; Files only through the file hook; socket ops only through the plain write hook.
+            (if (!= (if (== op 1) 1 0) allow_file) (ret (nil)))
+            (if (== op 3)
+              (ret (fix-word (shl (call "rt_acr_uring_probe") 3))))
+            (if (== op 1)
+              (progn
+                (call-void "rt_w1s_chk_cap" 2)
+                ;; Re-read heap words from the rooted spec after every call, never from stale raw copies.
+                (let* ((po i64 (- (load i64 (i64->ptr (- (val->i64 spec) 5)) 24) 2))
+                       (plen i64 (load i64 (i64->ptr po) 8))
+                       (pstack i64 (ptr->i64 (alloca 4096))))
+                  (if (or (< a 0) (<= plen 0) (>= plen 4096)) (ret (fix-word -8)))
+                  (let-mv ((cpath i64) (_pcap i64)) (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
+                    (if (== cpath 0) (ret (fix-word -8)))
+                    (let* ((deadline i64 (call "rt_acr_xfer_deadline" tmo_ms))
+                           (act i64 (call "rt_acr_current_actor"))
+                           (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                      (if (< fd 0) (ret (nil)))
+                      (let-mv ((ffd i64) (rem i64)) (call "rt_acr_tcp_file_open" cpath a b)
+                        (let ((xlen i64 (load i64 (i64->ptr (- (load i64 (i64->ptr (- (val->i64 spec) 5)) 48) 2)) 8)))
+                          (if (< ffd 0)
+                            (progn (call-void "rt_acr_tcp_fd_put" th) (ret (fix-word -8))))
+                          ;; The byte total must stay a fixnum: reject it before anything is written.
+                          (if (>= (+ rem xlen) 1152921504606846976)
+                            (progn
+                              (sys-void close ffd)
+                              (call-void "rt_acr_tcp_fd_put" th)
+                              (ret (fix-word -8))))
+                          (if (== (call "rt_acr_xfer_live" act deadline) 0)
+                            (progn
+                              (sys-void close ffd)
+                              (call-void "rt_acr_tcp_fd_put" th)
+                              (ret (nil))))
+                          (let ((off i64 0)
+                                (ok i64 1))
+                            ;; Prefix first in bounded chunks (<= 256 KiB), recomputing its address from the
+                            ;; rooted spec after every park and rechecking deadline & kill before each write.
+                            (while (< off xlen)
+                              (if (== (call "rt_acr_xfer_live" act deadline) 0)
+                                (progn (set! ok 0) (break)))
+                              (let* ((xs i64 (load i64 (i64->ptr (- (val->i64 spec) 5)) 48))
+                                     (p i64 (+ (+ (- xs 2) 16) off))
+                                     (left i64 (- xlen off))
+                                     (chunk i64 (if (> left 262144) 262144 left))
+                                     (rc i64 (sys sendto fd p chunk (if (or (> rem 0) (< chunk left)) 49216 16448) 0 0)))
+                                (if (== rc -4) (continue))
+                                (if (== rc -11)
+                                  (progn
+                                    (if (== tmo_ms 0) (progn (set! ok 0) (break)))
+                                    (let-mv ((wr i64) (d2 i64))
+                                      (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) 0)
+                                      (set! deadline d2)
+                                      (if (<= wr 0) (progn (set! ok 0) (break))))
+                                    (continue)))
+                                (if (<= rc 0) (progn (set! ok 0) (break)))
+                                (set! off (+ off rc))))
+                            (let ((stp i64 (ptr->i64 (alloca 16))))
+                              (store i64 (i64->ptr stp) 0 a)
+                              (store i64 (i64->ptr stp) 8 deadline)
+                              (let ((sent i64 (if (!= ok 0)
+                                                (call "rt_acr_tcp_sendfile_impl" th fd ffd rem tmo_ms stp)
+                                                -1)))
+                                (sys-void close ffd)
+                                (call-void "rt_acr_tcp_fd_put" th)
+                                (ret (if (< sent 0) (nil) (fix-word (shl (+ off sent) 3))))))))))))))
+            (if (== op 2)
+              (let ((fd i64 (call "rt_acr_tcp_fd_get" th)))
+                (if (< fd 0) (ret (nil)))
+                (let ((sfd i64 (if (== a th) -1 (call "rt_acr_tcp_fd_get" a))))
+                  (if (< sfd 0)
+                    (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
+                  (let ((tot i64 (call "rt_acr_tcp_splice_impl" th fd a sfd b tmo_ms)))
+                    (call-void "rt_acr_tcp_fd_put" a)
+                    (call-void "rt_acr_tcp_fd_put" th)
+                    (ret (if (< tot 0) (nil) (fix-word (shl tot 3))))))))
+            (ret (nil))))))
+
+    ;; Open NUL-terminated cpath read-only and non-blocking for rt_acr_tcp_xfer op 1 (O_NOFOLLOW in a
+    ;; sandbox), so a FIFO with no writer or a device can never park the worker thread in openat, and check
+    ;; the opened inode is a regular file holding cnt bytes from offset off (cnt < 0 = everything past off)
+    ;; with a size below 2^60. Returns (fd, bytes to send), or (-1, 0) after closing it on any failure.
+    (routine "rt_acr_tcp_file_open" ((cpath i64) (off i64) (cnt i64)) -> (i64 i64)
+      (attrs noguard)
+      ;; O_RDONLY | O_NONBLOCK (2048 on both ABIs) | O_CLOEXEC (524288), plus O_NOFOLLOW in a sandbox.
+      (let* ((nofollow i64 (if (== (arch-id) 0) 131072 32768))
+             (oflags i64 (or 526336 (if (== (tc-load sandbox) 2) nofollow 0)))
+             (ffd i64 (sys openat -100 cpath oflags 0)))
+        (if (< ffd 0) (ret -1 0))
+        (let* ((st_i i64 (ptr->i64 (alloca 48)))
+               (src i64 (call "rt_acr_dio_stat_fd" ffd st_i))
+               (mode i64 (if (< src 0) 0 (load i64 (i64->ptr st_i) 0)))
+               (fsize i64 (if (< src 0) 0 (load i64 (i64->ptr st_i) 8))))
+          (if (or (< src 0) (!= (and mode 61440) 32768) (< fsize 0) (>= fsize 1152921504606846976)
+                  (> off fsize) (and (>= cnt 0) (> cnt (- fsize off))))
+            (progn (sys-void close ffd) (ret -1 0)))
+          (ret ffd (if (< cnt 0) (- fsize off) cnt)))))
+
+    ;; sendfile(2) loop for rt_acr_tcp_xfer op 1: sends rem0 bytes of file ffd onto socket fd from the file
+    ;; offset at stp+0 in chunks of at most 1 MiB, so even an always-writable socket rechecks the whole-transfer
+    ;; deadline at stp+8 (< 0 = none) and a pending forced exit between chunks; EAGAIN parks under the same
+    ;; deadline (tmo_ms 0 = never wait). Returns the bytes sent (fewer only when the file shrank meanwhile)
+    ;; or -1 on error, timeout or forced exit.
+    (routine "rt_acr_tcp_sendfile_impl" ((th i64) (fd i64) (ffd i64) (rem0 i64) (tmo_ms i64) (stp i64)) -> (i64)
+      (attrs noguard)
+      (let ((offp i64 stp)
+            (act i64 (call "rt_acr_current_actor"))
+            (rem i64 rem0)
+            (tot i64 0)
+            (deadline i64 (load i64 (i64->ptr stp) 8))
+            (ok i64 1))
+        (while (> rem 0)
+          (if (== (call "rt_acr_xfer_live" act deadline) 0)
+            (progn (set! ok 0) (break)))
+          (let ((rc i64 (call "rt_acr_sys_sendfile" fd ffd offp (if (> rem 1048576) 1048576 rem))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (if (== tmo_ms 0) (progn (set! ok 0) (break)))
+                (let-mv ((wr i64) (d2 i64)) (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) 0)
+                  (set! deadline d2)
+                  (if (<= wr 0) (progn (set! ok 0) (break))))
+                (continue)))
+            (if (== rc 0) (break))
+            (if (< rc 0) (progn (set! ok 0) (break)))
+            (set! tot (+ tot rc))
+            (set! rem (- rem rc))))
+        (if (and (!= ok 0) (== (call "rt_acr_xfer_live" act deadline) 0))
+          (set! ok 0))
+        (ret (if (!= ok 0) tot -1))))
+
+    ;; splice(2) relay for rt_acr_tcp_xfer op 2: moves up to cnt bytes (cnt < 0 = until EOF) from owned
+    ;; handle sh's socket sfd through a non-blocking pipe onto handle th's socket fd, never copying through
+    ;; user space. tmo_ms bounds the whole relay from entry (< 0 = none, 0 = never wait); a pending forced exit
+    ;; is checked every round and the deadline after each 1 MiB moved. Each wait is cancelled by closing
+    ;; either handle, so a relay never strands its borrows and pipe fds. Returns bytes delivered to fd (all
+    ;; spliced bytes, never a partial pipe residue) or -1.
+    (routine "rt_acr_tcp_splice_impl" ((th i64) (fd i64) (sh i64) (sfd i64) (cnt i64) (tmo_ms i64)) -> (i64)
+      (attrs noguard)
+      (let* ((pfds i64 (ptr->i64 (alloca 8)))
+             (deadline i64 (call "rt_acr_xfer_deadline" tmo_ms))
+             (act i64 (call "rt_acr_current_actor"))
+             (prc i64 (sys pipe2 pfds 526336)))
+        (if (< prc 0) (ret -1))
+        (let ((pr i64 (zext i64 (load i32 (i64->ptr pfds) 0)))
+              (pw i64 (zext i64 (load i32 (i64->ptr pfds) 4)))
+              (tot i64 0)
+              (since i64 0)
+              (inpipe i64 0)
+              (eof i64 0)
+              (ok i64 1))
+          (while (!= ok 0)
+            (if (== (call "rt_acr_xfer_live" act deadline) 0) (progn (set! ok 0) (break)))
+            (if (>= since 65536) (set! since 0))
+            (if (== inpipe 0)
+              (progn
+                (if (or (!= eof 0) (and (>= cnt 0) (>= tot cnt))) (break))
+                (let ((want i64 (if (or (< cnt 0) (> (- cnt tot) 65536)) 65536 (- cnt tot))))
+                  (let ((rc i64 (call "rt_acr_sys_splice" sfd 0 pw 0 want 3)))
+                    (if (== rc -4) (continue))
+                    (if (== rc -11)
+                      (progn
+                        (if (== tmo_ms 0) (progn (set! ok 0) (break)))
+                        (let-mv ((wr i64) (d2 i64))
+                          (call "rt_acr_reactor_wait_op" sfd 1 deadline tmo_ms (+ sh 1) (+ th 1))
+                          (set! deadline d2)
+                          (if (<= wr 0) (set! ok 0)))
+                        (continue)))
+                    (if (== rc 0) (progn (set! eof 1) (continue)))
+                    (if (< rc 0) (progn (set! ok 0) (break)))
+                    (set! inpipe rc))))
+              (let ((rc i64 (call "rt_acr_sys_splice" pr 0 fd 0 inpipe 3)))
+                (if (== rc -4) (continue))
+                (if (== rc -11)
+                  (progn
+                    (if (== tmo_ms 0) (progn (set! ok 0) (break)))
+                    (let-mv ((wr i64) (d2 i64))
+                      (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) (+ sh 1))
+                      (set! deadline d2)
+                      (if (<= wr 0) (set! ok 0)))
+                    (continue)))
+                (if (<= rc 0) (progn (set! ok 0) (break)))
+                (set! inpipe (- inpipe rc))
+                (set! since (+ since rc))
+                (set! tot (+ tot rc)))))
+          (sys-void close pr)
+          (sys-void close pw)
+          (ret (if (!= ok 0) tot -1)))))
+
+    ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
+    ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
+    ;; policy, ...). The reactor itself always runs on epoll, so a failed probe needs no fallback.
+    (routine "rt_acr_uring_probe" () -> (i64)
+      (attrs noguard)
+      (let ((params i64 (ptr->i64 (alloca 128)))
+            (i i64 0))
+        (while (< i 128)
+          (store i64 (i64->ptr (+ params i)) 0 0)
+          (set! i (+ i 8)))
+        (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
+          (if (< rfd 0) (ret rfd))
+          (sys-void close rfd)
+          (ret 1))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
     ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
@@ -3411,7 +3749,8 @@
     (list "rt_acr_reactor_ensure" nil nil)
     (list "rt_acr_reactor_wait_fd_key" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_wait_fd_dl" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_reactor_wait_impl" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_reactor_wait_op" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))
+    (list "rt_acr_reactor_wait_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_epoll_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_ux_lstat" (list "i64" "i64") (list "i64"))
@@ -3441,6 +3780,14 @@
     (list "rt_acr_tcp_connect" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_read" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_write" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_tcp_sendfile" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_xfer_live" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_xfer_deadline" (list "i64") (list "i64"))
+    (list "rt_acr_tcp_xfer" (list "val" "val" "val" "i64") (list "val"))
+    (list "rt_acr_tcp_file_open" (list "i64" "i64" "i64") (list "i64" "i64"))
+    (list "rt_acr_tcp_sendfile_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_tcp_splice_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_uring_probe" nil (list "i64"))
     (list "rt_acr_tcp_close" (list "val") (list "val"))
     (list "rt_acr_parse_ipv6" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_fmt_ipv4" (list "i64") (list "val"))
@@ -3557,7 +3904,9 @@
     (xa-sb-put "rt_acr_rwatch_purge_conn" nil)
     (xa-sb-put "rt_w2p_tcl_reserve" (list "i64"))
     (xa-sb-put "rt_w2p_cpend_claim" (list "i64"))
-    (xa-sb-put "rt_acr_parse_env_u64" (list "i64"))))
+    (xa-sb-put "rt_acr_parse_env_u64" (list "i64"))
+    (xa-sb-put "rt_acr_dio_stat_fd" (list "i64"))
+    (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))))
 
 ;; Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 ;; ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.
