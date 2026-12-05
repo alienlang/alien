@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 532 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 546 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -956,6 +956,31 @@ func xaAirCapAllowedP(req any, allowed any) bool {
 	}
 }
 
+// Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
+func xaTgtCapDenyIos() int64 {
+	return (xaAirCapBit("exec") | xaAirCapBit("jit"))
+}
+
+// Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
+func xaTgtCapDenyWin64() int64 {
+	return xaAirCapBit("jit")
+}
+
+// Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+func xaTgtCapDenyAndroid() int64 {
+	return (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))
+}
+
+// Reject capabilities without a runtime implementation on browser wasm32.
+func xaTgtCapDenyWasmUnknown() int64 {
+	return (xaAirCapBit("try") | (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))))))
+}
+
+// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+func xaTgtCapDenyWasmWasi() int64 {
+	return xaTgtCapDenyWasmUnknown()
+}
+
 // Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 func xaTgtLookup(rawName any) any {
 	if (!stringp(rawName)) {
@@ -971,7 +996,7 @@ func xaTgtLookup(rawName any) any {
 				"",
 				0,
 				0,
-				[]any{"x86-64-linux", "linux", "x86-64", "portable"},
+				[]any{"x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"},
 			}
 		} else if (alEqual(s, "aarch64-linux") || alEqual(s, "arm64-linux") || alEqual(s, "aarch64")) {
 			return []any{
@@ -982,7 +1007,7 @@ func xaTgtLookup(rawName any) any {
 				"",
 				0,
 				0,
-				[]any{"aarch64-linux", "linux", "aarch64", "portable"},
+				[]any{"aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"},
 			}
 		} else if (alEqual(s, "aarch64-apple-darwin") ||
 			alEqual(s, "arm64-apple-darwin") ||
@@ -1005,7 +1030,7 @@ func xaTgtLookup(rawName any) any {
 				"macho64",
 				"_",
 				2,
-				80,
+				xaTgtCapDenyIos(),
 				[]any{"aarch64-apple-ios", "ios", "apple", "aarch64", "portable"},
 			}
 		} else if (alEqual(s, "aarch64-apple-ios-sim") || alEqual(s, "arm64-ios-sim")) {
@@ -1016,8 +1041,70 @@ func xaTgtLookup(rawName any) any {
 				"macho64",
 				"_",
 				7,
-				80,
+				xaTgtCapDenyIos(),
 				[]any{"aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-linux-android") ||
+			alEqual(s, "arm64-android") ||
+			alEqual(s, "android-arm64")) {
+			return []any{
+				"aarch64-linux-android",
+				"aarch64",
+				"android",
+				"elf64",
+				"",
+				0,
+				xaTgtCapDenyAndroid(),
+				[]any{"aarch64-linux-android", "android", "linux-kernel", "aarch64", "portable"},
+			}
+		} else if (alEqual(s, "x86-64-linux-android") ||
+			alEqual(s, "x86_64-linux-android") ||
+			alEqual(s, "android-x64")) {
+			return []any{
+				"x86-64-linux-android",
+				"x86-64",
+				"android",
+				"elf64",
+				"",
+				0,
+				xaTgtCapDenyAndroid(),
+				[]any{"x86-64-linux-android", "android", "linux-kernel", "x86-64", "portable"},
+			}
+		} else if (alEqual(s, "x86-64-pc-windows-msvc") ||
+			alEqual(s, "x86_64-pc-windows-msvc") ||
+			alEqual(s, "x86-64-windows") ||
+			alEqual(s, "win64")) {
+			return []any{
+				"x86-64-pc-windows-msvc",
+				"x86-64",
+				"windows",
+				"coff64",
+				"",
+				0,
+				xaTgtCapDenyWin64(),
+				[]any{"x86-64-pc-windows-msvc", "windows", "x86-64", "portable"},
+			}
+		} else if (alEqual(s, "wasm32-unknown-unknown") || alEqual(s, "wasm32") || alEqual(s, "wasm32-web")) {
+			return []any{
+				"wasm32-unknown-unknown",
+				"wasm32",
+				"wasm",
+				"wasm32",
+				"",
+				0,
+				xaTgtCapDenyWasmUnknown(),
+				[]any{"wasm32-unknown-unknown", "wasm32", "portable"},
+			}
+		} else if (alEqual(s, "wasm32-wasi") || alEqual(s, "wasm32-wasip1")) {
+			return []any{
+				"wasm32-wasi",
+				"wasm32",
+				"wasi",
+				"wasm32",
+				"",
+				0,
+				xaTgtCapDenyWasmWasi(),
+				[]any{"wasm32-wasi", "wasi", "wasm32", "portable"},
 			}
 		} else {
 			return nil
@@ -1030,32 +1117,32 @@ func xaTgtName(td any) any {
 	return nth(0, td)
 }
 
-// Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+// Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor.
 func xaTgtIsa(td any) any {
 	return nth(1, td)
 }
 
-// Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+// Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi").
 func xaTgtOs(td any) any {
 	return nth(2, td)
 }
 
-// Return the object format string ("elf64" or "macho64") of a target descriptor.
+// Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor.
 func xaTgtObjFmt(td any) any {
 	return nth(3, td)
 }
 
-// Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+// Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple).
 func xaTgtSymPfx(td any) any {
 	return nth(4, td)
 }
 
-// Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+// Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim).
 func xaTgtMachoPlat(td any) any {
 	return nth(5, td)
 }
 
-// Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+// Return the bitmask of capabilities denied at compile time on this target.
 func xaTgtCapsDeny(td any) any {
 	return nth(6, td)
 }
@@ -1080,9 +1167,59 @@ func xaTgtIosP(td any) any {
 	return (alEqual(nth(2, td), "ios") || alEqual(nth(2, td), "ios-sim"))
 }
 
-// Return true when target descriptor represents Linux (x86-64 or AArch64).
+// Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64).
 func xaTgtLinuxP(td any) any {
 	return alEqual(nth(2, td), "linux")
+}
+
+// Return true when target descriptor represents Android NDK (aarch64 or x86-64).
+func xaTgtAndroidP(td any) any {
+	return alEqual(nth(2, td), "android")
+}
+
+// Return true when target descriptor uses the Linux kernel ABI (Linux or Android).
+func xaTgtLinuxKernelP(td any) any {
+	return alOr(xaTgtLinuxP(td), func() any { return xaTgtAndroidP(td) })
+}
+
+// Return true when target descriptor represents Windows x64.
+func xaTgtWindowsP(td any) any {
+	return alEqual(nth(2, td), "windows")
+}
+
+// Return true when target descriptor uses the Windows x64 ABI.
+func xaTgtWin64AbiP(td any) any {
+	return alAnd(xaTgtX64P(td), func() any { return xaTgtWindowsP(td) })
+}
+
+// Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android).
+func xaTgtTcR15P(td any) any {
+	return alOr(
+		xaTgtWin64AbiP(td),
+		func() any {
+			return alAnd(xaTgtX64P(td), func() any { return xaTgtAndroidP(td) })
+		},
+	)
+}
+
+// Return true when target descriptor uses the WebAssembly 32-bit ISA.
+func xaTgtWasmP(td any) any {
+	return alEqual(nth(1, td), "wasm32")
+}
+
+// Return true when target descriptor represents WASI Preview 1 (wasm32-wasi).
+func xaTgtWasiP(td any) any {
+	return alEqual(nth(2, td), "wasi")
+}
+
+// Return true when target descriptor emits ELF64 relocatable objects.
+func xaTgtElfP(td any) any {
+	return alEqual(nth(3, td), "elf64")
+}
+
+// Return true when target descriptor emits PE/COFF x86-64 relocatable objects.
+func xaTgtCoffP(td any) any {
+	return alEqual(nth(3, td), "coff64")
 }
 
 // Return true when target descriptor uses the x86-64 ISA.

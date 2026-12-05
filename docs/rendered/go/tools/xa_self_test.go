@@ -1075,12 +1075,14 @@ func xatFirstErr(errs any) any {
 	}
 }
 
-// Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`.
+// Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
 func xatCompilerModules() any {
 	return []any{
 		"xa_ir_asm",
 		"xa_obj_elf",
 		"xa_obj_macho",
+		"xa_obj_coff",
+		"xa_obj_wasm",
 		"xa_stdlib",
 		"xa_stdlib_embed",
 		"xa_air",
@@ -1088,6 +1090,7 @@ func xatCompilerModules() any {
 		"xa_ffi_abi",
 		"xa_air_rt",
 		"xa_air_rt_pal",
+		"xa_air_rt_pal_win",
 		"xa_air_rt_w1_num",
 		"xa_air_rt_w1_data",
 		"xa_air_rt_w1_sys",
@@ -1105,6 +1108,7 @@ func xatCompilerModules() any {
 		"xa_air_ra",
 		"xa_be_x64",
 		"xa_be_a64",
+		"xa_be_wasm",
 		"xa_comp_analysis",
 		"xa_comp_mod",
 		"xa_acr_driver",
@@ -3191,7 +3195,7 @@ func xatRunPhase0(cfg any) any {
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {
-						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln files)"))
+						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln files)"))
 						return nil
 					}
 				}

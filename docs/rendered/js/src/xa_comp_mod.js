@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 922 fns, 0 structs | 107 effectful]
+// [Alien pure view (js) | 962 fns, 0 structs | 109 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -13860,6 +13860,21 @@ function xaAirM4bRtDataPal() {
   );
 }
 
+/**
+ * PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
+ * Windows, the 8 KiB rt_pal_futex_table that holds all Win32 PAL state (SRW locks, condition variables, fd table).
+ */
+function xaAirM4bRtDataPalFor(td) {
+  if (((!(td === null)) && al_truthy(xaAirRtTargetWindowsP(td)))) {
+    return xaAppendFast(
+      xaAirM4bRtDataPal(),
+      reverse(xaAirM4bDataZ("rt_pal_futex_table", 8192n, xaAsm(null, align8())))
+    );
+  } else {
+    return xaAirM4bRtDataPal();
+  }
+}
+
 /** Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`. */
 function xaAirM4bTrampStartIr(acc) {
   return xaAsm(
@@ -14983,24 +14998,45 @@ function xaAirM4bTrampCliCallIr(acc) {
   );
 }
 
-/** Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`. */
-function xaAirM4bTrampCloIr(acc) {
+/** Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode. */
+function xaAirM4bTrampCloIrOpts(acc, tcR15P) {
+  const acc1 = (
+    al_truthy(tcR15P)
+      ? xaAsm(
+        acc,
+        label("rt_gc_entry"),
+        push(5n),
+        movRr(5n, 4n),
+        pushI(2n),
+        push(3n),
+        push(14n),
+        call("rt_gc_run"),
+        pop(14n),
+        pop(3n),
+        movRr(4n, 5n),
+        pop(5n),
+        ret()
+      )
+      : xaAsm(
+        acc,
+        label("rt_gc_entry"),
+        push(5n),
+        movRr(5n, 4n),
+        pushI(3n),
+        push(3n),
+        push(14n),
+        push(15n),
+        call("rt_gc_run"),
+        pop(15n),
+        pop(14n),
+        pop(3n),
+        movRr(4n, 5n),
+        pop(5n),
+        ret()
+      )
+  );
   return xaAsm(
-    acc,
-    label("rt_gc_entry"),
-    push(5n),
-    movRr(5n, 4n),
-    pushI(3n),
-    push(3n),
-    push(14n),
-    push(15n),
-    call("rt_gc_run"),
-    pop(15n),
-    pop(14n),
-    pop(3n),
-    movRr(4n, 5n),
-    pop(5n),
-    ret(),
+    acc1,
     label("rt_call_clo"),
     movRr(0n, 7n),
     andRi(0n, 7n),
@@ -15136,6 +15172,11 @@ function xaAirM4bTrampCloIr(acc) {
     pop(5n),
     ret()
   );
+}
+
+/** Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines. */
+function xaAirM4bTrampCloIr(acc) {
+  return xaAirM4bTrampCloIrOpts(acc, null);
 }
 
 /** Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`. */
@@ -15513,6 +15554,94 @@ function xaAirM4bTrampTryIrC(acc) {
     addRi(7n, 2n),
     jmp("rt_fatal_str")
   );
+}
+
+/** Drop the first n elements of list xs (tail-recursive). */
+function xaAirM4bDropN(n, xs) {
+  if (((n <= 0n) || (xs === null))) {
+    return xs;
+  } else {
+    return xaAirM4bDropN((n - 1n), tail(xs));
+  }
+}
+
+/**
+ * Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+ * The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+ * to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
+ */
+function xaAirM4bPatchR15TryLoop(ir, acc) {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    if (al_equal(ins, [18n, 15n])) {
+      return xaAirM4bPatchR15TryLoop(tail(ir), cons([20n, 7n], acc));
+    } else if ((al_equal(ins, [18n, 7n]) &&
+      pairp(tail(ir)) &&
+      al_equal(head(tail(ir)), [18n, 9n]) &&
+      al_equal(nth(8n, ir), [9n, "rt_arena_unwind_to"]) &&
+      al_equal(nth(13n, ir), [19n, 7n]))) {
+      return xaAirM4bPatchR15TryLoop(xaAirM4bDropN(14n, ir), cons([9n, "rt_m4b_ur_arena_r15"], acc));
+    } else if ((al_equal(ins, [71n, 392n, 15n]) || al_equal(ins, [2n, 15n, 5n, -32n]))) {
+      return xaAirM4bPatchR15TryLoop(tail(ir), acc);
+    } else {
+      return xaAirM4bPatchR15TryLoop(tail(ir), cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
+ * selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+ */
+function xaAirM4bTrampTryUnwindIrTd(acc, tcR15P, ffiP) {
+  if (al_truthy(tcR15P)) {
+    return xaAsm(
+      xaRevPrepend(xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIrOpts(null, ffiP)), null), acc),
+      label("rt_m4b_ur_arena_r15"),
+      push(5n),
+      movRr(5n, 4n),
+      push(7n),
+      push(9n),
+      andRi(4n, -16n),
+      movRm(7n, 9n, 8n),
+      movRr(6n, 9n),
+      call("rt_arena_unwind_to"),
+      leaRm(4n, 5n, -16n),
+      pop(9n),
+      pop(7n),
+      pop(5n),
+      ret()
+    );
+  } else {
+    return xaAirM4bTrampTryUnwindIrOpts(acc, ffiP);
+  }
+}
+
+/** Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber). */
+function xaAirM4bTrampParSbIrOpts(acc, tcR15P) {
+  if (al_truthy(tcR15P)) {
+    return xaAsm(
+      acc,
+      label("rt_clone_thread"),
+      movRi(0n, -38n),
+      ret(),
+      label("rt_sb_longjmp"),
+      movRr(0n, 7n),
+      movRgs(5n, 344n),
+      movRgs(4n, 352n),
+      movRgs(3n, 376n),
+      movRgs(14n, 384n),
+      movRgs(11n, 360n),
+      jmpR(11n),
+      label("rt_jit_invoke_tramp"),
+      movRi(0n, 7n),
+      ret()
+    );
+  } else {
+    return xaAirM4bTrampParSbIr(acc);
+  }
 }
 
 /** Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`. */
@@ -18800,7 +18929,21 @@ function xaObjExportCSyms(exps, acc) {
   }
 }
 
-/** Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved. */
+/** Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting. */
+function xaObjCbFnNames(cbs, acc) {
+  if ((cbs === null)) {
+    return reverse(acc);
+  } else {
+    const afn = stringDowncase(String(nth(1n, head(cbs))));
+    return xaObjCbFnNames(tail(cbs), cons(afn, acc));
+  }
+}
+
+/**
+ * Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+ * standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+ * `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
+ */
 /** @caps (!jit !try) */
 function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
   const cspec = xaParseCapsSpec(capsStr);
@@ -18812,17 +18955,26 @@ function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
   const uforms = xaExpandUserMacrosOpts(forms, null);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, true, hasUserStd);
-  const needEmbed = (al_truthy(hasUserStd) ? hasUserStd : al_bool((!((hmask & 96n) === 0n))));
+  const needsPlp = xaAirRestApplyPlpP(uforms);
+  const needEmbed = (
+    al_truthy(hasUserStd)
+      ? hasUserStd
+      : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
+  );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
-  const stdRoots0 = xaAirStdRoots(true, hmask, null);
+  const stdRoots0a = xaAirStdRoots(true, hmask, null);
+  const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
   const xcmo2 = [o2, null, null, cflags];
   const mod0 = xaCmodUpd(mod0a, _prof, null, _pure, true, _o2, xcmo2);
-  const mod1 = xaScanTopLoopPre(pforms, mod0);
+  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const ffi = xaCmodFfi(mod1);
   const exps = (pairp(ffi) ? tail(ffi) : null);
+  const cbs = xaFfiCollectCallbacks(mod1);
   const expRoots = xaObjExportFnNames(exps, null);
-  const stdRoots = xaAppendFast(expRoots, stdRoots0);
+  const cbRoots = xaObjCbFnNames(cbs, null);
+  const entRoots = ((pairp(mtOpts) && (nth(2n, mtOpts) === null)) ? ["xa-cli-main", "main"] : null);
+  const stdRoots = xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots0)));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd);
   const _dead = xaAirCheckDroppedUserFns(mod1u, mod1s);
@@ -18840,7 +18992,8 @@ function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
 
 /**
  * Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
- * BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
+ * BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
+ * xa-obj-rt-roots-for.
  */
 function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
   const base = [
@@ -18904,14 +19057,12 @@ function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
   return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base)));
 }
 
-/** Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals. */
+/**
+ * Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots (rt_cstr_to_num whenever
+ * cmod interned BigInt literals or quoted constants).
+ */
 function xaObjRtRootsFor(cmod, libP, hasFfiP, bcloFlbls) {
-  const roots = xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls);
-  if ((xaCmodXcmbigord(cmod) === null)) {
-    return roots;
-  } else {
-    return cons("rt_cstr_to_num", roots);
-  }
+  return xaAppendFast(xaObjInitRtRoots(cmod), xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls));
 }
 
 /**
@@ -18921,6 +19072,19 @@ function xaObjRtRootsFor(cmod, libP, hasFfiP, bcloFlbls) {
 function xaObjAllowedExts(exts) {
   const m0 = xaObjStrSetLoop(xaAirRtPalImportNames(), new Map());
   return xaObjStrSetLoop(xaObjExternCSyms(exts, null), m0);
+}
+
+/**
+ * Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
+ * GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
+ */
+function xaObjAllowedExtsTd(exts, td) {
+  const m = xaObjAllowedExts(exts);
+  if (((!(td === null)) && al_truthy(xaAirRtTargetWindowsP(td)))) {
+    return xaObjStrSetLoop(cons("GetLastError", cons("SetLastError", xaAirRtPalWinImportNames())), m);
+  } else {
+    return m;
+  }
 }
 
 /** Insert every string of xs into map m as a key mapped to t. */
@@ -19030,6 +19194,18 @@ function xaObjA64LabelSet(forms, m) {
   }
 }
 
+/**
+ * Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+ * (standalone or inside quoted constants), matching the `--out-elf` root rule.
+ */
+function xaObjInitRtRoots(cmod) {
+  if (((xaCmodXcmbigord(cmod) === null) && (xaCmodXcmquos(cmod) === null))) {
+    return null;
+  } else {
+    return ["rt_cstr_to_num"];
+  }
+}
+
 /** Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map. */
 function xaObjResolveFnLbl(fname, fnLblMap) {
   const k = stringDowncase(String(fname));
@@ -19056,21 +19232,26 @@ function xaObjPickEntryLbl(fnLblMap) {
   }
 }
 
-/** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */
-function xaObjX64CompileFns(funcs, fnLblMap, dataMap, cmod, acc) {
+/** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
+function xaObjX64CompileFnsTd(funcs, fnLblMap, dataMap, cmod, raTgt, td, acc) {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnOpts(head(funcs), fnLblMap, dataMap, cmod, null, null);
+    const res = xaBeX64CompileFnTd(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
       const ir = xaPeepholeForMod(nth(0n, pl), nth(1n, pl));
       const ncmod = xaCmodUpd(nth(1n, pl), _code, null);
-      return xaObjX64CompileFns(tail(funcs), fnLblMap, dataMap, ncmod, cons(ir, acc));
+      return xaObjX64CompileFnsTd(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, td, cons(ir, acc));
     }
   }
+}
+
+/** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */
+function xaObjX64CompileFns(funcs, fnLblMap, dataMap, cmod, acc) {
+  return xaObjX64CompileFnsTd(funcs, fnLblMap, dataMap, cmod, xaAirRaTargetX64(), null, acc);
 }
 
 /** Flatten a list of IR instruction lists into one forward IR list tail-recursively. */
@@ -19082,21 +19263,42 @@ function xaObjFlattenIrsRev(irs, acc) {
   }
 }
 
-/** Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
-function xaObjX64EmitTramps(exps, libPfx, fnLblMap, acc) {
+/** Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map and target td. */
+function xaObjX64EmitTrampsTd(exps, libPfx, td, fnLblMap, acc) {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const tir = xaBeX64EmitExportCTrampLbl(d, libPfx, flbl);
-    return xaObjX64EmitTramps(tail(exps), libPfx, fnLblMap, cons(tir, acc));
+    const tir = xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td);
+    return xaObjX64EmitTrampsTd(tail(exps), libPfx, td, fnLblMap, cons(tir, acc));
   }
 }
 
-/** Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list). */
-function xaObjX64InitProgramIr(cmod, topFn) {
-  const initregs = [3n, 14n, 15n];
+/** Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
+function xaObjX64EmitTramps(exps, libPfx, fnLblMap, acc) {
+  return xaObjX64EmitTrampsTd(exps, libPfx, null, fnLblMap, acc);
+}
+
+/** Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets). */
+function xaObjX64ProR15(nslots, acc) {
+  const buf = xaAsm(acc, push(5n));
+  const buf_2 = xaAsm(buf, movRr(5n, 4n));
+  const buf_3 = xaAsm(buf_2, pushI(nslots));
+  const buf_4 = xaAsm(buf_3, push(3n));
+  const buf_5 = xaAsm(buf_4, push(14n));
+  const buf_6 = xaAsm(buf_5, pushI(7n));
+  return xaRtProSlots((nslots - 3n), buf_6);
+}
+
+/** Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15. */
+function xaObjX64EpiR15(acc) {
+  return xaAsm(acc, movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), ret());
+}
+
+/** Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode. */
+function xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P) {
+  const initregs = (al_truthy(tcR15P) ? [3n, 14n] : [3n, 14n, 15n]);
   const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
   const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
   const rquos = reverse(xaCmodXcmquos(qmod0));
@@ -19109,7 +19311,7 @@ function xaObjX64InitProgramIr(cmod, topFn) {
   const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
   const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
   const buf = xaAsm(null, label("xa_init_program"));
-  const buf_2 = xaRtProWith(nslots, 0n, buf);
+  const buf_2 = (al_truthy(tcR15P) ? xaObjX64ProR15(nslots, buf) : xaRtProWith(nslots, 0n, buf));
   const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
   const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
   const buf_5 = xaRevPrepend(quocode, buf_4);
@@ -19117,9 +19319,14 @@ function xaObjX64InitProgramIr(cmod, topFn) {
   const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
   const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_6);
   const smod2b = tail(tpr);
-  const buf_7 = xaRtEpiOnto(head(tpr));
+  const buf_7 = (al_truthy(tcR15P) ? xaObjX64EpiR15(head(tpr)) : xaRtEpiOnto(head(tpr)));
   const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
   return cons(xaCmodUpd(smod2b, _code, null), opt);
+}
+
+/** Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list). */
+function xaObjX64InitProgramIr(cmod, topFn) {
+  return xaObjX64InitProgramIrOpts(cmod, topFn, null);
 }
 
 /** Index all defined labels in normalized x86-64 IR into a map. */
@@ -19169,16 +19376,21 @@ function xaObjA64CompileFns(funcs, fnLblMap, dataMap, cmod, raTgt, acc) {
   }
 }
 
-/** Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
-function xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, acc) {
+/** Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels. */
+function xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, acc) {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const tir = xaBeA64EmitExportCTrampLbl(d, libPfx, tgtDesc, flbl);
-    return xaObjA64EmitTramps(tail(exps), libPfx, tgtDesc, fnLblMap, cons(tir, acc));
+    const tir = xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP);
+    return xaObjA64EmitTrampsOpts(tail(exps), libPfx, tgtDesc, fnLblMap, libP, cons(tir, acc));
   }
+}
+
+/** Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
+function xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, acc) {
+  return xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, true, acc);
 }
 
 /** Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets. */
@@ -19201,12 +19413,114 @@ function xaObjA64RtTramps(appleP, ffiP) {
   return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()));
 }
 
-/** Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options. */
+/** Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines. */
+function xaObjNormCbParamsLoop(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const pair = ((!pairp(p)) ? cons("a", p) : ((pairp(tail(p)) && (tail(tail(p)) === null)) ? cons(head(p), head(tail(p))) : p));
+    return xaObjNormCbParamsLoop(tail(ps), cons(pair, acc));
+  }
+}
+
+/** Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params. */
+function xaObjNormCbsForX64Loop(cbs, acc) {
+  if ((cbs === null)) {
+    return reverse(acc);
+  } else {
+    const cb = head(cbs);
+    return xaObjNormCbsForX64Loop(tail(cbs), cons([nth(0n, cb), nth(1n, cb), xaObjNormCbParamsLoop(nth(2n, cb), null), nth(3n, cb)], acc));
+  }
+}
+
+/** Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor. */
+function xaObjSaAnchorP(libP, exps, cbs) {
+  return (al_bool((!al_truthy(libP))) && (pairp(exps) || pairp(cbs)));
+}
+
+/** Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent). */
+function xaObjIrInsertAfter(ir, pat, ins, acc) {
+  if ((ir === null)) {
+    throw new Error("xa-obj-ir-insert-after: anchor instruction not found");
+  } else if (al_equal(head(ir), pat)) {
+    return xaRevPrepend(cons(head(ir), acc), xaAppendFast(ins, tail(ir)));
+  } else {
+    return xaObjIrInsertAfter(tail(ir), pat, ins, cons(head(ir), acc));
+  }
+}
+
+/**
+ * Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+ * SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+ * main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+ */
+function xaObjX64StandaloneCbEnterIr(tcR15P) {
+  if (al_truthy(tcR15P)) {
+    return [
+      [0n, "rt_lib_enter"],
+      [16n, 0n, "rt_sa_main_tc"],
+      [10n, 0n, 0n],
+      [5n, "e", ".Lrt_sa_enter_fail"],
+      [16n, 1n, "rt_sa_main_sp_hi"],
+      [22n, 4n, 1n],
+      [5n, "ae", ".Lrt_sa_enter_fail"],
+      [2n, 1n, 0n, 504n],
+      [12n, 1n, 65536n],
+      [5n, "b", ".Lrt_sa_enter_ok"],
+      [22n, 4n, 1n],
+      [5n, "b", ".Lrt_sa_enter_fail"],
+      [0n, ".Lrt_sa_enter_ok"],
+      [21n],
+      [0n, ".Lrt_sa_enter_fail"],
+      [4n, 0n, 0n],
+      [21n]
+    ];
+  } else {
+    return [[0n, "rt_lib_enter"], [70n, 0n, 0n], [1n, 2n, 0n], [21n]];
+  }
+}
+
+/** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms). */
+function xaObjX64SaAnchorData() {
+  return [[50n], [0n, "rt_sa_main_tc"], [46n, 0n], [0n, "rt_sa_main_sp_hi"], [46n, 0n]];
+}
+
+/** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms). */
+function xaObjA64SaAnchorData() {
+  return [
+    [sym("align8")],
+    [sym("lbl"), "rt_sa_main_tc"],
+    [sym("u64"), 0n],
+    [sym("lbl"), "rt_sa_main_sp_hi"],
+    [sym("u64"), 0n]
+  ];
+}
+
+/** Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64). */
+function xaObjX64SaAnchorMain(mainIr) {
+  return xaObjIrInsertAfter(mainIr, [9n, "rt_init_main_tc"], [[17n, "rt_sa_main_tc", 15n], [17n, "rt_sa_main_sp_hi", 4n]], null);
+}
+
+/** Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64). */
+function xaObjA64SaAnchorMain(mainIr) {
+  return xaObjIrInsertAfter(mainIr, [sym("bl"), "rt_init_main_tc"], [
+    [sym("adr-str-x"), 28n, 16n, "rt_sa_main_tc"],
+    [sym("add-i"), 17n, 31n, 0n],
+    [sym("adr-str-x"), 17n, 16n, "rt_sa_main_sp_hi"]
+  ], null);
+}
+
+/** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
 function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc) {
+  const tcR15P = ((!(tgtDesc === null)) ? xaTgtTcR15P(tgtDesc) : null);
+  const win64P = ((!(tgtDesc === null)) ? xaTgtWin64AbiP(tgtDesc) : null);
+  const raTgt = xaAirRaTargetForX64Td(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
-  const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
+  const cbs = xaFfiCollectCallbacks(cmod0);
+  const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
   const extraRoots = xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls);
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
@@ -19215,43 +19529,46 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
   const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
-  const ur = xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, null);
+  const ur = xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
-  const rr = xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, null);
+  const rr = xaObjX64CompileFnsTd(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, null);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
-  const ipr = xaObjX64InitProgramIr(cmod3, topFn);
+  const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
   const modf = head(ipr);
   const initIr = tail(ipr);
   const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
-  const trampIr = reverse(
-    (() => {
-      const __th_1 = null;
-      const __th_2 = xaAirM4bTrampCloIr(__th_1);
-      const __th_3 = xaAirM4bTrampTryUnwindIrOptsAcc((al_truthy(libP) ? libP : hasFfi), __th_2);
-      const __th_4 = xaAirM4bTrampParSbIr(__th_3);
-      return xaAirM4bTrampShaniIr(__th_4);
-    })()
-  );
-  const expIr = xaObjX64EmitTramps(exps, libPfx, fnLblMap, null);
-  const entryIr = (
-    al_truthy(libP)
-      ? xaBeX64EmitLibLifecycleWrappers(libPfx)
-      : xaBeX64EmitX64CMain(xaObjPickEntryLbl(fnLblMap))
-  );
+  const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
+  const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
+  const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
+  const trampIr = reverse(xaAirM4bTrampShaniIr(t2));
+  const expIr = xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, null);
+  const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const saSlotsP = (al_truthy(saP) ? (al_truthy(tcR15P) ? tcR15P : win64P) : null);
+  const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
+  const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc));
+  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saSlotsP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
+    cbEnterIr,
     expIr,
+    cbIr,
     trampIr,
-    xaBeX64EmitPthreadStartTramp(),
+    ((al_truthy(tcR15P) || al_truthy(win64P)) ? null : xaBeX64EmitPthreadStartTramp()),
     xaObjFlattenIrsRev(rtIrs, null),
     xaObjFlattenIrsRev(uIrs, null),
     initIr
   ], null);
-  const rtSplit = xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), xaAirM4bRtDataPal()), 0n, 49n);
+  const rtSplit = xaRtBssSplit(
+    xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), xaAirM4bRtDataPalFor(tgtDesc)),
+    0n,
+    49n
+  );
   const rtBssLabels = tail(tail(rtSplit));
-  const udata = xaBuildUserData(modf);
+  const udata0 = xaBuildUserData(modf);
+  const udata = (al_truthy(saSlotsP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const ncode = xaNormInsts(codeAll);
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
   const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNames(libPfx) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
@@ -19264,16 +19581,23 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   })();
   const _xcol = xaObjCheckExternCollisions(exts, defM);
   const extSyms = xaObjX64CollectExts(ncode, defM, new Map(), null);
-  const _xchk = xaObjCheckExts(extSyms, xaObjAllowedExts(exts));
+  const _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc));
   const expCsyms = xaObjExportCSyms(exps, null);
   const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
-  const __th_1 = [
+  const bopts = [
     cons(sym("lib-p"), libP),
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
-    cons(sym("rt-bss-labels"), rtBssLabels)
+    cons(sym("rt-bss-labels"), rtBssLabels),
+    cons(sym("tc-r15"), tcR15P),
+    cons(sym("win64"), win64P),
+    cons(sym("target"), tgtDesc)
   ];
-  const __th_2 = xaEmitX64ObjBundle(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, __th_1);
-  return xaObjElfEmit(__th_2);
+  const bundle = xaEmitX64ObjBundleOpts(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts);
+  if (((!(tgtDesc === null)) && al_truthy(xaTgtCoffP(tgtDesc)))) {
+    return xaObjCoffEmit(bundle);
+  } else {
+    return xaObjElfEmit(bundle);
+  }
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
@@ -19282,7 +19606,8 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
-  const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
+  const cbs = xaFfiCollectCallbacks(cmod0);
+  const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
   const extraRoots = xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls);
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
@@ -19303,18 +19628,23 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const initIr = tail(ipr);
   const bcloRefs = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const trampIr = xaObjA64RtTramps(appleP, (al_truthy(libP) ? libP : hasFfi));
-  const expIr = xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, null);
-  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
+  const expIr = xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, null);
+  const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
+  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
     expIr,
+    cbIr,
     trampIr,
     (al_truthy(appleP) ? null : xaBeA64EmitPthreadStartTramp()),
     xaObjFlattenIrsRev(rtIrs, null),
     xaObjFlattenIrsRev(uIrs, null),
     initIr
   ], null);
-  const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtSplit = xaRtBssSplit(
     xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), xaBeA64RtDataPal(appleP)),
     sym("lbl"),
@@ -19334,7 +19664,7 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
     cons(sym("bss-lbls"), tail(tail(rtSplit)))
   ];
   const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, tgtDesc, opts);
-  const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExts(exts));
+  const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc));
   if (al_truthy(appleP)) {
     return xaObjMachoEmit(bundle);
   } else {
@@ -19342,13 +19672,197 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   }
 }
 
-/** End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file. */
+/** Find the last '/' index in path string s, or -1 if none. */
+function xaObjLastSlashLoop(s, i, last) {
+  if ((i >= al_len(s))) {
+    return last;
+  } else {
+    return xaObjLastSlashLoop(s, al_wrap((i + 1n)), ((al_at(s, i) === 47n) ? i : last));
+  }
+}
+
+/** Return the filename basename component of a POSIX path. */
+function xaObjPathBasename(p) {
+  const idx = xaObjLastSlashLoop(p, 0n, -1n);
+  if ((idx < 0n)) {
+    return p;
+  } else {
+    return al_sub(p, al_wrap((idx + 1n)), al_len(p));
+  }
+}
+
+/** Strip trailing underscores from an identifier string for Clang module naming. */
+function xaObjStripTrailUs(s) {
+  const n = al_len(s);
+  if (((n > 0n) && (al_at(s, al_wrap((n - 1n))) === 95n))) {
+    return xaObjStripTrailUs(al_sub(s, 0n, al_wrap((n - 1n))));
+  } else {
+    return s;
+  }
+}
+
+/** Sanitize a filename stem into a valid Clang/Swift module identifier. */
+function xaObjSanitizeModnameLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 46n)) {
+      return acc;
+    } else if ((((c >= 65n) && (c <= 90n)) ||
+      ((c >= 97n) && (c <= 122n)) ||
+      ((c >= 48n) && (c <= 57n)) ||
+      (c === 95n))) {
+      return xaObjSanitizeModnameLoop(s, al_wrap((i + 1n)), n, (acc + al_sub(s, i, al_wrap((i + 1n)))));
+    } else {
+      return xaObjSanitizeModnameLoop(s, al_wrap((i + 1n)), n, (acc + "_"));
+    }
+  }
+}
+
+/** Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far). */
+function xaObjPathCompsLoop(p, i, seg, acc) {
+  if ((i >= al_len(p))) {
+    const c = al_sub(p, seg, i);
+    return reverse((((al_len(c) === 0n) || al_equal(c, ".")) ? acc : cons(c, acc)));
+  } else if ((al_at(p, i) === 47n)) {
+    const c = al_sub(p, seg, i);
+    return xaObjPathCompsLoop(p, al_wrap((i + 1n)), al_wrap((i + 1n)), (((al_len(c) === 0n) || al_equal(c, ".")) ? acc : cons(c, acc)));
+  } else {
+    return xaObjPathCompsLoop(p, al_wrap((i + 1n)), seg, acc);
+  }
+}
+
+/** Drop the common leading components of two component lists, returning (rest-a . rest-b). */
+function xaObjDropCommon(a, b) {
+  if ((pairp(a) && pairp(b) && al_equal(head(a), head(b)))) {
+    return xaObjDropCommon(tail(a), tail(b));
+  } else {
+    return cons(a, b);
+  }
+}
+
+/** Prepend one "../" per remaining modulemap-directory component onto the header suffix. */
+function xaObjDotdotLoop(n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaObjDotdotLoop(al_wrap((n - 1n)), ("../" + acc));
+  }
+}
+
+/** Join path components with "/". */
+function xaObjJoinComps(cs, acc) {
+  if ((cs === null)) {
+    return acc;
+  } else if ((al_len(acc) === 0n)) {
+    return xaObjJoinComps(tail(cs), head(cs));
+  } else {
+    return xaObjJoinComps(tail(cs), (acc + ("/" + head(cs))));
+  }
+}
+
+/** Return t when string s starts with "/". */
+function xaObjAbsPathP(s) {
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 47n)));
+}
+
+/** Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list. */
+function xaObjNormDotsLoop(cs, acc) {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(cs), "..")) {
+    return xaObjNormDotsLoop(tail(cs), (pairp(acc) ? tail(acc) : acc));
+  } else {
+    return xaObjNormDotsLoop(tail(cs), cons(head(cs), acc));
+  }
+}
+
+/** Absolute normalized component list of path p, joining a relative p onto the absolute cwd first. */
+function xaObjAbsComps(p, cwd) {
+  return xaObjNormDotsLoop((
+    al_truthy(xaObjAbsPathP(p))
+      ? xaObjPathCompsLoop(p, 0n, 0n, null)
+      : xaAppendFast(xaObjPathCompsLoop(cwd, 0n, 0n, null), xaObjPathCompsLoop(p, 0n, 0n, null))
+  ), null);
+}
+
+/**
+ * Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+ * both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+ * modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+ */
+function xaObjModmapHdrRef(modmapPath, hdrPath, cwd) {
+  const cwdOk = (stringp(cwd) ? xaObjAbsPathP(cwd) : null);
+  if (((!al_truthy(cwdOk)) &&
+    (!(al_truthy(xaObjAbsPathP(modmapPath)) && al_truthy(xaObjAbsPathP(hdrPath)))))) {
+    return hdrPath;
+  } else {
+    const mm = xaObjAbsComps(modmapPath, cwd);
+    const mmDir = (pairp(mm) ? reverse(tail(reverse(mm))) : null);
+    const hc = xaObjAbsComps(hdrPath, cwd);
+    const pr = xaObjDropCommon(mmDir, hc);
+    if (pairp(tail(pr))) {
+      return xaObjDotdotLoop(xaListLen(head(pr)), xaObjJoinComps(tail(pr), ""));
+    } else {
+      return ("/" + xaObjJoinComps(hc, ""));
+    }
+  }
+}
+
+/** Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM). */
+/** @caps (!fs-ro !try) */
+function xaObjSafeCwd() {
+  const r = xaTry(
+    (() => {
+      return sysGetcwd();
+    })
+  );
+  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && stringp(al_vec_ref(r, 1n)))) {
+    return al_vec_ref(r, 1n);
+  } else {
+    return null;
+  }
+}
+
+/** Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name). */
+function xaObjModnameOkP(s) {
+  return (al_bool((al_len(s) > 0n)) && al_bool((!((al_at(s, 0n) >= 48n) && (al_at(s, 0n) <= 57n)))));
+}
+
+/** Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule. */
+function xaObjModmapName(libPfx, hdrPath) {
+  const b = xaObjPathBasename(hdrPath);
+  const s0 = xaObjSanitizeModnameLoop(b, 0n, al_len(b), "");
+  const p0 = (stringp(libPfx) ? xaObjStripTrailUs(libPfx) : "");
+  if (al_truthy(xaObjModnameOkP(s0))) {
+    return s0;
+  } else if (al_truthy(xaObjModnameOkP(p0))) {
+    return p0;
+  } else {
+    return "AlienModule";
+  }
+}
+
+/** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
 /** @caps (!io !fs !try !jit) */
-function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, minos, sdk, capsStr, shk, o2, contracts, tcMode) {
+function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode) {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
       ? (() => { throw new Error(("Target error: unknown target: " + String(tgtDesc))); })()
+      : true
+  );
+  const _ichk = (
+    (al_truthy(xaTgtIosP(td)) && (!al_truthy(libP)))
+      ? (() => { throw new Error(("Target error: " + (xaTgtName(td) + " requires --lib (iOS targets are library-only)"))); })()
+      : true
+  );
+  const hasHdr = (stringp(hdrPath) && al_bool((al_len(hdrPath) > 0n)));
+  const hasMm = (stringp(modmapPath) && al_bool((al_len(modmapPath) > 0n)));
+  const _mchk = (
+    (al_truthy(hasMm) && (!al_truthy(hasHdr)))
+      ? (() => { throw new Error("Target error: --emit-modulemap requires --emit-header <path>"); })()
       : true
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
@@ -19357,9 +19871,16 @@ function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, mino
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
-  const _hdr = (
-    (stringp(hdrPath) && (al_len(hdrPath) > 0n))
-      ? writeFile(hdrPath, xaFfiEmitHeader(exps, pfx))
+  const _hdr = (al_truthy(hasHdr) ? writeFile(hdrPath, xaFfiEmitHeaderExt(exps, exts, pfx)) : null);
+  const _mm = (
+    al_truthy(hasMm)
+      ? writeFile(
+        modmapPath,
+        xaFfiEmitModulemap(
+          xaObjModmapName(pfx, hdrPath),
+          xaObjModmapHdrRef(modmapPath, hdrPath, xaObjSafeCwd())
+        )
+      )
       : null
   );
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
@@ -19375,9 +19896,15 @@ function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, mino
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
   const isa = xaTgtIsa(td);
-  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + String(isa))); })()));
+  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + String(isa))); })())));
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
+}
+
+/** End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm. */
+/** @caps (!io !fs !try !jit) */
+function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, minos, sdk, capsStr, shk, o2, contracts, tcMode) {
+  return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode);
 }
 
 /** Skip argv tokens up to and including the first "--" delimiter. */
@@ -19434,6 +19961,8 @@ function xaObjCliParse(av, opts) {
       return xaObjCliParse(tail(rest), mapPut(opts, "lib-prefix", head(rest)));
     } else if (al_equal(a, "--emit-header")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "emit-header", head(rest)));
+    } else if (al_equal(a, "--emit-modulemap")) {
+      return xaObjCliParse(tail(rest), mapPut(opts, "emit-modulemap", head(rest)));
     } else if (al_equal(a, "--minos")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "minos", head(rest)));
     } else if (al_equal(a, "--sdk-version")) {
@@ -19484,6 +20013,7 @@ function xaCompileAirObjCli() {
   const libP = al_bool((!(opts.get("lib") === null)));
   const libPfx = opts.get("lib-prefix");
   const hdr = opts.get("emit-header");
+  const modmap = opts.get("emit-modulemap");
   const minos = opts.get("minos");
   const sdk = opts.get("sdk-version");
   const caps = opts.get("caps");
@@ -19491,7 +20021,7 @@ function xaCompileAirObjCli() {
   const o2 = al_bool((!(opts.get("o2") === null)));
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
-  xaCompileAirObj(forms, td, outObj, libP, libPfx, hdr, minos, sdk, caps, shk, o2, contracts, tcMode);
+  xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode);
   return 0n;
 }
 

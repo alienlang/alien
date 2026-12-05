@@ -494,6 +494,31 @@
     (let ((eff (if (not (equal (fxand allowed 4) 0)) (fxor allowed 2) allowed)))
       (equal (fxand req eff) req))))
 
+;; Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
+(def xa-tgt-cap-deny-ios () -> int
+  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
+
+;; Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
+(def xa-tgt-cap-deny-win64 () -> int
+  (xa-air-cap-bit "jit"))
+
+;; Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+(def xa-tgt-cap-deny-android () -> int
+  (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))
+
+;; Reject capabilities without a runtime implementation on browser wasm32.
+(def xa-tgt-cap-deny-wasm-unknown () -> int
+  (fxor (xa-air-cap-bit "try")
+    (fxor (xa-air-cap-bit "fs-ro")
+      (fxor (xa-air-cap-bit "fs-rw")
+        (fxor (xa-air-cap-bit "net")
+          (fxor (xa-air-cap-bit "exec")
+            (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))))))
+
+;; WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+(def xa-tgt-cap-deny-wasm-wasi () -> int
+  (xa-tgt-cap-deny-wasm-unknown))
+
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
   (if (not (stringp raw-name))
@@ -502,34 +527,49 @@
       (cond
         ((or (equal s "x86-64-linux") (equal s "x86_64-linux") (equal s "x86-64"))
          (list "x86-64-linux" "x86-64" "linux" "elf64" "" 0 0
-               (list "x86-64-linux" "linux" "x86-64" "portable")))
+               (list "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable")))
         ((or (equal s "aarch64-linux") (equal s "arm64-linux") (equal s "aarch64"))
          (list "aarch64-linux" "aarch64" "linux" "elf64" "" 0 0
-               (list "aarch64-linux" "linux" "aarch64" "portable")))
+               (list "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos"))
          (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
                (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
-         (list "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 80
+         (list "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios" "ios" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
-         (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 80
+         (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
+        ((or (equal s "aarch64-linux-android") (equal s "arm64-android") (equal s "android-arm64"))
+         (list "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android)
+               (list "aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
+        ((or (equal s "x86-64-linux-android") (equal s "x86_64-linux-android") (equal s "android-x64"))
+         (list "x86-64-linux-android" "x86-64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android)
+               (list "x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")))
+        ((or (equal s "x86-64-pc-windows-msvc") (equal s "x86_64-pc-windows-msvc") (equal s "x86-64-windows") (equal s "win64"))
+         (list "x86-64-pc-windows-msvc" "x86-64" "windows" "coff64" "" 0 (xa-tgt-cap-deny-win64)
+               (list "x86-64-pc-windows-msvc" "windows" "x86-64" "portable")))
+        ((or (equal s "wasm32-unknown-unknown") (equal s "wasm32") (equal s "wasm32-web"))
+         (list "wasm32-unknown-unknown" "wasm32" "wasm" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-unknown)
+               (list "wasm32-unknown-unknown" "wasm32" "portable")))
+        ((or (equal s "wasm32-wasi") (equal s "wasm32-wasip1"))
+         (list "wasm32-wasi" "wasm32" "wasi" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-wasi)
+               (list "wasm32-wasi" "wasi" "wasm32" "portable")))
         (t nil)))))
 
 ;; Return the canonical triple name string of a target descriptor.
 (def xa-tgt-name (td) (nth 0 td))
-;; Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+;; Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor.
 (def xa-tgt-isa (td) (nth 1 td))
-;; Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+;; Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi").
 (def xa-tgt-os (td) (nth 2 td))
-;; Return the object format string ("elf64" or "macho64") of a target descriptor.
+;; Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor.
 (def xa-tgt-obj-fmt (td) (nth 3 td))
-;; Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+;; Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple).
 (def xa-tgt-sym-pfx (td) (nth 4 td))
-;; Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+;; Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim).
 (def xa-tgt-macho-plat (td) (nth 5 td))
-;; Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+;; Return the bitmask of capabilities denied at compile time on this target.
 (def xa-tgt-caps-deny (td) (nth 6 td))
 ;; Return the ordered (impl ...) fallback key chain for this target descriptor.
 (def xa-tgt-impl-chain (td) (nth 7 td))
@@ -539,8 +579,26 @@
 (def xa-tgt-darwin-p (td) (equal (nth 2 td) "darwin"))
 ;; Return true when target descriptor represents iOS device or iOS Simulator.
 (def xa-tgt-ios-p (td) (or (equal (nth 2 td) "ios") (equal (nth 2 td) "ios-sim")))
-;; Return true when target descriptor represents Linux (x86-64 or AArch64).
+;; Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64).
 (def xa-tgt-linux-p (td) (equal (nth 2 td) "linux"))
+;; Return true when target descriptor represents Android NDK (aarch64 or x86-64).
+(def xa-tgt-android-p (td) (equal (nth 2 td) "android"))
+;; Return true when target descriptor uses the Linux kernel ABI (Linux or Android).
+(def xa-tgt-linux-kernel-p (td) (or (xa-tgt-linux-p td) (xa-tgt-android-p td)))
+;; Return true when target descriptor represents Windows x64.
+(def xa-tgt-windows-p (td) (equal (nth 2 td) "windows"))
+;; Return true when target descriptor uses the Windows x64 ABI.
+(def xa-tgt-win64-abi-p (td) (and (xa-tgt-x64-p td) (xa-tgt-windows-p td)))
+;; Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android).
+(def xa-tgt-tc-r15-p (td) (or (xa-tgt-win64-abi-p td) (and (xa-tgt-x64-p td) (xa-tgt-android-p td))))
+;; Return true when target descriptor uses the WebAssembly 32-bit ISA.
+(def xa-tgt-wasm-p (td) (equal (nth 1 td) "wasm32"))
+;; Return true when target descriptor represents WASI Preview 1 (wasm32-wasi).
+(def xa-tgt-wasi-p (td) (equal (nth 2 td) "wasi"))
+;; Return true when target descriptor emits ELF64 relocatable objects.
+(def xa-tgt-elf-p (td) (equal (nth 3 td) "elf64"))
+;; Return true when target descriptor emits PE/COFF x86-64 relocatable objects.
+(def xa-tgt-coff-p (td) (equal (nth 3 td) "coff64"))
 ;; Return true when target descriptor uses the x86-64 ISA.
 (def xa-tgt-x64-p (td) (equal (nth 1 td) "x86-64"))
 ;; Return true when target descriptor uses the AArch64 ISA.
