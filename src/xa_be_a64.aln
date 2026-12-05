@@ -7400,7 +7400,7 @@
         1)
        ((or (equal rt-name "rt_b_proc_write") (equal rt-name "rt_b_string_ref") (equal rt-name "rt_b_sys_rename")
             (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_b_unix_write") (equal rt-name "rt_b_write_file")
-            (equal rt-name "rt_call_clo_vec"))
+            (equal rt-name "rt_call_clo_vec") (equal rt-name "rt_ffi_free_buf"))
         2)
        ((or (equal rt-name "rt_b_u8_vec_set") (equal rt-name "rt_fbip_map_put") (equal rt-name "rt_fbip_vec_set")) 3)
        ((or (equal rt-name "rt_clone_thread") (equal rt-name "rt_str_range_eq")) 4)
@@ -7412,7 +7412,7 @@
             (equal rt-name "rt_b_f64_vec_sum") (equal rt-name "rt_b_format_sexp") (equal rt-name "rt_b_i32_vec_len")
             (equal rt-name "rt_b_i32_vec_sum") (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_i64_vec_sum")
             (equal rt-name "rt_b_sys_readdir") (equal rt-name "rt_b_unix_accept") (equal rt-name "rt_b_unix_listen")
-            (equal rt-name "rt_unwind_return"))
+            (equal rt-name "rt_ffi_alloc_buf") (equal rt-name "rt_unwind_return"))
         1)
        ((or (equal rt-name "rt_b_append_file") (equal rt-name "rt_b_f32_vec_add") (equal rt-name "rt_b_f32_vec_dot")
             (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_f64_vec_add") (equal rt-name "rt_b_f64_vec_dot")
@@ -7461,7 +7461,8 @@
        ((or (equal rt-name "rt_b_shm_ring_attach") (equal rt-name "rt_b_slice_to_string")
             (equal rt-name "rt_b_slice_to_symbol") (equal rt-name "rt_b_string_downcase")) 1)
        ((or (equal rt-name "rt_b_bytes_scan_atom") (equal rt-name "rt_b_map_get_sym_raw") (equal rt-name "rt_b_map_has_sym_raw")) 2)
-       ((or (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_patch_u32")) 3)
+       ((or (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_patch_u32")
+            (equal rt-name "rt_b_sys_fd_read_ptr")) 3)
        ((equal rt-name "rt_map_get_str_range") 4)
        (t -1)))
     (21
@@ -7470,17 +7471,23 @@
             (equal rt-name "rt_b_string_to_symbol") (equal rt-name "rt_b_symbol_to_string")
             (equal rt-name "rt_b_u8_vec_from_list"))
         1)
-       ((equal rt-name "rt_b_bytes_write_file") 3)
+       ((or (equal rt-name "rt_b_bytes_write_file") (equal rt-name "rt_b_sys_fd_write_ptr")) 3)
        (t -1)))
     (22
      (cond
        ((or (equal rt-name "rt_b_f32_vec_from_list") (equal rt-name "rt_b_f64_vec_from_list")
             (equal rt-name "rt_b_i32_vec_from_list") (equal rt-name "rt_b_i64_vec_from_list"))
         1)
+       ((equal rt-name "rt_b_sys_fd_read_bytes") 2)
        ((equal rt-name "rt_sha256_blocks_shani") 3)
        (t -1)))
-    (23 (if (equal rt-name "rt_b_unix_write_bounded") 3 -1))
+    (23
+     (cond
+       ((equal rt-name "rt_b_unix_write_bounded") 3)
+       ((equal rt-name "rt_b_sys_fd_write_bytes") 4)
+       (t -1)))
     (24 (if (equal rt-name "rt_arena_unwind_to_depth") 2 -1))
+    (26 (if (equal rt-name "rt_b_sys_fd_read_exact_ptr") 3 -1))
     (27 (if (equal rt-name "rt_b_unix_read_line_bounded") 3 -1))
     (else -1)))
 
