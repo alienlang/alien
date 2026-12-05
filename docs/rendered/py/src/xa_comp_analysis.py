@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2461 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2464 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2143,6 +2143,20 @@ def xa_ret_mentions_result_loop(stk):
 def xa_ret_mentions_result_p(expr):
     return xa_ret_mentions_result_loop([expr])
 
+# Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+# ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+# annotation because its head is an FBIP base, not a capability or effect variable.
+def xa_eff_list_targ_p(expr):
+    return (
+        (
+            (xa_fn_eff_list_syntax_p(expr) if symbolp(head(expr)) else None)
+            if al_truthy(xa_proper_list_p(expr))
+            else None
+        )
+        if pairp(expr)
+        else None
+    )
+
 # Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
     if (stk is None):
@@ -2196,7 +2210,9 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
             args = tail(expr)
             argc = xa_list_len(args)
             td = xa_lookup_tdecl_info(s, stbl, isstypes)
-            if ((not (td is None)) and (nth(1, td) > 0)):
+            if ((not (intarg is None)) and al_truthy(xa_eff_list_targ_p(expr))):
+                return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+            elif ((not (td is None)) and (nth(1, td) > 0)):
                 if al_equal(nth(1, td), argc):
                     return xa_is_type_expr_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, strict)
                 else:
@@ -2349,7 +2365,9 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 else:
                     return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif ((al_len(hs) > 0) and al_equal(al_at(hs, 0), 33)):
-                if al_truthy(intarg):
+                if ((not (intarg is None)) and al_truthy(xa_eff_list_targ_p(expr))):
+                    return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+                elif al_truthy(intarg):
                     raise RuntimeError("Type error: uniqueness annotation ! is only allowed at top level")
                 else:
                     _ub = xa_type_unique_base(expr)
@@ -15537,16 +15555,28 @@ def xa_tr_chk_complete(recs, seen, tdisp, tydisp):
     else:
         raise RuntimeError(("Impl error: impl of trait " + (tdisp + (" for " + (tydisp + (" is missing method " + nth(1, head(recs))))))))
 
-# Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+# Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+# every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+# both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+# dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+def xa_tr_chk_impl_name_uniq(mangled, owner, ctx):
+    prev = xa_avl_get(("mn:" + mangled), ctx)
+    if ((prev is None) or al_equal(tail(prev), owner)):
+        return xa_avl_put(("mn:" + mangled), owner, ctx)
+    else:
+        raise RuntimeError(("Impl error: trait impl methods " + (tail(prev) + (" and " + (owner + (" both generate " + (mangled + "; rename one so the generated names stay distinct")))))))
+
+# Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+# other impl method already claims that name.
 def xa_tr_reg_impl_methods(recs, tlow, tylow, ctx):
     if (recs is None):
         return ctx
     else:
-        return xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(
-            ("im:" + (tlow + ("|" + (tylow + ("|" + nth(0, head(recs))))))),
-            xa_tr_impl_name(tlow, tylow, nth(0, head(recs))),
-            ctx
-        ))
+        m = nth(0, head(recs))
+        owner = (tlow + ("|" + (tylow + ("|" + m))))
+        mangled = xa_tr_impl_name(tlow, tylow, m)
+        ctx1 = xa_tr_chk_impl_name_uniq(mangled, owner, ctx)
+        return xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(("im:" + owner), mangled, ctx1))
 
 # Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
 def xa_tr_lower_impl(f, ctx):
@@ -22778,15 +22808,18 @@ def xa_gtyp_fmt_eff(eff):
 # closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 # effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 def xa_gtyp_eff_term(x, tmap):
-    nm = xa_eff_token_name(x)
-    if al_eq(nm, sym("cap")):
-        return xa_parse_fn_type_eff(x, None, None)
+    if al_truthy(xa_eff_list_targ_p(x)):
+        return xa_gtyp_subst_eff(xa_parse_fn_type_eff(x, None, None), tmap)
     else:
-        hit = xa_avl_get(("!" + nm), tmap)
-        if ((not (hit is None)) and pairp(tail(hit)) and al_equal(head(tail(hit)), "eff")):
-            return tail(hit)
+        nm = xa_eff_token_name(x)
+        if al_eq(nm, sym("cap")):
+            return xa_parse_fn_type_eff(x, None, None)
         else:
-            return ["eff", 0, [nm]]
+            hit = xa_avl_get(("!" + nm), tmap)
+            if ((not (hit is None)) and pairp(tail(hit)) and al_equal(head(tail(hit)), "eff")):
+                return tail(hit)
+            else:
+                return ["eff", 0, [nm]]
 
 # Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 # `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
@@ -22834,7 +22867,7 @@ def xa_gtyp_chk_targ_kinds(hs, params, args):
         p = (head(params) if pairp(params) else None)
         pstr = (p if stringp(p) else "")
         want_eff = (al_bool((al_len(pstr) > 0)) and al_equal(al_at(pstr, 0), 33))
-        got = xa_eff_token_name(head(args))
+        got = (sym("cap") if al_truthy(xa_eff_list_targ_p(head(args))) else xa_eff_token_name(head(args)))
         if (al_truthy(want_eff) and (got is None)):
             return xa_gtyp_kind_err(hs, pstr, head(args), True)
         elif ((want_eff is None) and (not (got is None))):
@@ -22851,6 +22884,8 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
         return xa_gtyp_raw_cont("i64", tmap, st0, kstk)
     elif (not (xa_eff_token_name(rawt) is None)):
         _evn = xa_gtyp_chk_eff_var_name(xa_eff_token_name(rawt))
+        return xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
+    elif al_truthy(xa_eff_list_targ_p(rawt)):
         return xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
     elif (not (xa_vecn_parse(rawt) is None)):
         pr = xa_vecn_parse(rawt)
@@ -24012,7 +24047,7 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
         t1 = xa_gtyp_deref(head(pr), subst)
         t2 = xa_gtyp_deref(tail(pr), subst)
         if al_eq(t1, sym("xa-gtyp-inv-recheck")):
-            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), subst)):
+            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), nth(3, t2), subst, 0)):
                 return xa_gtyp_unify_loop_n(rem, subst, n)
             else:
                 return cons(None, subst)
@@ -24203,8 +24238,8 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             if (al_equal(nth(1, t1), nth(1, t2)) and
                 al_equal(xa_list_len(nth(2, t1)), xa_list_len(nth(2, t2)))):
                 mode = xa_gtyp_inv_mode(nth(1, t1))
-                if al_truthy(xa_gtyp_inv_args_ok_p(mode, nth(2, t1), nth(2, t2), subst)):
-                    return xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
+                if al_truthy(xa_gtyp_inv_args_ok_p(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)):
+                    return xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
                 else:
                     return cons(None, subst)
             elif (al_equal(nth(1, t1), "vec") and al_equal(nth(1, t2), "tuple")):
@@ -24393,14 +24428,23 @@ def xa_gtyp_inv_eq_loop(stk, subst):
             return None
 
 # Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-# `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+# `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 def xa_gtyp_inv_mode(name):
     if al_equal(name, "pid"):
         return sym("strict")
-    elif (al_equal(name, "list") or al_equal(name, "vec")):
+    elif (al_equal(name, "list") or al_equal(name, "vec") or al_equal(name, "pvec")):
         return sym("cov")
     else:
         return sym("inv")
+
+# Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+# immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+# and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+def xa_gtyp_inv_mode_at(name, mode, idx):
+    if (al_eq(mode, sym("inv")) and al_equal(name, "map") and al_equal(idx, 1)):
+        return sym("cov")
+    else:
+        return mode
 
 # Applies the variance `mode` to one container type-argument position.
 def xa_gtyp_inv_arg_mode_ok_p(mode, a, b, subst):
@@ -24411,12 +24455,12 @@ def xa_gtyp_inv_arg_mode_ok_p(mode, a, b, subst):
     else:
         return xa_gtyp_inv_arg_ok_p(a, b, subst)
 
-# Applies the container's variance across two parallel type-argument lists.
-def xa_gtyp_inv_args_ok_p(mode, as_, bs, subst):
+# Applies the container's variance across two parallel type-argument lists, position by position.
+def xa_gtyp_inv_args_ok_p(name, mode, as_, bs, subst, idx):
     if ((as_ is None) or (bs is None)):
         return True
-    elif al_truthy(xa_gtyp_inv_arg_mode_ok_p(mode, head(as_), head(bs), subst)):
-        return xa_gtyp_inv_args_ok_p(mode, tail(as_), tail(bs), subst)
+    elif al_truthy(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx), head(as_), head(bs), subst)):
+        return xa_gtyp_inv_args_ok_p(name, mode, tail(as_), tail(bs), subst, (idx + 1))
     else:
         return None
 
@@ -24426,11 +24470,11 @@ def xa_gtyp_inv_args_ok_p(mode, as_, bs, subst):
 # the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 # treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 # (otherwise the guard's verdict is final). `cov` element positions need none.
-def xa_gtyp_inv_recheck_push(mode, as_, bs, subst, rem):
+def xa_gtyp_inv_recheck_push(name, mode, as_, bs, subst, rem):
     if (al_eq(mode, sym("strict")) or
         (al_eq(mode, sym("inv")) and
             (al_truthy(xa_gtyp_any_open_uv_p(as_, subst)) or al_truthy(xa_gtyp_any_open_uv_p(bs, subst))))):
-        return cons(cons(sym("xa-gtyp-inv-recheck"), [mode, as_, bs]), rem)
+        return cons(cons(sym("xa-gtyp-inv-recheck"), [name, mode, as_, bs]), rem)
     else:
         return rem
 
