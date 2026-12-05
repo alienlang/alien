@@ -647,8 +647,8 @@
 ;; Return the canonical compiler module concatenation order for assembling `src/xa_compiler_all.aln`.
 (def xat-compiler-modules ()
   (list "xa_ir_asm" "xa_obj_elf" "xa_obj_macho" "xa_obj_coff" "xa_obj_wasm" "xa_stdlib" "xa_stdlib_embed"
-        "xa_air" "xa_air_lower" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_pal" "xa_air_rt_pal_win"
-        "xa_air_rt_w1_num" "xa_air_rt_w1_data" "xa_air_rt_w1_sys"
+        "xa_air" "xa_air_lower" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_expand" "xa_air_rt_core" "xa_air_rt_core_str" "xa_air_rt_link" "xa_air_rt_pal" "xa_air_rt_pal_win"
+        "xa_air_rt_w1_num" "xa_air_rt_w1_num_big" "xa_air_rt_w1_data" "xa_air_rt_w1_sys"
         "xa_air_rt_w2_sb" "xa_air_rt_w2_par" "xa_air_rt_x64_tmpl"
         "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
         "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_opt_airh" "xa_air_opt_airl_a" "xa_air_opt_airl_b" "xa_air_opt_selftest" "xa_air_ra" "xa_air_ra_live" "xa_air_ra_alloc" "xa_air_ra_emit"
