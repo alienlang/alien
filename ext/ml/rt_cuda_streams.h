@@ -369,11 +369,24 @@ static void rt_cuda_streams_shutdown(RtState *st) {
 
     if (st->cu.loaded) {
         /* Restore original default stream before rt_cuda_shutdown tears down cuBLAS & stream */
+        bool blas_unbound = false;
         if (ss->default_stream) {
             st->cu.stream = ss->default_stream;
             if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
-                (void)rt_cublas_set_stream(st, st->cu.stream);
+                blas_unbound = rt_cublas_set_stream(st, st->cu.stream) != CUBLAS_STATUS_SUCCESS;
             }
+        }
+        if (blas_unbound) {
+            /* The handle may still be bound to a side stream destroyed below: drain all work,
+             * then destroy cuBLAS first (rt_cuda_shutdown's later rt_cublas_shutdown is a no-op). */
+            if (!st->poisoned && st->cu.cuStreamSynchronize) {
+                if (ss->has_comm_stream && ss->comm_stream) (void)st->cu.cuStreamSynchronize(ss->comm_stream);
+                for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+                    if (ss->stream_used[i] && ss->streams[i]) (void)st->cu.cuStreamSynchronize(ss->streams[i]);
+                }
+                if (ss->default_stream) (void)st->cu.cuStreamSynchronize(ss->default_stream);
+            }
+            rt_cublas_shutdown(st);
         }
         /* Drain comm stream and user streams */
         if (ss->has_comm_stream && ss->comm_stream) {
@@ -1192,11 +1205,16 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         }
         if (!rt_streams_sync_handle(st, ss->streams[sid], errcode, errbuf, errsz)) return -1;
         if (ss->active_sid == sid) {
+            /* cuBLAS is bound to this stream: rebind it first, and keep the stream (and the
+             * selection) if that fails, so the handle never refers to a destroyed stream. */
+            if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2 &&
+                rt_cublas_set_stream(st, ss->default_stream) != CUBLAS_STATUS_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "cublasSetStream_v2 failed; stream %d not freed", sid);
+                return -1;
+            }
             st->cu.stream = ss->default_stream;
             ss->active_sid = 0;
-            if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
-                (void)rt_cublas_set_stream(st, st->cu.stream);
-            }
         }
         /* Synced above: detach its cuBLASLt buffers before the CUstream address can be recycled. */
         rt_cublaslt_on_stream_free(st, ss->streams[sid]);
