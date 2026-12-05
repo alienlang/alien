@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 94 fns, 0 structs | 6 effectful]
 -module(alien_mod).
 -export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -31,8 +31,9 @@ xa_acr_p_base_name(Nm) ->
 %% Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
 %% that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
 %% retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-%% declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
-%% Every routine here takes and returns tagged vals only.
+%% declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+%% transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+%% returns tagged vals only.
 % local
 xa_acr_p_hook_info(Nm) ->
     case (not is_list(Nm)) of
@@ -63,23 +64,26 @@ xa_acr_p_hook_info(Nm) ->
                                                         true -> ["rt_acr_tcp_read", "io", 3];
                                                         false -> case (B =:= "__acr_rt_tcp_write") of
                                                             true -> ["rt_acr_tcp_write", "io", 3];
-                                                            false -> case (B =:= "__acr_rt_tcp_close") of
-                                                                true -> ["rt_acr_tcp_close", "io", 1];
-                                                                false -> case (B =:= "__acr_rt_tcp6_listen") of
-                                                                    true -> ["rt_acr_tcp6_listen", "io", 1];
-                                                                    false -> case (B =:= "__acr_rt_tcp6_listen_reuseport") of
-                                                                        true -> ["rt_acr_tcp6_listen_reuseport", "io", 1];
-                                                                        false -> case (B =:= "__acr_rt_tcp6_connect") of
-                                                                            true -> ["rt_acr_tcp6_connect", "io", 3];
-                                                                            false -> case (B =:= "__acr_rt_udp_bind") of
-                                                                                true -> ["rt_acr_udp_bind", "io", 2];
-                                                                                false -> case (B =:= "__acr_rt_udp_send_to") of
-                                                                                    true -> ["rt_acr_udp_send_to", "io", 5];
-                                                                                    false -> case (B =:= "__acr_rt_udp_recv_from") of
-                                                                                        true -> ["rt_acr_udp_recv_from", "io", 3];
-                                                                                        false -> case (B =:= "__acr_rt_udp_close") of
-                                                                                            true -> ["rt_acr_udp_close", "io", 1];
-                                                                                            false -> nil
+                                                            false -> case (B =:= "__acr_rt_tcp_sendfile") of
+                                                                true -> ["rt_acr_tcp_sendfile", ["io", "fs-ro"], 3];
+                                                                false -> case (B =:= "__acr_rt_tcp_close") of
+                                                                    true -> ["rt_acr_tcp_close", "io", 1];
+                                                                    false -> case (B =:= "__acr_rt_tcp6_listen") of
+                                                                        true -> ["rt_acr_tcp6_listen", "io", 1];
+                                                                        false -> case (B =:= "__acr_rt_tcp6_listen_reuseport") of
+                                                                            true -> ["rt_acr_tcp6_listen_reuseport", "io", 1];
+                                                                            false -> case (B =:= "__acr_rt_tcp6_connect") of
+                                                                                true -> ["rt_acr_tcp6_connect", "io", 3];
+                                                                                false -> case (B =:= "__acr_rt_udp_bind") of
+                                                                                    true -> ["rt_acr_udp_bind", "io", 2];
+                                                                                    false -> case (B =:= "__acr_rt_udp_send_to") of
+                                                                                        true -> ["rt_acr_udp_send_to", "io", 5];
+                                                                                        false -> case (B =:= "__acr_rt_udp_recv_from") of
+                                                                                            true -> ["rt_acr_udp_recv_from", "io", 3];
+                                                                                            false -> case (B =:= "__acr_rt_udp_close") of
+                                                                                                true -> ["rt_acr_udp_close", "io", 1];
+                                                                                                false -> nil
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -194,11 +198,53 @@ xa_acr_p_check_hook_site(Hk, Tgt, Ops, DstsOkP, Valtbl, FnName, Opstr) ->
         end
     end.
 
-%% Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
-%% final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+%% Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+% local
+xa_acr_p_hook_cap_mask_acc(Cs, Acc) ->
+    case (is_list(Cs) andalso Cs =/= []) of
+        true -> xa_acr_p_hook_cap_mask_acc(al_cdr(Cs), (Acc bor xa_air_cap_bit(al_car(Cs))));
+        false -> Acc
+    end.
+
+%% Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+% local
+xa_acr_p_hook_cap_mask(C) ->
+    case (C =:= nil orelse C =:= []) of
+        true -> 0;
+        false -> case (is_list(C) andalso C =/= []) of
+            true -> xa_acr_p_hook_cap_mask_acc(C, 0);
+            false -> xa_air_cap_bit(C)
+        end
+    end.
+
+%% Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+% local
+xa_acr_p_hook_cap_str_acc(Cs, Acc) ->
+    case (is_list(Cs) andalso Cs =/= []) of
+        true -> xa_acr_p_hook_cap_str_acc(al_cdr(Cs), xa_cat3(Acc, " !", al_car(Cs)));
+        false -> Acc
+    end.
+
+%% Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+% local
+xa_acr_p_hook_cap_str(C) ->
+    case (C =:= nil orelse C =:= []) of
+        true -> "";
+        false -> case (is_list(C) andalso C =/= []) of
+            true -> xa_acr_p_hook_cap_str_acc(al_cdr(C), al_car(C));
+            false -> C
+        end
+    end.
+
+%% Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+%% rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+%% hold every capability the replaced stub call needed.
 % local
 xa_acr_p_hook_attrs(Attrs, Hk) ->
-    al_cons(["cap", al_nth(1, Hk)], Attrs).
+    case al_pairp(al_nth(1, Hk)) of
+        true -> al_cons(["caps", xa_acr_p_hook_cap_mask(al_nth(1, Hk))], Attrs);
+        false -> al_cons(["cap", al_nth(1, Hk)], Attrs)
+    end.
 
 %% Strip the internal __xa_b_ builtin-alias prefix when present.
 % local
@@ -746,12 +792,12 @@ xa_acr_p_filter_bclo_refs(Refs, Acc) ->
             end
     end.
 
-%% Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
-%% source effect tags of every non-entry function, holds the capability's bit).
+%% Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+%% which lowering takes from the source effect tags of every non-entry function, holds those bits).
 % local
 xa_acr_p_fn_declares_cap_p(Fn, Cap) ->
     C = xa_air_fn_caps(Fn),
-    B = xa_air_cap_bit(Cap),
+    B = xa_acr_p_hook_cap_mask(Cap),
     case is_number(C) of
         true ->
             case (B > 0) of true -> xa_air_cap_allowed_p(B, C); false -> nil end;
@@ -781,7 +827,7 @@ xa_acr_p_check_hook_stub(Fn, Hk) ->
     Nm = xa_air_fn_name(Fn),
     Params = xa_air_fn_params(Fn),
     case (not al_truthy(xa_acr_p_fn_declares_cap_p(Fn, al_nth(1, Hk)))) of
-        true -> error(xa_cat4("acr-pass: hook stub ", Nm, " must declare !", al_nth(1, Hk)));
+        true -> error(xa_cat4("acr-pass: hook stub ", Nm, " must declare !", xa_acr_p_hook_cap_str(al_nth(1, Hk))));
         false -> case (not (xa_list_len(Params) =:= al_nth(2, Hk))) of
             true -> error(("acr-pass: hook stub " ++ Nm ++ " takes " ++ al_str(xa_list_len(Params)) ++ " parameter(s), expected " ++ al_str(al_nth(2, Hk))));
             false -> case (not al_truthy(xa_acr_p_all_val_params_p(Params))) of
@@ -2057,17 +2103,25 @@ xa_acr_st_expect_site_msg(Label, Forms, Fname, Rets, Insts, Term, Needle) ->
     R = al_try(fun() -> xa_acr_audit_and_rewrite_mod(Mut, al_nth(2, S1), al_nth(6, S1), true) end),
     xa_acr_st_expect_msg(Label, R, Needle).
 
-%% Return t iff attribute list attrs carries (cap c).
+%% Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask.
 % local
 xa_acr_st_attrs_cap_p(Attrs, C) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> nil;
-        false -> case (al_pairp(al_car(Attrs)) andalso
+        false -> case (is_list(C) andalso
+            al_pairp(al_car(Attrs)) andalso
             (al_str(al_car(al_car(Attrs))) =:= "cap") andalso
             al_pairp(al_cdr(al_car(Attrs))) andalso
             (al_str(al_nth(1, al_car(Attrs))) =:= C)) of
             true -> true;
-            false -> xa_acr_st_attrs_cap_p(al_cdr(Attrs), C)
+            false -> case (is_number(C) andalso
+                al_pairp(al_car(Attrs)) andalso
+                (al_str(al_car(al_car(Attrs))) =:= "caps") andalso
+                al_pairp(al_cdr(al_car(Attrs))) andalso
+                (al_nth(1, al_car(Attrs)) =:= C)) of
+                true -> true;
+                false -> xa_acr_st_attrs_cap_p(al_cdr(Attrs), C)
+            end
         end
     end.
 
@@ -2120,7 +2174,7 @@ xa_acr_st_assert_hook_cap(Fns, RtName, C, Acc) ->
         true ->
             case ((al_car(Acc) =:= 0) andalso (al_cdr(Acc) > 0)) of
                 true -> true;
-                false -> error(("acr-pass-selftest FAILED: hook sites of " ++ RtName ++ " missing (cap " ++ C ++ "): " ++ format_sexp(Acc)))
+                false -> error(("acr-pass-selftest FAILED: hook sites of " ++ RtName ++ " missing (cap " ++ al_str(C) ++ "): " ++ format_sexp(Acc)))
             end;
         false ->
             Blks = xa_air_fn_blocks(al_car(Fns)),
@@ -2489,6 +2543,42 @@ xa_acr_selftest_pass() ->
         xa_acr_st_assert_hook_cap(HFns, "rt_acr_unlink", "actors", al_cons(0, 0)),
         xa_acr_st_assert_hook_cap(AFns, "rt_acr_exit_signal", "actors", al_cons(0, 0)),
         xa_acr_st_assert_hook_cap(AFns, "rt_acr_udp_send_to", "io", al_cons(0, 0))
+    end,
+    xa_acr_st_expect_audit_msg(
+        "hook-stub-sendfile-io-only",
+        [
+            [
+                def,
+                '__acr_rt_tcp_sendfile',
+                [fd, spec, tmo],
+                '!io',
+                ['let', [['_t', ['sys-time-ns']]], ['if', ['fx=', '_t', 0], nil, fd]]
+            ],
+            [def, f, [fd], '!io', ['__acr_rt_tcp_sendfile', fd, "x", 0]]
+        ],
+        nil,
+        "must declare !io !fs-ro"
+    ),
+    begin
+        SF = xa_air_m4b_stage1_user(
+            [
+                [
+                    def,
+                    '__acr_rt_tcp_sendfile',
+                    [fd, spec, tmo],
+                    ['!io', '!fs-ro'],
+                    ['let', [['_t', ['sys-time-ns']]], ['if', ['fx=', '_t', 0], nil, fd]]
+                ],
+                [def, 'do-sendfile', [fd], ['!io', '!fs-ro'], ['__acr_rt_tcp_sendfile', fd, "x", 0]]
+            ],
+            "all",
+            true,
+            nil,
+            nil
+        ),
+        FR = xa_acr_audit_and_rewrite_mod(al_nth(4, SF), al_nth(2, SF), al_nth(6, SF), true),
+        FFns = xa_air_mod_funcs(al_nth(0, FR)),
+        xa_acr_st_assert_hook_cap(FFns, "rt_acr_tcp_sendfile", 3, al_cons(0, 0))
     end,
     begin
         SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),

@@ -11856,7 +11856,22 @@ xa_air_rt_w1d_pvec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [lo, i64, [select, ['u<', ns, ab], ab, ns]]
                     ],
-                    ['if', ['or', ['u<', ov, lo], ['u>=', ov, ne]], [tailcall, "rt_b_i64_vec_set", v, idx, val_v]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['or', ['u<', ov, lo], ['u>=', ov, ne]],
+                            [
+                                'or',
+                                ['!=', ab, 0],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['and', ['!=', ['tc-load', sandbox], 0], ['!=', ['tc-load', sandbox], 3]],
+                                ['u<', ov, ['tc-load', 'old-start']],
+                                ['u>=', ov, ['tc-load', 'old-bump']]
+                            ]
+                        ],
+                        [tailcall, "rt_b_i64_vec_set", v, idx, val_v]
+                    ],
                     [
                         'let',
                         [[wi, i64, ['val->i64', idx]]],
@@ -12233,7 +12248,22 @@ xa_air_rt_w1d_pvec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [lo, i64, [select, ['u<', ns, ab], ab, ns]]
                     ],
-                    ['if', ['or', ['u<', ov, lo], ['u>=', ov, ne]], [tailcall, "rt_b_f64_vec_set", v, idx, val_v]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['or', ['u<', ov, lo], ['u>=', ov, ne]],
+                            [
+                                'or',
+                                ['!=', ab, 0],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['and', ['!=', ['tc-load', sandbox], 0], ['!=', ['tc-load', sandbox], 3]],
+                                ['u<', ov, ['tc-load', 'old-start']],
+                                ['u>=', ov, ['tc-load', 'old-bump']]
+                            ]
+                        ],
+                        [tailcall, "rt_b_f64_vec_set", v, idx, val_v]
+                    ],
                     [
                         'let',
                         [[wi, i64, ['val->i64', idx]]],
@@ -13578,7 +13608,22 @@ xa_air_rt_w1d_pvec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [lo, i64, [select, ['u<', ns, ab], ab, ns]]
                     ],
-                    ['if', ['or', ['u<', ov, lo], ['u>=', ov, ne]], [tailcall, "rt_b_f32_vec_set", v, idx, val_v]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['or', ['u<', ov, lo], ['u>=', ov, ne]],
+                            [
+                                'or',
+                                ['!=', ab, 0],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['and', ['!=', ['tc-load', sandbox], 0], ['!=', ['tc-load', sandbox], 3]],
+                                ['u<', ov, ['tc-load', 'old-start']],
+                                ['u>=', ov, ['tc-load', 'old-bump']]
+                            ]
+                        ],
+                        [tailcall, "rt_b_f32_vec_set", v, idx, val_v]
+                    ],
                     [
                         'let',
                         [[wi, i64, ['val->i64', idx]]],
@@ -14642,7 +14687,22 @@ xa_air_rt_w1d_pvec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [lo, i64, [select, ['u<', ns, ab], ab, ns]]
                     ],
-                    ['if', ['or', ['u<', ov, lo], ['u>=', ov, ne]], [tailcall, "rt_b_i32_vec_set", v, idx, val_v]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['or', ['u<', ov, lo], ['u>=', ov, ne]],
+                            [
+                                'or',
+                                ['!=', ab, 0],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['and', ['!=', ['tc-load', sandbox], 0], ['!=', ['tc-load', sandbox], 3]],
+                                ['u<', ov, ['tc-load', 'old-start']],
+                                ['u>=', ov, ['tc-load', 'old-bump']]
+                            ]
+                        ],
+                        [tailcall, "rt_b_i32_vec_set", v, idx, val_v]
+                    ],
                     [
                         'let',
                         [[wi, i64, ['val->i64', idx]]],
@@ -15417,7 +15477,22 @@ xa_air_rt_w1d_pvec_routines() ->
                         [ne, i64, ['tc-load', 'nursery-end']],
                         [lo, i64, [select, ['u<', ns, ab], ab, ns]]
                     ],
-                    ['if', ['or', ['u<', ov, lo], ['u>=', ov, ne]], [tailcall, "rt_b_u8_vec_set", v, idx, val_v]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['or', ['u<', ov, lo], ['u>=', ov, ne]],
+                            [
+                                'or',
+                                ['!=', ab, 0],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['and', ['!=', ['tc-load', sandbox], 0], ['!=', ['tc-load', sandbox], 3]],
+                                ['u<', ov, ['tc-load', 'old-start']],
+                                ['u>=', ov, ['tc-load', 'old-bump']]
+                            ]
+                        ],
+                        [tailcall, "rt_b_u8_vec_set", v, idx, val_v]
+                    ],
                     [
                         'let',
                         [[wi, i64, ['val->i64', idx]]],

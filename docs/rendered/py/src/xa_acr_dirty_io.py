@@ -3143,7 +3143,7 @@ def xa_acr_dio_pool_routines():
                             [
                                 sym("oflags"),
                                 sym("i64"),
-                                [sym("or"), 524288, [sym("if"), [sym("=="), sym("sb"), 2], sym("nofollow"), 0]]
+                                [sym("or"), 526336, [sym("if"), [sym("=="), sym("sb"), 2], sym("nofollow"), 0]]
                             ],
                             [sym("fd"), sym("i64"), [sym("sys"), sym("openat"), -100, sym("arg0"), sym("oflags"), 0]]
                         ],
