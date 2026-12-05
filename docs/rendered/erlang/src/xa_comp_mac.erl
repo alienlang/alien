@@ -11484,12 +11484,11 @@ xa_chk_internal_form_b(Hd, Hn, Args, Istop, Rem, AllowStash) ->
                 false -> case al_truthy(xa_chk_bad_op_head_opts(Hn, AllowStash)) of
                     true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Hd)));
                     false -> case (al_truthy(Istop) andalso (Hn =:= "trait")) of
-                        true -> _Dok = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
-                        xa_check_internal_loop(Rem, AllowStash);
+                        true -> xa_check_internal_loop(xa_chk_trait_args(Args, Rem), AllowStash);
                         false -> case (al_truthy(Istop) andalso (Hn =:= "impl")) of
                             true -> case (is_list(Args) andalso Args =/= []) of
                                 true ->
-                                    _Dok_1 = xa_chk_decl_loop([al_car(Args)]),
+                                    _Dok = xa_chk_decl_loop([al_car(Args)]),
                                     xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), true, Rem), AllowStash);
                                 false -> xa_check_internal_loop(Rem, AllowStash)
                             end;
@@ -11579,12 +11578,12 @@ xa_chk_internal_form_b(Hd, Hn, Args, Istop, Rem, AllowStash) ->
                                                                 end;
                                                                 false -> case (al_truthy(Istop) andalso
                                                                     ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data") orelse (Hn =:= "type"))) of
-                                                                    true -> _Dok_2 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                                    true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
                                                                     xa_check_internal_loop(Rem, AllowStash);
                                                                     false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
                                                                         true -> xa_check_internal_loop(xa_chk_syms_or_exprs(Args, nil, Rem), AllowStash);
                                                                         false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
-                                                                            true -> _Dok_3 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                                            true -> _Dok_2 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
                                                                             xa_check_internal_loop(Rem, AllowStash);
                                                                             false -> case (al_truthy(Istop) andalso
                                                                                 (Hn =:= "module") andalso

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 58 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1022,9 +1022,54 @@ export function xavRunCheckSizesOnlyQuiet(comp: string, td: string): unknown {
   }
 }
 
-/** Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution. */
+/** Compare exact bytes at a fixed ELF offset without depending on a host disassembler. */
+// local
+function xavEncHexAtP(raw: string, off: bigint, hex: string, i: bigint): boolean {
+  return (
+    (i === al_len(hex))
+      ? true
+      : (() => {
+        const want = al_wrap((al_wrap((xavHexVal(al_at(hex, i)) << 4n)) + xavHexVal(al_at(hex, al_wrap((i + 1n))))));
+        return (
+          (al_at(raw, off) === want)
+            ? xavEncHexAtP(raw, al_wrap((off + 1n)), hex, al_wrap((i + 2n)))
+            : null
+        );
+      })()
+  );
+}
+
+/** Pin the compact encodings, including the rel8 cutoffs and the label that blocks TC-store reuse. */
+// local
 /** @caps (!fs !exec) */
-export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
+function xavCheckCompactEncoding(comp: string, td: string): [boolean, string] {
+  const path = xavPathJoin(td, "enc_compact.elf");
+  const args = ("(((0 \"_start\") (10 0 127) (10 0 128) (34 13 1) (163 0 0) (150 224 0) (0 42) (150 224 0) " + "(7 1) (49 127) (0 1) (5 \"e\" 2) (49 128) (0 2) (49 126) (7 2) " + "(0 3) (49 127) (5 \"ne\" 3) (21)) ((46 1)) 0)");
+  const [ok, msg] = xavRunCmd(
+  [comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+  "compact x86 encoder fixture"
+);
+  if ((ok === null)) {
+    return [null, msg];
+  } else {
+    const raw = readFile(path);
+    if (((al_len(raw) >= 738n) &&
+      (bytesU64At(raw, 96n) === 738n) &&
+      al_truthy(xavEncHexAtP(raw, 176n, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 342n, "0f8480000000", 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 602n, "eb80", 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 731n, "0f857bffffffc3", 0n)))) {
+      return [true, "compact_bytes=OK"];
+    } else {
+      return [null, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"];
+    }
+  }
+}
+
+/** Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution. */
+// local
+/** @caps (!fs !exec) */
+function xavRunCheckEncVsGasQuiet(comp: string, td: string): unknown {
   const objdump = xavResolveTool("objdump");
   const gas = xavResolveTool("as");
   if ((objdump === null)) {
@@ -1097,6 +1142,22 @@ export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
           }
         }
       }
+    }
+  }
+}
+
+/** Check code size before the disassembly comparison, even on hosts without assembler tools. */
+/** @caps (!fs !exec) */
+export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
+  const [ok, msg] = xavCheckCompactEncoding(comp, td);
+  if ((ok === null)) {
+    return [null, msg, null];
+  } else {
+    const [okG, gasMsg, skipMsg] = xavRunCheckEncVsGasQuiet(comp, td);
+    if (al_truthy(okG)) {
+      return [true, (msg + " " + gasMsg), skipMsg];
+    } else {
+      return [null, gasMsg, skipMsg];
     }
   }
 }

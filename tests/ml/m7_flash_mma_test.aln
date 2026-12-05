@@ -619,15 +619,15 @@
 (def exe-path-p (bin) !fs-ro
   (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
 
-;; Resolve a CUDA tool via sh/which, /usr/local/cuda/bin, and CUDA 13.3 third-party path.
+;; Resolve a CUDA tool via ALIEN_ML_CUDA_BIN, sh/which, and /usr/local/cuda/bin.
 (def resolve-cuda-tool (tool-name) (!fs-ro !exec)
-  (let ((p1 (sh/which tool-name))
-        (p2 (cat "/usr/local/cuda/bin/" tool-name))
-        (p3 (cat "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/" tool-name)))
+  (let ((p0 (let ((cb (sh/getenv-or "ALIEN_ML_CUDA_BIN" ""))) (if (fx> (len cb) 0) (cat cb "/" tool-name) "")))
+        (p1 (sh/which tool-name))
+        (p2 (cat "/usr/local/cuda/bin/" tool-name)))
     (cond
+      ((exe-path-p p0) p0)
       ((exe-path-p p1) p1)
       ((exe-path-p p2) p2)
-      ((exe-path-p p3) p3)
       (t nil))))
 
 ;; Assemble one PTX file with ptxas --verbose, asserting rc == 0 and zero register spills; return cubin path.

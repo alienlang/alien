@@ -1,0 +1,346 @@
+;;; lib/exp/ml/fuse_rt_preload.aln -- CUDA kernel synthesis and compile-time kernel preloading for exp.ml.fuse_rt
+;;; Internal macro-free helper sub-module imported by exp.ml.fuse_rt.
+
+(module exp.ml.fuse_rt_preload
+  (import exp.ml.shape :as sh)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.fuse :as fu)
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.cuda_ops :as cops)
+  (import exp.ml.fuse_rt_util)
+  (export build-cuda-op-kernel preload-output-copies-cuda! preload-kernels-loop!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA primitive kernel synthesis
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats the uniform unsupported-argument rejection for CUDA op family fam (sep nil names arg1 only).
+  (def- cuda-family-unsupported ((fam sym) (what str) (sep any) (arg1 any) (arg2 any)) -> (pair sym any)
+    (cons 'err (if (null sep)
+                 (cat "ml-compile-plan: CUDA " (str fam) " unsupported " what ": " (str arg1))
+                 (cat "ml-compile-plan: CUDA " (str fam) " unsupported " what ": " (str arg1) sep (str arg2)))))
+
+  ;; Synthesizes a verified cuda_ops GirKernel by op family symbol without closures: (ok . kernel) when the
+  ;; family supports the arguments, else the family's unsupported-argument error (unknown families also fail).
+  (def build-cuda-op-kernel ((family sym) (arg1 any) (arg2 any)) -> (pair sym any)
+    (cond
+      ((eq family 'arange)
+       (if (cops/cuda-op-arange-supported-p arg1) (cons 'ok (cops/cuda-op-arange-kernel arg1))
+         (cuda-family-unsupported family "dtype" nil arg1 arg2)))
+      ((eq family 'unary)
+       (if (cops/cuda-op-unary-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-unary-kernel arg1 arg2))
+         (cuda-family-unsupported family "op/dtype" "/" arg1 arg2)))
+      ((eq family 'binary)
+       (if (cops/cuda-op-binary-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-binary-kernel arg1 arg2))
+         (cuda-family-unsupported family "op/dtype" "/" arg1 arg2)))
+      ((eq family 'where)
+       (if (cops/cuda-op-where-supported-p arg1) (cons 'ok (cops/cuda-op-where-kernel arg1))
+         (cuda-family-unsupported family "dtype" nil arg1 arg2)))
+      ((eq family 'cast)
+       (if (cops/cuda-op-cast-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-cast-kernel arg1 arg2))
+         (cuda-family-unsupported family "dtypes" " -> " arg1 arg2)))
+      ((eq family 'copy-strided)
+       (if (cops/cuda-op-copy-strided-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-copy-strided-kernel arg1 arg2))
+         (cuda-family-unsupported family "dt/rank" "/" arg1 arg2)))
+      ((eq family 'reduce-axis)
+       (if (cops/cuda-op-reduce-axis-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-reduce-axis-kernel arg1 arg2))
+         (cuda-family-unsupported family "op/dtype" "/" arg1 arg2)))
+      ((eq family 'gather)
+       (if (cops/cuda-op-gather-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-gather-kernel arg1 arg2))
+         (cuda-family-unsupported family "dt/idx-dt" "/" arg1 arg2)))
+      ((eq family 'scatter-add)
+       (if (cops/cuda-op-scatter-add-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-scatter-add-kernel arg1 arg2))
+         (cuda-family-unsupported family "dt/idx-dt" "/" arg1 arg2)))
+      ((eq family 'gemm)
+       (if (cops/cuda-op-gemm-supported-p arg1) (cons 'ok (cops/cuda-op-gemm-kernel arg1 nil nil))
+         (cuda-family-unsupported family "dtype" nil arg1 arg2)))
+      ((eq family 'bmm)
+       (if (cops/cuda-op-bmm-supported-p arg1) (cons 'ok (cops/cuda-op-bmm-kernel arg1 nil nil))
+         (cuda-family-unsupported family "dtype" nil arg1 arg2)))
+      (t (cons 'err (cat "ml-compile-plan: unknown CUDA op family: " (str family))))))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA primitive kernel preloading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Preloads one CUDA primitive kernel by key into step-kids/kids-acc if not already present.
+  (def- preload-cuda-key! ((sess rt/RtSession)
+                           (key str)
+                           (family sym)
+                           (arg1 any)
+                           (arg2 any)
+                           (cuda-arch sym)
+                           (step-kids any)
+                           (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (has step-kids key)
+      (cons 'ok (cons step-kids kids-acc))
+      (let ((rk (build-cuda-op-kernel family arg1 arg2)))
+        (if (eq (car rk) 'err)
+          rk
+          (let* ((gir (ir/gir-with-checked (cdr rk) nil))
+                 (rl (rt/rt-kernel-load-arch sess gir cuda-arch)))
+            (if (eq (car rl) 'err)
+              rl
+              (let ((kid (cdr rl)))
+                (cons 'ok (cons (put step-kids key kid) (cons kid kids-acc))))))))))
+
+  ;; Preloads a list of (key family arg1 arg2) CUDA primitive kernels in sequence.
+  (def- preload-cuda-key-list! ((sess rt/RtSession)
+                                (specs (list any))
+                                (cuda-arch sym)
+                                (step-kids any)
+                                (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null specs)
+      (cons 'ok (cons step-kids kids-acc))
+      (let* ((sp (car specs))
+             (r (preload-cuda-key! sess (at sp 0) (at sp 1) (at sp 2) (at sp 3) cuda-arch step-kids kids-acc)))
+        (if (eq (car r) 'err)
+          r
+          (preload-cuda-key-list! sess (cdr specs) cuda-arch (car (cdr r)) (cdr (cdr r)))))))
+
+  ;; Preloads all cuda_ops PTX kernels required by an unfused 'rt-op node on CUDA.
+  (def- preload-rt-op-cuda! ((sess rt/RtSession)
+                             (nd gr/MlNode)
+                             (node-map any)
+                             (has-cublas bool)
+                             (cuda-arch sym)
+                             (step-kids any)
+                             (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((op (gr/mlnode-op nd))
+           (dt (gr/mlnode-dtype nd))
+           (dt-s (str dt))
+           (shape (gr/mlnode-shape nd))
+           (in-idxs (gr/mlnode-input-idxs nd)))
+      (cond
+        ((or (eq op 'fill) (eq op 'contiguous) (eq op 'reshape))
+         (cons 'ok (cons step-kids kids-acc)))
+        ((eq op 'arange)
+         (preload-cuda-key! sess (cat "arange:" dt-s) 'arange dt nil cuda-arch step-kids kids-acc))
+        ((or (rt-view-op-p op) (eq op 'concat))
+         (let ((rank (if (null shape) 1 (length shape))))
+           (preload-cuda-key! sess (cat "copy-strided:" dt-s ":" (str rank)) 'copy-strided dt rank cuda-arch step-kids kids-acc)))
+        ((rt-unary-op-p op)
+         (preload-cuda-key! sess (cat "unary:" (str op) ":" dt-s) 'unary op dt cuda-arch step-kids kids-acc))
+        ((eq op 'cast)
+         (let* ((src-dt (gr/mlnode-dtype (get node-map (car in-idxs))))
+                (key (cat "cast:" (str src-dt) ":" dt-s)))
+           (preload-cuda-key! sess key 'cast src-dt dt cuda-arch step-kids kids-acc)))
+        ((rt-binary-op-p op)
+         (let* ((in-dt (gr/mlnode-dtype (get node-map (car in-idxs))))
+                (key (cat "binary:" (str op) ":" (str in-dt))))
+           (preload-cuda-key! sess key 'binary op in-dt cuda-arch step-kids kids-acc)))
+        ((eq op 'where)
+         (preload-cuda-key! sess (cat "where:" dt-s) 'where dt nil cuda-arch step-kids kids-acc))
+        ((or (eq op 'matmul) (eq op 'bmm))
+         (let* ((a-sh (gr/mlnode-shape (get node-map (car in-idxs))))
+                (b-sh (gr/mlnode-shape (get node-map (car (cdr in-idxs)))))
+                (mr (unwrap-sh-res (sh/shape-matmul a-sh b-sh))))
+           (if (not (eq (car mr) 'ok))
+             (cons 'err (cat "ml-compile-plan: matmul shape error: " (cdr mr)))
+             (let* ((bsh (car (cdr (cdr mr))))
+                    (use-cublas (and has-cublas (or (eq dt 'f32) (eq dt 'f64))))
+                    (needs-bcast (and (not (null bsh))
+                                      (or (matmul-op-needs-bcast-p a-sh bsh)
+                                          (matmul-op-needs-bcast-p b-sh bsh))))
+                    (rbc (if needs-bcast
+                           (let ((rank (fx+ (length bsh) 2)))
+                             (preload-cuda-key! sess (cat "copy-strided:" dt-s ":" (str rank))
+                                                'copy-strided dt rank cuda-arch step-kids kids-acc))
+                           (cons 'ok (cons step-kids kids-acc)))))
+               (if (eq (car rbc) 'err)
+                 rbc
+                 (let ((sk1 (car (cdr rbc)))
+                       (ka1 (cdr (cdr rbc))))
+                   (cond
+                     (use-cublas (cons 'ok (cons sk1 ka1)))
+                     ((null bsh)
+                      (preload-cuda-key! sess (cat "gemm:" dt-s ":nn") 'gemm dt nil cuda-arch sk1 ka1))
+                     (t
+                      (preload-cuda-key! sess (cat "bmm:" dt-s ":nn") 'bmm dt nil cuda-arch sk1 ka1)))))))))
+        ((or (eq op 'sum) (eq op 'reduce-max))
+         (let ((rop-sym (if (eq op 'sum) 'sum 'max)))
+           (preload-cuda-key! sess (cat "reduce:" (str rop-sym) ":" dt-s) 'reduce-axis rop-sym dt cuda-arch step-kids kids-acc)))
+        ((eq op 'gather)
+         (let* ((idx-dt (gr/mlnode-dtype (get node-map (car (cdr in-idxs)))))
+                (key (cat "gather:" dt-s ":" (str idx-dt))))
+           (preload-cuda-key! sess key 'gather dt idx-dt cuda-arch step-kids kids-acc)))
+        ((eq op 'scatter-add)
+         (let* ((idx-dt (gr/mlnode-dtype (get node-map (car in-idxs))))
+                (key (cat "scatter-add:" dt-s ":" (str idx-dt))))
+           (preload-cuda-key! sess key 'scatter-add dt idx-dt cuda-arch step-kids kids-acc)))
+        ((eq op 'tril-mask)
+         (preload-cuda-key-list! sess
+                                 (list (list "arange:i32" 'arange 'i32 nil)
+                                       (list "copy-strided:i32:2" 'copy-strided 'i32 2)
+                                       (list "binary:gt:i32" 'binary 'gt 'i32)
+                                       (list (cat "where:" dt-s) 'where dt nil))
+                                 cuda-arch step-kids kids-acc))
+        ;; CR1-W3 begin
+        ((or (eq op 'layer-norm) (eq op 'layer-norm-bwd))
+         (if (not (eq dt 'f32))
+           (cons 'err (cat "ml-compile-plan: CUDA " (str op) " requires f32, got: " dt-s))
+           (let* ((base-specs (list (list "reduce:sum:f32" 'reduce-axis 'sum 'f32)
+                                    (list "binary:add:f32" 'binary 'add 'f32)
+                                    (list "binary:sub:f32" 'binary 'sub 'f32)
+                                    (list "binary:mul:f32" 'binary 'mul 'f32)
+                                    (list "binary:div:f32" 'binary 'div 'f32)
+                                    (list "unary:rsqrt:f32" 'unary 'rsqrt 'f32)
+                                    (list "copy-strided:f32:2" 'copy-strided 'f32 2)))
+                  (specs (if (eq op 'layer-norm-bwd)
+                           (cons (list "copy-strided:f32:1" 'copy-strided 'f32 1) base-specs)
+                           base-specs)))
+             (preload-cuda-key-list! sess specs cuda-arch step-kids kids-acc))))
+        ;; CR1-W3 end
+        (t (cons 'err (cat "ml-compile-plan: unsupported CUDA rt-op: " (str op)))))))
+
+  ;; Preloads copy-strided kernels for pass-through or duplicated graph outputs on CUDA.
+  (def preload-output-copies-cuda! ((sess rt/RtSession)
+                                      (out-idxs (list i64))
+                                      (node-map any)
+                                      (seen any)
+                                      (cuda-arch sym)
+                                      (step-kids any)
+                                      (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null out-idxs)
+      (cons 'ok (cons step-kids kids-acc))
+      (let* ((oidx (car out-idxs))
+             (nd (get node-map oidx))
+             (kind (gr/mlnode-kind nd))
+             (needs-copy (or (eq kind 'input) (eq kind 'const) (has seen oidx))))
+        (if (not needs-copy)
+          (preload-output-copies-cuda! sess (cdr out-idxs) node-map (put seen oidx t) cuda-arch step-kids kids-acc)
+          (let* ((dt (gr/mlnode-dtype nd))
+                 (sh-t (gr/mlnode-shape nd))
+                 (rank (if (null sh-t) 1 (length sh-t)))
+                 (key (cat "copy-strided:" (str dt) ":" (str rank)))
+                 (rc (preload-cuda-key! sess key 'copy-strided dt rank cuda-arch step-kids kids-acc)))
+            (if (eq (car rc) 'err)
+              rc
+              (preload-output-copies-cuda! sess (cdr out-idxs) node-map (put seen oidx t) cuda-arch
+                                           (car (cdr rc)) (cdr (cdr rc)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused-kernel launch precomputation and plan preloading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Precomputes static arg descriptors for a fused-kernel step once at compile time.
+  (def- precompute-kernel-args-loop ((params (list ir/GirParam))
+                                     (in-idxs (list i64))
+                                     (out-idxs (list i64))
+                                     (sc-args (list any))
+                                     (alias-map any)
+                                     (node-map any)
+                                     (nargs i64)
+                                     (acc (list any))) -> (pair sym any)
+    (if (null params)
+      (cons 'ok (cons nargs (reverse acc)))
+      (let* ((p (car params))
+             (kind (ir/girparam-kind p))
+             (dt (ir/girparam-elem-ty p))
+             (dt-s (str dt)))
+        (cond
+          ((eq kind 'slice-ro)
+           (if (null in-idxs)
+             (cons 'err "ml-compile-plan: fused kernel missing slice-ro input")
+             (precompute-kernel-args-loop (cdr params) (cdr in-idxs) out-idxs sc-args
+                                          alias-map node-map (fx+ nargs 1)
+                                          (cons (list 'ro (car in-idxs) (cat "r:" dt-s ":")) acc))))
+          ((eq kind 'slice-mut)
+           (if (null out-idxs)
+             (cons 'err "ml-compile-plan: fused kernel missing slice-mut output")
+             (let* ((oidx (car out-idxs))
+                    (aliased (and (mapp alias-map) (has alias-map oidx))))
+               (if aliased
+                 (let ((src-idx (get alias-map oidx)))
+                   (precompute-kernel-args-loop (cdr params) in-idxs (cdr out-idxs) sc-args
+                                                alias-map node-map (fx+ nargs 1)
+                                                (cons (list 'mut-alias oidx src-idx (cat "w:" dt-s ":")) acc)))
+                 (let* ((ond (get node-map oidx))
+                        (numel (sh/shape-numel (gr/mlnode-shape ond)))
+                        (rz (format-zero-scalar dt)))
+                   (if (eq (car rz) 'err)
+                     rz
+                     (let ((fill-line (cat "FILL " dt-s " " (str numel) " " (cdr rz))))
+                       (precompute-kernel-args-loop (cdr params) in-idxs (cdr out-idxs) sc-args
+                                                    alias-map node-map (fx+ nargs 1)
+                                                    (cons (list 'mut-alloc oidx fill-line (cat "w:" dt-s ":")) acc)))))))))
+          ((eq kind 'scalar)
+           (if (null sc-args)
+             (cons 'err "ml-compile-plan: fused kernel missing scalar arg")
+             (let* ((raw-v (unwrap-scalar-arg (car sc-args)))
+                    (rf (format-wire-scalar dt raw-v)))
+               (if (eq (car rf) 'err)
+                 rf
+                 (precompute-kernel-args-loop (cdr params) in-idxs out-idxs (cdr sc-args)
+                                              alias-map node-map (fx+ nargs 1)
+                                              (cons (list 'scalar (cat "s:" dt-s ":" (cdr rf))) acc))))))
+          (t
+           (cons 'err (cat "ml-compile-plan: unknown GirParam kind: " (str kind))))))))
+
+  ;; Preloads every fused-kernel step (and on CUDA, every unfused rt-op PTX kernel) once.
+  (def preload-kernels-loop! ((sess rt/RtSession)
+                               (steps (list fu/FusedStep))
+                               (node-map any)
+                               (is-cuda bool)
+                               (has-cublas bool)
+                               (cuda-arch sym)
+                               (step-kids any)
+                               (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null steps)
+      (cons 'ok (cons step-kids (reverse kids-acc)))
+      (let* ((st (car steps))
+             (kind (fu/fusedstep-kind st)))
+        (cond
+          ((eq kind 'fused-kernel)
+           (let* ((gir (fu/fusedstep-gir st))
+                  (ra (precompute-kernel-args-loop (ir/girkernel-params gir)
+                                                   (fu/fusedstep-in-node-idxs st)
+                                                   (fu/fusedstep-out-node-idxs st)
+                                                   (fu/fusedstep-scalar-args st)
+                                                   (fu/fusedstep-alias-out-map st)
+                                                   node-map
+                                                   0
+                                                   nil)))
+             (if (eq (car ra) 'err)
+               ra
+               (let ((rk (if is-cuda
+                           (rt/rt-kernel-load-arch sess (ir/gir-with-checked gir nil) cuda-arch)
+                           (rt/rt-kernel-load sess gir))))
+                 (if (eq (car rk) 'err)
+                   rk
+                   (let* ((kid (cdr rk))
+                          (sidx (fu/fusedstep-step-idx st))
+                          (sidx-s (str sidx))
+                          (nargs (car (cdr ra)))
+                          (arg-descs (cdr (cdr ra)))
+                          (gd (norm-dims3 (fu/fusedstep-grid-dims st)))
+                          (bd (norm-dims3 (fu/fusedstep-block-dims st)))
+                          (chk-s (if is-cuda "0" "1"))
+                          (pfx (format-launch-prefix kid gd bd chk-s nargs))
+                          (sk1 (put (put (put step-kids sidx kid)
+                                         (cat "__launch:" sidx-s) pfx)
+                                    (cat "__args:" sidx-s) arg-descs)))
+                     (preload-kernels-loop! sess
+                                            (cdr steps)
+                                            node-map
+                                            is-cuda
+                                            has-cublas
+                                            cuda-arch
+                                            sk1
+                                            (cons kid kids-acc))))))))
+          ((and is-cuda (eq kind 'rt-op))
+           (let ((rp (preload-rt-op-cuda! sess (fu/fusedstep-rt-node st) node-map has-cublas cuda-arch step-kids kids-acc)))
+             (if (eq (car rp) 'err)
+               rp
+               (preload-kernels-loop! sess
+                                      (cdr steps)
+                                      node-map
+                                      is-cuda
+                                      has-cublas
+                                      cuda-arch
+                                      (car (cdr rp))
+                                      (cdr (cdr rp))))))
+          (t
+           (preload-kernels-loop! sess (cdr steps) node-map is-cuda has-cublas cuda-arch step-kids kids-acc)))))))

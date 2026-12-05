@@ -10713,8 +10713,7 @@ pub fn xa_chk_internal_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val,
     } else if al_truthy(&(xa_chk_bad_op_head_opts(hn, allow_stash))) {
         panic!("{}", concat("Forbidden internal compiler op in user code: ", hd.to_string()));
     } else if (al_truthy(&(istop)) && (hn == "trait")) {
-        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
-        xa_check_internal_loop(rem, allow_stash)
+        xa_check_internal_loop(xa_chk_trait_args(args, rem), allow_stash)
     } else if (al_truthy(&(istop)) && (hn == "impl")) {
         if pairp(args) {
             let _dok = xa_chk_decl_loop(vec![head(args)]);

@@ -416,13 +416,17 @@
 
 ;; Finds a usable ptxas binary, or nil.
 (def- find-ptxas () -> any (!fs-ro !exec)
-  (let ((w (sh/which "ptxas"))
-        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-        (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas"))
+  (let ((env13 (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (env12 (sh/getenv-or "ALIEN_ML_PTXAS12" ""))
+        (w (sh/which "ptxas"))
+        (u0 "/usr/local/cuda/bin/ptxas")
+        (u12 "/usr/local/cuda-12.8/bin/ptxas"))
     (cond
+      ((and (fx> (len env13) 0) (sh/exec-p env13)) env13)
+      ((and (fx> (len env12) 0) (sh/exec-p env12)) env12)
       ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p c13) c13)
-      ((sh/exec-p c12) c12)
+      ((sh/exec-p u0) u0)
+      ((sh/exec-p u12) u12)
       (t nil))))
 
 ;; Verifies the verifier and gir-smem-bytes include the ptxas 8-byte array alignment padding.

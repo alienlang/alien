@@ -75,7 +75,7 @@
          (samples (gemm-loop! sess pid hs nil iters parked nil)))
     (ok (rt/rt-plan-free sess pid))
     (free! sess hs)
-    (nth (fx/ iters 2) (s/sort-ints samples))))
+    (nth (fx/ iters 2) (s/sort-i64s samples))))
 
 ;; Reads a positive size once, outside timed loops.
 (def- positive-env ((name str) (fallback str)) -> i64 (!io !exec)

@@ -207,25 +207,23 @@
         -1
         (parse-retry-ms-loop val 0 n 0))))
 
-  ;; Checks in O(K) with zero allocations whether a list of integers is already in non-decreasing ascending order.
-  (def- int-list-sorted-p ((xs list)) -> bool
+  ;; Checks in O(K) with zero allocations whether a list of fixnum keys is already in non-decreasing ascending order.
+  (def- int-list-sorted-p ((xs (list i64))) -> bool
     (cond
       ((or (null xs) (null (cdr xs))) t)
-      ((<= (car xs) (cadr xs)) (int-list-sorted-p (cdr xs)))
+      ((fx<= (car xs) (cadr xs)) (int-list-sorted-p (cdr xs)))
       (t nil)))
 
-  ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted, else the shared exp.str O(K log K) merge sort.
-  (def- sort-int-keys ((xs list)) -> list
+  ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted, else the
+  ;; shared exp.str O(K log K) Ord merge sort at its `i64` monomorphization (every key is a validated fixnum).
+  (def- sort-int-keys ((xs (list i64))) -> (list i64)
     (if (int-list-sorted-p xs)
       xs
-      (s/sort-ints xs)))
+      (s/sort-i64s xs)))
 
   ;; Validates that value is a non-negative 61-bit fixnum suitable for a tool-call index.
   (def- nonneg-fixnum-p (v) -> bool
-    (and (numberp v)
-         (not (f64p v))
-         (>= v 0)
-         (<= v 1152921504606846975)))
+    (and (fixnump v) (fx>= v 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; WHATWG Server-Sent Events (SSE) parser

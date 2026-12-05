@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 10 effectful]
 -module(alien_mod).
 -export([xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_print_lines/1, xav_write_n22_reg/1, xav_write_r3_reg/1, xav_write_tailfall_reg/1]).
 
@@ -1014,10 +1014,59 @@ xav_run_check_sizes_only_quiet(Comp, Td) ->
             end
     end.
 
-%% Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+%% Compare exact bytes at a fixed ELF offset without depending on a host disassembler.
+% local
+% -spec xav_enc_hex_at_p(string(), integer(), string(), integer()) -> boolean().
+xav_enc_hex_at_p(Raw, Off, Hex, I) ->
+    case (I =:= al_len(Hex)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Want = al_wrap((al_wrap((xav_hex_val(al_at(Hex, I)) bsl 4)) + xav_hex_val(al_at(Hex, al_wrap((I + 1)))))),
+                case (al_at(Raw, Off) =:= Want) of
+                    true ->
+                        xav_enc_hex_at_p(Raw, al_wrap((Off + 1)), Hex, al_wrap((I + 2)));
+                    false -> nil
+                end
+            end
+    end.
+
+%% Pin the compact encodings, including the rel8 cutoffs and the label that blocks TC-store reuse.
+% local
 % !caps: (!fs !exec)
-% -spec xav_run_check_encoder_quiet(string(), string()) -> any().
-xav_run_check_encoder_quiet(Comp, Td) ->
+% -spec xav_check_compact_encoding(string(), string()) -> {boolean(), string()}.
+xav_check_compact_encoding(Comp, Td) ->
+    Path = xav_path_join(Td, "enc_compact.elf"),
+    Args = ("(((0 \"_start\") (10 0 127) (10 0 128) (34 13 1) (163 0 0) (150 224 0) (0 42) (150 224 0) " ++ "(7 1) (49 127) (0 1) (5 \"e\" 2) (49 128) (0 2) (49 126) (7 2) " ++ "(0 3) (49 127) (5 \"ne\" 3) (21)) ((46 1)) 0)"),
+    {values, Ok, Msg} = xav_run_cmd(
+        [Comp, "--call", "xa-emit-elf-packed", "--args", Args, "--out-elf", Path],
+        "compact x86 encoder fixture"
+    ),
+    case (Ok =:= nil orelse Ok =:= []) of
+        true -> {values, nil, Msg};
+        false ->
+            Raw = read_file(Path),
+            case ((al_len(Raw) >= 738) andalso
+                (bytes_u64_at(Raw, 96) == 738) andalso
+                al_truthy(xav_enc_hex_at_p(
+                    Raw,
+                    176,
+                    ("4883f87f483d8000000049d1e531c0" ++ "6548890425e0000000" ++ "6548c70425e000000000000000eb7f"),
+                    0
+                )) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 342, "0f8480000000", 0)) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 602, "eb80", 0)) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 731, "0f857bffffffc3", 0))) of
+                true -> {values, true, "compact_bytes=OK"};
+                false -> {values, nil, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"}
+            end
+    end.
+
+%% Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+% local
+% !caps: (!fs !exec)
+% -spec xav_run_check_enc_vs_gas_quiet(string(), string()) -> any().
+xav_run_check_enc_vs_gas_quiet(Comp, Td) ->
     Objdump = xav_resolve_tool("objdump"),
     Gas = xav_resolve_tool("as"),
     case (Objdump =:= nil orelse Objdump =:= []) of
@@ -1089,6 +1138,21 @@ xav_run_check_encoder_quiet(Comp, Td) ->
                                     end
                             end
                     end
+            end
+    end.
+
+%% Check code size before the disassembly comparison, even on hosts without assembler tools.
+% !caps: (!fs !exec)
+% -spec xav_run_check_encoder_quiet(string(), string()) -> any().
+xav_run_check_encoder_quiet(Comp, Td) ->
+    {values, Ok, Msg} = xav_check_compact_encoding(Comp, Td),
+    case (Ok =:= nil orelse Ok =:= []) of
+        true -> {values, nil, Msg, nil};
+        false ->
+            {values, OkG, GasMsg, SkipMsg} = xav_run_check_enc_vs_gas_quiet(Comp, Td),
+            case al_truthy(OkG) of
+                true -> {values, true, (Msg ++ " " ++ GasMsg), SkipMsg};
+                false -> {values, nil, GasMsg, SkipMsg}
             end
     end.
 

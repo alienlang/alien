@@ -473,7 +473,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
    - `verify_paged_kv.aln` (18 theorems) + `verify_infer.aln` (17 theorems) both pass `--verify-native` AND real Lean 4 `--verify` with **0 sorry**.
    - Full turnkey `./tests/ml/run_ml_tests.aln verify` emits valid JSON certificate with **7 pure modules (`>= 157` theorems, 0 sorry)**, `status: PASS`.
 2. **Runtime Quantization, PagedAttention & Sanitizer Hardening (`m9_quant_paged_test.aln`)**:
-   - Zero compiler warnings (`gcc -Wall -Wextra -Werror` across `-O3 -march=native`, `-O2`, `-mavx2`, plus `clang.par` ASan/UBSan & TSan).
+   - Zero compiler warnings (`gcc -Wall -Wextra -Werror` across `-O3 -march=native`, `-O2`, `-mavx2`, plus `clang` ASan/UBSan & TSan).
    - **Cross-SIMD forced-backend parity** (`ALIEN_ML_QGEMM_IMPL=scalar|avx2|avx512`):
      - `q8_0` vs `f32 @ dequant(q8)^T`: max rel/abs err `< 1e-4` (bounded Gaussian `N(0,1)`, `K <= 1024`).
      - `q8_vnni` vs exact chunked integer `u8*i8 - 128*w_sum` reference: **bit-exact** across scalar/AVX2/VNNI, and `< 2.5e-2` relative L2 error vs FP32!
@@ -493,7 +493,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
    - Live `serve_llm.aln` (`--acr`, ephemeral port `0`) serves concurrent `/v1/chat/completions` (streaming SSE + non-streaming), `/v1/completions`, `/v1/models`, `/health`, multi-tenant LoRA isolation (distinct adapter outputs, zero cross-tenant Radix sharing), live weight/adapter hot-swap mid-stream (zero tearing, zero UAF), preemption + recompute (exact non-duplicated output), client mid-stream disconnect cancellation (zero KV block leak!), and hostile HTTP `400`/`429` error handling; all SSE streams parse cleanly via `exp.sse/parse-openai-stream` and byte-match non-streaming text!
    - `rlvr_loop_demo.aln` runs full closed-loop RLVR/GRPO showing deterministic reward gain `>= +0.20`, `fork_shared_tokens > 0`, `weight_sync_bytes == 0`, `std==0` group skip test, and `active_handles == 0` after teardown!
 6. **Measured Inference Benchmarks (`bench/ml/bench_infer.aln`)**:
-   - Measures median + p95 TTFT (ms), TPOT (ms/tok), throughput (tok/s), and peak runtime memory across FP32 vs `q8_0` vs `q8_vnni` vs `q4_g32` vs PagedAttention+Radix vs Speculative Decoding on `devvm49050` (correctness-gated + verifying memory footprint reduction `q4_g32 < 0.35 * fp32` and `q8_0 < 0.40 * fp32` on linear weight storage!).
+   - Measures median + p95 TTFT (ms), TPOT (ms/tok), throughput (tok/s), and peak runtime memory across FP32 vs `q8_0` vs `q8_vnni` vs `q4_g32` vs PagedAttention+Radix vs Speculative Decoding on an AMD EPYC Genoa AVX-512F host (correctness-gated + verifying memory footprint reduction `q4_g32 < 0.35 * fp32` and `q8_0 < 0.40 * fp32` on linear weight storage!).
 
 ---
 
